@@ -13,7 +13,7 @@
 // recorded in the skipped array; the scan continues with the next candidate.
 //
 // Filtered pipeline dirs (AGENT_MANAGER_NODE_FILTERED_DIRS, comma separated; AGENT_MANAGER_NODE_FILTER_SOURCES and AGENT_MANAGER_NODE_ALLOW_STACKED widen it, see eligibleForNode): a task in such a dir is claimed only when
-// eligibleForNode holds (source 'manual', not stacked, domain in AGENT_MANAGER_NODE_FILTER_DOMAINS (default ['adhoc']),
+// eligibleForNode holds (source 'manual', not stacked, domain in AGENT_MANAGER_NODE_FILTER_DOMAINS (default ['adhoc', 'default']),
 // and filed for this repo or unscoped). Other tasks there are recorded in skipped as 'not-eligible-for-node'.
 // Pipeline dirs not listed in AGENT_MANAGER_NODE_FILTERED_DIRS are unfiltered, exactly as before.
 // AGENT_MANAGER_NODE_SKIP_PREMIUM (true, 1 or on, trimmed and case-insensitive; default off) refuses tasks with premiumPriority true in every pipeline dir, filtered or not.
@@ -34,7 +34,7 @@ const { rankPriorityResolved } = require('./rank-priority.js');
 // non-manual sources, not tasks filed for another repo. Premium tasks (premiumPriority true) are refused when skipPremium is on (AGENT_MANAGER_NODE_SKIP_PREMIUM, default off). Two settings widen it (owner decision 2026-11-16, to
 // give grimm enough work): `sources` (AGENT_MANAGER_NODE_FILTER_SOURCES, default ['manual']) and `allowStacked` (AGENT_MANAGER_NODE_ALLOW_STACKED, default false).
 // The domain list and the same-repo rule always apply. A stacked piece that is allowed still goes through the hub rules below (sticky branch, dependsOn).
-function eligibleForNode(task, { pipelineDir, domains = ['adhoc'], sources = ['manual'], allowStacked = false, skipPremium = false } = {}) {
+function eligibleForNode(task, { pipelineDir, domains = ['adhoc', 'default'], sources = ['manual'], allowStacked = false, skipPremium = false } = {}) {
   if (!task || typeof task !== 'object') return false;
   if (skipPremium === true && task.premiumPriority === true) return false;
   if (!sources.includes(task.source)) return false;
@@ -53,10 +53,10 @@ function filteredDirs(env = process.env) {
   return splitList(env.AGENT_MANAGER_NODE_FILTERED_DIRS).map((d) => path.resolve(d));
 }
 
-// Domains a node may take from filtered dirs (AGENT_MANAGER_NODE_FILTER_DOMAINS). Unset or empty gives ['adhoc'].
+// Domains a node may take from filtered dirs (AGENT_MANAGER_NODE_FILTER_DOMAINS). Unset or empty gives ['adhoc', 'default'].
 function filterDomains(env = process.env) {
   const list = splitList(env.AGENT_MANAGER_NODE_FILTER_DOMAINS);
-  return list.length ? list : ['adhoc'];
+  return list.length ? list : ['adhoc', 'default'];
 }
 
 // Sources a node may take from filtered dirs (AGENT_MANAGER_NODE_FILTER_SOURCES). Unset or empty gives ['manual'].
@@ -73,6 +73,14 @@ function allowStackedFrom(env = process.env) {
 // True when a node must refuse premium-priority tasks (AGENT_MANAGER_NODE_SKIP_PREMIUM = true, 1 or on). Anything else, including unset, is false.
 function skipPremiumFrom(env = process.env) {
   return ['true', '1', 'on'].includes(String(env.AGENT_MANAGER_NODE_SKIP_PREMIUM || '').trim().toLowerCase());
+}
+
+// How many times a node reported this task blocked (history stage 'node-blocked <nodeId>', written by lend-task applyNodeBlock). A node that
+// blocked it MAX_NODE_BLOCKS times is not offered the task again, so a task a node cannot do does not bounce between wok and that node.
+const MAX_NODE_BLOCKS = 2;
+function nodeBlockedCount(task, nodeId) {
+  if (!task || !Array.isArray(task.history) || !nodeId) return 0;
+  return task.history.filter((h) => h && h.stage === `node-blocked ${nodeId}`).length;
 }
 
 function readJson(file) {
@@ -175,6 +183,10 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         }
         seen.add(taskId);
         if (leasedIds.has(taskId)) continue; // leased (unexpired)
+        if (nodeBlockedCount(task, claimant) >= MAX_NODE_BLOCKS) {
+          skipped.push({ taskId, reason: 'node-blocked-twice' }); // this node reported it blocked twice: another node (or wok) should try
+          continue;
+        }
         if (task.pinnedWorker && task.pinnedWorker !== claimant) continue; // pinned to another worker
         if (Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) continue;
         if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) continue;
