@@ -566,7 +566,7 @@ function renderClarificationPicker(task) {
   // so only an explicit click within THIS task's own session ever picks Claude.
   const nc = task.needsClarification;
   providerChoices['clarify-discuss-provider'] = 'local';
-  if (nc.reason === 'design-decision') return renderDesignDecisionPicker(task);
+  if (NC_DESIGN_DECISION_REASONS.includes(nc.reason)) return renderDesignDecisionPicker(task);
   let html = `<div class="field-label">⚠ Needs Clarification</div>`;
   // LLM-assisted fallback suggestion (path_prefetch_resolve, hybrid design 2026-08-16) --
   // shown FIRST and most prominent, since accepting it is the one-click path that's the
