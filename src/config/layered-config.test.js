@@ -103,3 +103,16 @@ test('default logger is console.warn', () => {
   }
   assert.ok(seen.some((m) => String(m).includes(missing)));
 });
+
+test('override beats project beats global', () => {
+  const dir = tmpDir();
+  const globalFile = writeFile(dir, 'global.json', JSON.stringify({ k: 'global', from: 'global' }));
+  const projectFile = writeFile(dir, 'project.json', JSON.stringify({ k: 'project' }));
+  const overrideFile = writeFile(dir, 'override.json', JSON.stringify({ k: 'override' }));
+  const out = loadLayeredConfig([
+    { path: globalFile, required: true, layer: 'global' },
+    { path: projectFile, required: true, layer: 'project' },
+    { path: overrideFile, required: true, layer: 'override' },
+  ]);
+  assert.deepStrictEqual(out, { k: 'override', from: 'global' });
+});
