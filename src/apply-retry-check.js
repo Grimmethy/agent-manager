@@ -394,7 +394,7 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
         // this existed) are exactly the ones stuck right now.
         if (needsClarificationDir && !alreadyEscalatedSinceLastReadmission(task)) {
           step = 'record';
-          task.needsClarification = { reason: 'design-decision', openQuestions: buildExhaustedApplyQuestion(task) };
+          task.needsClarification = { reason: 'apply-failed', openQuestions: buildExhaustedApplyQuestion(task) };
           if (!alreadyStamped) appendHistoryEvent(task, 'exhausted', `${retryCount}/${MAX_APPLY_RETRIES} apply retries used`);
           appendHistoryEvent(task, 'needs-clarification', 'escalated to a human after exhausting apply retries');
           if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:retry-cap-exhausted', pipelineDir });
