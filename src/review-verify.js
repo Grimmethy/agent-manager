@@ -244,9 +244,9 @@ function capFailureMessages(failures, maxChars) {
   const result = [];
   for (let i = 0; i < failures.length; i += 1) {
     const f = failures[i];
-    if (i === 0) {
-      // First failure: keep message intact (may be needed for context).
-      result.push({ ...f, message: f.message });
+    if (typeof f === 'string') result.push(f);   // a test NAME from a suite parser stays the same string: verifyDiff compares names with the base run's names
+    else if (i === 0) {
+      result.push({ ...f, message: f.message });   // first failure: message kept intact
     } else {
       const msg = f.message || '';
       if (msg.length > maxChars) {
