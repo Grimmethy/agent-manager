@@ -20,6 +20,7 @@ const { signatureForClarificationTask } = require('./pipeline-forensics.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { classifyRequeue, recordSuppression } = require('./requeue-attribution.js');
 const { hasZeroHitHarnessSearch } = require('./blocked-task-classifiers.js');
+const { isDesignDecisionReason } = require('./nc-reasons.js');
 
 const ZERO_HIT_REQUEUE_CAP = 1;
 
@@ -62,7 +63,7 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
       if (data.reviewInconclusive) continue;
 
       // reason:'design-decision' is a genuine human question unless it came from retry exhaustion.
-      const isDesignDecision = data.needsClarification && data.needsClarification.reason === 'design-decision';
+      const isDesignDecision = data.needsClarification && isDesignDecisionReason(data.needsClarification.reason);
       const fromRetryExhaustion = Array.isArray(data.history)
         && data.history.some((h) => (h.stage || h.status) === 'exhausted');
       if (isDesignDecision && !fromRetryExhaustion) continue;

@@ -848,7 +848,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
     const nc = task.needsClarification || {};
     const reason = nc.reason;
-    if (reason !== 'design-decision' && reason !== 'invalid-premise' && reason !== 'unreliable-grounding' && !RETRYABLE_CLASSIFIER_CATEGORIES.has(reason)) {
+    if (!require('./nc-reasons.js').isDesignDecisionReason(reason) && reason !== 'invalid-premise' && reason !== 'unreliable-grounding' && !RETRYABLE_CLASSIFIER_CATEGORIES.has(reason)) {
       continue;                                                          // not ours
     }
 

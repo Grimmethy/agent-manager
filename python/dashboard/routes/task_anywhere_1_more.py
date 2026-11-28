@@ -12,6 +12,10 @@ import json
 
 task_anywhere_1_more_bp = Blueprint("task-anywhere-1-more-bp", __name__)
 
+# The needs-clarification reasons handled as a design decision: a copy of DESIGN_DECISION_REASONS in src/nc-reasons.js (src/nc-reasons.test.js
+# fails when the two differ).
+NC_DESIGN_DECISION_REASONS = ("design-decision", "review-exhausted", "decompose-plan-rejected", "apply-failed")
+
 @task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>")
 def api_task_anywhere(task_id):
     """Workers tab click-through: an instance's currentTaskId doesn't say which queue
@@ -356,7 +360,7 @@ def api_discuss_end(session_id):
                 ctx = held_task.setdefault("promptContext", {})
                 ctx["rawText"] = f"{ctx.get('rawText', '')}\n\n[Discussed {stamp}]: {summary}"
                 nc = held_task.setdefault("needsClarification", {})
-                if nc.get("reason") == "design-decision":
+                if nc.get("reason") in NC_DESIGN_DECISION_REASONS:
                     # 2026-08-24 (adhoc-agentic-draft.js's RESOLUTION: needs-human-
                     # decision): a real product/design question, not path_prefetch_
                     # resolve's ambiguous-file-path picker -- this task never had
