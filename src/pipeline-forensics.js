@@ -19,7 +19,8 @@
 
 const {
   hasZeroHitHarnessSearch, categorizeBlockedReason, signatureForTask,
-} = require('./pipeline-self-audit.js');
+} = require('./blocked-task-classifiers.js');
+const { isDesignDecisionReason } = require('./nc-reasons.js');
 
 // A needs-clarification cluster is small (a handful of tasks that each already burned the
 // full retry budget), so the "confident it's systemic" bar is lower than
@@ -49,7 +50,7 @@ function signatureForClarificationTask(task) {
   const terminal = [...hist].reverse().find((h) => h.stage === 'needs-clarification' || h.stage === 'exhausted');
   const haystacks = [
     task.blockedReason,
-    nc.reason && nc.reason !== 'design-decision' ? nc.reason : null,
+    nc.reason && !isDesignDecisionReason(nc.reason) ? nc.reason : null,
     nc.openQuestions,
     terminal && terminal.detail,
   ].filter(Boolean);

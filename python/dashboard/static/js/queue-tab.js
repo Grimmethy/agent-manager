@@ -7,6 +7,9 @@
 // URL ?project=, then selected, then 'active'.
 var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', all: 'all' };
 
+// The needs-clarification reasons handled as a design decision: a copy of DESIGN_DECISION_REASONS in src/nc-reasons.js (src/nc-reasons.test.js fails when the two differ). A shared global: task-detail-modal.js reads it too.
+var NC_DESIGN_DECISION_REASONS = ['design-decision', 'review-exhausted', 'decompose-plan-rejected', 'apply-failed'];
+
 async function postTaskAction(state, id, action, confirmMessage, body) {
   if (confirmMessage && !confirm(confirmMessage)) return;
   try {
@@ -231,7 +234,7 @@ async function renderQueueTab(state) {
     // filed as an AC-NNN pipeline-fix candidate (applyForensicsReport pass 1 -> pass 2).
     const isForensicsConfirm = state === 'awaiting-confirm' && t.source === 'pipeline_forensics';
     const detailCell = t.needsClarification
-      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : t.needsClarification.reason === 'design-decision' ? 'needs a human decision' : 'no anchor match'}</span>`
+      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : NC_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>`
       : isAdhocConfirm
         ? '<span style="color:var(--warn)">⚠ real code diff ready to apply</span>'
         : isResearchConfirm
@@ -334,7 +337,7 @@ async function renderQueueTab(state) {
   const footer = `<div class="meta" style="padding:12px 4px">Showing ${tasks.length} of ${total}${queueHasMore[state] ? ' -- scroll for more' : ''}</div>`
     + (state === 'needs-clarification' ? '<div class="meta" style="padding:0 4px">Click a row to pick a file path, answer an open design question, or Discuss -- then send it back to drafting.</div>' : '');
   if (isStale()) return;
-  main.innerHTML = filterHtml + `<table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table>${footer}`;
+  main.innerHTML = filterHtml + `<div class="table-scroll"><table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table></div>${footer}`;
   wireQueueSourceFilter(state);
   wireQueueProjectFilter(state);
   wireHubSort(state);
