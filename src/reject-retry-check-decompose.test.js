@@ -134,7 +134,7 @@ test('decompose parent stops at retry cap and is escalated to needs-clarificatio
 
     const moved = readTask(q.needsClarificationDir, 'test-decompose-cap.json');
     assert.ok(moved.needsClarification, 'needsClarification set');
-    assert.equal(moved.needsClarification.reason, 'design-decision', 'reason is design-decision');
+    assert.equal(moved.needsClarification.reason, 'decompose-plan-rejected', 'reason is decompose-plan-rejected');
   } finally {
     cleanup(q);
   }

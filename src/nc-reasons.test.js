@@ -86,3 +86,48 @@ test('pipeline-forensics: an exhaustion label is kept out of the signature text 
   assert.equal(sig('design-decision'), null);
   assert.equal(sig('fabricated-ungrounded-claim'), 'adhoc::fabricated-ungrounded-claim');   // a classifier reason IS part of the text
 });
+
+// ---- step 3: the sites that park a task write the truthful label ----
+const { rejectRetryCheck } = require('./reject-retry-check.js');
+
+function parkedBy(task) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-producers-'));
+  const dir = (n) => { const d = path.join(root, 'queue', n); fs.mkdirSync(d, { recursive: true }); return d; };
+  const dirs = { blockedDir: dir('blocked'), pendingDir: dir('pending'), adhocDir: dir('adhoc'), derivedDir: dir('derived'), needsClarificationDir: dir('needs-clarification'), pipelineDir: root };
+  fs.writeFileSync(path.join(dirs.blockedDir, `${task.id}.json`), JSON.stringify(task));
+  rejectRetryCheck({ ...dirs, recordModelOutcome: () => {} });
+  const file = path.join(dirs.needsClarificationDir, `${task.id}.json`);
+  const out = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  fs.rmSync(root, { recursive: true, force: true });
+  return out;
+}
+
+test('a decompose plan rejected until its retries ran out is parked as decompose-plan-rejected, with no exhausted event, so it still reads as a hold', () => {
+  const out = parkedBy({
+    id: 'adhoc-decomp', domain: 'adhoc', source: 'manual', adhocResolution: 'decompose', subTaskProposals: [{ title: 'piece 1', rawText: 'do one thing' }],
+    blockedStage: 'review', blockedReason: 'the pieces overlap', localRejectCount: 2, priorRejectionFeedback: ['first reason'], history: [],
+  });
+  assert.ok(out, 'moved to needs-clarification');
+  assert.equal(out.needsClarification.reason, 'decompose-plan-rejected');
+  assert.match(out.needsClarification.openQuestions, /^The decompose plan was rejected by review 3 times/);
+  assert.equal(isDesignDecisionReason(out.needsClarification.reason), true);
+  assert.equal(out.history.some((h) => h.stage === 'exhausted'), false);
+});
+
+test('a review exhaustion the classifier cannot name is parked as review-exhausted; one it can name keeps its category', () => {
+  const base = { domain: 'adhoc', source: 'manual', adhocResolution: 'no-changes-needed', blockedStage: 'review', localRejectCount: 2, priorRejectionFeedback: ['r1', 'r2'], history: [] };
+  const plain = parkedBy({ ...base, id: 'adhoc-plain', blockedReason: 'only covers prompt data, not gallery images' });
+  assert.equal(plain.needsClarification.reason, 'review-exhausted');
+  assert.equal(plain.history.some((h) => h.stage === 'exhausted'), true);
+  assert.ok(EXHAUSTION_REASONS.includes(plain.needsClarification.reason));
+});
+
+test('every label a producer site writes for an exhaustion is on the shared list, and no producer writes design-decision for one any more', () => {
+  const reject = read('src/reject-retry-check.js');
+  const apply = read('src/apply-retry-check.js');
+  assert.match(reject, /classifyBlockedTask\(task\)\.category : 'review-exhausted';/);
+  assert.match(reject, /reason: 'decompose-plan-rejected',\n\s+openQuestions: `The decompose plan was rejected by review/);
+  assert.match(apply, /reason: 'apply-failed', openQuestions: buildExhaustedApplyQuestion\(task\)/);
+  assert.doesNotMatch(apply, /reason: 'design-decision'/);
+  for (const label of ['review-exhausted', 'decompose-plan-rejected', 'apply-failed']) assert.ok(EXHAUSTION_REASONS.includes(label), label);
+});

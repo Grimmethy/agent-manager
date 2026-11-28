@@ -261,7 +261,7 @@ test('applyRetryCheck escalates an apply failure that exhausted its retries to n
   assert.equal(summary.exhausted, 1);
   assert.ok(!fs.existsSync(path.join(blockedDir, 'stuck.json')), 'no longer parked in blocked/');
   const t = JSON.parse(fs.readFileSync(path.join(needsClarificationDir, 'stuck.json'), 'utf8'));
-  assert.equal(t.needsClarification.reason, 'design-decision');
+  assert.equal(t.needsClarification.reason, 'apply-failed');
   assert.match(String(t.needsClarification.openQuestions), /find string not found/);
   assert.ok(t.history.some((h) => h.stage === 'exhausted'));
   assert.ok(t.history.some((h) => h.stage === 'needs-clarification'));

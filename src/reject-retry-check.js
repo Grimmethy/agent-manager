@@ -428,7 +428,7 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
     // describe fixing for 'infra-error' (see this file's own header there).
     // Re-classified here (identical deterministic classifier, same task object) since
     // the call site's `classification` local is not part of this helper's signature.
-    const exhaustedCategory = classifyBlockedTask(task).category !== 'uncategorized' ? classifyBlockedTask(task).category : 'design-decision';
+    const exhaustedCategory = classifyBlockedTask(task).category !== 'uncategorized' ? classifyBlockedTask(task).category : 'review-exhausted';
     task.needsClarification = {
       reason: task.infraErrorBefore ? 'infra-error' : exhaustedCategory,
       openQuestions: isFulfillment ? buildExhaustedFulfillmentQuestion(task)
@@ -823,7 +823,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
             const alreadyEscalated = alreadyEscalatedSinceLastReadmission(task);
             if (!alreadyEscalated) {
               task.needsClarification = {
-                reason: 'design-decision',
+                reason: 'decompose-plan-rejected',
                 openQuestions: `The decompose plan was rejected by review ${MAX_LOCAL_REJECT_RETRIES + 1} times: ${[...new Set([...(Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : []), task.blockedReason].filter(Boolean))].join('; ')}. Decide whether to redraft, narrow the scope, or split differently.`,
               };
               appendHistoryEvent(task, 'needs-clarification', 'decompose parent exhausted retries -- escalated to human');
