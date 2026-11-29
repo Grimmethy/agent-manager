@@ -267,3 +267,62 @@ Derive a `Set` from `STAGE_NAMES` and export a single `isKnownStage(name)` predi
 
 Benefits:
 One source of truth for valid stage names, consistent validation across all consumers, and clear failure modes when unknown stage names are encountered. This makes the system more robust against configuration errors, CLI typos, and LLM hallucinations.
+
+### AC-21 · Slice-scoped apply with harness-side splice
+Strength: Strong
+Source: aider-ai-aider — "Scoped editable slice with deterministic splice-back"
+Files: src/apply-adhoc-diff.test.js, src/apply-retry-lock.test.js
+
+Problem:
+The agent-manager's apply surface currently treats the diff as a whole and lets the worker write into the working tree directly. Two real code paths show the risk: `apply-adhoc-diff.test.js` exercises a "real diff whose hunk header line-count is wrong" case that had to be hard-coded as a regression test for a 2026-08-18 "corrupt patch" incident, meaning the production apply path has already been burned by a malformed diff reaching `git apply`; and `apply-retry-lock.test.js` distinguishes lock failures (re-apply the approved draft, keep `rawDiff`/`implementResponse`/`planResponse`, do not burn `applyRetryCount`) from content failures like "patch does not apply: hunk #1 failed at 12" (redraft, burn `applyRetryCount`). That split is exactly the kind of boundary the aider finding protects: the harness decides what counts as a safe re-apply vs. a redraft, and the worker itself is never trusted to make that call. Today the worker is the one producing the diff the harness later judges, so a weak or adversarial model can smuggle in edits outside the intended region, and the harness only notices after damage is done.
+
+Solution:
+Adapt the aider pattern at the harness level in the apply flow that already owns `rawDiff`/`implementResponse`/`planResponse` (the same fields `apply-retry-lock.test.js` preserves across re-apply). Before handing the diff to `git apply`, the harness extracts only the relevant slice of the target file into a temp file, gives the task log plus the diff to the model as read-only inputs, and splices the edited slice back between the untouched head and tail. Concretely: (1) parse the diff to identify the editable region; (2) write the head, slice, and tail to a temp file where only the slice is exposed to the worker; (3) after the worker returns, validate the splice by re-reading the head and tail and confirming the old lines are byte-identical; (4) if validation fails or the worker exits abnormally, fail the apply step immediately rather than silently splicing back whatever the worker produced. This adapts the aider finding's key insight — limit what a weak local model can damage by giving it a small window — to agent-manager's existing approved-draft pipeline, where `rawDiff` is already the source of truth and the retry classification in `apply-retry-lock.test.js` already treats the approved draft as immutable for infra failures.
+
+Benefits:
+- Cuts the blast radius of a malformed or adversarial diff: the worker can only touch the slice, so a "corrupt patch" incident like the one already in `apply-adhoc-diff.test.js` cannot rewrite unrelated content.
+- Makes the harness the authority on what counts as a safe re-apply vs. redraft, matching the classification already encoded in `apply-retry-lock.test.js` but removing the worker's ability to subvert it.
+- Validates the splice before it lands, so a worker exit that the current code would silently splice back is now caught and fails the step.
+- Keeps context short for the model, which reduces the chance of the kind of hunk-header/body mismatch that triggered the 2026-08-18 incident in the first place.
+
+### AC-22 · Word-boundary truncation for brain-dump task titles
+Strength: Strong
+Source: builderio-agent-native — "buildPlanMetaDescription word-boundary truncation helper"
+Files: python/dashboard/routes/brain_dump.py
+
+Problem:
+In `python/dashboard/routes/brain_dump.py`, the `api_brain_dump_prioritize` endpoint mints a task title with `"title": entry["rawText"][:120]` — a hard 120-character slice with no word-boundary protection, no ellipsis, and no whitespace normalization. LLM-written or copy-pasted brain-dump entries routinely contain trailing spaces, internal newlines, or mid-word breaks at the 120th character, so the resulting title lands as a garbled fragment (e.g. `"edit src/main.py and the thing abou"` or `"fix the\nbug in x"`). The same file also concatenates human-readable descriptions in abort calls like `abort(409, description="Process now was not run: " + "; ".join(reasons) + ' -- send {"force": true} to queue it anyway')` where a long `reasons` list can exceed display widths, but the title truncation is the canonical case the original finding was built to solve.
+
+Solution:
+Extract a small `truncateForLabel(text, limit, opts)` helper (modeled on `buildPlanMetaDescription` but adapted for Python): it first collapses internal whitespace (newlines, tabs, multiple spaces) into single spaces via a regex, then if the result exceeds `limit`, walks backward from `limit` to the last space and slices there, appending `…`. The 120-character constant in `brain_dump.py` becomes a named limit (e.g. `TITLE_CHAR_LIMIT = 120`) pulled from a config or env var so the dashboard display width drives it, not an SEO heuristic. Replace `entry["rawText"][:120]` with `truncateForLabel(entry["rawText"], TITLE_CHAR_LIMIT)`. The abort-description concatenation in the same file can also route through the helper with a wider limit, so multi-reason abort messages don't silently overflow the dashboard error toast.
+
+Benefits:
+Titles in the queue no longer break mid-word, so the Brain Dump tab and downstream task lists render cleanly without truncation artifacts. The whitespace collapse handles LLM-written entries that include stray newlines or indentation. The named limit makes it trivial to retune per-display without hunting for magic numbers, and the shared helper eliminates any future ad-hoc `[:N]` slices that would reintroduce the same problem in other routes.
+
+### AC-23 · Pre-queue source eligibility gate
+Strength: Strong
+Source: builderio-agent-native — "Pre-process gate that fails closed before work is queued"
+Files: src/lib/task-state.js, src/node-claim.js
+
+Problem:
+In `src/node-claim.js`, the `claimNext` function filters tasks by `allowedSources` (via `filterSources(env)`) only when iterating through already-queued tasks to find claimable ones. Tasks are written to `queue/pending` or `queue/adhoc` subdirectories without first validating whether their source is in the allowed list. This means ineligible tasks can be queued, consume disk space, and only get filtered out later during claiming with a `not-eligible-for-node` skip reason. The gate runs too late: after queuing, not before.
+
+Solution:
+Add a pre-queue validation step (adapted from the original finding's `beforeMailIntegrationProcess` pattern) that checks `allowedSources` before a task is written to the queue. This gate should return a handled/not-handled result with a specific reason (e.g., `source-not-allowed`) and enrich the request with the verified identity. Tasks that fail this gate are rejected immediately, before any local-model worker or queue processing is involved. The gate should be placed at the front of the queuing path, not inside `claimNext`.
+
+Benefits:
+Ineligible tasks are rejected immediately with a clear reason, saving disk I/O, queue space, and downstream filtering work. The gate also enriches the request with verified identity, making it easier to debug source-related rejections. This matches the original finding's pattern of failing closed before work proceeds.
+
+### AC-24 · Queue-state restore with position-preserving rollback
+Strength: Strong
+Source: builderio-agent-native — "Optimistic remove with index-preserving rollback"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js, src/task-sources.js
+
+Problem:
+When a task record is moved out of an open queue state (e.g., `queue/review/` to `queue/done/`) during a slow local-model call or a dashboard action, the system currently has no guarantee that a failed action can restore the task to its original position. The abandoned-recheck loop in `src/abandoned-recheck.js` handles the "branch gone, work lost" case with `restoreRecord` and `shared-branch-restore.js`, but that is a git-branch recovery path, not a queue-state rollback path. When `queue/review/` holds a task and the reviewer's apply action fails mid-flight, the task record may already be written to `queue/done/` or `queue/blocked/`, leaving the queue in an inconsistent state where the task is "lost" between states. The `taskIdExistsInQueue` primitive in `.vendor-core/agent-manager/src/task-sources.js` can detect the absence, but there is no mechanism to reinsert the task at its original index or to snapshot the pre-action state for rollback. This causes flicker in the dashboard's Job List and requires manual intervention to recover tasks that should be restored to their previous queue position.
+
+Solution:
+Adapt the optimistic-remove pattern by having the queue-move operation (e.g., `queueAdhocTask` or the dashboard's apply route) snapshot the task's current state and position before the move, then on error reinsert the task at its original index clamped to the current queue length. The snapshot should record `{queueState, index, taskId}` for each affected queue, similar to the `{queryKey, form, index}` shape from the original finding. On error, the rollback logic checks if the task is already present in the target state (a background refetch may have landed between mutate and error), and if not, reinserts it at the original index. The `restoreRecord` function in `src/abandoned-recheck.js` already handles the "restore to approved/" pattern for shared-branch cases; this can be generalized to queue-state restoration by treating the queue state as the "branch" to restore. The test in `src/abandoned-recheck.test.js` for `HUB0018-01` (restoring a stacked task to `queue/approved/`) demonstrates the rollback shape with a deferred promise; this test pattern should be extended to cover queue-state rollback with a similar assertion that the task is back in its original queue state after a failed action.
+
+Benefits:
+The queue no longer flickers during slow local-model calls or dashboard actions, and failed actions automatically restore tasks to their original position without manual intervention. This eliminates the "lost task" state where a task is neither in an open queue nor properly completed, reducing the need for operator recovery. The index-preserving rollback ensures that task ordering is maintained across failures, which is critical for priority-based scheduling in the queue. The pattern is testable with the same deferred-promise shape used in `src/abandoned-recheck.test.js`, making it easy to verify rollback behavior without spinning up a full pipeline.
