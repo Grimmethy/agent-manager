@@ -693,3 +693,17 @@ Remove the `SKELETON_SWEEP_MS` definition from line 8 of `python/dashboard/stati
 
 Benefits:
 Eliminates dead code from the module surface, removes the false implication that the CSS animation duration is synchronized with a JS constant, and prevents future developers from being misled into thinking changes to `SKELETON_SWEEP_MS` would affect the UI animation. The module becomes easier to reason about since every remaining export has a documented consumer.
+
+### AC-46 · Remove `releaseLeasesWhenLimited` from src/cloud-plan-limit.js
+Strength: Strong
+Files: src/cloud-plan-limit.js
+Symbol: releaseLeasesWhenLimited
+
+Problem:
+The function `releaseLeasesWhenLimited` (defined at line 88, exported at line 135) has zero call sites anywhere in the codebase. A grep for the symbol returned no matches, meaning no file imports it and no file calls it directly. The four files that load this module — `scripts/agent-manager-common.sh`, `scripts/local-worker.sh`, `src/cloud-plan-limit.test.js`, and `src/draft-quota.js` — all use other exports (`isPlanLimited`, `cliIsLimited`, or the module itself for health-checking). The function was clearly written to run after `isPlanLimited` returns `{limited: true}`, but that wiring was never completed. It is a complete, well-documented utility that sits unused.
+
+Solution:
+Remove the function body (lines 88–123, including the JSDoc comment block starting at line 74), remove it from the `module.exports` object on line 135, and verify that `src/draft-quota.js` and the shell scripts still work with only the remaining exports (`isPlanLimited`, `cliIsLimited`, `DEFAULT_TIMEOUT_MS`). No other files need changes.
+
+Benefits:
+Eliminates a complex, misleading utility that no execution path ever reaches. Future readers will no longer wonder why `releaseLeasesWhenLimited` exists or whether they should wire it in. Reduces the public surface of the module and removes a potential source of confusion if someone later tries to call it without realizing it was never integrated.
