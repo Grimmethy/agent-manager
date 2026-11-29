@@ -53,6 +53,68 @@ def _detect_main_branch(repo_root):
 _CONFLICT_LINE_RE = re.compile(r"^CONFLICT \([^)]+\):.*\bin (.+)$", re.MULTILINE)
 
 
+def _cleanup_worktree(repo, tmp):
+    """Remove a throwaway worktree at ``tmp``. Never raises.
+
+    Runs ``git worktree remove --force --force <tmp>``, then rmtree. Only when the
+    directory is gone AND an entry for it still exists under the git common dir's
+    ``worktrees`` folder does it delete that entry's ``locked`` file and run
+    ``git worktree prune``. An entry whose directory still exists is never touched.
+    """
+    import shutil
+
+    try:
+        try:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", "--force", str(tmp)],
+                cwd=str(repo), capture_output=True, text=True, timeout=15,
+            )
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+        if os.path.exists(tmp):
+            return
+        common = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(repo), capture_output=True, text=True, timeout=15,
+        )
+        if common.returncode != 0 or not common.stdout.strip():
+            return
+        common_dir = os.path.join(str(repo), common.stdout.strip())
+        wt_root = os.path.join(common_dir, "worktrees")
+        if not os.path.isdir(wt_root):
+            return
+        targets = {os.path.abspath(str(tmp)), os.path.realpath(str(tmp))}
+        found = False
+        for name in os.listdir(wt_root):
+            entry = os.path.join(wt_root, name)
+            try:
+                with open(os.path.join(entry, "gitdir"), encoding="utf-8") as fh:
+                    recorded = fh.read().strip()
+            except OSError:
+                continue
+            wt_dir = os.path.dirname(recorded)
+            if os.path.abspath(wt_dir) not in targets and os.path.realpath(wt_dir) not in targets:
+                continue
+            if os.path.exists(wt_dir):
+                continue
+            try:
+                os.remove(os.path.join(entry, "locked"))
+            except OSError:
+                pass
+            found = True
+        if found:
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(repo), capture_output=True, text=True, timeout=15,
+            )
+    except Exception:
+        logger.debug("worktree cleanup failed for %s", tmp, exc_info=True)
+
+
 def _check_merge_conflict(repo_root, main_branch, branch):
     """Throwaway-worktree conflict preview: create a detached worktree on top of
     ``origin/<branch>``, run ``git merge --no-commit --no-ff origin/<main_branch>`` in
@@ -137,17 +199,7 @@ def _check_merge_conflict(repo_root, main_branch, branch):
         # Always clean up: even if the merge timed out or worktree add failed partway,
         # the directory (if created) must be removed so we don't leak on the host repo.
         if worktree_path:
-            try:
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", "--quiet", worktree_path],
-                    cwd=str(repo_root), capture_output=True, text=True, timeout=15,
-                )
-            except (subprocess.SubprocessError, OSError):
-                pass
-            try:
-                shutil.rmtree(worktree_path, ignore_errors=True)
-            except OSError:
-                pass
+            _cleanup_worktree(repo_root, worktree_path)
 
 
 def _check_sibling_conflict(repo_root, branch_a, branch_b):
