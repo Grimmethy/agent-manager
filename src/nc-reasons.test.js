@@ -31,8 +31,9 @@ test('the predicates: an exhaustion label is a design-decision reason, design-de
 
 test('the dashboard copies of the list equal DESIGN_DECISION_REASONS', () => {
   const listIn = (rel, re) => { const m = re.exec(read(rel)); assert.ok(m, `no list found in ${rel}`); return [...m[1].matchAll(/['"]([a-z-]+)['"]/g)].map((x) => x[1]); };
-  assert.deepEqual(listIn('python/dashboard/static/js/queue-tab.js', /var NC_DESIGN_DECISION_REASONS = \[([^\]]*)\];/), [...DESIGN_DECISION_REASONS]);
-  assert.deepEqual(listIn('python/dashboard/routes/task_anywhere_1_more.py', /NC_DESIGN_DECISION_REASONS = \(([^)]*)\)/), [...DESIGN_DECISION_REASONS]);
+  assert.match(read('python/dashboard/static/js/queue-tab.js'), /var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;/, 'queue-tab.js aliases the shared global');
+  assert.deepEqual(JSON.parse(read('src/nc-reasons.json')), [...DESIGN_DECISION_REASONS]);
+  assert.match(read('python/dashboard/routes/task_anywhere_1_more.py'), /NC_DESIGN_DECISION_REASONS = tuple\(json\.load\(_f\)\)/, 'the Python route loads the JSON export');
 });
 
 test('no reader compares the reason with the literal any more; each asks the shared list', () => {
@@ -43,7 +44,7 @@ test('no reader compares the reason with the literal any more; each asks the sha
     assert.equal(literal.test(code(rel)), false, `${rel} still compares with the literal`);
     assert.match(code(rel), /isDesignDecisionReason\(/, `${rel} does not ask the shared list`);
   }
-  for (const [rel, name] of [['python/dashboard/static/js/task-detail-modal.js', 'NC_DESIGN_DECISION_REASONS.includes('], ['python/dashboard/static/js/queue-tab.js', 'NC_DESIGN_DECISION_REASONS.includes('], ['python/dashboard/routes/task_anywhere_1_more.py', 'in NC_DESIGN_DECISION_REASONS']]) {
+  for (const [rel, name] of [['python/dashboard/static/js/task-detail-modal.js', 'NC_DESIGN_DECISION_REASONS.includes('], ['python/dashboard/static/js/queue-tab.js', 'QUEUE_TAB_DESIGN_DECISION_REASONS.includes('], ['python/dashboard/routes/task_anywhere_1_more.py', 'in NC_DESIGN_DECISION_REASONS']]) {
     assert.equal(literal.test(code(rel)), false, `${rel} still compares with the literal`);
     assert.ok(code(rel).includes(name), `${rel} does not use its list`);
   }
