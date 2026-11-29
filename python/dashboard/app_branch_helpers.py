@@ -2,9 +2,30 @@
 
 Moved verbatim out of app.py (2026-10-01 breakdown). app.py re-exports every name below, so `from app import X` and `app.X` keep working."""
 
+import logging
 import os
 import re
 import subprocess
+
+logger = logging.getLogger(__name__)
+
+
+def _worktree_add_timeout():
+    """Return the configured timeout (in seconds) for ``git worktree add``.
+
+    Reads ``AGENT_MANAGER_WORKTREE_ADD_TIMEOUT`` at call time. Returns 30 when the
+    value is unset, non-numeric, non-finite, or <= 0.
+    """
+    raw = os.environ.get("AGENT_MANAGER_WORKTREE_ADD_TIMEOUT")
+    if not raw:
+        return 30
+    try:
+        value = int(raw)
+    except (ValueError, TypeError):
+        return 30
+    if value <= 0:
+        return 30
+    return value
 
 
 def _detect_main_branch(repo_root):
@@ -30,6 +51,68 @@ def _detect_main_branch(repo_root):
 # etc.) -- only the trailing file path after 'in ' is what callers need, so match loosely
 # on that structural shape rather than hardcoding one conflict-type's exact wording.
 _CONFLICT_LINE_RE = re.compile(r"^CONFLICT \([^)]+\):.*\bin (.+)$", re.MULTILINE)
+
+
+def _cleanup_worktree(repo, tmp):
+    """Remove a throwaway worktree at ``tmp``. Never raises.
+
+    Runs ``git worktree remove --force --force <tmp>``, then rmtree. Only when the
+    directory is gone AND an entry for it still exists under the git common dir's
+    ``worktrees`` folder does it delete that entry's ``locked`` file and run
+    ``git worktree prune``. An entry whose directory still exists is never touched.
+    """
+    import shutil
+
+    try:
+        try:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", "--force", str(tmp)],
+                cwd=str(repo), capture_output=True, text=True, timeout=15,
+            )
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+        if os.path.exists(tmp):
+            return
+        common = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(repo), capture_output=True, text=True, timeout=15,
+        )
+        if common.returncode != 0 or not common.stdout.strip():
+            return
+        common_dir = os.path.join(str(repo), common.stdout.strip())
+        wt_root = os.path.join(common_dir, "worktrees")
+        if not os.path.isdir(wt_root):
+            return
+        targets = {os.path.abspath(str(tmp)), os.path.realpath(str(tmp))}
+        found = False
+        for name in os.listdir(wt_root):
+            entry = os.path.join(wt_root, name)
+            try:
+                with open(os.path.join(entry, "gitdir"), encoding="utf-8") as fh:
+                    recorded = fh.read().strip()
+            except OSError:
+                continue
+            wt_dir = os.path.dirname(recorded)
+            if os.path.abspath(wt_dir) not in targets and os.path.realpath(wt_dir) not in targets:
+                continue
+            if os.path.exists(wt_dir):
+                continue
+            try:
+                os.remove(os.path.join(entry, "locked"))
+            except OSError:
+                pass
+            found = True
+        if found:
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(repo), capture_output=True, text=True, timeout=15,
+            )
+    except Exception:
+        logger.debug("worktree cleanup failed for %s", tmp, exc_info=True)
 
 
 def _check_merge_conflict(repo_root, main_branch, branch):
@@ -69,13 +152,21 @@ def _check_merge_conflict(repo_root, main_branch, branch):
     worktree_path = None
     try:
         worktree_path = tempfile.mkdtemp(prefix="hub-merge-conflict-")
+        add_timeout = _worktree_add_timeout()
         # Create a detached worktree on origin/<branch>; --detach means the working
         # tree points at HEAD of that ref without creating a local branch -- nothing
         # to track, nothing to leave behind beyond the directory itself.
-        add = subprocess.run(
-            ["git", "worktree", "add", "--detach", "--quiet", worktree_path, f"origin/{branch}"],
-            cwd=str(repo_root), capture_output=True, text=True, timeout=30,
-        )
+        try:
+            add = subprocess.run(
+                ["git", "worktree", "add", "--detach", "--quiet", worktree_path, f"origin/{branch}"],
+                cwd=str(repo_root), capture_output=True, text=True, timeout=add_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "git worktree add timed out for branch %s after %d seconds",
+                branch, add_timeout,
+            )
+            return {"willConflict": None, "conflictFiles": [], "checked": False}
         if add.returncode != 0:
             return {"willConflict": None, "conflictFiles": [], "checked": False}
 
@@ -108,17 +199,7 @@ def _check_merge_conflict(repo_root, main_branch, branch):
         # Always clean up: even if the merge timed out or worktree add failed partway,
         # the directory (if created) must be removed so we don't leak on the host repo.
         if worktree_path:
-            try:
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", "--quiet", worktree_path],
-                    cwd=str(repo_root), capture_output=True, text=True, timeout=15,
-                )
-            except (subprocess.SubprocessError, OSError):
-                pass
-            try:
-                shutil.rmtree(worktree_path, ignore_errors=True)
-            except OSError:
-                pass
+            _cleanup_worktree(repo_root, worktree_path)
 
 
 def _check_sibling_conflict(repo_root, branch_a, branch_b):
@@ -164,6 +245,20 @@ def _check_sibling_conflict(repo_root, branch_a, branch_b):
     return {"willConflict": None, "conflictFiles": [], "checked": False}
 
 
+def _branch_changed_files(repo_root, main_branch, branch):
+    """Set of files a branch changed relative to its merge-base with main, or None if git fails."""
+    try:
+        r = subprocess.run(
+            ["git", "diff", "--name-only", f"origin/{main_branch}...origin/{branch}"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if r.returncode != 0:
+        return None
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
 def _annotate_hub_sibling_conflicts(repo_root, branches):
     """Mutates `branches` in place, adding `hubSiblingConflicts: [branch, ...]` to any
     branch whose coordinator hub has another still-unmerged sibling it would conflict
@@ -187,11 +282,41 @@ def _annotate_hub_sibling_conflicts(repo_root, branches):
     for siblings in by_hub.values():
         if len(siblings) < 2:
             continue
+        hub0 = siblings[0].get("hub") or {}
+        piece_branches = hub0.get("pieceBranches")
+        # Separate-branch hub (FF-3): only siblings a piece depends on, or whose changed files
+        # overlap its own, can hold it. A hub without pieceBranches keeps the check-every-pair behaviour.
+        separate = isinstance(piece_branches, dict) and len(piece_branches) > 1
+        branch_to_piece = {br: pid for pid, br in piece_branches.items()} if separate else {}
+        deps_by_piece = {}
+        files_by_branch = {}
+        if separate:
+            for st in hub0.get("subTasks") or []:
+                if isinstance(st, dict) and st.get("id"):
+                    deps_by_piece[st["id"]] = set(st.get("dependsOn") or [])
+            for s in siblings:
+                files_by_branch[s["branch"]] = _branch_changed_files(
+                    repo_root, s.get("mainBranch") or "main", s["branch"])
         for i, b in enumerate(siblings):
             conflicts_with = []
+            my_piece = branch_to_piece.get(b["branch"])
+            my_deps = deps_by_piece.get(my_piece, set())
             for j, other in enumerate(siblings):
                 if i == j:
                     continue
+                if separate:
+                    other_piece = branch_to_piece.get(other["branch"])
+                    if other_piece is not None and other_piece in my_deps:
+                        # Held behind its still-unmerged prerequisite.
+                        conflicts_with.append(other["branch"])
+                        continue
+                    reverse_dep = my_piece is not None and my_piece in deps_by_piece.get(other_piece, set())
+                    fa = files_by_branch.get(b["branch"])
+                    fb = files_by_branch.get(other["branch"])
+                    # Unknown changed files (git failure) -> fall back to checking the pair.
+                    overlap = fa is None or fb is None or bool(fa & fb)
+                    if not (reverse_dep or overlap):
+                        continue
                 try:
                     sib = _check_sibling_conflict(repo_root, b["branch"], other["branch"])
                 except (subprocess.SubprocessError, OSError):
@@ -208,6 +333,17 @@ _CANDIDATE_METADATA_LINE_RE = re.compile(r"^(?:###.*|Strength:.*|Files?:.*|Sourc
 
 
 _DESCRIPTION_MAX_CHARS = 600
+
+
+def _prompt_context_body(value):
+    """The candidate write-up text carried in a task's promptContext. A dict yields its
+    'body' value (None when absent; callers apply their own `or ""`), a str is taken as
+    the body itself, and anything else yields an empty string."""
+    if isinstance(value, dict):
+        return value.get("body")
+    if isinstance(value, str):
+        return value
+    return ""
 
 
 def _describe_change(data: dict) -> str | None:
@@ -274,8 +410,7 @@ def _describe_change(data: dict) -> str | None:
         if after:
             return after[:_DESCRIPTION_MAX_CHARS]
 
-    prompt_context = data.get("promptContext") or {}
-    body = (prompt_context.get("body") or "").strip()
+    body = (_prompt_context_body(data.get("promptContext")) or "").strip()
     if body:
         cleaned = strip_candidate_metadata(body)
         if cleaned:
@@ -404,12 +539,30 @@ def _summarize_hub(data, state):
     built_n = sum(1 for p in phases if p in ("merged", "built"))
     gate = data.get("integrationGate") or {}
     all_children_built = len(subs) > 0 and built_n == len(subs)
-    gate_clear = gate.get("status") in (None, "passed", "skipped")
+    gate_clear = not gate or gate.get("status") in ("passed", "skipped")
     # An ABANDONED piece counts as finished for hub auto-completion (coordinator-sweep.js, on purpose), but it is not code that shipped: a hub whose wiring
     # piece was abandoned is not ready to merge (pf-admin-ui HUB0001 read ready with piece 3/3 abandoned, so its sheet was never rendered). The hub record's
     # `abandonedPiecesWaived: true` is the owner's explicit "merge it anyway".
     abandoned = [st.get("id") for st in subs if st.get("status") == "abandoned"]
     abandon_clear = not abandoned or data.get("abandonedPiecesWaived") is True
+
+    # Per-piece readiness (FF-4): a piece is ready when it is built, its own gate is clear, it is not abandoned (unless waived) and every
+    # dependsOn sibling has merged. A dependsOn id that is not a sibling counts as unmerged (safe default).
+    phase_by_id = {st.get("id"): ph for st, ph in zip(subs, phases)}
+
+    def _piece_ready(st, phase):
+        if phase != "built" or not gate_clear:
+            return False
+        if st.get("status") == "abandoned" and data.get("abandonedPiecesWaived") is not True:
+            return False
+        return all(phase_by_id.get(d) == "merged" for d in (st.get("dependsOn") or []))
+
+    # Per-piece verdicts for the hub card (HUB0986-02). Imported lazily to
+    # avoid a top-level dependency on hub_card (which depends on branch_verdicts).
+    from hub_card import build_hub_card
+
+    piece_verdicts = build_hub_card(data)
+
     return {
         "id": data.get("id"),
         "title": data.get("title"),
@@ -421,7 +574,8 @@ def _summarize_hub(data, state):
         # done = merged/closed; built = done + finished-but-awaiting-merge (see coordinator-sweep.js childPhase)
         "progress": {"done": done_n, "built": built_n, "total": len(subs)},
         "subTasks": [
-            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase}
+            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase,
+             "dependsOn": list(st.get("dependsOn") or []), "readyToMerge": _piece_ready(st, phase)}
             for st, phase in zip(subs, phases)
         ],
         "integrationGate": {"status": gate.get("status"), "checks": gate.get("checks")},
@@ -430,6 +584,8 @@ def _summarize_hub(data, state):
         # integration gate has passed or was skipped. A hub already in done/ shipped.
         "readyToMerge": bool(state == "done" or (all_children_built and gate_clear and abandon_clear)),
         "abandonedPieces": abandoned,
+        "pieceVerdicts": piece_verdicts,
+        "pieceBranches": dict(data["pieceBranches"]) if isinstance(data.get("pieceBranches"), dict) else {},
     }
 
 

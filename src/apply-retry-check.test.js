@@ -123,7 +123,7 @@ test('isDivergedHistoryFailure recognizes the exact resetToMain/prepareStackedBr
   assert.equal(isDivergedHistoryFailure({ blockedStage: 'review', blockedReason: DIVERGED_REASON }), false, 'must still be a real apply failure, not just matching text on any stage');
 });
 
-test('applyRetryCheck escalates a diverged-history apply failure straight to needs-clarification, never blind-retrying it', () => {
+test('applyRetryCheck keeps a diverged-history apply failure in blocked/ with diverged-state metadata, never blind-retrying it', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', { blockedReason: DIVERGED_REASON, applyRetryCount: 0 });
   const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
@@ -131,41 +131,51 @@ test('applyRetryCheck escalates a diverged-history apply failure straight to nee
 
   const summary = applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
 
-  assert.equal(summary.exhausted, 1);
+  assert.equal(summary.held, 1);
   assert.equal(summary.requeued, 0);
-  assert.ok(!fs.existsSync(path.join(blockedDir, 'task-1.json')), 'must not sit in blocked/ burning retries');
-  assert.ok(fs.existsSync(path.join(needsClarificationDir, 'task-1.json')));
-  const escalated = JSON.parse(fs.readFileSync(path.join(needsClarificationDir, 'task-1.json'), 'utf8'));
-  assert.equal(escalated.needsClarification.reason, 'git-state-diverged');
-  assert.equal(escalated.applyRetryCount, 0, 'never spent a retry -- this was never eligible for a blind redraft in the first place');
-  assert.ok(escalated.history.some((h) => h.stage === 'needs-clarification' && /diverged git history/.test(h.detail || '')));
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'must stay in blocked/ with metadata');
+  assert.ok(!fs.existsSync(path.join(needsClarificationDir, 'task-1.json')), 'must not go to needs-clarification');
+  const kept = JSON.parse(fs.readFileSync(path.join(blockedDir, 'task-1.json'), 'utf8'));
+  assert.equal(kept.applyRetryCount, 0, 'never spent a retry -- this was never eligible for a blind redraft in the first place');
+  assert.ok(kept.divergedMainError, 'must carry the diverged-state metadata');
+  assert.equal(kept.divergedMainError.reason, DIVERGED_REASON, 'reason must be the original blockedReason');
+  assert.ok(Array.isArray(kept.divergedMainError.localOnly), 'localOnly must be an array');
+  assert.ok(Array.isArray(kept.divergedMainError.remoteOnly), 'remoteOnly must be an array');
+  assert.ok(kept.history.some((h) => h.stage === 'blocked' && /diverged main detected/.test(h.detail || '')), 'history event must be blocked, not needs-clarification');
 });
 
-test('applyRetryCheck does NOT escalate a diverged-history failure a second time once already escalated', () => {
+test('applyRetryCheck keeps a diverged-history failure in blocked/ even if already escalated once', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', {
     blockedReason: DIVERGED_REASON,
     applyRetryCount: 0,
-    history: [{ stage: 'needs-clarification', detail: 'escalated immediately -- diverged git history, a blind retry cannot differ' }],
+    history: [{ stage: 'blocked', detail: 'diverged main detected -- keeping in blocked with diverged-state metadata, not needs-clarification' }],
   });
   const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
   fs.mkdirSync(needsClarificationDir, { recursive: true });
 
   const summary = applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
 
-  // Falls through to the ordinary retry-cap path instead (still bounded, no infinite loop).
-  assert.equal(summary.requeued, 1);
-  assert.ok(fs.existsSync(path.join(pendingDir, 'task-1.json')));
+  // Stays in blocked/ (held), never moves to needs-clarification or pending/.
+  assert.equal(summary.held, 1);
+  assert.equal(summary.requeued, 0);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'must stay in blocked/');
+  assert.ok(!fs.existsSync(path.join(needsClarificationDir, 'task-1.json')), 'must not go to needs-clarification');
+  assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')), 'must not go to pending/');
 });
 
-test('applyRetryCheck falls back to the ordinary bounded retry when no needsClarificationDir is given (back-compat)', () => {
+test('applyRetryCheck keeps a diverged-history failure in blocked/ even without needsClarificationDir (back-compat)', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', { blockedReason: DIVERGED_REASON, applyRetryCount: 0 });
 
   const summary = applyRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
 
-  assert.equal(summary.requeued, 1);
-  assert.ok(fs.existsSync(path.join(pendingDir, 'task-1.json')));
+  // Stays in blocked/ (held) with metadata -- never requeued, never goes to pending/.
+  assert.equal(summary.held, 1);
+  assert.equal(summary.requeued, 0);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'must stay in blocked/');
+  const kept = JSON.parse(fs.readFileSync(path.join(blockedDir, 'task-1.json'), 'utf8'));
+  assert.ok(kept.divergedMainError, 'must carry the diverged-state metadata');
 });
 
 // --- apply-stage "find string not found" on a candidate whose own site is already fixed -----
@@ -251,7 +261,7 @@ test('applyRetryCheck escalates an apply failure that exhausted its retries to n
   assert.equal(summary.exhausted, 1);
   assert.ok(!fs.existsSync(path.join(blockedDir, 'stuck.json')), 'no longer parked in blocked/');
   const t = JSON.parse(fs.readFileSync(path.join(needsClarificationDir, 'stuck.json'), 'utf8'));
-  assert.equal(t.needsClarification.reason, 'design-decision');
+  assert.equal(t.needsClarification.reason, 'apply-failed');
   assert.match(String(t.needsClarification.openQuestions), /find string not found/);
   assert.ok(t.history.some((h) => h.stage === 'exhausted'));
   assert.ok(t.history.some((h) => h.stage === 'needs-clarification'));
@@ -404,4 +414,56 @@ test('applyRetryCheck: the find feedback is not appended twice for the same fail
   applyRetryCheck({ blockedDir, pendingDir, repoRoot, recordModelOutcome: () => {}, decideResolved: () => false });
   const second = JSON.parse(fs.readFileSync(path.join(pendingDir, 'dup.json'), 'utf8'));
   assert.equal(second.priorRejectionFeedback.length, 1);
+});
+
+// Approved-record apply handling (network release, redraft field clearing).
+const APPROVED_VOTES = [{ vote: 'approve' }, { vote: 'approve' }];
+
+test('approved record blocked on a network error returns to approved/ with its draft intact', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  const approvedDir = path.join(root, 'queue', 'approved');
+  writeBlockedTask(blockedDir, 'net-1', {
+    blockedReason: 'git fetch failed: Could not resolve host: github.com',
+    localVerdict: 'approved', localVotes: APPROVED_VOTES, rawDiff: 'DIFF-A', applyRetryCount: 0,
+  });
+  const summary = applyRetryCheck({ blockedDir, pendingDir, approvedDir, recordModelOutcome: () => {} });
+  assert.equal(summary.requeued, 0);
+  assert.equal(summary.released, 1);
+  assert.equal(fs.existsSync(path.join(pendingDir, 'net-1.json')), false, 'must not be redrafted');
+  const out = JSON.parse(fs.readFileSync(path.join(approvedDir, 'net-1.json'), 'utf8'));
+  assert.equal(out.rawDiff, 'DIFF-A');
+  assert.deepEqual(out.localVotes, APPROVED_VOTES);
+  assert.equal(out.applyRetryCount, 0, 'redraft budget untouched');
+  assert.ok(out.history.some((h) => /^apply retried after /.test(h.detail || '')));
+});
+
+test('approved record blocked on a content failure is requeued and its draft fields are cleared', () => {
+  const { blockedDir, pendingDir } = setupDirs();
+  writeBlockedTask(blockedDir, 'conf-1', {
+    blockedReason: 'git apply failed: patch does not apply',
+    localVerdict: 'approved', localVotes: APPROVED_VOTES, rawDiff: 'DIFF-B',
+    acceptanceResults: [{ ok: true }], applyRetryCount: 0,
+  });
+  const summary = applyRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
+  assert.equal(summary.requeued, 1);
+  const out = JSON.parse(fs.readFileSync(path.join(pendingDir, 'conf-1.json'), 'utf8'));
+  assert.equal(out.rawDiff, undefined);
+  assert.equal(out.localVotes, undefined);
+  assert.equal(out.acceptanceResults, undefined);
+  assert.equal(out.planResponse, undefined);
+  assert.equal(out.implementResponse, undefined);
+});
+
+test('approved record at applyNetworkReleases cap with a network error is held, not released again', () => {
+  const { root, blockedDir, pendingDir } = setupDirs();
+  const approvedDir = path.join(root, 'queue', 'approved');
+  writeBlockedTask(blockedDir, 'net-cap', {
+    blockedReason: 'git fetch failed: Could not resolve host: github.com',
+    localVerdict: 'approved', localVotes: APPROVED_VOTES, rawDiff: 'DIFF-C',
+    applyRetryCount: 0, applyNetworkReleases: 4,
+  });
+  const summary = applyRetryCheck({ blockedDir, pendingDir, approvedDir, recordModelOutcome: () => {} });
+  assert.equal(summary.released, 0);
+  assert.equal(summary.held, 1);
+  assert.ok(fs.existsSync(path.join(blockedDir, 'net-cap.json')));
 });

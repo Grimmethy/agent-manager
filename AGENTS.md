@@ -22,6 +22,10 @@ an existing sweep). Hand-editing `queue/` or committing a fix straight to a stuc
 branch is the exception that needs a stated reason, not the default move. If no mechanism
 fits, the deliverable is a proposal for one — surface it, don't paper over it.
 
+## Filing friction tasks: premium at filing
+
+Friction tasks that block work are filed premium at filing, by the filing agent, without being asked. Blocking = a stage cannot complete (claim, lease, dependsOn, draft, review, apply, merge), a UI step cannot be done, or a task waits on the fix. Cosmetic/product-feedback friction stays non-premium and the report says which. A hub's premium does not reach its pieces yet (premium route per unfinished piece). Report lists each friction task with premium yes/no and a reason.
+
 ## Second principle: build for after-the-fact audit, not just correctness
 
 Grimmethy has said this directly, more than once: *"you know how much I love being able
@@ -345,6 +349,19 @@ self-contained, tested unit of work as a race against the next `resetToMain()` -
   loss from the notice alone; `grep` for a string unique to your edit (a comment, a new
   function name) to check before spending time on recovery that isn't needed. If it comes
   back empty, *then* treat it as a real wipe and check `git stash list`.
+
+## Local model and GPU: never call Ollama directly; go through the arbiter
+
+- A session or agent never calls Ollama (`localhost:11434`, `/api/chat`, `/api/generate`) directly, not even to "just test". A direct call bypasses the arbiter and overlaps pipeline calls on the one shared model. On 2026-11-25 a session's hand-run grill rounds held `ornith:35b` for up to ~7.7 minutes beside live pipeline calls.
+- Sanctioned paths:
+  - Queue a pipeline task. It runs in the `draft` class through `src/local-client.js` and the arbiter.
+  - For interactive work, use the chat plugin's local provider (the `interactive` class through the arbiter).
+  - For Forge, ComfyUI or ollama-vision jobs, use the GPU broker (`agent-manager-gpu-broker`, `127.0.0.1:7449`): `POST /api/gpu/acquire`, `/api/gpu/heartbeat`, `/api/gpu/release`.
+- If none of these fits, ask the owner before touching the model.
+- Hand-run only with the owner's explicit approval. Then set `"think": false` and set `num_ctx` equal to the loaded context (`PINNED_NUM_CTX` in `src/gpu-capacity.js`, 49152). Report what was run and for how long.
+- See [`src/gpu-arbiter.js`](src/gpu-arbiter.js) (the single owner of local-model access: priority classes interactive > review > draft > audit, ticket files, `cancelBelow`, `status`). See also the [GPU broker README](../agent-manager-gpu-broker/README.md) in the `agent-manager-gpu-broker` repo.
+
+Trim or update this section when direct Ollama access is blocked by the proxy, if that is built.
 
 ## queue/ is live pipeline state, not a source tree -- never hand-edit it
 

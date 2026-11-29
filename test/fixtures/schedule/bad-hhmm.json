@@ -1,0 +1,3 @@
+[
+  {"id":"a","cadence":{"at":{"time":"24:00"}},"job":{"queue-task":{"pipeline":"audit"}}}
+]

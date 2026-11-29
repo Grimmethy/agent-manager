@@ -1,0 +1,4 @@
+[
+  {"id":"a","cadence":{"at":{"time":"00:00"}},"job":{"queue-task":{"pipeline":"audit"}}},
+  {"id":"b","cadence":{"every":{"interval":"P1D"}},"job":{"run-command":{"command":"/bin/backup"}}}
+]

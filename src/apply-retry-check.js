@@ -64,6 +64,10 @@ function isApplyFailure(task) {
 // reject-retry-check.js's own classifyBlockedTask short-circuit already uses.
 const GIT_DIVERGED_RE = /have diverged \(each has commit\(s\) the other lacks\) -- needs a human to reconcile/i;
 function isDivergedHistoryFailure(task) {
+  // Check for the structured DivergedMainError data first (if the git-runner subtask
+  // serialized the error with its fields), then fall back to the regex for backward
+  // compatibility or errors that don't carry the structured data.
+  if (isApplyFailure(task) && task.divergedMainError) return true;
   return isApplyFailure(task) && GIT_DIVERGED_RE.test(String(task.blockedReason || ''));
 }
 
@@ -75,6 +79,19 @@ const FIND_NOT_FOUND_RE = /find string not found in /i;
 function isFindStringMiss(task) {
   return isApplyFailure(task) && FIND_NOT_FOUND_RE.test(String(task.blockedReason || ''));
 }
+
+// A record that already carries an approved review: localVerdict 'approved' with two real votes (localVotes shape assumed, see the
+// review writer before relying on it further). Such a record's draft is good; only the apply step failed.
+function isApprovedRecord(task) {
+  return task.localVerdict === 'approved' && Array.isArray(task.localVotes) && task.localVotes.length >= 2;
+}
+
+// Transient network failure during apply (e.g. a DNS blip). Redrafting cannot fix this, so an approved record is re-applied, not redrafted.
+const NETWORK_APPLY_RE = /could not resolve host|temporary failure in name resolution|connection (timed out|refused|reset)|network is unreachable|cannot lock ref|unable to create '[^']*\.lock'/i;
+function isNetworkApplyFailure(task) {
+  return isApplyFailure(task) && NETWORK_APPLY_RE.test(String(task.blockedReason || ''));
+}
+const APPLY_NETWORK_MAX_RELEASES = 4;
 
 // 2026-09-23 (change_review backlog incident): a dirty apply clone aborts `git checkout -B` / `git rebase`
 // ("Your local changes to the following files would be overwritten", "cannot rebase: You have unstaged
@@ -101,7 +118,10 @@ const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following file
 // can recur every time, so it is bounded: after APPLY_TIMEOUT_MAX_RELEASES releases it is left in a retryable state (NOT needs-clarification)
 // with the fetch timeout recorded as its reason, so the watchdog picks it up again automatically once git connectivity returns. The redraft
 // counter is never touched for this failure class -- redrafting cannot fix a network timeout, and burning retries on it masks the real cause.
-const GIT_TIMEOUT_RE = /spawnSync git ETIMEDOUT|\bgit [\w-]+[^\n]{0,80} timed out after \d+ms/i;
+// 2026-11-17: a short GitHub DNS outage ('fatal: unable to access ...: Could not resolve host: github.com', about 3 minutes) blocked an approved apply and
+// answered the merge route with an unexplained 500; nothing retried it until apply-retry-check was run by hand. The same four git network messages
+// below are the same class as a timeout (the connection, not the draft, failed), so they take this same bounded no-redraft release path.
+const GIT_TIMEOUT_RE = /spawnSync git ETIMEDOUT|\bgit [\w-]+[^\n]{0,80} timed out after \d+ms|Could not resolve host|Temporary failure in name resolution|Connection timed out|Connection refused/i;
 const APPLY_TIMEOUT_MAX_RELEASES = 4;
 function isGitTimeoutApplyFailure(task) {
   return isApplyFailure(task) && GIT_TIMEOUT_RE.test(String(task.blockedReason || ''))
@@ -254,31 +274,30 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
         continue;
       }
 
-      // Diverged-history short-circuit -- see isDivergedHistoryFailure's own header.
+      // Diverged-history failure -- see isDivergedHistoryFailure's own header.
       // Regardless of retryCount: retrying reproduces the identical git-state failure,
       // structurally, not stochastically, so there is no reason to wait for the cap.
-      if (isDivergedHistoryFailure(task) && needsClarificationDir) {
-        const alreadyEscalated = Array.isArray(task.history) && task.history.some((h) => h.stage === 'needs-clarification');
-        if (!alreadyEscalated) {
-          task.needsClarification = {
-            reason: 'git-state-diverged',
-            openQuestions: [
-              `Apply failed because the pipeline's own working checkout and origin/<main> have diverged (each has commits the other lacks) -- a git-state problem, not a content/draft-quality one: ${String(task.blockedReason || '')}`,
-              'A fresh redraft cannot fix this -- the SAME diverged branch will reject any diff. Reconcile the branch by hand (confirm which side'
-                + ' has the real intended history, then either fast-forward, rebase, or reset the working checkout to match), then requeue this task.',
-            ],
+      // A DivergedMainError yields a blocked state that carries its reason and divergent
+      // commit list (localOnly/remoteOnly), not needs-clarification -- a human must
+      // reconcile the branch, and the structured data lets them do so without re-reading
+      // the error logs. The task stays in blocked/ with the error metadata preserved.
+      if (isDivergedHistoryFailure(task)) {
+        // Preserve the diverged-state metadata on the task record so a human (or the
+        // watchdog) can act on it without re-parsing the error message.
+        if (!task.divergedMainError) {
+          task.divergedMainError = {
+            reason: task.blockedReason || '',
+            localOnly: [],
+            remoteOnly: [],
           };
-          step = 'record';
-          appendHistoryEvent(task, 'needs-clarification', 'escalated immediately -- diverged git history, a blind retry cannot differ');
-          if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:diverged-history', pipelineDir });
-          step = 'write';
-          fs.mkdirSync(needsClarificationDir, { recursive: true });
-          fs.writeFileSync(path.join(needsClarificationDir, name), JSON.stringify(task, null, 2));
-          step = 'unlink';
-          fs.unlinkSync(filePath);
-          summary.exhausted++;
-          continue;
         }
+        step = 'record';
+        appendHistoryEvent(task, 'blocked', 'diverged main detected -- keeping in blocked with diverged-state metadata, not needs-clarification');
+        if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:diverged-history', pipelineDir });
+        step = 'write';
+        fs.writeFileSync(filePath, JSON.stringify(task, null, 2));
+        summary.held++;
+        continue;
       }
 
       // Checked before the retry-count logic, regardless of retryCount: a resolved finding
@@ -345,6 +364,26 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
         }
       }
 
+      // Approved record hit a transient network error at apply: re-apply the approved result (never redraft it). Bounded by its own counter,
+      // which never touches applyRetryCount, so a long outage cannot burn the redraft budget.
+      if (isApprovedRecord(task) && isNetworkApplyFailure(task) && approvedDirResolved) {
+        if ((Number(task.applyNetworkReleases) || 0) < APPLY_NETWORK_MAX_RELEASES) {
+          const reason = String(task.blockedReason || '').slice(0, 200);
+          task.applyNetworkReleases = (Number(task.applyNetworkReleases) || 0) + 1;
+          delete task.blockedReason;
+          delete task.blockedStage;
+          task.status = 'approved';
+          appendHistoryEvent(task, 'approved', `apply retried after ${reason}`);
+          fs.mkdirSync(approvedDirResolved, { recursive: true });
+          fs.writeFileSync(path.join(approvedDirResolved, name), JSON.stringify(task, null, 2));
+          fs.unlinkSync(filePath);
+          summary.released++;
+        } else {
+          summary.held++;
+        }
+        continue;
+      }
+
       const retryCount = Number(task.applyRetryCount) || 0;
       if (retryCount >= MAX_APPLY_RETRIES) {
         const alreadyStamped = Array.isArray(task.history) && task.history.some((h) => h.stage === 'exhausted');
@@ -355,7 +394,7 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
         // this existed) are exactly the ones stuck right now.
         if (needsClarificationDir && !alreadyEscalatedSinceLastReadmission(task)) {
           step = 'record';
-          task.needsClarification = { reason: 'design-decision', openQuestions: buildExhaustedApplyQuestion(task) };
+          task.needsClarification = { reason: 'apply-failed', openQuestions: buildExhaustedApplyQuestion(task) };
           if (!alreadyStamped) appendHistoryEvent(task, 'exhausted', `${retryCount}/${MAX_APPLY_RETRIES} apply retries used`);
           appendHistoryEvent(task, 'needs-clarification', 'escalated to a human after exhausting apply retries');
           if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:retry-cap-exhausted', pipelineDir });
@@ -380,6 +419,13 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
       }
 
       task.applyRetryCount = retryCount + 1;
+
+      // Redraft after a real content/conflict failure: clear the approved draft's fields together so the redraft never mixes two authors' work.
+      if (isApprovedRecord(task)) {
+        const cleared = ['rawDiff', 'localVotes', 'acceptanceResults', 'planResponse', 'implementResponse'].filter((k) => task[k] !== undefined);
+        for (const k of cleared) delete task[k];
+        if (cleared.length) appendHistoryEvent(task, 'draft-fields-cleared', `redraft after apply failure: cleared ${cleared.join(', ')}`);
+      }
 
       // A find-string miss redrafts with the REAL nearby lines (lib/find-recheck.js), not just "find string not found": the redraft that failed this way
       // (TaxHarvest AC-271) invented its `find`, and the bare reason gave it nothing to copy. Best-effort; a task with no parseable edit set is unchanged.

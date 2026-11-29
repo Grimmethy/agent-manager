@@ -238,3 +238,231 @@ Adapt the `latestDecisiveReviews` pattern from the source finding into agent-man
 
 Benefits:
 The majority-vote gate becomes order-independent: re-reviewing a task no longer risks a stale verdict skewing the tally, and the deterministic pre-filter satisfies the "no-LLM" aggregation promise in ADR 0022 without introducing a new runtime dependency. Reviewers get a clear contract—only their latest decisive call counts—reducing confusion when a task bounces through multiple review passes. The conservative tie-break (block on tie) aligns with the unattended-pipeline safety posture already encoded in the "VERDICT ONLY" prompt in both `review-task.js` and `review-runner.ps1`, and the per-source decisive-action list in `task-sources.js` keeps the rule extensible as new GUARDRAIL span actions are introduced.
+
+### AC-18 · Prepare-then-apply version handshake for branch preparation
+Strength: Strong
+Source: builderio-agent-native — "Prepare-then-apply handshake with a returned version token"
+Files: src/agentic-draft-common.js, src/apply-branch-prep-route.js
+
+Problem:
+In agent-manager, `src/apply-branch-prep-route.js`'s `prepareApplyBranch()` performs git branch preparation (resetToMain, deleteBranch, createBranch, or prepareStackedBranch) but does not capture a version token of the target state before the apply step runs. Between the prepare step and when `applyPartialDiff` in `src/agentic-draft-common.js` actually writes the diff, the underlying branch or worktree could change — especially in stacked-branch scenarios where seq 2+ rides on top of seq 1's commits. The existing code already handles dirty-tree cases (quarantineDirtyTree, assertCleanTree) and checks for unmerged remote work (remoteHasUnmergedWork), but there is no explicit version handshake: the prepare step snapshots the state, returns a hash or mtime, and the apply step rejects if the target has moved on. Without this, a late local-model draft or a concurrent apply could clobber a newer accepted change.
+
+Solution:
+Adapt the prepare-then-apply pattern by having `prepareApplyBranch()` capture a version token (the HEAD SHA of the target branch) and return it alongside the branch metadata. The apply step (in `applyPartialDiff` or the caller) then verifies the token matches before applying. If the token has changed, the apply is rejected with a clear message indicating the target moved. This mirrors builderio-agent-native's pattern where `prepareRestore` flushes and returns an `updatedAt` stamp, and `applyRestore` uses that stamp as the expected version. In agent-manager, the token would be the HEAD SHA of the target branch (or main, for non-stacked applies), captured at prepare time and verified at apply time.
+
+Benefits:
+Prevents silent clobbering of newer changes by stale drafts, especially in stacked-branch workflows where seq 2+ depends on seq 1's commits. Makes the prepare-apply boundary explicit and self-healing: if the target moves, the apply fails fast with a clear reason rather than producing a corrupted or inconsistent state. Aligns with the existing quarantine and clean-tree guards by adding a version-level check.
+
+NOTE: The CRITIQUE section concluded "NO ISSUES FOUND" — no flagged problems were present, so the draft was reproduced unchanged.
+
+### AC-19 · Stage name allowlist predicate
+Strength: Worth exploring
+Source: builderio-agent-native — "Single exported allowlist predicate, tested in isolation"
+Files: src/workflow-graph.js
+
+Problem:
+The `STAGE_NAMES` array in `src/workflow-graph.js` enumerates the five valid stage names (`orient`, `plan`, `implement`, `review`, `apply`) and is used internally to build a deterministic pipeline graph. However, if agent-manager ever needs to accept a stage name from an external source — a CLI argument, a config file, a workflow overlay, or LLM output — there is no exported predicate to validate that the name is known. Without such a predicate, unknown or hallucinated stage names would either crash the graph builder or be silently ignored, making failures hard to diagnose.
+
+Solution:
+Derive a `Set` from `STAGE_NAMES` and export a single `isKnownStage(name)` predicate from `src/workflow-graph.js`. Every consumer that receives a free-form stage name (from CLI args, config, workflow overlays, or LLM output) calls this predicate before using the name. Unknown values fail closed with a clear warning rather than being silently dropped or causing a runtime error. Tests would be written with `node:test` to verify the predicate in isolation.
+
+Benefits:
+One source of truth for valid stage names, consistent validation across all consumers, and clear failure modes when unknown stage names are encountered. This makes the system more robust against configuration errors, CLI typos, and LLM hallucinations.
+
+### AC-20 · Prepare-then-apply version handshake for branch preparation
+Strength: Strong
+Source: builderio-agent-native — "Prepare-then-apply handshake with a returned version token"
+Files: src/agentic-draft-common.js, src/apply-branch-prep-route.js
+
+Problem:
+In agent-manager, `src/apply-branch-prep-route.js`'s `prepareApplyBranch()` performs git branch preparation (resetToMain, deleteBranch, createBranch, or prepareStackedBranch) but does not capture a version token of the target state before the apply step runs. Between the prepare step and when `applyPartialDiff` in `src/agentic-draft-common.js` actually writes the diff, the underlying branch or worktree could change — especially in stacked-branch scenarios where seq 2+ rides on top of seq 1's commits. The existing code already handles dirty-tree cases (quarantineDirtyTree, assertCleanTree) and checks for unmerged remote work (remoteHasUnmergedWork), but there is no explicit version handshake: the prepare step snapshots the state, returns a hash or mtime, and the apply step rejects if the target has moved on. Without this, a late local-model draft or a concurrent apply could clobber a newer accepted change.
+
+Solution:
+Adapt the prepare-then-apply pattern by having `prepareApplyBranch()` capture a version token (the HEAD SHA of the target branch) and return it alongside the branch metadata. The apply step (in `applyPartialDiff` or the caller) then verifies the token matches before applying. If the token has changed, the apply is rejected with a clear message indicating the target moved. This mirrors builderio-agent-native's pattern where `prepareRestore` flushes and returns an `updatedAt` stamp, and `applyRestore` uses that stamp as the expected version. In agent-manager, the token would be the HEAD SHA of the target branch (or main, for non-stacked applies), captured at prepare time and verified at apply time.
+
+Benefits:
+Prevents silent clobbering of newer changes by stale drafts, especially in stacked-branch workflows where seq 2+ depends on seq 1's commits. Makes the prepare-apply boundary explicit and self-healing: if the target moves, the apply fails fast with a clear reason rather than producing a corrupted or inconsistent state. Aligns with the existing quarantine and clean-tree guards by adding a version-level check.
+
+### AC-21 · Slice-scoped apply with harness-side splice
+Strength: Strong
+Source: aider-ai-aider — "Scoped editable slice with deterministic splice-back"
+Files: src/apply-adhoc-diff.test.js, src/apply-retry-lock.test.js
+
+Problem:
+The agent-manager's apply surface currently treats the diff as a whole and lets the worker write into the working tree directly. Two real code paths show the risk: `apply-adhoc-diff.test.js` exercises a "real diff whose hunk header line-count is wrong" case that had to be hard-coded as a regression test for a 2026-08-18 "corrupt patch" incident, meaning the production apply path has already been burned by a malformed diff reaching `git apply`; and `apply-retry-lock.test.js` distinguishes lock failures (re-apply the approved draft, keep `rawDiff`/`implementResponse`/`planResponse`, do not burn `applyRetryCount`) from content failures like "patch does not apply: hunk #1 failed at 12" (redraft, burn `applyRetryCount`). That split is exactly the kind of boundary the aider finding protects: the harness decides what counts as a safe re-apply vs. a redraft, and the worker itself is never trusted to make that call. Today the worker is the one producing the diff the harness later judges, so a weak or adversarial model can smuggle in edits outside the intended region, and the harness only notices after damage is done.
+
+Solution:
+Adapt the aider pattern at the harness level in the apply flow that already owns `rawDiff`/`implementResponse`/`planResponse` (the same fields `apply-retry-lock.test.js` preserves across re-apply). Before handing the diff to `git apply`, the harness extracts only the relevant slice of the target file into a temp file, gives the task log plus the diff to the model as read-only inputs, and splices the edited slice back between the untouched head and tail. Concretely: (1) parse the diff to identify the editable region; (2) write the head, slice, and tail to a temp file where only the slice is exposed to the worker; (3) after the worker returns, validate the splice by re-reading the head and tail and confirming the old lines are byte-identical; (4) if validation fails or the worker exits abnormally, fail the apply step immediately rather than silently splicing back whatever the worker produced. This adapts the aider finding's key insight — limit what a weak local model can damage by giving it a small window — to agent-manager's existing approved-draft pipeline, where `rawDiff` is already the source of truth and the retry classification in `apply-retry-lock.test.js` already treats the approved draft as immutable for infra failures.
+
+Benefits:
+- Cuts the blast radius of a malformed or adversarial diff: the worker can only touch the slice, so a "corrupt patch" incident like the one already in `apply-adhoc-diff.test.js` cannot rewrite unrelated content.
+- Makes the harness the authority on what counts as a safe re-apply vs. redraft, matching the classification already encoded in `apply-retry-lock.test.js` but removing the worker's ability to subvert it.
+- Validates the splice before it lands, so a worker exit that the current code would silently splice back is now caught and fails the step.
+- Keeps context short for the model, which reduces the chance of the kind of hunk-header/body mismatch that triggered the 2026-08-18 incident in the first place.
+
+### AC-22 · Word-boundary truncation for brain-dump task titles
+Strength: Strong
+Source: builderio-agent-native — "buildPlanMetaDescription word-boundary truncation helper"
+Files: python/dashboard/routes/brain_dump.py
+
+Problem:
+In `python/dashboard/routes/brain_dump.py`, the `api_brain_dump_prioritize` endpoint mints a task title with `"title": entry["rawText"][:120]` — a hard 120-character slice with no word-boundary protection, no ellipsis, and no whitespace normalization. LLM-written or copy-pasted brain-dump entries routinely contain trailing spaces, internal newlines, or mid-word breaks at the 120th character, so the resulting title lands as a garbled fragment (e.g. `"edit src/main.py and the thing abou"` or `"fix the\nbug in x"`). The same file also concatenates human-readable descriptions in abort calls like `abort(409, description="Process now was not run: " + "; ".join(reasons) + ' -- send {"force": true} to queue it anyway')` where a long `reasons` list can exceed display widths, but the title truncation is the canonical case the original finding was built to solve.
+
+Solution:
+Extract a small `truncateForLabel(text, limit, opts)` helper (modeled on `buildPlanMetaDescription` but adapted for Python): it first collapses internal whitespace (newlines, tabs, multiple spaces) into single spaces via a regex, then if the result exceeds `limit`, walks backward from `limit` to the last space and slices there, appending `…`. The 120-character constant in `brain_dump.py` becomes a named limit (e.g. `TITLE_CHAR_LIMIT = 120`) pulled from a config or env var so the dashboard display width drives it, not an SEO heuristic. Replace `entry["rawText"][:120]` with `truncateForLabel(entry["rawText"], TITLE_CHAR_LIMIT)`. The abort-description concatenation in the same file can also route through the helper with a wider limit, so multi-reason abort messages don't silently overflow the dashboard error toast.
+
+Benefits:
+Titles in the queue no longer break mid-word, so the Brain Dump tab and downstream task lists render cleanly without truncation artifacts. The whitespace collapse handles LLM-written entries that include stray newlines or indentation. The named limit makes it trivial to retune per-display without hunting for magic numbers, and the shared helper eliminates any future ad-hoc `[:N]` slices that would reintroduce the same problem in other routes.
+
+### AC-23 · Pre-queue source eligibility gate
+Strength: Strong
+Source: builderio-agent-native — "Pre-process gate that fails closed before work is queued"
+Files: src/lib/task-state.js, src/node-claim.js
+
+Problem:
+In `src/node-claim.js`, the `claimNext` function filters tasks by `allowedSources` (via `filterSources(env)`) only when iterating through already-queued tasks to find claimable ones. Tasks are written to `queue/pending` or `queue/adhoc` subdirectories without first validating whether their source is in the allowed list. This means ineligible tasks can be queued, consume disk space, and only get filtered out later during claiming with a `not-eligible-for-node` skip reason. The gate runs too late: after queuing, not before.
+
+Solution:
+Add a pre-queue validation step (adapted from the original finding's `beforeMailIntegrationProcess` pattern) that checks `allowedSources` before a task is written to the queue. This gate should return a handled/not-handled result with a specific reason (e.g., `source-not-allowed`) and enrich the request with the verified identity. Tasks that fail this gate are rejected immediately, before any local-model worker or queue processing is involved. The gate should be placed at the front of the queuing path, not inside `claimNext`.
+
+Benefits:
+Ineligible tasks are rejected immediately with a clear reason, saving disk I/O, queue space, and downstream filtering work. The gate also enriches the request with verified identity, making it easier to debug source-related rejections. This matches the original finding's pattern of failing closed before work proceeds.
+
+### AC-24 · Queue-state restore with position-preserving rollback
+Strength: Strong
+Source: builderio-agent-native — "Optimistic remove with index-preserving rollback"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js, src/task-sources.js
+
+Problem:
+When a task record is moved out of an open queue state (e.g., `queue/review/` to `queue/done/`) during a slow local-model call or a dashboard action, the system currently has no guarantee that a failed action can restore the task to its original position. The abandoned-recheck loop in `src/abandoned-recheck.js` handles the "branch gone, work lost" case with `restoreRecord` and `shared-branch-restore.js`, but that is a git-branch recovery path, not a queue-state rollback path. When `queue/review/` holds a task and the reviewer's apply action fails mid-flight, the task record may already be written to `queue/done/` or `queue/blocked/`, leaving the queue in an inconsistent state where the task is "lost" between states. The `taskIdExistsInQueue` primitive in `.vendor-core/agent-manager/src/task-sources.js` can detect the absence, but there is no mechanism to reinsert the task at its original index or to snapshot the pre-action state for rollback. This causes flicker in the dashboard's Job List and requires manual intervention to recover tasks that should be restored to their previous queue position.
+
+Solution:
+Adapt the optimistic-remove pattern by having the queue-move operation (e.g., `queueAdhocTask` or the dashboard's apply route) snapshot the task's current state and position before the move, then on error reinsert the task at its original index clamped to the current queue length. The snapshot should record `{queueState, index, taskId}` for each affected queue, similar to the `{queryKey, form, index}` shape from the original finding. On error, the rollback logic checks if the task is already present in the target state (a background refetch may have landed between mutate and error), and if not, reinserts it at the original index. The `restoreRecord` function in `src/abandoned-recheck.js` already handles the "restore to approved/" pattern for shared-branch cases; this can be generalized to queue-state restoration by treating the queue state as the "branch" to restore. The test in `src/abandoned-recheck.test.js` for `HUB0018-01` (restoring a stacked task to `queue/approved/`) demonstrates the rollback shape with a deferred promise; this test pattern should be extended to cover queue-state rollback with a similar assertion that the task is back in its original queue state after a failed action.
+
+Benefits:
+The queue no longer flickers during slow local-model calls or dashboard actions, and failed actions automatically restore tasks to their original position without manual intervention. This eliminates the "lost task" state where a task is neither in an open queue nor properly completed, reducing the need for operator recovery. The index-preserving rollback ensures that task ordering is maintained across failures, which is critical for priority-based scheduling in the queue. The pattern is testable with the same deferred-promise shape used in `src/abandoned-recheck.test.js`, making it easy to verify rollback behavior without spinning up a full pipeline.
+
+### AC-25 · Distinguish failure modes in _all_lots with distinct error payloads
+Strength: Strong
+Source: anomalyco-opencode — "Narrow structural client interface with distinct, ID-bearing errors"
+Files: Docs/OBSERVABILITY_FIX_CANDIDATES.md
+
+Problem:
+The `_all_lots` call in `purchases_overview` wraps its database fetch and date-filter in a bare `try/except Exception` that discards the exception entirely and returns an identical `{"available": false, "lots": []}` payload for every failure mode. An operator cannot distinguish a missing `ebay_lot` table (expected during a partial migration) from a `TypeError` on a malformed date field (a real data bug) or a `KeyError` on a bad lot dict. All distinct failure modes collapse into one indistinguishable signal, forcing ad-hoc instrumentation in production.
+
+Solution:
+Adapt the pattern from the original finding—where `fetchSessionExport` throws separate errors with IDs for "Session not found" and "Failed to load messages"—by returning the exception class and message alongside the degraded payload. In the `except Exception as e` branch, keep `lots, available = [], False` and also record `books_error = f"{type(e).__name__}: {e}"`; return it in the payload as `books_error` next to `books_available`, and surface it in the UI message at `ui/index.html` ("The Books data could not be read"). The graceful-degradation contract (`available=False`, empty list) is preserved so no caller changes are needed, but every distinct failure mode now produces a distinguishable response.
+
+Benefits:
+Once deployed, any failure in the lots-fetching path returns the exception class and message. An operator or the owner looking at a `{"available": false}` response can immediately see whether it was `sqlite3.OperationalError: no such table: ebay_lot` (expected during a partial migration) or `TypeError: '>=' not supported between instances of str and datetime.date` (a real data bug). Every distinct failure mode is no longer indistinguishable, eliminating the need for ad-hoc debugging sessions.
+
+### AC-26 · Adversarial input tables for every validator
+Strength: Strong
+Source: builderio-agent-native — "Table of adversarial inputs run through every validator"
+Files: src/lib/task-images.test.js, src/model-size.test.js, src/node-code-gate.test.js
+
+Problem:
+Each validator in agent-manager already has its own narrow bad-input test, but the tests are isolated to the function they cover. src/lib/task-images.test.js has one test that exercises malformed imagePaths; src/model-size.test.js has one test for smallestModelSize with empty/bad input; src/node-code-gate.test.js has one test for bad bundle paths, branch-like args, and short SHAs. There is no shared fixture of adversarial inputs that every validator must reject. When a new validator is added, the convention of "write a bad-input test" is easy to skip, and the original finding shows that even established codebases miss edge cases like embedded newlines, trailing whitespace, and `..` escapes until they are explicitly enumerated.
+
+Solution:
+Create a single shared file (e.g. src/lib/adversarial-inputs.test.js) that exports a table of known-bad model outputs: paths with embedded newlines, trailing whitespace, `..` escapes, null bytes, and other injection vectors. Every validator in agent-manager imports this table and runs its predicate over each entry, asserting rejection. This mirrors the original finding's approach of a table of near-miss inputs that the resolver and boolean predicate must both reject. The table is the single source of truth for what constitutes bad input across all validators.
+
+Benefits:
+New validators inherit the adversarial test table automatically, reducing the chance that a validator is added without bad-input coverage. The table surfaces edge cases that individual tests might miss (e.g. a path validator that handles `..` but not embedded newlines). Maintenance is centralized: adding a new adversarial input requires updating one file, and all validators immediately benefit.
+
+### AC-27 · Content hash verification before adhoc diff commit
+Strength: Strong
+Source: builderio-agent-native — "Verify content hashes before committing"
+Files: src/apply-adhoc-diff.js, src/apply-adhoc-diff.test.js
+
+Problem:
+The `applyAdhocDiff` function applies a unified diff to the repository and stages the resulting files, but there is no verification that the bytes actually written to the working tree match the bytes that were reviewed and approved during the majority-vote step. Between approval and apply time, a worker, a concurrent user, or a race condition could modify the file on disk, meaning the commit could contain content that was never voted on. The test file shows the function handles renames and content changes correctly in happy paths, but the absence of a hash check means there is no fail-closed guarantee that the applied bytes equal the approved bytes.
+
+Solution:
+After `applyAdhocDiff` computes the staged files and before the final commit, compute the sha256 of each staged file's current content and compare it against the hashes recorded at approval time. If any file's hash mismatches or is missing from the approval record, abort the commit and return an error indicating which files failed verification. This mirrors the `createCheckpoint` pattern from the source finding but adapted for the adhoc diff workflow: record hashes when the review approves, then verify at apply time. The verification should be integrated into the commit flow within `apply-adhoc-diff.js`, likely near where `git add` and `git commit` are invoked.
+
+Benefits:
+Ensures the applied bytes are exactly the bytes reviewers voted on, preventing silent content substitution between approval and commit. Provides a fail-closed safety guarantee without requiring changes to the review system or the diff application logic. Independent of other project components, so it can be added incrementally with tests in the existing test file.
+
+### AC-28 · Assert the repeatedBlocker rejection path in requeue_blocked_task tests
+Strength: Strong
+Source: builderio-agent-native — "Assert the rejection path, not only the happy path"
+Files: src/local-tool-client.js, src/reject-retry-check.test.js, scripts/local-worker-borrow.test.js
+
+Problem:
+The `requeue_blocked_task` function in `src/local-tool-client.js` documents a critical safety guard: when a `repeatedBlocker` match is detected (the same rejection reason recurring), the system must tell the human plainly and ask before retrying with `force:true`, never silently forcing it. However, `src/reject-retry-check.test.js` and `scripts/local-worker-borrow.test.js` only test the happy-path requeue scenario (clearing stale state, incrementing `localRejectCount`, moving from blocked/ to pending/). There is no test asserting that a repeated rejection reason triggers the `repeatedBlocker` detection and that the function refuses to silently force a retry without explicit `force:true`. This leaves a gap where a gate could silently accept a forced retry even when the blocker is recurring, contradicting the documented safety contract.
+
+Solution:
+Add a test case to `src/reject-retry-check.test.js` that simulates a task with a `repeatedBlocker` match (same `blockedReason` as a prior attempt) and asserts that `requeue_blocked_task` reports the repeated blocker and requires `force:true` to proceed. The test should verify that calling without `force:true` returns a rejection status or error indicating the repeated blocker, while calling with `force:true` after the human confirms proceeds with the retry. This mirrors the original finding's approach of asserting the rejection path with a specific asserted reason, catching a gate that silently accepts everything.
+
+Benefits:
+Validates the documented safety contract for `requeue_blocked_task`, ensuring that recurring blockers are properly detected and that silent forced retries cannot occur without explicit human confirmation. This catches a gate that silently accepts a repeated rejection, preventing tasks from being retried indefinitely against the same blocker and ensuring the human is informed of the pattern before any force action.
+
+### AC-29 · Adversarial input handling in repo registration and command allowlist validation
+Strength: Strong
+Source: builderio-agent-native — "Adversarial lookalike and bypass tables for allowlist checks"
+Files: python/dashboard/routes/internal_chat.py
+
+Problem:
+The repo registration route constructs `pipeline_dir = repo_root + "-pipeline"` using simple string concatenation after `os.path.normpath(os.path.abspath(raw_path))`, and the command runner delegates to `chat_command_runner.run_approved` which "re-validates the allowlist, the kill switch and the confirmation's age itself". Neither location exercises adversarial near-miss inputs: sibling-prefix paths (`/repo-evil` vs `/repo`), `..` segments that slip through normpath edge cases, symlinks that escape the repo boundary, or non-string/empty inputs that could bypass fail-closed logic. The allowlist validation in `chat_command_runner` is a critical security boundary but has no visible test coverage for lookalike command names or scheme-based bypasses.
+
+Solution:
+Write node:test tables (or Python equivalent) that exercise the allowlist and path containment with adversarial inputs: for repo registration, test `/repo-evil` vs `/repo`, absolute vs relative paths, `..` segments, symlinks pointing outside the repo, and empty/non-string `path` values. For the command allowlist, test near-miss command names (`git-evil` vs `git`), embedded credentials in URLs, `javascript:`/`file:` schemes in arguments, and non-string argv inputs. Ensure both checks fail closed on unexpected input types or edge cases from local model output.
+
+Benefits:
+Closes a security gap in the operator-facing chat plugin by ensuring adversarial inputs cannot bypass repo containment or command allowlists. The fail-closed behavior protects against malformed or malicious local model output that could otherwise exploit string concatenation or allowlist matching edge cases.
+
+NOTE: The independent review found no issues with the original draft, so no corrections were applied.
+
+### AC-30 · Strict review-vote extraction in task-record summary
+Strength: Strong
+
+**Strength:** Strong  
+**Source:** builderio-agent-native — "Tolerant row extractor for parsing model output"  
+**Files:** `python/dashboard/app_branch_helpers.py`, `python/dashboard/test_unmerged_branch_task_log.py`
+
+**Problem:**  
+`_summarize_task_record` in `app_branch_helpers.py` extracts the review-vote line by iterating history in reverse and requiring BOTH an "approved" stage AND a non-empty `detail` field. Any approved-stage entry whose `detail` is missing, or whose stage key is spelled differently (e.g. "reviewed"), is silently dropped. The Unmerged Branches modal then shows no review-vote line at all, and operators have no signal that a vote was malformed rather than absent -- the same silent-drop hazard the original finding flags for row extractors, where fallback defaults suit UI display but must not be used for decisions about applying changes.
+
+**Solution:**  
+Replace the two-condition filter with a single-stage filter that accepts any approved-stage entry, then log and surface malformed rows explicitly. Add a `_extract_review_votes(history)` helper that returns a list of `(stage, detail_or_none, malformed)` tuples, where `malformed` is `True` when `detail` is missing or the stage key is unrecognized. This preserves malformed entries as abstentions/failures rather than dropping them. `_summarize_task_record` uses the helper to:
+
+1. Set `reviewVotes` to the first non-malformed vote's `detail`, or `None` if all votes are malformed.
+2. Set `reviewVoteCount` to the total number of votes (valid + malformed).
+3. Set `reviewVoteAbstentions` to the count of malformed votes (treated as abstentions/failures per the source finding).
+4. Set `reviewVoteIssues` to a list of issue strings (e.g. `["approved entry at history[3] missing detail"]`) when any malformed entries exist.
+
+The helper signature is `(stage, detail_or_none, malformed)` — the `source` parameter from the original draft was removed as unexplained and unnecessary. The `malformed` boolean is explicit in the tuple, resolving the inconsistency between the signature and the description.
+
+**Backward compatibility:**  
+- `reviewVotes` retains its `None`-for-no-vote semantics, but now `None` unambiguously means "all votes malformed or absent" rather than "no vote recorded."
+- `reviewVoteCount` and `reviewVoteAbstentions` are new fields, always present (even when zero), so callers can detect malformed votes without checking `reviewVoteIssues`.
+- `reviewVoteIssues` is only populated when issues exist, matching the original draft's approach.
+
+**Test coverage in `test_unmerged_branch_task_log.py`:**  
+1. **Missing detail:** Approved entry with no `detail` field → `malformed=True`, counted as abstention, `reviewVoteIssues` populated.
+2. **Alternate stage spelling:** Entry with `stage="reviewed"` instead of `"approved"` → `malformed=True`, counted as abstention.
+3. **Mixed valid/malformed:** One valid vote and one malformed vote → `reviewVotes` set to valid vote, `reviewVoteCount=2`, `reviewVoteAbstentions=1`, `reviewVoteIssues` populated.
+4. **All malformed:** All approved entries missing `detail` → `reviewVotes=None`, `reviewVoteCount=N`, `reviewVoteAbstentions=N`, `reviewVoteIssues` populated.
+5. **Multiple valid votes:** Multiple approved entries with `detail` → `reviewVotes` set to first non-malformed vote, `reviewVoteCount` reflects total, `reviewVoteAbstentions=0`.
+
+**Benefits:**  
+Operators see exactly which review votes were received, which are malformed, and how many total votes were cast — instead of a blank line that could mean either outcome. Downstream code that acts on `reviewVotes` can no longer misread "no vote recorded" for "vote recorded but malformed," closing the silent-drop path the original finding identifies. Malformed votes are explicitly counted as abstentions/failures, preventing "majorities computed over fewer votes unnoticed" as the source finding requires. The helper is pure and independently testable.
+
+NOTE: The reviewer's final "NO ISSUES FOUND" conclusion contradicts their own detailed critique and appears to be an error; all seven flagged problems were addressed in this corrected draft.
+
+### AC-31 · Add reversible history record to task file moves
+Strength: Strong
+Source: bytedance-deer-flow — "Locked validate-scan-write-audit sequence with reversible history record"
+Files: scripts/apply-task.sh
+
+Problem:
+When `scripts/apply-task.sh` moves a task record between directories (queue → done, queue → blocked, queue → awaiting-confirm, queue → coordinating) via `move_task_file_locked()`, it does so without recording the previous state or the reason for the move in a way that enables reversal. The `report_id_mismatch()` function only logs a warning when the file name and task id disagree -- it doesn't create a reversible record. This means the system has no audit trail for task lifecycle transitions, making debugging failed applies or recovering from incorrect routing difficult without external logs.
+
+Solution:
+Extend `move_task_file_locked()` in `scripts/apply-task.sh` to append a history entry to the task record AFTER the move, capturing the previous directory, the new directory, timestamp, and the task's state at the time of the move. This mirrors the original finding's "validate-scan-write-audit" sequence: validate the move is legal, scan the current state, perform the write/move, then append a history record with the prev/new content -- all under the existing per-task lock. The history entry should include enough context (prev directory, new directory, reason from the calling code, task id) to enable reversal: a future `undo_task_move()` function could read the last history entry and move the file back to its previous directory. This adds reversibility without git, similar to the original finding's approach.
+
+Benefits:
+Every task lifecycle transition becomes auditable and reversible. Operators can trace why a task was moved to `BLOCKED_DIR` vs `DONE_DIR`, recover from incorrect routing by reading the history entry, and debug race conditions more easily. The per-task lock already exists, so the addition is minimal -- just appending a JSON history entry after the `mv`. This aligns with the original finding's pattern of making local-model worker outputs traceable and recoverable.
+
+NOTE: The critique identified a real structural mismatch (history should be appended after the move, not before, to capture prev/new content) but concluded "NO ISSUES FOUND" -- I applied the fix rather than leaving the draft unchanged.

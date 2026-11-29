@@ -21,6 +21,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from branch_verdict_log import write_task_log, _task_file, apply_prior_verdict, _PRIOR_VERDICT_MAX_REASONS, _PRIOR_VERDICT_REASON_CHARS  # noqa: F401 -- re-exported so existing callers resolve
+
 logger = logging.getLogger(__name__)
 
 # "hold" (2026-10-31): a sound piece that cannot merge yet (its hub is unfinished, or a sibling must merge first). It is NOT needs-work: nothing in it is
@@ -40,6 +42,14 @@ _TASK_DIRS = ("pending", "review", "approved", "blocked", "done", "needs-clarifi
 # Same trailer app.py's _TASK_TRAILER_RE reads: apply-task.js stamps "Task: <id> (...)" on every commit it makes.
 _TASK_TRAILER_RE = re.compile(r"^Task:\s*(\S+)", re.MULTILINE)
 _CONFLICT_RE = re.compile(r"^CONFLICT \([^)]+\):.*\bin (.+)$", re.MULTILINE)
+
+
+class VerdictReadbackError(RuntimeError):
+    """Raised when a verdict just written by record_owner_merge_verdict does not read back from the store."""
+    code = "verdict_readback_failed"
+
+
+OWNER_MERGE_REASON = "owner clicked Merge in the dashboard"
 
 
 def _now_iso():
@@ -129,6 +139,21 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source):
     save_verdicts(queue_dir, verdicts)
     _emit_verdict_event(queue_dir, branch, sha, verdict, source)
     return record, True
+
+
+def record_owner_merge_verdict(queue_dir, branch, sha):
+    """Record the owner's Merge click as a manual merge verdict for (branch, sha), then read it back.
+
+    Goes through record_verdict (the single store writer). Returns the row as read back from the store.
+    Raises VerdictReadbackError when the row is missing or does not match what was written.
+    """
+    record_verdict(queue_dir, branch, sha, "merge", [OWNER_MERGE_REASON], "manual")
+    stored = (load_verdicts(queue_dir).get(branch) or {}).get(sha)
+    if (not isinstance(stored, dict) or stored.get("verdict") != "merge"
+            or stored.get("source") != "manual" or stored.get("reasons") != [OWNER_MERGE_REASON]):
+        raise VerdictReadbackError(f"owner merge verdict for {branch} @ {sha} did not read back from {STORE_NAME}")
+    return {"branch": branch, "sha": sha, "verdict": stored["verdict"], "source": stored["source"],
+            "reason": OWNER_MERGE_REASON, "reasons": list(stored["reasons"]), "verifiedAt": stored.get("verifiedAt")}
 
 
 def clear_verdict(queue_dir, branch, sha):
@@ -266,14 +291,6 @@ def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reas
     return (None, [])
 
 
-def _task_file(queue_dir, task_id):
-    for d in _TASK_DIRS:
-        p = Path(queue_dir) / d / f"{task_id}.json"
-        if p.is_file():
-            return p
-    return None
-
-
 def resolve_owner(repo_root, main_branch, branch, run_git, queue_dir=None, hub_lookup=None, fallback_task_id=None):
     """(task_ids, hub_id) for the task(s) and coordinator hub that own this branch.
 
@@ -301,91 +318,15 @@ def resolve_owner(repo_root, main_branch, branch, run_git, queue_dir=None, hub_l
     return task_ids, hub_id
 
 
-# A chat/manual needs-work verdict is the one thing a redraft should be told about, so it is also stamped onto
-# the owning TASK's promptContext (which both requeue paths carry over verbatim). Caps keep a long verdict from
-# swamping the prompt; src/lib/prompt-blocks.js priorVerdictBlock applies its own total cap on top.
-_PRIOR_VERDICT_MAX_REASONS = 8
-# 1500 = priorVerdictBlock's own total cap: the actionable part of a reason is usually at its END (the real
-# arch-review-ac-50 verdict was 887 chars and named the fix last), so a tighter per-entry cut would drop it.
-_PRIOR_VERDICT_REASON_CHARS = 1500
-
-
-def apply_prior_verdict(rec, branch, verdict, reasons, source, sha=None):
-    """Mutates a TASK record's promptContext.priorVerdict from a recorded verdict; returns True if it changed.
-
-    chat/manual/worker + needs-work sets it (latest wins); chat/manual/worker + merge clears it (the redraft was accepted);
-    every other combination -- deterministic checks, discard (its reasons are about redundancy, not a defect in
-    the change), hold (nothing to redraft: the piece is waiting, not defective) -- leaves it alone. Never called for a hub record. A record whose promptContext is not a dict
-    is skipped rather than overwritten."""
-    if source not in HUMAN_SOURCES + ("worker",):
-        return False
-    ctx = rec.get("promptContext")
-    if not isinstance(ctx, dict):
-        return False
-    if verdict == "needs-work":
-        ctx["priorVerdict"] = {
-            "verdict": verdict,
-            "reasons": [str(r)[:_PRIOR_VERDICT_REASON_CHARS] for r in list(reasons or [])[:_PRIOR_VERDICT_MAX_REASONS]],
-            "sha": sha,
-            "at": _now_iso(),
-            "source": source,
-            "branch": branch,
-        }
-        return True
-    if verdict == "merge" and "priorVerdict" in ctx:
-        del ctx["priorVerdict"]
-        return True
-    return False
-
-
-def write_task_log(queue_dir, task_ids, hub_id, branch, verdict, reasons, source, sha=None):
-    """Append a history event to each owning task and to its hub, shaped like src/task-history.js's
-    appendHistoryEvent ({stage, at, detail}). `task_ids` is one id or a list (see resolve_owner). Silent
-    no-op for an id with no task file. Returns the count of records written.
-
-    Also stamps promptContext.priorVerdict on each owning TASK (never the hub) -- see apply_prior_verdict."""
-    if not queue_dir:
-        return 0
-    if isinstance(task_ids, str):
-        task_ids = [task_ids]
-    detail = f"branch verdict: {verdict} ({source}) -- " + "; ".join(reasons)[:400]
-    written = 0
-    seen = set()
-    for tid in [t for t in list(task_ids or []) + [hub_id] if t]:
-        if tid in seen:
-            continue
-        seen.add(tid)
-        path = _task_file(queue_dir, tid)
-        if not path:
-            continue
-        try:
-            rec = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(rec, dict):
-                continue
-            history = rec.get("history") if isinstance(rec.get("history"), list) else []
-            history.append({"stage": "branch-verdict", "at": _now_iso(), "detail": detail})
-            rec["history"] = history
-            if tid != hub_id:
-                apply_prior_verdict(rec, branch, verdict, reasons, source, sha)
-            _atomic_write_json(path, rec)
-            written += 1
-        except (OSError, ValueError) as exc:
-            logger.warning("Could not log verdict for %s onto task %s: %s", branch, tid, exc)
-    return written
-
-
 def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_lookup=None):
-    """Mutates `branches` in place: adds verdict/reasons/source/verifiedAt/stale/headSha to each.
-
-    Runs the deterministic checks only when this head SHA has no verdict yet (a chat/manual one is never
-    replaced, and an existing deterministic one is reused, not recomputed on every list build). Best-effort:
-    a failure on one branch leaves it grey and never breaks the list.
-    """
+    """Mutates `branches` in place: adds verdict/reasons/source/verifiedAt/stale/headSha, then reverify/verdictAgeHours/duplicateOf (branch_reverify.py).
+    Deterministic checks run only when this head SHA has no verdict (a chat/manual one is never replaced; a conflicting 'merge' is demoted, branch_reverify.py).
+    Best-effort: a failure on one branch leaves it grey and never breaks the list."""
     if not queue_dir:
         return branches
     verdicts = load_verdicts(queue_dir)
     # Cross-branch pass (needs the whole list): open rivals from different hubs that cannot both merge.
-    import branch_redundancy
+    import branch_redundancy, branch_reverify
     try:
         alternatives = branch_redundancy.find_alternatives(branches, repo_root, (branches[0].get("mainBranch") if branches else None) or "master", run_git)
     except Exception as exc:  # noqa: BLE001 -- best-effort; a failure here must never break the branch list
@@ -398,9 +339,10 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
         b["headSha"] = sha
         try:
             existing = (verdicts.get(branch) or {}).get(sha)
-            # A chat/manual verdict for this exact SHA is final. A deterministic one is recomputed each build
-            # (master may have moved: a conflict can clear, a branch can become already-on-master) but only
-            # rewritten/logged when it actually changed.
+            if sha and existing and branch_reverify.demote_or_restore(queue_dir, repo_root, branch, sha, existing, b, run_git, hub_lookup):
+                b.update(get_verdict(queue_dir, branch, sha, load_verdicts(queue_dir)))
+                continue
+            # A chat/manual verdict for this exact SHA is final. A deterministic one is recomputed each build (a conflict can clear, a branch can land) and only rewritten/logged when it changed.
             if sha and (existing is None or existing.get("source") == "deterministic"):
                 extra = []
                 if b.get("hubSiblingConflicts"):
@@ -416,7 +358,13 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
                         if written:
                             task_ids, hub_id = resolve_owner(repo_root, b.get("mainBranch") or "master", branch, run_git,
                                                              queue_dir, hub_lookup, b.get("taskId"))
-                            write_task_log(queue_dir, task_ids, hub_id or (b.get("hub") or {}).get("id"), branch, verdict, reasons, "deterministic", sha)
+                            failed: list[str] = []
+                            logged = write_task_log(queue_dir, task_ids, hub_id or (b.get("hub") or {}).get("id"), branch, verdict, reasons, "deterministic", sha, failed=failed)
+                            if failed:
+                                logger.warning(
+                                    "branch %s: wrote %d of %d task logs for verdict %s; failed ids: %s",
+                                    branch, logged, logged + len(failed), verdict, ", ".join(failed),
+                                )
                         verdicts = load_verdicts(queue_dir)
                 elif existing is not None:
                     clear_verdict(queue_dir, branch, sha)
@@ -424,4 +372,49 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
         except (ValueError, OSError, RuntimeError) as exc:
             logger.warning("Deterministic verdict check failed for %s (non-fatal): %s", branch, exc)
         b.update(get_verdict(queue_dir, branch, sha, verdicts))
+    branch_reverify.annotate_reverify(branches)
     return branches
+
+
+def _piece_result(piece_name, hub_name, verdict, status):
+    return {"piece_name": piece_name, "hub_name": hub_name, "verdict": verdict, "status": status}
+
+
+def compute_piece_branch_verdict(branch_name, *, repo_root=None, main_branch="master", run_git=None,
+                                 queue_dir=None, hub_lookup=None):
+    """Per-piece verdict for one hub piece branch: {piece_name, hub_name, verdict, status}.
+
+    Judges the PIECE's own diff (origin/<main>...origin/<branch>) and whether it touches tests, never the whole hub:
+    the hub is resolved only to name it (resolve_owner) and never changes the verdict. Like every deterministic
+    check this never returns "merge" (that needs a real review): a clean piece is "hold", a problem is
+    "needs-work" or "discard". Dependencies (run_git, repo_root, hub_lookup) are injected, as elsewhere in this
+    module. Never raises: any failure yields a "hold" result whose status names the cause.
+    """
+    piece_name = str(branch_name or "").split("/", 1)[-1]
+    hub_name = None
+    if not branch_name or run_git is None or repo_root is None:
+        return _piece_result(piece_name, hub_name, "hold", "cannot verify: no branch, repo root or git runner")
+    try:
+        task_ids, hub_id = resolve_owner(repo_root, main_branch, branch_name, run_git, queue_dir, hub_lookup)
+        hub_name = hub_id
+        if task_ids:
+            piece_name = task_ids[0]
+    except Exception as exc:  # noqa: BLE001 -- best-effort owner lookup
+        logger.warning("Owner lookup failed for %s (non-fatal): %s", branch_name, exc)
+    try:
+        verdict, reasons = run_deterministic_checks(repo_root, main_branch, branch_name, run_git)
+    except Exception as exc:  # noqa: BLE001 -- never break the hub card listing
+        logger.warning("Piece verdict checks failed for %s (non-fatal): %s", branch_name, exc)
+        return _piece_result(piece_name, hub_name, "hold", f"checks could not run: {type(exc).__name__}")
+    if verdict in VERDICTS and verdict != "merge":
+        return _piece_result(piece_name, hub_name, verdict, "; ".join(reasons) or verdict)
+    ok, out = _git_out(run_git, ["diff", "--name-only", f"origin/{main_branch}...origin/{branch_name}"], repo_root)
+    if not ok:
+        return _piece_result(piece_name, hub_name, "hold", "could not read the piece's diff")
+    files = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not files:
+        return _piece_result(piece_name, hub_name, "hold", "piece has no diff against " + main_branch)
+    tests = [f for f in files if re.search(r"(^|/)(test_[^/]*|[^/]*_test\.py|[^/]*\.test\.[a-z]+|tests?)(/|$)", f)]
+    if not tests:
+        return _piece_result(piece_name, hub_name, "hold", f"no conflicts; {len(files)} file(s) changed, no tests touched")
+    return _piece_result(piece_name, hub_name, "hold", f"no conflicts; {len(files)} file(s) changed, {len(tests)} test file(s)")

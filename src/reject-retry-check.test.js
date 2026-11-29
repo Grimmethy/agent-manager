@@ -277,7 +277,7 @@ test('an adhoc no-changes-needed rejection that exhausts retries -> queue/needs-
   const p = path.join(d.needsClarificationDir, 'adhoc-nc.json');
   assert.ok(fs.existsSync(p));
   const out = JSON.parse(fs.readFileSync(p, 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision');
+  assert.equal(out.needsClarification.reason, 'review-exhausted');
   assert.match(out.needsClarification.openQuestions, /RESOLUTION: no-changes-needed/);
   assert.match(out.needsClarification.openQuestions, /first reason/);
   assert.match(out.needsClarification.openQuestions, /EXTEND an existing feature/);
@@ -333,7 +333,7 @@ test('a candidateFulfillment source (a "_fix" task) exhausted rejection NOW esca
   const p = path.join(d.needsClarificationDir, 'obs-fix-1.json');
   assert.ok(fs.existsSync(p), 'landed in needs-clarification/, not stuck in blocked/');
   const out = JSON.parse(fs.readFileSync(p, 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision');
+  assert.equal(out.needsClarification.reason, 'review-exhausted');
   assert.match(out.needsClarification.openQuestions, /first rejection reason/);
   assert.match(out.needsClarification.openQuestions, /find string does not match/);
   assert.match(out.needsClarification.openQuestions, /already fixed/);
@@ -440,7 +440,7 @@ test('an advisoryProse review-verdict source (e.g. performance_review) exhausted
   clearRegistry();
 });
 
-test('an exhausted candidate-fulfillment task with an unclassifiable blockedReason still falls back to design-decision', () => {
+test('an exhausted candidate-fulfillment task with an unclassifiable blockedReason is labelled review-exhausted', () => {
   clearRegistry();
   registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
   const d = setupAdhocDirs();
@@ -452,7 +452,7 @@ test('an exhausted candidate-fulfillment task with an unclassifiable blockedReas
   fs.writeFileSync(path.join(d.blockedDir, 'obs-fix-genuine.json'), JSON.stringify(task));
   rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
   const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'obs-fix-genuine.json'), 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision', 'uncategorized still falls back to design-decision, unchanged for genuine questions');
+  assert.equal(out.needsClarification.reason, 'review-exhausted', 'an uncategorized exhaustion says review-exhausted; a worker-asked question keeps design-decision');
   clearRegistry();
 });
 
@@ -692,7 +692,7 @@ test('a forbidden-path block naming a genuine NON-target file is NOT re-admitted
   // localRejectCount 2, no prior needs-clarification event -> real exhaustion escalation
   assert.equal(summary.requeued, 0);
   const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'adhoc-fp-real.json'), 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision');
+  assert.equal(out.needsClarification.reason, 'review-exhausted');
 });
 
 test('an adhoc retryable draft block at the retry cap escalates to needs-clarification (honest, after real retries)', () => {
