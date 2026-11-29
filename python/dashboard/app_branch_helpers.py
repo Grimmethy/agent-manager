@@ -420,6 +420,20 @@ def _summarize_hub(data, state):
     # `abandonedPiecesWaived: true` is the owner's explicit "merge it anyway".
     abandoned = [st.get("id") for st in subs if st.get("status") == "abandoned"]
     abandon_clear = not abandoned or data.get("abandonedPiecesWaived") is True
+    # Per-piece readiness: a piece is ready when it is built, its own gate is clear,
+    # it is not abandoned (or the hub owner has waived the abandonment), and every
+    # dependsOn sibling has already merged. A dependsOn id that is not a sibling
+    # counts as unmerged -- safe default, the hub record should never reference a
+    # task outside its own subTasks list.
+    phase_by_id = {st.get("id"): ph for st, ph in zip(subs, phases)}
+
+    def _piece_ready(st, phase):
+        if phase != "built" or not gate_clear:
+            return False
+        if st.get("status") == "abandoned" and data.get("abandonedPiecesWaived") is not True:
+            return False
+        return all(phase_by_id.get(d) == "merged" for d in (st.get("dependsOn") or []))
+
     return {
         "id": data.get("id"),
         "title": data.get("title"),
@@ -431,7 +445,8 @@ def _summarize_hub(data, state):
         # done = merged/closed; built = done + finished-but-awaiting-merge (see coordinator-sweep.js childPhase)
         "progress": {"done": done_n, "built": built_n, "total": len(subs)},
         "subTasks": [
-            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase}
+            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase,
+             "dependsOn": list(st.get("dependsOn") or []), "readyToMerge": _piece_ready(st, phase)}
             for st, phase in zip(subs, phases)
         ],
         "integrationGate": {"status": gate.get("status"), "checks": gate.get("checks")},
