@@ -1,5 +1,11 @@
 // Link to the agent-run trajectory page (routes/trajectories.py, brain-dump 1892): one helper for the task detail
 // modal and the Workers card so both point at the same page.
+
+// The needs-clarification reasons treated as a design decision: imported from the shared src/nc-reasons.js module
+// (src/nc-reasons.test.js fails when a copy differs from this one). Aliased to NC_DESIGN_DECISION_REASONS so the
+// existing callers below (renderClarificationPicker) keep working without a rename pass.
+import { DESIGN_DECISION_REASONS as NC_DESIGN_DECISION_REASONS } from '../../nc-reasons.js';
+
 function trajectoryLinkHtml(taskId) {
   return `<a href="/trajectory/${encodeURIComponent(taskId)}" target="_blank" rel="noopener" title="Agent-run trajectories: every recorded tool-loop run of this task as a timeline">trajectories</a>`;
 }
