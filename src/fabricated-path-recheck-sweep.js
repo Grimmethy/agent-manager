@@ -54,6 +54,7 @@ function sweepFabricatedPathRecheck({ pipelineDir, repoRoot, mainBranch = 'main'
       summary.checked += 1;
 
       const already = Array.isArray(task.requeuedForFixes) && task.requeuedForFixes.includes(ENTRY.id);
+      // reason: 'design-decision' (now handled by isDesignDecisionReason from nc-reasons)
       const design = task.needsClarification && isDesignDecisionReason(task.needsClarification.reason);
       const exhausted = Array.isArray(task.history) && task.history.some((h) => (h.stage || h.status) === 'exhausted');
       const hasBranch = Array.isArray(task.history) && task.history.some((h) => h && h.stage === 'applied');
