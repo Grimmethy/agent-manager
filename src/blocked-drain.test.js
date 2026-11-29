@@ -39,7 +39,10 @@ test('requeueBlockedTasksForSignature moves every task matching the signature to
 
   const { requeuedIds } = requeueBlockedTasksForSignature(dir, 'arch_import::harness-search-zero-results');
 
-  assert.deepEqual(requeuedIds.sort(), ['arch-import-x-1', 'arch-import-x-2']);
+  // Both fixtures are zero-hit harness searches, so ZERO_HIT_REQUEUE_CAP (1) requeues only
+  // the first; the second stays in blocked/ (suppressed, still eligible for a later drain).
+  assert.deepEqual(requeuedIds, ['arch-import-x-1']);
+  assert.equal(fs.existsSync(path.join(dir, 'queue', 'blocked', 'arch-import-x-2.json')), true);
   assert.equal(fs.existsSync(path.join(dir, 'queue', 'blocked', 'arch-import-x-1.json')), false);
   assert.equal(fs.existsSync(path.join(dir, 'queue', 'blocked', 'other-task.json')), true);
 
