@@ -2,9 +2,15 @@
 
 Moved verbatim out of app.py (2026-10-01 breakdown). app.py re-exports every name below, so `from app import X` and `app.X` keep working."""
 
+import logging
 import os
 import re
 import subprocess
+
+logger = logging.getLogger(__name__)
+
+# Worktree cleanup helper (extracted 2026-11-28 to fix leaked locked entries)
+from branch_worktree_cleanup import cleanup_worktree as _cleanup_worktree  # noqa: E402
 
 
 def _detect_main_branch(repo_root):
@@ -67,6 +73,8 @@ def _check_merge_conflict(repo_root, main_branch, branch):
     import tempfile
 
     worktree_path = None
+    # Read timeout from env var with 30s default
+    worktree_add_timeout = int(os.environ.get("AGENT_MANAGER_WORKTREE_ADD_TIMEOUT", "30"))
     try:
         worktree_path = tempfile.mkdtemp(prefix="hub-merge-conflict-")
         # Create a detached worktree on origin/<branch>; --detach means the working
@@ -74,7 +82,7 @@ def _check_merge_conflict(repo_root, main_branch, branch):
         # to track, nothing to leave behind beyond the directory itself.
         add = subprocess.run(
             ["git", "worktree", "add", "--detach", "--quiet", worktree_path, f"origin/{branch}"],
-            cwd=str(repo_root), capture_output=True, text=True, timeout=30,
+            cwd=str(repo_root), capture_output=True, text=True, timeout=worktree_add_timeout,
         )
         if add.returncode != 0:
             return {"willConflict": None, "conflictFiles": [], "checked": False}
@@ -102,23 +110,20 @@ def _check_merge_conflict(repo_root, main_branch, branch):
         # Merge succeeded without conflicts (or was a no-op fast-forward that we
         # forced into a merge commit). Either way: no conflict files in the index.
         return {"willConflict": False, "conflictFiles": [], "checked": True}
+    except subprocess.TimeoutExpired:
+        # Log warning for timed-out worktree add
+        logger.warning(
+            "worktree add timed out after %ds for branch %s in %s",
+            worktree_add_timeout, branch, repo_root,
+        )
+        return {"willConflict": None, "conflictFiles": [], "checked": False}
     except (subprocess.SubprocessError, OSError, ValueError):
         return {"willConflict": None, "conflictFiles": [], "checked": False}
     finally:
         # Always clean up: even if the merge timed out or worktree add failed partway,
         # the directory (if created) must be removed so we don't leak on the host repo.
         if worktree_path:
-            try:
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", "--quiet", worktree_path],
-                    cwd=str(repo_root), capture_output=True, text=True, timeout=15,
-                )
-            except (subprocess.SubprocessError, OSError):
-                pass
-            try:
-                shutil.rmtree(worktree_path, ignore_errors=True)
-            except OSError:
-                pass
+            _cleanup_worktree(repo_root, worktree_path)
 
 
 def _check_sibling_conflict(repo_root, branch_a, branch_b):
