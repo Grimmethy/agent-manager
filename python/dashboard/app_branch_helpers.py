@@ -187,10 +187,27 @@ def _annotate_hub_sibling_conflicts(repo_root, branches):
     for siblings in by_hub.values():
         if len(siblings) < 2:
             continue
+        hub0 = siblings[0].get("hub") or {}
+        piece_branches = hub0.get("pieceBranches") or {}
+        separate = isinstance(piece_branches, dict) and len(piece_branches) > 1
+        branch_to_piece = {br: pid for pid, br in piece_branches.items()} if separate else {}
+        deps_by_piece = {}
+        if separate:
+            for st in hub0.get("subTasks") or []:
+                if isinstance(st, dict) and st.get("id"):
+                    deps_by_piece[st["id"]] = set(st.get("dependsOn") or [])
         for i, b in enumerate(siblings):
             conflicts_with = []
+            my_deps = deps_by_piece.get(branch_to_piece.get(b["branch"]), set())
             for j, other in enumerate(siblings):
                 if i == j:
+                    continue
+                # Separate-branch hubs: a piece is held behind an unmerged prerequisite it
+                # depends on. Otherwise only a real merge conflict (which implies the two
+                # pieces' changed files overlap) flags a sibling, so independent pieces
+                # with disjoint files never hold each other.
+                if separate and branch_to_piece.get(other["branch"]) in my_deps:
+                    conflicts_with.append(other["branch"])
                     continue
                 try:
                     sib = _check_sibling_conflict(repo_root, b["branch"], other["branch"])
@@ -438,9 +455,11 @@ def _summarize_hub(data, state):
         # done = merged/closed; built = done + finished-but-awaiting-merge (see coordinator-sweep.js childPhase)
         "progress": {"done": done_n, "built": built_n, "total": len(subs)},
         "subTasks": [
-            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase}
+            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase,
+             **({"dependsOn": list(st["dependsOn"])} if isinstance(st.get("dependsOn"), (list, tuple)) and st.get("dependsOn") else {})}
             for st, phase in zip(subs, phases)
         ],
+        **({"pieceBranches": dict(data["pieceBranches"])} if isinstance(data.get("pieceBranches"), dict) and data.get("pieceBranches") else {}),
         "integrationGate": {"status": gate.get("status"), "checks": gate.get("checks")},
         "blockedReason": data.get("blockedReason"),
         # Ready to merge = every piece is BUILT (finished, committed, waiting on the merge -- not necessarily merged already) and the

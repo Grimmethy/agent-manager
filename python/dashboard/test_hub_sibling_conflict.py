@@ -202,5 +202,39 @@ class TestHubSiblingConflict(ApplyLockTestMixin, unittest.TestCase):
                 p.stop()
 
 
+class TestSeparateBranchPieceSiblingConflicts(unittest.TestCase):
+    """FF-3: with pieces on separate branches, only dependency or file-overlap siblings count."""
+
+    def _branches(self, deps=None):
+        hub = {
+            "id": "hub-x",
+            "pieceBranches": {"p1": "agent/a", "p2": "agent/b"},
+            "subTasks": [
+                {"id": "p1"},
+                {"id": "p2", **({"dependsOn": deps} if deps else {})},
+            ],
+        }
+        return [{"branch": "agent/a", "hub": hub}, {"branch": "agent/b", "hub": hub}]
+
+    def _annotate(self, branches, will_conflict):
+        import app_branch_helpers as h
+        fake = {"willConflict": will_conflict, "conflictFiles": [], "checked": True}
+        with mock.patch.object(h, "_check_sibling_conflict", return_value=fake):
+            h._annotate_hub_sibling_conflicts("/nonexistent", branches)
+        return {b["branch"]: b["hubSiblingConflicts"] for b in branches}
+
+    def test_independent_pieces_have_no_sibling_conflict(self):
+        res = self._annotate(self._branches(), False)
+        self.assertEqual(res, {"agent/a": [], "agent/b": []})
+
+    def test_overlapping_files_conflict(self):
+        res = self._annotate(self._branches(), True)
+        self.assertEqual(res, {"agent/a": ["agent/b"], "agent/b": ["agent/a"]})
+
+    def test_dependent_piece_is_held_behind_its_prerequisite(self):
+        res = self._annotate(self._branches(deps=["p1"]), False)
+        self.assertEqual(res, {"agent/a": [], "agent/b": ["agent/a"]})
+
+
 if __name__ == "__main__":
     unittest.main()
