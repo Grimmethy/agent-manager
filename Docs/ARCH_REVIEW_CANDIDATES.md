@@ -3971,3 +3971,32 @@ Benefits:
 Eliminates a class of silent data-loss bugs caused by concurrent writes. The requeue operation becomes robust against both intra-process and cross-process races, ensuring that requeue intent is never silently dropped.
 
 NOTE: The second reviewer found no issues with the original draft (all claims verified against source, solutions deemed reasonable), so no changes were applied.
+
+### AC-855 · AC-833a: Extract explicit initialization function from task-sources.js
+Strength: Strong
+Split-Depth: 1
+Files: src/task-sources.js
+
+Problem:
+src/task-sources.js currently registers task sources into a global registry as a side effect of module initialization. This implicit registration is fragile: any module that reads the registry (like apply-core.js's usesGroupB) silently depends on task-sources.js being loaded first, with no visible contract. The side effect is buried in module load order, making it easy to break by reordering requires or removing the require entirely.
+
+Solution:
+Extract the side-effect registration logic from task-sources.js into an exported function (e.g., `initializeSources()` or `registerSources()`). The function should perform the same registry registration that currently happens at module load time. Keep the existing side-effect behavior intact during the transition (or remove it if no other module depends on it -- verify by checking if any other file requires task-sources.js solely for side effects). The function should be idempotent or protected against double-registration.
+
+Benefits:
+Makes the dependency explicit and self-documenting. The initialization function can be called intentionally, making the contract visible. Idempotency prevents issues if the module is loaded multiple times. Sets up the foundation for the next step where apply-core.js will call this function explicitly.
+
+### AC-856 · AC-833b: Replace hidden require with explicit initialization call in apply-core.js
+Strength: Strong
+Split-Depth: 1
+Files: src/lib/apply-core.js
+Depends-On: AC-855
+
+Problem:
+src/lib/apply-core.js contains an unassigned `require('../task-sources.js')` that relies on task-sources.js being loaded for its side effects. This is a hidden dependency: if the require is removed or reordered, `getRegisteredSource()` returns undefined and `usesGroupB` misroutes tasks to Group B. The dependency is not visible in the code's structure.
+
+Solution:
+Replace the unassigned `require('../task-sources.js')` with an explicit call to the initialization function exported by AC-833a (e.g., `require('../task-sources.js').initializeSources()` or a separate `initializeSources()` import). Add a comment explaining: (1) why the initialization is needed, (2) what happens if it's missing (silently misroutes tasks to Group B). Place the call at module load time (top-level) but make it a visible, named function call rather than a side-effect require.
+
+Benefits:
+Makes the dependency explicit and self-documenting. The initialization call is now a visible, intentional action rather than a hidden side effect. If the require is accidentally removed or reordered, the code will fail loudly (missing function) instead of silently misrouting tasks. The comment serves as documentation for future maintainers about the consequence of removing this line.
