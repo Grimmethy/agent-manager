@@ -374,3 +374,47 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
         b.update(get_verdict(queue_dir, branch, sha, verdicts))
     branch_reverify.annotate_reverify(branches)
     return branches
+
+
+def _piece_result(piece_name, hub_name, verdict, status):
+    return {"piece_name": piece_name, "hub_name": hub_name, "verdict": verdict, "status": status}
+
+
+def compute_piece_branch_verdict(branch_name, *, repo_root=None, main_branch="master", run_git=None,
+                                 queue_dir=None, hub_lookup=None):
+    """Per-piece verdict for one hub piece branch: {piece_name, hub_name, verdict, status}.
+
+    Judges the PIECE's own diff (origin/<main>...origin/<branch>) and whether it touches tests, never the whole hub:
+    the hub is resolved only to name it (resolve_owner) and never changes the verdict. Like every deterministic
+    check this never returns "merge" (that needs a real review): a clean piece is "hold", a problem is
+    "needs-work" or "discard". Dependencies (run_git, repo_root, hub_lookup) are injected, as elsewhere in this
+    module. Never raises: any failure yields a "hold" result whose status names the cause.
+    """
+    piece_name = str(branch_name or "").split("/", 1)[-1]
+    hub_name = None
+    if not branch_name or run_git is None or repo_root is None:
+        return _piece_result(piece_name, hub_name, "hold", "cannot verify: no branch, repo root or git runner")
+    try:
+        task_ids, hub_id = resolve_owner(repo_root, main_branch, branch_name, run_git, queue_dir, hub_lookup)
+        hub_name = hub_id
+        if task_ids:
+            piece_name = task_ids[0]
+    except Exception as exc:  # noqa: BLE001 -- best-effort owner lookup
+        logger.warning("Owner lookup failed for %s (non-fatal): %s", branch_name, exc)
+    try:
+        verdict, reasons = run_deterministic_checks(repo_root, main_branch, branch_name, run_git)
+    except Exception as exc:  # noqa: BLE001 -- never break the hub card listing
+        logger.warning("Piece verdict checks failed for %s (non-fatal): %s", branch_name, exc)
+        return _piece_result(piece_name, hub_name, "hold", f"checks could not run: {type(exc).__name__}")
+    if verdict in VERDICTS and verdict != "merge":
+        return _piece_result(piece_name, hub_name, verdict, "; ".join(reasons) or verdict)
+    ok, out = _git_out(run_git, ["diff", "--name-only", f"origin/{main_branch}...origin/{branch_name}"], repo_root)
+    if not ok:
+        return _piece_result(piece_name, hub_name, "hold", "could not read the piece's diff")
+    files = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not files:
+        return _piece_result(piece_name, hub_name, "hold", "piece has no diff against " + main_branch)
+    tests = [f for f in files if re.search(r"(^|/)(test_[^/]*|[^/]*_test\.py|[^/]*\.test\.[a-z]+|tests?)(/|$)", f)]
+    if not tests:
+        return _piece_result(piece_name, hub_name, "hold", f"no conflicts; {len(files)} file(s) changed, no tests touched")
+    return _piece_result(piece_name, hub_name, "hold", f"no conflicts; {len(files)} file(s) changed, {len(tests)} test file(s)")
