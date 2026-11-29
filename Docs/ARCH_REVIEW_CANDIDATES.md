@@ -3971,3 +3971,32 @@ Benefits:
 Eliminates a class of silent data-loss bugs caused by concurrent writes. The requeue operation becomes robust against both intra-process and cross-process races, ensuring that requeue intent is never silently dropped.
 
 NOTE: The second reviewer found no issues with the original draft (all claims verified against source, solutions deemed reasonable), so no changes were applied.
+
+### AC-853 · AC-254a: Refactor `incident-amplification.js` to accept injected dependencies
+Strength: Strong
+Split-Depth: 1
+Files: src/incident-amplification.js
+
+Problem:
+`runAmplificationSweep` directly imports `grepCodebase` from `grep-codebase-tool.js` and `writeSideFindingInbox` from `side-finding.js`, creating tight coupling to specific implementations. This makes testing difficult (must mock entire modules) and prevents substitution of implementations (e.g., for a different grep backend or filing mechanism).
+
+Solution:
+Add a `DependencyContainer` class to `src/incident-amplification.js` that bundles the grep and filing functions. Modify `runAmplificationSweep` to accept a container instance instead of relying on direct imports. Remove the direct `require()` calls for `grepCodebase` and `writeSideFindingInbox`. The container exposes `grep(query, dir, root)` and `writeFinding(finding, options)` methods that match the current signatures.
+
+Benefits:
+Decouples amplification logic from specific grep/filing implementations. Enables unit testing with injected mocks. Allows future substitution of implementations without modifying amplification code. Establishes an explicit dependency graph.
+
+### AC-854 · AC-254b: Add wrapper classes and update call sites
+Strength: Strong
+Split-Depth: 1
+Files: src/grep-codebase-tool.js, src/side-finding.js, src/local-client.js
+Depends-On: AC-853
+
+Problem:
+The `DependencyContainer` from AC-254a expects functions with specific signatures, but `grep-codebase-tool.js` exports a plain function and `side-finding.js` exports a plain function. Callers in `local-client.js` currently invoke these modules directly. Without wrapper classes, callers must manually wire dependencies each time they use amplification.
+
+Solution:
+Add a `GrepCodebase` class to `src/grep-codebase-tool.js` that wraps `grepCodebase` with a `grep()` method. Add a `SideFindingInbox` class to `src/side-finding.js` that wraps `writeSideFindingInbox` with a `writeFinding()` method. Update `src/local-client.js` to import `DependencyContainer` from `incident-amplification.js`, instantiate it with `GrepCodebase` and `SideFindingInbox`, and pass the container to `runAmplificationSweep`.
+
+Benefits:
+Provides a clean, encapsulated API for dependency wiring. Makes the dependency graph explicit in `local-client.js`. Enables future callers to easily adopt the container pattern. Wrapper classes can evolve independently (e.g., add logging, metrics) without changing the container interface.
