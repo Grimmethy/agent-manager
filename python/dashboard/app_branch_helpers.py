@@ -2,9 +2,30 @@
 
 Moved verbatim out of app.py (2026-10-01 breakdown). app.py re-exports every name below, so `from app import X` and `app.X` keep working."""
 
+import logging
 import os
 import re
 import subprocess
+
+logger = logging.getLogger(__name__)
+
+
+def _worktree_add_timeout():
+    """Return the configured timeout (in seconds) for ``git worktree add``.
+
+    Reads ``AGENT_MANAGER_WORKTREE_ADD_TIMEOUT`` at call time. Returns 30 when the
+    value is unset, non-numeric, non-finite, or <= 0.
+    """
+    raw = os.environ.get("AGENT_MANAGER_WORKTREE_ADD_TIMEOUT")
+    if not raw:
+        return 30
+    try:
+        value = int(raw)
+    except (ValueError, TypeError):
+        return 30
+    if value <= 0:
+        return 30
+    return value
 
 
 def _detect_main_branch(repo_root):
@@ -69,13 +90,21 @@ def _check_merge_conflict(repo_root, main_branch, branch):
     worktree_path = None
     try:
         worktree_path = tempfile.mkdtemp(prefix="hub-merge-conflict-")
+        add_timeout = _worktree_add_timeout()
         # Create a detached worktree on origin/<branch>; --detach means the working
         # tree points at HEAD of that ref without creating a local branch -- nothing
         # to track, nothing to leave behind beyond the directory itself.
-        add = subprocess.run(
-            ["git", "worktree", "add", "--detach", "--quiet", worktree_path, f"origin/{branch}"],
-            cwd=str(repo_root), capture_output=True, text=True, timeout=30,
-        )
+        try:
+            add = subprocess.run(
+                ["git", "worktree", "add", "--detach", "--quiet", worktree_path, f"origin/{branch}"],
+                cwd=str(repo_root), capture_output=True, text=True, timeout=add_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "git worktree add timed out for branch %s after %d seconds",
+                branch, add_timeout,
+            )
+            return {"willConflict": None, "conflictFiles": [], "checked": False}
         if add.returncode != 0:
             return {"willConflict": None, "conflictFiles": [], "checked": False}
 
