@@ -707,3 +707,22 @@ Remove the function body (lines 88–123, including the JSDoc comment block star
 
 Benefits:
 Eliminates a complex, misleading utility that no execution path ever reaches. Future readers will no longer wonder why `releaseLeasesWhenLimited` exists or whether they should wire it in. Reduces the public surface of the module and removes a potential source of confusion if someone later tries to call it without realizing it was never integrated.
+
+### AC-47 · Remove unused `resetState` function and misleading comment
+Strength: Strong
+Files: src/rx580-automation.js
+Symbol: resetState
+
+Problem:
+The `resetState` function definition is genuinely dead code: a grep across the entire codebase (including `test/rx580-automation.test.js`) found zero call sites, and no `eval()` or dynamic `require()` patterns could invoke it indirectly. The comment on lines 22-23 references "calling the internal reset exposed for testing," but that reset function no longer exists, leaving behind a misleading description of the intended testing approach.
+
+Solution:
+Remove the `resetState` function definition from `src/rx580-automation.js` (the exact lines will be in the truncated portion beyond line 160). Update the comment on lines 22-23 to remove the reference to "calling the internal reset" and clarify that tests should use module re-requiring only. No call sites need updating since none exist.
+
+Benefits:
+Eliminates dead code that could confuse future readers about the testing strategy. Removes the misleading comment that references a non-existent reset function, preventing wasted debugging time if someone tries to invoke it. Reduces the module's public surface area and maintenance burden.
+
+---
+
+**SIDE-FINDING**: Misleading test-instruction comment
+The comment on lines 22-23 of `src/rx580-automation.js` references "calling the internal reset exposed for testing" which no longer exists. This could cause future developers to search for a non-existent reset function or assume the module has a testing API it doesn't actually expose.
