@@ -36,14 +36,12 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   const msg = sourceLane
     ? `Assign ${label} to ${instanceId}? This will stop ${sourceLane}'s current work on it and hand it to ${instanceId}. If ${instanceId} is currently working on something else, that task will also be cancelled and requeued.`
     : `Assign ${label} to ${instanceId}? If it's currently working on something else, that task will be cancelled and requeued.`;
-  if (!confirm(msg)) {
-    return;
-  }
-  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ taskId }),
-  });
+  // In-page confirmation (replaces native confirm()): uses the shared modal-backdrop /
+  // modal-content pair so the operator can read the full warning without a
+  // browser-driven dialog that blocks the thread and can't be clicked by a remote
+  // operator. Cancel returns before the POST; Confirm proceeds exactly as the old
+  // confirm() gate did.
+  await confirmAssignTask(instanceId, taskId, msg);
   // Back to the type picker for this card's next assignment, rather than staying
   // drilled into whatever type was just used -- the confirm() above already gated
   // this on the operator actually going through with it (a decline returns before
@@ -52,6 +50,60 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   delete selectedWorkerTaskType[instanceId];
   pendingWorkerAssign[instanceId] = taskId;
   await renderWorkers();
+}
+
+// In-page confirmation dialog for assigning a task to a worker. Mirrors the dashboard's
+// existing modal-backdrop / modal-content pattern (see task-detail-modal.js,
+// sidebar-and-claude-panels.js, analytics-and-discovery.js, branches-joblist-hardware-tabs.js):
+// set modal-content.innerHTML, add 'open' to modal-backdrop, close via closeDetail().
+// Cancel returns without side effects; Confirm POSTs to /api/instances/<id>/assign-task
+// and then closes the dialog.
+async function confirmAssignTask(instanceId, taskId, message) {
+  const backdrop = document.getElementById('modal-backdrop');
+  const content = document.getElementById('modal-content');
+  if (!backdrop || !content) {
+    // Fallback: if the modal container is missing for some reason, fall back to
+    // native confirm so the operator isn't stuck. This should never happen in
+    // normal operation since modal-backdrop/modal-content are in index.html.
+    if (!confirm(message)) return;
+    return;
+  }
+  content.innerHTML = `
+    <button class="close" onclick="closeDetail()">&times;</button>
+    <h2>Confirm task assignment</h2>
+    <div style="margin:12px 0; white-space:pre-wrap; font-family:inherit; font-size:14px; line-height:1.5">${escapeHtml(message)}</div>
+    <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:16px">
+      <button type="button" class="secondary" id="confirm-assign-cancel">Cancel</button>
+      <button type="button" class="action" id="confirm-assign-ok">Confirm</button>
+    </div>
+  `;
+  backdrop.classList.add('open');
+  document.getElementById('confirm-assign-cancel').onclick = () => {
+    closeDetail();
+  };
+  document.getElementById('confirm-assign-ok').onclick = async () => {
+    document.getElementById('confirm-assign-ok').disabled = true;
+    document.getElementById('confirm-assign-cancel').disabled = true;
+    try {
+      await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId }),
+      });
+      closeDetail();
+    } catch (e) {
+      content.innerHTML = `
+        <button class="close" onclick="closeDetail()">&times;</button>
+        <h2>Assignment failed</h2>
+        <div style="margin:12px 0; color:var(--bad)">${escapeHtml(e.message || 'Unknown error')}</div>
+        <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:16px">
+          <button type="button" class="secondary" onclick="closeDetail()">Close</button>
+        </div>
+      `;
+      document.getElementById('confirm-assign-ok').disabled = false;
+      document.getElementById('confirm-assign-cancel').disabled = false;
+    }
+  };
 }
 
 async function setClaudePaused(paused) {
