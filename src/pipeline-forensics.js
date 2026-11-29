@@ -41,6 +41,7 @@ const VALUE_COOLDOWN_DAYS = 21;         // a source flagged once is re-eligible 
 // the signal: the zero-hit-harness history marker, then the same keyword buckets applied to
 // needsClarification.reason AND the detail of the terminal exhausted/needs-clarification
 // history entry, then the botched-decompose / turn-budget markers this pipeline stamps.
+// Reasons in DESIGN_DECISION_REASONS (e.g. 'design-decision') are excluded from the signature; see ./nc-reasons.js.
 function signatureForClarificationTask(task) {
   const source = task.source || 'unknown';
   if (hasZeroHitHarnessSearch(task)) return `${source}::harness-search-zero-results`;
