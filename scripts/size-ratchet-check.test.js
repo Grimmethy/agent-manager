@@ -45,20 +45,24 @@ function branch(r, edits) {
   git(r.root, 'commit', '-q', '-m', 'work');
 }
 
-test('a branch that grows a listed file past its cap fails and names the file', () => {
+test('a branch that grows a listed file past its cap is not failed: exit 0, the file is listed on stdout', () => {
   const r = repo({ 'src/big.js': lines(510) }, { files: { 'src/big.js': 510 }, functions: {} });
   branch(r, { 'src/big.js': lines(520) });
   const res = run(r, ['--base', 'main']);
-  assert.equal(res.status, 1);
-  assert.match(res.err, /file src\/big\.js grew to 520 lines \(cap 510\)/);
+  assert.equal(res.status, 0);
+  assert.match(res.out, /size ratchet: 1 over the cap \(listed, not blocking; a refactor task is due for each file\)\nfile src\/big\.js grew to 520 lines \(cap 510\)/);
+  assert.equal(res.err, '');
+  const strict = run(r, ['--base', 'main', '--strict']);
+  assert.equal(strict.status, 1);
+  assert.match(strict.out, /file src\/big\.js grew to 520 lines \(cap 510\)/);
 });
 
-test('a branch that adds a new file over the limit fails as not on the allowlist', () => {
+test('a branch that adds a new file over the limit is not failed: exit 0, listed as not on the allowlist', () => {
   const r = repo({ 'src/a.js': lines(3) }, { files: {}, functions: {} });
   branch(r, { 'src/new.js': lines(501) });
   const res = run(r, ['--base', 'main']);
-  assert.equal(res.status, 1);
-  assert.match(res.err, /file src\/new\.js has 501 lines and is not on the allowlist/);
+  assert.equal(res.status, 0);
+  assert.match(res.out, /file src\/new\.js has 501 lines and is not on the allowlist/);
 });
 
 test('only changed files are scanned: an unrelated unlisted oversized file does not fail the check', () => {
@@ -79,4 +83,14 @@ test('a missing --base, or a base that does not exist, exits 2', () => {
   const r = repo({ 'src/a.js': lines(3) }, { files: {}, functions: {} });
   assert.equal(run(r, []).status, 2);
   assert.equal(run(r, ['--base', 'no-such-ref']).status, 2);
+});
+
+test('a clean branch prints no offender line, with or without --strict', () => {
+  const r = repo({ 'src/a.js': lines(3) }, { files: {}, functions: {} });
+  branch(r, { 'src/b.js': lines(10) });
+  for (const args of [['--base', 'main'], ['--base', 'main', '--strict']]) {
+    const res = run(r, args);
+    assert.equal(res.status, 0);
+    assert.doesNotMatch(res.out, /over the cap/);
+  }
 });
