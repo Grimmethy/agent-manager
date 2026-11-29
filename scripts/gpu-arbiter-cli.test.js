@@ -95,8 +95,11 @@ function cliEnv(pd, extra = {}) {
 }
 
 // Spawns `hold`; resolves lines as they arrive and the exit code.
-function startHold(args, pd) {
-  const cp = spawn(process.execPath, [CLI, 'hold', ...args], { env: cliEnv(pd), stdio: ['ignore', 'pipe', 'pipe'] });
+function startHold(args, pd) { return startCmd('hold', args, pd, 'ignore'); }
+// Spawns `lease` with a stdin pipe the test holds open (closing it is how the caller says the call is over).
+function startLease(args, pd, env = {}) { return startCmd('lease', args, pd, 'pipe', env); }
+function startCmd(cmd, args, pd, stdin, env = {}) {
+  const cp = spawn(process.execPath, [CLI, cmd, ...args], { env: cliEnv(pd, env), stdio: [stdin, 'pipe', 'pipe'] });
   const lines = [];
   let buf = '';
   let err = '';
@@ -340,4 +343,138 @@ test('direct ticket yields to every other class', async () => {
     owner.kill('SIGKILL');
     h.cp.kill('SIGKILL');
   }
+});
+
+// ---- lease: one ticket per proxied call, in its own process ----
+const leaseTickets = (pd) => { try { return fs.readdirSync(holdTicketsDir(pd)).filter((n) => n.endsWith('.json')); } catch { return []; } };
+const leaseEvents = (pd) => historyLines(pd).filter((l) => l.type === 'gpu-lease' || l.event_type === 'gpu-lease' || l.kind === 'gpu-lease' || JSON.stringify(l).includes('gpu-lease'));
+
+test('lease: prints the granted line with waitedMs, holds the model, and closing its stdin releases with reason released and removes the ticket', async () => {
+  const pd = tmpPipeline();
+  const h = startLease(['--key', HOLD_KEY, '--cls', 'direct', '--model', 'm1', '--task', 'call-1', '--phase', 'chat'], pd);
+  try {
+    const granted = await h.waitFor('granted');
+    assert.deepEqual([granted.key, granted.cls, granted.taskId, granted.phase, granted.pid], [HOLD_KEY, 'direct', 'call-1', 'chat', h.cp.pid]);
+    assert.ok(Number.isInteger(granted.waitedMs) && granted.waitedMs >= 0);
+    const names = leaseTickets(pd);
+    assert.equal(names.length, 1);
+    const ticket = JSON.parse(fs.readFileSync(path.join(holdTicketsDir(pd), names[0]), 'utf8'));
+    assert.deepEqual([ticket.pid, ticket.cls, ticket.holding, ticket.model, ticket.taskId], [h.cp.pid, 'direct', true, 'm1', 'call-1']);
+    const st = JSON.parse(runCli(['status', '--key', HOLD_KEY], pd).stdout);
+    assert.equal(st.holder && st.holder.pid, h.cp.pid);
+    h.cp.stdin.end();
+    const released = await h.waitFor('released');
+    assert.equal(released.reason, 'released');
+    assert.ok(released.heldMs >= 0);
+    assert.equal((await h.exited).code, 0);
+    assert.deepEqual(leaseTickets(pd), [], 'ticket removed on release');
+    assert.deepEqual(leaseEvents(pd).map((e) => e.event), ['start', 'release']);
+  } finally { h.cp.kill('SIGKILL'); }
+});
+
+test('lease: --max-hold-ms releases with reason max-hold while stdin is still open', async () => {
+  const pd = tmpPipeline();
+  const h = startLease(['--key', HOLD_KEY, '--max-hold-ms', '300'], pd);
+  try {
+    await h.waitFor('granted');
+    const released = await h.waitFor('released');
+    assert.equal(released.reason, 'max-hold');
+    assert.ok(released.heldMs >= 250, `held ${released.heldMs}ms`);
+    assert.equal((await h.exited).code, 0);
+    assert.deepEqual(leaseTickets(pd), []);
+  } finally { h.cp.kill('SIGKILL'); }
+});
+
+test('lease: SIGTERM releases with reason signal:SIGTERM and removes the ticket', async () => {
+  const pd = tmpPipeline();
+  const h = startLease(['--key', HOLD_KEY], pd);
+  try {
+    await h.waitFor('granted');
+    h.cp.kill('SIGTERM');
+    assert.equal((await h.waitFor('released')).reason, 'signal:SIGTERM');
+    assert.equal((await h.exited).code, 0);
+    assert.deepEqual(leaseTickets(pd), []);
+  } finally { h.cp.kill('SIGKILL'); }
+});
+
+test('lease: a cancel-below from a higher class ends the helper by itself within the grace (reason cancelled, not killed) and the ticket is gone', async () => {
+  const pd = tmpPipeline();
+  const h = startLease(['--key', HOLD_KEY, '--cls', 'direct'], pd);
+  try {
+    await h.waitFor('granted');
+    // Not spawnSync: this test process is the helper's parent and must stay free to reap it, or the exited helper is a zombie that still counts as alive.
+    const r = await new Promise((res) => {
+      const cp = spawn(process.execPath, [CLI, 'cancel-below', '--key', HOLD_KEY, '--cls', 'interactive'], { env: cliEnv(pd), stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = ''; cp.stdout.on('data', (d) => { stdout += d; });
+      cp.on('exit', (status) => res({ status, stdout }));
+    });
+    assert.equal(r.status, 0);
+    const rows = JSON.parse(r.stdout);
+    assert.deepEqual(rows.map((x) => [x.pid, x.cls, x.action]), [[h.cp.pid, 'direct', 'exited']]);   // it let go before the SIGKILL
+    assert.equal((await h.waitFor('released')).reason, 'cancelled');
+    const ex = await h.exited;
+    assert.deepEqual([ex.code, ex.sig], [0, null]);
+    assert.deepEqual(leaseTickets(pd), [], 'ticket removed');
+  } finally { h.cp.kill('SIGKILL'); }
+});
+
+test('lease: a helper killed outright leaves a ticket the next reader sweeps, and a second lease is then granted', async () => {
+  const pd = tmpPipeline();
+  const h = startLease(['--key', HOLD_KEY], pd);
+  await h.waitFor('granted');
+  h.cp.kill('SIGKILL');
+  await h.exited;
+  assert.equal(leaseTickets(pd).length, 1, 'the killed helper could not remove its ticket');
+  const h2 = startLease(['--key', HOLD_KEY], pd);
+  try {
+    await h2.waitFor('granted');
+    assert.equal(leaseTickets(pd).length, 1, 'only the new ticket is left');
+    h2.cp.stdin.end();
+    await h2.exited;
+    assert.deepEqual(leaseTickets(pd), []);
+  } finally { h2.cp.kill('SIGKILL'); }
+});
+
+test('lease: a second lease waits for the first and is granted when the first releases; cancelled while waiting it prints not-granted and exits 3', async () => {
+  const pd = tmpPipeline();
+  const first = startLease(['--key', HOLD_KEY, '--cls', 'direct', '--task', 'first'], pd);
+  let second = null; let third = null;
+  try {
+    await first.waitFor('granted');
+    second = startLease(['--key', HOLD_KEY, '--cls', 'direct', '--task', 'second'], pd);
+    await new Promise((r) => setTimeout(r, 700));
+    assert.equal(second.lines.length, 0, 'the second helper is still waiting');
+    first.cp.stdin.end();
+    await first.exited;
+    const g = await second.waitFor('granted');
+    assert.ok(g.waitedMs >= 500, `waited ${g.waitedMs}ms`);
+    third = startLease(['--key', HOLD_KEY, '--cls', 'direct', '--task', 'third'], pd);
+    await new Promise((r) => setTimeout(r, 700));
+    assert.equal(third.lines.length, 0);
+    const waiting = leaseTickets(pd).map((n) => path.join(holdTicketsDir(pd), n)).find((fp) => JSON.parse(fs.readFileSync(fp, 'utf8')).taskId === 'third');
+    fs.writeFileSync(waiting, JSON.stringify({ ...JSON.parse(fs.readFileSync(waiting, 'utf8')), cancelRequested: true }));
+    const ng = await third.waitFor('not-granted');
+    assert.equal(ng.reason, 'cancelled');
+    assert.equal((await third.exited).code, 3);
+    assert.equal(leaseTickets(pd).length, 1, 'only the holder is left');
+  } finally { first.cp.kill('SIGKILL'); if (second) second.cp.kill('SIGKILL'); if (third) third.cp.kill('SIGKILL'); }
+});
+
+test('lease: refuses an unknown --cls, a missing --key and a bad --max-hold-ms -- exit 1, no ticket written', () => {
+  const pd = tmpPipeline();
+  const cases = [
+    ['--key', HOLD_KEY, '--cls', 'bogus'],
+    ['--cls', 'direct'],
+    ['--local'],
+    ['--key', HOLD_KEY, '--max-hold-ms', 'soon'],
+    ['--key', HOLD_KEY, '--max-hold-ms', '0'],
+    ['--key', HOLD_KEY, '--max-hold-ms', '1.5'],
+  ];
+  for (const args of cases) {
+    const r = spawnSync(process.execPath, [CLI, 'lease', ...args], { encoding: 'utf8', env: cliEnv(pd), timeout: 10000, input: '' });
+    assert.equal(r.status, 1, `${args.join(' ')} should be refused, got ${r.status} ${r.stdout}`);
+    assert.match(r.stderr, /gpu-arbiter-cli lease:/);
+    assert.equal(r.stdout, '');
+  }
+  assert.deepEqual(fs.readdirSync(path.join(pd, 'instances')).filter((n) => n.startsWith('.gpu-tickets')), [], 'no ticket dir at all');
 });
