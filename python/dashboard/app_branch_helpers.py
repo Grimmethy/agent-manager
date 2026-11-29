@@ -164,6 +164,20 @@ def _check_sibling_conflict(repo_root, branch_a, branch_b):
     return {"willConflict": None, "conflictFiles": [], "checked": False}
 
 
+def _branch_changed_files(repo_root, main_branch, branch):
+    """Set of files a branch changed relative to its merge-base with main, or None if git fails."""
+    try:
+        r = subprocess.run(
+            ["git", "diff", "--name-only", f"origin/{main_branch}...origin/{branch}"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if r.returncode != 0:
+        return None
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
 def _annotate_hub_sibling_conflicts(repo_root, branches):
     """Mutates `branches` in place, adding `hubSiblingConflicts: [branch, ...]` to any
     branch whose coordinator hub has another still-unmerged sibling it would conflict
@@ -187,11 +201,41 @@ def _annotate_hub_sibling_conflicts(repo_root, branches):
     for siblings in by_hub.values():
         if len(siblings) < 2:
             continue
+        hub0 = siblings[0].get("hub") or {}
+        piece_branches = hub0.get("pieceBranches")
+        # Separate-branch hub (FF-3): only siblings a piece depends on, or whose changed files
+        # overlap its own, can hold it. A hub without pieceBranches keeps the check-every-pair behaviour.
+        separate = isinstance(piece_branches, dict) and len(piece_branches) > 1
+        branch_to_piece = {br: pid for pid, br in piece_branches.items()} if separate else {}
+        deps_by_piece = {}
+        files_by_branch = {}
+        if separate:
+            for st in hub0.get("subTasks") or []:
+                if isinstance(st, dict) and st.get("id"):
+                    deps_by_piece[st["id"]] = set(st.get("dependsOn") or [])
+            for s in siblings:
+                files_by_branch[s["branch"]] = _branch_changed_files(
+                    repo_root, s.get("mainBranch") or "main", s["branch"])
         for i, b in enumerate(siblings):
             conflicts_with = []
+            my_piece = branch_to_piece.get(b["branch"])
+            my_deps = deps_by_piece.get(my_piece, set())
             for j, other in enumerate(siblings):
                 if i == j:
                     continue
+                if separate:
+                    other_piece = branch_to_piece.get(other["branch"])
+                    if other_piece is not None and other_piece in my_deps:
+                        # Held behind its still-unmerged prerequisite.
+                        conflicts_with.append(other["branch"])
+                        continue
+                    reverse_dep = my_piece is not None and my_piece in deps_by_piece.get(other_piece, set())
+                    fa = files_by_branch.get(b["branch"])
+                    fb = files_by_branch.get(other["branch"])
+                    # Unknown changed files (git failure) -> fall back to checking the pair.
+                    overlap = fa is None or fb is None or bool(fa & fb)
+                    if not (reverse_dep or overlap):
+                        continue
                 try:
                     sib = _check_sibling_conflict(repo_root, b["branch"], other["branch"])
                 except (subprocess.SubprocessError, OSError):
@@ -421,6 +465,17 @@ def _summarize_hub(data, state):
     abandoned = [st.get("id") for st in subs if st.get("status") == "abandoned"]
     abandon_clear = not abandoned or data.get("abandonedPiecesWaived") is True
 
+    # Per-piece readiness (FF-4): a piece is ready when it is built, its own gate is clear, it is not abandoned (unless waived) and every
+    # dependsOn sibling has merged. A dependsOn id that is not a sibling counts as unmerged (safe default).
+    phase_by_id = {st.get("id"): ph for st, ph in zip(subs, phases)}
+
+    def _piece_ready(st, phase):
+        if phase != "built" or not gate_clear:
+            return False
+        if st.get("status") == "abandoned" and data.get("abandonedPiecesWaived") is not True:
+            return False
+        return all(phase_by_id.get(d) == "merged" for d in (st.get("dependsOn") or []))
+
     # Per-piece verdicts for the hub card (HUB0986-02). Imported lazily to
     # avoid a top-level dependency on hub_card (which depends on branch_verdicts).
     from hub_card import build_hub_card
@@ -438,7 +493,8 @@ def _summarize_hub(data, state):
         # done = merged/closed; built = done + finished-but-awaiting-merge (see coordinator-sweep.js childPhase)
         "progress": {"done": done_n, "built": built_n, "total": len(subs)},
         "subTasks": [
-            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase}
+            {"id": st.get("id"), "title": st.get("title"), "status": st.get("status"), "phase": phase,
+             "dependsOn": list(st.get("dependsOn") or []), "readyToMerge": _piece_ready(st, phase)}
             for st, phase in zip(subs, phases)
         ],
         "integrationGate": {"status": gate.get("status"), "checks": gate.get("checks")},
@@ -448,6 +504,7 @@ def _summarize_hub(data, state):
         "readyToMerge": bool(state == "done" or (all_children_built and gate_clear and abandon_clear)),
         "abandonedPieces": abandoned,
         "pieceVerdicts": piece_verdicts,
+        "pieceBranches": dict(data["pieceBranches"]) if isinstance(data.get("pieceBranches"), dict) else {},
     }
 
 
