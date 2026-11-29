@@ -3926,3 +3926,48 @@ Remove the first definition of each of the three functions, keeping only the sec
 
 Benefits:
 Eliminates dead code and the shadowing hazard, so developers editing the file will modify the function that actually runs. Static analysis tools will report accurately, and the file becomes easier to read and maintain. Test coverage and runtime behavior remain unchanged (since the first definitions were never reached), but the risk of future regressions from accidentally editing the wrong definition is removed.
+
+### AC-848 · Implicit Interface Contract via Duck-Typing Guards in gitRunner
+Strength: Strong
+Files: src/lib/apply-main-batch.js
+
+Problem:
+The `gitRunner` parameter in `apply-main-batch.js` uses `typeof X === 'function'` guards to conditionally invoke methods such as `quarantineDirtyTree`, `assertCleanTree`, `pruneRetractedCandidates`, and `retryPushAfterRebase`. This creates an implicit, scattered interface contract that is fragile to refactoring: if a method is renamed or removed, the code silently stops calling it without any error. The gitRunner object's interface is not declared anywhere, making it impossible to verify completeness or correctness without reading all call sites.
+
+Solution:
+Define an explicit interface (e.g., a `GitRunnerContract` type or interface) and validate it at initialization. This makes the dependency graph visible and fails loudly on missing methods.
+
+Benefits:
+Refactoring becomes safer because missing or renamed methods are caught at startup rather than silently producing incorrect behavior. The dependency graph is visible and auditable, reducing the cognitive load required to understand how `gitRunner` is used across the codebase.
+
+---
+
+### AC-849 · Silent Error Swallowing in Requeue Attribution
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The `classifyRequeue` call in `blocked-drain.js` uses `.catch(() => {})` to silently swallow all errors. If requeue attribution fails due to a network error, file system issue, or other failure, the task is still requeued but the attribution is lost with no visibility. Operators cannot audit why certain tasks were requeued, and a real infrastructure problem (such as an attribution service outage) is masked behind a "everything is working" facade.
+
+Solution:
+Log the error at least to stderr or a metrics system. Consider whether the requeue should be blocked if attribution is critical, or at least report the failure to a monitoring system.
+
+Benefits:
+Restores observability into the requeue attribution pipeline. Operators can detect and respond to failures in the attribution service, and audit trails for requeued tasks remain intact.
+
+---
+
+### AC-850 · TOCTOU Race in Requeue File Creation
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The `requeue` function in `blocked-drain.js` uses `fs.existsSync` to check if the destination file exists, then writes it with `fs.writeFileSync`. This is a classic Time-of-Check-Time-of-Use (TOCTOU) race condition. If two instances of blocked-drain run concurrently, or if a human manually creates the file between the check and write, the second write will overwrite the first, silently losing the requeue. The comment acknowledges the intra-call case but not the cross-process case.
+
+Solution:
+Use `fs.writeFileSync` with `{ flag: 'wx' }` (exclusive creation) to atomically create the file, or use a lock file mechanism. This prevents overwrites and makes the operation atomic.
+
+Benefits:
+Eliminates a class of silent data-loss bugs caused by concurrent writes. The requeue operation becomes robust against both intra-process and cross-process races, ensuring that requeue intent is never silently dropped.
+
+NOTE: The second reviewer found no issues with the original draft (all claims verified against source, solutions deemed reasonable), so no changes were applied.
