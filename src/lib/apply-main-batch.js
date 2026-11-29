@@ -36,6 +36,24 @@ function applyDirectToMainBatch(tasks, { repoRoot, pipelineDir, secondBrainDir, 
   }
 }
 
+// Encapsulates the three terminal artifact states (stale, skipped, needsConfirmation) so the main loop body stays focused on the apply/stage workflow. Each branch records the result and returns it to signal the caller to `continue`; returns `null` when the artifact should proceed to staging.
+function handleArtifactOutcome(task, artifact, results, brainDumpPath) {
+  if (artifact && artifact.stale === true) {
+    results[task.id] = { succeeded: false, stale: true, reason: artifact.reason || 'stale apply result -- source changed after approval, nothing applied' };
+    return results[task.id];
+  }
+  if (artifact && artifact.skipped) {
+    results[task.id] = { succeeded: true, doneMarker: artifact.reason };
+    closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+    return results[task.id];
+  }
+  if (artifact && artifact.needsConfirmation) {
+    results[task.id] = artifact; // -> awaiting-confirm/, nothing staged for this one
+    return results[task.id];
+  }
+  return null;
+}
+
 function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state }) {
   const results = {};
   const eligible = [];
@@ -87,19 +105,8 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
       // the success branch.) Route every stale artifact to the non-success shape the
       // single-task path already uses for stale results (apply-group-a.js:51):
       // succeeded:false, so recordApplyOutcome files it apply-failed, not applied.
-      if (artifact && artifact.stale === true) {
-        results[task.id] = { succeeded: false, stale: true, reason: artifact.reason || 'stale apply result -- source changed after approval, nothing applied' };
-        continue;
-      }
-      if (artifact && artifact.skipped) {
-        results[task.id] = { succeeded: true, doneMarker: artifact.reason };
-        closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
-        continue;
-      }
-      if (artifact && artifact.needsConfirmation) {
-        results[task.id] = artifact; // -> awaiting-confirm/, nothing staged for this one
-        continue;
-      }
+      const outcome = handleArtifactOutcome(task, artifact, results, brainDumpPath);
+      if (outcome) continue;
       const files = artifact.files || [artifact.file];
       assertStageableFiles(task, files);
       // 2026-09-16: task-logs/ is gitignored (see task-log-store.js's own 2026-09-15
