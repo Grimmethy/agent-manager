@@ -105,6 +105,50 @@ function runHold(key, dir) {
   }, HOLD_POLL_MS);
 }
 
+// `lease` -- like hold but acquires a non-hold place ticket and observes onCancel as an event.
+// Refuses (exit 1, nothing written) if --key is missing. Exits 0 on release; logs as 'gpu-lease' events.
+function runLease(key, dir) {
+  const fail = (code, msg) => { process.stderr.write(`gpu-arbiter-cli lease: ${msg}\n`); process.exit(code); };
+  const cls = arg('cls', 'direct');
+  if (!Object.prototype.hasOwnProperty.call(arb.CLASS_RANK, cls)) fail(1, `unknown --cls '${cls}' (one of ${Object.keys(arb.CLASS_RANK).join(', ')})`);
+  const taskId = arg('task', null);
+  const pd = pipelineDir();
+  const { logPipelineEvent } = require(path.join(__dirname, '..', 'src', 'pipeline-history.js'));
+
+  const base = { key, cls, pid: process.pid, taskId };
+  let handle = null;
+  let startedMs = null;
+  let done = false;
+  let maxTimeout = null;
+  const maxHoldMs = Number(arg('max-hold', '0')) || 0;
+  const finish = (reason) => {
+    if (done) return;
+    done = true;
+    if (maxTimeout) clearTimeout(maxTimeout);
+    if (handle) {
+      handle.release();
+      const heldMs = Date.now() - startedMs;
+      emitLine({ event: 'released', ...base, reason, heldMs });
+      logPipelineEvent(pd, 'gpu-lease', { event: 'release', ...base, reason, heldMs });
+    }
+    process.exit(0);
+  };
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => finish(`signal:${sig}`));
+
+  process.stdin.resume();
+  process.stdin.on('end', () => finish('stdin-end'));
+  process.stdin.on('close', () => finish('stdin-close'));
+
+  handle = arb.acquire(dir, { cls, lockKey: key, taskId, onCancel: () => finish('cancelled') });
+  startedMs = Date.now();
+  emitLine({ event: 'leased', ...base, startedAt: new Date(startedMs).toISOString() });
+  logPipelineEvent(pd, 'gpu-lease', { event: 'start', ...base });
+
+  if (maxHoldMs > 0) {
+    maxTimeout = setTimeout(() => finish('max-hold'), maxHoldMs);
+  }
+}
+
 const cmd = process.argv[2];
 const { localOllamaLockKey, remoteLaneLockKeys } = require(path.join(__dirname, '..', 'src', 'lib', 'ollama-lock-key.js'));
 // The serialization key the arbiter functions look tickets up by (model is only a key when nothing better is given).
@@ -119,10 +163,17 @@ function resolveKey() {
 const model = resolveKey();
 const dir = instancesDir();
 
+if (cmd === 'lease' && !process.argv.includes('--key') && !process.argv.includes('--local')) {
+  process.stderr.write('gpu-arbiter-cli lease: --key <endpoint key, e.g. ollama-<host>-<port>> is required\n');
+  process.exit(1);
+}
+
 if (!dir) { process.stderr.write('gpu-arbiter-cli: cannot resolve instances dir\n'); process.exit(2); }
 
 if (cmd === 'hold') {
   runHold(model, dir);
+} else if (cmd === 'lease') {
+  runLease(model, dir);
 } else if (model === null) {
   process.stdout.write(cmd === 'status' ? JSON.stringify({ holder: null, waiting: [] }) : '[]');
 } else if (cmd === 'cancel-below') {
