@@ -420,6 +420,13 @@ def _summarize_hub(data, state):
     # `abandonedPiecesWaived: true` is the owner's explicit "merge it anyway".
     abandoned = [st.get("id") for st in subs if st.get("status") == "abandoned"]
     abandon_clear = not abandoned or data.get("abandonedPiecesWaived") is True
+
+    # Per-piece verdicts for the hub card (HUB0986-02). Imported lazily to
+    # avoid a top-level dependency on hub_card (which depends on branch_verdicts).
+    from hub_card import build_hub_card
+
+    piece_verdicts = build_hub_card(data)
+
     return {
         "id": data.get("id"),
         "title": data.get("title"),
@@ -440,6 +447,7 @@ def _summarize_hub(data, state):
         # integration gate has passed or was skipped. A hub already in done/ shipped.
         "readyToMerge": bool(state == "done" or (all_children_built and gate_clear and abandon_clear)),
         "abandonedPieces": abandoned,
+        "pieceVerdicts": piece_verdicts,
     }
 
 
