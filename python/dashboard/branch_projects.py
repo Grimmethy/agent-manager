@@ -19,6 +19,8 @@ _lock = threading.Lock()
 _state = {"cache": {}, "thread": None}  # cache: real repo root -> {"at": epoch, "branches": [...], "error": str|None}
 _queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
 _current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
+_epoch = {}  # real repo root -> int, bumped on every verdict recorded for that project (guarded by _lock)
+_overlay = {}  # real repo root -> {branch: {headSha, verdict, reasons, source, verifiedAt}} recorded since the last clean scan (guarded by _lock)
 
 # Per-project scan timeout: a single project's git fetch + per-branch work must finish within this window
 # or the project is marked errored and the queue keeps moving. Default 30 s (enough for a healthy repo on
@@ -84,6 +86,41 @@ def expire(project_root):
             entry["at"] = 0.0
 
 
+def _apply_overlay(rows, root):
+    """Copy verdicts recorded since the last clean scan onto freshly scanned rows (same head sha only). Caller holds _lock."""
+    ov = _overlay.get(root) or {}
+    for b in rows or []:
+        o = ov.get(b.get("branch"))
+        if not o:
+            continue
+        if o.get("headSha") and b.get("headSha") and o["headSha"] != b["headSha"]:
+            continue
+        for k in ("verdict", "reasons", "source", "verifiedAt"):
+            if k in o:
+                b[k] = o[k]
+        b["stale"] = False
+
+
+def note_verdict(project_root, branch, row):
+    """A verdict was recorded for `branch` of a (possibly non-active) project: put it on the cached row, expire the entry and queue a refresh. The epoch bump lets a scan
+    that was already running notice that its result predates the verdict, so it neither overwrites it nor stamps the entry fresh."""
+    root = os.path.realpath(project_root or "")
+    with _lock:
+        entry = _state["cache"].get(root)
+        if not entry and root != _current["root"]:
+            return  # no cached list and no scan in flight: nothing can go stale, and a later first scan reads the store fresh
+        _epoch[root] = _epoch.get(root, 0) + 1
+        _overlay.setdefault(root, {})[branch] = dict(row or {})
+        if entry:
+            _apply_overlay(entry.get("branches") or [], root)
+            entry["at"] = 0.0
+    if entry:
+        try:
+            request_refresh(root)
+        except Exception as e:  # noqa: BLE001 -- the entry is expired; the next list read queues it
+            print(f"[branches] refresh request after verdict failed (non-fatal): {e}", file=sys.stderr)
+
+
 def _enqueue_locked(projects, front_root=None):
     """Append each project not already queued or being scanned; move front_root to the front if it is queued. Caller holds _lock."""
     for p in projects:
@@ -146,6 +183,16 @@ def _scan_bounded(repo_root, pipeline_dir):
     return result["branches"], result["error"]
 
 
+def _store_mtime_for(project):
+    """mtime of that project's verdict store (0.0 if unreadable)."""
+    try:
+        import branch_verdicts
+        from pathlib import Path
+        return branch_verdicts.store_mtime(Path(project["pipelineDir"]) / "queue")
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def _refresh_stale(projects=None):
     """Background thread body: drain the queue, recomputing one project at a time until it is empty. Optional `projects` are enqueued first. The thread slot is cleared in the
     same lock hold that finds the queue empty, so a request that enqueues meanwhile either lands in this drain or starts a new thread. A failure stamps the entry anyway
@@ -158,19 +205,31 @@ def _refresh_stale(projects=None):
     try:
         for p in iter(_pop_next, None):
             started_at = time.time()
+            root = p["repoRoot"]
+            with _lock:
+                ep0 = _epoch.get(root, 0)
+            mtime0 = _store_mtime_for(p)
             branches, err = _scan_bounded(p["repoRoot"], p["pipelineDir"])
             if err:
                 print(f"[branches] project {p['label']} failed (non-fatal): {err}", file=sys.stderr)
             with _lock:
-                previous = _state["cache"].get(p["repoRoot"]) or {}
-                _state["cache"][p["repoRoot"]] = {
-                    "at": time.time(),
+                previous = _state["cache"].get(root) or {}
+                changed = _epoch.get(root, 0) != ep0  # a verdict was recorded while this scan ran
+                if changed:
+                    _apply_overlay(branches, root)
+                else:
+                    _overlay.pop(root, None)
+                _state["cache"][root] = {
+                    "at": 0.0 if changed else time.time(),
                     "branches": branches,
                     "error": err,
                     "startedAt": started_at,
                     "finishedAt": time.time(),
+                    "verdictsMtime": mtime0,
                 }
                 _current["root"] = None
+                if changed:
+                    _enqueue_locked([p])
             if event_stream.digest(branches) != event_stream.digest(previous.get("branches")):
                 event_stream.announce("branch-list-changed", project=p["repoRoot"])
     finally:
@@ -292,18 +351,26 @@ def scan_one_now(project_root_or_label):
     if real is None:
         return None, "unknown project"
 
-    # Enqueue at front and wait for it
     project = next(p for p in registered_projects(None) if p["repoRoot"] == real)
+
+    # A cached list is only served when it is unexpired and the verdict store has not changed since it was scanned.
+    with _lock:
+        cached = _state["cache"].get(real)
+    if cached and cached.get("branches") and cached.get("at", 0.0) > 0:
+        if _store_mtime_for(project) <= cached.get("verdictsMtime", cached["at"]):
+            return cached, None
+
+    # Enqueue at front and wait for a scan that finishes after this call
+    t0 = time.time()
     with _lock:
         _enqueue_locked([project], front_root=real)
         _ensure_thread_locked()
 
-    # Wait for this specific project to finish (or timeout)
     deadline = time.time() + BRANCH_SCAN_TIMEOUT_S
     while time.time() < deadline:
         with _lock:
             entry = _state["cache"].get(real)
-            if entry and (entry.get("branches") or entry.get("error")):
+            if entry and entry.get("finishedAt", 0.0) >= t0:
                 return entry, None
         time.sleep(0.05)
 

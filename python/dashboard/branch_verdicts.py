@@ -60,6 +60,16 @@ def _store_path(queue_dir):
     return Path(queue_dir) / STORE_NAME
 
 
+def store_mtime(queue_dir):
+    """Modification time of the verdict store in queue_dir, 0.0 when it is missing or unreadable."""
+    if not queue_dir:
+        return 0.0
+    try:
+        return _store_path(queue_dir).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def load_verdicts(queue_dir):
     """{branch: {sha: record}}. A missing or unreadable store is an empty one, never an error."""
     if not queue_dir:

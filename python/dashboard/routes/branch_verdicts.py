@@ -90,6 +90,7 @@ def api_git_record_branch_verdict(branch):
         # Verdicts don't change branch existence, so patch the cached row in place and mark it stale
         # for the next background refresh. Merge/discard still call after_action() to recompute.
         err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
+        branch_projects.note_verdict(scope["repoRoot"], branch, {"headSha": head_sha, "verdict": verdict, "reasons": list(reasons or []), "source": (record or {}).get("source", source), "verifiedAt": (record or {}).get("verifiedAt")})
         if err:
             # Log and continue — the verdict was still recorded, just the cache patch failed
             import logging
@@ -204,6 +205,7 @@ def api_git_record_branch_verdicts_batch():
         # Patch the cache for non-active projects
         if scope:
             cache_err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
+            branch_projects.note_verdict(scope["repoRoot"], branch, {"headSha": head_sha, "verdict": verdict, "reasons": list(reasons or []), "source": (record or {}).get("source", source), "verifiedAt": (record or {}).get("verifiedAt")})
             if cache_err:
                 import logging
                 logging.getLogger("branch-verdicts").warning(f"Failed to patch verdict cache for {branch}: {cache_err}")

@@ -154,7 +154,7 @@ def apply_pending_verdicts(qdir, repo_root, list_unmerged_branches, _run_git, bv
             continue
 
         try:
-            bv.record_verdict(
+            record, _written = bv.record_verdict(
                 qdir, branch, listed_sha,
                 pending["verdict"], pending["reasons"], pending["source"]
             )
@@ -166,6 +166,17 @@ def apply_pending_verdicts(qdir, repo_root, list_unmerged_branches, _run_git, bv
             continue
 
         remove_pending_verdict(qdir, branch)
+        # A cached list of a non-active project must show the applied verdict without a kick.
+        try:
+            import branch_projects
+            rec = record if isinstance(record, dict) else {}
+            branch_projects.note_verdict(repo_root, branch, {
+                "headSha": listed_sha, "verdict": rec.get("verdict", pending["verdict"]),
+                "reasons": list(rec.get("reasons", pending["reasons"]) or []),
+                "source": rec.get("source", pending["source"]), "verifiedAt": rec.get("verifiedAt"),
+            })
+        except Exception as exc:  # noqa: BLE001 -- the verdict is recorded; the cache catches up at the next refresh
+            logger.warning(f"note_verdict after pending apply failed for {branch}: {exc}")
         logger.info(
             f"Applied pending verdict for {branch}: parked_sha={parked_sha} "
             f"listed_sha={listed_sha} outcome=applied"

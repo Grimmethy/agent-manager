@@ -328,6 +328,82 @@ class CrossProjectActions(unittest.TestCase):
         self.assertEqual(self.post("agent/oth-1", "verdict", project="/no/such/project", body=body).status_code, 404)
         self.assertEqual(self.post("agent/never-existed", "verdict", project=True, body=body).status_code, 404)
 
+    # ---- a verdict recorded for a non-active project must reach the list without a kick ----
+    def _clean_overlay(self):
+        with branch_projects._lock:
+            branch_projects._overlay.clear()
+            branch_projects._epoch.clear()
+
+    def test_note_verdict_updates_the_cached_row_and_expires_the_entry(self):
+        import time
+        self.addCleanup(self._clean_overlay)
+        branch_projects.refresh_branches(self._scope())
+        row = {"headSha": None, "verdict": "merge", "reasons": ["ok"], "source": "chat", "verifiedAt": "2026-11-29T05:13:29Z"}
+        with mock.patch.object(branch_projects, "request_refresh"), mock.patch.object(branch_projects, "_ensure_thread_locked"):
+            branch_projects.note_verdict(self.other_root, "agent/oth-1", row)
+            self.assertEqual(branch_projects._state["cache"][self.other_root]["at"], 0.0)
+            rows, _pending = branch_projects.combined_branches([], str(self.active["repo"]))
+        got = next(b for b in rows if b["branch"] == "agent/oth-1")
+        self.assertEqual((got["verdict"], got["source"], got["verifiedAt"]), ("merge", "chat", "2026-11-29T05:13:29Z"))
+
+    def test_note_verdict_ignores_a_root_with_no_cache_and_no_scan(self):
+        self.addCleanup(self._clean_overlay)
+        branch_projects.note_verdict("/tmp/never-scanned-root", "agent/x", {"verdict": "merge"})
+        self.assertNotIn(os.path.realpath("/tmp/never-scanned-root"), branch_projects._overlay)
+
+    def test_scan_one_now_serves_the_cache_only_while_the_verdict_store_is_not_newer(self):
+        import time
+        branch_projects.refresh_branches(self._scope())
+        entry = branch_projects._state["cache"][self.other_root]
+        entry["verdictsMtime"] = 100.0
+        with mock.patch.object(branch_projects, "_store_mtime_for", return_value=100.0), \
+                mock.patch.object(branch_projects, "_ensure_thread_locked", side_effect=AssertionError("rescanned")):
+            got, err = branch_projects.scan_one_now(self.other_root)
+        self.assertIsNone(err)
+        self.assertIs(got, entry)
+
+    def test_scan_one_now_rescans_when_the_verdict_store_is_newer(self):
+        import time
+        branch_projects.refresh_branches(self._scope())
+        branch_projects._state["cache"][self.other_root]["verdictsMtime"] = 100.0
+        fresh = {"at": time.time(), "finishedAt": time.time() + 5, "error": None, "verdictsMtime": 200.0,
+                 "branches": [{"branch": "agent/oth-1", "verdict": "merge", "source": "chat"}]}
+
+        def fake_scan():
+            branch_projects._state["cache"][self.other_root] = fresh
+
+        with mock.patch.object(branch_projects, "_store_mtime_for", return_value=200.0), \
+                mock.patch.object(branch_projects, "_ensure_thread_locked", side_effect=fake_scan):
+            got, err = branch_projects.scan_one_now(self.other_root)
+        self.assertIsNone(err)
+        self.assertEqual(got["branches"][0]["source"], "chat")
+
+    def test_a_verdict_noted_during_an_inflight_scan_survives_and_requeues(self):
+        self.addCleanup(self._clean_overlay)
+        branch_projects.refresh_branches(self._scope())
+        row = {"headSha": None, "verdict": "merge", "reasons": [], "source": "chat", "verifiedAt": "2026-11-29T05:13:29Z"}
+
+        def scan(repo_root, pipeline_dir):
+            with mock.patch.object(branch_projects, "request_refresh"):
+                branch_projects.note_verdict(self.other_root, "agent/oth-1", row)
+            return [{"branch": "agent/oth-1", "verdict": None, "source": None}], None
+
+        with mock.patch.object(branch_projects, "_scan_bounded", scan), mock.patch.object(branch_projects, "_ensure_thread_locked"):
+            branch_projects._refresh_stale([{**self._scope(), "active": False}])
+        entry = branch_projects._state["cache"][self.other_root]
+        self.assertEqual(entry["branches"][0]["source"], "chat")
+        self.assertEqual(entry["at"], 0.0)
+
+    def test_applying_a_parked_verdict_notes_it_on_the_project_cache(self):
+        import branch_verdicts as bv
+        import branch_verdicts_pending as bvp
+        sha = git(["rev-parse", "agent/oth-1"], self.other["repo"]).strip()
+        self._park(self.other, "agent/oth-1", sha)
+        listing = lambda force=False: [{"branch": "agent/oth-1", "headSha": sha}]
+        with mock.patch.object(branch_projects, "note_verdict") as note:
+            bvp.apply_pending_verdicts(self.other["pipe"] / "queue", self.other["repo"], listing, None, bv)
+        self.assertEqual(note.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
