@@ -195,9 +195,9 @@ async function runDiscardAll(main) {
 // Hubs whose built pieces are pushed but held out of the list until every piece is built (server: partition_held_hub_branches). They are not ready to merge, so they are
 // neither listed nor verified; the button shows how many there are and opens the panel below.
 function heldHubsToggleHtml(groups, open) {
-  const n = Array.isArray(groups) ? groups.length : 0;
-  const label = `Hubs (${n})`;
-  return `<button class="${open ? 'action' : 'secondary'}" data-held-hubs-toggle aria-pressed="${open ? 'true' : 'false'}"${n ? '' : ' disabled'} `
+  const { total } = formatHeldHubs(groups);
+  const label = `Hubs (${total})`;
+  return `<button class="${open ? 'action' : 'secondary'}" data-held-hubs-toggle aria-pressed="${open ? 'true' : 'false'}"${total ? '' : ' disabled'} `
     + 'title="Hubs with unfinished pieces are not ready to merge: their branches are not listed here and are not verified until every piece is built">' + label + '</button>';
 }
 
@@ -210,20 +210,26 @@ function heldHubRowHtml(g) {
     + (names ? `<div class="meta" style="margin:0 0 8px 16px">${names}</div>` : '');
 }
 
-// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
-function heldHubsHtml(groups, open = true) {
+// Pure helper: groups hubs by project.label and sorts by label. Returns the structure needed for rendering.
+function formatHeldHubs(groups) {
   const list = Array.isArray(groups) ? groups : [];
-  if (!list.length || !open) return '<div data-held-hubs></div>';
   const byProject = new Map();
   for (const g of list) {
     const label = (g.project && g.project.label) || '';
     if (!byProject.has(label)) byProject.set(label, []);
     byProject.get(label).push(g);
   }
+  return { byProject, total: list.length };
+}
+
+// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
+function heldHubsHtml(groups, open = true) {
+  const { byProject, total } = formatHeldHubs(groups);
+  if (total === 0 || !open) return '<div data-held-hubs></div>';
   const rows = [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, gs]) => (label
     ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${gs.length})</div>` : '') + gs.map(heldHubRowHtml).join('')).join('');
   return '<div data-held-hubs style="margin-top:16px;padding:8px 12px;border:1px dashed #888;border-radius:6px">'
-    + `<div class="meta"><b>Hubs (${list.length})</b> -- pushed, but not listed (and not verified) until every piece of the hub is built</div>${rows}</div>`;
+    + `<div class="meta"><b>Hubs (${total})</b> -- pushed, but not listed (and not verified) until every piece of the hub is built</div>${rows}</div>`;
 }
 
 function renderBranchListInto(main, branches) {
@@ -269,4 +275,4 @@ function refreshHeldHubsPanel(main) {
   else main.insertAdjacentHTML('beforeend', html);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };
+if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, heldHubsHtml, heldHubsToggleHtml, formatHeldHubs, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };
