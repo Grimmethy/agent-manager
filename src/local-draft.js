@@ -78,6 +78,7 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { isClaudePaused } = require('./claude-pause.js');
 const { writeHeartbeatFile } = require('./heartbeat.js');
 const { PINNED_NUM_CTX } = require('./gpu-capacity.js');
+const { fromLocalModelFailure, retryDecision } = require('./pipeline-errors.js');
 const { postJson } = require('./ollama-http.js');
 const { checkOllamaReachable } = require('./ollama-health.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
@@ -2430,7 +2431,17 @@ async function main() {
   try {
     result = await draftTask(task);
   } catch (e) {
-    result = { succeeded: false, reason: `draftTask threw: ${e && e.message ? e.message : e}` };
+    // Classify the throw into the closed pipeline-error taxonomy (src/pipeline-errors.js)
+    // so a transient local-model outage / rate limit (service-unavailable -> requeue) is
+    // distinguishable from a permanent invalid-request/conflict/not-found (fail). Additive
+    // fields only: local-worker.sh's existing succeeded/reason handling is unchanged.
+    const classified = fromLocalModelFailure(e, { service: 'local-model' });
+    result = {
+      succeeded: false,
+      reason: `draftTask threw: ${e && e.message ? e.message : e}`,
+      errorKind: classified.kind,
+      retryDecision: retryDecision(classified),
+    };
     process.stdout.write(JSON.stringify(result));
     return;
   }
