@@ -7,8 +7,8 @@
 // URL ?project=, then selected, then 'active'.
 var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', all: 'all' };
 
-// The needs-clarification reasons handled as a design decision: a copy of DESIGN_DECISION_REASONS in src/nc-reasons.js (src/nc-reasons.test.js fails when the two differ). A shared global: task-detail-modal.js reads it too.
-var NC_DESIGN_DECISION_REASONS = ['design-decision', 'review-exhausted', 'decompose-plan-rejected', 'apply-failed'];
+// The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
+var NC_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
 
 async function postTaskAction(state, id, action, confirmMessage, body) {
   if (confirmMessage && !confirm(confirmMessage)) return;
