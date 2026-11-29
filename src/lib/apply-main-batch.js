@@ -20,6 +20,17 @@ function isDirectToMainEligible(task) {
   return { eligible: !!(reg && reg.directToMain === true) };
 }
 
+// Wrapper around closeOriginatingBrainDumpEntry that normalizes the reason string to a
+// consistent format (ensuring it ends with ' -- Task: X') and centralizes the call.
+// AC-808.
+function recordApplyOutcome(task, brainDumpPath, reason) {
+  // Normalize: ensure reason ends with ' -- Task: X' if not already present
+  const normalizedReason = reason.endsWith(` -- Task: ${task.id}`)
+    ? reason
+    : `${reason} -- Task: ${task.id}`;
+  closeOriginatingBrainDumpEntry(task, brainDumpPath, normalizedReason);
+}
+
 // The shared checkout must never be left on the triage branch. That branch is based on whatever main was when it was first created and is only brought up to date by merging main in on the next apply tick (never rebased: a rewritten branch was never pushed and looped, see git-runner.js prepareStackedBranch), so a
 // checkout parked on it (2026-09-20, PF: 4 h, 40 commits behind main) makes every read of "the repo" (plan grounding, review's live content, the staleness
 // sweep) see ancient code: false "file absent" flags, stale rejections. Only the single fully-successful path used to return to main; a batch that staged
@@ -93,7 +104,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
       }
       if (artifact && artifact.skipped) {
         results[task.id] = { succeeded: true, doneMarker: artifact.reason };
-        closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+        recordApplyOutcome(task, brainDumpPath, artifact.reason);
         continue;
       }
       if (artifact && artifact.needsConfirmation) {
@@ -157,7 +168,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
         succeeded: true,
         doneMarker: `applied to local main (no remote) in ${projectName} -- origin not configured`,
       };
-      closeOriginatingBrainDumpEntry(s.task, brainDumpPath, `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
+      recordApplyOutcome(s.task, brainDumpPath, `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
     }
     return { results, committed: true, pushed: false, branch: gitRunner.mainBranch, localOnly: true };
   }
@@ -189,7 +200,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
     // "triage batch") or unmerged work would be reported as already shipped (applied-direct).
     for (const s of staged) {
       results[s.task.id] = { succeeded: true, doneMarker: `queued on ${TRIAGE_BRANCH} (${staged.length} update(s)) -- awaiting a human merge; nothing pushed to ${gitRunner.mainBranch}` };
-      closeOriginatingBrainDumpEntry(s.task, brainDumpPath, `Queued on ${TRIAGE_BRANCH}, awaiting merge -- Task: ${s.task.id}`);
+      recordApplyOutcome(s.task, brainDumpPath, `Queued on ${TRIAGE_BRANCH}, awaiting merge -- Task: ${s.task.id}`);
     }
     return { results, committed: true, pushed: true, branch: TRIAGE_BRANCH };
   }
@@ -208,7 +219,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
 
   for (const s of staged) {
     results[s.task.id] = { succeeded: true, doneMarker: `committed to ${gitRunner.mainBranch} in a ${staged.length}-task triage batch` };
-    closeOriginatingBrainDumpEntry(s.task, brainDumpPath, `Applied in a triage batch -- Task: ${s.task.id}`);
+    recordApplyOutcome(s.task, brainDumpPath, `Applied in a triage batch -- Task: ${s.task.id}`);
   }
   return { results, committed: true, pushed: true, branch: gitRunner.mainBranch };
 }
