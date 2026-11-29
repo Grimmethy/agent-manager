@@ -2275,15 +2275,15 @@ def _find_task_record_anywhere(qdir, task_id):
     return None, None
 
 
-def _hub_for_branch(qdir, branch, commit_task_ids):
-    """The coordinator hub that owns this branch, if any -- matched by its own `branch`
-    field (stacked file-decompose hub) or by containing one of the branch's commit tasks
-    in its subTasks. Returns a _summarize_hub dict or None."""
+def _hub_and_piece_for_branch(qdir, branch, commit_task_ids):
+    """(summary, piece_id) for the coordinator hub that owns this branch, or (None, None).
+    Matched by the hub's own `branch`, by one of its `pieceBranches` (piece_id is then that
+    piece's id), or by one of the branch's commit tasks among its subTasks."""
     if not qdir:
-        return None
+        return None, None
     if hub_index.enabled():
-        hit = hub_index.lookup(qdir, branch, list(commit_task_ids or []), read_json_safe)
-        return _summarize_hub(hit[0], hit[1]) if hit else None
+        hit = hub_index.lookup_with_piece(qdir, branch, list(commit_task_ids or []), read_json_safe)
+        return (_summarize_hub(hit[0], hit[1]), hit[2]) if hit else (None, None)
     task_set = set(commit_task_ids or [])
     seen = []
     coord = qdir / "coordinating"
@@ -2299,12 +2299,26 @@ def _hub_for_branch(qdir, branch, commit_task_ids):
         d = read_json_safe(path)
         if not d:
             continue
-        if d.get("branch") == branch:
-            return _summarize_hub(d, hstate)
+        piece_id = None
+        pb = d.get("pieceBranches")
+        if isinstance(pb, dict):
+            for pid, br in pb.items():
+                if br == branch:
+                    piece_id = pid
+                    break
+        if d.get("branch") == branch or piece_id is not None:
+            return _summarize_hub(d, hstate), piece_id
         sub_ids = {st.get("id") for st in (d.get("subTasks") or []) if isinstance(st, dict)}
         if task_set & sub_ids:
-            return _summarize_hub(d, hstate)
-    return None
+            return _summarize_hub(d, hstate), None
+    return None, None
+
+
+def _hub_for_branch(qdir, branch, commit_task_ids):
+    """The coordinator hub that owns this branch, if any -- matched by its own `branch`
+    field (stacked file-decompose hub), a piece branch, or by containing one of the
+    branch's commit tasks in its subTasks. Returns a _summarize_hub dict or None."""
+    return _hub_and_piece_for_branch(qdir, branch, commit_task_ids)[0]
 
 
 class _DefaultHubDataProvider:

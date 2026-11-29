@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 _lock = threading.Lock()
-_cache = {}                # str(qdir) -> {"sig": tuple, "files": {path: (key, record)}, "order": [(path, state, record)], "by_branch": {}, "by_task": {}}
+_cache = {}                # str(qdir) -> {"sig": tuple, "files": {path: (key, record)}, "order": [(path, state, record)], "by_branch": {}, "by_piece_branch": {branch: (pos, pieceId)}, "by_task": {}}
 _stats = {"builds": 0, "parses": 0, "lookups": 0}
 
 _FOLDERS = (
@@ -65,6 +65,7 @@ def _build(qdir, listing, read_json, previous):
     files = {}
     order = []
     by_branch = {}
+    by_piece_branch = {}
     by_task = {}
     for path, state, key in listing:
         cached = old_files.get(path)
@@ -80,17 +81,32 @@ def _build(qdir, listing, read_json, previous):
         pos = len(order)
         order.append((path, state, record))
         by_branch.setdefault(record.get("branch"), pos)
+        piece_branches = record.get("pieceBranches")
+        if isinstance(piece_branches, dict):
+            for piece_id, piece_branch in piece_branches.items():
+                if not isinstance(piece_branch, str) or not piece_branch:
+                    continue
+                try:
+                    by_piece_branch.setdefault(piece_branch, (pos, piece_id))
+                except TypeError:
+                    continue
         for sub in record.get("subTasks") or []:
             if isinstance(sub, dict):
                 try:
                     by_task.setdefault(sub.get("id"), pos)
                 except TypeError:          # an unhashable id could never equal a branch task id
                     continue
-    return {"sig": tuple((p, s, k) for p, s, k in listing), "files": files, "order": order, "by_branch": by_branch, "by_task": by_task}
+    return {"sig": tuple((p, s, k) for p, s, k in listing), "files": files, "order": order, "by_branch": by_branch, "by_piece_branch": by_piece_branch, "by_task": by_task}
 
 
 def lookup(qdir, branch, task_ids, read_json):
-    """(record, state) of the first hub file that owns this branch (its `branch` field) or holds one of `task_ids` among its subTasks, else None."""
+    """(record, state) of the first hub file that owns this branch (its `branch` field, or a piece branch) or holds one of `task_ids` among its subTasks, else None."""
+    hit = lookup_with_piece(qdir, branch, task_ids, read_json)
+    return (hit[0], hit[1]) if hit else None
+
+
+def lookup_with_piece(qdir, branch, task_ids, read_json):
+    """(record, state, piece_id) of the first hub file matching the branch (own branch or a piece branch) or any task id; piece_id is the piece's id when the winning hit was a piece branch, and None for the hub's own branch or task-only hits."""
     listing = scan(qdir)
     sig = tuple((p, s, k) for p, s, k in listing)
     key = str(qdir)
@@ -103,14 +119,22 @@ def lookup(qdir, branch, task_ids, read_json):
             _stats["builds"] += 1
             _cache[key] = entry
     best = entry["by_branch"].get(branch)
+    best_piece = None
+    try:
+        piece_hit = entry.get("by_piece_branch", {}).get(branch)
+    except TypeError:
+        piece_hit = None
+    # On a tie the hub's own branch wins (piece_id stays None).
+    if piece_hit is not None and (best is None or piece_hit[0] < best):
+        best, best_piece = piece_hit
     for task_id in task_ids:
         try:
             pos = entry["by_task"].get(task_id)
         except TypeError:
             continue
         if pos is not None and (best is None or pos < best):
-            best = pos
+            best, best_piece = pos, None
     if best is None:
         return None
     path, state, record = entry["order"][best]
-    return record, state
+    return record, state, best_piece
