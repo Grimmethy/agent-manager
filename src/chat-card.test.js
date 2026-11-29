@@ -93,8 +93,13 @@ const gl = () => lanes;
 
 test('brokerUrl: GPU_BROKER_URL, then AGENT_MANAGER_GPU_BROKER_URL, else the broker default port', () => {
   assert.equal(brokerUrl({}), 'http://localhost:7449');
-  assert.equal(brokerUrl({ AGENT_MANAGER_GPU_BROKER_URL: 'http://b:1/' }), 'http://b:1');
+  assert.equal(brokerUrl({ AGENT_MANAGER_GPU_BROKER_URL: 'http://b:1/' }), 'http://b:1/');
   assert.equal(brokerUrl({ GPU_BROKER_URL: 'http://a:2', AGENT_MANAGER_GPU_BROKER_URL: 'http://b:1' }), 'http://a:2');
+});
+
+test('brokerUrl: GPU_BROKER_URL strips trailing slash; AGENT_MANAGER_GPU_BROKER_URL (fallback) does not', () => {
+  assert.equal(brokerUrl({ GPU_BROKER_URL: 'http://x:1/' }), 'http://x:1');
+  assert.equal(brokerUrl({ AGENT_MANAGER_GPU_BROKER_URL: 'http://b:1/' }), 'http://b:1/');
 });
 
 // ---- brokerUrl with injected env, and parity with the shared helper
