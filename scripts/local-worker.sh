@@ -645,11 +645,16 @@ end_of_tick_pause() {
 # and another registered project (pooled or not) does, run ONE premium-only --once tick there (least-recently-premium-borrowed first) and
 # return 0; the caller then ends this tick. A project whose tick took nothing (e.g. the task is restricted to another lane) is backed off for
 # this lane. Every premium borrow is a 'premium-borrow' event in the HOME pipeline history. Kill switch AGENT_MANAGER_PREMIUM_REACH=false.
+# Premium share (2026-11-29): with premium work at home the tie never ended and other projects' premium tasks were never claimed, so
+# every Nth premium turn of a lane now goes to another project (see src/premium-share.js).
 borrow_premium_from_projects() {
   [[ "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]] || return 1
-  local pipes=() env_args=() pipe rc
+  local pipes=() env_args=() pipe rc why='home has no premium work'
   if node "${PACKAGE_SRC_DIR}/pool-projects.js" --has-premium "$PIPELINE_DIR" worker "$INSTANCE_ID" 2>>"$LOG_FILE"; then
-    return 1   # the home project has premium work for this lane: it wins the tie, the home tick takes it
+    # The home project has premium work for this lane: it wins the tie and the home tick takes it, except on every Nth premium turn, which
+    # goes to another project that has premium work too (src/premium-share.js; AGENT_MANAGER_PREMIUM_SHARE_EVERY, default 3, 0 = never).
+    node "${PACKAGE_SRC_DIR}/premium-share.js" --turn "$PIPELINE_DIR" "$INSTANCE_ID" 2>>"$LOG_FILE" || return 1
+    why='shared premium turn (home has premium work too)'
   fi
   mapfile -t pipes < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --premium-projects worker "$INSTANCE_ID" 2>>"$LOG_FILE")
   for pipe in "${pipes[@]}"; do
@@ -657,7 +662,7 @@ borrow_premium_from_projects() {
     env_args=()
     mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$pipe" "$INSTANCES_DIR" 2>>"$LOG_FILE")
     (( ${#env_args[@]} > 0 )) || continue
-    printf '[worker-%s] home has no premium work -- borrowing a PREMIUM tick from %s\n' "$INSTANCE_ID" "$pipe"
+    printf '[worker-%s] %s -- borrowing a PREMIUM tick from %s\n' "$INSTANCE_ID" "$why" "$pipe"
     rc=0
     env "${env_args[@]}" AGENT_MANAGER_PREMIUM_ONLY_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
     if (( rc == 10 || rc == 11 )); then
