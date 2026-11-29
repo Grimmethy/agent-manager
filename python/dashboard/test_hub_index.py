@@ -174,6 +174,58 @@ class Freshness(Tree):
                 self.assertEqual(hub_index.enabled(), expected, value)
 
 
+class LookupWithPiece(Tree):
+    def piece_hub(self, hid, branch="agent/decompose-p", pieces=None, subs=()):
+        hub = self.hub(hid, branch=branch, subs=subs)
+        hub["pieceBranches"] = pieces if pieces is not None else {"p1": "agent/piece-1", "p2": "agent/piece-2", "p3": "agent/piece-3"}
+        return hub
+
+    def find_piece(self, branch, ids=()):
+        hit = hub_index.lookup_with_piece(self.q, branch, list(ids), read_json)
+        return (hit[0]["id"], hit[1], hit[2]) if hit else None
+
+    def test_each_piece_branch_resolves_to_its_hub_and_piece_id(self):
+        self.put("coordinating/a.json", self.piece_hub("A"))
+        self.put("coordinating/b.json", self.piece_hub("B", branch="agent/decompose-q", pieces={"q1": "agent/q-1", "q2": "agent/q-2"}))
+        for pid, br in {"p1": "agent/piece-1", "p2": "agent/piece-2", "p3": "agent/piece-3"}.items():
+            self.assertEqual(self.find_piece(br), ("A", "coordinating", pid))
+        self.assertEqual(self.find_piece("agent/q-1"), ("B", "coordinating", "q1"))
+        self.assertEqual(self.find_piece("agent/q-2"), ("B", "coordinating", "q2"))
+
+    def test_the_hubs_own_branch_has_no_piece_id_and_lookup_keeps_its_shape(self):
+        self.put("coordinating/a.json", self.piece_hub("A", subs=["A-01"]))
+        self.assertEqual(self.find_piece("agent/decompose-p"), ("A", "coordinating", None))
+        self.assertEqual(self.find_piece("agent/x", ["A-01"]), ("A", "coordinating", None))
+        hit = hub_index.lookup(self.q, "agent/piece-2", [], read_json)
+        self.assertEqual(len(hit), 2)
+        self.assertEqual((hit[0]["id"], hit[1]), ("A", "coordinating"))
+
+    def test_a_hub_with_only_its_own_branch_has_piece_id_none(self):
+        self.put("coordinating/a.json", self.hub("A", branch="agent/solo"))
+        self.assertEqual(self.find_piece("agent/solo"), ("A", "coordinating", None))
+
+    def test_an_unrelated_branch_returns_none(self):
+        self.put("coordinating/a.json", self.piece_hub("A"))
+        self.assertIsNone(self.find_piece("agent/unrelated"))
+        self.assertIsNone(self.find_piece("agent/unrelated", ["nope"]))
+
+    def test_two_hubs_listing_the_same_branch_resolve_to_the_earlier_file(self):
+        self.put("done/z-hub-1.json", self.piece_hub("LATER", branch="agent/later", pieces={"x9": "agent/shared"}))
+        self.put("coordinating/a.json", self.piece_hub("EARLIER", branch="agent/earlier", pieces={"p1": "agent/shared"}))
+        self.assertEqual(self.find_piece("agent/shared"), ("EARLIER", "coordinating", "p1"))
+
+    def test_malformed_piece_branches_does_not_crash(self):
+        for i, bad in enumerate([["agent/l"], "agent/s", None, 5, {}, {"p1": ""}, {"p1": None}, {"p1": 7}, {"p1": ["agent/l"]}, {"": "agent/e"}]):
+            with self.subTest(bad=bad):
+                for other in (self.q / "coordinating").glob("*.json"):
+                    other.unlink()
+                self.put(f"coordinating/m{i}.json", self.piece_hub(f"M{i}", branch=f"agent/m{i}", pieces=bad))
+                self.assertEqual(self.find_piece(f"agent/m{i}"), (f"M{i}", "coordinating", None))
+                self.assertIsNone(self.find_piece("agent/unrelated"))
+                self.assertIsNone(self.find_piece(""))
+                self.assertIsNone(self.find_piece(None))
+
+
 @unittest.skipIf(app is None, "Flask is not installed")
 class SameAnswersAsTheOldScan(Tree):
     """_hub_for_branch answers identically with the index and with the old file scan."""
