@@ -97,6 +97,32 @@ test('brokerUrl: GPU_BROKER_URL, then AGENT_MANAGER_GPU_BROKER_URL, else the bro
   assert.equal(brokerUrl({ GPU_BROKER_URL: 'http://a:2', AGENT_MANAGER_GPU_BROKER_URL: 'http://b:1' }), 'http://a:2');
 });
 
+// ---- brokerUrl with injected env, and parity with the shared helper
+const { describe } = require('node:test');
+const { brokerUrlFromEnv } = require('./lib/gpu-broker-url.js');
+
+describe('brokerUrl with injected env', () => {
+  const DEFAULT = 'http://localhost:7449';
+  const cases = [
+    ['GPU_BROKER_URL wins', { GPU_BROKER_URL: 'http://gpu.example:9000' }, 'http://gpu.example:9000'],
+    ['trailing slash is stripped', { GPU_BROKER_URL: 'http://gpu.example:9000/' }, 'http://gpu.example:9000'],
+    ['empty env falls back to the default', {}, DEFAULT],
+    ['empty-string GPU_BROKER_URL falls through', { GPU_BROKER_URL: '' }, DEFAULT],
+  ];
+  for (const [label, env, expected] of cases) {
+    test(label, () => {
+      assert.equal(brokerUrl(env), expected);
+    });
+  }
+
+  // AGENT_MANAGER_GPU_BROKER_URL is deliberately excluded: brokerUrl honours it, brokerUrlFromEnv does not.
+  test('parity: brokerUrl(env) equals brokerUrlFromEnv(env, default) for the shared cases', () => {
+    for (const [label, env] of cases) {
+      assert.equal(brokerUrl(env), brokerUrlFromEnv(env, DEFAULT), label);
+    }
+  });
+});
+
 test('the broker chatCard preference becomes the lane id, asked over HTTP', async () => {
   let path;
   await withBroker((req, res) => { path = req.url; json(res, 200, { forgeCard: null, chatCard: 'rx580' }); }, async (url) => {
