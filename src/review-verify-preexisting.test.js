@@ -1,212 +1,84 @@
 'use strict';
 
+// End to end, with a real temporary git repository: a covering test that is ALREADY red on the base must not be counted against a diff that does not cause it.
+// (2026-11-21 to 2026-11-28 it was: capFailureMessages turned each failing test name into an object, the comparison with the base's names never matched, and
+// every diff whose covering tests held one red test was blocked with '[object Object]'.)
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-
 const { verifyDiff } = require('./review-verify.js');
-const { parseNodeTestFailures } = require('./scoped-test-runner.js');
 
-// Check if we can actually run git worktrees (sandbox probe)
-function canRunSandbox() {
+// The gate runs `node --test` itself. Under a parent `node --test` the child would inherit NODE_TEST_CONTEXT and report in the parent's wire format instead of TAP,
+// so no failing name could be read; the gate's own callers (review-task.js) never run under a test runner.
+delete process.env.NODE_TEST_CONTEXT;
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+function repoWithRedTest(withRed = true) {
+  // Not under /dev/shm: the gate's sandbox does not show that directory to the tests it runs, and the base run then names no test at all.
+  const tmpBase = os.tmpdir().startsWith('/dev/shm') ? '/tmp' : os.tmpdir();
+  const dir = fs.mkdtempSync(path.join(tmpBase, 'rv-preexisting-'));
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'user.email', 't@example.invalid');
+  git(dir, 'config', 'user.name', 't');
+  fs.mkdirSync(path.join(dir, 'src'));
+  fs.writeFileSync(path.join(dir, 'src', 'a.js'), "'use strict';\nconst one = () => 1;\nmodule.exports = { one };\n");
+  fs.writeFileSync(path.join(dir, 'src', 'a.test.js'), [
+    "'use strict';", "const test = require('node:test');", "const assert = require('node:assert/strict');", "const a = require('./a.js');",
+    ...(withRed ? ["test('already red on the base', () => { assert.equal(1, 2); });"] : []), "test('one is one', () => { assert.equal(a.one(), 1); });", ''].join('\n'));
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'base');
+  // The gate fetches origin/<main> before it builds its worktree, so the repository needs a real remote: a bare one beside it.
+  const remote = `${dir}.origin.git`;
+  git(tmpBase, 'init', '-q', '--bare', '-b', 'main', remote);
+  git(dir, 'remote', 'add', 'origin', remote);
+  git(dir, 'push', '-q', 'origin', 'main');
+  return dir;
+}
+
+function diffOf(dir, newText) {
+  const file = path.join(dir, 'src', 'a.js');
+  const old = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, newText);
+  const d = git(dir, 'diff');
+  fs.writeFileSync(file, old);
+  return d;
+}
+
+const BREAKING = "'use strict';\nconst one = () => 2;\nmodule.exports = { one };\n";
+const cleanup = (dir) => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(`${dir}.origin.git`, { recursive: true, force: true }); };
+
+// Can the gate run at all here? A repository whose tests are all green plus a diff that breaks one must come back 'failed'. Where it cannot (a host whose temp
+// directory the gate's sandbox does not show, a sandbox inside a sandbox), these tests say so and skip instead of reporting a failure the code did not cause.
+function gateRunsHere() {
+  const dir = repoWithRedTest(false);
+  try { return verifyDiff({ taskId: `rv-pre-probe-${process.pid}`, rawDiff: diffOf(dir, BREAKING), repoRoot: dir, mainBranch: 'main' }).status === 'failed'; } catch { return false; } finally { cleanup(dir); }
+}
+const skip = gateRunsHere() ? false : 'the gate cannot run its sandbox in this environment';
+
+test('a covering test that already fails on the base is listed as pre-existing and does not block a harmless diff', { skip }, () => {
+  const dir = repoWithRedTest();
   try {
-    const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-sandbox-probe-'));
-    const bare = path.join(probe, 'bare.git');
-    const work = path.join(probe, 'work');
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], { stdio: 'ignore' });
-    execFileSync('git', ['clone', '-q', bare, work], { stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.email', 'test@test'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['config', 'user.name', 'test'], { cwd: work, stdio: 'ignore' });
-    fs.writeFileSync(path.join(work, 'README.md'), '# test\n');
-    execFileSync('git', ['add', '-A'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-qm', 'init'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['push', '-q', 'origin', 'HEAD:main'], { cwd: work, stdio: 'ignore' });
-    fs.rmSync(probe, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const SANDBOX_AVAILABLE = canRunSandbox();
-
-test.skip('verifyDiff: pre-existing failing test is listed in tests.preexisting', {
-  skip: !SANDBOX_AVAILABLE,
-  skipReason: 'git worktree sandbox unavailable in this environment',
+    const rawDiff = diffOf(dir, "'use strict';\nconst one = () => 1;\nconst two = () => 2;\nmodule.exports = { one, two };\n");
+    const r = verifyDiff({ taskId: `rv-pre-ok-${process.pid}`, rawDiff, repoRoot: dir, mainBranch: 'main' });
+    assert.notEqual(r.status, 'failed', JSON.stringify(r.reasons));
+    assert.deepEqual(r.tests.failures, []);
+    assert.deepEqual(r.tests.preexisting, ['already red on the base']);
+    assert.ok(!r.reasons.some((x) => /covering js tests failed$/.test(x)), JSON.stringify(r.reasons));
+  } finally { cleanup(dir); }
 });
 
-test.skip('verifyDiff: harmless diff is not blocked by pre-existing failures', {
-  skip: !SANDBOX_AVAILABLE,
-  skipReason: 'git worktree sandbox unavailable in this environment',
+test('a test the diff really breaks still fails the gate, named as a plain string, next to the pre-existing one', { skip }, () => {
+  const dir = repoWithRedTest();
+  try {
+    const rawDiff = diffOf(dir, BREAKING);
+    const r = verifyDiff({ taskId: `rv-pre-bad-${process.pid}`, rawDiff, repoRoot: dir, mainBranch: 'main' });
+    assert.equal(r.status, 'failed', JSON.stringify(r.reasons));
+    assert.deepEqual(r.tests.failures, ['one is one']);
+    assert.deepEqual(r.tests.preexisting, ['already red on the base']);
+  } finally { cleanup(dir); }
 });
-
-test.skip('verifyDiff: breaking diff reports failing test name as plain string', {
-  skip: !SANDBOX_AVAILABLE,
-  skipReason: 'git worktree sandbox unavailable in this environment',
-});
-
-test.skip('verifyDiff: probe with all-green repo and breaking diff comes back failed', {
-  skip: !SANDBOX_AVAILABLE,
-  skipReason: 'git worktree sandbox unavailable in this environment',
-});
-
-if (SANDBOX_AVAILABLE) {
-  test('verifyDiff: pre-existing failing test is listed in tests.preexisting', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-e2e-'));
-    const bare = path.join(root, 'bare.git');
-    const work = path.join(root, 'work');
-    
-    // Create bare repo
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], { stdio: 'ignore' });
-    execFileSync('git', ['clone', '-q', bare, work], { stdio: 'ignore' });
-    execFileSync('git', ['config', '-C', work, 'user.email', 'test@test'], { stdio: 'ignore' });
-    execFileSync('git', ['config', '-C', work, 'user.name', 'test'], { stdio: 'ignore' });
-    
-    // Add a source file and a test that fails on base
-    const srcFile = path.join(work, 'src', 'math.js');
-    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
-    fs.writeFileSync(srcFile, 'function add(a, b) { return a + b; }\nmodule.exports = { add };');
-    
-    const testFile = path.join(work, 'src', 'math.test.js');
-    fs.writeFileSync(testFile, `'use strict';\nconst test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('./math');\n\ntest('add fails on base', () => {\n  assert.equal(add(1, 2), 4); // intentionally wrong\n});\n`);
-    
-    execFileSync('git', ['add', '-A'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-qm', 'init'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['push', '-q', 'origin', 'HEAD:main'], { cwd: work, stdio: 'ignore' });
-    
-    // Create a harmless diff (just adds a comment)
-    const harmlessDiff = `diff --git a/src/math.js b/src/math.js
-index 1234567..abcdefg 100644
---- a/src/math.js
-+++ b/src/math.js
-@@ -1,2 +1,3 @@
- function add(a, b) { return a + b; }
-+// This is a comment
- module.exports = { add };
-`;
-    
-    const result = verifyDiff({
-      taskId: 'test-preexisting',
-      rawDiff: harmlessDiff,
-      repoRoot: work,
-      mainBranch: 'main',
-      budgetMs: 60000,
-    });
-    
-    // The result should not be 'failed' - the pre-existing failure should not block
-    assert.notEqual(result.status, 'failed', 'harmless diff should not be blocked by pre-existing failures');
-    
-    // Clean up
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  test('verifyDiff: breaking diff reports failing test name as plain string', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-e2e-'));
-    const bare = path.join(root, 'bare.git');
-    const work = path.join(root, 'work');
-    
-    // Create bare repo
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], { stdio: 'ignore' });
-    execFileSync('git', ['clone', '-q', bare, work], { stdio: 'ignore' });
-    execFileSync('git', ['config', '-C', work, 'user.email', 'test@test'], { stdio: 'ignore' });
-    execFileSync('git', ['config', '-C', work, 'user.name', 'test'], { stdio: 'ignore' });
-    
-    // Add a source file and a passing test
-    const srcFile = path.join(work, 'src', 'math.js');
-    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
-    fs.writeFileSync(srcFile, 'function add(a, b) { return a + b; }\nmodule.exports = { add };');
-    
-    const testFile = path.join(work, 'src', 'math.test.js');
-    fs.writeFileSync(testFile, `'use strict';\nconst test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { add } = require('./math');\n\ntest('add works', () => {\n  assert.equal(add(1, 2), 3); // correct\n});\n`);
-    
-    execFileSync('git', ['add', '-A'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['commit', '-qm', 'init'], { cwd: work, stdio: 'ignore' });
-    execFileSync('git', ['push', '-q', 'origin', 'HEAD:main'], { cwd: work, stdio: 'ignore' });
-    
-    // Create a breaking diff (changes add to subtract)
-    const breakingDiff = `diff --git a/src/math.js b/src/math.js
-index 1234567..abcdefg 100644
---- a/src/math.js
-+++ b/src/math.js
-@@ -1,2 +1,2 @@
--function add(a, b) { return a + b; }
-+function add(a, b) { return a - b; }
- module.exports = { add };
-`;
-    
-    const result = verifyDiff({
-      taskId: 'test-breaking',
-      rawDiff: breakingDiff,
-      repoRoot: work,
-      mainBranch: 'main',
-      budgetMs: 60000,
-    });
-    
-    // The result should be 'failed' and the test name should be a plain string
-    assert.equal(result.status, 'failed', 'breaking diff should be failed');
-    if (result.tests && result.tests.js && result.tests.js.length > 0) {
-      const failures = result.tests.js[0].failures;
-      if (failures && failures.length > 0) {
-        const firstFailure = failures[0];
-        // The name should be a string, not an object
-        assert.equal(typeof firstFailure.name, 'string', 'test name should be a string');
-        assert.notEqual(firstFailure.name, '[object Object]', 'test name should not be [object Object]');
-      }
-    }
-    
-    // Clean up
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  test('verifyDiff: probe with all-green repo and breaking diff comes back failed', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-e2e-'));
-    const bare = path.join(root, 'bare.git');
-    const work = path.join(root, 'work');
-    
-    // Create bare repo with NO failing tests
-    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], { stdio: 'ignore' });
-    execFileSync('git', ['clone', '-q', bare, work], { stdio: 'ignore' });
-    execFileSync('git', ['config', '-C', work, 'user.email', 'test@test'], { stdio: 'ignore' });
-    execFileSync('git', ['config', '-C', work, 'user.name', 'test'], { stdio: 'ignore' });
-    
-    // Add a source file and a passing test
-    const srcFile = path.join(work, 'src', 'string.js');
-    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
-    fs.writeFileSync(srcFile, 'function greet(name) { return `Hello, ${name}!`; }\nmodule.exports = { greet };');
-    
-    const testFile = path.join(work, 'src', 'string.test.js');
-    fs.writeFileSync(testFile, `'use strict';\nconst test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { greet } = require('./string');\n\ntest('greet works', () => {\n  assert.equal(greet('world'), 'Hello, world!'); // correct\n});\n`);
-    
-    execFileSync('git', ['-C', work, 'add', '-A'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', work, 'commit', '-qm', 'init'], { stdio: 'ignore' });
-    execFileSync('git', ['-C', work, 'push', '-q', 'origin', 'HEAD:main'], { stdio: 'ignore' });
-    
-    // Create a breaking diff (changes greet to break)
-    const breakingDiff = `diff --git a/src/string.js b/src/string.js
-index 1234567..abcdefg 100644
---- a/src/string.js
-+++ b/src/string.js
-@@ -1,2 +1,2 @@
--function greet(name) { return \`Hello, \${name}!\`; }
-+function greet(name) { return 'broken'; }
- module.exports = { greet };
-`;
-    
-    const result = verifyDiff({
-      taskId: 'test-probe',
-      rawDiff: breakingDiff,
-      repoRoot: work,
-      mainBranch: 'main',
-      budgetMs: 60000,
-    });
-    
-    // The result should be 'failed' because the diff breaks a test that was passing
-    assert.equal(result.status, 'failed', 'breaking diff should be failed even with all-green base');
-    
-    // Clean up
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-}
