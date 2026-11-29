@@ -193,6 +193,20 @@ def _check_sibling_conflict(repo_root, branch_a, branch_b):
     return {"willConflict": None, "conflictFiles": [], "checked": False}
 
 
+def _branch_changed_files(repo_root, main_branch, branch):
+    """Set of files a branch changed relative to its merge-base with main, or None if git fails."""
+    try:
+        r = subprocess.run(
+            ["git", "diff", "--name-only", f"origin/{main_branch}...origin/{branch}"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if r.returncode != 0:
+        return None
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
 def _annotate_hub_sibling_conflicts(repo_root, branches):
     """Mutates `branches` in place, adding `hubSiblingConflicts: [branch, ...]` to any
     branch whose coordinator hub has another still-unmerged sibling it would conflict
@@ -216,11 +230,41 @@ def _annotate_hub_sibling_conflicts(repo_root, branches):
     for siblings in by_hub.values():
         if len(siblings) < 2:
             continue
+        hub0 = siblings[0].get("hub") or {}
+        piece_branches = hub0.get("pieceBranches")
+        # Separate-branch hub (FF-3): only siblings a piece depends on, or whose changed files
+        # overlap its own, can hold it. A hub without pieceBranches keeps the check-every-pair behaviour.
+        separate = isinstance(piece_branches, dict) and len(piece_branches) > 1
+        branch_to_piece = {br: pid for pid, br in piece_branches.items()} if separate else {}
+        deps_by_piece = {}
+        files_by_branch = {}
+        if separate:
+            for st in hub0.get("subTasks") or []:
+                if isinstance(st, dict) and st.get("id"):
+                    deps_by_piece[st["id"]] = set(st.get("dependsOn") or [])
+            for s in siblings:
+                files_by_branch[s["branch"]] = _branch_changed_files(
+                    repo_root, s.get("mainBranch") or "main", s["branch"])
         for i, b in enumerate(siblings):
             conflicts_with = []
+            my_piece = branch_to_piece.get(b["branch"])
+            my_deps = deps_by_piece.get(my_piece, set())
             for j, other in enumerate(siblings):
                 if i == j:
                     continue
+                if separate:
+                    other_piece = branch_to_piece.get(other["branch"])
+                    if other_piece is not None and other_piece in my_deps:
+                        # Held behind its still-unmerged prerequisite.
+                        conflicts_with.append(other["branch"])
+                        continue
+                    reverse_dep = my_piece is not None and my_piece in deps_by_piece.get(other_piece, set())
+                    fa = files_by_branch.get(b["branch"])
+                    fb = files_by_branch.get(other["branch"])
+                    # Unknown changed files (git failure) -> fall back to checking the pair.
+                    overlap = fa is None or fb is None or bool(fa & fb)
+                    if not (reverse_dep or overlap):
+                        continue
                 try:
                     sib = _check_sibling_conflict(repo_root, b["branch"], other["branch"])
                 except (subprocess.SubprocessError, OSError):
@@ -489,6 +533,7 @@ def _summarize_hub(data, state):
         "readyToMerge": bool(state == "done" or (all_children_built and gate_clear and abandon_clear)),
         "abandonedPieces": abandoned,
         "pieceVerdicts": piece_verdicts,
+        "pieceBranches": dict(data["pieceBranches"]) if isinstance(data.get("pieceBranches"), dict) else {},
     }
 
 
