@@ -111,6 +111,33 @@ function ensureArchiveDir(destDir) {
 }
 
 /**
+ * Move a single task file into the archive directory, creating it if needed.
+ * The destDirEnsuredRef object tracks whether ensureArchiveDir has been called
+ * to avoid redundant syscalls. ensureArchiveDir() is idempotent (fs.mkdirSync with
+ * { recursive: true }), so the flag is an optimization, not a correctness requirement.
+ * @param {string} srcPath - Full path to the source file
+ * @param {string} destDir - Archive destination directory
+ * @param {{ensured: boolean}} destDirEnsuredRef - Reference object tracking if dir was created
+ * @param {{moved: number, errors: string[]}} result - Result object to update
+ * @returns {boolean} true if moved successfully, false if error occurred
+ */
+function moveToArchive(srcPath, destDir, destDirEnsuredRef, result) {
+  if (!destDirEnsuredRef.ensured) {
+    ensureArchiveDir(destDir);
+    destDirEnsuredRef.ensured = true;
+  }
+  const dest = path.join(destDir, path.basename(srcPath));
+  try {
+    fs.renameSync(srcPath, dest);
+    result.moved++;
+    return true;
+  } catch (e) {
+    result.errors.push(`rename(${srcPath}): ${e.message}`);
+    return false;
+  }
+}
+
+/**
  * Scans queue/done/ TOP LEVEL ONLY (fs.readdirSync is non-recursive by nature -- never
  * descends into _archived_no_action/ or the dated _archived/<YYYY-MM>/ folders this itself
  * creates) and moves any *.json file whose mtime is older than the retention window into
@@ -132,7 +159,7 @@ function archiveDoneTasks({ pipelineDir, now = Date.now() }) {
   }
 
   const destDir = archiveDestDir(doneDir, now);
-  let destDirEnsured = false;
+  const destDirEnsuredRef = { ensured: false };
 
   for (const entry of entries) {
     // isFile() + .json extension naturally excludes _archived/, _archived_no_action/, and
@@ -152,16 +179,7 @@ function archiveDoneTasks({ pipelineDir, now = Date.now() }) {
       continue;
     }
 
-    if (!destDirEnsured) {
-      ensureArchiveDir(destDir);
-      destDirEnsured = true;
-    }
-    try {
-      fs.renameSync(src, path.join(destDir, entry.name));
-      result.moved++;
-    } catch (e) {
-      result.errors.push(`rename(${src}): ${e.message}`);
-    }
+    moveToArchive(src, destDir, destDirEnsuredRef, result);
   }
 
   return result;
@@ -184,21 +202,12 @@ function archiveSpecificDoneTasks({ pipelineDir, taskIds, now = Date.now() }) {
   const doneDir = path.join(pipelineDir, 'queue', 'done');
   const destDir = archiveDestDir(doneDir, now);
   const result = { moved: 0, missing: 0, errors: [] };
-  let destDirEnsured = false;
+  const destDirEnsuredRef = { ensured: false };
 
   for (const id of taskIds || []) {
     const src = path.join(doneDir, `${id}.json`);
     if (!fs.existsSync(src)) { result.missing++; continue; }
-    if (!destDirEnsured) {
-      ensureArchiveDir(destDir);
-      destDirEnsured = true;
-    }
-    try {
-      fs.renameSync(src, path.join(destDir, `${id}.json`));
-      result.moved++;
-    } catch (e) {
-      result.errors.push(`rename(${src}): ${e.message}`);
-    }
+    moveToArchive(src, destDir, destDirEnsuredRef, result);
   }
   return result;
 }
