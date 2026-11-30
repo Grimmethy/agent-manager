@@ -64,7 +64,7 @@ class CarryRules(unittest.TestCase):
         self.assertEqual(fx.ask("b2"), CONFLICT)
         self.assertEqual(fx.ask("b3"), CONFLICT)
         self.assertEqual(fx.checks, 1)
-        self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 2})
+        self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 2, "shared": 0})
 
     def test_main_changes_a_file_the_branch_changes_the_real_check_runs_again(self):
         fx = Fx(moves={("b1", "b2"): ["src/a.js"]}, files={"h1": ["src/a.js"]}, results=[CLEAN, CONFLICT])
@@ -148,7 +148,95 @@ class ResetsWithTheMemo(unittest.TestCase):
         branch_git_memo.reset()
         fx.ask("b1")
         self.assertEqual(fx.checks, 2)
-        self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 0})
+        self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 0, "shared": 0})
+
+
+class OneCheckAtATime(unittest.TestCase):
+    """Several requests asking about the same branch at the same commits share ONE real check."""
+
+    def setUp(self):
+        cc.Carry.reset()
+
+    def run_together(self, n, check, key=lambda i: ("b1", "h1", "agent/x")):
+        import threading
+        out = [None] * n
+        def ask(i):
+            base, head, branch = key(i)
+            out[i] = cc.conflict_answer("/r", branch, base, head, check=check, run_git=lambda a, c: "")
+        threads = [threading.Thread(target=ask, args=(i,)) for i in range(n)]
+        for t in threads: t.start()
+        return threads, out
+
+    def test_eight_callers_one_check_and_all_get_its_answer(self):
+        import threading
+        started, release, calls = threading.Event(), threading.Event(), []
+        def check():
+            calls.append(1); started.set(); release.wait(5)
+            return {"willConflict": True, "conflictFiles": ["src/a.js"], "checked": True}
+        threads, out = self.run_together(8, check)
+        self.assertTrue(started.wait(5))
+        import time; time.sleep(0.2)                     # the other seven have arrived and are waiting
+        release.set()
+        for t in threads: t.join(5)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out, [CONFLICT] * 8)
+        self.assertEqual((cc.Carry.counts["checked"], cc.Carry.counts["shared"]), (1, 7))
+        self.assertEqual(cc.Carry.in_flight, {})
+        out[0]["conflictFiles"].append("tampered")
+        self.assertEqual(out[1], CONFLICT, "each caller has its own copy")
+
+    def test_different_branches_are_checked_side_by_side(self):
+        import threading
+        barrier, calls = threading.Barrier(3, timeout=5), []
+        def check():
+            calls.append(1); barrier.wait()               # all three checks must be running at once to get past this
+            return dict(CLEAN)
+        threads, out = self.run_together(3, check, key=lambda i: ("b1", f"h{i}", f"agent/{i}"))
+        for t in threads: t.join(8)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(out, [CLEAN] * 3)
+
+    def test_when_the_running_check_fails_the_waiters_do_their_own_and_nothing_stays_in_flight(self):
+        import threading
+        started, release, calls = threading.Event(), threading.Event(), []
+        def check():
+            calls.append(1)
+            if len(calls) == 1:
+                started.set(); release.wait(5)
+                raise RuntimeError("git fell over")
+            return dict(CLEAN)
+        errors = []
+        def first():
+            try: cc.conflict_answer("/r", "agent/x", "b1", "h1", check=check, run_git=lambda a, c: "")
+            except RuntimeError as e: errors.append(str(e))
+        t1 = threading.Thread(target=first); t1.start()
+        self.assertTrue(started.wait(5))
+        got = []
+        t2 = threading.Thread(target=lambda: got.append(cc.conflict_answer("/r", "agent/x", "b1", "h1", check=check, run_git=lambda a, c: "")))
+        t2.start()
+        import time; time.sleep(0.2)
+        release.set(); t1.join(5); t2.join(5)
+        self.assertEqual(errors, ["git fell over"])
+        self.assertEqual(got, [CLEAN])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(cc.Carry.in_flight, {})
+        self.assertEqual(Fx(results=[CONFLICT]).ask("b1"), CONFLICT, "the failed check stored nothing, and the waiter's own answer was not stored over it")
+
+    def test_a_waiter_gives_up_after_the_limit_and_checks_for_itself(self):
+        import threading
+        cc.Carry.FLIGHT_WAIT_S = 0.2
+        self.addCleanup(setattr, cc.Carry, "FLIGHT_WAIT_S", 180)
+        started, release, calls = threading.Event(), threading.Event(), []
+        def check():
+            calls.append(1)
+            if len(calls) == 1:
+                started.set(); release.wait(5)
+            return dict(CLEAN)
+        t1 = threading.Thread(target=lambda: cc.conflict_answer("/r", "agent/x", "b1", "h1", check=check, run_git=lambda a, c: "")); t1.start()
+        self.assertTrue(started.wait(5))
+        self.assertEqual(cc.conflict_answer("/r", "agent/x", "b1", "h1", check=check, run_git=lambda a, c: ""), CLEAN)
+        self.assertEqual(len(calls), 2)
+        release.set(); t1.join(5)
 
 
 class SavedAcrossAReload(unittest.TestCase):

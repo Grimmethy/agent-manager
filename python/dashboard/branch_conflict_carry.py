@@ -30,7 +30,9 @@ class Carry:
     last = {}          # (repo, branch) -> {"head": sha, "base": sha, "result": dict}
     main_moves = {}    # (repo, old base, new base) -> frozenset of paths, or None when unreadable
     branch_files = {}  # (repo, head) -> frozenset of paths, or None when unreadable
-    counts = {"checked": 0, "carried": 0}
+    counts = {"checked": 0, "carried": 0, "shared": 0}
+    in_flight = {}     # (repo, branch, head, base) -> {"done": Event, "result": dict | None}: the real check that is running now
+    FLIGHT_WAIT_S = 180
     MAX_MOVES = 64     # main-move diffs kept; older ones are dropped
 
     @staticmethod
@@ -80,7 +82,7 @@ class Carry:
     def reset(cls):
         with cls.lock:
             cls.last.clear(); cls.main_moves.clear(); cls.branch_files.clear()
-            cls.counts.update(checked=0, carried=0)
+            cls.counts.update(checked=0, carried=0, shared=0); cls.in_flight.clear()
 
 
 class Store:
@@ -180,14 +182,37 @@ def conflict_answer(repo_root, branch, base_sha, head_sha, check, run_git):
         if carried is not None:
             Carry.counts["carried"] += 1
             return Carry.copy(carried)
-    result = check()
+    # One real check per (branch, tip, main) at a time. The branch list is built by several requests at once after the cache is dropped (a verdict, a merge, a reload),
+    # and each of them used to run the same checkout-and-merge for the same branch: N requests meant N times the work (2026-11-30: 190 request threads, a status call
+    # taking 7 seconds). A caller that finds the check already running waits for it and takes its answer.
+    flight_key = (repo, branch, head_sha, base_sha)
     with Carry.lock:
-        Carry.counts["checked"] += 1
-        if isinstance(result, dict) and result.get("checked") is True and base_sha and head_sha:
-            Carry.last[key] = {"head": head_sha, "base": base_sha, "result": Carry.copy(result)}
-            Carry.branch_files.pop((repo, head_sha), None)   # read again against this base the next time main moves
-            Store.changed()
-        # A check that failed stores nothing. An older answer, if there is one, keeps its OLDER base, so the next ask compares main's whole move since then and checks again.
+        waiting_for = Carry.in_flight.get(flight_key) if base_sha and head_sha else None
+        if waiting_for is None and base_sha and head_sha:
+            mine = Carry.in_flight[flight_key] = {"done": threading.Event(), "result": None}
+        else:
+            mine = None
+    if waiting_for is not None:
+        if waiting_for["done"].wait(Carry.FLIGHT_WAIT_S) and isinstance(waiting_for["result"], dict):
+            with Carry.lock:
+                Carry.counts["shared"] += 1
+            return Carry.copy(waiting_for["result"])
+        return check()   # the other caller failed or took too long: do the work ourselves, without storing over it
+    result = None
+    try:
+        result = check()
+    finally:
+        with Carry.lock:
+            Carry.counts["checked"] += 1
+            if isinstance(result, dict) and result.get("checked") is True and base_sha and head_sha:
+                Carry.last[key] = {"head": head_sha, "base": base_sha, "result": Carry.copy(result)}
+                Carry.branch_files.pop((repo, head_sha), None)   # read again against this base the next time main moves
+                Store.changed()
+            # A check that failed stores nothing. An older answer, if there is one, keeps its OLDER base, so the next ask compares main's whole move since then and checks again.
+            if mine is not None:
+                mine["result"] = result if isinstance(result, dict) else None
+                Carry.in_flight.pop(flight_key, None)
+                mine["done"].set()
     return result
 
 
