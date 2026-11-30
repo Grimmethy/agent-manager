@@ -58,6 +58,36 @@ const LIVE_FETCH_MAX_CHARS_PER_FILE = 4000;
 const { extractRequestObjectTokens } = require('./request-object-tokens.js');
 const MAX_HITS_PER_OBJECT = 4;
 
+// 2026-11-04 (HUB0XXX): adhoc draft cites a field (e.g. `TEST_EXIT`) that lives in the
+// task's `promptContext` but the adhoc grounding source only ever included `rawText`.
+// The deterministic gate then flagged it as "ungrounded-field: TEST_EXIT in adhoc" and
+// disqualifed the draft before any review vote ran. Fix: when assembling the adhoc
+// grounding source, walk every string/array value in `promptContext` and include it so
+// the gate's lookup finds the value the draft legitimately cites.
+function extractPromptContextValues(promptContext) {
+  if (!promptContext || typeof promptContext !== 'object') return [];
+  const values = [];
+  function walk(obj) {
+    if (typeof obj === 'string') {
+      if (obj.trim()) values.push(obj);
+      return;
+    }
+    if (Array.isArray(obj)) {
+      for (const item of obj) walk(item);
+      return;
+    }
+    if (typeof obj === 'object') {
+      for (const key of Object.keys(obj)) {
+        walk(obj[key]);
+      }
+    }
+  }
+  for (const key of Object.keys(promptContext)) {
+    walk(promptContext[key]);
+  }
+  return values;
+}
+
 // The worklog tiers that belong to the task's current draft attempt: those whose `at` is not before the latest 'draft-started' history event. Pure.
 function tiersOfCurrentAttempt(tiers, history) {
   const list = Array.isArray(tiers) ? tiers : [];
@@ -320,6 +350,17 @@ function main() {
     // "ungrounded" even though it's literally in the request the draft is responding to.
     // Always include rawText for adhoc so the human's own words are verifiable against the draft's claims.
     if (task.domain === 'adhoc' && pc.rawText) parts.push(String(pc.rawText));
+    // 2026-11-04 (follow-up): rawText alone is not enough when TEST_EXIT lives in a
+    // different pc field (e.g. pc.goalMdFull, pc.body, or a nested structure). For adhoc,
+    // also dump every string/array value from promptContext so the deterministic gate's
+    // lookup has something to match against. This is the "all fields" approach that
+    // prevents false ungrounded-field flags regardless of which pc field holds the value.
+    if (task.domain === 'adhoc') {
+      const allValues = extractPromptContextValues(pc);
+      for (const val of allValues) {
+        if (val && !parts.includes(val)) parts.push(val);
+      }
+    }
     if (pc.files) {
       for (const f of [].concat(pc.files)) {
         if (f.content) parts.push(String(f.content));
