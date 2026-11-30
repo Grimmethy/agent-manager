@@ -15,6 +15,10 @@ const STOPWORDS = new Set(('a an the and or of to in for on with is are be it th
 // its own first line anyway). Pass { multiLine: true } to inspect all lines: n-grams are
 // then built per line so no phrase spans a newline. The result is capped at 8 phrases.
 function distinctivePhrases(text, { multiLine = false } = {}) {
+  if (typeof text === 'string' && text.includes('\n')) {
+    throw new Error('distinctivePhrases() requires single-line input; multi-line input will be silently truncated');
+  }
+
   const raw = String(text || '').toLowerCase();
   const lines = multiLine ? raw.split('\n') : [raw.split('\n')[0]];
   const phrases = new Set();
