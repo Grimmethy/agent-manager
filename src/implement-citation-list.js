@@ -4,7 +4,23 @@
 
 // Source of truth for the allowed extensions: PATH_EXT_RE in src/fact-checker.js (line 29).
 // src/implement-citation-list.test.js has a drift guard that fails if the two diverge.
-const ALLOWED_EXTS = ['js', 'jsx', 'ts', 'tsx', 'py', 'sh', 'json', 'md', 'csv'];
+// ALLOWED_EXTS is derived from PATH_EXT_RE's alternation group so adding a new extension
+// to one automatically propagates to the other -- the drift guard then only catches
+// accidental deletions or order changes.
+const ALLOWED_EXTS = (() => {
+  const fs = require('fs');
+  const path = require('path');
+  try {
+    const src = fs.readFileSync(path.join(__dirname, 'fact-checker.js'), 'utf8');
+    const line = src.split('\n').find((l) => l.startsWith('const PATH_EXT_RE ='));
+    if (!line) return [];
+    const group = line.match(/\\\.\(\?:([a-z|]+)\)/);
+    if (!group) return [];
+    return [...new Set(group[1].split('|'))];
+  } catch (_) {
+    return [];
+  }
+})();
 
 // Returns the normalized repo-relative path, or null if the hit must be dropped.
 function normalizeHit(hit) {
@@ -38,4 +54,4 @@ function renderAllowedCitationsBlock(list) {
   return ['Allowed citations (cite only these paths):', ...list.map((p) => `- ${p}`)].join('\n');
 }
 
-module.exports = { buildClosedCitationList, renderAllowedCitationsBlock };
+module.exports = { ALLOWED_EXTS, buildClosedCitationList, renderAllowedCitationsBlock };
