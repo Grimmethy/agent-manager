@@ -4305,3 +4305,89 @@ function getAllDescendantVariantsOf(parent) {
 - Dashboards can correctly group direct vs. transitive variants.
 
 NOTE: AC-001's original solution was replaced with a telemetry hook approach because the critique correctly identified that routing through `logPipelineEvent()` would fail when the pipeline directory is unavailable, which is the exact scenario the fix is meant to handle.
+
+### AC-884 · AC-878a: Add shared config-read helper with a single throw-only contract
+Strength: Strong
+Split-Depth: 1
+Files: src/lib/read-config.js
+
+Problem:
+The two config readers disagree. In src/task-source-registry.js, runningRootForOwnerGuard() reads require('./config.js').getConfig() and throws a ConfigReadError when config.js cannot be loaded or has no repoRoot. In src/lib/source-scope.js, activeRepoIsCore() reads the same config inside a bare try/catch and silently returns true on any failure. ConfigReadError is defined locally in task-source-registry.js, so src/lib/source-scope.js cannot share it without importing the registry, which has its own dependencies. There is no common helper that both can call.
+
+Solution:
+Create the new file src/lib/read-config.js. It must contain no fallback mode, no options argument, and no default return value.
+1. Move the ConfigReadError class into it unchanged: constructor(helper, field, message), message `[${helper}] ${message}${field ? ` (accessing "${field}")` : ''}`, name 'ConfigReadError', and the fields helper and field.
+2. Add readRepoRoot(helper). It calls require('../config.js').getConfig() in a try/catch. A thrown error becomes new ConfigReadError(helper, 'config.js', err && err.message). If the config is not an object, has no 'repoRoot' key, or repoRoot is undefined or null, it throws new ConfigReadError(helper, 'repoRoot', 'config.js exists but has no repoRoot field'). Otherwise it returns config.repoRoot. This is the current runningRootForOwnerGuard() logic, with the path adjusted for src/lib/.
+3. Export { ConfigReadError, readRepoRoot }.
+Add a JSDoc block stating the contract: it returns repoRoot or throws ConfigReadError, and it never returns a default and never swallows errors. Nothing else imports the file yet.
+
+Benefits:
+One definition of what a config-read failure is, with a single outcome that has no undefined return value. This lets the two existing functions be aligned in separate small changes.
+
+### AC-885 · AC-878b: Make runningRootForOwnerGuard() use the shared helper and shared ConfigReadError
+Strength: Strong
+Split-Depth: 1
+Files: src/task-source-registry.js
+Depends-On: AC-884
+
+Problem:
+src/task-source-registry.js defines its own ConfigReadError class and inlines the config read and repoRoot validation in runningRootForOwnerGuard(). That duplicates the logic the new src/lib/read-config.js (added by AC-878a, which must already be merged) provides. If the class stays local, errors thrown from src/lib/source-scope.js will not be `instanceof` the class the owner-guard wrapper in registerTaskSource() checks for. That wrapper catches ConfigReadError, writes `[owner-guard] ...; owner-gated source "<name>" disabled` to stderr, and returns null.
+
+Solution:
+1. Add `const { ConfigReadError, readRepoRoot } = require('./lib/read-config.js');` at the top and delete the local `class ConfigReadError` definition. If the file exports ConfigReadError, keep exporting the same name so existing importers still work.
+2. Reduce runningRootForOwnerGuard() to `return readRepoRoot('runningRootForOwnerGuard');`. Keep its JSDoc @throws {ConfigReadError} line.
+3. Do not touch pipelineDirForHistory(). It has its own env-var fallback chain and is out of scope.
+4. Do not change the catch in registerTaskSource(), which still writes the `[owner-guard]` warning and returns null on ConfigReadError.
+Behavior is unchanged: the same error type, the same message text, and the same helper and field values.
+
+Benefits:
+Removes the duplicate read logic and gives the whole codebase one ConfigReadError identity, with no behavior change for the owner guard.
+
+### AC-886 · AC-878c: Make activeRepoIsCore() report config-read failures through ConfigReadError instead of a silent catch-all
+Strength: Strong
+Split-Depth: 1
+Files: src/lib/source-scope.js
+Depends-On: AC-884
+
+Problem:
+activeRepoIsCore() wraps `isCoreRepo(require('../config.js').getConfig().repoRoot)` in a catch-all that returns true with no signal. A missing config.js, a missing repoRoot, or an unrelated bug inside isCoreRepo all look the same and are invisible. The owner guard, by contrast, throws a typed ConfigReadError and logs a warning. This change depends on AC-878a (src/lib/read-config.js must exist).
+
+Solution:
+1. Import `{ ConfigReadError, readRepoRoot }` from './read-config.js'.
+2. Rewrite activeRepoIsCore() so the read is the only thing inside the try:
+   let repoRoot;
+   try { repoRoot = readRepoRoot('activeRepoIsCore'); }
+   catch (err) {
+     if (err instanceof ConfigReadError) {
+       process.stderr.write(`[source-scope] ${err.message}; treating active repo as core (core-scoped sources stay enabled)\n`);
+       return true;
+     }
+     throw err;
+   }
+   return isCoreRepo(repoRoot);
+3. Update the comment above the function. A config-read failure is now an explicit, logged fail-open that returns true. This preserves the current return value, so no caller of activeRepoIsCore() changes behavior, including getNextTask and next-claimable-task. Any non-ConfigReadError, such as a bug in isCoreRepo, now propagates instead of being masked as true.
+4. Leave gateDisabled(), sourceEligibleHere() and the exports unchanged.
+
+Benefits:
+Both functions now classify config-read failures with the same ConfigReadError type and both log them to stderr. The fail-open result of activeRepoIsCore() is explicit and documented rather than accidental, and real bugs are no longer hidden behind a catch-all.
+
+### AC-887 · AC-878d: Add node:test coverage for the shared config-read contract
+Strength: Strong
+Split-Depth: 1
+Files: src/lib/read-config.test.js
+Depends-On: AC-884
+
+Problem:
+The new src/lib/read-config.js (AC-878a) has no tests. Nothing pins the contract that every failure throws ConfigReadError and that success returns repoRoot. The repo uses node:test, not jest or vitest.
+
+Solution:
+Create src/lib/read-config.test.js using node:test and node:assert. Stub the config module through require.cache for '../config.js' (resolved with require.resolve) so getConfig() returns controlled values. Cases:
+(a) a config with repoRoot returns that value;
+(b) getConfig throwing throws a ConfigReadError with helper equal to the argument and field 'config.js';
+(c) a config with no repoRoot key throws a ConfigReadError with field 'repoRoot';
+(d) repoRoot set to null throws a ConfigReadError;
+(e) the thrown error has name 'ConfigReadError' and `instanceof ConfigReadError` is true.
+Restore the require.cache entry after each test.
+
+Benefits:
+Locks in the throw-only contract so later refactors of either caller cannot reintroduce divergent failure handling.
