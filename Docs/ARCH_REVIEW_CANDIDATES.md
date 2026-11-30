@@ -4145,3 +4145,54 @@ Benefits:
 Event listeners survive DOM updates, eliminating the need to re-wire after every refresh. The function no longer depends on `main` being in the DOM to function correctly. State changes between swap and re-wire are no longer a hazard because the listener setup is decoupled from the DOM mutation. This makes the filter bar more robust and reduces the surface area for listener-related bugs.
 
 NOTE: The independent review verified all three claims against the actual code and found no issues requiring changes to the draft.
+
+### AC-875 · Global-state coupling makes the module unintelligible in isolation
+Strength: Strong
+
+**Strength:** Strong
+**Files:** `python/dashboard/static/js/branch-verdicts.js`
+
+**Problem:**
+Several functions in this module (`renderBranchListInto`, `refreshBranchVerdictFilterBar`, `refreshHeldHubsPanel`, `runDiscardAll`) reference globals (`currentBranches`, `currentHeldHubs`, `branchProjectsPending`, `branchListRefreshing`, `branchCardHtml`, `wireBranchCard`, `branchListWithProjectHeadersHtml`, `branchProjectsPendingHtml`, `branchListRefreshingHtml`, `renderBranchesTab`) that are not defined in this file. The `typeof ... === 'undefined'` guards on several of them are themselves evidence the author knew the contract was fragile. There is no declaration, type, or doc that enumerates what this file expects from the host. A developer editing the other file has no static signal that they are breaking this one, and a new reader must grep across the project to understand what `renderBranchListInto` actually needs.
+
+**Solution:**
+Make the module self-contained by passing dependencies as parameters, or declare the expected globals in a JSDoc contract at the top of the file with explicit types and invariants. Alternatively, refactor the module to own its state or accept a configuration object that lists all required external bindings.
+
+**Benefits:**
+Improves modularity, makes the module testable in isolation, and gives static signals to developers editing the host file about what they are breaking.
+
+---
+
+### AC-876 · `refreshBranchVerdictFilterBar` swaps the filter bar via `outerHTML` then re-wires it, leaving a window where the bar is non-functional
+Strength: Strong
+
+**Strength:** Strong
+**Files:** `python/dashboard/static/js/branch-verdicts.js`
+
+**Problem:**
+The function does `bar.outerHTML = branchVerdictFilterBarHtml(...)` (destroying all listeners on the old element), then calls `wireBranchVerdictFilterBar(main)` which re-queries and re-assigns `onmousedown`. Between the swap and the re-wire the bar exists in the DOM with no listeners; any user interaction (or programmatic dispatch) in that window is silently dropped. The re-wire also depends on `main` being in the DOM (it calls `main.querySelector`), so the function fails silently if called out of order.
+
+**Solution:**
+Use `insertAdjacentHTML` into a stable wrapper, or delegate clicks to a fixed parent element that outlives the swap. This eliminates the fragility window and removes the dependency on `main` being in the DOM at the time of the call.
+
+**Benefits:**
+Eliminates the window where the bar is non-functional, prevents silent failures if called out of order, and makes the function's behavior more predictable.
+
+---
+
+### AC-877 · The module exports a mixed surface: pure helpers and DOM-dependent renderers share one `module.exports`
+Strength: Strong
+
+**Strength:** Strong
+**Files:** `python/dashboard/static/js/branch-verdicts.js`
+
+**Problem:**
+The top comment claims "Pure string/array functions, no DOM, so they are testable from Node," but the exported list at the bottom includes `renderBranchListInto`, `wireBranchVerdictFilterBar`, `refreshBranchVerdictFilterBar`, and `refreshHeldHubsPanel` — all of which require a browser DOM and will fail when `main` is undefined (e.g., under Node, where `main.querySelector` will throw). Consumers importing this module for its pure helpers get the DOM functions bundled in, and there is no static or runtime signal distinguishing the two tiers.
+
+**Solution:**
+Split the file (or at least split the exports) so that pure helpers and DOM-dependent renderers live in separate modules. Alternatively, add a runtime check that throws a clear error when DOM-dependent functions are called outside a browser environment.
+
+**Benefits:**
+Makes the testable surface explicit, prevents false confidence in Node-side test coverage, and gives consumers a clear signal about what they are importing.
+
+NOTE: AC-203's Node wording was tightened for accuracy (the failure mode is `main` being undefined causing `main.querySelector` to throw, not an inherent incompatibility with Node), as the reviewer flagged this as imprecise.
