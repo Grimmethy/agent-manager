@@ -196,6 +196,65 @@ class RequeueCauseFixedTest(AnswerClarificationTest):
         self.assertIn("x" * 600, moved["promptContext"]["rawText"])
         self.assertNotIn("x" * 601, moved["promptContext"]["rawText"])
 
+    def test_cause_fixed_with_feedback_appends_to_priorRejectionFeedback_and_history(self):
+        self._adhoc("t1")
+        resp = self.client.post(
+            "/api/task/needs-clarification/t1/requeue",
+            json={"force": True, "causeFixed": "the fix merged", "feedback": "the model still ignored the spec"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        moved = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        self.assertEqual(
+            moved["priorRejectionFeedback"],
+            ["the model still ignored the spec"],
+            "feedback must be the last entry of priorRejectionFeedback",
+        )
+        stages_with_events = [h for h in moved["history"] if h.get("stage") == "needs-clarification-cause-fixed"]
+        self.assertEqual(len(stages_with_events), 1)
+        self.assertEqual(
+            stages_with_events[0]["requeueFeedback"],
+            "the model still ignored the spec",
+            "the history event must carry requeueFeedback",
+        )
+
+    def test_cause_fixed_without_feedback_leaves_priorRejectionFeedback_unchanged(self):
+        self._adhoc("t1", extra={"priorRejectionFeedback": ["earlier feedback"]})
+        resp = self.client.post(
+            "/api/task/needs-clarification/t1/requeue",
+            json={"force": True, "causeFixed": "the fix merged"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        moved = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        self.assertEqual(
+            moved.get("priorRejectionFeedback"),
+            ["earlier feedback"],
+            "no new entry should be added when no feedback is provided",
+        )
+        cause_fixed_events = [h for h in moved["history"] if h.get("stage") == "needs-clarification-cause-fixed"]
+        self.assertEqual(len(cause_fixed_events), 1)
+        self.assertNotIn(
+            "requeueFeedback",
+            cause_fixed_events[0],
+            "the history event must not carry requeueFeedback when none was supplied",
+        )
+
+    def test_cause_fixed_with_feedback_appends_to_existing_priorRejectionFeedback(self):
+        self._adhoc(
+            "t1",
+            extra={"priorRejectionFeedback": ["first rejection reason", "second rejection reason"]},
+        )
+        resp = self.client.post(
+            "/api/task/needs-clarification/t1/requeue",
+            json={"force": True, "causeFixed": "the fix merged", "feedback": "third feedback"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        moved = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        self.assertEqual(
+            moved["priorRejectionFeedback"],
+            ["first rejection reason", "second rejection reason", "third feedback"],
+            "the two existing entries must be preserved and the new feedback appended",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

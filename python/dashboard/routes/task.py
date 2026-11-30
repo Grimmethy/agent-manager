@@ -96,12 +96,17 @@ def _clean_slate_for_fresh_adhoc_attempt(data):
         data["status"] = "pending"
 
 
-def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope):
+def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope, requeue_feedback=None):
     """A needs-clarification task of the adhoc shape whose stall had a CAUSE that is now fixed (a merged fix, a known-fixed defect) goes back to adhoc/ for a
     fresh draft. Until 2026-11-30 the requeue route refused every such task with a 400 and pointed at /answer, so the stalled-task worker's
     REQUEUE-KNOWN-FIXED and REQUEUE-AFTER-FIX decisions failed for every adhoc task in needs-clarification (27 failed rows, 20 tasks, in two days) and the
     tasks stayed parked although their fix had merged. /answer is the wrong door for them: it records a HUMAN DESIGN DECISION, and nobody decided anything.
-    Same move as /answer: clean slate, premium fields carried, the file leaves needs-clarification only after it is written into adhoc/."""
+    Same move as /answer: clean slate, premium fields carried, the file leaves needs-clarification only after it is written into adhoc/.
+
+    When `requeue_feedback` is provided, the caller-supplied feedback is appended to
+    `priorRejectionFeedback` (a legacy string-typed value is wrapped into a list), and the
+    history event carries `requeueFeedback` so the record of why the task was requeued
+    survives the clean-slate strip that would otherwise drop it."""
     from app import _record_manual_requeue
     now = datetime.now(timezone.utc).isoformat()
     data.setdefault("promptContext", {})
@@ -109,11 +114,31 @@ def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope):
         f"\n\nNOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
         "No decision is needed from anyone. Implement the task as specified above."
     )
+    # Snapshot the existing priorRejectionFeedback BEFORE clean-slate strips it, so the
+    # feedback append can see and preserve any prior entries (including a legacy string).
+    prior_snapshot = data.get("priorRejectionFeedback")
     _clean_slate_for_fresh_adhoc_attempt(data)
-    data.setdefault("history", []).append({
+    history_event = {
         "stage": "needs-clarification-cause-fixed", "at": now,
         "detail": f"Requeued to adhoc/ for a fresh draft: the cause of the stall is fixed ({cause[:300]}).",
-    })
+    }
+    if requeue_feedback is not None:
+        if prior_snapshot is None:
+            prior = [requeue_feedback]
+        elif isinstance(prior_snapshot, str):
+            # Legacy shape: a single feedback string, not a list yet.
+            prior = [prior_snapshot, requeue_feedback]
+        else:
+            # Already a list: preserve existing entries and append.
+            prior = list(prior_snapshot)
+            prior.append(requeue_feedback)
+        data["priorRejectionFeedback"] = prior
+        history_event["requeueFeedback"] = requeue_feedback
+    elif prior_snapshot is not None:
+        # No new feedback, but the clean-slate stripped the existing value -- restore it
+        # so a cause-fixed requeue without feedback leaves priorRejectionFeedback unchanged.
+        data["priorRejectionFeedback"] = prior_snapshot
+    data.setdefault("history", []).append(history_event)
     adhoc_dir = qdir / "adhoc"
     adhoc_dir.mkdir(parents=True, exist_ok=True)
     dest = adhoc_dir / f"{task_id}.json"
@@ -670,7 +695,7 @@ def api_task_requeue(state, task_id):
         # goes back to adhoc/ for a fresh draft, the same move /answer makes (see _requeue_adhoc_cause_fixed).
         _cause = _requeue_body.get("causeFixed")
         if isinstance(_cause, str) and _cause.strip():
-            return _requeue_adhoc_cause_fixed(task_id, src, data, _cause.strip()[:600], qdir, scope)
+            return _requeue_adhoc_cause_fixed(task_id, src, data, _cause.strip()[:600], qdir, scope, requeue_feedback=requeue_feedback)
         abort(400, description=(
             "this is an adhoc-shaped task -- send it back with the file-path picker (/resolve) or the answer box (/answer), "
             "which put it where the adhoc lane claims it; a plain requeue would strand it in pending/"
