@@ -82,9 +82,6 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
   const requeue = (c) => {
     const { dir, name, filePath, data, already } = c;
     const destPath = path.join(pendingDir, name);
-    // Re-checked here because an earlier requeue in this same call may have just written it.
-    if (fs.existsSync(destPath)) return false;
-
     data.retryPromptContext = {
       blockedReason: data.blockedReason || null,
       mostRecentRejection: (Array.isArray(data.priorRejectionFeedback) && data.priorRejectionFeedback.length) ? data.priorRejectionFeedback[data.priorRejectionFeedback.length - 1] : null,
@@ -120,7 +117,15 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
       });
 
     fs.mkdirSync(pendingDir, { recursive: true });
-    fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2));
+    try {
+      fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2), { flag: 'wx' });
+    } catch (err) {
+      if (err.code === 'EEXIST') {
+        // File already exists -- another requeue in this call just wrote it.
+        return false;
+      }
+      throw err;
+    }
     fs.unlinkSync(filePath);
     requeuedIds.push(data.id);
     return true;
