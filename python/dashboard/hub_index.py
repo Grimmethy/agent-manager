@@ -13,7 +13,7 @@ from pathlib import Path
 
 _lock = threading.Lock()
 _cache = {}                # str(qdir) -> {"sig": tuple, "files": {path: (key, record)}, "order": [(path, state, record)], "by_branch": {}, "by_piece_branch": {branch: (pos, pieceId)}, "by_task": {}}
-_stats = {"builds": 0, "parses": 0, "lookups": 0}
+_stats = {"builds": 0, "parses": 0, "lookups": 0, "listingsReused": 0}
 
 _FOLDERS = (
     ("coordinating", ("coordinating",), ("*.json",), "coordinating"),
@@ -30,12 +30,53 @@ def enabled():
 def reset():
     with _lock:
         _cache.clear()
-        _stats.update(builds=0, parses=0, lookups=0)
+        _names.clear()
+        _stats.update(builds=0, parses=0, lookups=0, listingsReused=0)
 
 
 def stats():
     with _lock:
         return dict(_stats, projects=len(_cache))
+
+
+# Which names in a folder match its patterns is remembered per folder (2026-11-30). A refresh of the Branches list looks a hub up once or twice per branch and every lookup listed the
+# folders and matched every name again: on the core repo (352 branches, ~4,650 files in done/) that was 632 scans, 2.9 million pattern matches and 13.5 s of CPU per refresh, in a server whose
+# refreshes run one after another (merge and verdict requests then ran past their 10-minute limit). The names are reused while the folder's own modification time is unchanged: adding,
+# removing or renaming a file changes it. Every matching file is still stat'ed on every scan, so a hub file rewritten in place is seen at once, exactly as before.
+# A folder changed less than _SETTLE_S ago is not remembered: a second change inside the same clock tick would leave the time unchanged. AGENT_MANAGER_HUB_NAME_CACHE=false lists every time.
+_SETTLE_S = 2.0
+_names = {}                # folder path -> {"mtime": st_mtime_ns, "patterns": tuple, "paths": [path, ...] in scan order}
+
+
+def _name_cache_enabled():
+    return os.environ.get("AGENT_MANAGER_HUB_NAME_CACHE", "").strip().lower() != "false"
+
+
+def _matching_paths(folder, patterns, now=None):
+    """The paths in `folder` matching `patterns`, pattern by pattern, each in directory order; None when the folder cannot be read."""
+    import time
+    try:
+        mtime = os.stat(folder).st_mtime_ns
+    except OSError:
+        return None
+    use = _name_cache_enabled()
+    if use:
+        with _lock:
+            held = _names.get(folder)
+        if held and held["mtime"] == mtime and held["patterns"] == patterns:
+            with _lock:
+                _stats["listingsReused"] = _stats.get("listingsReused", 0) + 1
+            return held["paths"]
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return None
+    paths = [entry.path for pattern in patterns for entry in entries if fnmatch.fnmatchcase(entry.name, pattern)]
+    wall = (now or time.time)()
+    if use and wall - mtime / 1e9 >= _SETTLE_S:
+        with _lock:
+            _names[folder] = {"mtime": mtime, "patterns": patterns, "paths": paths}
+    return paths
 
 
 def scan(qdir):
@@ -44,19 +85,15 @@ def scan(qdir):
     out = []
     for _name, parts, patterns, state in _FOLDERS:
         folder = os.path.join(str(qdir), *parts)
-        try:
-            entries = list(os.scandir(folder))
-        except OSError:
+        paths = _matching_paths(folder, patterns)
+        if paths is None:
             continue
-        for pattern in patterns:
-            for entry in entries:
-                if not fnmatch.fnmatchcase(entry.name, pattern):
-                    continue
-                try:
-                    st = entry.stat()
-                except OSError:
-                    continue
-                out.append((entry.path, state, (st.st_mtime_ns, st.st_size)))
+        for path in paths:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            out.append((path, state, (st.st_mtime_ns, st.st_size)))
     return out
 
 
