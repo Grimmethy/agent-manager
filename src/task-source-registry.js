@@ -9,6 +9,7 @@ function runningRootForOwnerGuard() {
   try {
     return require('./config.js').getConfig().repoRoot || null;
   } catch {
+    process.stderr.write('[owner-guard] config unreadable: owner-gated sources will be suppressed (fails closed)\n');
     return null;
   }
 }
