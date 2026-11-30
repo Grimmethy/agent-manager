@@ -131,12 +131,13 @@ def api_instances():
             r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], index=hub_indexes[key], qdir=task_qdir)
     # Operator on/off switch (src/worker-switch.js): worker lanes carry `switchable` and `disabled` so the Workers tab can draw the toggle. A switched-off worker
     # that is still finishing a task shows status working with disabled true ("turning off after this task"); once idle its heartbeat status is disabled.
-    from worker_switch import disabled_workers, is_switchable
+    from worker_switch import disabled_workers, is_switchable, enabled_until
     off = disabled_workers()
     for r in results:
         if is_switchable(r.get("instanceId")):
             r["switchable"] = True
             r["disabled"] = r["instanceId"] in off
+            r["onUntil"] = enabled_until(r["instanceId"])
     # Lane metadata (HUB0325 · 1/6): one call per request, cached for a few seconds
     # by worker_lane_defs() -- no new subprocess per poll.
     try:
@@ -151,10 +152,14 @@ def api_instances():
 
 @instances_bp.route("/api/instances/<instance_id>/enabled", methods=["POST"])
 def api_instance_set_enabled(instance_id):
-    """Operator switch for one worker lane (Workers tab toggle): body {"enabled": true|false}. Off means the worker keeps running but claims, resumes and
+    """Operator switch for one worker lane (Workers tab toggle): body {"enabled": true|false, "hours": N}. Off means the worker keeps running but claims, resumes and
     borrows nothing from its next tick (a task already in flight finishes first); on undoes it. Only worker lanes have a switch. Switching a worker OFF requires it
     to be a defined lane (src/lanes.js), so a typo cannot leave a stray marker; switching ON is always allowed, which also clears a stale marker. This route never
-    touches the pipeline: it only writes or removes a marker file (src/worker-switch.js)."""
+    touches the pipeline: it only writes or removes a marker file (src/worker-switch.js).
+    
+    When enabled=True and hours is provided, the lane switches itself off after N hours (now + hours). hours must be a number > 0.
+    When enabled=False, hours is ignored (returns 400 if provided).
+    Response includes onUntil: ISO string when hours was provided and enabled=True, else null."""
     from app import worker_lane_ids
     from worker_switch import disabled_workers, is_switchable, set_worker_enabled
     body = request.get_json(silent=True) or {}
@@ -167,10 +172,28 @@ def api_instance_set_enabled(instance_id):
         lanes = worker_lane_ids()
         if lanes and instance_id not in lanes:
             abort(404, description=f"'{instance_id}' is not a defined worker lane")
-    ok, error = set_worker_enabled(instance_id, enabled)
+    # Validate hours
+    hours = body.get("hours")
+    if hours is not None:
+        if not isinstance(hours, (int, float)) or isinstance(hours, bool):
+            abort(400, description="hours must be a number")
+        if enabled:
+            if hours <= 0:
+                abort(400, description="hours must be greater than 0")
+        else:
+            abort(400, description="hours cannot be set when disabling")
+    ok, error = set_worker_enabled(instance_id, enabled, hours=hours if enabled else None)
     if not ok:
         abort(500, description=error)
-    return jsonify({"instanceId": instance_id, "enabled": enabled, "disabled": instance_id in disabled_workers()})
+    # Determine onUntil
+    from worker_switch import enabled_until
+    on_until = enabled_until(instance_id) if enabled and hours is not None else None
+    return jsonify({
+        "instanceId": instance_id,
+        "enabled": enabled,
+        "disabled": instance_id in disabled_workers(),
+        "onUntil": on_until,
+    })
 
 
 @instances_bp.route("/api/instances/<instance_id>/recent-tasks")
