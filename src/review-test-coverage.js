@@ -31,9 +31,19 @@ function dirOf(p) {
   return i < 0 ? '' : p.slice(0, i);
 }
 
+// The names in a folder of the repo. `dir` is repo-relative ('src', 'src/api', '' for the root) or already absolute (the Python branch passes repoRoot itself).
+// 2026-11-30: this read `dir` relative to the PROCESS folder and let a missing folder throw. Review runs from the core checkout for every project, so a diff that
+// touched web/lost-work.js of feature-forge threw "ENOENT: scandir 'web'" and src/api/client.ts of PF-Client-Portal threw "scandir 'src/api'"; a folder that happened to
+// exist in the core checkout was answered from the wrong repo. A folder that cannot be read has no tests to follow: [] (the file is then not asked for a test).
 function defaultListFiles(repoRoot) {
   const fs = require('node:fs');
-  return (dir) => fs.readdirSync(dir);
+  const path = require('node:path');
+  return (dir) => {
+    const d = String(dir || '');
+    const abs = path.isAbsolute(d) ? d : path.join(String(repoRoot || ''), d);
+    if (!repoRoot && !path.isAbsolute(d)) return [];       // no repo root: never read the process folder by accident
+    try { return fs.readdirSync(abs); } catch { return []; }
+  };
 }
 
 // For .js/.ts: does the same folder contain a file with the same extension
@@ -63,6 +73,11 @@ function hasTestsForKind(filePath, repoRoot, listFiles) {
 function isCoveredByExistingTest(filePath, folder, listFiles) {
   const base = filePath.split('/').pop(); // e.g. "foo.js"
   const nameWithoutExt = base.slice(0, base.lastIndexOf('.')); // e.g. "foo"
+  // Python keeps its tests in the repo's tests/ or test/ folder as test_<name>.py: a modified status.py with tests/test_status.py is covered too (2026-11-30: without
+  // this every modified Python file of a repo with a tests folder was asked for a test, e.g. server/core/filing.py of feature-forge, which has tests/test_filing.py).
+  if (extOf(filePath) === '.py') {
+    return ['tests', 'test'].some((d) => listFiles(d).some((n) => n === `test_${nameWithoutExt}.py` || n === `${nameWithoutExt}_test.py`));
+  }
   const files = listFiles(folder);
   return files.some((n) => {
     if (!/\.test\./.test(n)) return false;
@@ -123,4 +138,4 @@ function testCoverageVerdict({ changedFiles, taskText, repoRoot, listFiles }) {
   return { needsTest: true, files: remaining, reason };
 }
 
-module.exports = { testCoverageVerdict };
+module.exports = { defaultListFiles, testCoverageVerdict };
