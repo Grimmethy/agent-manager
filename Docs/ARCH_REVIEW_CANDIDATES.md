@@ -4070,3 +4070,33 @@ Benefits:
 The requeue operation becomes safe under concurrent execution. Lost requeues due to race conditions are eliminated, and the system provides a deterministic outcome (success or file-exists) instead of silently overwriting.
 
 NOTE: AC-001 flag was applied — the original draft incorrectly claimed "each call is guarded by `typeof X === 'function'`" when only 4 of 12+ method calls are actually guarded; the corrected version accurately describes the partial-guarding situation and strengthens the case for an explicit contract.
+
+### AC-866 · Coupled Branch Removal Causes in branch-removal-ledger.js
+Strength: Strong
+Files: src/branch-removal-ledger.js
+
+Problem:
+The `recordBranchRemoval` function accepts a `cause` parameter that is validated against a hardcoded `CAUSES` set (`merged | discarded | superseded-by-requeue | hub-retired | housekeeping`). However, the function provides no way to express *why* a branch was removed beyond these five categories. Multiple distinct removal scenarios collapse into the same cause: a branch merged via hub auto-merge vs. a branch merged by a human both map to `merged`; a branch discarded by a user vs. a branch discarded by a decompose auto-merge both map to `discarded`; a branch removed by housekeeping cleanup vs. a branch removed because the task was retired both map to `housekeeping`. The `detail` field is provided as an escape hatch, but it's unstructured text (capped at 300 chars) with no schema, making it unreliable for programmatic filtering. The `actor` field is always `'pipeline'` by default and never populated by the callers shown in the broader codebase, so it doesn't help distinguish scenarios either. This coupling means that any consumer of the ledger (e.g., `task-disposition.js` which reads it when finding a branch gone) must parse free-text `detail` fields to recover the actual removal reason, creating a fragile, implicit contract.
+
+Solution:
+Expand the `CAUSES` set to include more granular causes (e.g., `hub-auto-merged`, `user-discarded`, `decompose-auto-merged`, `task-retired`), or replace the `cause` field with a structured `reason` object that includes both a category and a specific reason code, with validation on both. Update all callers to pass the more specific cause, and update consumers to filter on the new cause values without parsing `detail` fields.
+
+Benefits:
+Consumers no longer need to parse free-text `detail` fields; the ledger accurately reflects the actual removal scenario; new removal paths can be added without breaking existing consumers; the implicit contract becomes explicit and enforceable.
+
+---
+
+### AC-867 · Inconsistent Error Handling in apply-main-batch.js
+Strength: Strong
+Files: src/lib/apply-main-batch.js
+
+Problem:
+The `applyDirectToMainBatchOnBranch` function has inconsistent error handling across its three main phases. The staleness check uses `typeof X === 'function'` guards to conditionally call methods; if a method is missing, it silently skips the check without any error or warning. The artifact writing phase catches errors from `writeArtifact` and records them in `results` with `succeeded: false`, but continues processing remaining tasks, which is intentional and documented. The push phase catches push errors and records them, but the error handling differs between gated and ungated modes: the gated path has a retry mechanism (`retryPushAfterRebase`), while the ungated path does not, creating an asymmetry that's not documented. The most problematic inconsistency is the first one: the `typeof X === 'function'` guards mean that if a gitRunner implementation is missing a method (e.g., due to a refactoring error), the code silently proceeds without that safety check. This is especially dangerous for `quarantineDirtyTree` and `assertCleanTree`, which are meant to prevent data loss from dirty working trees.
+
+Solution:
+Add a validation step at the start of `applyDirectToMainBatch` that checks for required gitRunner methods and fails loudly if any are missing. Document the asymmetry between gated and ungated push error handling. Consider whether the ungated path should also have retry logic. Replace the `typeof X === 'function'` guards with explicit initialization checks that throw if required methods are absent.
+
+Benefits:
+Missing gitRunner methods are caught at startup, not silently skipped; the error handling asymmetry is documented and intentional; reduces the risk of silent data loss from dirty working trees.
+
+NOTE: AC-855 was removed because the critique correctly identified that `taskMatchesSignature` does not duplicate logic but rather calls two distinct signature functions, and the proposed solution (moving logic to a shared utility) does not apply to the actual code structure.
