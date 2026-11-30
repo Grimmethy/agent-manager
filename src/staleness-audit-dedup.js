@@ -137,6 +137,22 @@ function dupCandidates(mine, index) {
 // `opts.relationCheck` / `opts.siblingCheck` / `opts.fileDisjointCheck` are test-only switches (default on):
 // a mutation test flips them off to prove the new guards are what suppress the pair.
 // `opts.index` is an optional prebuilt buildDupIndex(corpus) for the same corpus.
+// 2026-11-30 hand check: three 'duplicate-of (high, retire)' flags were steps of one series or studies of different parts of one repository ('Publish a code bundle ...' against
+// 'Apply a published code bundle ...', 'IntakeReel I5 renderer' against 'I4 edit planner', 'Deep dive: x/y -- explorer' against '-- conflicts'). They share the contract text, so
+// the token overlap is high, but the titles name different work. True when both have a title and: the part after the last ' \u2014 ' differs while the part before is the same, or
+// fewer than half of the title words are shared. The match is still reported; adhoc-staleness-flag.js then asks for a review instead of stamping 'high, retire'.
+function titleWords(t) { return new Set(String(t || '').toLowerCase().replace(/hub\d+\s*\u00b7\s*\d+\/\d+\s*\u00b7/g, ' ').split(/[^a-z0-9]+/).filter((w) => w.length > 1)); }
+function titlesNameDifferentWork(a, b) {
+  const ta = String((a && a.title) || '').split('\n')[0].trim(); const tb = String((b && b.title) || '').split('\n')[0].trim();
+  if (!ta || !tb || ta.toLowerCase() === tb.toLowerCase()) return false;
+  const sa = ta.split(' \u2014 '); const sb = tb.split(' \u2014 ');
+  if (sa.length > 1 && sb.length > 1 && sa.slice(0, -1).join().toLowerCase() === sb.slice(0, -1).join().toLowerCase()) return sa[sa.length - 1].trim().toLowerCase() !== sb[sb.length - 1].trim().toLowerCase();
+  const wa = titleWords(ta); const wb = titleWords(tb);
+  if (!wa.size || !wb.size) return false;
+  let shared = 0; for (const w of wa) if (wb.has(w)) shared += 1;
+  return shared / (wa.size + wb.size - shared) < 0.5;
+}
+
 function findDuplicateTask(task, corpus, { relationCheck = true, siblingCheck = true, fileDisjointCheck = true, index = null } = {}) {
   const mine = normalizeTaskTokens(task);
   if (mine.size < 4) return null;
@@ -154,10 +170,10 @@ function findDuplicateTask(task, corpus, { relationCheck = true, siblingCheck = 
     if (fileDisjointCheck && namesDisjointFiles(task, other)) continue; // different files, boilerplate overlap
     const sim = jaccard(mine, cand.tokens);
     if (sim >= threshold && (!best || sim > best.sim)) {
-      best = { id: other.id, state: other.state || other.status || null, sim: Number(sim.toFixed(2)) };
+      best = { id: other.id, state: other.state || other.status || null, sim: Number(sim.toFixed(2)), ...(titlesNameDifferentWork(task, other) ? { titlesDiffer: true } : {}) };
     }
   }
   return best;
 }
 
-module.exports = { normalizeTaskTokens, dupSimilarityThreshold, bdLineage, buildDupIndex, findDuplicateTask, relatedAsHubAndChild, relatedAsSiblings, namesDisjointFiles };
+module.exports = { titlesNameDifferentWork, normalizeTaskTokens, dupSimilarityThreshold, bdLineage, buildDupIndex, findDuplicateTask, relatedAsHubAndChild, relatedAsSiblings, namesDisjointFiles };
