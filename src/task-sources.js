@@ -50,6 +50,21 @@ const { runPremiseCheckAsPostImplement } = require('./candidate-premise-check.js
 const { listHeldTasksFifo, deriveResolveIdentity, selfHealResolveDeadlock, buildResolveTask } = require('./lib/task-resolve.js');
 const { taskPriority } = require('./lib/task-priority.js');
 const { reasonFor } = require('./unclaimed-reason.js');
+
+// task.unclaimedReason field shape:
+//   { code: 'dependency-unmerged' | 'lane-not-allowed' | 'io-hold' | 'paused' | 'premium-ordering', text: string } | null
+//
+// Contract: set once by the claim evaluator (subtask 2), read by consumers (subtasks 2, 3)
+// without recomputation. reasonFor(task, poolState) computes it from poolState; the result
+// is stored on task.unclaimedReason so downstream code reads the stored value, not the
+// function. This avoids redundant computation and ensures consistency across the claim path.
+const UNCLAIMED_REASON_CODES = [
+  'dependency-unmerged',
+  'lane-not-allowed',
+  'io-hold',
+  'paused',
+  'premium-ordering',
+];
 const { markPipelineHealthAuditChecked, markUiVisibilityAuditChecked, coverageEntryActiveLocal, markPipelineDebriefReported } = require('./lib/task-audit.js');
 const { nextProductSpecSectionTask, getNextTask, setPreemptLoaders } = require('./lib/task-selection.js'); setPreemptLoaders({ nextAdhocTask, nextDerivedTask }); // registered here (hoisted declarations) so lib/task-selection.js need not require this file
 
