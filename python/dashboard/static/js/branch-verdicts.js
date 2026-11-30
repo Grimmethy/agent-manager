@@ -246,18 +246,32 @@ function renderBranchListInto(main, branches) {
 }
 
 function wireBranchVerdictFilterBar(main) {
-  const all = main.querySelector('[data-discard-all]');
-  if (all) all.onclick = () => runDiscardAll(main);
-  const toggle = main.querySelector('[data-held-hubs-toggle]');
-  if (toggle) toggle.onclick = () => {
-    heldHubsOpen = !heldHubsOpen;
-    try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
-    refreshBranchVerdictFilterBar(main, currentBranches);
-    refreshHeldHubsPanel(main);
+  const bar = main.querySelector('[data-verdict-filter-bar]');
+  if (!bar) return;
+  // Remove any previous delegated listener to avoid duplicates after repeated refreshes.
+  bar.onmousedown = null;
+  bar.onmousedown = (event) => {
+    const target = event.target;
+    if (!target) return;
+    const btn = target.closest('[data-verdict-filter]');
+    if (btn) {
+      branchVerdictFilter = btn.dataset.verdictFilter;
+      renderBranchListInto(main, currentBranches);
+      return;
+    }
+    if (target.matches('[data-discard-all]') || target.closest('[data-discard-all]')) {
+      const all = main.querySelector('[data-discard-all]');
+      if (all && !all.disabled) runDiscardAll(main);
+      return;
+    }
+    if (target.matches('[data-held-hubs-toggle]') || target.closest('[data-held-hubs-toggle]')) {
+      heldHubsOpen = !heldHubsOpen;
+      try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
+      refreshBranchVerdictFilterBar(main, currentBranches);
+      refreshHeldHubsPanel(main);
+      return;
+    }
   };
-  main.querySelectorAll('[data-verdict-filter]').forEach((btn) => {
-    btn.onclick = () => { branchVerdictFilter = btn.dataset.verdictFilter; renderBranchListInto(main, currentBranches); };
-  });
 }
 
 // Background poll: only the counts on the bar change -- swap the bar, leave the cards alone.
