@@ -1529,3 +1529,18 @@ test('listRankReasons gives the rank facts per task id for pending and adhoc, a 
   try { assert.equal(listRankReasons(queueDir).ranked.rankReason, 'rank not synced'); assert.deepEqual(listRankReasons(path.join(dir, 'nowhere')), {}); }
   finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; require('./feature-rank.js')._resetCache(); }
 });
+
+test('CLI --list-rank-reasons prints the listRankReasons map as JSON', () => {
+  const pendingDir = setupPending();
+  const queueDir = path.join(pendingDir, '..');
+  writeTask(pendingDir, 'ranked', { source: 'trouble_log', featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'plain', { source: 'trouble_log' });
+  const { cleanup } = setupRankMap({ 'feature-a': 3 });
+  try {
+    const res = spawnSyncTop('node', [path.join(__dirname, 'next-claimable-task.js'), '--list-rank-reasons', queueDir], { env: process.env, encoding: 'utf8', timeout: 20000 });
+    const printed = JSON.parse(res.stdout);
+    assert.deepEqual(printed, listRankReasons(queueDir), res.stderr);
+    assert.deepEqual(printed.ranked, { featureSlug: 'feature-a', featureRank: 3, rankReason: 'rank 3 (feature-a)' });
+    assert.deepEqual(printed.plain, { featureSlug: null, featureRank: null, rankReason: 'unranked' });
+  } finally { cleanup(); }
+});

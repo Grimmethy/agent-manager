@@ -536,8 +536,19 @@ module.exports = { rankReason, listRankReasons, pickClaimableTasks, pickNextPend
 //     shells out to this exactly the way it already shells out to
 //     scripts/gpu-arbiter-cli.js for gpu-arbiter.js logic, so the ranking can never
 //     drift between the two languages.
+//
+//   node next-claimable-task.js --list-rank-reasons <queueDir>
+//     Prints a single JSON object { <taskId>: { featureSlug, featureRank, rankReason } } (listRankReasons) to stdout; '{}' on error.
 if (require.main === module) {
-  if (process.argv[2] === '--list-assignable') {
+  if (process.argv[2] === '--list-rank-reasons') {
+    const [queueDir] = process.argv.slice(3);
+    try {
+      process.stdout.write(JSON.stringify(listRankReasons(queueDir)));
+    } catch (e) {
+      process.stderr.write(`next-claimable-task --list-rank-reasons: ${e.message}\n`);
+      process.stdout.write('{}');
+    }
+  } else if (process.argv[2] === '--list-assignable') {
     const [queueDir, instanceId] = process.argv.slice(3);
     try {
       const items = listAssignableTasks(queueDir, instanceId);
