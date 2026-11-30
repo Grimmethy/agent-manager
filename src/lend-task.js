@@ -49,7 +49,7 @@ function readToken(tokenFile) {
   try { return fs.readFileSync(tokenFile, 'utf8').trim(); } catch (e) { return ''; }
 }
 
-async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = httpPost, now = Date.now(), env = process.env } = {}) {
+async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = httpPost, now = Date.now(), env = process.env, kind } = {}) {
   if (!taskId || !nodeId || !pipelineDir || !url) return { ok: false, reason: 'taskId, nodeId, pipelineDir and url are required' };
   const file = findRecordFile(pipelineDir, taskId);
   if (!file) return { ok: false, reason: `task ${taskId} is not in queue/pending or queue/adhoc` };
@@ -58,7 +58,7 @@ async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = ht
   if (record.leasedTo) return { ok: false, reason: `task ${taskId} is already leased to ${record.leasedTo}` };
   const token = readToken(tokenFile);
   if (!token) return { ok: false, reason: 'the lender token file is missing or empty' };
-  const lease = lendLease(taskId, nodeId, { now, env });
+  const lease = lendLease(taskId, nodeId, { now, env, kind });
   if (!lease) return { ok: false, reason: `task ${taskId} already has a live lease` };
   let status = 0;
   try {
@@ -99,8 +99,7 @@ function clearLeasedToInDirs(pipelineDirs, taskId, nodeId, note) {
 // 2026-11-18). A single pipelineDir still works. Returns the expired leases.
 function reclaimExpired({ pipelineDir, pipelineDirs, now = Date.now(), env = process.env } = {}) {
   const dirs = Array.isArray(pipelineDirs) && pipelineDirs.length ? pipelineDirs : [pipelineDir];
-  const expired = expireLeases({ now, env });
-  for (const lease of expired) clearLeasedToInDirs(dirs.filter(Boolean), lease.taskId, lease.nodeId);
+  const expired = expireLeases({ now, env, clearLeasedTo: (lease) => clearLeasedToInDirs(dirs.filter(Boolean), lease.taskId, lease.nodeId) });
   return expired;
 }
 

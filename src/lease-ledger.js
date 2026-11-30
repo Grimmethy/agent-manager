@@ -18,9 +18,11 @@ function leasesFile(env = process.env) {
   return path.join(nodesDir(env), 'leases.json');
 }
 
-function defaultTtlMs(env = process.env) {
+function defaultTtlMs(env = process.env, kind) {
   const n = Number(env.AGENT_MANAGER_LEASE_TTL_MS);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_TTL_MS;
+  if (Number.isFinite(n) && n > 0) return n;
+  if (kind === 'premium') return 1200000;
+  return DEFAULT_TTL_MS;
 }
 
 function load(env) {
@@ -42,10 +44,10 @@ function isLive(lease, nowMs) {
 }
 
 // Lends taskId to nodeId. Refuses (returns null) while the task has a live lease; an expired or returned lease may be replaced.
-function lendLease(taskId, nodeId, { ttlMs, now = Date.now(), env = process.env } = {}) {
+function lendLease(taskId, nodeId, { ttlMs, now = Date.now(), env = process.env, kind } = {}) {
   const leases = load(env);
   if (isLive(leases[taskId], now)) return null;
-  const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : defaultTtlMs(env);
+  const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : defaultTtlMs(env, kind);
   const lease = { taskId, nodeId, leasedAt: new Date(now).toISOString(), expiresAt: new Date(now + ttl).toISOString(), state: 'lent' };
   leases[taskId] = lease;
   save(leases, env);
@@ -74,13 +76,14 @@ function cancelLease(taskId, { env = process.env } = {}) {
 }
 
 // Marks every 'lent' lease whose expiresAt has been reached as 'expired' and returns them (the caller puts those tasks back in the pool).
-function expireLeases({ now = Date.now(), env = process.env } = {}) {
+function expireLeases({ now = Date.now(), env = process.env, clearLeasedTo } = {}) {
   const leases = load(env);
   const expired = [];
   for (const lease of Object.values(leases)) {
     if (lease && lease.state === 'lent' && !(Date.parse(lease.expiresAt) > now)) {
       lease.state = 'expired';
       expired.push(lease);
+      if (typeof clearLeasedTo === 'function') clearLeasedTo(lease);
     }
   }
   if (expired.length) save(leases, env);
