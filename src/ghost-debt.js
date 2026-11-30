@@ -43,10 +43,27 @@ function writeState(pipelineDir, state) {
   } catch { /* best-effort -- see header */ }
 }
 
-// { task, reasonText, site, pipelineDir, now? } -> { filed, signature?, deduped? }.
+// { task, reasonText, site, pipelineDir, now?, force? } -> { filed, signature?, deduped? }.
 // `task` needs an .id; `reasonText` is the failure reason (blockedReason / nc.openQuestions
 // / a joined array); `site` names the escalation branch that filed it.
-function fileGhostDebt({ task, reasonText, site, pipelineDir, now = Date.now() }) {
+//
+// WARNING: dedup is by FAILURE SIGNATURE (buildSignature(category, reasonText)), NOT by
+// task.id. Two different tasks with the same category and reason text share one signature,
+// so only the first is filed; the second returns { filed: false, deduped: 'signature' }.
+// The suppression lasts REFILE_DAYS (default 7) from the last filing of that signature.
+//
+// `force` (optional, default false): when exactly `true`, skips ONLY the signature dedup
+// check for this call and files the finding. The signature is still computed and its state
+// timestamp is recorded as for a normal filing, so later calls dedup against this one.
+// Any value other than boolean `true` (including the string "false") is ignored.
+//
+// Examples:
+//   1. Task A and task B, same category + reason, no force -> A is filed, B returns
+//      { filed: false, deduped: 'signature', signature }.
+//   2. Same two tasks, `force: true` on B -> both are filed.
+//   3. Task A and task B with different reasons -> different signatures, both are filed
+//      without `force`.
+function fileGhostDebt({ task, reasonText, site, pipelineDir, now = Date.now(), force = false }) {
   try {
     if (!task || !task.id || !pipelineDir) return { filed: false };
     const category = structuredSignalCategory(task, reasonText || '') || 'unclassified';
@@ -54,7 +71,7 @@ function fileGhostDebt({ task, reasonText, site, pipelineDir, now = Date.now() }
 
     const state = readState(pipelineDir);
     const last = state[signature] && Date.parse(state[signature]);
-    if (Number.isFinite(last) && now - last < REFILE_DAYS * 24 * 3600 * 1000) {
+    if (force !== true && Number.isFinite(last) && now - last < REFILE_DAYS * 24 * 3600 * 1000) {
       return { filed: false, deduped: 'signature', signature };
     }
 
