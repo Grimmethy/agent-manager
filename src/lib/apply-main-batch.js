@@ -36,7 +36,26 @@ function recordApplyOutcome(task, brainDumpPath, reason) {
 // sweep) see ancient code: false "file absent" flags, stale rejections. Only the single fully-successful path used to return to main; a batch that staged
 // nothing, a failed commit, or a failed push stayed on the branch. This wrapper returns to main on EVERY exit once the triage branch has been entered.
 // (Ungated mode resets to main itself.) The pushed-or-local commit lives on the branch ref, so leaving the branch loses nothing.
+// GitRunner contract validator: checks shape of optional methods without throwing on absence.
+// The typeof guards below handle runtime absence; this catches signature mismatches early.
+function validateGitRunnerContract(gitRunner) {
+  const contract = [
+    { name: 'quarantineDirtyTree', arity: 0 },
+    { name: 'assertCleanTree', arity: 0 },
+    { name: 'pruneRetractedCandidates', arity: 0 },
+    { name: 'retryPushAfterRebase', arity: 1 },
+  ];
+  for (const { name, arity } of contract) {
+    const method = gitRunner[name];
+    if (typeof method !== 'function') continue;
+    if (method.length !== arity) {
+      console.warn(`[apply-main-batch] gitRunner.${name} has unexpected arity: expected ${arity}, got ${method.length}`);
+    }
+  }
+}
+
 function applyDirectToMainBatch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner = createRealGitRunner(repoRoot) } = {}) {
+  validateGitRunnerContract(gitRunner);
   const state = { enteredTriageBranch: false };
   try {
     return applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state });
