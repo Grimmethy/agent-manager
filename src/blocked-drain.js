@@ -109,7 +109,11 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
     appendHistoryEvent(fresh, 'retry-context-stamped', data.retryPromptContext.mostRecentRejection || 'no prior rejections');
 
     classifyRequeue(data, { reasonHint: signature, requeueWriter: 'blocked-drain', repoRoot: pipelineDir })
-      .catch(() => { /* non-fatal, see requeue-attribution.js's own header */ });
+      .catch((err) => {
+        console.error(
+          `[blocked-drain] requeue attribution failed for task ${data.id} (signature: ${signature}): ${err.message}\n${err.stack || ''}`
+        );
+      });
 
     fs.mkdirSync(pendingDir, { recursive: true });
     fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2));
