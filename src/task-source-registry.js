@@ -1,27 +1,61 @@
 const { ownerAllows } = require('./source-owner-guard.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 
-/** Per-source count of owner-mismatch suppressions, keyed by source name. */
-const ownerMismatchCounts = {};
-
-/** The running repo root for the owner guard, or null if it cannot be read (fails closed). */
-function runningRootForOwnerGuard() {
-  try {
-    return require('./config.js').getConfig().repoRoot || null;
-  } catch {
-    process.stderr.write('[owner-guard] config unreadable: owner-gated sources will be suppressed (fails closed)\n');
-    return null;
+/**
+ * Error thrown when a config read helper cannot resolve its value
+ * (e.g. `config.js` is missing or a required field is absent) and no
+ * fallback is available to the caller.
+ */
+class ConfigReadError extends Error {
+  constructor(helper, field, message) {
+    super(`[${helper}] ${message}${field ? ` (accessing "${field}")` : ''}`);
+    this.name = 'ConfigReadError';
+    this.helper = helper;
+    this.field = field;
   }
 }
 
-/** Where the owner-mismatch history event is written (same directory the pipeline already logs to). */
-function pipelineDirForHistory() {
+/** Per-source count of owner-mismatch suppressions, keyed by source name. */
+const ownerMismatchCounts = {};
+
+/**
+ * Returns the running repo root needed by the owner guard.
+ * @returns {string} The configured `repoRoot`.
+ * @throws {ConfigReadError} if `config.js` cannot be read or `repoRoot` is missing.
+ */
+function runningRootForOwnerGuard() {
+  let config;
   try {
-    const c = require('./config.js').getConfig();
-    return c.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || c.repoRoot || null;
-  } catch {
-    return process.env.AGENT_MANAGER_PIPELINE_DIR || null;
+    config = require('./config.js').getConfig();
+  } catch (err) {
+    throw new ConfigReadError('runningRootForOwnerGuard', 'config.js', err && err.message);
   }
+  if (!config || typeof config !== 'object' || !('repoRoot' in config) || config.repoRoot === undefined || config.repoRoot === null) {
+    throw new ConfigReadError('runningRootForOwnerGuard', 'repoRoot', 'config.js exists but has no repoRoot field');
+  }
+  return config.repoRoot;
+}
+
+/**
+ * Returns the pipeline directory for owner-mismatch history events.
+ * @returns {string} The resolved pipeline directory.
+ * @throws {ConfigReadError} if `config.js` cannot be read and no fallback (env var or repoRoot) is available.
+ */
+function pipelineDirForHistory() {
+  let config;
+  let readError = null;
+  try {
+    config = require('./config.js').getConfig();
+  } catch (err) {
+    readError = err;
+  }
+  if (config && config.pipelineDir) return config.pipelineDir;
+  if (process.env.AGENT_MANAGER_PIPELINE_DIR) return process.env.AGENT_MANAGER_PIPELINE_DIR;
+  if (config && config.repoRoot) return config.repoRoot;
+  if (readError) {
+    throw new ConfigReadError('pipelineDirForHistory', 'config.js', readError && readError.message);
+  }
+  throw new ConfigReadError('pipelineDirForHistory', 'pipelineDir', 'no pipelineDir, AGENT_MANAGER_PIPELINE_DIR, or repoRoot configured');
 }
 
 /**
@@ -132,7 +166,16 @@ function registerTaskSource(name, config) {
     config = {
       ...config,
       next: (...args) => {
-        const runningRoot = runningRootForOwnerGuard();
+        let runningRoot;
+        try {
+          runningRoot = runningRootForOwnerGuard();
+        } catch (err) {
+          if (err instanceof ConfigReadError) {
+            process.stderr.write(`[owner-guard] ${err.message}; owner-gated source "${name}" disabled\n`);
+            return null;
+          }
+          throw err;
+        }
         if (ownerAllows(runningRoot, owners)) return ownedNext(...args);
         recordOwnerMismatch(name, runningRoot, owners);
         return null;
