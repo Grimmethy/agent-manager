@@ -567,3 +567,13 @@ test('withdrawTask: reversible -- requeueBlockedTask(state archived) brings it b
   const stages = back.history.map((h) => h.stage);
   assert.deepEqual(stages, ['created', 'withdrawn', 'requeued']);
 });
+
+test('requeueBlockedTask: featureSlug is carried to the fresh record, like the other coordination fields; a task without one gains none', async () => {
+  const dir = makePipeline();
+  write(dir, 'blocked', { id: 'f1', domain: 'core', source: 'manual', title: 'x', promptContext: {}, createdAt: 'x', featureSlug: 'sortable-feature-list' });
+  assert.equal((await requeueBlockedTask(dir, dir, 'f1', { state: 'blocked', force: true })).ok, true);
+  assert.equal(read(at(dir, 'pending', 'f1.json')).featureSlug, 'sortable-feature-list');
+  write(dir, 'blocked', { id: 'f2', domain: 'core', source: 'manual', title: 'x', promptContext: {}, createdAt: 'x' });
+  await requeueBlockedTask(dir, dir, 'f2', { state: 'blocked', force: true });
+  assert.equal('featureSlug' in read(at(dir, 'pending', 'f2.json')), false);
+});

@@ -65,13 +65,18 @@ function normalizeStacked(stacked) {
   return { branch, seq, total };
 }
 
-function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom }, { pipelineDir, domainsPath }) {
+function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom, featureSlug }, { pipelineDir, domainsPath }) {
   if (!title) throw new Error('queueAdhocTask: title is required');
   if (!promptContext) throw new Error('queueAdhocTask: promptContext is required');
   const cleanStacked = stacked === undefined || stacked === null ? undefined : normalizeStacked(stacked);
   const cleanRaisedFrom = raisedFrom === undefined || raisedFrom === null ? undefined : raisedFrom;
   if (cleanRaisedFrom !== undefined && (typeof cleanRaisedFrom !== 'string' || !cleanRaisedFrom.trim())) {
     throw new Error('queueAdhocTask: raisedFrom must be a non-empty string');
+  }
+
+  const cleanFeatureSlug = featureSlug === undefined || featureSlug === null ? undefined : featureSlug;
+  if (cleanFeatureSlug !== undefined && (typeof cleanFeatureSlug !== 'string' || !cleanFeatureSlug.trim())) {
+    throw new Error('queueAdhocTask: featureSlug must be a non-empty string');
   }
 
   const validDomains = Object.keys(JSON.parse(fs.readFileSync(domainsPath, 'utf8')));
@@ -124,6 +129,9 @@ function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriori
     ...(cleanStacked ? { stacked: cleanStacked } : {}),
     // raisedFrom: optional provenance label (e.g. 'brain-dump-<serial>'), top-level so brain-dump-existing-work.js's taskMatchesEntry() reads it; absent when not given.
     ...(cleanRaisedFrom !== undefined ? { raisedFrom: cleanRaisedFrom } : {}),
+    // featureSlug: the Feature Forge feature this task belongs to (--feature-slug). Top-level, so the claim order can look its rank up in the shared
+    // rank map (src/feature-rank.js) at claim time; the rank itself is never stored on the task.
+    ...(cleanFeatureSlug !== undefined ? { featureSlug: cleanFeatureSlug.trim() } : {}),
   };
   const filePath = path.join(adhocDir, `${id}.json`);
   fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + '\n');
@@ -145,7 +153,7 @@ function parseArgs(argv) {
       args['--premium'] = true;
       continue;
     }
-    if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root') && argv[i + 1]) {
+    if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root' || argv[i] === '--feature-slug') && argv[i + 1]) {
       args[argv[i]] = argv[++i];
     }
   }
@@ -170,6 +178,7 @@ function stackedFromArgs(parsed) {
 const USAGE = `Usage: node queue-adhoc-task.js --title <text> --prompt-context-file <path> [--domain <name>] [--depends-on id1,id2] [--scratch <dir>] [--repo-root <path>] [--stacked-branch <agent/branch> [--stacked-seq <n>] [--stacked-total <n>]] [--premium]
 
 Options:
+  --feature-slug <slug>   the Feature Forge feature this task belongs to (stamped as featureSlug; the claim order ranks by it)
   --premium   mark the queued task premium priority; provenance recorded as premiumSetBy=cli`;
 
 if (require.main === module) {
@@ -236,7 +245,7 @@ if (require.main === module) {
     try {
       const { pipelineDir, domainsPath } = getConfig();
       const { filePath } = queueAdhocTask(
-        { title: parsed['--title'], promptContext, domain: 'adhoc', generatedForRepoRoot: parsed['--repo-root'], stacked: stackedTarget, premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli', dependsOn: parsed['--depends-on']
+        { title: parsed['--title'], promptContext, domain: 'adhoc', generatedForRepoRoot: parsed['--repo-root'], stacked: stackedTarget, featureSlug: parsed['--feature-slug'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli', dependsOn: parsed['--depends-on']
             ? parsed['--depends-on'].split(',').map((s) => s.trim()).filter(Boolean)
             : undefined },
         { pipelineDir, domainsPath },
@@ -263,7 +272,7 @@ if (require.main === module) {
 
     try {
       const { filePath } = queueAdhocTask(
-        { title: parsed['--title'], promptContext, domain: parsed['--domain'], dependsOn, stacked: stackedTarget, premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli' },
+        { title: parsed['--title'], promptContext, domain: parsed['--domain'], dependsOn, stacked: stackedTarget, featureSlug: parsed['--feature-slug'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli' },
         { pipelineDir, domainsPath },
       );
       console.log(`queued adhoc task: ${filePath}`);
