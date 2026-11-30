@@ -4100,3 +4100,48 @@ Benefits:
 Missing gitRunner methods are caught at startup, not silently skipped; the error handling asymmetry is documented and intentional; reduces the risk of silent data loss from dirty working trees.
 
 NOTE: AC-855 was removed because the critique correctly identified that `taskMatchesSignature` does not duplicate logic but rather calls two distinct signature functions, and the proposed solution (moving logic to a shared utility) does not apply to the actual code structure.
+
+### AC-868 · Hidden Interface Contract via Undeclared Globals
+Strength: Strong
+Files: python/dashboard/static/js/branch-verdicts.js, python/dashboard/static/js/branches-joblist-hardware-tabs.js
+
+Problem:
+The file depends on 9+ globals from other files that are never declared or documented here: `currentBranches`, `currentHeldHubs`, `branchProjectsPending`, `branchListRefreshing`, `branchCardHtml`, `wireBranchCard`, `branchListWithProjectHeadersHtml`, `branchProjectsPendingHtml`, and `branchListRefreshingHtml`. The contract is implicit and scattered across `branches-joblist-hardware-tabs.js` and other files. If any of these are renamed, removed, or change shape, the file silently breaks at runtime with no static signal. This makes the file impossible to understand in isolation and creates a maintenance hazard where developers editing the other file may not realize they are breaking this one.
+
+Solution:
+Extract the dependencies into a typed interface (e.g., `DashboardContext` object) and pass it explicitly to functions like `renderBranchListInto`, `refreshBranchVerdictFilterBar`, and `runDiscardAll`. This makes the dependency graph visible and auditable.
+
+Benefits:
+Developers can now see exactly what data and functions a module requires without tracing through multiple files. Renames or removals in dependencies will be caught at the call site rather than at runtime. The file becomes self-documenting and testable in isolation with a mock context object.
+
+---
+
+### AC-869 · Purity Boundary Violation
+Strength: Strong
+Files: python/dashboard/static/js/branch-verdicts.js
+
+Problem:
+The file's top comment states: "Pure string/array functions, no DOM, so they are testable from Node." But the file contains 4 browser-only DOM functions that violate this claim: `renderBranchListInto(main, branches)`, `wireBranchVerdictFilterBar(main)`, `refreshBranchVerdictFilterBar(main, branches)`, and `refreshHeldHubsPanel(main)`. These functions are not testable from Node without a DOM shim, yet they are exported alongside the pure helpers. This creates confusion about what is testable and invites developers to write tests against the wrong surface area.
+
+Solution:
+Split the file into two: one for pure helpers (testable, no DOM) and one for browser-only rendering/wiring (requires DOM environment). The browser-only file can import and re-export the pure helpers for convenience.
+
+Benefits:
+The testable surface area is now explicit and bounded. Developers can write Node tests against the pure helpers without DOM setup. The browser-only file becomes the single entry point for DOM-dependent code, making it clear what requires a browser environment. This reduces test complexity and prevents false confidence in test coverage.
+
+---
+
+### AC-870 · Event Listener Loss on Filter Bar Refresh
+Strength: Strong
+Files: python/dashboard/static/js/branch-verdicts.js
+
+Problem:
+`refreshBranchVerdictFilterBar` replaces the filter bar via `bar.outerHTML = ...`, which destroys all event listeners on the old element. It then calls `wireBranchVerdictFilterBar(main)` to re-wire them. This creates a coupling where: (1) the filter bar refresh depends on the full DOM being present (fails silently if `main` is not in the DOM), (2) the re-wiring must happen immediately after the swap (any async code between the swap and re-wire loses the listeners), and (3) the function references module-level state (`heldHubsOpen`, `currentBranches`) that may have changed between the swap and the re-wire. This is a subtle source of bugs where the filter bar appears to work but stops responding to clicks after a refresh.
+
+Solution:
+Use event delegation (attach a single listener to a stable parent) instead of per-button `onclick` assignments, or use `insertAdjacentHTML` with a stable wrapper element to avoid `outerHTML` replacement.
+
+Benefits:
+Event listeners survive DOM updates, eliminating the need to re-wire after every refresh. The function no longer depends on `main` being in the DOM to function correctly. State changes between swap and re-wire are no longer a hazard because the listener setup is decoupled from the DOM mutation. This makes the filter bar more robust and reduces the surface area for listener-related bugs.
+
+NOTE: The independent review verified all three claims against the actual code and found no issues requiring changes to the draft.
