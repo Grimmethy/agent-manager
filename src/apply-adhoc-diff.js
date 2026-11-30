@@ -27,6 +27,7 @@ const { ownerGateFor } = require('./owner-gates.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
+const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -180,8 +181,12 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
     // task same as before this fix, the one case this mechanism cannot improve on.
   });
 
+  // A tests-only piece is folded into the code piece it tests, forward when it was planned first; its text and files join the target's own (src/lib/tests-only-fold.js).
+  const { testsFolds, into: testsFoldedInto } = mergeTestsOnlyFolds(subTasks, foldTargets, isVerificationOnlySubTask);
+
   const extraCriteria = new Map(); // surviving index -> string[] folded in from siblings
   foldTargets.forEach((targetIndex, i) => {
+    if (testsFolds.has(i)) return; // its text went into the target's own task text below
     const list = extraCriteria.get(targetIndex) || [];
     list.push(subTasks[i].rawText);
     extraCriteria.set(targetIndex, list);
@@ -265,8 +270,9 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
       domain: 'adhoc',
       source: 'manual',
       title: memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
-      promptContext: { rawText: sub.rawText, decomposedFrom: parentTaskId },
+      promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: parentTaskId },
     };
+    if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
     if (chained) {
       record.stacked = { branch: chainBranch, seq: seqOf.get(i), total: chainTotal };
       if (prevOf.has(i)) record.dependsOn = [ids[prevOf.get(i)]];
@@ -283,7 +289,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
       record.promptContext.rawText = `PRIOR WORK ALREADY APPLIED: an earlier pass of the parent task made some of this change. Those edits are applied to your worktree as uncommitted changes -- run git diff to see them, and do NOT redo them. Your job is the part below, on top of them.\n\n${sub.rawText}`;
     }
     // The piece's declared scope as the gate-readable `Files:` line (proposal-files.js); never added when the text already has one.
-    const declared = validProposalFiles(sub.files);
+    const declared = validProposalFiles(filesWithFolded(sub, testsFoldedInto.get(i)));
     if (declared && !/^Files:/im.test(record.promptContext.rawText)) record.promptContext.rawText += `\nFiles: ${declared.join(', ')}`;
     const extra = extraCriteria.get(i);
     if (extra && extra.length) record.acceptanceCriteria = extra;
