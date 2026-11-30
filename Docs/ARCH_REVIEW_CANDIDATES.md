@@ -4014,3 +4014,18 @@ Delete the second (broken) definition of `archiveDestDir` and the redundant dupl
 
 Benefits:
 Archive operations will write to the correct date-based destination directory instead of a broken path containing `NaN`. The file once again matches its own JSDoc claim of being a single source of truth, eliminating the risk that a developer editing the file modifies the dead first definition or the broken second one without realizing which one is actually active.
+
+### AC-860 · Counter Incremented Before Synchronous Write That May Fail
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`recordOwnerMismatch()` increments `ownerMismatchCounts[sourceName]` synchronously, then synchronously attempts to write a history event via `logPipelineEvent()`. The write is not atomic with the counter increment — if `logPipelineEvent()` returns false or throws, the counter has already been incremented but the history event was not recorded. This creates an inconsistent state where the counter reports more mismatches than the history log contains. Any consumer relying on `ownerMismatchCounts` for metrics or alerts will see inflated numbers.
+
+Solution:
+Either write the history event first, then increment the counter only on success, or use a transactional approach where both operations succeed or fail together (e.g., write to a temporary file, then atomically move it, then increment the counter).
+
+Benefits:
+Ensures consistency between the counter and the history event. Prevents silent data loss in metrics. Makes the failure mode explicit and recoverable.
+
+NOTE: AC-002 was removed because the critique correctly identifies that Node.js module execution is synchronous during `require()`, making the concern about `seedBuiltinAliases()` not being called before consumers use the module inapplicable. AC-003 was removed because the critique correctly identifies that the two wrappers represent distinct concerns (priority gate vs. ownership gate) applied sequentially, not duplicated logic.
