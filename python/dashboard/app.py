@@ -42,6 +42,7 @@ from werkzeug.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import event_stream  # noqa: E402
 import branch_git_memo  # noqa: E402
+import branch_conflict_carry  # noqa: E402
 import hub_index  # noqa: E402
 import graph_build  # noqa: E402
 from app_proactive_sweep import proactive_sweep_argv, proactive_sweep_lock_path  # noqa: E402
@@ -2514,7 +2515,10 @@ def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_
         except (RuntimeError, ValueError):
             behind = None
 
-        conflict = memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True)
+        # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
+        conflict = branch_conflict_carry.conflict_answer(
+            repo_root, branch, base_sha, head_sha, run_git=_run_git,
+            check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
 
         try:
             label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
