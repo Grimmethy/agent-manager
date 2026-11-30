@@ -349,7 +349,12 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // branch) is a swap point as of S5b of the hub-tasks extraction (2026-09-25) -- see
     // apply-branch-prep-route.js for the real logic (moved there verbatim as the default,
     // always-installed implementation; there is no "unregistered" state here).
-    const { branchName, stacked } = getApplyBranchPrep().prepareApplyBranch(task, { gitRunner, commitsDirectlyToMain });
+    const { branchName, stacked, targetVersion } = getApplyBranchPrep().prepareApplyBranch(task, { gitRunner, commitsDirectlyToMain });
+    // Store the version token on the task so downstream code (agentic draft flow) can
+    // use it to verify the branch state hasn't changed between preparation and application.
+    if (targetVersion) {
+      task.applyBranchVersion = targetVersion;
+    }
 
     // Abandon this apply's branch checkout on an early-return path. For a normal throwaway
     // agent/<id> branch that means delete it. For a STACKED decompose branch it does NOT:

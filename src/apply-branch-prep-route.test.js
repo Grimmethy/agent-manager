@@ -89,3 +89,37 @@ test('getApplyBranchPrep/setApplyBranchPrep: a single overridable swap point, re
   setApplyBranchPrep(null);
   assert.equal(getApplyBranchPrep(), DEFAULT_APPLY_BRANCH_PREP);
 });
+
+test('prepareApplyBranch returns a targetVersion field (HEAD SHA) when gitRunner has revParseHead', () => {
+  const gitRunner = fakeGitRunner({
+    revParseHead: (branch) => `abc123def456${branch.length}`, // deterministic fake SHA
+  });
+  const out = prepareApplyBranch({ id: 'adhoc-x' }, { gitRunner, commitsDirectlyToMain: false });
+  assert.equal(out.branchName, 'agent/adhoc-x');
+  assert.equal(out.targetVersion, 'abc123def45613'); // 'agent/adhoc-x'.length === 13
+});
+
+test('prepareApplyBranch: targetVersion is null when commitsDirectlyToMain (no branch to version)', () => {
+  const gitRunner = fakeGitRunner({
+    revParseHead: (branch) => 'abc123',
+  });
+  const out = prepareApplyBranch({ id: 'adhoc-x' }, { gitRunner, commitsDirectlyToMain: true });
+  assert.equal(out.branchName, null);
+  assert.equal(out.targetVersion, null);
+});
+
+test('prepareApplyBranch: targetVersion is null when gitRunner lacks revParseHead (defensive fallback)', () => {
+  const gitRunner = fakeGitRunner(); // no revParseHead
+  const out = prepareApplyBranch({ id: 'adhoc-x' }, { gitRunner, commitsDirectlyToMain: false });
+  assert.equal(out.branchName, 'agent/adhoc-x');
+  assert.equal(out.targetVersion, null);
+});
+
+test('prepareApplyBranch: targetVersion is null when revParseHead throws (defensive fallback)', () => {
+  const gitRunner = fakeGitRunner({
+    revParseHead: () => { throw new Error('branch not found'); },
+  });
+  const out = prepareApplyBranch({ id: 'adhoc-x' }, { gitRunner, commitsDirectlyToMain: false });
+  assert.equal(out.branchName, 'agent/adhoc-x');
+  assert.equal(out.targetVersion, null);
+});
