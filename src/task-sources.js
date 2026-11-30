@@ -458,6 +458,7 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
   // the next hub on its own. `hubKeyCache` shares one read of each coordinating file
   // across the whole scan.
   const hubKeyCache = new Map();
+  const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
   const files = entries
     .filter((e) => e.isFile() && e.name.endsWith('.json'))
     .map((e) => {
@@ -474,7 +475,7 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
       const isPremium = !!(parsed && parsed.premiumPriority);
       // A premium task that keeps getting blocked rotates behind fresh premium work (premium-rotation.js).
       // Feature rank (FF-1/1d): looked up live, null when the task has no featureSlug or there is no usable map.
-      return { full, mtime, parsed, isPremium, demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed) };
+      return { full, mtime, parsed, isPremium, demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
     })
     .sort((a, b) => {
       // The same band rule as pickClaimableTasks (src/feature-rank.js compareFeatureBand): premium, then ranked by rank, then unranked. A ranked

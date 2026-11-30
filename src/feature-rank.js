@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
+const { hubIdForTask } = require('./hub-priority.js');
 
 const FILE_NAME = 'feature-rank.json';
 const AUDIT_FILE = 'feature-rank-audit.log';
@@ -263,9 +264,30 @@ function compareFeatureBand(a, b) {
   if (bandA === 1 && a.rank !== b.rank) return a.rank - b.rank;
   return 0;
 }
-// The rank of a task record, looked up live: null when it has no featureSlug or the map does not list it.
-function rankForTask(task, pipelineDir) {
-  const slug = task && task.featureSlug;
+// The feature a task belongs to (FF-1/1e, claim time): its own featureSlug, else the featureSlug of the hub that owns it
+// (queue/coordinating/<hub id>.json, the hub id from hubIdForTask: parentHub, else promptContext.decomposedFrom), else null. So a piece of a
+// decomposed task is ranked with its feature without anything being copied onto it, and a rank change needs no propagation. `cache` (a Map,
+// hub id -> slug or null) makes a claim tick read each hub record once; a hub record that is missing or unreadable gives null.
+function resolveFeatureSlug(pipelineDir, task, cache) {
+  if (!task || typeof task !== 'object') return null;
+  if (typeof task.featureSlug === 'string' && task.featureSlug.trim()) return task.featureSlug.trim();
+  const hubId = hubIdForTask(task);
+  if (!hubId || !pipelineDir) return null;
+  if (cache && cache.has(hubId)) return cache.get(hubId);
+  let slug = null;
+  try {
+    const hub = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'coordinating', `${hubId}.json`), 'utf8'));
+    if (hub && typeof hub.featureSlug === 'string' && hub.featureSlug.trim()) slug = hub.featureSlug.trim();
+  } catch { slug = null; }
+  if (cache) cache.set(hubId, slug);
+  return slug;
+}
+
+// The rank of a task record, looked up live: null when neither it nor its hub has a featureSlug, or the map does not list the slug.
+// `pipelineDir` is where the rank map lives (as for rankForSlug). `hub` = { pipelineDir, cache } is the queue the task sits in: with it a hub
+// piece takes its hub's slug (resolveFeatureSlug); without it only the task's own featureSlug is read, as before.
+function rankForTask(task, pipelineDir, hub) {
+  const slug = hub && hub.pipelineDir ? resolveFeatureSlug(hub.pipelineDir, task, hub.cache) : (task && task.featureSlug);
   return typeof slug === 'string' && slug ? rankForSlug(slug, pipelineDir) : null;
 }
 
@@ -273,6 +295,7 @@ module.exports = {
   featureBand,
   compareFeatureBand,
   rankForTask,
+  resolveFeatureSlug,
   cli,
   writeRankMap,
   readRankMap,

@@ -154,6 +154,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // <queue>/pending -> pipelineDir (hub-priority.js re-joins queue/coordinating itself).
   const pipelineDir = path.join(pendingDir, '..', '..');
   const hubKeyCache = new Map();
+  const featureSlugCache = new Map(); // hub id -> featureSlug or null: each hub record is read once per tick (FF-1/1e)
   const noHubKey = { rank: Infinity, createdAt: null };
 
   const { sourceEligibleHere, activeRepoIsCore } = require('./lib/source-scope.js');
@@ -296,7 +297,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const naturalPriority = hubTier ? rankPriorityOfTask(task, { hubTier: false }) : priority;
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
-    const featureRank = rankForTask(task);
+    const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
     rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, featureRank });
   }
 
