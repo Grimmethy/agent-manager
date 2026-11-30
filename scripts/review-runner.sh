@@ -348,6 +348,12 @@ while :; do
           }
         } catch (e) { /* leave the file as it is */ }
       ' "$file"
+    elif quota_resume="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$file" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
+      # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a review failure
+      # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in review/ and the existing per-tick
+      # leftover-review pass skips it until then (no new timer or poll, ADR-0024). Deliberately NO reviewFailureCount increment, NO
+      # infra-requeue round and NO block, so a quota window can never send the task to needs-clarification. This tick stops claiming.
+      printf '[review-%s] review deferred on a rate limit until %s -- not counted as a failure; %s stays in review/\n' "$INSTANCE_ID" "$quota_resume" "$task_id" >&2
     else
       # Review call itself failed (unknown domain, Ollama unreachable, etc.) -- leave the
       # file in review/ rather than lose it; it's picked up again next tick. Matches
