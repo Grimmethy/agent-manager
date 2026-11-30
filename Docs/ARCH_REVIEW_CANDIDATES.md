@@ -4391,3 +4391,29 @@ Restore the require.cache entry after each test.
 
 Benefits:
 Locks in the throw-only contract so later refactors of either caller cannot reintroduce divergent failure handling.
+
+### AC-888 · Hardcoded concept IDs in `CONCEPT_CARD_CONFIG` silently break special panels
+Strength: Strong
+Files: python/dashboard/static/js/concepts-and-adhoc-tab.js
+
+Problem:
+The `CONCEPT_CARD_CONFIG` object maps specific concept IDs (e.g., `concept-ghost-in-the-machine-0dbeea`, `concept-adhoc-task-lifecycle-64935e`) to special panels like ghost telemetry and lifecycle flow. These IDs are hardcoded and not validated against the current concept list at runtime. If a concept ID changes due to a rename, regeneration, or migration, the corresponding special panel silently disappears from the dashboard with no warning, error, or fallback. Developers editing concept IDs may not realize they are breaking the dashboard, leading to silent breakage that is difficult to diagnose.
+
+Solution:
+Add a runtime validation check in `renderConceptsTab` (or the function that processes `CONCEPT_CARD_CONFIG`) that verifies each concept ID in the config exists in the current concept list. If a concept ID is not found, emit a `console.warn` with a clear message identifying the missing concept and its associated panel, or display a visible notice in the dashboard UI. Alternatively, use a more stable reference (e.g., concept name or slug) instead of the internal ID for mapping.
+
+Benefits:
+Prevents silent breakage when concept IDs change. Makes the dependency between concept IDs and special panels explicit and auditable. Improves developer experience by providing immediate feedback when a configuration is broken.
+
+### AC-889 · Hardcoded `LIFECYCLE_STAGES` drifts from source functions
+Strength: Strong
+Files: python/dashboard/static/js/concepts-and-adhoc-tab.js
+
+Problem:
+The `LIFECYCLE_STAGES` array in `renderConceptCard` is hardcoded as HTML/CSS boxes that "match" source functions. The comment explicitly states it is "not generated from the source, just written to match it at the time this was authored." This means the dashboard's displayed function names, field names, and stage labels can become outdated over time as the source code evolves. Users see misleading information about what the system actually does, and there is no signal or mechanism to detect when the dashboard content has drifted from the source of truth.
+
+Solution:
+Generate the `LIFECYCLE_STAGES` content dynamically from the source functions (e.g., via a build step that extracts function signatures, or runtime introspection that reads available functions). Alternatively, move the hardcoded content to a separate file with a clear ownership and update contract (e.g., "update this when you update `queue-adhoc-task.js`"), and add a test or lint rule that flags when the source and dashboard content diverge.
+
+Benefits:
+Prevents the dashboard from showing outdated function names and field names. Reduces maintenance burden by making the drift explicit. Ensures users always see accurate information about what the system actually does.
