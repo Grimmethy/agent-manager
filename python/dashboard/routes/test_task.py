@@ -146,5 +146,56 @@ class AnswerClarificationTest(unittest.TestCase):
         self.assertNotIn("answered", body, "must not report answered:true for a rejected answer")
 
 
+
+class RequeueCauseFixedTest(AnswerClarificationTest):
+    """POST /api/task/needs-clarification/<id>/requeue with {"causeFixed": ...} for an adhoc-shaped task."""
+
+    def _adhoc(self, task_id, extra=None):
+        return self._write_held_task(task_id, {"domain": "adhoc", "source": "manual", "premiumPriority": True, "blockedReason": "old", **(extra or {})})
+
+    def test_without_cause_fixed_an_adhoc_task_is_still_refused_and_stays_where_it_is(self):
+        self._adhoc("t1")
+        for body in ({}, {"force": True}, {"causeFixed": "   "}, {"causeFixed": 7}):
+            resp = self.client.post("/api/task/needs-clarification/t1/requeue", json=body)
+            self.assertEqual(resp.status_code, 400, body)
+            self.assertIn("adhoc-shaped", resp.get_data(as_text=True))
+        self.assertTrue((self.queue / "needs-clarification" / "t1.json").exists())
+        self.assertFalse((self.queue / "adhoc" / "t1.json").exists())
+
+    def test_with_cause_fixed_it_moves_to_adhoc_with_a_clean_slate_a_note_and_its_premium(self):
+        self._adhoc("t1")
+        resp = self.client.post("/api/task/needs-clarification/t1/requeue", json={"force": True, "causeFixed": "fix revision-commentary-replaced-draft is merged and its replay passed"})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertEqual(resp.get_json(), {"id": "t1", "requeued": True, "to": "adhoc"})
+        self.assertFalse((self.queue / "needs-clarification" / "t1.json").exists())
+        moved = json.loads((self.queue / "adhoc" / "t1.json").read_text())
+        self.assertEqual(moved["status"], "pending")
+        self.assertNotIn("blockedReason", moved)
+        self.assertIs(moved["premiumPriority"], True)
+        text = moved["promptContext"]["rawText"]
+        self.assertTrue(text.startswith("original task text"))
+        self.assertIn("the earlier attempt stalled on a cause that has since been fixed: fix revision-commentary-replaced-draft is merged and its replay passed", text)
+        self.assertIn("No decision is needed from anyone.", text)
+        self.assertNotIn("HUMAN DESIGN DECISION", text)
+        self.assertEqual(moved["history"][-1]["stage"], "needs-clarification-cause-fixed")
+        self.assertNotIn("answer", moved.get("needsClarification") or {})
+
+    def test_a_task_already_in_adhoc_is_a_409_and_nothing_moves(self):
+        self._adhoc("t1")
+        (self.queue / "adhoc" / "t1.json").write_text(json.dumps({"id": "t1"}))
+        resp = self.client.post("/api/task/needs-clarification/t1/requeue", json={"causeFixed": "fixed"})
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue((self.queue / "needs-clarification" / "t1.json").exists())
+        self.assertEqual(json.loads((self.queue / "adhoc" / "t1.json").read_text()), {"id": "t1"})
+
+    def test_a_long_cause_is_cut_and_the_derived_task_shape_counts_as_adhoc(self):
+        self._write_held_task("t2", {"source": "derived_task"})
+        resp = self.client.post("/api/task/needs-clarification/t2/requeue", json={"causeFixed": "x" * 2000})
+        self.assertEqual(resp.status_code, 200)
+        moved = json.loads((self.queue / "adhoc" / "t2.json").read_text())
+        self.assertIn("x" * 600, moved["promptContext"]["rawText"])
+        self.assertNotIn("x" * 601, moved["promptContext"]["rawText"])
+
+
 if __name__ == "__main__":
     unittest.main()
