@@ -246,7 +246,33 @@ function cli(argv, { stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => proc
 
 if (require.main === module) process.exitCode = cli(process.argv.slice(2));
 
+// ---- The claim order's band rule, in ONE place (FF-1/1d). Both claim paths use it: pickClaimableTasks (src/next-claimable-task.js) and
+// nextAdhocLikeTask (src/task-sources.js), so they cannot drift apart.
+//   band 0 = premium (rotation-demoted premium included), band 1 = ranked (an integer rank), band 2 = unranked.
+// compareFeatureBand(a, b) takes {premium: boolean, rank: integer|null} and returns a sort number: bands in order, then lower rank first inside
+// band 1; 0 means "same band and same rank": the caller falls through to its own existing order. With no usable rank map every rank is null,
+// so every row is band 0 or 2 and the result is the caller's order of before.
+function featureBand(premium, rank) {
+  if (premium) return 0;
+  return typeof rank === 'number' && Number.isInteger(rank) ? 1 : 2;
+}
+function compareFeatureBand(a, b) {
+  const bandA = featureBand(a.premium, a.rank);
+  const bandB = featureBand(b.premium, b.rank);
+  if (bandA !== bandB) return bandA - bandB;
+  if (bandA === 1 && a.rank !== b.rank) return a.rank - b.rank;
+  return 0;
+}
+// The rank of a task record, looked up live: null when it has no featureSlug or the map does not list it.
+function rankForTask(task, pipelineDir) {
+  const slug = task && task.featureSlug;
+  return typeof slug === 'string' && slug ? rankForSlug(slug, pipelineDir) : null;
+}
+
 module.exports = {
+  featureBand,
+  compareFeatureBand,
+  rankForTask,
   cli,
   writeRankMap,
   readRankMap,

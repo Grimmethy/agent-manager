@@ -9,7 +9,7 @@ const { openQueueCache, readTaskCached } = require('./queue-cache.js');
 const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js'); // AGENT_MANAGER_PRIORITY_MODE=group ranks by the authored group order; absent = the registered priority
 const { effectivePriority, rankPriorityOfTask, loadSourceRegistry, readTaskSafe, BOT_ADHOC_PRIORITY_PENALTY } = require('./workflow-priority.js');
 const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task lent to another node (leasedTo) is never claimed here
-const { rankForSlug } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
+const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -296,8 +296,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const naturalPriority = hubTier ? rankPriorityOfTask(task, { hubTier: false }) : priority;
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
-    const featureSlug = task && task.featureSlug;
-    const featureRank = typeof featureSlug === 'string' && featureSlug ? rankForSlug(featureSlug) : null;
+    const featureRank = rankForTask(task);
     rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, featureRank });
   }
 
@@ -314,10 +313,10 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // band 1 = ranked (featureRank not null), band 2 = unranked (featureRank null but not premium).
   // When the rank map is not ok every row is unranked, so the order is exactly today's order and nothing throws.
   rankable.sort((a, b) => {
-    const bandA = (a.priority === -Infinity || a.priority === ROTATION_DEMOTED_PRIORITY) ? 0 : (a.featureRank !== null ? 1 : 2);
-    const bandB = (b.priority === -Infinity || b.priority === ROTATION_DEMOTED_PRIORITY) ? 0 : (b.featureRank !== null ? 1 : 2);
-    if (bandA !== bandB) return bandA - bandB;
-    if (bandA === 1 && a.featureRank !== b.featureRank) return a.featureRank - b.featureRank;
+    // The band rule itself lives in src/feature-rank.js (compareFeatureBand), shared with nextAdhocLikeTask in src/task-sources.js.
+    const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
+    const byBand = compareFeatureBand({ premium: isPremium(a), rank: a.featureRank }, { premium: isPremium(b), rank: b.featureRank });
+    if (byBand !== 0) return byBand;
     return (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs);
   });
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
