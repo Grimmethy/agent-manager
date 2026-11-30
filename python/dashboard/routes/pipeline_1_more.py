@@ -785,9 +785,12 @@ def _apply_post_merge_side_effects(context):
     if scope:
         import branch_projects
         branch_projects.after_action(scope)
-        # Only the dashboard's OWN repo is fast-forwarded (and may restart the dashboard); another project's checkout is left exactly as it is.
+        # The dashboard's OWN repo keeps its own path below (it may restart the dashboard). Another project's checkout is fast-forwarded too, when that is safe
+        # (project_checkout_sync: on its main branch, nothing modified, nothing local-only), so merged plugin and worker code is the code that runs.
         if os.path.realpath(str(scope["repoPath"])) != os.path.realpath(str(PACKAGE_ROOT)):
-            return {"skipped": "not the dashboard's own repo"}
+            import project_checkout_sync
+            from app import _run_git
+            return project_checkout_sync.sync_project_checkout(scope["repoPath"], context["main_branch"], _run_git)
         return _sync_live_checkout(context["main_branch"])
     _invalidate_branch_cache(drop_branch=(context.get("match") or {}).get("branch"))
     return _sync_live_checkout(context["main_branch"])
