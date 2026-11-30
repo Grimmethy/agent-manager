@@ -112,7 +112,16 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
       .catch(() => { /* non-fatal, see requeue-attribution.js's own header */ });
 
     fs.mkdirSync(pendingDir, { recursive: true });
-    fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2));
+    try {
+      fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2), { flag: 'wx' });
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        // File already exists from an earlier requeue in this call or a concurrent process.
+        // The requeue intent is satisfied -- the file exists with requeue data.
+        return false;
+      }
+      throw err;
+    }
     fs.unlinkSync(filePath);
     requeuedIds.push(data.id);
     return true;
