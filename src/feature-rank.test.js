@@ -388,3 +388,47 @@ test('atomic write: no partial file on crash-like conditions (temp file cleanup)
     cleanupDir(dir);
   }
 });
+
+// --- the command line the dashboard route runs, and the folder the first push needs ---
+test('writeRankMap creates the instances folder when it does not exist yet', () => {
+  const dir = path.join(makeTmpDir(), 'not', 'there', 'yet');
+  withInstancesDir(dir, () => {
+    featureRank._resetCache();
+    assert.equal(featureRank.writeRankMap({ a: 1 }, new Date()).count, 1);
+    assert.equal(featureRank.readRankMap().ranks.a, 1);
+  });
+});
+
+test('cli write takes the whole map on stdin and replaces the old one; a refused map exits 1, says why and leaves the file untouched', () => {
+  const dir = makeTmpDir();
+  withInstancesDir(dir, () => {
+    featureRank._resetCache();
+    const run = (argv, stdin) => { const out = []; const code = featureRank.cli(argv, { stdin: () => stdin, out: (s) => out.push(s), env: {}, now: () => new Date('2026-11-30T12:00:00Z') }); return [code, out.join('')]; };
+    const [code, text] = run(['write'], JSON.stringify({ a: 2, b: 1 }));
+    assert.deepEqual([code, JSON.parse(text)], [0, { ok: true, count: 2, receivedAt: '2026-11-30T12:00:00.000Z' }]);
+    assert.deepEqual(JSON.parse(run(['write'], JSON.stringify({ c: 1 }))[1]).count, 1);
+    featureRank._resetCache();
+    assert.deepEqual(featureRank.readRankMap().ranks, { c: 1 }, 'the whole map was replaced');
+    for (const [bad, why] of [[JSON.stringify({ a: 'first' }), /must be an integer/], ['{}', /must not be empty/], ['[1]', /plain object/], ['not json', /not JSON/]]) {
+      const [c, t] = run(['write'], bad);
+      assert.equal(c, 1);
+      assert.equal(JSON.parse(t).ok, false);
+      assert.match(JSON.parse(t).error, why);
+    }
+    featureRank._resetCache();
+    assert.deepEqual(featureRank.readRankMap().ranks, { c: 1 }, 'a refused push left the old map');
+    const [sc, st] = run(['status']);
+    assert.deepEqual([sc, JSON.parse(st)], [0, { ranks: { c: 1 }, receivedAt: '2026-11-30T12:00:00.000Z', count: 1, synced: true, reason: null }]);
+    assert.equal(run(['other'])[0], 2);
+  });
+});
+
+test('cli status with no map: synced false, reason missing, empty ranks, exit 0', () => {
+  const dir = makeTmpDir();
+  withInstancesDir(dir, () => {
+    featureRank._resetCache();
+    const out = [];
+    assert.equal(featureRank.cli(['status'], { out: (s) => out.push(s), env: {} }), 0);
+    assert.deepEqual(JSON.parse(out.join('')), { ranks: {}, receivedAt: null, count: 0, synced: false, reason: 'missing' });
+  });
+});

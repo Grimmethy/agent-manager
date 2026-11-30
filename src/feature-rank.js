@@ -121,6 +121,8 @@ function writeRankMap(map, now, pipelineDir) {
     receivedAt: date.toISOString(),
     count: Object.keys(map).length,
   };
+  // The instances folder may not exist yet (a fresh pipeline dir; the first push on 2026-11-18 failed with ENOENT on the temp file).
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   writeJsonAtomicSync(file, payload);
   // Invalidate cache on successful write
   cachedMtimeMs = 0;
@@ -217,7 +219,35 @@ function syncStatus(pipelineDir) {
   };
 }
 
+// ---- Command line (used by the dashboard route python/dashboard/routes/feature_rank.py, so the rules live in this file only) ----
+//   node src/feature-rank.js write    the whole map {slug: rank} as JSON on stdin -> {ok:true, count, receivedAt}; exit 1 and {ok:false, error} for a map that is refused
+//   node src/feature-rank.js status   -> {ranks, receivedAt, count, synced, reason}; always exit 0
+// The pipeline dir is AGENT_MANAGER_PIPELINE_DIR (else the working directory); AGENT_MANAGER_INSTANCES_DIR pins the folder as everywhere else.
+function cli(argv, { stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => process.stdout.write(s), env = process.env, now = () => new Date() } = {}) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim() || undefined;
+  const print = (o) => out(`${JSON.stringify(o)}\n`);
+  if (argv[0] === 'status') {
+    const s = readRankMap(pipelineDir);
+    print({ ranks: s.ok ? s.ranks : {}, receivedAt: s.ok ? s.receivedAt : null, count: s.ok ? s.count : 0, synced: s.ok === true, reason: s.ok ? null : s.reason });
+    return 0;
+  }
+  if (argv[0] === 'write') {
+    let map;
+    try { map = JSON.parse(stdin()); } catch { print({ ok: false, error: 'feature-rank: the body is not JSON' }); return 1; }
+    try {
+      const done = writeRankMap(map, now(), pipelineDir);
+      print({ ok: true, count: done.count, receivedAt: done.receivedAt });
+      return 0;
+    } catch (e) { print({ ok: false, error: String((e && e.message) || e) }); return 1; }
+  }
+  out('Usage: node src/feature-rank.js write|status\n');
+  return 2;
+}
+
+if (require.main === module) process.exitCode = cli(process.argv.slice(2));
+
 module.exports = {
+  cli,
   writeRankMap,
   readRankMap,
   rankForSlug,
