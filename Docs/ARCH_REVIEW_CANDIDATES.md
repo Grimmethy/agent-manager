@@ -4071,21 +4071,6 @@ The requeue operation becomes safe under concurrent execution. Lost requeues due
 
 NOTE: AC-001 flag was applied — the original draft incorrectly claimed "each call is guarded by `typeof X === 'function'`" when only 4 of 12+ method calls are actually guarded; the corrected version accurately describes the partial-guarding situation and strengthens the case for an explicit contract.
 
-### AC-866 · Coupled Branch Removal Causes in branch-removal-ledger.js
-Strength: Strong
-Files: src/branch-removal-ledger.js
-
-Problem:
-The `recordBranchRemoval` function accepts a `cause` parameter that is validated against a hardcoded `CAUSES` set (`merged | discarded | superseded-by-requeue | hub-retired | housekeeping`). However, the function provides no way to express *why* a branch was removed beyond these five categories. Multiple distinct removal scenarios collapse into the same cause: a branch merged via hub auto-merge vs. a branch merged by a human both map to `merged`; a branch discarded by a user vs. a branch discarded by a decompose auto-merge both map to `discarded`; a branch removed by housekeeping cleanup vs. a branch removed because the task was retired both map to `housekeeping`. The `detail` field is provided as an escape hatch, but it's unstructured text (capped at 300 chars) with no schema, making it unreliable for programmatic filtering. The `actor` field is always `'pipeline'` by default and never populated by the callers shown in the broader codebase, so it doesn't help distinguish scenarios either. This coupling means that any consumer of the ledger (e.g., `task-disposition.js` which reads it when finding a branch gone) must parse free-text `detail` fields to recover the actual removal reason, creating a fragile, implicit contract.
-
-Solution:
-Expand the `CAUSES` set to include more granular causes (e.g., `hub-auto-merged`, `user-discarded`, `decompose-auto-merged`, `task-retired`), or replace the `cause` field with a structured `reason` object that includes both a category and a specific reason code, with validation on both. Update all callers to pass the more specific cause, and update consumers to filter on the new cause values without parsing `detail` fields.
-
-Benefits:
-Consumers no longer need to parse free-text `detail` fields; the ledger accurately reflects the actual removal scenario; new removal paths can be added without breaking existing consumers; the implicit contract becomes explicit and enforceable.
-
----
-
 ### AC-867 · Inconsistent Error Handling in apply-main-batch.js
 Strength: Strong
 Files: src/lib/apply-main-batch.js
@@ -4145,3 +4130,18 @@ Benefits:
 Event listeners survive DOM updates, eliminating the need to re-wire after every refresh. The function no longer depends on `main` being in the DOM to function correctly. State changes between swap and re-wire are no longer a hazard because the listener setup is decoupled from the DOM mutation. This makes the filter bar more robust and reduces the surface area for listener-related bugs.
 
 NOTE: The independent review verified all three claims against the actual code and found no issues requiring changes to the draft.
+
+### AC-866 · Coupled Branch Removal Causes in branch-removal-ledger.js
+Strength: Strong
+Files: src/branch-removal-ledger.js
+
+Problem:
+The `recordBranchRemoval` function accepts a `cause` parameter that is validated against a hardcoded `CAUSES` set (`merged | discarded | superseded-by-requeue | hub-retired | housekeeping`). However, the function provides no way to express *why* a branch was removed beyond these five categories. Multiple distinct removal scenarios collapse into the same cause: a branch merged via hub auto-merge vs. a branch merged by a human both map to `merged`; a branch discarded by a user vs. a branch discarded by a decompose auto-merge both map to `discarded`; a branch removed by housekeeping cleanup vs. a branch removed because the task was retired both map to `housekeeping`. The `detail` field is provided as an escape hatch, but it's unstructured text (capped at 300 chars) with no schema, making it unreliable for programmatic filtering. The `actor` field is always `'pipeline'` by default and never populated by the callers shown in the broader codebase, so it doesn't help distinguish scenarios either. This coupling means that any consumer of the ledger (e.g., `task-disposition.js` which reads it when finding a branch gone) must parse free-text `detail` fields to recover the actual removal reason, creating a fragile, implicit contract.
+
+Solution:
+Expand the `CAUSES` set to include more granular causes (e.g., `hub-auto-merged`, `user-discarded`, `decompose-auto-merged`, `task-retired`), or replace the `cause` field with a structured `reason` object that includes both a category and a specific reason code, with validation on both. Update all callers to pass the more specific cause, and update consumers to filter on the new cause values without parsing `detail` fields.
+
+Benefits:
+Consumers no longer need to parse free-text `detail` fields; the ledger accurately reflects the actual removal scenario; new removal paths can be added without breaking existing consumers; the implicit contract becomes explicit and enforceable.
+
+---
