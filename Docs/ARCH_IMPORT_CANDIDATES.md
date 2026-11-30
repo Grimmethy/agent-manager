@@ -466,3 +466,26 @@ Benefits:
 Every task lifecycle transition becomes auditable and reversible. Operators can trace why a task was moved to `BLOCKED_DIR` vs `DONE_DIR`, recover from incorrect routing by reading the history entry, and debug race conditions more easily. The per-task lock already exists, so the addition is minimal -- just appending a JSON history entry after the `mv`. This aligns with the original finding's pattern of making local-model worker outputs traceable and recoverable.
 
 NOTE: The critique identified a real structural mismatch (history should be appended after the move, not before, to capture prev/new content) but concluded "NO ISSUES FOUND" -- I applied the fix rather than leaving the draft unchanged.
+
+### AC-36 · Queue restart-recovery and idempotency regression tests
+Strength: Strong
+Source: bytedance-deer-flow — "Restart and recreation regression tests for persisted queue state"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js, src/task-disposition.js, src/task-history.js, src/shared-branch-restore.js, src/branch-removal-ledger.js
+
+Problem:
+Agent Manager's queue is filesystem-persistent (queue/pending/, queue/done/, queue/drafting/, etc.) with state files like `abandoned-recheck-state.json` tracking abandoned IDs, last-checked timestamps, and scan watermarks. The abandoned-recheck loop in `src/abandoned-recheck.js` loads state, scans done/, and persists updates -- but there are no regression tests proving that (a) a worker restart against the same persisted queue preserves terminal dispositions (applied, rejected, evicted) and does not reprocess them, and (b) completion marks keyed on task IDs do not accidentally settle a later occurrence when local models or retries repeat IDs. The existing test suite (`src/abandoned-recheck.test.js`) covers the abandoned-recheck logic itself but does not exercise the broader queue-state survival guarantee that the bytedance-deer-flow finding targets.
+
+Solution:
+Add two regression tests to `src/abandoned-recheck.test.js` (or a new test file for queue-state integrity):
+
+1. `test_queue_state_survives_worker_restart`: Write records to queue/pending/, move some to queue/done/ with terminal dispositions (applied, rejected, evicted), create an `abandoned-recheck-state.json` with abandoned IDs and a scan watermark, then simulate a "restart" by re-running `recheckAbandoned` against the same pipeline directory. Assert that: (a) records in queue/done/ retain their terminal dispositions unchanged, (b) abandoned IDs in the state file are not re-checked within the TTL window, (c) the scan watermark advances only for newly-touched files, and (d) no record is revived from a terminal state.
+
+2. `test_completion_mark_idempotency_on_repeated_id`: Simulate a scenario where a task ID is reused (e.g., a local model retry generates the same ID). File two records with the same `id` but different `rawText` and timestamps, one in queue/drafting/ and one in queue/done/. Run the abandoned-recheck and any relevant completion-mark logic. Assert that the completion mark (or any deduplication key) is tied to the occurrence (e.g., `id + mtime` or `id + rawDiffHash`) rather than the bare ID, so the second record does not incorrectly settle or overwrite the first.
+
+Both tests should use the existing `pipeline()` helper to create isolated temp directories and the `put`/`read` helpers for queue manipulation. The abandoned-recheck state file should be verified to persist correctly across the simulated restart.
+
+Benefits:
+- Prevents silent reprocessing of terminal tasks after worker crashes or restarts, which could cause duplicate work, corrupted state, or lost progress.
+- Guards against ID-reuse hazards in local-model workflows where retries or parallel calls generate the same task ID, ensuring completion marks are occurrence-aware.
+- Provides a regression baseline for future queue-state changes (e.g., new terminal dispositions, state file format migrations) so operators can verify survival guarantees hold.
+- Aligns agent-manager's queue integrity with the bytedance-deer-flow pattern of explicit restart-recovery testing, which caught real bugs in persisted queue systems.
