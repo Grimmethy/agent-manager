@@ -4001,3 +4001,16 @@ Benefits:
 Operators are immediately aware when a source is disabled due to a configuration problem, eliminating the ambiguity between "no work produced" and "source is broken." The explicit failure mode is easier to test and reason about. Diagnostic visibility improves operational reliability by surfacing config issues before they silently cascade into missing task generation.
 
 NOTE: The independent critique found no issues with the draft — all claims were verified against the code and the solutions were deemed reasonable — so no changes were applied.
+
+### AC-859 · Duplicate `archiveDestDir` definition in `src/done-archive.js` shadows correct implementation with a broken one
+Strength: Strong
+Files: src/done-archive.js
+
+Problem:
+The file defines `archiveDestDir` twice. The first definition, `function archiveDestDir(doneDir, now)`, takes two parameters and uses both correctly to build a date-based destination path. The second definition, `function archiveDestDir(doneDir)`, takes only one parameter but references `now` in its body — a variable that is not in scope. This resolves to `undefined`, producing an Invalid Date from `new Date(undefined)`, and `monthBucket(new Date(undefined))` yields a broken bucket string such as `NaN-01`. Because the second definition appears later in the file, it shadows the first, so every call site that invokes `archiveDestDir(doneDir, now)` with two arguments ends up using the broken one. The call site in `archiveDoneTasks` — `const destDir = archiveDestDir(doneDir, now);` — silently writes archives to an invalid destination path on every invocation. The file's own JSDoc claims it is the "single source of truth" for the destination, but the duplicate definitions violate that contract and create a real correctness hazard for archive operations.
+
+Solution:
+Delete the second (broken) definition of `archiveDestDir` and the redundant duplicate of `ensureArchiveDir`. Keep only the first `archiveDestDir(doneDir, now)` which correctly accepts and uses both parameters, and the first `ensureArchiveDir` which is functionally identical to the second.
+
+Benefits:
+Archive operations will write to the correct date-based destination directory instead of a broken path containing `NaN`. The file once again matches its own JSDoc claim of being a single source of truth, eliminating the risk that a developer editing the file modifies the dead first definition or the broken second one without realizing which one is actually active.
