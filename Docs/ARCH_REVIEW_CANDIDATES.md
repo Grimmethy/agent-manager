@@ -4145,3 +4145,32 @@ Benefits:
 Event listeners survive DOM updates, eliminating the need to re-wire after every refresh. The function no longer depends on `main` being in the DOM to function correctly. State changes between swap and re-wire are no longer a hazard because the listener setup is decoupled from the DOM mutation. This makes the filter bar more robust and reduces the surface area for listener-related bugs.
 
 NOTE: The independent review verified all three claims against the actual code and found no issues requiring changes to the draft.
+
+### AC-873 · AC-868a: Define DashboardContext and update branches-joblist-hardware-tabs.js call sites
+Strength: Strong
+Split-Depth: 1
+Files: python/dashboard/static/js/branches-joblist-hardware-tabs.js
+
+Problem:
+branches-joblist-hardware-tabs.js declares several module-level globals (currentBranches, currentHeldHubs) and depends on globals from other files (branchCardHtml, wireBranchCard, branchProjectsPending, branchListRefreshing, branchProjectsPendingHtml, branchListRefreshingHtml, branchListWithProjectHeadersHtml). These are undeclared dependencies that make the module's contract implicit and fragile. The file's own functions (renderBranchesTab, refreshBranchesTab) call into branch-verdicts.js's renderBranchListInto and refreshBranchVerdictFilterBar without passing these dependencies explicitly.
+
+Solution:
+Create a DashboardContext object in branches-joblist-hardware-tabs.js that bundles all the globals this module depends on (both its own and those from branch-verdicts.js and other files). Update all internal call sites (renderBranchesTab, refreshBranchesTab, and any other function that references these globals) to use the context object instead of bare global references. The context should be a plain object with fields matching the current global names, updated in place as the module's state changes.
+
+Benefits:
+Makes the module's dependencies explicit and self-documenting. Eliminates reliance on undeclared globals by grouping them in a single, named container. Provides a clear pattern for passing state to branch-verdicts.js functions (next sub-candidate).
+
+### AC-874 · AC-868b: Update branch-verdicts.js to accept DashboardContext parameter
+Strength: Strong
+Split-Depth: 1
+Files: python/dashboard/static/js/branch-verdicts.js
+Depends-On: AC-873
+
+Problem:
+branch-verdicts.js functions (renderBranchListInto, refreshBranchVerdictFilterBar, runDiscardAll) depend on globals from branches-joblist-hardware-tabs.js (currentBranches, currentHeldHubs) and other files (branchCardHtml, wireBranchCard, branchProjectsPending, branchListRefreshing, branchProjectsPendingHtml, branchListRefreshingHtml, branchListWithProjectHeadersHtml) without declaring these dependencies. This makes the module's contract implicit and its functions difficult to test or reuse in isolation.
+
+Solution:
+Update the signatures of renderBranchListInto, refreshBranchVerdictFilterBar, and runDiscardAll to accept a DashboardContext parameter as their first argument. Replace all bare references to globals (currentBranches, currentHeldHubs, branchCardHtml, wireBranchCard, etc.) with contextual references (ctx.currentBranches, ctx.currentHeldHubs, ctx.branchCardHtml, ctx.wireBranchCard, etc.). Add JSDoc type annotations documenting the expected context shape. Update the function implementations to use the context consistently.
+
+Benefits:
+Makes branch-verdicts.js functions explicitly declare their dependencies through their parameter list. Enables testing these functions in isolation with mock contexts. Eliminates reliance on undeclared globals and makes the module's contract clear and self-documenting.
