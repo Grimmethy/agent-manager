@@ -71,6 +71,7 @@ test('drift guard: allowed extensions match PATH_EXT_RE in src/fact-checker.js',
   const group = line.match(/\\\.\(\?:([a-z|]+)\)/);
   assert.ok(group, 'could not find the (?:...) extension group inside PATH_EXT_RE; the line format may have changed');
   const fromSource = [...new Set(group[1].split('|'))].sort();
-  const fromModule = [...new Set(['js', 'jsx', 'ts', 'tsx', 'py', 'json', 'md', 'csv'])].sort();
+  const { ALLOWED_EXTS } = require('./implement-citation-list.js');
+  const fromModule = [...new Set(ALLOWED_EXTS)].sort();
   assert.deepEqual(fromModule, fromSource);
 });
