@@ -252,7 +252,9 @@ async function renderQueueTab(state) {
             // HTML entity), but would slice straight through a <span> tag once brightening
             // wraps long words, producing broken markup. Slice the raw text first instead,
             // matching the sibling branch just above.
-            : (t.blockedReason ? '<span style="color:var(--bad)">' + escapeHtmlBright(t.blockedReason.slice(0, 80)) + '</span>' : (t.branch || t.doneMarker || ''));
+            : (t.unclaimedReason && t.unclaimedReason.text
+              ? `<span style="color:var(--accent)" title="Unclaimed: ${escapeAttr(t.unclaimedReason.code || '')}">${escapeHtml(t.unclaimedReason.text)}</span>`
+              : (t.blockedReason ? '<span style="color:var(--bad)">' + escapeHtmlBright(t.blockedReason.slice(0, 80)) + '</span>' : (t.branch || t.doneMarker || '')));
     // Dead-adhoc-task flag (adhoc-staleness-flag.js). Chip + evidence tooltip; the
     // retire action is the row's existing Archive/Reject button, plus a Keep to dismiss.
     const sf = t.stalenessFlag;
