@@ -2451,6 +2451,17 @@ def _branch_content_state(repo_root, main_branch, full_ref):
 
 
 def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
+    """One build of a project's list at a time (branch_build_gate): a request that arrives while one runs waits and shares its result instead of starting a second
+    pass of one git checkout per branch. force_fetch=True is the caller that just changed something (a verdict, a merge, a discard, an action on another project): it
+    only takes a build that started after it arrived. The work itself is _build_unmerged_branch_list."""
+    import branch_build_gate
+    return branch_build_gate.run(
+        str(repo_root) if repo_root else "",
+        lambda: _build_unmerged_branch_list(force_fetch=force_fetch, repo_root=repo_root, pipeline_dir=pipeline_dir, fetch_timeout=fetch_timeout),
+        must_start_after_arrival=bool(force_fetch))
+
+
+def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """The ACTIVE project's list by default. repo_root/pipeline_dir name another registered project (branch_projects.py): it always fetches (the caller owns that
     project's timer) and leaves the active project's held-hub cache and fetch timer alone."""
     other = repo_root is not None
