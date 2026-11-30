@@ -258,3 +258,93 @@ class SameAnswersAsTheOldScan(Tree):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NameCache(Tree):
+    """The matching names of a folder are remembered while the folder itself is unchanged; every matching file is still checked on each scan."""
+
+    def settle(self):
+        # make every folder look changed long ago, so its names may be remembered (a folder changed under 2 s ago is never remembered)
+        for rel in ("coordinating", "done", "done/_superseded"):
+            folder = self.q / rel
+            if folder.is_dir():
+                os.utime(folder, (self.clock, self.clock))
+
+    def uncached(self):
+        with mock.patch.dict(os.environ, {"AGENT_MANAGER_HUB_NAME_CACHE": "false"}):
+            return hub_index.scan(self.q)
+
+    def test_the_names_are_reused_and_the_scan_is_the_same_as_without_the_cache(self):
+        self.put("coordinating/h1.json", self.hub("h1", "agent/a"))
+        self.put("done/x-hub-2.json", self.hub("h2", "agent/b"))
+        self.put("done/plain-task.json", {"id": "t"})
+        self.put("done/_superseded/old-hub.json", self.hub("h3", "agent/c"))
+        self.settle()
+        first = hub_index.scan(self.q)
+        self.assertEqual(hub_index.stats()["listingsReused"], 0)
+        second = hub_index.scan(self.q)
+        self.assertEqual(hub_index.stats()["listingsReused"], 3, "one per folder")
+        self.assertEqual(first, second)
+        self.assertEqual(second, self.uncached())
+        self.assertEqual([Path(p).name for p, _s, _k in second], ["h1.json", "x-hub-2.json", "old-hub.json"])
+
+    def test_a_file_added_or_removed_is_seen_because_its_folder_changed(self):
+        self.put("coordinating/h1.json", self.hub("h1", "agent/a"))
+        self.settle()
+        hub_index.scan(self.q); hub_index.scan(self.q)
+        self.assertEqual(self.find("agent/b"), None)
+        self.put("coordinating/h2.json", self.hub("h2", "agent/b"))          # the write itself moves the folder's time
+        self.assertEqual(self.find("agent/b"), ("h2", "coordinating"))
+        self.settle()
+        hub_index.scan(self.q)
+        (self.q / "coordinating/h1.json").unlink()
+        self.assertEqual(self.find("agent/a"), None)
+        self.assertEqual(hub_index.scan(self.q), self.uncached())
+
+    def test_a_file_rewritten_in_place_is_seen_at_once_while_the_names_are_reused(self):
+        path = self.put("coordinating/h1.json", self.hub("h1", "agent/a"))
+        self.settle()
+        self.assertEqual(self.find("agent/a"), ("h1", "coordinating"))
+        folder_time = os.stat(self.q / "coordinating").st_mtime_ns
+        self.put("coordinating/h1.json", self.hub("h1", "agent/moved"))      # same name: an in-place rewrite
+        os.utime(self.q / "coordinating", ns=(folder_time, folder_time))      # the folder's time is what it was
+        before = hub_index.stats()["listingsReused"]
+        self.assertEqual(self.find("agent/moved"), ("h1", "coordinating"))
+        self.assertEqual(self.find("agent/a"), None)
+        self.assertGreater(hub_index.stats()["listingsReused"], before, "the names came from the cache; the file's own stat showed the change")
+        self.assertTrue(path.exists())
+
+    def test_a_folder_changed_a_moment_ago_is_not_remembered(self):
+        import time
+        self.put("coordinating/h1.json", self.hub("h1", "agent/a"))
+        now = time.time()
+        os.utime(self.q / "coordinating", (now, now))
+        hub_index.scan(self.q)
+        folder_time = os.stat(self.q / "coordinating").st_mtime_ns
+        self.put("coordinating/h2.json", self.hub("h2", "agent/b"))
+        os.utime(self.q / "coordinating", ns=(folder_time, folder_time))      # a second change inside the same clock tick: the time does not move
+        self.assertEqual(self.find("agent/b"), ("h2", "coordinating"), "nothing was remembered for a folder that had just changed")
+        self.assertEqual(hub_index.stats()["listingsReused"], 0)
+
+    def test_a_remembered_file_that_vanished_is_left_out_and_a_missing_folder_gives_nothing(self):
+        self.put("coordinating/h1.json", self.hub("h1", "agent/a"))
+        path = self.put("coordinating/h2.json", self.hub("h2", "agent/b"))
+        self.settle()
+        hub_index.scan(self.q)
+        folder_time = os.stat(self.q / "coordinating").st_mtime_ns
+        path.unlink()
+        os.utime(self.q / "coordinating", ns=(folder_time, folder_time))
+        self.assertEqual([Path(p).name for p, _s, _k in hub_index.scan(self.q)], ["h1.json"])
+        self.assertEqual(hub_index.scan(self.q / "nowhere"), [])
+
+    def test_the_switch_off_lists_every_time_and_reset_forgets_the_names(self):
+        self.put("coordinating/h1.json", self.hub("h1", "agent/a"))
+        self.settle()
+        with mock.patch.dict(os.environ, {"AGENT_MANAGER_HUB_NAME_CACHE": "false"}):
+            hub_index.scan(self.q); hub_index.scan(self.q)
+        self.assertEqual(hub_index.stats()["listingsReused"], 0)
+        hub_index.scan(self.q); hub_index.scan(self.q)
+        self.assertEqual(hub_index.stats()["listingsReused"], 1)   # the one folder this tree has
+        hub_index.reset()
+        hub_index.scan(self.q)
+        self.assertEqual(hub_index.stats()["listingsReused"], 0)
