@@ -4235,3 +4235,73 @@ Add distinct error messages for each failure mode to help identify the root caus
 
 Benefits:
 Developers can quickly identify the root cause of owner-mismatch recording failures. Debugging becomes faster and more efficient. The system's error reporting is more informative and actionable.
+
+### AC-881 · Owner-mismatch suppression is silently dropped with no observable signal
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/task-source-registry.js`
+
+**Problem:**  
+`recordOwnerMismatch()` is called every time a gated source's `gate()` passes but `ownerAllows()` fails. The function has three failure modes — no pipeline directory resolved, the write returned false, or the write threw — and in all three cases it only writes to stderr and continues. The per-source counter (`ownerMismatchCounts[sourceName]`) is exported nowhere (it is a module-private `const`), and `recordOwnerMismatch` is not part of the module's public API. This means a source that is permanently owner-mismatched (e.g. misconfigured `owners` in production) will silently produce zero tasks with no dashboard indicator, no log entry the ops team can grep, and no counter to alert on. The only signal is stderr, which is typically not persisted in production runs and is invisible to any automated monitoring. The counter exists but is dead — it cannot be read by `task-audit.js`, `ghost-debt.js`, or any other consumer in this community because it is not exported.
+
+**Solution:**  
+1. Export `ownerMismatchCounts` (or a `getOwnerMismatchCounts()` accessor) from `task-source-registry.js` so `task-audit.js` can include it in its reports.
+2. Add a `setOwnerMismatchTelemetry(fn)` hook that allows consumers to provide their own telemetry function. The hook is called with `(sourceName, errorDetails)` whenever an owner mismatch is recorded. This decouples the persistence mechanism from the pipeline directory and allows consumers to route to file, HTTP, structured logging, or any other channel.
+3. In `recordOwnerMismatch()`, after incrementing the counter, call the registered telemetry hook (if any). The stderr fallback is retained for cases where no hook is registered, but it is no longer the only signal.
+
+**Benefits:**  
+- Operators get a deterministic signal when a source is being suppressed.
+- The counter is no longer dead state.
+- Audit reports can flag owner-mismatched sources alongside other failure classes.
+- Telemetry is persisted even when the pipeline directory is unavailable, because the hook can point to an independent channel.
+
+---
+
+### AC-882 · `sourceAliases` and `domainAliases` are module-private with no accessor
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/task-source-registry.js`
+
+**Problem:**  
+Both `sourceAliases` and `domainAliases` are `const` objects inside `task-source-registry.js`. They are populated by `registerSourceAlias()` and `registerDomainAlias()` (which are exported), but there is no exported function to read them back. `resolveSourceName()` uses them internally, but any consumer that wants to inspect the alias map — for example, to validate that a plugin's alias points to a registered source, to document the alias graph, or to debug a resolution miss — has no way to do so without reaching into module-private state. This creates a locality problem: the alias registration is public, but the alias state itself is opaque. A plugin author registering an alias today cannot programmatically verify it landed correctly. A debugger cannot dump the alias graph. The only way to inspect it is to read the source file.
+
+**Solution:**  
+Export `getSourceAliases()` and `getDomainAliases()` (or a combined `getAliases()`) that return shallow copies of the alias maps. This is a minimal addition that restores locality between registration and inspection.
+
+**Benefits:**  
+- Plugin authors can verify their aliases at registration time.
+- Debug tooling can dump the alias graph.
+- No behavioral change — `resolveSourceName()` continues to work identically.
+
+---
+
+### AC-883 · `variantParentOf()` follows chains but `getVariantsOf()` does not filter by chain depth
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/task-source-registry.js`
+
+**Problem:**  
+`variantParentOf(name)` follows the `variantOf` chain to its root (cycle-safe via `seen` set). `getVariantsOf(parent)` then filters all registered sources by `variantParentOf(n) === parent`. This means it returns BOTH direct variants AND indirect variants (variants of variants) in a single flat list. This is architecturally ambiguous: a consumer calling `getVariantsOf('parent')` cannot distinguish between "this source is a direct variant of parent" and "this source is a variant of a variant of parent." The scorecard/dashboards code that "groups a variant with its parent" (per the doc comment on `variantOf`) likely wants direct variants only, but has no way to get them without re-traversing the chain itself. This is a real friction point because the function's name (`getVariantsOf`) implies direct variants, but its behavior returns all descendants. A consumer that wants direct-only must re-implement the chain traversal, duplicating logic that already exists in `variantParentOf()`.
+
+**Solution:**  
+Option (b): Have `getVariantsOf` return only direct variants and add `getAllDescendantVariantsOf` for the transitive case. The latter is the cleaner API because "variants of X" most naturally means "direct children."
+
+```javascript
+function getVariantsOf(parent) {
+  return Object.keys(registry).filter((n) => registry[n].variantOf === parent);
+}
+
+function getAllDescendantVariantsOf(parent) {
+  return Object.keys(registry).filter((n) => variantParentOf(n) === parent);
+}
+```
+
+**Benefits:**  
+- API surface matches intuitive naming.
+- Consumers no longer need to re-implement chain traversal.
+- Dashboards can correctly group direct vs. transitive variants.
+
+NOTE: AC-001's original solution was replaced with a telemetry hook approach because the critique correctly identified that routing through `logPipelineEvent()` would fail when the pipeline directory is unavailable, which is the exact scenario the fix is meant to handle.
