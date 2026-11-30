@@ -4196,3 +4196,42 @@ Split the file (or at least split the exports) so that pure helpers and DOM-depe
 Makes the testable surface explicit, prevents false confidence in Node-side test coverage, and gives consumers a clear signal about what they are importing.
 
 NOTE: AC-203's Node wording was tightened for accuracy (the failure mode is `main` being undefined causing `main.querySelector` to throw, not an inherent incompatibility with Node), as the reviewer flagged this as imprecise.
+
+### AC-878 · Inconsistent config error handling between source-scope.js and task-source-registry.js
+Strength: Strong
+Files: src/lib/source-scope.js, src/task-source-registry.js
+
+Problem:
+`source-scope.js`'s `activeRepoIsCore()` swallows all errors and returns `true` (open failure), while `task-source-registry.js`'s `runningRootForOwnerGuard()` throws `ConfigReadError`. This inconsistency means developers cannot predict what happens when config is missing or invalid. One degrades silently, the other fails loudly, making it difficult to reason about system behavior during configuration issues.
+
+Solution:
+Standardize the error handling contract between the two modules. Either both should throw with a consistent error type, or both should degrade gracefully with a warning. Document the contract explicitly in both files and add a shared utility function for config reading that enforces the agreed-upon behavior.
+
+Benefits:
+Developers can predict behavior when config is missing or invalid. Debugging configuration issues becomes more consistent and reliable. The system's failure modes are more transparent and easier to reason about.
+
+### AC-879 · ghost-debt.js signature-based deduplication is non-obvious and easy to misuse
+Strength: Strong
+Files: src/ghost-debt.js
+
+Problem:
+The `fileGhostDebt` function deduplicates by `buildSignature(category, reasonText)`, not by `task.id`. This means different tasks with the same failure class are deduplicated, with only the first task's ghost debt being filed. The behavior is documented but subtle, and developers might expect each task to be filed separately, leading to silent data loss.
+
+Solution:
+Add a clear warning in the JSDoc that the function deduplicates by failure signature, not by task. Consider adding a `force: true` option to bypass deduplication for specific tasks when needed. Document the deduplication behavior with examples to make it more obvious.
+
+Benefits:
+Developers understand the deduplication behavior upfront and can make informed decisions. They can bypass deduplication when needed for specific tasks. The risk of silent data loss is reduced.
+
+### AC-880 · task-source-registry.js recordOwnerMismatch has a complex error path that's hard to debug
+Strength: Worth exploring
+Files: src/task-source-registry.js
+
+Problem:
+The `recordOwnerMismatch` function swallows all errors and writes to stderr with the same message ("owner-mismatch event NOT recorded") for all failure modes. This makes it difficult to distinguish between different failure modes such as no pipeline directory, write failure, or logging failure. Developers debugging owner-mismatch issues need to parse stderr output to understand what went wrong.
+
+Solution:
+Add distinct error messages for each failure mode to help identify the root cause. Consider logging errors to a structured log file or adding error codes to make debugging easier. Document the different failure modes and their causes.
+
+Benefits:
+Developers can quickly identify the root cause of owner-mismatch recording failures. Debugging becomes faster and more efficient. The system's error reporting is more informative and actionable.
