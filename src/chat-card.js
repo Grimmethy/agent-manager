@@ -10,6 +10,7 @@
 const gpuGuard = require('./gpu-guard.js');
 const { getLanes } = require('./lanes.js');
 const { ollamaLockKey } = require('./lib/ollama-lock-key.js');
+const { brokerUrlFromEnv } = require('./lib/gpu-broker-url.js');
 
 // The only lane env keys a chat child may be given: the endpoint, the model and the per-card pins. Anything else in a lane's env stays out.
 const CARD_ENV_KEYS = ['OLLAMA_URL', 'LOCAL_MODEL', 'AGENT_MANAGER_LANE_NUM_CTX', 'AGENT_MANAGER_LANE_NUM_BATCH'];
@@ -68,7 +69,7 @@ function resolveChatCard(preferred, env = process.env, deps = {}) {
 // lane here all mean "no preference" -- the broker is a lazily started plugin and chat must never wait on it.
 const BROKER_TIMEOUT_MS = 2000;
 function brokerUrl(env = process.env) {
-  return (env.GPU_BROKER_URL || env.AGENT_MANAGER_GPU_BROKER_URL || 'http://localhost:7449').replace(/\/$/, '');
+  return brokerUrlFromEnv(env, env.AGENT_MANAGER_GPU_BROKER_URL || 'http://localhost:7449');
 }
 
 async function chatCardPreference(env = process.env, deps = {}) {

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import json
-import subprocess, drain_registry   # drain_registry: the detached plugin drains (python/dashboard/drain_registry.py); edits here stay line-neutral, the functions below are size-ratcheted
+import subprocess, drain_registry, stale_branch_lookup   # drain_registry: the detached plugin drains (python/dashboard/drain_registry.py); edits here stay line-neutral, the functions below are size-ratcheted
 
 # The app.py helpers these views call (ENV_FILE_PATH, _COMMIT_LOG_FIELD_SEP, _COMMIT_LOG_RECORD_SEP, _TASK_TRAILER_RE, _acquire_apply_lock, _archive_task_file, _find_task_log_anywhere, _find_task_record_anywhere, _invalidate_branch_cache, _pipeline_running, _pipeline_stoppable, _release_apply_lock, _run_git, _start_pipeline, _stop_pipeline, _summarize_task_record, _sync_live_checkout, get_active_repo_root, get_hub_data_provider, get_pipeline_dir, list_unmerged_branches, logger, queue_dir, read_env_file, read_json_safe) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -425,13 +425,15 @@ def api_git_unmerged_branches():
     with _branch_cache_lock:
         filled = _branch_cache["at"]
     pending = []
+    scan = None
     if request.args.get("projects") == "all":
         # Every registered project, active first, each row tagged with its `project`. The default (no param) stays the active project's bare list: the verdict/merge
         # tooling and the verify-unmerged-branches skill read it and act on the active repo only.
         import branch_projects
         from app import get_active_repo_root
         branches, pending = branch_projects.combined_branches(branches, get_active_repo_root())
-    resp = jsonify(branches)
+        scan = branch_projects.scan_status()
+    resp = jsonify({"branches": branches, "scan": scan} if scan is not None else branches)
     resp.headers["X-Branch-Cache-Age"] = str(max(0, int(time.time() - filled))) if filled else "0"
     resp.headers["X-Branch-Projects-Pending"] = ",".join(pending)
     resp.headers["X-Branch-Refreshing"] = "1" if branch_list_refreshing() else "0"
@@ -440,6 +442,29 @@ def api_git_unmerged_branches():
     resp.headers["Cache-Control"] = "no-cache"
     resp.set_etag(hashlib.sha256(resp.get_data() + b"\0" + resp.headers["X-Branch-Projects-Pending"].encode() + b"\0" + resp.headers["X-Branch-Refreshing"].encode()).hexdigest())
     return resp.make_conditional(request)
+
+
+@pipeline_1_more_bp.route("/api/git/unmerged-branches/scan-project", methods=["POST"])
+def api_git_scan_project():
+    """Scan one project immediately, ahead of the queue. Takes ?project=<label or repoRoot>.
+
+    Returns the cached entry for that project (branches + error) after the scan completes (blocking
+    up to BRANCH_SCAN_TIMEOUT_S). If the project is not registered, returns 404 with an error entry.
+    """
+    import branch_projects
+    project_param = request.args.get("project") or (request.get_json(silent=True) or {}).get("project")
+    if not project_param:
+        return jsonify({"label": "", "error": "missing ?project=<label or repoRoot>"}), 400
+    entry, err = branch_projects.scan_one_now(project_param)
+    if entry is None:
+        return jsonify({"label": project_param, "error": err}), 404
+    if err:
+        return jsonify({"label": entry.get("label") or project_param, "error": err}), 200
+    return jsonify({
+        "label": entry.get("label") or project_param,
+        "branches": entry.get("branches") or [],
+        "at": entry.get("at"),
+    }), 200
 
 
 @pipeline_1_more_bp.route("/api/git/stale-branch-candidates")
@@ -760,9 +785,12 @@ def _apply_post_merge_side_effects(context):
     if scope:
         import branch_projects
         branch_projects.after_action(scope)
-        # Only the dashboard's OWN repo is fast-forwarded (and may restart the dashboard); another project's checkout is left exactly as it is.
+        # The dashboard's OWN repo keeps its own path below (it may restart the dashboard). Another project's checkout is fast-forwarded too, when that is safe
+        # (project_checkout_sync: on its main branch, nothing modified, nothing local-only), so merged plugin and worker code is the code that runs.
         if os.path.realpath(str(scope["repoPath"])) != os.path.realpath(str(PACKAGE_ROOT)):
-            return {"skipped": "not the dashboard's own repo"}
+            import project_checkout_sync
+            from app import _run_git
+            return project_checkout_sync.sync_project_checkout(scope["repoPath"], context["main_branch"], _run_git)
         return _sync_live_checkout(context["main_branch"])
     _invalidate_branch_cache(drop_branch=(context.get("match") or {}).get("branch"))
     return _sync_live_checkout(context["main_branch"])
@@ -1052,7 +1080,7 @@ def api_git_discard_branch(branch):
     # Same "only act on what we ourselves already offered" gate api_git_merge_branch/
     # api_task_archive/api_task_requeue all already use (another project: ITS list, recomputed now).
     branches = branch_projects.refresh_branches(scope) if scope else list_unmerged_branches(force=True)
-    match = next((b for b in branches if b["branch"] == branch), None)
+    match = next((b for b in branches if b["branch"] == branch), None) or stale_branch_lookup.find_hidden_stale_branch(branch, repo_root)
     if not match:
         abort(404, description=f"'{branch}' is not a currently-listed, pushed-but-unmerged agent/* branch")
 

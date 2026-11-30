@@ -13,6 +13,54 @@ const { TRIAGE_BRANCH, ungatedMainPushAllowed } = require('./main-push-policy.js
 const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./apply-core.js');
 const { checkRemoteExists } = require('./git-remote-check.js');
 
+// Single source of truth for the direct-to-main eligibility check. Both the batch loop and
+// mainPartition() route through here so the lookup and predicate cannot drift apart.
+function isDirectToMainEligible(task) {
+  const reg = getRegisteredSource(resolveSourceName(task));
+  return { eligible: !!(reg && reg.directToMain === true) };
+}
+
+// Wrapper around closeOriginatingBrainDumpEntry that normalizes the reason string to a
+// consistent format (ensuring it ends with ' -- Task: X') and centralizes the call.
+// AC-808.
+function recordApplyOutcome(task, brainDumpPath, reason) {
+  // Normalize: ensure reason ends with ' -- Task: X' if not already present
+  const normalizedReason = reason.endsWith(` -- Task: ${task.id}`)
+    ? reason
+    : `${reason} -- Task: ${task.id}`;
+  closeOriginatingBrainDumpEntry(task, brainDumpPath, normalizedReason);
+}
+
+// Handle artifact state outcomes (stale, skipped, needsConfirmation) and return whether
+// the artifact was handled (true) or should proceed to staging (false). Extracted from
+// applyDirectToMainBatchOnBranch to decouple error-handling logic from the main loop.
+// AC-807.
+function handleArtifactOutcome(task, artifact, results, brainDumpPath) {
+  // HUB0092 · 2/3: a source.apply that saw its source move past the approved draft
+  // (apply-group-a.js's stale guard: {skipped:true, stale:true, success:false}) used
+  // to be swallowed by the `artifact.skipped` branch below and recorded as
+  // succeeded:true -- the task landed in done/ as if the CURRENT file state had been
+  // reviewed and shipped, when in fact nothing was applied. (Sibling 1/3's guard in
+  // recordApplyOutcome was abandoned, so this inline check is the last gate before
+  // the success branch.) Route every stale artifact to the non-success shape the
+  // single-task path already uses for stale results (apply-group-a.js:51):
+  // succeeded:false, so recordApplyOutcome files it apply-failed, not applied.
+  if (artifact && artifact.stale === true) {
+    results[task.id] = { succeeded: false, stale: true, reason: artifact.reason || 'stale apply result -- source changed after approval, nothing applied' };
+    return true;
+  }
+  if (artifact && artifact.skipped) {
+    results[task.id] = { succeeded: true, doneMarker: artifact.reason };
+    recordApplyOutcome(task, brainDumpPath, artifact.reason);
+    return true;
+  }
+  if (artifact && artifact.needsConfirmation) {
+    results[task.id] = artifact; // -> awaiting-confirm/, nothing staged for this one
+    return true;
+  }
+  return false;
+}
+
 // The shared checkout must never be left on the triage branch. That branch is based on whatever main was when it was first created and is only brought up to date by merging main in on the next apply tick (never rebased: a rewritten branch was never pushed and looped, see git-runner.js prepareStackedBranch), so a
 // checkout parked on it (2026-09-20, PF: 4 h, 40 commits behind main) makes every read of "the repo" (plan grounding, review's live content, the staleness
 // sweep) see ancient code: false "file absent" flags, stale rejections. Only the single fully-successful path used to return to main; a batch that staged
@@ -33,8 +81,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   const results = {};
   const eligible = [];
   for (const task of tasks) {
-    const reg = getRegisteredSource(resolveSourceName(task));
-    if (reg && reg.directToMain === true) {
+    if (isDirectToMainEligible(task).eligible) {
       eligible.push(task);
     } else {
       results[task.id] = { succeeded: false, reason: 'source is not directToMain -- must be applied individually, not in the triage batch' };
@@ -72,26 +119,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   for (const task of eligible) {
     try {
       const artifact = writeArtifact(task, repoRoot, pipelineDir);
-      // HUB0092 · 2/3: a source.apply that saw its source move past the approved draft
-      // (apply-group-a.js's stale guard: {skipped:true, stale:true, success:false}) used
-      // to be swallowed by the `artifact.skipped` branch below and recorded as
-      // succeeded:true -- the task landed in done/ as if the CURRENT file state had been
-      // reviewed and shipped, when in fact nothing was applied. (Sibling 1/3's guard in
-      // recordApplyOutcome was abandoned, so this inline check is the last gate before
-      // the success branch.) Route every stale artifact to the non-success shape the
-      // single-task path already uses for stale results (apply-group-a.js:51):
-      // succeeded:false, so recordApplyOutcome files it apply-failed, not applied.
-      if (artifact && artifact.stale === true) {
-        results[task.id] = { succeeded: false, stale: true, reason: artifact.reason || 'stale apply result -- source changed after approval, nothing applied' };
-        continue;
-      }
-      if (artifact && artifact.skipped) {
-        results[task.id] = { succeeded: true, doneMarker: artifact.reason };
-        closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
-        continue;
-      }
-      if (artifact && artifact.needsConfirmation) {
-        results[task.id] = artifact; // -> awaiting-confirm/, nothing staged for this one
+      if (handleArtifactOutcome(task, artifact, results, brainDumpPath)) {
         continue;
       }
       const files = artifact.files || [artifact.file];
@@ -151,7 +179,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
         succeeded: true,
         doneMarker: `applied to local main (no remote) in ${projectName} -- origin not configured`,
       };
-      closeOriginatingBrainDumpEntry(s.task, brainDumpPath, `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
+      recordApplyOutcome(s.task, brainDumpPath, `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
     }
     return { results, committed: true, pushed: false, branch: gitRunner.mainBranch, localOnly: true };
   }
@@ -183,7 +211,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
     // "triage batch") or unmerged work would be reported as already shipped (applied-direct).
     for (const s of staged) {
       results[s.task.id] = { succeeded: true, doneMarker: `queued on ${TRIAGE_BRANCH} (${staged.length} update(s)) -- awaiting a human merge; nothing pushed to ${gitRunner.mainBranch}` };
-      closeOriginatingBrainDumpEntry(s.task, brainDumpPath, `Queued on ${TRIAGE_BRANCH}, awaiting merge -- Task: ${s.task.id}`);
+      recordApplyOutcome(s.task, brainDumpPath, `Queued on ${TRIAGE_BRANCH}, awaiting merge -- Task: ${s.task.id}`);
     }
     return { results, committed: true, pushed: true, branch: TRIAGE_BRANCH };
   }
@@ -202,7 +230,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
 
   for (const s of staged) {
     results[s.task.id] = { succeeded: true, doneMarker: `committed to ${gitRunner.mainBranch} in a ${staged.length}-task triage batch` };
-    closeOriginatingBrainDumpEntry(s.task, brainDumpPath, `Applied in a triage batch -- Task: ${s.task.id}`);
+    recordApplyOutcome(s.task, brainDumpPath, `Applied in a triage batch -- Task: ${s.task.id}`);
   }
   return { results, committed: true, pushed: true, branch: gitRunner.mainBranch };
 }
@@ -213,8 +241,7 @@ function mainPartition() {
   for (const p of process.argv.slice(3)) {
     try {
       const t = JSON.parse(fs.readFileSync(p, 'utf8'));
-      const reg = getRegisteredSource(resolveSourceName(t));
-      if (reg && reg.directToMain === true) direct.push(p); else other.push(p);
+      if (isDirectToMainEligible(t).eligible) direct.push(p); else other.push(p);
     } catch (err) {
       process.stderr.write(`mainPartition: "${p}" defaulting to other: ${err.message}\n`);
       other.push(p);

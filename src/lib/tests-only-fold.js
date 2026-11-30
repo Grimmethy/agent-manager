@@ -1,0 +1,79 @@
+'use strict';
+// A planned piece that only writes tests is folded into the piece whose code it tests, when a hub's pieces are created (src/apply-adhoc-diff.js queueSubTasks). Pure, no I/O.
+//
+// Why (feature 'feature work is lost when hubs are retired', item 6a; owner 2026-11-25: every piece carries its own tests): a tests-only piece is the most common stalled first
+// piece (36 percent of stalled first pieces on 2026-11-25). Planned BEFORE its code it cannot pass, because the code does not exist yet; the piece asks a question or blocks, the
+// hub worker retires the hub and the feature is lost (2026-11-29: three hubs in one day, one of them a five-line fix). Planned AFTER its code it lets the code piece land
+// untested. Folding fixes every planner at once, at the one place all of them go through, without asking a model to plan again.
+//
+//   isTestFile(path)              -> the path is a test file (or a fixture folder of tests)
+//   isTestsOnlyProposal(sub)      -> the piece writes tests and nothing else
+//   planTestsOnlyFolds(subs, skip) -> Map(index of a tests-only piece -> index of the piece it is folded into)
+//   foldedText(target rawText, [folded subs]) -> the target's text with each folded piece's tests appended
+
+const TEST_FILE_RE = /(?:\.(?:test|spec)\.[cm]?[jt]sx?$|\.test\.sh$|(?:^|\/)test_[^/]+\.py$|_test\.py$|(?:^|\/)(?:tests?|__tests__|fixtures)\/)/i;
+const isTestFile = (p) => typeof p === 'string' && TEST_FILE_RE.test(p.trim());
+
+// With no declared files the title decides, strictly: a writing verb, then (within a few plain words, none of them 'and', 'with' or 'plus', which announce code as well) the
+// word test or tests as the thing written: followed by for/of/to/in/covering/around, or ending the title. So 'tests-only ...' and 'test fixtures ...' do not count.
+const TITLE_VERB = '(?:add|write|create|update|extend|expand|fix)';
+const PLAIN_WORD = '(?!(?:and|with|plus)\\b)[\\w./\'`-]+';
+const TITLE_RE = new RegExp(`^\\s*${TITLE_VERB}\\s+(?:${PLAIN_WORD}\\s+){0,6}?tests?(?:\\s+(?:for|of|to|in|covering|around)\\b.*|\\s*)$`, 'i');
+
+function isTestsOnlyProposal(sub) {
+  if (!sub || typeof sub !== 'object') return false;
+  const files = Array.isArray(sub.files) ? sub.files.filter((f) => typeof f === 'string' && f.trim()) : [];
+  if (files.length) return files.every(isTestFile);   // declared files are the piece's scope: they decide alone
+  if (sub.kind === 'tests') return true;
+  if (sub.kind) return false;
+  return TITLE_RE.test(String(sub.title || ''));
+}
+
+// Each tests-only piece goes to: the piece its `after` names, when that is a real code piece; else the nearest code piece BEFORE it; else (a tests piece planned first) the
+// nearest code piece AFTER it. `skip(sub)` names pieces that are not code pieces for another reason (verification-only ones). A hub with no code piece at all folds nothing.
+function planTestsOnlyFolds(subs, skip = () => false) {
+  const list = Array.isArray(subs) ? subs : [];
+  const testsOnly = list.map((s) => isTestsOnlyProposal(s));
+  const isTarget = (j) => j >= 0 && j < list.length && !testsOnly[j] && !skip(list[j]);
+  const folds = new Map();
+  list.forEach((sub, i) => {
+    if (!testsOnly[i]) return;
+    let target = Number.isInteger(sub.after) && sub.after !== i && isTarget(sub.after) ? sub.after : null;
+    for (let j = i - 1; target === null && j >= 0; j--) if (isTarget(j)) target = j;
+    for (let j = i + 1; target === null && j < list.length; j++) if (isTarget(j)) target = j;
+    if (target !== null) folds.set(i, target);
+  });
+  return folds;
+}
+
+function foldedText(rawText, folded) {
+  let out = String(rawText || '');
+  for (const f of folded || []) {
+    out += `\n\nTESTS FOR THIS PIECE (planned as a separate tests-only piece, "${String(f.title || '').trim()}", and folded in here: write these tests in THIS piece, with the code they test):\n${String(f.rawText || '').trim()}`;
+  }
+  return out;
+}
+
+// The wiring queueSubTasks needs, kept here so that function stays short. Adds each tests-only fold to `foldTargets` (index -> surviving index), then re-points any OTHER fold
+// (a verification-only proposal) that aimed at a piece which is now folded to that piece's own target; one that would end up aimed at itself is dropped. The targets of tests
+// folds are code pieces, which never fold, so no chain or cycle can form. Returns { testsFolds, into }: `into` maps a surviving index to the tests-only proposals folded into it.
+function mergeTestsOnlyFolds(subs, foldTargets, skip) {
+  const testsFolds = planTestsOnlyFolds(subs, skip);
+  const into = new Map();
+  testsFolds.forEach((target, i) => { foldTargets.set(i, target); into.set(target, [...(into.get(target) || []), subs[i]]); });
+  foldTargets.forEach((target, i) => {
+    if (testsFolds.has(i)) return;
+    let t = target;
+    while (foldTargets.has(t) && t !== i) t = foldTargets.get(t);
+    if (t === i) foldTargets.delete(i); else foldTargets.set(i, t);
+  });
+  return { testsFolds, into };
+}
+
+// A piece's declared files plus those of the tests pieces folded into it. A piece with no declared files of its own stays without any (undefined), as before.
+function filesWithFolded(sub, folded) {
+  const extra = (folded || []).flatMap((f) => (Array.isArray(f.files) ? f.files : []));
+  return extra.length && sub && Array.isArray(sub.files) ? [...sub.files, ...extra] : (sub && sub.files);
+}
+
+module.exports = { isTestFile, isTestsOnlyProposal, planTestsOnlyFolds, foldedText, mergeTestsOnlyFolds, filesWithFolded };

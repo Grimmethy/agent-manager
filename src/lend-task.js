@@ -13,12 +13,24 @@
 
 const fs = require('fs');
 const path = require('path');
-const { lendLease, cancelLease, expireLeases } = require('./lease-ledger.js');
+const { lendLease, cancelLease, expireLeases, listLeases } = require('./lease-ledger.js');
+const { appendHistoryEvent } = require('./task-history.js');
 const { httpPost } = require('./review-package.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const POST_TIMEOUT_MS = 15000;
 const QUEUES = ['pending', 'adhoc'];
+
+// Strip the plan-limit deferUntil field from a task copy. The node is a different
+// account, so a lent copy must never carry a plan-limit deferral set by this
+// machine's worker. The canonical home of this helper is src/draft-quota.js
+// (stripPlanLimitDeferral); it is defined locally here because that dependency
+// (HUB0803-0/1) has not landed yet. Once it does, replace this with an import.
+function stripPlanLimitDeferral(task) {
+  if (!task || typeof task !== 'object') return task;
+  const { deferUntil: _skip, ...rest } = task;
+  return rest;
+}
 
 // The queue file of a task on this machine, or null.
 function findRecordFile(pipelineDir, taskId) {
@@ -50,7 +62,8 @@ async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = ht
   if (!lease) return { ok: false, reason: `task ${taskId} already has a live lease` };
   let status = 0;
   try {
-    const res = await post(url, { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, JSON.stringify({ task: record, lease: { taskId, nodeId, expiresAt: lease.expiresAt } }), POST_TIMEOUT_MS);
+    const lentTask = stripPlanLimitDeferral(record);
+    const res = await post(url, { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, JSON.stringify({ task: lentTask, lease: { taskId, nodeId, expiresAt: lease.expiresAt } }), POST_TIMEOUT_MS);
     status = Number(res && res.status) || 0;
   } catch (e) {
     status = 0;
@@ -65,18 +78,78 @@ async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = ht
   return { ok: true, reason: '', lease };
 }
 
-// Expires due leases and takes the tasks back. Returns the expired leases.
-function reclaimExpired({ pipelineDir, now = Date.now(), env = process.env } = {}) {
-  const expired = expireLeases({ now, env });
-  for (const lease of expired) {
-    const file = findRecordFile(pipelineDir, lease.taskId);
+// Drops `leasedTo` from the record of taskId in every pipeline dir, but only where it still names nodeId. Returns the files changed.
+function clearLeasedToInDirs(pipelineDirs, taskId, nodeId, note) {
+  const changed = [];
+  for (const dir of pipelineDirs) {
+    const file = findRecordFile(dir, taskId);
     const record = file ? readJson(file) : null;
-    if (record && record.leasedTo === lease.nodeId) {
+    if (record && record.leasedTo === nodeId) {
       delete record.leasedTo;
+      if (note) appendHistoryEvent(record, note.stage, note.detail);
       writeJsonAtomicSync(file, record);
+      changed.push(file);
     }
   }
+  return changed;
+}
+
+// Expires due leases and takes the tasks back. pipelineDirs (an array) takes the record back in EVERY dir: expireLeases hands each expired
+// lease out once, so a caller that loops over dirs and calls this per dir only ever cleared the first dir (wok kept leasedTo on the others,
+// 2026-11-18). A single pipelineDir still works. Returns the expired leases.
+function reclaimExpired({ pipelineDir, pipelineDirs, now = Date.now(), env = process.env } = {}) {
+  const dirs = Array.isArray(pipelineDirs) && pipelineDirs.length ? pipelineDirs : [pipelineDir];
+  const expired = expireLeases({ now, env });
+  for (const lease of expired) clearLeasedToInDirs(dirs.filter(Boolean), lease.taskId, lease.nodeId);
   return expired;
+}
+
+// The node reported the task blocked (its record sits in the node's queue/blocked or queue/needs-clarification): take the task back and
+// leave a trace on wok's record, history 'node-blocked <nodeId>' with the node's reason. Returns the files changed.
+function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '' } = {}) {
+  const detail = reason ? `${nodeId}: ${reason}` : String(nodeId);
+  return clearLeasedToInDirs((pipelineDirs || []).filter(Boolean), taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail });
+}
+
+// Heals a record that still names a node while the ledger row for it is no longer 'lent' (expired or returned): clears leasedTo. Runs from
+// the claim path, no timer. Walks both ledger rows and queue records so orphaned record references (where leasedTo has no corresponding ledger row)
+// are also cleared with a 'lease-healed-no-row' history event. Returns the task ids healed.
+function releaseStaleLeasedTo({ pipelineDirs = [], env = process.env } = {}) {
+  const healed = new Map();
+  const dirs = pipelineDirs.filter(Boolean);
+
+  // Walk ledger rows: clear leasedTo where the row is no longer 'lent'.
+  for (const row of listLeases(env)) {
+    if (!row || row.state === 'lent' || !row.taskId || !row.nodeId) continue;
+    const changed = clearLeasedToInDirs(dirs, row.taskId, row.nodeId);
+    if (changed.length) {
+      if (!healed.has(row.taskId)) healed.set(row.taskId, { nodeId: row.nodeId, source: 'ledger' });
+    }
+  }
+
+  // Walk queue records: clear leasedTo where there is no ledger row at all for it.
+  const rows = listLeases(env);
+  const taskIdsWithRows = new Set(rows.map((r) => r.taskId));
+  for (const dir of dirs) {
+    for (const q of QUEUES) {
+      const queueDir = path.join(dir, 'queue', q);
+      let files;
+      try { files = fs.readdirSync(queueDir).filter((f) => f.endsWith('.json')); } catch (e) { continue; }
+      for (const file of files) {
+        const taskId = file.replace(/\.json$/, '');
+        const record = readJson(path.join(queueDir, file));
+        if (!record || typeof record !== 'object' || !record.leasedTo) continue;
+        if (taskIdsWithRows.has(taskId)) continue;
+        const nodeId = record.leasedTo;
+        delete record.leasedTo;
+        appendHistoryEvent(record, 'lease-healed-no-row', JSON.stringify({ type: 'lease-healed-no-row', node: nodeId, recordId: taskId }));
+        writeJsonAtomicSync(path.join(queueDir, file), record);
+        if (!healed.has(taskId)) healed.set(taskId, { nodeId, source: 'record' });
+      }
+    }
+  }
+
+  return Array.from(healed.keys());
 }
 
 function flag(argv, name) {
@@ -105,4 +178,4 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { lendTask, reclaimExpired, findRecordFile, main, POST_TIMEOUT_MS };
+module.exports = { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedTo, clearLeasedToInDirs, findRecordFile, main, POST_TIMEOUT_MS };

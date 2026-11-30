@@ -20,6 +20,7 @@ const { signatureForClarificationTask } = require('./pipeline-forensics.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { classifyRequeue, recordSuppression } = require('./requeue-attribution.js');
 const { hasZeroHitHarnessSearch } = require('./blocked-task-classifiers.js');
+const { isDesignDecisionReason } = require('./nc-reasons.js');
 
 const ZERO_HIT_REQUEUE_CAP = 1;
 
@@ -62,7 +63,7 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
       if (data.reviewInconclusive) continue;
 
       // reason:'design-decision' is a genuine human question unless it came from retry exhaustion.
-      const isDesignDecision = data.needsClarification && data.needsClarification.reason === 'design-decision';
+      const isDesignDecision = data.needsClarification && isDesignDecisionReason(data.needsClarification.reason);
       const fromRetryExhaustion = Array.isArray(data.history)
         && data.history.some((h) => (h.stage || h.status) === 'exhausted');
       if (isDesignDecision && !fromRetryExhaustion) continue;
@@ -81,9 +82,6 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
   const requeue = (c) => {
     const { dir, name, filePath, data, already } = c;
     const destPath = path.join(pendingDir, name);
-    // Re-checked here because an earlier requeue in this same call may have just written it.
-    if (fs.existsSync(destPath)) return false;
-
     data.retryPromptContext = {
       blockedReason: data.blockedReason || null,
       mostRecentRejection: (Array.isArray(data.priorRejectionFeedback) && data.priorRejectionFeedback.length) ? data.priorRejectionFeedback[data.priorRejectionFeedback.length - 1] : null,
@@ -108,10 +106,26 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
     appendHistoryEvent(fresh, 'retry-context-stamped', data.retryPromptContext.mostRecentRejection || 'no prior rejections');
 
     classifyRequeue(data, { reasonHint: signature, requeueWriter: 'blocked-drain', repoRoot: pipelineDir })
-      .catch(() => { /* non-fatal, see requeue-attribution.js's own header */ });
+      .catch((err) => {
+        // non-fatal: task is still requeued even if attribution fails
+        console.error(`[blocked-drain] requeue attribution failed for task ${data?.id ?? 'unknown'}: ${err.message}`, {
+          taskId: data?.id ?? 'unknown',
+          errorType: err.name,
+          stack: err.stack,
+          timestamp: new Date().toISOString(),
+        });
+      });
 
     fs.mkdirSync(pendingDir, { recursive: true });
-    fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2));
+    try {
+      fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2), { flag: 'wx' });
+    } catch (err) {
+      if (err.code === 'EEXIST') {
+        // File already exists -- another requeue in this call just wrote it.
+        return false;
+      }
+      throw err;
+    }
     fs.unlinkSync(filePath);
     requeuedIds.push(data.id);
     return true;

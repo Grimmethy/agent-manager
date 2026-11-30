@@ -17,6 +17,9 @@
 // and filed for this repo or unscoped). Other tasks there are recorded in skipped as 'not-eligible-for-node'.
 // Pipeline dirs not listed in AGENT_MANAGER_NODE_FILTERED_DIRS are unfiltered, exactly as before.
 // AGENT_MANAGER_NODE_SKIP_PREMIUM (true, 1 or on, trimmed and case-insensitive; default off) refuses tasks with premiumPriority true in every pipeline dir, filtered or not.
+// `held` (array of task ids, default []) is a client-provided set of task ids this node already holds elsewhere. Tasks whose id is in `held` are skipped before
+// lendLease and recorded in skipped as {taskId, reason: 'node-holds-it'}; the counter is `heldSkips` in the return object. The 500-id cap on the request body
+// (src/node-pull.js) is enforced upstream; claimNext trusts the payload. Held ids are NOT filtered by node eligibility or by the protected queue/node dirs.
 
 const fs = require('fs');
 const path = require('path');
@@ -75,6 +78,14 @@ function skipPremiumFrom(env = process.env) {
   return ['true', '1', 'on'].includes(String(env.AGENT_MANAGER_NODE_SKIP_PREMIUM || '').trim().toLowerCase());
 }
 
+// How many times a node reported this task blocked (history stage 'node-blocked <nodeId>', written by lend-task applyNodeBlock). A node that
+// blocked it MAX_NODE_BLOCKS times is not offered the task again, so a task a node cannot do does not bounce between wok and that node.
+const MAX_NODE_BLOCKS = 2;
+function nodeBlockedCount(task, nodeId) {
+  if (!task || !Array.isArray(task.history) || !nodeId) return 0;
+  return task.history.filter((h) => h && h.stage === `node-blocked ${nodeId}`).length;
+}
+
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
 }
@@ -113,7 +124,7 @@ function mergeCandidateLists(lists) {
   return out;
 }
 
-function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, skipped = [] } = {}) {
+function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [] } = {}) {
   if (!claimant) return null;
   // Same owner id claimableOnNode uses: AGENT_MANAGER_NODE_ID, or 'wok' when unset.
   const ownerId = workerNode(env.AGENT_MANAGER_NODE_ID);
@@ -175,6 +186,10 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         }
         seen.add(taskId);
         if (leasedIds.has(taskId)) continue; // leased (unexpired)
+        if (nodeBlockedCount(task, claimant) >= MAX_NODE_BLOCKS) {
+          skipped.push({ taskId, reason: 'node-blocked-twice' }); // this node reported it blocked twice: another node (or wok) should try
+          continue;
+        }
         if (task.pinnedWorker && task.pinnedWorker !== claimant) continue; // pinned to another worker
         if (Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) continue;
         if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) continue;
@@ -190,9 +205,27 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   const merged = mergeCandidateLists(lists);
   const candidates = [...merged.filter((c) => c.sticky), ...merged.filter((c) => !c.sticky)];
 
+  const remoteCache = new Map(); // one git call per pipeline dir per claim
+  const remoteFor = (dir) => {
+    if (!remoteCache.has(dir)) remoteCache.set(dir, readRemote(dir));
+    return remoteCache.get(dir);
+  };
+
+  let heldSkips = 0;
   for (const c of candidates) {
     if (isHubBlocked(c.task, claimant, now, { leases: listLeases(env), readRecord, env })) {
       skipped.push({ taskId: c.taskId, reason: 'hub-blocked' });
+      continue;
+    }
+    // requireRemote (the registry's /claim sets it): a node cannot clone a repo that has no origin URL, so such a task is skipped
+    // BEFORE any lease is taken. Otherwise the claim would lease it, node-pull would refuse it, and the 1 h lease would be wasted.
+    if (requireRemote && !remoteFor(c.pipelineDir)) {
+      skipped.push({ taskId: c.taskId, reason: 'no-remote' });
+      continue;
+    }
+    if (held.includes(c.taskId)) {
+      skipped.push({ taskId: c.taskId, reason: 'node-holds-it' });
+      heldSkips++;
       continue;
     }
     const lease = lendLease(c.taskId, claimant, { ttlMs: 3600000, now, env });
@@ -215,13 +248,13 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       skipped.push({ taskId: c.taskId, reason: 'stamp-failed' });
       continue;
     }
-    const remoteUrl = readRemote(c.pipelineDir);
+    const remoteUrl = remoteFor(c.pipelineDir);
     // Handed-out copy only (the wok file above keeps dependsOn). The deps were verified satisfied on wok by the filter
     // above, so their ids are passed as dependsOnResolved, stamped with the same 'now' claimNext already uses.
     const { dependsOn, ...rest } = record;
     const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
     const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
-    return { task: lent, lease, repo: { root: c.pipelineDir, remoteUrl }, skipped };
+    return { task: lent, lease, repo: { root: c.pipelineDir, remoteUrl }, skipped, heldSkips };
   }
   return null;
 }

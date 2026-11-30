@@ -17,6 +17,13 @@ import time
 
 _lock = threading.Lock()
 _state = {"cache": {}, "thread": None}  # cache: real repo root -> {"at": epoch, "branches": [...], "error": str|None}
+_queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
+_current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
+
+# Per-project scan timeout: a single project's git fetch + per-branch work must finish within this window
+# or the project is marked errored and the queue keeps moving. Default 30 s (enough for a healthy repo on
+# a slow disk, short enough to not stall the whole tab). Env override for CI / test environments.
+BRANCH_SCAN_TIMEOUT_S = int(os.environ.get("BRANCH_SCAN_TIMEOUT_S", "30"))
 
 
 def _ttl_seconds():
@@ -77,42 +84,150 @@ def expire(project_root):
             entry["at"] = 0.0
 
 
-def _refresh_stale(projects):
-    """Background thread body: recompute each stale project in turn. A failure stamps the entry anyway (keeping any previous list) so a broken repo is retried at the
-    next TTL, not on every request."""
+def _enqueue_locked(projects, front_root=None):
+    """Append each project not already queued or being scanned; move front_root to the front if it is queued. Caller holds _lock."""
+    for p in projects:
+        if p["repoRoot"] == _current["root"] or any(q["repoRoot"] == p["repoRoot"] for q in _queue):
+            continue
+        _queue.append(p)
+    if front_root:
+        for i, q in enumerate(_queue):
+            if q["repoRoot"] == front_root:
+                _queue.insert(0, _queue.pop(i))
+                break
+
+
+def _ensure_thread_locked():
+    """Start the one drain thread if none is running and there is work. Caller holds _lock."""
+    if _state["thread"] is None and _queue:
+        t = threading.Thread(target=_refresh_stale, name="branch-projects-refresh", daemon=True)
+        _state["thread"] = t
+        t.start()
+
+
+def _pop_next():
+    """Under one lock hold: the next queued project (now marked as the one being scanned), or None after clearing the thread slot when the queue is empty."""
+    with _lock:
+        if not _queue:
+            _state["thread"] = None
+            _current["root"] = None
+            return None
+        p = _queue.pop(0)
+        _current["root"] = p["repoRoot"]
+        return p
+
+
+def _scan_bounded(repo_root, pipeline_dir):
+    """Run one project's scan with a timeout. Returns (branches, error) tuple.
+
+    On timeout or exception, returns ([], error_string) so the queue keeps moving. The
+    background thread for a timed-out scan is daemon and will be reaped by the interpreter;
+    we do not wait for it. This is intentional: a stuck git fetch must not block the whole
+    tab. The project will be retried at the next TTL."""
     import app
+    result = {"branches": None, "error": None}
+
+    def _target():
+        try:
+            branches = app._list_unmerged_branches_uncached(
+                force_fetch=True, repo_root=repo_root, pipeline_dir=pipeline_dir
+            )
+            result["branches"] = branches
+            result["error"] = None
+        except Exception as e:  # noqa: BLE001
+            result["branches"] = []
+            result["error"] = f"{type(e).__name__}: {e}"
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(timeout=BRANCH_SCAN_TIMEOUT_S)
+    if t.is_alive():
+        return [], f"Scan timed out after {BRANCH_SCAN_TIMEOUT_S}s"
+    return result["branches"], result["error"]
+
+
+def _refresh_stale(projects=None):
+    """Background thread body: drain the queue, recomputing one project at a time until it is empty. Optional `projects` are enqueued first. The thread slot is cleared in the
+    same lock hold that finds the queue empty, so a request that enqueues meanwhile either lands in this drain or starts a new thread. A failure stamps the entry anyway
+    (keeping any previous list) so a broken repo is retried at the next TTL, not on every request."""
+    import event_stream
+    me = threading.current_thread()
+    if projects:
+        with _lock:
+            _enqueue_locked(projects)
     try:
-        for p in projects:
-            err = None
-            try:
-                branches = app._list_unmerged_branches_uncached(force_fetch=True, repo_root=p["repoRoot"], pipeline_dir=p["pipelineDir"])
-            except Exception as e:  # noqa: BLE001 -- one broken repo must not stop the others
-                err = f"{type(e).__name__}: {e}"
+        for p in iter(_pop_next, None):
+            started_at = time.time()
+            branches, err = _scan_bounded(p["repoRoot"], p["pipelineDir"])
+            if err:
                 print(f"[branches] project {p['label']} failed (non-fatal): {err}", file=sys.stderr)
-                with _lock:
-                    branches = list((_state["cache"].get(p["repoRoot"]) or {}).get("branches") or [])
-            import event_stream
             with _lock:
                 previous = _state["cache"].get(p["repoRoot"]) or {}
-                _state["cache"][p["repoRoot"]] = {"at": time.time(), "branches": branches, "error": err}
+                _state["cache"][p["repoRoot"]] = {
+                    "at": time.time(),
+                    "branches": branches,
+                    "error": err,
+                    "startedAt": started_at,
+                    "finishedAt": time.time(),
+                }
+                _current["root"] = None
             if event_stream.digest(branches) != event_stream.digest(previous.get("branches")):
                 event_stream.announce("branch-list-changed", project=p["repoRoot"])
     finally:
         with _lock:
-            _state["thread"] = None
+            if _state["thread"] is me:
+                _state["thread"] = None
+            _current["root"] = None
 
 
-def other_project_branches(active_root):
-    """({project tag -> branches}, pending labels). Never blocks on git: returns the cache and starts the refresh thread for anything stale."""
+def request_refresh(project_root):
+    """Queue one project at the FRONT of the scan, regardless of its TTL (an event-driven ask, not a schedule). A project already being scanned is left alone."""
+    real = os.path.realpath(project_root or "")
+    project = next((p for p in registered_projects(None) if p["repoRoot"] == real), None)
+    if project is None:
+        return
+    with _lock:
+        if real == _current["root"]:
+            return
+        _queue[:] = [q for q in _queue if q["repoRoot"] != real]
+        _queue.insert(0, project)
+        _ensure_thread_locked()
+
+
+def project_scan_states(active_root):
+    """[{label, repoRoot, state}] for every other registered project; state is one of scanning, queued, failed, ready, pending."""
+    others = [p for p in registered_projects(active_root) if not p["active"]]
+    with _lock:
+        current = _current["root"]
+        queued = {q["repoRoot"] for q in _queue}
+        cache = dict(_state["cache"])
+    out = []
+    for p in others:
+        root = p["repoRoot"]
+        entry = cache.get(root)
+        if root == current:
+            state = "scanning"
+        elif root in queued:
+            state = "queued"
+        elif entry is not None and entry.get("error"):
+            state = "failed"
+        elif entry is not None:
+            state = "ready"
+        else:
+            state = "pending"
+        out.append({"label": p["label"], "repoRoot": root, "state": state})
+    return out
+
+
+def other_project_branches(active_root, prefer_root=None):
+    """({project tag -> branches}, pending labels). Never blocks on git: returns the cache and queues anything stale for the refresh thread. prefer_root, if stale, goes to the front."""
     others = [p for p in registered_projects(active_root) if not p["active"]]
     ttl, now = _ttl_seconds(), time.time()
     with _lock:
         cache = dict(_state["cache"])
         stale = [p for p in others if now - (cache.get(p["repoRoot"]) or {}).get("at", 0.0) >= ttl]
-        if stale and _state["thread"] is None:
-            t = threading.Thread(target=_refresh_stale, args=(stale,), name="branch-projects-refresh", daemon=True)
-            _state["thread"] = t
-            t.start()
+        _enqueue_locked(stale, prefer_root)
+        _ensure_thread_locked()
     result, pending = [], []
     for p in others:
         entry = cache.get(p["repoRoot"])
@@ -134,6 +249,70 @@ def failed_project_labels() -> list[str]:
     return sorted(labels.get(root, root) for root in failed)
 
 
+def scan_status():
+    """Current scan progress: pending list (queued but not yet started) and errors list (timed out or failed).
+
+    Used by the `scan` field in the route response so the UI can show what is still loading and what went wrong.
+    Projects currently being scanned (the one the background thread is working on) are omitted from both lists
+    -- they are in flight, not pending or errored.
+    """
+    with _lock:
+        current = _current["root"]
+        queued = [q for q in _queue if q["repoRoot"] != current]
+        cache = dict(_state["cache"])
+    pending = [
+        {"label": q["label"], "state": "pending", "startedAt": None}
+        for q in queued
+    ]
+    errors = []
+    for root, entry in cache.items():
+        if not entry or not entry.get("error"):
+            continue
+        labels = {p["repoRoot"]: p["label"] for p in registered_projects(None)}
+        label = labels.get(root, root)
+        errors.append({
+            "label": label,
+            "error": entry["error"],
+        })
+    return {"pending": pending, "errors": errors}
+
+
+def scan_one_now(project_root_or_label):
+    """Scan one project immediately, ahead of the queue. Used by the /scan-project route.
+
+    Takes either a label or a repo root. Returns the cached entry (branches + error) for that project
+    after the scan completes (blocking up to BRANCH_SCAN_TIMEOUT_S). If the project is not registered,
+    returns (None, "unknown project").
+    """
+    real = None
+    for p in registered_projects(None):
+        if p["label"] == project_root_or_label or p["repoRoot"] == project_root_or_label:
+            real = p["repoRoot"]
+            break
+    if real is None:
+        return None, "unknown project"
+
+    # Enqueue at front and wait for it
+    project = next(p for p in registered_projects(None) if p["repoRoot"] == real)
+    with _lock:
+        _enqueue_locked([project], front_root=real)
+        _ensure_thread_locked()
+
+    # Wait for this specific project to finish (or timeout)
+    deadline = time.time() + BRANCH_SCAN_TIMEOUT_S
+    while time.time() < deadline:
+        with _lock:
+            entry = _state["cache"].get(real)
+            if entry and (entry.get("branches") or entry.get("error")):
+                return entry, None
+        time.sleep(0.05)
+
+    # Timed out waiting for the queue to reach this project
+    with _lock:
+        entry = _state["cache"].get(real) or {}
+    return entry, entry.get("error") or f"Scan timed out waiting in queue"
+
+
 def combined_branches(active_branches, active_root):
     """Active project's branches first (their existing order), then each other project's, projects A-Z and oldest push first within one. Every row is a copy carrying a
     `project` tag, so the cached lists are never mutated. Returns (rows, pending project labels)."""
@@ -144,6 +323,11 @@ def combined_branches(active_branches, active_root):
         tag = project_tag(active) if active else {"label": "active project", "repoRoot": active_root or "", "active": True}
         rows.extend({**b, "project": tag} for b in active_branches)
     others, pending = other_project_branches(active_root)
+    with _lock:
+        scanning = _current["root"]
+    if scanning:
+        scanning_labels = {p["repoRoot"]: p["label"] for p in projects}
+        pending = [label for label in pending if label != scanning_labels.get(scanning)]
     for p, branches in sorted(others, key=lambda pb: pb[0]["label"].lower()):
         tag = project_tag(p)
         rows.extend({**b, "project": tag} for b in sorted(branches, key=lambda b: b.get("pushedAt") or ""))
@@ -166,18 +350,41 @@ def resolve_scope(project_root, active_root):
     raise LookupError(f"'{project_root}' is not a registered project")
 
 
+def find_cached_other_project_branch(scope, branch):
+    """Cache-only lookup for a branch of a non-active project. Returns the cache entry (a dict with `repoRoot`, `at`, `branches`, `error`) if the project has a cached list
+    and that list names the branch, else None.
+
+    Never calls refresh_branches, request_refresh, subprocess, or git: it is strictly a read of the in-process cache. Used by find_or_refresh_other_project_branch as the
+    first (and post-refresh) probe so the refresh path is a single point of change."""
+    with _lock:
+        cache = dict(_state["cache"])
+    real = os.path.realpath(scope["repoRoot"])
+    entry = cache.get(real)
+    if not entry:
+        return None
+    row = next((b for b in entry["branches"] if b["branch"] == branch), None)
+    if not row:
+        return None
+    return {"repoRoot": real, "at": entry["at"], "branches": list(entry["branches"]), "error": entry.get("error")}
+
+
 def find_or_refresh_other_project_branch(scope, branch):
     """find_other_project_branch, but when that project has no cached list that names the branch (the cache is only filled once the tab has asked for `?projects=all`,
     and a list can be up to TTL old), compute the project's list now, exactly like merge and discard do, and look again. Without this a verdict for a pushed branch of a
     registered project was parked in pending_verdicts, which nothing drains for a non-active project. A failed refresh counts as 'not listed'."""
-    real, row = find_other_project_branch(scope["repoRoot"], branch)
-    if row:
-        return real, row
+    cached = find_cached_other_project_branch(scope, branch)
+    if cached:
+        row = next((b for b in cached["branches"] if b["branch"] == branch), None)
+        return cached["repoRoot"], row
     try:
         refresh_branches(scope)
     except Exception as e:  # noqa: BLE001 -- the caller falls back to its pending/404 path
         print(f"[branches] refresh for verdict on {scope.get('label')} failed (non-fatal): {type(e).__name__}: {e}", file=sys.stderr)
-    return find_other_project_branch(scope["repoRoot"], branch)
+    cached = find_cached_other_project_branch(scope, branch)
+    if cached:
+        row = next((b for b in cached["branches"] if b["branch"] == branch), None)
+        return cached["repoRoot"], row
+    return None, None
 
 
 def refresh_branches(scope):
@@ -243,3 +450,16 @@ def find_other_project_branch(project_root, branch):
         return None, None
     row = next((b for b in entry["branches"] if b["branch"] == branch), None)
     return (real, row) if row else (None, None)
+
+
+def kick_project_refresh(scope):
+    """Expire that project's cached list and enqueue a background refresh, returning immediately.
+
+    Mirrors the pattern in routes/pipeline_1_more.py: mark the entry stale (at=0.0) so the TTL probe treats it as expired, then request_refresh to push it to the front of the
+    scan queue. The background thread does the git work; this function never blocks on it. A failure to expire is logged and ignored -- the project will be retried at the next
+    TTL anyway. Does NOT call refresh_branches synchronously."""
+    try:
+        expire(scope["repoRoot"])
+        request_refresh(scope["repoRoot"])
+    except Exception as e:  # noqa: BLE001
+        print(f"[branches] kick_project_refresh failed for {scope.get('label')} (non-fatal): {type(e).__name__}: {e}", file=sys.stderr)

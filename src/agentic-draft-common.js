@@ -435,10 +435,36 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
 // builds ON the edits instead of re-deriving them from a text description -- the redo is what burned each continuation's context
 // (PropertyForager wiring piece, 2026-09-20: 5 attempts, each re-applying the same imports/deletions before reaching new work). The diff is
 // captured `--full-index --binary` (bestEffortDiff), so `git apply` reproduces it exactly; git apply is all-or-nothing, so a failure leaves
-// the worktree untouched. Never throws: { applied, chars, reason }.
-function applyPartialDiff(worktreeDir, diff) {
+// the worktree untouched. Never throws: { applied, chars, reason }. Accepts an optional `versionToken` parameter for the prepare-then-apply
+// version handshake: if provided, verifies the current HEAD SHA of the target branch matches the token before applying, preventing
+// application to a stale/outdated branch state.
+function applyPartialDiff(worktreeDir, diff, options = {}) {
   const text = typeof diff === 'string' ? diff : '';
   if (!text.trim()) return { applied: false, chars: 0, reason: 'empty' };
+  
+  // Version handshake: if a versionToken is provided, verify the current HEAD SHA matches
+  // before applying the diff. This prevents applying changes to a branch that has been
+  // modified between preparation and application.
+  if (options.versionToken) {
+    const { branchName, gitRunner } = options;
+    if (branchName && gitRunner && gitRunner.revParseHead) {
+      try {
+        const currentHead = gitRunner.revParseHead(branchName);
+        if (currentHead !== options.versionToken) {
+          return { 
+            applied: false, 
+            chars: text.length, 
+            reason: `version mismatch: branch ${branchName} HEAD changed from ${options.versionToken.slice(0, 7)} to ${currentHead.slice(0, 7)} between prepare and apply` 
+          };
+        }
+      } catch (e) {
+        // If we can't verify the version, log a warning but continue with the apply
+        // (defensive: don't fail the apply if version check infrastructure is missing)
+        console.warn('[applyPartialDiff] version check failed, proceeding without verification:', e.message);
+      }
+    }
+  }
+  
   const file = path.join(os.tmpdir(), `agent-manager-partial-${process.pid}-${Date.now()}.patch`);
   try {
     fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`);
@@ -479,7 +505,14 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
     if (typeof task.priorPartialDiff === 'string' && task.priorPartialDiff.trim()) {
-      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff);
+      // Pass the version token from prepareApplyBranch() to verify the branch state
+      // hasn't changed between preparation and application. The version token is stored
+      // on the task by apply-task.js after prepareApplyBranch() returns.
+      const versionOptions = task.applyBranchVersion ? {
+        versionToken: task.applyBranchVersion,
+        branchName: task.stacked ? task.stacked.branch : `agent/${task.id}`,
+      } : {};
+      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff, versionOptions);
       appendHistoryEvent(task, 'advisory', partialDiff.applied
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);

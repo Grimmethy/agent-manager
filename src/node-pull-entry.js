@@ -107,6 +107,23 @@ function countLeasedIn(dir, nodeId, pipelineDir) {
   let count = 0;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    // FF-1: a drafting record whose deferUntil is still in the future cannot keep the
+    // node at its cap -- it is waiting for a deadline, not doing work. Skip it from the
+    // held count (and from isDeadDuplicate checks) so a deferred draft does not block
+    // the node from picking up new work.
+    if (queueName.startsWith('drafting/')) {
+      const filePath = path.join(pipelineDir, 'queue', queueName, name);
+      let record;
+      try {
+        record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (e) {
+        continue;
+      }
+      if (record && record.deferUntil) {
+        const until = Date.parse(record.deferUntil);
+        if (Number.isFinite(until) && until > Date.now()) continue;
+      }
+    }
     if (holdsLeasedTask(pipelineDir, queueName, name, nodeId)) count += 1;
   }
   return count;
@@ -133,6 +150,11 @@ function maxTasks(env) {
 
 function buildDaemonDeps(env = process.env, overrides = {}) {
   const ensure = overrides.ensure || ((spec, opts) => require('./node-repo-ensure.js').ensureRepo(spec, opts));
+  const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
+    // Default: query the registry to count commits behind. Returns null when unknown.
+    // Production wiring would call the registry's /drift/count endpoint.
+    return null;
+  });
   return {
     ensureRepo: async (info) => {
       const remoteUrl = info && info.remoteUrl;
@@ -154,6 +176,9 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
     },
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
+    codeSha: env.AGENT_MANAGER_NODE_CODE_SHA || null,
+    masterSha: env.AGENT_MANAGER_REGISTRY_MASTER_SHA || null,
+    countBehind,
   };
 }
 

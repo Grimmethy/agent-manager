@@ -2,6 +2,7 @@ from flask import Blueprint, abort, jsonify, request, session
 
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 
 # The app.py helpers these views call (QUEUE_STATES, _call_discuss, _files_touched_for, _find_live_task_file, _incoming_task_links, _outgoing_task_links, _resolve_discuss_session, _resolve_under_second_brain, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_brain_dump_entries, read_json_safe, second_brain_dir, write_brain_dump_entries) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -11,6 +12,13 @@ import json
 # pattern as routes/concepts.py, routes/second_brain.py, routes/reports.py.)
 
 task_anywhere_1_more_bp = Blueprint("task-anywhere-1-more-bp", __name__)
+
+# The needs-clarification reasons handled as a design decision: loaded once at import from src/nc-reasons.json, the committed export of
+# DESIGN_DECISION_REASONS in src/nc-reasons.js (regenerate command is documented there; src/nc-reasons.test.js catches drift).
+# <repo>/python/dashboard/routes/this_file.py -> parents[3] is the repo root.
+_NC_REASONS_JSON = Path(__file__).resolve().parents[3] / "src" / "nc-reasons.json"
+with open(_NC_REASONS_JSON, encoding="utf-8") as _f:
+    NC_DESIGN_DECISION_REASONS = tuple(json.load(_f))
 
 @task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>")
 def api_task_anywhere(task_id):
@@ -356,7 +364,7 @@ def api_discuss_end(session_id):
                 ctx = held_task.setdefault("promptContext", {})
                 ctx["rawText"] = f"{ctx.get('rawText', '')}\n\n[Discussed {stamp}]: {summary}"
                 nc = held_task.setdefault("needsClarification", {})
-                if nc.get("reason") == "design-decision":
+                if nc.get("reason") in NC_DESIGN_DECISION_REASONS:
                     # 2026-08-24 (adhoc-agentic-draft.js's RESOLUTION: needs-human-
                     # decision): a real product/design question, not path_prefetch_
                     # resolve's ambiguous-file-path picker -- this task never had
