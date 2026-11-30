@@ -11,6 +11,7 @@ const BRANCH_VERDICT_FILTERS = [
   { key: 'all', label: 'All' },
   { key: 'unverified', label: 'Unverified' },
   { key: 'merge', label: 'Ready to merge' },
+  { key: 'reverify', label: 'Needs re-verify' },
   { key: 'needs-work', label: 'Needs work' },
   { key: 'hold', label: 'Hold' },
   { key: 'discard', label: 'Discard' },
@@ -25,7 +26,31 @@ try { heldHubsOpen = localStorage.getItem(HELD_HUBS_OPEN_KEY) === '1'; } catch (
 // The bucket a branch falls in. A stale verdict is "unverified" -- it vouches for an older commit.
 function branchVerdictKey(b) {
   if (!b || b.stale || !b.verdict) return 'unverified';
+  // A 'merge' verdict the server (branch_reverify.py) says cannot be trusted now (conflicts, far behind, unfinished hub piece) is not "Ready to merge".
+  if (b.verdict === 'merge' && b.reverify && Array.isArray(b.reverify.reasons) && b.reverify.reasons.length) return 'reverify';
   return ['merge', 'needs-work', 'hold', 'discard'].includes(b.verdict) ? b.verdict : 'unverified';
+}
+
+// "verdict 3 h old" / "verdict 6 days old" from verdictAgeHours (hours since the verdict was recorded); '' when unknown.
+function branchVerdictAgeText(b) {
+  const h = b && typeof b.verdictAgeHours === 'number' && isFinite(b.verdictAgeHours) ? b.verdictAgeHours : null;
+  if (h === null) return '';
+  if (h < 1) return 'verdict under an hour old';
+  return h < 48 ? `verdict ${Math.floor(h)} h old` : `verdict ${Math.floor(h / 24)} days old`;
+}
+
+// "duplicate of agent/x, agent/y" when other open branches name the same task; '' otherwise.
+function branchDuplicateText(b) {
+  const d = b && Array.isArray(b.duplicateOf) ? b.duplicateOf.filter(Boolean) : [];
+  return d.length ? `duplicate of ${d.join(', ')}` : '';
+}
+
+// The lines under the badge: every reason on a re-verify card (the first reason otherwise), then the verdict age and the duplicate notice. Placed before _bvEscape on purpose:
+// scripts/size-ratchet-check.js mis-measures the span after it (the regex literal), so code after it may not grow.
+function _bvNotesHtml(b, key, first) {
+  const reasons = key === 'reverify' ? b.reverify.reasons.filter(Boolean) : (first ? [first] : []);
+  return reasons.map((r) => `<div class="meta" style="font-size:12px">${_bvEscape(r)}</div>`).join('')
+    + [branchVerdictAgeText(b), branchDuplicateText(b)].filter(Boolean).map((n) => `<div class="meta" data-verdict-note style="font-size:12px">${_bvEscape(n)}</div>`).join('');
 }
 
 // Inline style for the card border: none. The card falls back to the shared .worker-card border (2px solid var(--border)). Kept as a function so the
@@ -38,8 +63,8 @@ function _bvEscape(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
-const _BV_BADGE_CLASS = { merge: 'ok', 'needs-work': 'warn', hold: 'hold', discard: 'bad' };
-const _BV_WORD = { merge: 'merge', 'needs-work': 'needs work', hold: 'hold', discard: 'discard' };
+const _BV_BADGE_CLASS = { merge: 'ok', reverify: 'warn', 'needs-work': 'warn', hold: 'hold', discard: 'bad' };
+const _BV_WORD = { merge: 'merge', reverify: 're-verify', 'needs-work': 'needs work', hold: 'hold', discard: 'discard' };
 
 // Badge with the verdict word plus a one-line reason under the title.
 function branchVerdictBadgeHtml(b) {
@@ -51,7 +76,7 @@ function branchVerdictBadgeHtml(b) {
   }
   const src = b.source ? ` title="${_bvEscape('source: ' + b.source)}"` : '';
   return `<span class="badge ${_BV_BADGE_CLASS[key]}" data-verdict="${key}"${src}>${_BV_WORD[key]}</span>`
-    + (first ? `<div class="meta" style="font-size:12px">${_bvEscape(first)}</div>` : '');
+    + _bvNotesHtml(b, key, first);
 }
 
 // Full reasons list, for the detail view.
@@ -156,7 +181,7 @@ async function runDiscardAll(main) {
   try {
     const resp = await fetch('/api/git/branches/discard-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(discardAllPayload(candidates, includeTriage)) });
     const result = await resp.json();
-    text = resp.ok ? discardAllResultText(result) : `Nothing was discarded: ${result.reason || 'HTTP ' + resp.status}`;
+    text = resp.status === 409 ? `Nothing was discarded: the apply lock was busy (HTTP 409), so all ${candidates.length} branches were skipped and none were touched: ${candidates.map((b) => b.branch).join(', ')}. Retry when the pipeline finishes its apply.` : resp.ok ? discardAllResultText(result) : `Nothing was discarded: ${result.reason || 'HTTP ' + resp.status}`;
   } catch (e) {
     text = 'Discard all failed: ' + e.message;
   }
@@ -185,18 +210,25 @@ function heldHubRowHtml(g) {
     + (names ? `<div class="meta" style="margin:0 0 8px 16px">${names}</div>` : '');
 }
 
-// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
-function heldHubsHtml(groups, open = true) {
+// Group hubs by project label and sort the groups by label. Pure helper: no DOM, no HTML, no side effects. Returns an array of `{label, hubs}` objects sorted by label.
+function formatHeldHubs(groups) {
   const list = Array.isArray(groups) ? groups : [];
-  if (!list.length || !open) return '<div data-held-hubs></div>';
   const byProject = new Map();
   for (const g of list) {
     const label = (g.project && g.project.label) || '';
     if (!byProject.has(label)) byProject.set(label, []);
     byProject.get(label).push(g);
   }
-  const rows = [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, gs]) => (label
-    ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${gs.length})</div>` : '') + gs.map(heldHubRowHtml).join('')).join('');
+  return [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, hubs]) => ({ label, hubs }));
+}
+
+// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
+function heldHubsHtml(groups, open = true) {
+  const list = Array.isArray(groups) ? groups : [];
+  if (!list.length || !open) return '<div data-held-hubs></div>';
+  const grouped = formatHeldHubs(list);
+  const rows = grouped.map(({label, hubs}) => (label
+    ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${hubs.length})</div>` : '') + hubs.map(heldHubRowHtml).join('')).join('');
   return '<div data-held-hubs style="margin-top:16px;padding:8px 12px;border:1px dashed #888;border-radius:6px">'
     + `<div class="meta"><b>Hubs (${list.length})</b> -- pushed, but not listed (and not verified) until every piece of the hub is built</div>${rows}</div>`;
 }
@@ -214,18 +246,32 @@ function renderBranchListInto(main, branches) {
 }
 
 function wireBranchVerdictFilterBar(main) {
-  const all = main.querySelector('[data-discard-all]');
-  if (all) all.onclick = () => runDiscardAll(main);
-  const toggle = main.querySelector('[data-held-hubs-toggle]');
-  if (toggle) toggle.onclick = () => {
-    heldHubsOpen = !heldHubsOpen;
-    try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
-    refreshBranchVerdictFilterBar(main, currentBranches);
-    refreshHeldHubsPanel(main);
+  const bar = main.querySelector('[data-verdict-filter-bar]');
+  if (!bar) return;
+  // Remove any previous delegated listener to avoid duplicates after repeated refreshes.
+  bar.onmousedown = null;
+  bar.onmousedown = (event) => {
+    const target = event.target;
+    if (!target) return;
+    const btn = target.closest('[data-verdict-filter]');
+    if (btn) {
+      branchVerdictFilter = btn.dataset.verdictFilter;
+      renderBranchListInto(main, currentBranches);
+      return;
+    }
+    if (target.matches('[data-discard-all]') || target.closest('[data-discard-all]')) {
+      const all = main.querySelector('[data-discard-all]');
+      if (all && !all.disabled) runDiscardAll(main);
+      return;
+    }
+    if (target.matches('[data-held-hubs-toggle]') || target.closest('[data-held-hubs-toggle]')) {
+      heldHubsOpen = !heldHubsOpen;
+      try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
+      refreshBranchVerdictFilterBar(main, currentBranches);
+      refreshHeldHubsPanel(main);
+      return;
+    }
   };
-  main.querySelectorAll('[data-verdict-filter]').forEach((btn) => {
-    btn.onclick = () => { branchVerdictFilter = btn.dataset.verdictFilter; renderBranchListInto(main, currentBranches); };
-  });
 }
 
 // Background poll: only the counts on the bar change -- swap the bar, leave the cards alone.
@@ -244,4 +290,4 @@ function refreshHeldHubsPanel(main) {
   else main.insertAdjacentHTML('beforeend', html);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };
+if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };

@@ -10,6 +10,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
 
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
@@ -49,6 +50,9 @@ function resolveDeps(deps = {}) {
     classes: deps.classes,
     isPaused: deps.isPaused || (() => false),
     isWorkerFree: deps.isWorkerFree || (() => true),
+    codeSha: deps.codeSha || null,
+    masterSha: deps.masterSha || null,
+    countBehind: deps.countBehind || (() => null),
   };
 }
 
@@ -70,6 +74,49 @@ function readToken(file) {
   return token;
 }
 
+// Best-effort POST /release on the registry that served the claim (the claim URL with /claim swapped for /release). Never throws.
+async function releaseLease(d, claimUrl, token, nodeId, taskId) {
+  try {
+    const url = claimUrl.replace(/\/claim$/, '/release');
+    if (url === claimUrl) return false;
+    const res = await d.fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id: nodeId, taskId }),
+    });
+    return Boolean(res && res.ok);
+  } catch (e) {
+    return false;
+  }
+}
+
+// The repo a handed-out task targets (src/task-target-repo.js getTaskTargetRepo), resolved from its promptContext.
+// Lazily required so a missing or throwing helper means "no target" rather than a failed pull.
+function resolveTaskTargetRepo(task) {
+  try {
+    const { getTaskTargetRepo } = require('./task-target-repo.js');
+    return typeof getTaskTargetRepo === 'function' ? getTaskTargetRepo(task && task.promptContext) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Makes sure the task's target repo is cloned on this node. Non-fatal: a failure is logged with the task id and the url, never thrown.
+async function ensureTaskTargetRepo(d, task, claimRemoteUrl) {
+  const target = resolveTaskTargetRepo(task);
+  const targetUrl = target && typeof target.remoteUrl === 'string' ? target.remoteUrl.trim() : '';
+  if (!targetUrl || targetUrl === claimRemoteUrl) return;
+  const taskId = task && task.id;
+  try {
+    const result = await d.ensureRepo({ remoteUrl: targetUrl });
+    if (result && result.ok === false) {
+      d.log(`node-pull: warning: could not ensure target repo for task ${taskId} (${targetUrl}): ${result.reason || 'ensureRepo failed'}`);
+    }
+  } catch (e) {
+    d.log(`node-pull: warning: could not ensure target repo for task ${taskId} (${targetUrl}): ${errorMessage(e)}`);
+  }
+}
+
 async function pullOnce({ env = process.env, deps = {}, state = makeState() } = {}) {
   const d = resolveDeps(deps);
   try {
@@ -85,6 +132,19 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
       token = readToken(String(env.AGENT_MANAGER_NODE_TOKEN_FILE || '').trim());
     } catch (e) {
       return failure(d, state, 'cannot read node token file');
+    }
+
+    // Check code drift before claiming: refuse if the node is behind the registry master by more than AGENT_MANAGER_NODE_MAX_BEHIND.
+    const maxBehind = readMaxBehind();
+    const driftResult = checkDrift({
+      codeSha: d.codeSha,
+      masterSha: d.masterSha,
+      maxBehind,
+      countBehind: d.countBehind,
+    });
+    if (driftResult.allow === false) {
+      d.log(driftResult.message);
+      return failure(d, state, driftResult.message);
     }
 
     // An absent classes key means "no class filter" on the claim side; an empty array would filter out every task, so it is never sent.
@@ -104,8 +164,13 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
 
     if (body.task) {
       const remoteUrl = String((body.repo && body.repo.remoteUrl) || '').trim();
-      if (!remoteUrl) return failure(d, state, 'claim response has no repo.remoteUrl');
+      if (!remoteUrl) {
+        // Hand the lease back (best effort) so the task is not held for its full TTL, and name it so the log shows which one.
+        await releaseLease(d, claimUrl, token, id, body.task.id);
+        return failure(d, state, `claim response has no repo.remoteUrl (task ${body.task.id})`);
+      }
       await d.ensureRepo({ remoteUrl });
+      await ensureTaskTargetRepo(d, body.task, remoteUrl);
       const record = { ...body.task, leasedTo: id };
       if (!d.writeAdhoc(pipelineDir, record)) {
         return failure(d, state, `task ${body.task.id} is already queued`);

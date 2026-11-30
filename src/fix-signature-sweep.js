@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { KNOWN_FIXED } = require('./known-fixed-failures.js');
+const { isDesignDecisionReason } = require('./nc-reasons.js');
 
 const STATE_FILE = 'fix-signature-state.json';
 const COORDINATION_FIELDS = ['stacked', 'dependsOn', 'prerequisiteHubs', 'softDependsOn', 'atomic', 'noDecompose', 'parentHub', 'premiumPriority', 'hubPriority', 'humanQueued'];
@@ -213,7 +214,7 @@ async function sweepKnownFixedFailures({ pipelineDir, entries = KNOWN_FIXED, now
         // A genuine design question is not a drafting failure -- only retry-exhaustion escalations are (same rule as blocked-drain.js).
         // An entry whose whole point is that the 'design-decision' label was WRONG (the pass ran out of turns and the placeholder was stamped as a question) opts out of this guard with
         // mislabeledAsDesign: true; otherwise the guard skipped all 12 tasks the 'agentic-empty-forced-summary-parked-as-design-question' entry was written for (they were never 'exhausted').
-        const design = !entry.mislabeledAsDesign && task.needsClarification && task.needsClarification.reason === 'design-decision';
+        const design = !entry.mislabeledAsDesign && task.needsClarification && isDesignDecisionReason(task.needsClarification.reason);
         const exhausted = Array.isArray(task.history) && task.history.some((h) => (h.stage || h.status) === 'exhausted');
         const hasBranch = Array.isArray(task.history) && task.history.some((h) => h && h.stage === 'applied');
         if (already || failedAfterFix || (design && !exhausted) || hasBranch || task.reviewInconclusive) { summary.skipped += 1; continue; }

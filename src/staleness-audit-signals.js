@@ -4,7 +4,7 @@
 
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { REASON_CATEGORIES } = require('./pipeline-self-audit.js');
+const { REASON_CATEGORIES } = require('./blocked-task-classifiers.js');
 const { extractFilePaths, resolveAgainstRepo } = require('./fact-checker.js');
 const { normalizeTokens, jaccardSimilarity: jaccard, STOPWORDS: DUP_STOPWORDS, distinctivePhrases: sharedDistinctivePhrases } = require('./text-similarity.js');
 
@@ -20,6 +20,7 @@ const GIT_LOG_TIMEOUT_MS = 15_000;
 
 const GENERATED_DOC_RE = /(_CANDIDATES\.md$|PRODUCT_SPEC(_OUTLINE)?\.md$|TROUBLE_LOG\.md$|BACKLOG_CANDIDATES\.md$)/;
 
+const BETWEEN_BREAK_RE = /\b(?:to|into|in|for|of|from|with|at|on|by|via|under|inside|before|after|when|if|that|which|this)\b|[;:()\u2014\u2013]|--/i;
 const CREATE_VERB_RE = /\b(create|add|introduce|implement|build|write|new)\b[^.\n]{0,60}?`([A-Za-z0-9_./-]{3,})`/gi;
 
 const TITLE_PREFIX_RE = /^[^:>]*[>:]\s*/;
@@ -81,6 +82,10 @@ function extractCreatedSymbols(text) {
   CREATE_VERB_RE.lastIndex = 0;
   while ((m = CREATE_VERB_RE.exec(s))) {
     const tok = m[2];
+    // 2026-11-30 (hand check of 20 'high, retire' flags, none right): the verb and the name were up to 60 characters apart, so 'recommend in prose -- wire into the
+    // `local-draft.js` decompose path' read as "create local-draft.js" and 'if the write to `provenance.md` fails' as "create provenance.md". A preposition or a clause break
+    // between the two means the name is where the work happens, not what is to be created.
+    if (BETWEEN_BREAK_RE.test(m[0].slice(m[1].length, m[0].lastIndexOf('`' + tok)))) continue;
     if (/[./]/.test(tok)) out.add(tok);           // a path
     else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tok)) out.add(tok); // an identifier
   }
@@ -90,10 +95,13 @@ function extractCreatedSymbols(text) {
 function symbolDefinedInRepo(repoRoot, symbol) {
   if (!repoRoot || !symbol) return null;
   // A DEFINITION, not any mention -- function/const/let/class/def, JS or Python.
-  const pattern = `(function|class|const|let|var|def)\\s+${symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`;
+  // 2026-11-30: 'asks to add `path` -- but it is already defined in .../active-tab-persistence.test.js' was a `const path = require('path')` in a test file. A definition
+  // that settles "already implemented" is a function, class or def anywhere on a line, or a module-level const/let/var that is assigned a function (`const x = (` or `= function`), and never one in a test file. A `const path = require('path')` is not one.
+  const sym = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = `((^|[^A-Za-z0-9_])(function|class|def)\\s+${sym}\\b)|(^(export\\s+)?(const|let|var)\\s+${sym}\\s*=\\s*(async\\s*)?(function\\b|\\())`;
   try {
     const out = execFileSync(
-      'git', ['grep', '-l', '-E', pattern, '--', 'src', 'python', 'scripts'],
+      'git', ['grep', '-l', '-E', pattern, '--', 'src', 'python', 'scripts', ':(exclude)*.test.*', ':(exclude)*/test_*', ':(exclude)*/tests/*'],
       { cwd: repoRoot, encoding: 'utf8', timeout: GIT_LOG_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] },
     );
     const first = out.split('\n').map((x) => x.trim()).filter(Boolean)[0];
@@ -124,6 +132,8 @@ function alreadyImplementedSignal(repoRoot, task, existsAtRef = null) {
   const strongEvidence = [];
   const ctx = task.promptContext || {};
   const text = [ctx.rawText, task.title].filter(Boolean).join('\n');
+  // A repair task names what the branch it repairs already added ('add `xpFor`'): that the name exists is the reason for the repair, not a sign the work is done.
+  if (isRepairTask(task)) return { strong: false, strongEvidence: [], phraseHits: [] };
 
   for (const sym of extractCreatedSymbols(text)) {
     if (/[./]/.test(sym)) {
@@ -172,13 +182,28 @@ function ownFilesLine(task) {
     .slice(0, 20);
 }
 
+// 2026-11-30 hand check: three kinds of task name files that are absent for a good reason, and each was flagged 'invalid-premise (high, retire)'.
+const REPAIR_RE = /^\s*REPAIR TASK for the existing branch\b/;
+function isRepairTask(task) {
+  return /^Repair agent\//.test(String((task && task.title) || '')) || REPAIR_RE.test(String((task && task.promptContext && task.promptContext.rawText) || ''));
+}
+// A study of code in ANOTHER repository (deep dive, architecture import): the files it names live there.
+function studiesOutsideRepo(task) {
+  return /^(?:deep-dive|arch-import)-/.test(String((task && task.id) || '')) || /^Deep dive:/i.test(String((task && task.title) || ''));
+}
+// A piece whose title says it creates something ('HUB0804 · 1/4 · Create the ... module', 'Write the compactLedger test suite'): its Files line names what does not exist YET.
+const TITLE_CREATE_RE = /^(?:HUB\d+\s*\u00b7\s*\d+\/\d+\s*\u00b7\s*)?(?:create|write|scaffold|generate)\b/i;   // not 'add': 'Add models' edits an existing file
+function titleSaysCreate(task) { return TITLE_CREATE_RE.test(String((task && task.title) || '').trim()); }
+
 function invalidPremiseSignal(repoRoot, task, existsAtRef = null) {
   if (!repoRoot) return { hit: false, evidence: [] };
+  if (studiesOutsideRepo(task)) return { hit: false, evidence: [] };
   const ownCreateTarget = task.promptContext && task.promptContext.newFile;
   const own = ownFilesLine(task).filter((p) => p !== ownCreateTarget);
   if (own.length > 0) {
     const missingOwn = own.filter((p) => !existsAnywhere(repoRoot, p, existsAtRef));
     if (missingOwn.length !== own.length) return { hit: false, evidence: [] };
+    if (titleSaysCreate(task)) return { hit: false, evidence: [] };   // it creates them: absent is the expected state
     return { hit: true, evidence: [`every file this task's Files line names is absent from the repo: ${missingOwn.join(', ')}`] };
   }
   const named = candidateFilePaths(task).filter((p) => p !== ownCreateTarget);
@@ -198,4 +223,4 @@ function isDecomposeLoop(task) {
   return allDecompose && hasExhaustedRetries(task);
 }
 
-module.exports = { ownFilesLine, isStaleByAge, isFabricationRepeat, hasExhaustedRetries, alreadyImplementedSignal, invalidPremiseSignal, isDecomposeLoop, candidateFilePaths, distinctivePhrases, extractCreatedSymbols, lastActivityTs, stalenessThresholdMs, symbolDefinedInRepo, envDays, FABRICATION_KEYWORDS, GIT_LOG_TIMEOUT_MS, CREATE_VERB_RE, DEFAULT_STALENESS_THRESHOLD_DAYS, GENERATED_DOC_RE, MS_PER_DAY, NON_PROGRESS_STAGES, TITLE_PREFIX_RE };
+module.exports = { isRepairTask, studiesOutsideRepo, titleSaysCreate, symbolDefinedInRepo, ownFilesLine, isStaleByAge, isFabricationRepeat, hasExhaustedRetries, alreadyImplementedSignal, invalidPremiseSignal, isDecomposeLoop, candidateFilePaths, distinctivePhrases, extractCreatedSymbols, lastActivityTs, stalenessThresholdMs, symbolDefinedInRepo, envDays, FABRICATION_KEYWORDS, GIT_LOG_TIMEOUT_MS, CREATE_VERB_RE, DEFAULT_STALENESS_THRESHOLD_DAYS, GENERATED_DOC_RE, MS_PER_DAY, NON_PROGRESS_STAGES, TITLE_PREFIX_RE };

@@ -117,6 +117,14 @@ function packageInitEstablished(symbol, files, combined) {
   return new RegExp(`\\b(?:from|import)\\s+${dotted}\\b`).test(combined);
 }
 
+// Case-insensitive, whole-token containment: `token` must not be a substring of a longer
+// identifier (`skip` does not match inside `skipUnless`). Pure string test, no I/O.
+function containsToken(haystack, token) {
+  if (!token) return false;
+  const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRe(token)}(?![A-Za-z0-9_])`, 'i');
+  return re.test(haystack);
+}
+
 function checkFabricatedSymbols(task, implementResponse) {
   const files = realFilesOf(task);
   if (!files.length) return [];
@@ -151,7 +159,7 @@ function checkFabricatedSymbols(task, implementResponse) {
       continue;
     }
     const finalSegment = citedIdentifier(symbol);
-    if (!combined.includes(symbol) && !combined.includes(finalSegment)) {
+    if (!containsToken(combined, symbol) && !containsToken(combined, finalSegment)) {
       flag('import', symbol, `the draft cites \`${symbol}\`, but neither that path nor its final segment (\`${finalSegment}\`) appears anywhere in the real fetched content of any file in this community`);
     }
   }
@@ -233,8 +241,9 @@ function detectClaimedKind(symbol, draftText) {
     const clause = clauseAround(draftText, m.index, m.index + m[0].length);
     if (/\bTypedDict\b/.test(clause)) return 'TypedDict';
     if (/\bEnum\b/.test(clause)) return 'Enum';
-    if (/\bclass\b/.test(clause)) return 'class';
+    if (/\bclass\b(?!-like\b)/.test(clause)) return 'class';
     if (/\b(function|method)s?\b/.test(clause)) return 'function';
+    if (/\bclass\b/.test(clause)) return 'class';
   }
   return null;
 }
@@ -245,7 +254,15 @@ function detectClaimedKind(symbol, draftText) {
 // excluded on purpose: those are import/file citations, not kind claims.
 const TYPE_FIDELITY_SYMBOL_RE = /`([A-Za-z_][A-Za-z0-9_]*)`/g;
 
-function checkTypeFidelity(task, text) {
+// Enum is a subkind of class: a draft calling `class X(Enum)` a "class" is accurate. Only
+// that pair is excused. A TypedDict described as a class stays a mismatch (see the test at
+// src/deep-dive-grounding-check.test.js for the TypedDict-as-class case).
+function isCompatibleKind(claimed, actual) {
+  if (claimed === actual) return true;
+  return claimed === 'class' && actual === 'Enum';
+}
+
+function checkTypeFidelity(task, text, onSuppressed = () => {}) {
   const files = realFilesOf(task);
   if (!files.length) return [];
   const sourceText = files.map((f) => f.content).join('\n');
@@ -260,7 +277,10 @@ function checkTypeFidelity(task, text) {
     const actual = detectActualKind(symbol, sourceText);
     if (!actual) continue; // absent or undetectable -- checkFabricatedSymbols' lane, or no call
     const claimed = detectClaimedKind(symbol, text);
-    if (claimed && claimed !== actual) {
+    if (claimed && claimed === 'class' && actual === 'Enum') {
+      onSuppressed({ symbol, claimed, actual, reason: 'class-subkind' });
+    }
+    if (claimed && !isCompatibleKind(claimed, actual)) {
       mismatches.push({
         kind: 'type-mismatch',
         detail: `the draft calls \`${symbol}\` a ${claimed}, but the real fetched source declares it as a ${actual}`,

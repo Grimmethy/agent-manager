@@ -110,6 +110,19 @@ function branchConfirmWithProject(message, btn) {
   return `PROJECT: ${label}\n(not the active project -- this runs in ${root})\n\n${message}`;
 }
 
+// The route answers in two shapes: the bare list, or { branches, scan } whenever a project scan is pending or has failed (python/dashboard/routes/pipeline_1_more.py, since
+// HUB0846 1/5). The piece that taught this page the second shape (HUB0846 4/5) was archived unbuilt, so the page read `.length` of an object, got undefined, and showed
+// 'Nothing pushed-but-unmerged' under a tab count of 180 (owner report 2026-11-30, one project's scan had a standing error). Every reader of the list goes through these two.
+function branchListFrom(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === 'object' && Array.isArray(payload.branches)) return payload.branches;
+  throw new Error('the branch list answer is neither a list nor { branches: [...] }');
+}
+function branchScanFrom(payload) {
+  return payload && !Array.isArray(payload) && typeof payload === 'object' && payload.scan && typeof payload.scan === 'object' ? payload.scan : null;
+}
+let branchScanStatus = null;   // { pending: [...], errors: [...] } of the last answer, or null: kept for the pending-list renderer, not shown yet
+
 // Same as fetchJson (core-ui.js) but also reads which projects the server is still scanning.
 async function fetchBranchList({ kick = false } = {}) {
   const controller = new AbortController();
@@ -126,7 +139,9 @@ async function fetchBranchList({ kick = false } = {}) {
   if (!r.ok) throw new Error(BRANCHES_URL + ' -> ' + r.status);
   branchProjectsPending = (r.headers.get('X-Branch-Projects-Pending') || '').split(',').filter(Boolean);
   branchListRefreshing = r.headers.get('X-Branch-Refreshing') === '1';
-  return r.json();
+  const payload = await r.json();
+  branchScanStatus = branchScanFrom(payload);
+  return branchListFrom(payload);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchListRefreshingHtml, branchIsActiveProject, branchRowKey, BRANCH_PROJECT_PINS, branchProjectHue, branchProjectColorCss, branchProjectChipHtml, groupBranchesByProject, branchProjectHeaderHtml, branchListWithProjectHeadersHtml, branchProjectsPendingHtml, branchProjectRequestRoot, branchActionUrl, branchConfirmWithProject };
+if (typeof module !== 'undefined') module.exports = { fetchBranchList, branchListFrom, branchScanFrom, branchListRefreshingHtml, branchIsActiveProject, branchRowKey, BRANCH_PROJECT_PINS, branchProjectHue, branchProjectColorCss, branchProjectChipHtml, groupBranchesByProject, branchProjectHeaderHtml, branchListWithProjectHeadersHtml, branchProjectsPendingHtml, branchProjectRequestRoot, branchActionUrl, branchConfirmWithProject };

@@ -17,6 +17,16 @@ import tempfile
 
 task_bp = Blueprint("task-bp", __name__)
 
+# Optional operator feedback on a manual requeue (api_task_requeue's "feedback" body key): one more entry of the array-of-strings priorRejectionFeedback.
+REQUEUE_FEEDBACK_MAX_CHARS = 2000
+_REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _clean_requeue_feedback(raw):
+    # Strip C0 control characters and DEL, trim, cap the length. None when nothing usable remains.
+    cleaned = _REQUEUE_FEEDBACK_CONTROL_RE.sub("", raw).strip()
+    return cleaned[:REQUEUE_FEEDBACK_MAX_CHARS] or None
+
 
 def _qdir_for_request(body=None, queue_only=False):
     """(queue dir, scope) for the project a request names (2026-10-30). `?project=<repoRoot>` (or "project" in a JSON body) selects another registered
@@ -84,6 +94,51 @@ def _clean_slate_for_fresh_adhoc_attempt(data):
         data.pop(field, None)
     if data.get("status") == "blocked":
         data["status"] = "pending"
+
+
+def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope):
+    """A needs-clarification task of the adhoc shape whose stall had a CAUSE that is now fixed (a merged fix, a known-fixed defect) goes back to adhoc/ for a
+    fresh draft. Until 2026-11-30 the requeue route refused every such task with a 400 and pointed at /answer, so the stalled-task worker's
+    REQUEUE-KNOWN-FIXED and REQUEUE-AFTER-FIX decisions failed for every adhoc task in needs-clarification (27 failed rows, 20 tasks, in two days) and the
+    tasks stayed parked although their fix had merged. /answer is the wrong door for them: it records a HUMAN DESIGN DECISION, and nobody decided anything.
+    Same move as /answer: clean slate, premium fields carried, the file leaves needs-clarification only after it is written into adhoc/."""
+    from app import _record_manual_requeue
+    now = datetime.now(timezone.utc).isoformat()
+    data.setdefault("promptContext", {})
+    data["promptContext"]["rawText"] = str(data["promptContext"].get("rawText") or "") + (
+        f"\n\nNOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
+        "No decision is needed from anyone. Implement the task as specified above."
+    )
+    _clean_slate_for_fresh_adhoc_attempt(data)
+    data.setdefault("history", []).append({
+        "stage": "needs-clarification-cause-fixed", "at": now,
+        "detail": f"Requeued to adhoc/ for a fresh draft: the cause of the stall is fixed ({cause[:300]}).",
+    })
+    adhoc_dir = qdir / "adhoc"
+    adhoc_dir.mkdir(parents=True, exist_ok=True)
+    dest = adhoc_dir / f"{task_id}.json"
+    if dest.exists():
+        abort(409, description=f"'{task_id}' already has a task in adhoc/")
+    _carry_premium_fields(src, data)
+    dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    src.unlink()
+    _record_manual_requeue(data, reason_hint=f"needs-clarification requeued, cause fixed: {cause[:200]}", requeue_writer="cause-fixed", pipeline_dir=scope["pipelineDir"] if scope else None)
+    return jsonify({"id": task_id, "requeued": True, "to": "adhoc"})
+
+
+_PREMIUM_FIELDS = ("premiumPriority", "premiumSetBy", "premiumSetAt")
+
+
+def _carry_premium_fields(src_path, data):
+    """Re-reads the source file (no lock helper exists in this module, so this is a fresh read
+    immediately before the write) and copies the premium fields into `data` in place, after any
+    clean-slate stripping, so a needs-clarification -> adhoc move never loses them."""
+    from app import read_json_safe
+    current_src = read_json_safe(src_path) or {}
+    for field in _PREMIUM_FIELDS:
+        if field in current_src:
+            data[field] = current_src[field]
+
 
 @task_bp.route("/api/task/<state>/<task_id>")
 def api_task_detail(state, task_id):
@@ -369,10 +424,17 @@ def api_task_rereview(state, task_id):
         abort(400, description="only a blocked or needs-clarification task can be re-reviewed")
     body = request.get_json(silent=True) or {}
     reason = (body.get("reason") or "").strip() or "re-review requested from the dashboard"
+    qdir, scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    project = (scope or {}).get("label") or request.args.get("project") or body.get("project")
     script = PACKAGE_ROOT / "src" / "rereview-task.js"
+    cmd = ["node", str(script), task_id, "--state", state, "--reason", reason]
+    if project:
+        cmd += ["--pipeline-dir", str(qdir.parent), "--project", str(project)]
     try:
         cp = subprocess.run(
-            ["node", str(script), task_id, "--state", state, "--reason", reason],
+            cmd,
             capture_output=True, text=True, timeout=30,
             env={**os.environ, **read_env_file(ENV_FILE_PATH)},
         )
@@ -390,10 +452,11 @@ def api_task_staleness_keep(state, task_id):
     task is still valid. Clears the flag and writes a `stalenessKeep` cooldown so the sweep
     does not re-flag it for AGENT_MANAGER_STALENESS_COOLDOWN_DAYS (default 21). The task
     stays exactly where it is -- this only affects the flag."""
-    from app import queue_dir
+    body = request.get_json(silent=True) or {}
     if state not in ("blocked", "needs-clarification"):
         abort(400, description="staleness flags only exist on blocked / needs-clarification tasks")
-    qdir = queue_dir()
+    qdir, scope = _qdir_for_request(body)
+    project = (scope or {}).get("label") or request.args.get("project") or body.get("project")
     if not qdir:
         abort(404)
     src = qdir / state / f"{task_id}.json"
@@ -409,7 +472,7 @@ def api_task_staleness_keep(state, task_id):
     data["stalenessKeep"] = {"until": until.isoformat(), "by": "human", "at": datetime.now(timezone.utc).isoformat()}
     data.setdefault("history", []).append({
         "stage": "advisory", "at": datetime.now(timezone.utc).isoformat(),
-        "detail": f"staleness flag dismissed by a human -- keep until {until.date().isoformat()}",
+        "detail": f"staleness flag dismissed by a human -- keep until {until.date().isoformat()}" + (f" (project {project})" if project else ""),
     })
     src.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return jsonify({"id": task_id, "kept": True, "until": until.isoformat()})
@@ -422,10 +485,11 @@ def api_task_context_trim_keep(state, task_id):
     flag and writes a `contextTrimKeep` cooldown so the sweep does not re-flag it for
     AGENT_MANAGER_CONTEXT_TRIM_SWEEP_KEEP_COOLDOWN_DAYS (default 21). The task stays exactly
     where it is -- this only affects the flag, same as staleness-keep above."""
-    from app import queue_dir
+    body = request.get_json(silent=True) or {}
     if state != "blocked":
         abort(400, description="context-trim flags only exist on blocked tasks")
-    qdir = queue_dir()
+    qdir, scope = _qdir_for_request(body)
+    project = (scope or {}).get("label") or request.args.get("project") or body.get("project")
     if not qdir:
         abort(404)
     src = qdir / state / f"{task_id}.json"
@@ -441,7 +505,7 @@ def api_task_context_trim_keep(state, task_id):
     data["contextTrimKeep"] = {"until": until.isoformat(), "by": "human", "at": datetime.now(timezone.utc).isoformat()}
     data.setdefault("history", []).append({
         "stage": "advisory", "at": datetime.now(timezone.utc).isoformat(),
-        "detail": f"context-trim flag dismissed by a human -- keep until {until.date().isoformat()}",
+        "detail": f"context-trim flag dismissed by a human -- keep until {until.date().isoformat()}" + (f" (project {project})" if project else ""),
     })
     src.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return jsonify({"id": task_id, "kept": True, "until": until.isoformat()})
@@ -566,6 +630,12 @@ def api_task_requeue(state, task_id):
     human moved to _archived_no_action/ by hand; see done-archive.js's own header on the
     same "always reversible" promise this endpoint already exists to uphold."""
     from app import _record_manual_requeue, _repeated_blocker_match, get_active_repo_root, logger, read_json_safe
+    requeue_feedback = None
+    _requeue_body = request.get_json(silent=True) or {}
+    if "feedback" in _requeue_body:
+        if not isinstance(_requeue_body["feedback"], str):
+            abort(400, description="feedback must be a string")
+        requeue_feedback = _clean_requeue_feedback(_requeue_body["feedback"])
     if state not in ("blocked", "needs-clarification", "done", "archived"):
         abort(400, description="only a blocked, needs-clarification, done, or archived task can be requeued")
     qdir, scope = _qdir_for_request(request.get_json(silent=True) or {})   # ?project=<repoRoot>: that registered project's queue, repo and pipeline
@@ -596,6 +666,11 @@ def api_task_requeue(state, task_id):
     if state == "needs-clarification" and (
         data.get("domain") == "adhoc" or data.get("source") in ("manual", "derived_task")
     ):
+        # ... unless the caller says the CAUSE of the stall is fixed ({"causeFixed": "<what was fixed>"}): then there is no question left to answer and the task
+        # goes back to adhoc/ for a fresh draft, the same move /answer makes (see _requeue_adhoc_cause_fixed).
+        _cause = _requeue_body.get("causeFixed")
+        if isinstance(_cause, str) and _cause.strip():
+            return _requeue_adhoc_cause_fixed(task_id, src, data, _cause.strip()[:600], qdir, scope)
         abort(400, description=(
             "this is an adhoc-shaped task -- send it back with the file-path picker (/resolve) or the answer box (/answer), "
             "which put it where the adhoc lane claims it; a plain requeue would strand it in pending/"
@@ -611,6 +686,12 @@ def api_task_requeue(state, task_id):
                 "actual root cause first (or confirm you already have), then requeue "
                 "again to proceed anyway."
             ))
+
+    # circuitBreaker (set by src/review-task.js when the fact-check rejection counter trips): a manual requeue would redo
+    # the same failing work, so refuse here. This runs before any branch handling or write to queue/pending/, so the task
+    # file stays in queue/blocked/. A missing or non-True field is a no-op.
+    if data.get("circuitBreaker") is True:
+        return jsonify({"error": "circuit_breaker"}), 409
 
     # If this task was already applied to a branch that never merged (task-disposition.js's
     # 'pending-merge' -- an agent/<id> branch exists, ahead of main, unmerged), a requeue is
@@ -740,6 +821,31 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Fresh read of the source file to ensure premium fields are preserved even if
+    # something between the initial read and this write modified the in-memory copy.
+    # This is the defensive pattern: re-read the file to get the canonical current
+    # values, then copy the premium fields from that fresh read.
+    current_src = read_json_safe(src) or {}
+    if "premiumPriority" in current_src:
+        fresh["premiumPriority"] = current_src["premiumPriority"]
+    if "premiumSetBy" in current_src:
+        fresh["premiumSetBy"] = current_src["premiumSetBy"]
+    if "premiumSetAt" in current_src:
+        fresh["premiumSetAt"] = current_src["premiumSetAt"]
+    if requeue_feedback is not None:
+        # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
+        prior = data.get("priorRejectionFeedback")
+        if isinstance(prior, list):
+            prior_list = list(prior)
+        elif isinstance(prior, str) and prior:
+            prior_list = [prior]
+        else:
+            prior_list = []
+        fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+        for ev in reversed(fresh.get("history") or []):
+            if isinstance(ev, dict) and ev.get("stage") == "requeued":
+                ev["requeueFeedback"] = requeue_feedback
+                break
     dest.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
@@ -777,6 +883,7 @@ def api_task_resolve_clarification(task_id):
     dest = adhoc_dir / f"{task_id}.json"
     if dest.exists():
         abort(409, description=f"'{task_id}' already has a task in adhoc/")
+    _carry_premium_fields(src, data)
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint="needs-clarification resolved via the file-path picker", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
@@ -817,8 +924,25 @@ def api_task_answer_clarification(task_id):
     session's transcript already gets folded in as (see api_discuss_end's needs-
     clarification branch), just without ever opening a session.
     Body: {"answer": "<free text, or the clicked option's label+description>"}."""
-    from app import _record_manual_requeue, read_json_safe
+    from app import _record_manual_requeue, read_json_safe, read_project_registry
     body = request.get_json(silent=True) or {}
+
+    # Extract project name using clear multi-line logic to avoid malformed ternary
+    if isinstance(body, dict) and "project" in body:
+        project_name = body["project"]
+    else:
+        project_name = request.args.get("project")
+    
+    # Validate project name against registered projects
+    if project_name:
+        registered_projects = read_project_registry()
+        valid_labels = [p.get("label", "") for p in registered_projects if isinstance(p, dict)]
+        # Also check against repoRoot for backward compatibility
+        valid_roots = [p.get("repoRoot", "") for p in registered_projects if isinstance(p, dict)]
+        
+        if project_name not in valid_labels and project_name not in valid_roots:
+            abort(400, description=f"unknown project '{project_name}' -- valid projects: {', '.join(valid_labels) or '(none registered)'}")
+    
     qdir, scope = _qdir_for_request(body)
     if not qdir:
         abort(404)
@@ -830,6 +954,12 @@ def api_task_answer_clarification(task_id):
     answer = (body.get("answer") or "").strip()
     if not answer:
         abort(400, description="answer is required")
+
+    # Persist the answer on the task record (needsClarification.answer field)
+    if "needsClarification" not in data:
+        data["needsClarification"] = {}
+    data["needsClarification"]["answer"] = answer
+    data["needsClarification"]["answeredAt"] = datetime.now(timezone.utc).isoformat()
 
     data.setdefault("promptContext", {})
     # A `Files:` line in the answer REPLACES the task's stale first one (same rule as the chat answer), so the guards read the corrected paths.
@@ -856,6 +986,7 @@ def api_task_answer_clarification(task_id):
     dest = adhoc_dir / f"{task_id}.json"
     if dest.exists():
         abort(409, description=f"'{task_id}' already has a task in adhoc/")
+    _carry_premium_fields(src, data)
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"needs-clarification answered from the picker: {answer[:200]}", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)

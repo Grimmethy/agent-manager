@@ -89,7 +89,11 @@ function ungroundedValueGate(ctx) {
     }
   }
   if (highPrecisionFlags.length > 0) {
-    const detail = highPrecisionFlags.map((f) => `${f.type}: ${f.detail}`).join('; ');
+    const sourceName = resolveSourceName(task);
+    const detail = highPrecisionFlags.map((f) => {
+      const ground = groundingRef ? `${sourceName} (ref: ${groundingRef})` : sourceName;
+      return `${f.type}: ${f.detail} in ${ground}`;
+    }).join('; ');
     const reason = `Deterministic gate: draft cites a value that appears nowhere in its real grounding source -- ${detail}. This fact-check flag is high-precision (almost never a false positive) and treated as disqualifying, not merely advisory context a vote could ignore -- no local-model review call spent on a draft already known to contain a hallucinated value.`;
     task.reviewProvider = 'deterministic-ungrounded-value';
     logFactCheckAudit(pipelineDir, { taskId: task.id, source: resolveSourceName(task), flags: highPrecisionFlags });
@@ -193,7 +197,7 @@ function emptyOutcomeGate(ctx) {
     task.reviewProvider = 'deterministic-empty-fail';
     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
     appendHistoryEvent(task, 'blocked', reason);
-    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+    return { succeeded: true, verdict: 'blocked', blockedReason: 'empty-payload-no-grounding', blockedStage: 'review', factCheckVerdict };
   }
   if (emptyOutcome === 'approve') {
     task.reviewedAt = new Date().toISOString();
@@ -337,6 +341,31 @@ function missingAcceptanceGate(ctx) {
 }
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
+function testCoverageGate(ctx) {
+  const { task, repoRootForCheck } = ctx;
+  // AGENT_MANAGER_REVIEW_TEST_GATE: off | report | enforce, default report (unknown value counts as report).
+  // off: gate does nothing.
+  // report: gate NEVER rejects. Writes on the task record the field testCoverageGate = { mode: 'report', wouldReject, files, reason } and lets review go on.
+  // enforce: this piece treats it like report (FF-3 adds the rejection).
+  // A draft with no diff (a decompose plan, a noop) is not looked at.
+  const envVal = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  const mode = envVal === 'off' ? 'off' : envVal === 'enforce' ? 'enforce' : 'report';
+  if (mode === 'off') return null;
+  // Skip drafts with no diff (decompose plan, noop).
+  const changedFiles = changedFilesOfDiff(task.rawDiff || '');
+  if (changedFiles.length === 0) return null;
+  const { testCoverageVerdict } = require('./review-test-coverage.js');
+  const verdict = testCoverageVerdict({
+    changedFiles: changedFiles.map((f) => ({ path: f, status: 'modified' })),
+    taskText: task.title || '',
+    repoRoot: repoRootForCheck,
+  });
+  const wouldReject = verdict.needsTest;
+  task.testCoverageGate = { mode: 'report', wouldReject, files: verdict.files, reason: verdict.reason };
+  return null;
+}
+
+// ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
 function missingCodeShapeGate(ctx) {
   const { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim } = ctx;
   // Enforce code-diff presence for a source that registers requireCodeShapeInCandidate (function_length_review; 2026-09-08 brain-dump
@@ -361,7 +390,7 @@ function missingCodeShapeGate(ctx) {
       && !/^(?:---|\+\+\+|@@)/m.test(trimmedImplResponse)
       && !/^(?:\+|-)(?!\s*$)\S/m.test(trimmedImplResponse)
       && !namesExtractedPieces(trimmedImplResponse)) {
-    const reason = 'Deterministic gate: missing-code-diff -- candidate drafts from this source must show the concrete change as a fenced code block or diff hunk, not prose-only commentary describing what should change. No local-model review call spent on a draft with no code shape at all.';
+    const reason = 'Deterministic gate: missing-code-diff -- candidate drafts from this source must show the concrete change as a fenced code block or diff hunk, not prose-only commentary describing what should change. No local-model review call spent on a draft with no code shape at all. Redraft: name each extracted function as `name(params)` and its return shape, or give a ```diff``` hunk.';
     task.reviewProvider = 'deterministic-missing-code-diff';
     recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
     appendHistoryEvent(task, 'blocked', reason);
@@ -389,9 +418,9 @@ function runDeterministicGates(base) {
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
   const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
-  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate], ctx2);
+  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate], ctx2);
   if (early2) return { early: early2 };
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate, runDeterministicGates };

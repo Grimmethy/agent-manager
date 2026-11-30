@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 
 // cause: merged | discarded | superseded-by-requeue | hub-retired | housekeeping
-const CAUSES = new Set(['merged', 'discarded', 'superseded-by-requeue', 'hub-retired', 'housekeeping']);
+const CAUSES = new Set(['merged', 'discarded', 'superseded-by-requeue', 'hub-retired', 'housekeeping', 'hub-auto-merged', 'user-discarded', 'decompose-auto-merged', 'task-retired']);
 const FILE = 'branch-removals.jsonl';
 
 const ledgerPath = (pipelineDir) => path.join(pipelineDir, 'queue', FILE);

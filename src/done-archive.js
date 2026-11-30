@@ -85,6 +85,50 @@ function monthBucket(d) {
 }
 
 /**
+ * Single source of truth for the queue/done/_archived/<YYYY-MM>/ destination that both
+ * archive passes write into. The month bucket comes from `now`, not from file mtime.
+ */
+function archiveRootDir(doneDir) {
+  return path.join(doneDir, ARCHIVE_DIRNAME);
+}
+
+function archiveDestDir(doneDir, now) {
+  return path.join(archiveRootDir(doneDir), monthBucket(new Date(now)));
+}
+
+/** Creates the destination directory (idempotent). */
+function ensureArchiveDir(destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
+}
+
+/**
+ * Move a single task file into the archive directory, creating it if needed.
+ * The destDirEnsuredRef object tracks whether ensureArchiveDir has been called
+ * to avoid redundant syscalls. ensureArchiveDir() is idempotent (fs.mkdirSync with
+ * { recursive: true }), so the flag is an optimization, not a correctness requirement.
+ * @param {string} srcPath - Full path to the source file
+ * @param {string} destDir - Archive destination directory
+ * @param {{ensured: boolean}} destDirEnsuredRef - Reference object tracking if dir was created
+ * @param {{moved: number, errors: string[]}} result - Result object to update
+ * @returns {boolean} true if moved successfully, false if error occurred
+ */
+function moveToArchive(srcPath, destDir, destDirEnsuredRef, result) {
+  if (!destDirEnsuredRef.ensured) {
+    ensureArchiveDir(destDir);
+    destDirEnsuredRef.ensured = true;
+  }
+  const dest = path.join(destDir, path.basename(srcPath));
+  try {
+    fs.renameSync(srcPath, dest);
+    result.moved++;
+    return true;
+  } catch (e) {
+    result.errors.push(`rename(${srcPath}): ${e.message}`);
+    return false;
+  }
+}
+
+/**
  * Scans queue/done/ TOP LEVEL ONLY (fs.readdirSync is non-recursive by nature -- never
  * descends into _archived_no_action/ or the dated _archived/<YYYY-MM>/ folders this itself
  * creates) and moves any *.json file whose mtime is older than the retention window into
@@ -105,8 +149,8 @@ function archiveDoneTasks({ pipelineDir, now = Date.now() }) {
     return result;
   }
 
-  const destDir = path.join(doneDir, ARCHIVE_DIRNAME, monthBucket(new Date(now)));
-  let destDirEnsured = false;
+  const destDir = archiveDestDir(doneDir, now);
+  const destDirEnsuredRef = { ensured: false };
 
   for (const entry of entries) {
     // isFile() + .json extension naturally excludes _archived/, _archived_no_action/, and
@@ -126,16 +170,7 @@ function archiveDoneTasks({ pipelineDir, now = Date.now() }) {
       continue;
     }
 
-    if (!destDirEnsured) {
-      fs.mkdirSync(destDir, { recursive: true });
-      destDirEnsured = true;
-    }
-    try {
-      fs.renameSync(src, path.join(destDir, entry.name));
-      result.moved++;
-    } catch (e) {
-      result.errors.push(`rename(${src}): ${e.message}`);
-    }
+    moveToArchive(src, destDir, destDirEnsuredRef, result);
   }
 
   return result;
@@ -156,23 +191,14 @@ function archiveDoneTasks({ pipelineDir, now = Date.now() }) {
  */
 function archiveSpecificDoneTasks({ pipelineDir, taskIds, now = Date.now() }) {
   const doneDir = path.join(pipelineDir, 'queue', 'done');
-  const destDir = path.join(doneDir, ARCHIVE_DIRNAME, monthBucket(new Date(now)));
+  const destDir = archiveDestDir(doneDir, now);
   const result = { moved: 0, missing: 0, errors: [] };
-  let destDirEnsured = false;
+  const destDirEnsuredRef = { ensured: false };
 
   for (const id of taskIds || []) {
     const src = path.join(doneDir, `${id}.json`);
     if (!fs.existsSync(src)) { result.missing++; continue; }
-    if (!destDirEnsured) {
-      fs.mkdirSync(destDir, { recursive: true });
-      destDirEnsured = true;
-    }
-    try {
-      fs.renameSync(src, path.join(destDir, `${id}.json`));
-      result.moved++;
-    } catch (e) {
-      result.errors.push(`rename(${src}): ${e.message}`);
-    }
+    moveToArchive(src, destDir, destDirEnsuredRef, result);
   }
   return result;
 }
@@ -204,7 +230,7 @@ function checkDue({ pipelineDir, now = Date.now() }) {
 // (not hand-duplicated as a glob elsewhere) so both consumers stay correct automatically as
 // new month buckets appear -- no consumer needs to know the naming scheme itself.
 function listArchivedMonthDirs(pipelineDir) {
-  const archiveRoot = path.join(pipelineDir, 'queue', 'done', ARCHIVE_DIRNAME);
+  const archiveRoot = archiveRootDir(path.join(pipelineDir, 'queue', 'done'));
   try {
     return fs.readdirSync(archiveRoot, { withFileTypes: true })
       .filter((e) => e.isDirectory())
@@ -215,7 +241,7 @@ function listArchivedMonthDirs(pipelineDir) {
 }
 
 module.exports = {
-  archiveDoneTasks, archiveSpecificDoneTasks, checkDue, listArchivedMonthDirs, retentionMs, statePath, monthBucket, ARCHIVE_DIRNAME,
+  archiveDoneTasks, archiveSpecificDoneTasks, checkDue, listArchivedMonthDirs, retentionMs, statePath, monthBucket, archiveDestDir, ensureArchiveDir, ARCHIVE_DIRNAME,
 };
 
 if (require.main === module) {

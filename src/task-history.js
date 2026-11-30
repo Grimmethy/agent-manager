@@ -60,6 +60,7 @@
 // ever asks "does this stage appear at all" via .some(), never counts individual entries,
 // so collapsing changes nothing about what they see.
 const COLLAPSIBLE_REPEAT_STAGES = new Set(['exhausted']);
+Object.freeze(COLLAPSIBLE_REPEAT_STAGES);
 
 // A long-running pass (a 20+ minute local agentic adhoc draft) mutates task.history in
 // memory the whole time it runs, but its caller only writes the task file back to disk
