@@ -96,6 +96,36 @@ def _clean_slate_for_fresh_adhoc_attempt(data):
         data["status"] = "pending"
 
 
+def _requeue_adhoc_cause_fixed(task_id, src, data, cause, qdir, scope):
+    """A needs-clarification task of the adhoc shape whose stall had a CAUSE that is now fixed (a merged fix, a known-fixed defect) goes back to adhoc/ for a
+    fresh draft. Until 2026-11-30 the requeue route refused every such task with a 400 and pointed at /answer, so the stalled-task worker's
+    REQUEUE-KNOWN-FIXED and REQUEUE-AFTER-FIX decisions failed for every adhoc task in needs-clarification (27 failed rows, 20 tasks, in two days) and the
+    tasks stayed parked although their fix had merged. /answer is the wrong door for them: it records a HUMAN DESIGN DECISION, and nobody decided anything.
+    Same move as /answer: clean slate, premium fields carried, the file leaves needs-clarification only after it is written into adhoc/."""
+    from app import _record_manual_requeue
+    now = datetime.now(timezone.utc).isoformat()
+    data.setdefault("promptContext", {})
+    data["promptContext"]["rawText"] = str(data["promptContext"].get("rawText") or "") + (
+        f"\n\nNOTE (automatic requeue, {now}): the earlier attempt stalled on a cause that has since been fixed: {cause}\n"
+        "No decision is needed from anyone. Implement the task as specified above."
+    )
+    _clean_slate_for_fresh_adhoc_attempt(data)
+    data.setdefault("history", []).append({
+        "stage": "needs-clarification-cause-fixed", "at": now,
+        "detail": f"Requeued to adhoc/ for a fresh draft: the cause of the stall is fixed ({cause[:300]}).",
+    })
+    adhoc_dir = qdir / "adhoc"
+    adhoc_dir.mkdir(parents=True, exist_ok=True)
+    dest = adhoc_dir / f"{task_id}.json"
+    if dest.exists():
+        abort(409, description=f"'{task_id}' already has a task in adhoc/")
+    _carry_premium_fields(src, data)
+    dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    src.unlink()
+    _record_manual_requeue(data, reason_hint=f"needs-clarification requeued, cause fixed: {cause[:200]}", requeue_writer="cause-fixed", pipeline_dir=scope["pipelineDir"] if scope else None)
+    return jsonify({"id": task_id, "requeued": True, "to": "adhoc"})
+
+
 _PREMIUM_FIELDS = ("premiumPriority", "premiumSetBy", "premiumSetAt")
 
 
@@ -636,6 +666,11 @@ def api_task_requeue(state, task_id):
     if state == "needs-clarification" and (
         data.get("domain") == "adhoc" or data.get("source") in ("manual", "derived_task")
     ):
+        # ... unless the caller says the CAUSE of the stall is fixed ({"causeFixed": "<what was fixed>"}): then there is no question left to answer and the task
+        # goes back to adhoc/ for a fresh draft, the same move /answer makes (see _requeue_adhoc_cause_fixed).
+        _cause = _requeue_body.get("causeFixed")
+        if isinstance(_cause, str) and _cause.strip():
+            return _requeue_adhoc_cause_fixed(task_id, src, data, _cause.strip()[:600], qdir, scope)
         abort(400, description=(
             "this is an adhoc-shaped task -- send it back with the file-path picker (/resolve) or the answer box (/answer), "
             "which put it where the adhoc lane claims it; a plain requeue would strand it in pending/"
