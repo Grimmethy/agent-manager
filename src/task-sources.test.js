@@ -3830,3 +3830,109 @@ test('nextAdhocTask is unchanged for a task with no prerequisiteHubs even while 
   const task = freshTaskSources(dir).nextAdhocTask();
   assert.equal(task && task.id, 'adhoc-plain-1');
 });
+
+// --- feature rank in the second claim path (FF-1/1d): nextAdhocTask must agree with pickClaimableTasks ---
+function withRankMap(ranks, fn) {
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-rank-'));
+  if (ranks) fs.writeFileSync(path.join(instancesDir, 'feature-rank.json'), JSON.stringify({ ranks, receivedAt: new Date().toISOString(), count: Object.keys(ranks).length }));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = instancesDir;
+  const featureRank = require('./feature-rank.js');
+  featureRank._resetCache();
+  try { return fn(); } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev;
+    featureRank._resetCache();
+  }
+}
+// Files are written oldest first, so "today's order" (mtime) is the order of the list.
+function adhocRepoWith(tasks) {
+  const dir = makeAdhocFixtureRepo();
+  let t = Date.now() / 1000 - 1000;
+  for (const task of tasks) {
+    writeAdhocFile(dir, `${task.id}.json`, { title: task.id, promptContext: { rawText: 'x' }, createdAt: '2026-11-30T00:00:00.000Z', ...task });
+    t += 10;
+    fs.utimesSync(path.join(dir, 'queue', 'adhoc', `${task.id}.json`), t, t);
+  }
+  return dir;
+}
+const firstAdhoc = (dir) => { const task = freshTaskSources(dir).nextAdhocTask(); return task && task.id; };
+
+test('nextAdhocTask: lower rank first, and a ranked task beats an older unranked one', () => {
+  withRankMap({ 'feature-a': 10, 'feature-b': 1 }, () => {
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'old-unranked' }, { id: 'rank-10', featureSlug: 'feature-a' }, { id: 'rank-1', featureSlug: 'feature-b' }])), 'rank-1');
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'old-unranked' }, { id: 'rank-10', featureSlug: 'feature-a' }])), 'rank-10');
+  });
+});
+
+test('nextAdhocTask: premium still beats rank 1, ranked or not', () => {
+  withRankMap({ 'feature-b': 1 }, () => {
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'rank-1', featureSlug: 'feature-b' }, { id: 'premium-unranked', premiumPriority: true }])), 'premium-unranked');
+  });
+});
+
+test('nextAdhocTask: a ranked adhoc file beats an unranked decompose child', () => {
+  withRankMap({ 'feature-b': 1 }, () => {
+    const tasks = [{ id: 'child-unranked', atomic: true }, { id: 'rank-1', featureSlug: 'feature-b' }];
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'rank-1');
+  });
+  withRankMap(null, () => {
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'plain-older' }, { id: 'child-unranked', atomic: true }])), 'child-unranked', 'without a map the decompose child keeps its bump');
+  });
+});
+
+test('nextAdhocTask: a missing map, or slugs the map does not list, give today\'s order', () => {
+  const tasks = [{ id: 'older', featureSlug: 'feature-a' }, { id: 'newer', featureSlug: 'feature-b' }];
+  withRankMap(null, () => { assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'older'); });
+  withRankMap({ 'something-else': 1 }, () => { assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'older'); });
+});
+
+test('both claim paths pick the same first task for the same fixture', () => {
+  const { pickClaimableTasks } = require('./next-claimable-task.js');
+  const fixtures = [
+    [{ id: 'old-unranked' }, { id: 'rank-10', featureSlug: 'feature-a' }, { id: 'rank-1', featureSlug: 'feature-b' }],
+    [{ id: 'rank-1', featureSlug: 'feature-b' }, { id: 'premium-unranked', premiumPriority: true }],
+    [{ id: 'older' }, { id: 'newer' }],
+  ];
+  withRankMap({ 'feature-a': 10, 'feature-b': 1 }, () => {
+    for (const tasks of fixtures) {
+      const viaAdhoc = firstAdhoc(adhocRepoWith(tasks));
+      // The same records as pending files, with the same ages, for the other path.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-both-'));
+      const pendingDir = path.join(dir, 'queue', 'pending');
+      fs.mkdirSync(pendingDir, { recursive: true });
+      let t = Date.now() / 1000 - 1000;
+      for (const task of tasks) {
+        const file = path.join(pendingDir, `${task.id}.json`);
+        fs.writeFileSync(file, JSON.stringify({ title: task.id, source: 'manual', domain: 'default', ...task }));
+        t += 10; fs.utimesSync(file, t, t);
+      }
+      const viaPending = pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0];
+      assert.equal(viaPending, `${viaAdhoc}.json`, JSON.stringify(tasks.map((x) => x.id)));
+    }
+  });
+});
+
+test('both claim paths rank a hub piece by its hub\'s featureSlug (FF-1/1e): a piece of a ranked hub goes before an older ranked task of a lower feature', () => {
+  const { pickClaimableTasks } = require('./next-claimable-task.js');
+  withRankMap({ 'feature-top': 1, 'feature-low': 7 }, () => {
+    const tasks = [{ id: 'older-low', featureSlug: 'feature-low' }, { id: 'piece-of-top', promptContext: { rawText: 'x', decomposedFrom: 'hub-top' } }];
+    const hub = { id: 'hub-top', featureSlug: 'feature-top', subTasks: [{ id: 'piece-of-top', status: 'pending' }] };
+    const adhocDir = adhocRepoWith(tasks);
+    fs.mkdirSync(path.join(adhocDir, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(adhocDir, 'queue', 'coordinating', 'hub-top.json'), JSON.stringify(hub));
+    assert.equal(firstAdhoc(adhocDir), 'piece-of-top');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-hubslug-'));
+    const pendingDir = path.join(dir, 'queue', 'pending');
+    fs.mkdirSync(pendingDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'queue', 'coordinating', 'hub-top.json'), JSON.stringify(hub));
+    let t = Date.now() / 1000 - 1000;
+    for (const task of tasks) { const file = path.join(pendingDir, `${task.id}.json`); fs.writeFileSync(file, JSON.stringify({ title: task.id, source: 'manual', domain: 'default', ...task })); t += 10; fs.utimesSync(file, t, t); }
+    assert.equal(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0], 'piece-of-top.json');
+    // the same fixture with the hub record gone: the piece is unranked and the ranked task goes first, in both paths
+    fs.rmSync(path.join(dir, 'queue', 'coordinating', 'hub-top.json'));
+    fs.rmSync(path.join(adhocDir, 'queue', 'coordinating', 'hub-top.json'));
+    assert.equal(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0], 'older-low.json');
+    assert.equal(firstAdhoc(adhocDir), 'older-low');
+  });
+});

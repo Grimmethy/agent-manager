@@ -9,6 +9,7 @@ const { openQueueCache, readTaskCached } = require('./queue-cache.js');
 const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js'); // AGENT_MANAGER_PRIORITY_MODE=group ranks by the authored group order; absent = the registered priority
 const { effectivePriority, rankPriorityOfTask, loadSourceRegistry, readTaskSafe, BOT_ADHOC_PRIORITY_PENALTY } = require('./workflow-priority.js');
 const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task lent to another node (leasedTo) is never claimed here
+const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -153,6 +154,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // <queue>/pending -> pipelineDir (hub-priority.js re-joins queue/coordinating itself).
   const pipelineDir = path.join(pendingDir, '..', '..');
   const hubKeyCache = new Map();
+  const featureSlugCache = new Map(); // hub id -> featureSlug or null: each hub record is read once per tick (FF-1/1e)
   const noHubKey = { rank: Infinity, createdAt: null };
 
   const { sourceEligibleHere, activeRepoIsCore } = require('./lib/source-scope.js');
@@ -293,7 +295,10 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // A premium task that keeps getting blocked rotates behind fresh premium work, but still ahead of the hub tier and everything else.
     const priority = (rankedPriority === -Infinity && rotationDemoted(task)) ? ROTATION_DEMOTED_PRIORITY : rankedPriority;
     const naturalPriority = hubTier ? rankPriorityOfTask(task, { hubTier: false }) : priority;
-    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium });
+    // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
+    // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
+    const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
+    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, featureRank });
   }
 
   pinned.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -303,7 +308,18 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // { rank, createdAt } pair regardless of which registration produced it. A per-task
   // compareKeys override would only make sense once a hub-tasks plugin can register a
   // genuinely different record shape -- not needed by S1.
-  rankable.sort((a, b) => (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs));
+  //
+  // FF-1: band first (premium > ranked > unranked), then featureRank ascending inside band 1,
+  // then the existing order (priority asc, hubKey, mtimeMs asc). Band 0 = premium (priority === -Infinity or ROTATION_DEMOTED_PRIORITY),
+  // band 1 = ranked (featureRank not null), band 2 = unranked (featureRank null but not premium).
+  // When the rank map is not ok every row is unranked, so the order is exactly today's order and nothing throws.
+  rankable.sort((a, b) => {
+    // The band rule itself lives in src/feature-rank.js (compareFeatureBand), shared with nextAdhocLikeTask in src/task-sources.js.
+    const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
+    const byBand = compareFeatureBand({ premium: isPremium(a), rank: a.featureRank }, { premium: isPremium(b), rank: b.featureRank });
+    if (byBand !== 0) return byBand;
+    return (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs);
+  });
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
   recordHubTierAudit(rankable, instancesDir);
   // Leave the top-ranked task for an idle preferred lane (see lanePreferenceGraceMs above), while it is still fresh.

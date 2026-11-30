@@ -474,3 +474,25 @@ test('stackedFromArgs: an empty branch value is passed on (and so refused), not 
   assert.deepEqual(stackedFromArgs({ '--stacked-branch': '' }), { branch: '', seq: 2, total: 2 });
   assert.throws(() => normalizeStacked(stackedFromArgs({ '--stacked-branch': '' })), /stacked\.branch/);
 });
+
+// --- featureSlug (feature pipeline-claims-tasks-by-feature-rank, FF-1/1b) ---
+test('queueAdhocTask stamps a top-level featureSlug when one is given, trims it, omits it otherwise and refuses an empty one', () => {
+  const dir = tmpPipeline();
+  const where = { pipelineDir: dir, domainsPath: path.join(dir, 'task-domains.json') };
+  const { record, filePath } = queueAdhocTask({ title: 'Ranked', promptContext: { rawText: 'x' }, featureSlug: ' sortable-feature-list ' }, where);
+  assert.equal(record.featureSlug, 'sortable-feature-list');
+  assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).featureSlug, 'sortable-feature-list');
+  assert.equal('featureSlug' in queueAdhocTask({ title: 'Unranked', promptContext: { rawText: 'x' } }, where).record, false);
+  assert.throws(() => queueAdhocTask({ title: 'Bad', promptContext: { rawText: 'x' }, featureSlug: '  ' }, where), /featureSlug must be a non-empty string/);
+  assert.throws(() => queueAdhocTask({ title: 'Bad', promptContext: { rawText: 'x' }, featureSlug: 7 }, where), /featureSlug must be a non-empty string/);
+});
+
+test('CLI: --feature-slug stamps featureSlug on the queued record; without the flag the field is absent', () => {
+  const dir = tmpPipeline();
+  const done = runCli(['--feature-slug', 'sortable-feature-list'], dir);
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(cliRecord(dir).featureSlug, 'sortable-feature-list');
+  const plain = tmpPipeline();
+  assert.equal(runCli([], plain).status, 0);
+  assert.equal('featureSlug' in cliRecord(plain), false);
+});

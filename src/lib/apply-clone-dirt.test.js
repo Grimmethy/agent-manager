@@ -165,3 +165,105 @@ test('apply-retry-check release test: pyc-only dirt counts as clean only when he
     for (const [k, v] of [['AGENT_MANAGER_APPLY_CLONE_HEAL', prevHeal], ['AGENT_MANAGER_APPLY_REPO_ROOT', prevRoot], ['AGENT_MANAGER_REPO_ROOT', prevRepo], ['AGENT_MANAGER_PIPELINE_DIR', prevPipe]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });
+
+// --- New: known-paths recovery (HUB0350 AC-2) ---
+
+const { classifyDirtyPaths, restoreKnownPaths, KNOWN_RECOVERABLE_PREFIXES } = require('./apply-clone-dirt.js');
+
+test('classifyDirtyPaths: splits porcelain into recoverable (known prefixes) and unattributable', () => {
+  const out = [
+    ' M Docs/CHANGE_REVIEW_CANDIDATES.md',
+    ' M Docs/CHANGE_REVIEW_CANDIDATES.md.bak',
+    ' M src/app.js',
+    ' M py/__pycache__/a.pyc',
+  ].join('\n');
+  const { recoverable, unattributable } = classifyDirtyPaths(out);
+  assert.deepEqual(recoverable.sort(), ['Docs/CHANGE_REVIEW_CANDIDATES.md', 'Docs/CHANGE_REVIEW_CANDIDATES.md.bak']);
+  assert.deepEqual(unattributable.sort(), ['py/__pycache__/a.pyc', 'src/app.js']);
+});
+
+test('classifyDirtyPaths: empty input returns empty arrays', () => {
+  const { recoverable, unattributable } = classifyDirtyPaths('');
+  assert.deepEqual(recoverable, []);
+  assert.deepEqual(unattributable, []);
+});
+
+test('classifyDirtyPaths: exact match and prefix match both classify as recoverable', () => {
+  const out = ' M Docs/CHANGE_REVIEW_CANDIDATES.md\n M Docs/OTHER.md';
+  const { recoverable, unattributable } = classifyDirtyPaths(out);
+  assert.deepEqual(recoverable, ['Docs/CHANGE_REVIEW_CANDIDATES.md']);
+  assert.deepEqual(unattributable, ['Docs/OTHER.md']);
+});
+
+test('restoreKnownPaths: restores tracked known paths via git checkout HEAD', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'known-recover-'));
+  const bare = path.join(root, 'origin.git');
+  const repo = path.join(root, 'repo');
+  git(root, 'init', '--bare', '-b', 'main', bare);
+  git(root, 'clone', '-q', bare, repo);
+  git(repo, 'config', 'user.email', 't@example.com');
+  git(repo, 'config', 'user.name', 'T');
+  fs.mkdirSync(path.join(repo, 'Docs'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'Docs', 'CHANGE_REVIEW_CANDIDATES.md'), 'original content\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', 'init'); git(repo, 'push', '-q', 'origin', 'main');
+
+  // Modify the known path
+  fs.writeFileSync(path.join(repo, 'Docs', 'CHANGE_REVIEW_CANDIDATES.md'), 'dirty content\n');
+
+  const calls = [];
+  const run = (args) => { calls.push(args.slice()); return git(repo, ...args); };
+  const { restored, failed } = restoreKnownPaths(run);
+  assert.deepEqual(restored, ['Docs/CHANGE_REVIEW_CANDIDATES.md']);
+  assert.deepEqual(failed, []);
+  assert.equal(fs.readFileSync(path.join(repo, 'Docs', 'CHANGE_REVIEW_CANDIDATES.md'), 'utf8'), 'original content\n');
+  // Verify git checkout HEAD was called
+  assert.ok(calls.some((c) => c[0] === 'checkout' && c[1] === 'HEAD'));
+});
+
+test('assertCleanTree: recovers known paths and proceeds without error', () => {
+  const prev = process.env.AGENT_MANAGER_APPLY_CLONE_HEAL;
+  process.env.AGENT_MANAGER_APPLY_CLONE_HEAL = 'on';
+  try {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'known-assert-clean-'));
+    const bare = path.join(root, 'origin.git');
+    const repo = path.join(root, 'repo');
+    git(root, 'init', '--bare', '-b', 'main', bare);
+    git(root, 'clone', '-q', bare, repo);
+    git(repo, 'config', 'user.email', 't@example.com');
+    git(repo, 'config', 'user.name', 'T');
+    fs.mkdirSync(path.join(repo, 'Docs'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'Docs', 'CHANGE_REVIEW_CANDIDATES.md'), 'original\n');
+    fs.writeFileSync(path.join(repo, 'src.js'), 'code\n');
+    git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', 'init'); git(repo, 'push', '-q', 'origin', 'main');
+
+    // Dirty only the known path
+    fs.writeFileSync(path.join(repo, 'Docs', 'CHANGE_REVIEW_CANDIDATES.md'), 'dirty\n');
+    const runner = createRealGitRunner(repo);
+    runner.assertCleanTree(); // should NOT throw -- recovers the known path
+    assert.equal(fs.readFileSync(path.join(repo, 'Docs', 'CHANGE_REVIEW_CANDIDATES.md'), 'utf8'), 'original\n');
+  } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_APPLY_CLONE_HEAL; else process.env.AGENT_MANAGER_APPLY_CLONE_HEAL = prev; }
+});
+
+test('assertCleanTree: unattributable dirty paths still throw with the required error substring', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unattr-assert-clean-'));
+  const bare = path.join(root, 'origin.git');
+  const repo = path.join(root, 'repo');
+  git(root, 'init', '--bare', '-b', 'main', bare);
+  git(root, 'clone', '-q', bare, repo);
+  git(repo, 'config', 'user.email', 't@example.com');
+  git(repo, 'config', 'user.name', 'T');
+  fs.writeFileSync(path.join(repo, 'src.js'), 'code\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', 'init'); git(repo, 'push', '-q', 'origin', 'main');
+
+  // Dirty an unattributable path
+  fs.writeFileSync(path.join(repo, 'src.js'), 'dirty\n');
+  const runner = createRealGitRunner(repo);
+  assert.throws(() => runner.assertCleanTree(), (e) => {
+    const msg = e.message;
+    return /apply clone is dirty \(uncommitted tracked changes: src\.js\) -- refusing to switch branches/.test(msg);
+  });
+});
+
+test('KNOWN_RECOVERABLE_PREFIXES: initial value includes Docs/CHANGE_REVIEW_CANDIDATES.md', () => {
+  assert.ok(KNOWN_RECOVERABLE_PREFIXES.includes('Docs/CHANGE_REVIEW_CANDIDATES.md'));
+});

@@ -14,6 +14,56 @@
 const GENERATED_RE = /(?:^|\/)__pycache__\/|\.py[co]$/;
 const isGeneratedPath = (p) => GENERATED_RE.test(String(p || '').replace(/\\/g, '/'));
 
+// Known pipeline-generated paths that the apply pipeline is allowed to
+// overwrite/clean before switching branches. Updated by ops, not by
+// runtime discovery. Each entry is an exact path or a prefix (paths starting
+// with <prefix>/ also match).
+const KNOWN_RECOVERABLE_PREFIXES = ['Docs/CHANGE_REVIEW_CANDIDATES.md'];
+
+// Classify dirty porcelain lines into recoverable (known pipeline paths) vs
+// unattributable (anything else). Returns { recoverable: string[], unattributable: string[] }
+// where each entry is the raw file path (no status prefix).
+function classifyDirtyPaths(porcelain) {
+  const recoverable = [];
+  const unattributable = [];
+  for (const line of String(porcelain || '').split('\n').filter(Boolean)) {
+    const file = line.slice(3).replace(/^"|"$/g, '');
+    const isKnown = KNOWN_RECOVERABLE_PREFIXES.some(
+      (prefix) => file === prefix || file.startsWith(prefix)
+    );
+    if (isKnown) {
+      recoverable.push(file);
+    } else {
+      unattributable.push(file);
+    }
+  }
+  return { recoverable, unattributable };
+}
+
+// Attempt to restore known recoverable paths to their HEAD state.
+// Strategy: `git checkout HEAD -- <path>` for each known path. If HEAD doesn't
+// have it (e.g. new file), fall back to removing it from the index and worktree.
+// Returns { restored: string[], failed: string[] }.
+function restoreKnownPaths(run) {
+  const restored = [];
+  const failed = [];
+  for (const prefix of KNOWN_RECOVERABLE_PREFIXES) {
+    try {
+      run(['checkout', 'HEAD', '--', prefix]);
+      restored.push(prefix);
+    } catch {
+      try {
+        run(['rm', '--cached', prefix]);
+        run(['rm', '-f', prefix]);
+        restored.push(prefix);
+      } catch (err) {
+        failed.push(prefix);
+      }
+    }
+  }
+  return { restored, failed };
+}
+
 function healMode() {
   const v = String(process.env.AGENT_MANAGER_APPLY_CLONE_HEAL || 'dry-run').toLowerCase();
   return v === 'off' || v === 'false' || v === '0' ? 'off' : v === 'on' || v === 'true' || v === '1' ? 'on' : 'dry-run';
@@ -54,4 +104,4 @@ function healGeneratedDirt(run, { mode = healMode() } = {}) {
   return result;
 }
 
-module.exports = { isGeneratedPath, classifyStatus, healGeneratedDirt, healMode };
+module.exports = { isGeneratedPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, KNOWN_RECOVERABLE_PREFIXES };
