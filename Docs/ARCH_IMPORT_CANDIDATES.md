@@ -489,3 +489,23 @@ Benefits:
 - Guards against ID-reuse hazards in local-model workflows where retries or parallel calls generate the same task ID, ensuring completion marks are occurrence-aware.
 - Provides a regression baseline for future queue-state changes (e.g., new terminal dispositions, state file format migrations) so operators can verify survival guarantees hold.
 - Aligns agent-manager's queue integrity with the bytedance-deer-flow pattern of explicit restart-recovery testing, which caught real bugs in persisted queue systems.
+
+### AC-20 · Prepare-then-apply version handshake for branch preparation
+Strength: Strong
+Source: git-version-handshake-pattern — "Verify target state hasn't changed between preparation and application"
+Files: src/apply-branch-prep-route.js, src/agentic-draft-common.js, src/apply-task.js
+
+Problem:
+`prepareApplyBranch()` in `src/apply-branch-prep-route.js` prepares a git branch (resetToMain, deleteBranch, createBranch, or prepareStackedBranch) and returns branch metadata, but does not capture a version token. `applyPartialDiff()` in `src/agentic-draft-common.js` applies a diff to a worktree without verifying the target branch state hasn't changed between preparation and application. This creates a race condition window where the branch could be modified (e.g., by another apply, a push, or a manual edit) between preparation and application, leading to incorrect or lost changes.
+
+Solution:
+1. Modify `prepareApplyBranch()` to capture the HEAD SHA of the prepared branch using `gitRunner.revParseHead(branchName)` and return it as a `targetVersion` field in the result object.
+2. Modify `applyPartialDiff()` to accept an optional `options` parameter with `versionToken` and `branchName`. Before applying the diff, verify the current HEAD SHA of the branch matches the provided token. If mismatched, return `{ applied: false, reason: 'version mismatch: ...' }` with a clear error message.
+3. Update `apply-task.js` to destructure `targetVersion` from `prepareApplyBranch()` and store it on the task object as `task.applyBranchVersion`.
+4. Update the call to `applyPartialDiff()` in `runAgenticDraftInWorktree()` to pass the version token from the task.
+
+Benefits:
+- Prevents silent data loss or incorrect changes when the branch state changes between preparation and application.
+- Provides clear error messages when version mismatch is detected, making debugging easier.
+- Aligns with git best practices for optimistic locking and version control hygiene.
+- Adds a defensive layer against race conditions in multi-apply scenarios.
