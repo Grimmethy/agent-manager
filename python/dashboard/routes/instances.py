@@ -404,6 +404,28 @@ def api_instance_assignable_tasks(instance_id):
     except Exception as e:  # noqa: BLE001 -- best-effort; an empty list is a safe fallback for a dropdown
         print(f"[assignable-tasks] failed for {instance_id} (non-fatal): {e}", file=sys.stderr, flush=True)
         items = []
+    # Rank fields (featureSlug/featureRank/rankReason): one CLI call per request, no cache. A failure leaves the items without rank fields.
+    if items:
+        try:
+            rcp = subprocess.run(
+                ["node", str(script), "--list-rank-reasons", str(qdir)],
+                capture_output=True, text=True, timeout=15,
+                env={**os.environ, **read_env_file(ENV_FILE_PATH)},
+            )
+            if rcp.returncode != 0:
+                raise RuntimeError(f"exit {rcp.returncode}: {(rcp.stderr or '').strip()[:200]}")
+            rank_map = json.loads((rcp.stdout or "").strip() or "{}")
+            if not isinstance(rank_map, dict):
+                raise ValueError("rank map is not an object")
+            for it in items:
+                entry = rank_map.get(it.get("id"))
+                if not isinstance(entry, dict):
+                    entry = {}
+                it["featureSlug"] = entry.get("featureSlug")
+                it["featureRank"] = entry.get("featureRank")
+                it["rankReason"] = entry.get("rankReason")
+        except Exception as e:  # noqa: BLE001 -- best-effort; items are still returned without rank fields
+            print(f"[assignable-tasks] rank reasons failed for {instance_id} (non-fatal): {e}", file=sys.stderr, flush=True)
     return jsonify({"items": items})
 
 
