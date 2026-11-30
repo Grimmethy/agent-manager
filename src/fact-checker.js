@@ -766,6 +766,8 @@ function stripVendoredDiffSections(text) {
   }).join('\n');
 }
 
+const { isCodeAddressUrl, extractStdlibConstants } = require('./fact-check-exemptions.js');
+
 function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
   if (!sourceText) return [];
   const flags = [];
@@ -776,11 +778,13 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
   const testFixtureFields = fieldsOnlyInAddedTestFiles(draftText);
   const echoMarkers = extractEchoMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
+  const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
 
   const urls = [...new Set(scannableText.match(URL_RE) || [])];
   for (const raw of urls) {
     const url = raw.replace(/[.,;:]+$/, ''); // strip trailing sentence punctuation
     if (PLACEHOLDER_RE.test(url)) continue;
+    if (isCodeAddressUrl(url)) continue;   // a template the code fills in, or this machine's loopback address: code, not a cited fact
     if (testFixtureUrls.has(url)) continue;
     if (sourceText.includes(url)) continue;
     if (isNamedServiceUrl(url, sourceText)) continue;
@@ -797,6 +801,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
     if (echoMarkers.has(field)) continue;
     if (templatePlaceholders.has(field)) continue;
     if (isPlatformConstant(field)) continue;
+    if (stdlibConstants.has(field)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
     flags.push({ type: 'ungrounded-field', detail: field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
