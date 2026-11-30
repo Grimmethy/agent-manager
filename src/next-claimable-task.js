@@ -9,7 +9,7 @@ const { openQueueCache, readTaskCached } = require('./queue-cache.js');
 const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js'); // AGENT_MANAGER_PRIORITY_MODE=group ranks by the authored group order; absent = the registered priority
 const { effectivePriority, rankPriorityOfTask, loadSourceRegistry, readTaskSafe, BOT_ADHOC_PRIORITY_PENALTY } = require('./workflow-priority.js');
 const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task lent to another node (leasedTo) is never claimed here
-const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
+const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -128,6 +128,68 @@ function recordHubTierAudit(rankable, instancesDir) {
     fs.mkdirSync(instancesDir, { recursive: true });
     fs.appendFileSync(file, JSON.stringify(entry) + '\n');
   } catch (_) { /* audit is best-effort */ }
+}
+
+// Audit trail for the feature-rank order (FF-1/1f), modelled on recordHubTierAudit: when the head of the queue is there BECAUSE of its feature rank
+// (another task would be first under the same order without rank), append one JSON line to feature-rank-claim-audit.log in the instances dir. A line
+// identical to the last one (same task, same displaced task) is not written again, so idle ticks do not grow the log. Best-effort: never affects claiming.
+// (Its own file: feature-rank-audit.log already holds the rank map's state changes, written by src/feature-rank.js, with another row shape.)
+// `withoutRank` is the comparator of before (priority, hub key, mtime); premium rows sort first in it too, so a premium head is never audited here.
+function recordFeatureRankAudit(rankable, instancesDir, withoutRank) {
+  try {
+    const head = rankable[0];
+    if (!head || head.featureRank === null || head.featureRank === undefined) return;
+    const first = rankable.slice().sort(withoutRank)[0];
+    if (!first || first.id === head.id) return;
+    const file = path.join(instancesDir, 'feature-rank-claim-audit.log');
+    const entry = {
+      ts: new Date().toISOString(), taskId: head.id, featureSlug: head.featureSlug || null, rank: head.featureRank,
+      displacedTaskId: first.id, displacedRank: first.featureRank === undefined ? null : first.featureRank, displacedPriority: first.priority,
+    };
+    try {
+      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+      const last = JSON.parse(lines[lines.length - 1]);
+      if (last.taskId === entry.taskId && last.displacedTaskId === entry.displacedTaskId) return;
+    } catch (_) { /* no log yet / unreadable last line -- write */ }
+    fs.mkdirSync(instancesDir, { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  } catch (_) { /* audit is best-effort */ }
+}
+
+// Why a task stands where it does in the feature-rank order, as one short string for the dashboard. Pure.
+//   premium                      it is premium: rank does not order it
+//   rank 2 (slug)                its feature is ranked
+//   rank not synced              it has a feature but there is no usable rank map (Feature Forge has not pushed one)
+//   unranked (slug not ranked)   it has a feature the map does not list (a Done feature, or one below the pushed order)
+//   unranked                     it belongs to no feature
+function rankReason({ premium, featureSlug, featureRank, mapOk }) {
+  if (premium) return 'premium';
+  if (!featureSlug) return 'unranked';
+  if (!mapOk) return 'rank not synced';
+  if (typeof featureRank === 'number') return `rank ${featureRank} (${featureSlug})`;
+  return `unranked (${featureSlug} not ranked)`;
+}
+
+// { <task id>: { featureSlug, featureRank, rankReason } } for every task in queue/pending and queue/adhoc: what the dashboard shows beside a task.
+// A function of its own, NOT fields on listAssignableTasks rows: that row shape is the assign-task dropdown's API and its tests forbid added fields
+// (the piece as filed asked for fields on the rows; this keeps the contract and gives the same facts by task id). Read-only; an unreadable folder is skipped.
+function listRankReasons(queueDir) {
+  const pipelineDir = path.join(queueDir, '..');
+  const cache = new Map();
+  const mapOk = readRankMap().ok === true;
+  const out = {};
+  for (const sub of ['pending', 'adhoc']) {
+    let names = [];
+    try { names = fs.readdirSync(path.join(queueDir, sub)).filter((f) => f.endsWith('.json')); } catch (_) { continue; }
+    for (const name of names) {
+      const { task } = readTaskSafe(path.join(queueDir, sub, name));
+      if (!task) continue;
+      const featureSlug = resolveFeatureSlug(pipelineDir, task, cache);
+      const featureRank = featureSlug && mapOk ? rankForSlug(featureSlug) : null;
+      out[task.id || name.replace(/\.json$/, '')] = { featureSlug, featureRank, rankReason: rankReason({ premium: !!task.premiumPriority, featureSlug, featureRank, mapOk }) };
+    }
+  }
+  return out;
 }
 
 // Returns every filename in pendingDir this instance may claim, in claim-attempt order:
@@ -298,7 +360,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
     const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
-    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, featureRank });
+    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
   }
 
   pinned.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -313,15 +375,17 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // then the existing order (priority asc, hubKey, mtimeMs asc). Band 0 = premium (priority === -Infinity or ROTATION_DEMOTED_PRIORITY),
   // band 1 = ranked (featureRank not null), band 2 = unranked (featureRank null but not premium).
   // When the rank map is not ok every row is unranked, so the order is exactly today's order and nothing throws.
+  const withoutRank = (a, b) => (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs);
   rankable.sort((a, b) => {
     // The band rule itself lives in src/feature-rank.js (compareFeatureBand), shared with nextAdhocLikeTask in src/task-sources.js.
     const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
     const byBand = compareFeatureBand({ premium: isPremium(a), rank: a.featureRank }, { premium: isPremium(b), rank: b.featureRank });
     if (byBand !== 0) return byBand;
-    return (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs);
+    return withoutRank(a, b);
   });
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
   recordHubTierAudit(rankable, instancesDir);
+  recordFeatureRankAudit(rankable, instancesDir, withoutRank);
   // Leave the top-ranked task for an idle preferred lane (see lanePreferenceGraceMs above), while it is still fresh.
   const now = opts.now !== undefined ? opts.now : Date.now();
   const graceMs = opts.graceMs !== undefined ? opts.graceMs : lanePreferenceGraceMs();
@@ -456,7 +520,7 @@ function listAssignableTasks(queueDir, instanceId) {
   return out;
 }
 
-module.exports = { pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
+module.exports = { rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
 
 // --- CLI --------------------------------------------------------------------------
 // Two modes:

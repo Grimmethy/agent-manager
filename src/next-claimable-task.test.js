@@ -1444,3 +1444,88 @@ test('pinned still first: a pinned task goes before everything, regardless of ra
     assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1'), ['pinned-task.json', 'rank-1-task.json', 'unranked-task.json']);
   } finally { cleanup(); }
 });
+
+// --- claim-order audit and rank reason (FF-1/1f) ---
+const { rankReason, listRankReasons } = require('./next-claimable-task.js');
+const claimAudit = (instancesDir) => { try { return fs.readFileSync(path.join(instancesDir, 'feature-rank-claim-audit.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+// Two files with set ages: `older` is first under the order without rank.
+function agedPending(tasks) {
+  const pendingDir = setupPending();
+  let t = Date.now() / 1000 - 1000;
+  for (const [id, fields] of tasks) { writeTask(pendingDir, id, { source: 'trouble_log', ...fields }); t += 10; fs.utimesSync(path.join(pendingDir, `${id}.json`), t, t); }
+  return pendingDir;
+}
+
+test('claim audit: one line when rank puts a task ahead of the one that would be first without rank; no second line for the same pair', () => {
+  const pendingDir = agedPending([['older-unranked', {}], ['newer-ranked', { featureSlug: 'feature-a' }]]);
+  const { instancesDir, cleanup } = setupRankMap({ 'feature-a': 2 });
+  try {
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 }), ['newer-ranked.json', 'older-unranked.json']);
+    const rows = claimAudit(instancesDir);
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].taskId, rows[0].featureSlug, rows[0].rank, rows[0].displacedTaskId, rows[0].displacedRank], ['newer-ranked', 'feature-a', 2, 'older-unranked', null]);
+    assert.equal(typeof rows[0].displacedPriority, 'number');
+    assert.ok(!Number.isNaN(Date.parse(rows[0].ts)));
+    pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 });
+    pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 });
+    assert.equal(claimAudit(instancesDir).length, 1, 'idle ticks do not grow the log');
+    writeTask(pendingDir, 'oldest-unranked', { source: 'trouble_log' });
+    const old = Date.now() / 1000 - 5000; fs.utimesSync(path.join(pendingDir, 'oldest-unranked.json'), old, old);
+    pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 });
+    assert.deepEqual(claimAudit(instancesDir).map((r) => r.displacedTaskId), ['older-unranked', 'oldest-unranked'], 'another displaced task is a new line');
+  } finally { cleanup(); }
+});
+
+test('claim audit: nothing is written when rank changes nothing, when the head is premium, or when there is no map', () => {
+  const a = setupRankMap({ 'feature-a': 2 });
+  try {
+    pickClaimableTasks(agedPending([['older-ranked', { featureSlug: 'feature-a' }], ['newer-unranked', {}]]), 'worker-1', { graceMs: 0 });   // first either way
+    pickClaimableTasks(agedPending([['older-unranked', {}], ['newer-premium', { premiumPriority: true, featureSlug: 'feature-a' }]]), 'worker-1', { graceMs: 0 });
+    pickClaimableTasks(agedPending([['only-unranked', {}]]), 'worker-1', { graceMs: 0 });
+    assert.deepEqual(claimAudit(a.instancesDir), []);
+  } finally { a.cleanup(); }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-rank-map-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR; process.env.AGENT_MANAGER_INSTANCES_DIR = dir; require('./feature-rank.js')._resetCache();
+  try {
+    const pendingDir = agedPending([['older-unranked', {}], ['newer-with-slug', { featureSlug: 'feature-a' }]]);
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 }), ['older-unranked.json', 'newer-with-slug.json']);
+    assert.deepEqual(claimAudit(dir), []);
+  } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; require('./feature-rank.js')._resetCache(); }
+});
+
+test('rankReason: premium, ranked, not synced, a slug the map does not list, and no feature', () => {
+  assert.equal(rankReason({ premium: true, featureSlug: 'a', featureRank: 1, mapOk: true }), 'premium');
+  assert.equal(rankReason({ premium: false, featureSlug: 'feature-a', featureRank: 2, mapOk: true }), 'rank 2 (feature-a)');
+  assert.equal(rankReason({ premium: false, featureSlug: 'feature-a', featureRank: null, mapOk: false }), 'rank not synced');
+  assert.equal(rankReason({ premium: false, featureSlug: 'feature-z', featureRank: null, mapOk: true }), 'unranked (feature-z not ranked)');
+  assert.equal(rankReason({ premium: false, featureSlug: null, featureRank: null, mapOk: true }), 'unranked');
+  assert.equal(rankReason({ premium: false, featureSlug: null, featureRank: null, mapOk: false }), 'unranked');
+});
+
+test('listRankReasons gives the rank facts per task id for pending and adhoc, a hub piece by its hub, and leaves listAssignableTasks rows unchanged', () => {
+  const pendingDir = setupPending();
+  const queueDir = path.join(pendingDir, '..');
+  fs.mkdirSync(path.join(queueDir, 'adhoc'), { recursive: true });
+  fs.mkdirSync(path.join(queueDir, 'coordinating'), { recursive: true });
+  fs.writeFileSync(path.join(queueDir, 'coordinating', 'hub-top.json'), JSON.stringify({ id: 'hub-top', featureSlug: 'feature-a' }));
+  writeTask(pendingDir, 'ranked', { source: 'trouble_log', featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'plain', { source: 'trouble_log' });
+  writeTask(pendingDir, 'prem', { source: 'trouble_log', premiumPriority: true, featureSlug: 'feature-a' });
+  fs.writeFileSync(path.join(queueDir, 'adhoc', 'piece.json'), JSON.stringify({ id: 'piece', title: 'p', promptContext: { rawText: 'x', decomposedFrom: 'hub-top' } }));
+  fs.writeFileSync(path.join(queueDir, 'adhoc', 'other.json'), JSON.stringify({ id: 'other', title: 'o', featureSlug: 'feature-z', promptContext: { rawText: 'x' } }));
+  const { cleanup } = setupRankMap({ 'feature-a': 3 });
+  try {
+    assert.deepEqual(listRankReasons(queueDir), {
+      ranked: { featureSlug: 'feature-a', featureRank: 3, rankReason: 'rank 3 (feature-a)' },
+      plain: { featureSlug: null, featureRank: null, rankReason: 'unranked' },
+      prem: { featureSlug: 'feature-a', featureRank: 3, rankReason: 'premium' },
+      piece: { featureSlug: 'feature-a', featureRank: 3, rankReason: 'rank 3 (feature-a)' },
+      other: { featureSlug: 'feature-z', featureRank: null, rankReason: 'unranked (feature-z not ranked)' },
+    });
+    assert.ok(listAssignableTasks(queueDir, 'worker-1').every((r) => !('rankReason' in r) && !('featureSlug' in r) && !('featureRank' in r)));
+  } finally { cleanup(); }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-rank-map-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR; process.env.AGENT_MANAGER_INSTANCES_DIR = dir; require('./feature-rank.js')._resetCache();
+  try { assert.equal(listRankReasons(queueDir).ranked.rankReason, 'rank not synced'); assert.deepEqual(listRankReasons(path.join(dir, 'nowhere')), {}); }
+  finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; require('./feature-rank.js')._resetCache(); }
+});
