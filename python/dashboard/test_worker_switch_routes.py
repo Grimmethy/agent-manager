@@ -74,7 +74,7 @@ class WorkerSwitchRoutesTest(unittest.TestCase):
     def test_switching_off_sets_only_that_worker_creates_the_marker_and_survives_a_second_poll(self):
         r = self._set("worker-cloud", {"enabled": False})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.get_json(), {"instanceId": "worker-cloud", "enabled": False, "disabled": True})
+        self.assertEqual(r.get_json(), {"instanceId": "worker-cloud", "enabled": False, "disabled": True, "onUntil": None})
         self.assertTrue((self.switches / "worker-cloud").is_file())
         for _ in range(2):
             got = self._instances()
@@ -91,7 +91,7 @@ class WorkerSwitchRoutesTest(unittest.TestCase):
     def test_switching_on_removes_the_marker_and_is_idempotent_even_for_a_stale_or_unknown_id(self):
         self._set("worker-cloud", {"enabled": False})
         r = self._set("worker-cloud", {"enabled": True})
-        self.assertEqual(r.get_json(), {"instanceId": "worker-cloud", "enabled": True, "disabled": False})
+        self.assertEqual(r.get_json(), {"instanceId": "worker-cloud", "enabled": True, "disabled": False, "onUntil": None})
         self.assertFalse((self.switches / "worker-cloud").exists())
         self.assertEqual(self._set("worker-cloud", {"enabled": True}).status_code, 200)
         worker_switch.set_worker_enabled("worker-gone", False)
@@ -135,6 +135,95 @@ class WorkerSwitchRoutesTest(unittest.TestCase):
         node = lambda *a: subprocess.run(["node", str(worker_switch.SWITCH_JS), *a], capture_output=True, text=True, env=os.environ.copy())
         self.assertEqual(node("is-disabled", "worker-cloud").returncode, 0)
         self.assertEqual(json.loads(node("list").stdout), ["worker-cloud"])
+
+    def test_switching_on_with_hours_writes_until_file_and_returns_on_until(self):
+        r = self._set("worker-cloud", {"enabled": True, "hours": 2})
+        self.assertEqual(r.status_code, 200)
+        json_resp = r.get_json()
+        self.assertEqual(json_resp["enabled"], True)
+        self.assertIs(json_resp["disabled"], False)
+        self.assertIn("onUntil", json_resp)
+        self.assertIsNotNone(json_resp["onUntil"])
+        # The .until file should exist
+        self.assertTrue((self.switches / "worker-cloud.until").is_file())
+        # Parse the file and verify the structure
+        marker = json.loads((self.switches / "worker-cloud.until").read_text())
+        self.assertIn("until", marker)
+        self.assertIn("setAt", marker)
+        self.assertEqual(marker["source"], "dashboard")
+        # Verify the until time is approximately 2 hours from now
+        from datetime import timedelta
+        expected_until = datetime.now(timezone.utc) + timedelta(hours=2)
+        actual_until = datetime.fromisoformat(marker["until"].replace("Z", "+00:00"))
+        diff = abs((actual_until - expected_until).total_seconds())
+        self.assertLess(diff, 5, "until time should be within 5 seconds of now + 2 hours")
+
+    def test_switching_on_without_hours_clears_until_file(self):
+        # First set a until time
+        self._set("worker-cloud", {"enabled": True, "hours": 1})
+        self.assertTrue((self.switches / "worker-cloud.until").is_file())
+        # Now switch on without hours
+        r = self._set("worker-cloud", {"enabled": True})
+        self.assertEqual(r.status_code, 200)
+        json_resp = r.get_json()
+        self.assertEqual(json_resp["enabled"], True)
+        self.assertIsNone(json_resp["onUntil"])
+        # The .until file should be removed
+        self.assertFalse((self.switches / "worker-cloud.until").exists())
+
+    def test_switching_off_clears_until_file(self):
+        # First set a until time
+        self._set("worker-cloud", {"enabled": True, "hours": 1})
+        self.assertTrue((self.switches / "worker-cloud.until").is_file())
+        # Now switch off
+        r = self._set("worker-cloud", {"enabled": False})
+        self.assertEqual(r.status_code, 200)
+        json_resp = r.get_json()
+        self.assertEqual(json_resp["enabled"], False)
+        self.assertIsNone(json_resp["onUntil"])
+        # The .until file should be removed
+        self.assertFalse((self.switches / "worker-cloud.until").exists())
+
+    def test_hours_zero_returns_400_and_writes_nothing(self):
+        r = self._set("worker-cloud", {"enabled": True, "hours": 0})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse((self.switches / "worker-cloud.until").exists())
+
+    def test_hours_negative_returns_400_and_writes_nothing(self):
+        r = self._set("worker-cloud", {"enabled": True, "hours": -1})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse((self.switches / "worker-cloud.until").exists())
+
+    def test_hours_text_returns_400_and_writes_nothing(self):
+        r = self._set("worker-cloud", {"enabled": True, "hours": "two"})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse((self.switches / "worker-cloud.until").exists())
+
+    def test_enabled_false_with_hours_returns_400_and_writes_nothing(self):
+        r = self._set("worker-cloud", {"enabled": False, "hours": 2})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse((self.switches / "worker-cloud.until").exists())
+
+    def test_large_hours_value_is_accepted(self):
+        r = self._set("worker-cloud", {"enabled": True, "hours": 999999})
+        self.assertEqual(r.status_code, 200)
+        json_resp = r.get_json()
+        self.assertIn("onUntil", json_resp)
+        self.assertIsNotNone(json_resp["onUntil"])
+        self.assertTrue((self.switches / "worker-cloud.until").is_file())
+
+    def test_lane_list_carries_on_until(self):
+        # Set a until time for one worker
+        self._set("worker-cloud", {"enabled": True, "hours": 1})
+        got = self._instances()
+        # worker-cloud should have onUntil
+        self.assertIn("onUntil", got["worker-cloud"])
+        self.assertIsNotNone(got["worker-cloud"]["onUntil"])
+        # worker-3090 should have onUntil as null
+        self.assertIn("onUntil", got["worker-3090"])
+        self.assertIsNone(got["worker-3090"]["onUntil"])
+        # reviewer should not have onUntil (not a worker)
+        self.assertNotIn("onUntil", got["reviewer"])
 
 
 class WorkerSwitchListingTest(unittest.TestCase):

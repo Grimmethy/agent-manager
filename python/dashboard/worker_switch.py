@@ -4,7 +4,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SWITCH_JS = Path(__file__).resolve().parent.parent.parent / "src" / "worker-switch.js"
@@ -34,15 +34,40 @@ def _run(*args):
 def disabled_workers() -> set:
     """The ids currently switched off. READ-ONLY and in-process: one directory listing, no `node` start (the Workers tab asks on every redraw, and a node start took seconds when the
     shared disk was busy: /api/instances measured 9 to 15 s on 2026-11-04). The marker-file RULE still lives once, in src/worker-switch.js (it also decides is-disabled for the bash worker and
-    does every WRITE); this is only its `list` command, with a parity test. Fails open (an empty set) when the directory cannot be read: a broken switch must never hide the Workers tab."""
+    does every WRITE); this is only its `list` command, with a parity test. Fails open (an empty set) when the directory cannot be read: a broken switch must never hide the Workers tab.
+    Does not list .until files (those are temporarily enabled, not disabled)."""
     try:
-        return {name for name in os.listdir(switch_dir()) if is_switchable(name)}
+        return {name for name in os.listdir(switch_dir()) if is_switchable(name) and not name.endswith(".until")}
     except OSError:
         return set()
 
 
-def set_worker_enabled(instance_id: str, enabled: bool):
-    """Switch a worker on (enabled True) or off. Returns (ok, error message or '')."""
+def enabled_until(instance_id: str):
+    """The on-until time for a worker lane, or None. READ-ONLY and in-process: reads the <switch_dir>/<id>.until file directly (no node start).
+    A missing file, unreadable file, malformed JSON, or an until value that is not a date all return None -- a broken file must never switch a lane off.
+    Returns the ISO string from the file (or None)."""
+    if not is_switchable(instance_id):
+        return None
+    try:
+        marker = json.loads((Path(switch_dir()) / f"{instance_id}.until").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict):
+        return None
+    until = marker.get("until")
+    if until is None:
+        return None
+    try:
+        datetime.fromisoformat(str(until).replace("Z", "+00:00"))
+        return until
+    except (ValueError, TypeError):
+        return None
+
+
+def set_worker_enabled(instance_id: str, enabled: bool, hours=None):
+    """Switch a worker on (enabled True) or off. When enabled with hours, writes the .until file (now + hours) so the lane switches itself off after that time.
+    When enabled without hours, removes any existing .until file (the lane stays on until switched off). When switched off, removes the .until file.
+    Returns (ok, error message or '')."""
     if not is_switchable(instance_id):
         return False, f"'{instance_id}' is not a worker lane that can be switched"
     try:
@@ -51,6 +76,24 @@ def set_worker_enabled(instance_id: str, enabled: bool):
         return False, f"could not run the worker switch: {exc}"
     if r.returncode != 0:
         return False, (r.stderr or "the worker switch failed").strip()[:200]
+    # Handle the .until file
+    until_path = Path(switch_dir()) / f"{instance_id}.until"
+    if enabled and hours is not None:
+        # Write the .until file: now + hours
+        until_time = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=hours)
+        marker = {
+            "until": until_time.isoformat().replace("+00:00", "Z"),
+            "setAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "source": "dashboard",
+        }
+        until_path.parent.mkdir(parents=True, exist_ok=True)
+        until_path.write_text(json.dumps(marker), encoding="utf-8")
+    else:
+        # Remove the .until file (when enabled without hours, or when disabled)
+        try:
+            until_path.unlink()
+        except FileNotFoundError:
+            pass
     return True, ""
 
 
