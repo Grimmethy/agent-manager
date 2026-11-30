@@ -4029,3 +4029,44 @@ Benefits:
 Ensures consistency between the counter and the history event. Prevents silent data loss in metrics. Makes the failure mode explicit and recoverable.
 
 NOTE: AC-002 was removed because the critique correctly identifies that Node.js module execution is synchronous during `require()`, making the concern about `seedBuiltinAliases()` not being called before consumers use the module inapplicable. AC-003 was removed because the critique correctly identifies that the two wrappers represent distinct concerns (priority gate vs. ownership gate) applied sequentially, not duplicated logic.
+
+### AC-861 · Implicit GitRunner contract between apply-main-batch.js and git-runner.js
+Strength: Strong
+Files: src/lib/apply-main-batch.js, src/git-runner.js
+
+Problem:
+`apply-main-batch.js` calls a large set of methods on a `gitRunner` object (`quarantineDirtyTree`, `assertCleanTree`, `pruneRetractedCandidates`, `retryPushAfterRebase`, `fetchMain`, `prepareStackedBranch`, `push`, `pushMain`, `add`, `commit`, `resetToMain`) and reads `gitRunner.mainBranch`. Of these, only four methods (`quarantineDirtyTree`, `assertCleanTree`, `pruneRetractedCandidates`, `retryPushAfterRebase`) are guarded by `typeof X === 'function'` checks; the remaining eight methods and the `mainBranch` property are called directly with no runtime validation. The interface is therefore implicit and fragile in two ways: the unguarded calls silently break on rename or removal, and even the guarded calls degrade silently (no-op) on missing methods, making it impossible to distinguish a genuine refactor from a typo.
+
+Solution:
+Define an explicit `GitRunnerContract` (TypeScript interface or JSDoc `@typedef`) that declares the full method surface and the `mainBranch` property. Validate the contract at the call site, e.g., in `applyDirectToMainBatch`'s default-argument initialization, by asserting that every required method exists and is callable. This makes the dependency graph visible and fails loudly on missing methods.
+
+Benefits:
+The coupling surface becomes visible and auditable. Refactors to `git-runner.js` will fail fast at the boundary instead of silently degrading, and new contributors can read the contract to understand what `apply-main-batch.js` requires without tracing every `typeof` guard.
+
+### AC-862 · Silent error swallowing in blocked-drain.js requeue attribution
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The call `classifyRequeue(data, { ... }).catch(() => {})` swallows all errors from the requeue attribution pipeline. If attribution fails due to a network error, file system issue, or service outage, the task is still requeued but the attribution is lost with no visibility. Operators cannot audit why tasks were requeued, and a real infrastructure problem is masked by the empty catch handler.
+
+Solution:
+Log the error to stderr or a metrics system so failures are observable. Consider whether the requeue should be blocked if attribution is critical, or at least report the failure to a monitoring system. At minimum, replace the empty catch with one that records the failure with enough context (task id, error message) to enable post-mortem investigation.
+
+Benefits:
+Operators gain visibility into attribution failures and can distinguish between transient infrastructure issues and genuine workflow problems. The system no longer silently discards attribution data, preserving auditability.
+
+### AC-863 · TOCTOU race in blocked-drain.js requeue file creation
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The `requeue` function uses `fs.existsSync(destPath)` to check if the destination file exists, then writes it with `fs.writeFileSync`. This is a classic Time-of-Check-Time-of-Use race condition. If two instances of `blocked-drain` run concurrently, or if a human manually creates the file between the check and write, the second write will overwrite the first, silently losing the requeue. The comment acknowledges the intra-call case but not the cross-process case.
+
+Solution:
+Use `fs.writeFileSync` with `{ flag: 'wx' }` (exclusive creation) to atomically create the file, or use a lock file mechanism. This prevents overwrites and makes the operation atomic, ensuring that only one writer succeeds and losers get a clear signal that the file already exists.
+
+Benefits:
+The requeue operation becomes safe under concurrent execution. Lost requeues due to race conditions are eliminated, and the system provides a deterministic outcome (success or file-exists) instead of silently overwriting.
+
+NOTE: AC-001 flag was applied — the original draft incorrectly claimed "each call is guarded by `typeof X === 'function'`" when only 4 of 12+ method calls are actually guarded; the corrected version accurately describes the partial-guarding situation and strengthens the case for an explicit contract.
