@@ -4145,3 +4145,32 @@ Benefits:
 Event listeners survive DOM updates, eliminating the need to re-wire after every refresh. The function no longer depends on `main` being in the DOM to function correctly. State changes between swap and re-wire are no longer a hazard because the listener setup is decoupled from the DOM mutation. This makes the filter bar more robust and reduces the surface area for listener-related bugs.
 
 NOTE: The independent review verified all three claims against the actual code and found no issues requiring changes to the draft.
+
+### AC-871 · AC-861a: Define GitRunnerContract type and runtime validator
+Strength: Strong
+Split-Depth: 1
+Files: src/lib/git-runner-contract.js
+
+Problem:
+The git runner interface between apply-main-batch.js and git-runner.js is implicit. There is no explicit contract declaring what methods and properties a git runner must provide, so regressions (missing methods, signature changes) are caught only by runtime failures during apply, not by static analysis or early validation. A malformed runner produces opaque 'X is not a function' errors deep in the batch loop, making diagnosis hard.
+
+Solution:
+Create src/lib/git-runner-contract.js that defines a JSDoc @typedef GitRunnerContract declaring the full interface (mainBranch string, fetchMain, resetToMain, quarantineDirtyTree, assertCleanTree, prepareStackedBranch, push, pushMain, add, commit, pruneRetractedCandidates, retryPushAfterRebase, checkoutMain, checkoutBranch, branchExists, remoteBranchExists, remoteHasUnmergedWork), and an assertGitRunnerContract(gitRunner, label) runtime validator that iterates every declared key, checks typeof (function for methods, string for mainBranch), and throws a TypeError listing all missing/invalid keys. Export both.
+
+Benefits:
+Establishes a single source of truth for the git runner interface. The validator catches missing or invalid methods immediately when a runner is constructed, rather than failing later at an arbitrary call site with an opaque error. Future refactors can grep the typedef to see the full surface.
+
+### AC-872 · AC-861b: Wire contract validation into apply-main-batch.js and add tests
+Strength: Strong
+Split-Depth: 1
+Files: src/lib/apply-main-batch.js, test/git-runner-contract.test.js
+Depends-On: AC-871
+
+Problem:
+Without contract validation, a malformed git runner causes cryptic TypeError errors deep in apply-main-batch.js, and there is no test proving the contract actually fails fast on incomplete runners or passes on the real runner.
+
+Solution:
+Wire assertGitRunnerContract into applyDirectToMainBatch's default-argument initialization so validation runs before any git operation: function applyDirectToMainBatch(tasks, { gitRunner = (() => { const runner = createRealGitRunner(repoRoot); assertGitRunnerContract(runner, 'default gitRunner'); return runner; })() } = {}) {}. Import assertGitRunnerContract from src/lib/git-runner-contract.js. Add test/git-runner-contract.test.js using node:test that (1) constructs a minimal object missing one or two required methods, calls applyDirectToMainBatch(incompleteRunner), and asserts a TypeError is thrown with a message listing the missing keys, and (2) asserts assertGitRunnerContract(createRealGitRunner(repoRoot), 'real runner') does not throw.
+
+Benefits:
+Fail-fast behavior with a descriptive error message that names the missing keys. The test ensures the contract actually works and catches regressions in the git runner interface. The real runner test confirms the contract definition matches the actual implementation.
