@@ -66,6 +66,8 @@ function classifyStaleTask(candidate) {
   // High-confidence deterministic -- nothing left to build.
   if (r.has('already-implemented-strong')) return mk('already-implemented', 'retire', 'high', [], 'deterministic-rule');
   if (r.has('invalid-premise')) return mk('invalid-premise', 'retire', 'high', [], 'deterministic-rule');
+  // The overlap is high but the titles name different work (steps of a series, studies of different parts): a person looks, nothing is stamped 'high, retire'.
+  if (dup && dup.titlesDiffer) return mk('duplicate-of', 'review', 'medium', [`the matched task ${dup.id} has a different title: likely a sibling step, not the same work`]);
   if (dup && !dup.hubCapped && DONE_STATES.has(String(dup.state))) {
     return mk('duplicate-of', 'retire', 'high', [`the matched task ${dup.id} is already ${dup.state}`], 'deterministic-rule');
   }
