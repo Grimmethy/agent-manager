@@ -154,3 +154,56 @@ test('wireWorkerSwitchButtons asks the machine pause bar to draw when machine-pa
   bare.ctx.__root = { querySelectorAll: () => [] };
   assert.doesNotThrow(() => vm.runInContext('wireWorkerSwitchButtons(__root)', bare.ctx));
 });
+
+test('enableBody: no limit sends exactly {enabled:true}; 12 and other 36 add hours; other 0, negative or text gives null', () => {
+  const { ctx } = load();
+  const b = (c, o) => { ctx.__c = c; ctx.__o = o; return vm.runInContext('enableBody(__c, __o)', ctx); };
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(b('none')), { enabled: true });
+  assert.deepEqual(plain(b('12')), { enabled: true, hours: 12 });
+  assert.deepEqual(plain(b('other', 36)), { enabled: true, hours: 36 });
+  assert.deepEqual(plain(b('other', '36.5')), { enabled: true, hours: 36.5 });
+  for (const bad of [0, -1, 'abc', '', undefined]) assert.equal(b('other', bad), null);
+});
+
+test('onUntilText: today, tomorrow and null', () => {
+  const { ctx } = load();
+  const t = (iso, now) => { ctx.__i = iso; ctx.__n = now; return vm.runInContext('onUntilText(__i, __n)', ctx); };
+  const now = new Date(2026, 10, 30, 10, 0);
+  assert.equal(t(new Date(2026, 10, 30, 21, 20).toISOString(), now), 'on until 21:20 (in 11 h 20 min)');
+  assert.equal(t(new Date(2026, 11, 1, 3, 15).toISOString(), now), 'on until 2026-12-01 03:15 (in 17 h 15 min)');
+  assert.equal(t(null, now), '');
+  assert.equal(t('garbage', now), '');
+});
+
+test('buildWorkerSwitchHtml: on-for select with no limit first and selected; on-until text only when onUntil is set', () => {
+  const { ctx } = load();
+  const html = call(ctx, 'buildWorkerSwitchHtml', on);
+  assert.match(html, /<option value="none" selected>no limit<\/option>/);
+  for (const v of ['1', '4', '8', '12', '24', 'other']) assert.ok(html.includes('<option value="' + v + '"'));
+  assert.match(html, /type="number"/);
+  assert.match(html, /data-set-limit="true"/);
+  assert.doesNotMatch(html, /on until/);
+  const soon = call(ctx, 'buildWorkerSwitchHtml', { ...on, onUntil: new Date(Date.now() + 3600000).toISOString() });
+  assert.match(soon, /on until \d\d:\d\d|on until \d{4}-/);
+});
+
+test('click on Turn on with other and an invalid number posts nothing and shows the message; a valid one posts hours', async () => {
+  const { ctx, calls } = load();
+  const msg = { textContent: '' };
+  const sel = { value: 'other' };
+  const inp = { value: '0' };
+  const box = { querySelector: (s) => ({ '.worker-switch-limit': sel, '.worker-switch-other': inp, '.worker-switch-msg': msg })[s] };
+  const btn = { dataset: { instanceId: 'worker-cloud', nextEnabled: 'true' }, disabled: false, onclick: null, closest: () => box };
+  ctx.__root = { querySelectorAll: (s) => (s === '.worker-switch-btn' ? [btn] : []) };
+  vm.runInContext('wireWorkerSwitchButtons(__root)', ctx);
+  btn.onclick({ stopPropagation() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.fetch.length, 0);
+  assert.equal(btn.disabled, false);
+  assert.match(msg.textContent, /hours above 0/);
+  inp.value = '36';
+  btn.onclick({ stopPropagation() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(JSON.parse(calls.fetch[0].init.body), { enabled: true, hours: 36 });
+});
