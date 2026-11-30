@@ -1,0 +1,202 @@
+"""Tests for branch_conflict_carry: the conflict answer of an unmerged branch is carried while main moves without touching the branch's files, and checked again when it can have changed.
+
+Run: python -m unittest python.dashboard.test_branch_conflict_carry -v   (from the repo root)
+"""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import branch_conflict_carry as cc  # noqa: E402
+
+CLEAN = {"willConflict": False, "conflictFiles": [], "checked": True}
+CONFLICT = {"willConflict": True, "conflictFiles": ["src/a.js"], "checked": True}
+FAILED = {"willConflict": None, "conflictFiles": [], "checked": False}
+
+
+class Fx:
+    """A fake repo: what main changed between two commits, and the files each branch tip changes."""
+
+    def __init__(self, moves=None, files=None, results=None):
+        self.moves = moves or {}
+        self.files = files or {}
+        self.results = list(results or [CLEAN])
+        self.checks = 0
+        self.git_calls = []
+
+    def run_git(self, args, cwd):
+        self.git_calls.append(tuple(args))
+        if args[:3] == ["diff", "--name-only", "--no-renames"] and len(args) == 5:
+            value = self.moves.get((args[3], args[4]))
+        else:
+            value = self.files.get(args[3].split("...")[1])
+        if value is None:
+            raise RuntimeError("git failed")
+        return "\n".join(value) + "\n"
+
+    def check(self):
+        self.checks += 1
+        r = self.results[min(self.checks, len(self.results)) - 1]
+        return {**r, "conflictFiles": list(r["conflictFiles"])}   # a fresh answer each time, as the real check gives
+
+    def ask(self, base, head="h1", branch="agent/x", repo="/r"):
+        return cc.conflict_answer(repo, branch, base, head, check=self.check, run_git=self.run_git)
+
+
+class CarryRules(unittest.TestCase):
+    def setUp(self):
+        cc.Carry.reset()
+
+    def test_first_ask_runs_the_real_check_and_the_same_commits_never_run_it_again(self):
+        fx = Fx(files={"h1": ["src/a.js"]})
+        self.assertEqual(fx.ask("b1"), CLEAN)
+        self.assertEqual(fx.ask("b1"), CLEAN)
+        self.assertEqual(fx.checks, 1)
+        self.assertEqual(fx.git_calls, [])
+
+    def test_main_moves_without_touching_the_branch_files_the_answer_is_carried(self):
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md", "src/other.js"], ("b2", "b3"): ["python/y.py"]}, files={"h1": ["src/a.js", "src/a.test.js"]}, results=[CONFLICT])
+        self.assertEqual(fx.ask("b1"), CONFLICT)
+        self.assertEqual(fx.ask("b2"), CONFLICT)
+        self.assertEqual(fx.ask("b3"), CONFLICT)
+        self.assertEqual(fx.checks, 1)
+        self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 2})
+
+    def test_main_changes_a_file_the_branch_changes_the_real_check_runs_again(self):
+        fx = Fx(moves={("b1", "b2"): ["src/a.js"]}, files={"h1": ["src/a.js"]}, results=[CLEAN, CONFLICT])
+        self.assertEqual(fx.ask("b1"), CLEAN)
+        self.assertEqual(fx.ask("b2"), CONFLICT)
+        self.assertEqual(fx.checks, 2)
+
+    def test_a_path_above_or_below_a_branch_file_counts_as_touching_it(self):
+        for moved, mine in ((["src/a"], ["src/a/b.js"]), (["src/a/b.js"], ["src/a"])):
+            cc.Carry.reset()
+            fx = Fx(moves={("b1", "b2"): moved}, files={"h1": mine})
+            fx.ask("b1"); fx.ask("b2")
+            self.assertEqual(fx.checks, 2, (moved, mine))
+        cc.Carry.reset()
+        fx = Fx(moves={("b1", "b2"): ["src/ab.js"]}, files={"h1": ["src/a"]})   # a name that merely starts the same is not above or below
+        fx.ask("b1"); fx.ask("b2")
+        self.assertEqual(fx.checks, 1)
+
+    def test_a_change_to_gitattributes_on_main_rechecks_every_branch(self):
+        fx = Fx(moves={("b1", "b2"): [".gitattributes"]}, files={"h1": ["src/a.js"]})
+        fx.ask("b1"); fx.ask("b2")
+        self.assertEqual(fx.checks, 2)
+
+    def test_a_new_branch_tip_runs_the_real_check(self):
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md"]}, files={"h1": ["src/a.js"], "h2": ["src/a.js"]})
+        fx.ask("b1", "h1"); fx.ask("b2", "h2")
+        self.assertEqual(fx.checks, 2)
+
+    def test_a_failed_check_is_never_remembered_or_carried(self):
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md"]}, files={"h1": ["src/a.js"]}, results=[FAILED, CLEAN])
+        self.assertEqual(fx.ask("b1"), FAILED)
+        self.assertEqual(fx.ask("b1"), CLEAN)        # asked again at the same commits: checked again
+        self.assertEqual(fx.checks, 2)
+        fx2 = Fx(moves={("b1", "b2"): ["docs/x.md"]}, files={"h1": ["src/a.js"]}, results=[CLEAN, FAILED, CLEAN])
+        cc.Carry.reset()
+        fx2.ask("b1"); fx2.moves[("b1", "b2")] = ["src/a.js"]
+        self.assertEqual(fx2.ask("b2"), FAILED)       # main touched the file, the recheck failed
+        self.assertEqual(fx2.ask("b2"), CLEAN)        # so nothing was kept: it is checked again
+        self.assertEqual(fx2.checks, 3)
+
+    def test_an_unreadable_git_answer_means_run_the_real_check(self):
+        fx = Fx(moves={}, files={"h1": ["src/a.js"]})          # main's move cannot be read
+        fx.ask("b1"); fx.ask("b2")
+        self.assertEqual(fx.checks, 2)
+        cc.Carry.reset()
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md"]}, files={})  # the branch's files cannot be read
+        fx.ask("b1"); fx.ask("b2")
+        self.assertEqual(fx.checks, 2)
+
+    def test_missing_commit_ids_always_run_the_real_check(self):
+        fx = Fx()
+        fx.ask("", "h1"); fx.ask("", "h1"); fx.ask("b1", ""); fx.ask("b1", "")
+        self.assertEqual(fx.checks, 4)
+
+    def test_one_diff_of_main_serves_every_branch_and_branches_do_not_share_answers(self):
+        fx = Fx(moves={("b1", "b2"): ["src/a.js"]}, files={"h1": ["src/a.js"], "h9": ["src/z.js"]})
+        fx.ask("b1", "h1", "agent/x"); fx.ask("b1", "h9", "agent/z")
+        fx.ask("b2", "h1", "agent/x"); fx.ask("b2", "h9", "agent/z")
+        self.assertEqual(fx.checks, 3)                                        # x is rechecked, z is carried
+        self.assertEqual(sum(1 for c in fx.git_calls if c[3:] == ("b1", "b2")), 1)
+        fx.ask("b2", "h1", "agent/x", repo="/other")                          # the same branch name at the same commits in another repo is its own entry
+        self.assertEqual(fx.checks, 4)
+
+    def test_the_caller_cannot_change_the_remembered_answer(self):
+        fx = Fx(files={"h1": ["src/a.js"]}, results=[CONFLICT])
+        first = fx.ask("b1"); first["conflictFiles"].append("tampered"); first["willConflict"] = False
+        second = fx.ask("b1")
+        self.assertEqual(second, CONFLICT)
+        second["conflictFiles"].append("tampered"); second["willConflict"] = False
+        self.assertEqual(fx.ask("b1"), CONFLICT)
+        self.assertEqual(fx.checks, 1)
+
+
+class ResetsWithTheMemo(unittest.TestCase):
+    def test_resetting_the_branch_memo_empties_the_carried_answers(self):
+        import branch_git_memo
+        cc.Carry.reset()
+        fx = Fx(files={"h1": ["src/a.js"]})
+        fx.ask("b1"); fx.ask("b1")
+        self.assertEqual(fx.checks, 1)
+        branch_git_memo.reset()
+        fx.ask("b1")
+        self.assertEqual(fx.checks, 2)
+        self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 0})
+
+
+class RealGit(unittest.TestCase):
+    """The same rules against a real repository: main and branch commits, the real diff commands, and a real merge as the check."""
+
+    def setUp(self):
+        cc.Carry.reset()
+        self.dir = tempfile.mkdtemp(prefix="conflict-carry-")
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.com"); self.git("config", "user.name", "t")
+        self.write("a.txt", "one\n"); self.write("b.txt", "one\n")
+        self.git("add", "-A"); self.git("commit", "-q", "-m", "base")
+        self.git("checkout", "-q", "-b", "feature")
+        self.write("a.txt", "feature\n"); self.git("commit", "-q", "-am", "feature changes a")
+        self.git("checkout", "-q", "main")
+        self.checks = 0
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.dir, capture_output=True, text=True, check=True).stdout.strip()
+
+    def write(self, name, text):
+        Path(self.dir, name).write_text(text)
+
+    def run_git(self, args, cwd):
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr)
+        return r.stdout
+
+    def check(self):
+        self.checks += 1
+        r = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "main", "feature"], cwd=self.dir, capture_output=True, text=True)
+        return {"willConflict": r.returncode == 1, "conflictFiles": ["a.txt"] if r.returncode == 1 else [], "checked": r.returncode in (0, 1)}
+
+    def ask(self):
+        return cc.conflict_answer(self.dir, "feature", self.git("rev-parse", "main"), self.git("rev-parse", "feature"), check=self.check, run_git=self.run_git)
+
+    def test_main_changing_another_file_carries_and_main_changing_the_same_file_rechecks_and_finds_the_conflict(self):
+        self.assertEqual(self.ask()["willConflict"], False)
+        self.write("b.txt", "main\n"); self.git("commit", "-q", "-am", "main changes b")
+        self.assertEqual(self.ask()["willConflict"], False)
+        self.assertEqual(self.checks, 1, "main touched only b.txt: no second check")
+        self.write("a.txt", "main\n"); self.git("commit", "-q", "-am", "main changes a")
+        self.assertEqual(self.ask(), {"willConflict": True, "conflictFiles": ["a.txt"], "checked": True})
+        self.assertEqual(self.checks, 2)
+        self.write("b.txt", "main again\n"); self.git("commit", "-q", "-am", "main changes b again")
+        self.assertEqual(self.ask()["willConflict"], True)
+        self.assertEqual(self.checks, 2, "the conflict is carried while main leaves a.txt alone")
+
+
+if __name__ == "__main__":
+    unittest.main()
