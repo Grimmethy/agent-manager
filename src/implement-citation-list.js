@@ -4,7 +4,7 @@
 
 // Source of truth for the allowed extensions: PATH_EXT_RE in src/fact-checker.js (line 29).
 // src/implement-citation-list.test.js has a drift guard that fails if the two diverge.
-const ALLOWED_EXTS = ['js', 'jsx', 'ts', 'tsx', 'py', 'json', 'md', 'csv'];
+const ALLOWED_EXTS = ['js', 'jsx', 'ts', 'tsx', 'py', 'sh', 'json', 'md', 'csv'];
 
 // Returns the normalized repo-relative path, or null if the hit must be dropped.
 function normalizeHit(hit) {
