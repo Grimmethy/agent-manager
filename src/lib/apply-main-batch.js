@@ -67,6 +67,31 @@ function handleArtifactOutcome(task, artifact, results, brainDumpPath) {
 // nothing, a failed commit, or a failed push stayed on the branch. This wrapper returns to main on EVERY exit once the triage branch has been entered.
 // (Ungated mode resets to main itself.) The pushed-or-local commit lives on the branch ref, so leaving the branch loses nothing.
 function applyDirectToMainBatch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner = createRealGitRunner(repoRoot) } = {}) {
+  // Pre-flight validation: check only methods that will actually be called in this execution path.
+  // Unconditional checks for methods always called at the top of this function.
+  const alwaysRequired = ['quarantineDirtyTree', 'assertCleanTree'];
+  for (const method of alwaysRequired) {
+    if (typeof gitRunner[method] !== 'function') {
+      throw new Error(`gitRunner is missing required method: ${method}. The gitRunner implementation appears incomplete -- see apply-main-batch.js for the full method contract.`);
+    }
+  }
+  // Conditional checks for methods called only in specific paths.
+  if (hasOrigin && gated) {
+    if (typeof gitRunner.push !== 'function') {
+      throw new Error('gitRunner is missing required method: push (needed in gated path with origin)');
+    }
+    if (typeof gitRunner.retryPushAfterRebase !== 'function') {
+      throw new Error('gitRunner is missing required method: retryPushAfterRebase (needed in gated path)');
+    }
+    if (typeof gitRunner.pruneRetractedCandidates !== 'function') {
+      throw new Error('gitRunner is missing required method: pruneRetractedCandidates (needed in gated path)');
+    }
+  }
+  if (!gated) {
+    if (typeof gitRunner.pushMain !== 'function') {
+      throw new Error('gitRunner is missing required method: pushMain (needed in ungated path)');
+    }
+  }
   const state = { enteredTriageBranch: false };
   try {
     return applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner, state });
@@ -101,18 +126,16 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   if (gated) {
     // Pre-flight BEFORE entering the branch: a dirty apply clone aborts prepareStackedBranch's `checkout -B` / `rebase`
     // (2026-09-23: ~266 change_review tasks blocked one-by-one on it). Self-heal a dedicated clone, else fail once, loudly.
-    if (typeof gitRunner.quarantineDirtyTree === 'function') gitRunner.quarantineDirtyTree();
-    if (typeof gitRunner.assertCleanTree === 'function') gitRunner.assertCleanTree();
+    gitRunner.quarantineDirtyTree();
+    gitRunner.assertCleanTree();
     state.enteredTriageBranch = true;
     gitRunner.prepareStackedBranch(TRIAGE_BRANCH);
     // Drop candidate blocks main already retracted that this branch still carries (the merge driver used to keep them; see
     // src/lib/prune-retracted-candidates.js). Best-effort and never fatal: a failure here must not block the batch.
-    if (typeof gitRunner.pruneRetractedCandidates === 'function') {
-      try {
-        const pruned = gitRunner.pruneRetractedCandidates();
-        if (pruned && pruned.committed) console.error(`[apply-main-batch] pruned retracted candidate(s) from ${TRIAGE_BRANCH}: ${pruned.pruned.map((p) => `${p.doc} ${p.ids.map((i) => `AC-${i}`).join(',')}`).join('; ')}`);
-      } catch (e) { console.error(`[apply-main-batch] pruneRetractedCandidates failed (ignored): ${String(e && e.message).split('\n')[0].slice(0, 200)}`); }
-    }
+    try {
+      const pruned = gitRunner.pruneRetractedCandidates();
+      if (pruned && pruned.committed) console.error(`[apply-main-batch] pruned retracted candidate(s) from ${TRIAGE_BRANCH}: ${pruned.pruned.map((p) => `${p.doc} ${p.ids.map((i) => `AC-${i}`).join(',')}`).join('; ')}`);
+    } catch (e) { console.error(`[apply-main-batch] pruneRetractedCandidates failed (ignored): ${String(e && e.message).split('\n')[0].slice(0, 200)}`); }
   } else gitRunner.resetToMain();
 
   const staged = [];
@@ -196,7 +219,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
       // Retry once via fetch+rebase+push -- these are simple appends to different lines of
       // the same candidate doc, not real code, so a clean rebase is the common case -- before
       // falling back to the old "kept local, not rolled back" outcome.
-      const recovered = typeof gitRunner.retryPushAfterRebase === 'function' && gitRunner.retryPushAfterRebase(TRIAGE_BRANCH);
+      const recovered = gitRunner.retryPushAfterRebase(TRIAGE_BRANCH);
       if (!recovered) {
         // Same rationale as the ungated path: the commit is real, reviewed work -- kept on the local
         // branch (prepareStackedBranch trusts a strictly-ahead local copy next tick), not rolled back.
