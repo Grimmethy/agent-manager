@@ -3971,3 +3971,177 @@ Benefits:
 Eliminates a class of silent data-loss bugs caused by concurrent writes. The requeue operation becomes robust against both intra-process and cross-process races, ensuring that requeue intent is never silently dropped.
 
 NOTE: The second reviewer found no issues with the original draft (all claims verified against source, solutions deemed reasonable), so no changes were applied.
+
+### AC-857 · Silent swallow of owner-mismatch recording errors masks gate activity
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`recordOwnerMismatch` in `task-source-registry.js` is invoked whenever the owner guard rejects a task due to an owner mismatch. It delegates to `logPipelineEvent` to persist a history event, but if the pipeline directory cannot be resolved or the write fails, the error is silently swallowed and only a warning is written to stderr. This means owner mismatches — a critical correctness and security signal — may leave no audit trail at all in production, especially when stderr is not captured. The only observable artifact is an in-memory counter (`ownerMismatchCounts`) that is not exposed through any public API, making it unreachable by operators without direct process inspection.
+
+Solution:
+Make the recording failure observable and recoverable. First, expose `ownerMismatchCounts` (and a method to snapshot it) through a public API on the registry so operators can query gate activity. Second, have `recordOwnerMismatch` return a boolean or throw a typed `OwnerMismatchRecordingError` so the caller can decide whether to fail the task registration or log to a fallback destination. Third, add a fallback log path (e.g., a dedicated error log file or structured log sink) when the pipeline directory write fails, so the event is preserved even if the primary destination is unavailable.
+
+Benefits:
+Operators gain a reliable audit trail for owner-mismatch events regardless of pipeline directory availability, enabling detection of misconfigurations or security-relevant gate activity. The public counter exposes the signal through normal observability channels. The registry becomes more robust because recording failures no longer silently degrade correctness instrumentation.
+
+---
+
+### AC-858 · Config-read helpers fail closed without any signal to the operator
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`runningRootForOwnerGuard` and `pipelineDirForHistory` in `task-source-registry.js` read `config.js` inside try/catch blocks and return `null` on any failure. When `null` propagates back, the owner guard silently disables the source — `next()` returns nothing — and the source appears "not eligible" rather than "disabled due to config error." There is no warning, no error, and no public signal that the source was disabled because the configuration was broken (e.g., missing `repoRoot` or `pipelineDir`). Operators observing no tasks being generated have no way to distinguish a legitimately empty source from a misconfigured one.
+
+Solution:
+Emit an explicit warning (to stderr or a structured log) whenever `config.js` fails to read, including the specific missing field or error message. Consider having these helpers throw a typed `ConfigReadError` that the caller can catch and handle (e.g., by marking the source as disabled with a reason), rather than silently returning `null`. Add JSDoc documenting the failure mode and the conditions under which `null` or an exception is returned. Optionally, add a registry-level diagnostic method that reports which sources are disabled and why.
+
+Benefits:
+Operators are immediately aware when a source is disabled due to a configuration problem, eliminating the ambiguity between "no work produced" and "source is broken." The explicit failure mode is easier to test and reason about. Diagnostic visibility improves operational reliability by surfacing config issues before they silently cascade into missing task generation.
+
+NOTE: The independent critique found no issues with the draft — all claims were verified against the code and the solutions were deemed reasonable — so no changes were applied.
+
+### AC-859 · Duplicate `archiveDestDir` definition in `src/done-archive.js` shadows correct implementation with a broken one
+Strength: Strong
+Files: src/done-archive.js
+
+Problem:
+The file defines `archiveDestDir` twice. The first definition, `function archiveDestDir(doneDir, now)`, takes two parameters and uses both correctly to build a date-based destination path. The second definition, `function archiveDestDir(doneDir)`, takes only one parameter but references `now` in its body — a variable that is not in scope. This resolves to `undefined`, producing an Invalid Date from `new Date(undefined)`, and `monthBucket(new Date(undefined))` yields a broken bucket string such as `NaN-01`. Because the second definition appears later in the file, it shadows the first, so every call site that invokes `archiveDestDir(doneDir, now)` with two arguments ends up using the broken one. The call site in `archiveDoneTasks` — `const destDir = archiveDestDir(doneDir, now);` — silently writes archives to an invalid destination path on every invocation. The file's own JSDoc claims it is the "single source of truth" for the destination, but the duplicate definitions violate that contract and create a real correctness hazard for archive operations.
+
+Solution:
+Delete the second (broken) definition of `archiveDestDir` and the redundant duplicate of `ensureArchiveDir`. Keep only the first `archiveDestDir(doneDir, now)` which correctly accepts and uses both parameters, and the first `ensureArchiveDir` which is functionally identical to the second.
+
+Benefits:
+Archive operations will write to the correct date-based destination directory instead of a broken path containing `NaN`. The file once again matches its own JSDoc claim of being a single source of truth, eliminating the risk that a developer editing the file modifies the dead first definition or the broken second one without realizing which one is actually active.
+
+### AC-860 · Counter Incremented Before Synchronous Write That May Fail
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`recordOwnerMismatch()` increments `ownerMismatchCounts[sourceName]` synchronously, then synchronously attempts to write a history event via `logPipelineEvent()`. The write is not atomic with the counter increment — if `logPipelineEvent()` returns false or throws, the counter has already been incremented but the history event was not recorded. This creates an inconsistent state where the counter reports more mismatches than the history log contains. Any consumer relying on `ownerMismatchCounts` for metrics or alerts will see inflated numbers.
+
+Solution:
+Either write the history event first, then increment the counter only on success, or use a transactional approach where both operations succeed or fail together (e.g., write to a temporary file, then atomically move it, then increment the counter).
+
+Benefits:
+Ensures consistency between the counter and the history event. Prevents silent data loss in metrics. Makes the failure mode explicit and recoverable.
+
+NOTE: AC-002 was removed because the critique correctly identifies that Node.js module execution is synchronous during `require()`, making the concern about `seedBuiltinAliases()` not being called before consumers use the module inapplicable. AC-003 was removed because the critique correctly identifies that the two wrappers represent distinct concerns (priority gate vs. ownership gate) applied sequentially, not duplicated logic.
+
+### AC-861 · Implicit GitRunner contract between apply-main-batch.js and git-runner.js
+Strength: Strong
+Files: src/lib/apply-main-batch.js, src/git-runner.js
+
+Problem:
+`apply-main-batch.js` calls a large set of methods on a `gitRunner` object (`quarantineDirtyTree`, `assertCleanTree`, `pruneRetractedCandidates`, `retryPushAfterRebase`, `fetchMain`, `prepareStackedBranch`, `push`, `pushMain`, `add`, `commit`, `resetToMain`) and reads `gitRunner.mainBranch`. Of these, only four methods (`quarantineDirtyTree`, `assertCleanTree`, `pruneRetractedCandidates`, `retryPushAfterRebase`) are guarded by `typeof X === 'function'` checks; the remaining eight methods and the `mainBranch` property are called directly with no runtime validation. The interface is therefore implicit and fragile in two ways: the unguarded calls silently break on rename or removal, and even the guarded calls degrade silently (no-op) on missing methods, making it impossible to distinguish a genuine refactor from a typo.
+
+Solution:
+Define an explicit `GitRunnerContract` (TypeScript interface or JSDoc `@typedef`) that declares the full method surface and the `mainBranch` property. Validate the contract at the call site, e.g., in `applyDirectToMainBatch`'s default-argument initialization, by asserting that every required method exists and is callable. This makes the dependency graph visible and fails loudly on missing methods.
+
+Benefits:
+The coupling surface becomes visible and auditable. Refactors to `git-runner.js` will fail fast at the boundary instead of silently degrading, and new contributors can read the contract to understand what `apply-main-batch.js` requires without tracing every `typeof` guard.
+
+### AC-862 · Silent error swallowing in blocked-drain.js requeue attribution
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The call `classifyRequeue(data, { ... }).catch(() => {})` swallows all errors from the requeue attribution pipeline. If attribution fails due to a network error, file system issue, or service outage, the task is still requeued but the attribution is lost with no visibility. Operators cannot audit why tasks were requeued, and a real infrastructure problem is masked by the empty catch handler.
+
+Solution:
+Log the error to stderr or a metrics system so failures are observable. Consider whether the requeue should be blocked if attribution is critical, or at least report the failure to a monitoring system. At minimum, replace the empty catch with one that records the failure with enough context (task id, error message) to enable post-mortem investigation.
+
+Benefits:
+Operators gain visibility into attribution failures and can distinguish between transient infrastructure issues and genuine workflow problems. The system no longer silently discards attribution data, preserving auditability.
+
+### AC-863 · TOCTOU race in blocked-drain.js requeue file creation
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The `requeue` function uses `fs.existsSync(destPath)` to check if the destination file exists, then writes it with `fs.writeFileSync`. This is a classic Time-of-Check-Time-of-Use race condition. If two instances of `blocked-drain` run concurrently, or if a human manually creates the file between the check and write, the second write will overwrite the first, silently losing the requeue. The comment acknowledges the intra-call case but not the cross-process case.
+
+Solution:
+Use `fs.writeFileSync` with `{ flag: 'wx' }` (exclusive creation) to atomically create the file, or use a lock file mechanism. This prevents overwrites and makes the operation atomic, ensuring that only one writer succeeds and losers get a clear signal that the file already exists.
+
+Benefits:
+The requeue operation becomes safe under concurrent execution. Lost requeues due to race conditions are eliminated, and the system provides a deterministic outcome (success or file-exists) instead of silently overwriting.
+
+NOTE: AC-001 flag was applied — the original draft incorrectly claimed "each call is guarded by `typeof X === 'function'`" when only 4 of 12+ method calls are actually guarded; the corrected version accurately describes the partial-guarding situation and strengthens the case for an explicit contract.
+
+### AC-866 · Coupled Branch Removal Causes in branch-removal-ledger.js
+Strength: Strong
+Files: src/branch-removal-ledger.js
+
+Problem:
+The `recordBranchRemoval` function accepts a `cause` parameter that is validated against a hardcoded `CAUSES` set (`merged | discarded | superseded-by-requeue | hub-retired | housekeeping`). However, the function provides no way to express *why* a branch was removed beyond these five categories. Multiple distinct removal scenarios collapse into the same cause: a branch merged via hub auto-merge vs. a branch merged by a human both map to `merged`; a branch discarded by a user vs. a branch discarded by a decompose auto-merge both map to `discarded`; a branch removed by housekeeping cleanup vs. a branch removed because the task was retired both map to `housekeeping`. The `detail` field is provided as an escape hatch, but it's unstructured text (capped at 300 chars) with no schema, making it unreliable for programmatic filtering. The `actor` field is always `'pipeline'` by default and never populated by the callers shown in the broader codebase, so it doesn't help distinguish scenarios either. This coupling means that any consumer of the ledger (e.g., `task-disposition.js` which reads it when finding a branch gone) must parse free-text `detail` fields to recover the actual removal reason, creating a fragile, implicit contract.
+
+Solution:
+Expand the `CAUSES` set to include more granular causes (e.g., `hub-auto-merged`, `user-discarded`, `decompose-auto-merged`, `task-retired`), or replace the `cause` field with a structured `reason` object that includes both a category and a specific reason code, with validation on both. Update all callers to pass the more specific cause, and update consumers to filter on the new cause values without parsing `detail` fields.
+
+Benefits:
+Consumers no longer need to parse free-text `detail` fields; the ledger accurately reflects the actual removal scenario; new removal paths can be added without breaking existing consumers; the implicit contract becomes explicit and enforceable.
+
+---
+
+### AC-867 · Inconsistent Error Handling in apply-main-batch.js
+Strength: Strong
+Files: src/lib/apply-main-batch.js
+
+Problem:
+The `applyDirectToMainBatchOnBranch` function has inconsistent error handling across its three main phases. The staleness check uses `typeof X === 'function'` guards to conditionally call methods; if a method is missing, it silently skips the check without any error or warning. The artifact writing phase catches errors from `writeArtifact` and records them in `results` with `succeeded: false`, but continues processing remaining tasks, which is intentional and documented. The push phase catches push errors and records them, but the error handling differs between gated and ungated modes: the gated path has a retry mechanism (`retryPushAfterRebase`), while the ungated path does not, creating an asymmetry that's not documented. The most problematic inconsistency is the first one: the `typeof X === 'function'` guards mean that if a gitRunner implementation is missing a method (e.g., due to a refactoring error), the code silently proceeds without that safety check. This is especially dangerous for `quarantineDirtyTree` and `assertCleanTree`, which are meant to prevent data loss from dirty working trees.
+
+Solution:
+Add a validation step at the start of `applyDirectToMainBatch` that checks for required gitRunner methods and fails loudly if any are missing. Document the asymmetry between gated and ungated push error handling. Consider whether the ungated path should also have retry logic. Replace the `typeof X === 'function'` guards with explicit initialization checks that throw if required methods are absent.
+
+Benefits:
+Missing gitRunner methods are caught at startup, not silently skipped; the error handling asymmetry is documented and intentional; reduces the risk of silent data loss from dirty working trees.
+
+NOTE: AC-855 was removed because the critique correctly identified that `taskMatchesSignature` does not duplicate logic but rather calls two distinct signature functions, and the proposed solution (moving logic to a shared utility) does not apply to the actual code structure.
+
+### AC-868 · Hidden Interface Contract via Undeclared Globals
+Strength: Strong
+Files: python/dashboard/static/js/branch-verdicts.js, python/dashboard/static/js/branches-joblist-hardware-tabs.js
+
+Problem:
+The file depends on 9+ globals from other files that are never declared or documented here: `currentBranches`, `currentHeldHubs`, `branchProjectsPending`, `branchListRefreshing`, `branchCardHtml`, `wireBranchCard`, `branchListWithProjectHeadersHtml`, `branchProjectsPendingHtml`, and `branchListRefreshingHtml`. The contract is implicit and scattered across `branches-joblist-hardware-tabs.js` and other files. If any of these are renamed, removed, or change shape, the file silently breaks at runtime with no static signal. This makes the file impossible to understand in isolation and creates a maintenance hazard where developers editing the other file may not realize they are breaking this one.
+
+Solution:
+Extract the dependencies into a typed interface (e.g., `DashboardContext` object) and pass it explicitly to functions like `renderBranchListInto`, `refreshBranchVerdictFilterBar`, and `runDiscardAll`. This makes the dependency graph visible and auditable.
+
+Benefits:
+Developers can now see exactly what data and functions a module requires without tracing through multiple files. Renames or removals in dependencies will be caught at the call site rather than at runtime. The file becomes self-documenting and testable in isolation with a mock context object.
+
+---
+
+### AC-869 · Purity Boundary Violation
+Strength: Strong
+Files: python/dashboard/static/js/branch-verdicts.js
+
+Problem:
+The file's top comment states: "Pure string/array functions, no DOM, so they are testable from Node." But the file contains 4 browser-only DOM functions that violate this claim: `renderBranchListInto(main, branches)`, `wireBranchVerdictFilterBar(main)`, `refreshBranchVerdictFilterBar(main, branches)`, and `refreshHeldHubsPanel(main)`. These functions are not testable from Node without a DOM shim, yet they are exported alongside the pure helpers. This creates confusion about what is testable and invites developers to write tests against the wrong surface area.
+
+Solution:
+Split the file into two: one for pure helpers (testable, no DOM) and one for browser-only rendering/wiring (requires DOM environment). The browser-only file can import and re-export the pure helpers for convenience.
+
+Benefits:
+The testable surface area is now explicit and bounded. Developers can write Node tests against the pure helpers without DOM setup. The browser-only file becomes the single entry point for DOM-dependent code, making it clear what requires a browser environment. This reduces test complexity and prevents false confidence in test coverage.
+
+---
+
+### AC-870 · Event Listener Loss on Filter Bar Refresh
+Strength: Strong
+Files: python/dashboard/static/js/branch-verdicts.js
+
+Problem:
+`refreshBranchVerdictFilterBar` replaces the filter bar via `bar.outerHTML = ...`, which destroys all event listeners on the old element. It then calls `wireBranchVerdictFilterBar(main)` to re-wire them. This creates a coupling where: (1) the filter bar refresh depends on the full DOM being present (fails silently if `main` is not in the DOM), (2) the re-wiring must happen immediately after the swap (any async code between the swap and re-wire loses the listeners), and (3) the function references module-level state (`heldHubsOpen`, `currentBranches`) that may have changed between the swap and the re-wire. This is a subtle source of bugs where the filter bar appears to work but stops responding to clicks after a refresh.
+
+Solution:
+Use event delegation (attach a single listener to a stable parent) instead of per-button `onclick` assignments, or use `insertAdjacentHTML` with a stable wrapper element to avoid `outerHTML` replacement.
+
+Benefits:
+Event listeners survive DOM updates, eliminating the need to re-wire after every refresh. The function no longer depends on `main` being in the DOM to function correctly. State changes between swap and re-wire are no longer a hazard because the listener setup is decoupled from the DOM mutation. This makes the filter bar more robust and reduces the surface area for listener-related bugs.
+
+NOTE: The independent review verified all three claims against the actual code and found no issues requiring changes to the draft.
