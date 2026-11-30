@@ -1,0 +1,34 @@
+{
+  "tasks": {
+    "size-refactor-python-dashboard-app-py": {
+      "fileId": "python/dashboard/app.py",
+      "lines": 3648,
+      "cap": 500,
+      "at": "2026-11-30T02:31:57.853Z"
+    },
+    "size-refactor-python-dashboard-app-branch-helpers-py": {
+      "fileId": "python/dashboard/app_branch_helpers.py",
+      "lines": 646,
+      "cap": 500,
+      "at": "2026-11-30T02:31:57.863Z"
+    },
+    "size-refactor-python-dashboard-chat-sessions-py": {
+      "fileId": "python/dashboard/chat_sessions.py",
+      "lines": 559,
+      "cap": 500,
+      "at": "2026-11-30T02:31:57.865Z"
+    },
+    "size-refactor-python-dashboard-discuss-sessions-py": {
+      "fileId": "python/dashboard/discuss_sessions.py",
+      "lines": 510,
+      "cap": 500,
+      "at": "2026-11-30T02:31:57.865Z"
+    },
+    "size-refactor-python-dashboard-routes-pipeline-1-more-py": {
+      "fileId": "python/dashboard/routes/pipeline_1_more.py",
+      "lines": 1114,
+      "cap": 500,
+      "at": "2026-11-30T02:31:57.865Z"
+    }
+  }
+}

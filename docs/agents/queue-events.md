@@ -12,7 +12,7 @@ ADR-0024 ("triggers, not polls") stage S1. The code that changes queue state ann
 | `journal.1.jsonl` | the previous journal; `journal.jsonl` is renamed to it at 5 MB |
 | `positions/<consumer>.json` | where each consumer has read up to: `{ offset, ino, head }` (`head` is a hash of the file's first line, because an inode number alone can be reused after a rotation) |
 | `reconcile.json` | `{ total, byConsumer, lastAt }`: how often a sweep's safety-net pass found work nobody announced |
-| `<consumer>.scan.json` | when that consumer last did a full scan (`redo-supersede`, `defect-readmit`, `conflict-readmit`) |
+| `<consumer>.scan.json` | when that consumer last did a full scan (`redo-supersede`, `defect-readmit`, `conflict-readmit`, `size-refactor`) |
 
 Event line keys, in order: `at`, `type`, `branch`, `taskId`, `sha`, `verdict`, `source`, `project`. `type` is `verdict_recorded` or `branch_merged`.
 
@@ -49,6 +49,15 @@ Follow the three converted sweeps (`src/redo-supersede-sweep.js`, `src/branch-de
 ## Measuring the saving
 
 `node scripts/sweep-idle-cost.js [--count N]` builds a throwaway pipeline directory with N finished tasks and prints, for each of the three sweeps with the journal off and on, how many directory listings and file reads one idle pass makes and how long it takes. Git is stubbed out, so the numbers are the queue-scanning cost alone. The cost on the running pipeline is measured with `scripts/idle-cost-audit.py`.
+
+## Consumers
+
+| Consumer | Trigger | What it does |
+|---|---|---|
+| `defect-readmit` | `verdict_recorded` | Sends a single-task agent/* branch back for ONE redraft when a current chat, manual or worker needs-work verdict names defects in it. `src/branch-defect-readmit-sweep.js`. |
+| `conflict-readmit` | `verdict_recorded` | Sends a branch back for redraft when it has a main conflict. `src/branch-conflict-readmit-sweep.js`. |
+| `redo-supersede` | `verdict_recorded` | Retires the card of the task a merged redo replaced. `src/redo-supersede-sweep.js`. |
+| `size-refactor` | `branch_merged` | Files a refactor task for each file a merge left over its size cap. `src/size-refactor-on-merge.js`. Mode switch `AGENT_MANAGER_SIZE_REFACTOR=off|dry-run|on` (default dry-run). Catch-up: `node src/size-refactor-on-merge.js --catch-up [--apply] [--max-new N]`. |
 
 ## Things to know
 
