@@ -403,9 +403,25 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       const healed = healGeneratedDirt(run);
       if (healed.restored.length) console.error(`[git-runner] restored ${healed.restored.length} generated file(s) in ${repoRoot}: ${healed.restored.slice(0, 5).join(', ')}`);
       else if (healed.wouldRestore.length) console.error(`[git-runner] (dry-run) would restore ${healed.wouldRestore.length} generated file(s) in ${repoRoot}: ${healed.wouldRestore.slice(0, 5).join(', ')}`);
-      const lines = run(['status', '--porcelain', '--untracked-files=no']).split('\n').filter(Boolean);
-      if (!lines.length) return;
-      const files = lines.map((l) => l.slice(3)).slice(0, 8).join(', ');
+      const status = run(['status', '--porcelain', '--untracked-files=no']);
+      if (!status.trim()) return; // clean -- proceed
+      // Try known-paths recovery first: if all dirty paths are pipeline-generated
+      // (match KNOWN_RECOVERABLE_PREFIXES), restore them and re-check.
+      const { classifyDirtyPaths, restoreKnownPaths } = require('./lib/apply-clone-dirt.js');
+      const { recoverable, unattributable } = classifyDirtyPaths(status);
+      if (unattributable.length === 0 && recoverable.length > 0) {
+        // All dirty paths are known pipeline artifacts -- restore them.
+        const { restored, failed } = restoreKnownPaths(run);
+        if (restored.length) console.error(`[git-runner] restored ${restored.length} known recoverable path(s) in ${repoRoot}: ${restored.join(', ')}`);
+        // Re-check after recovery.
+        const status2 = run(['status', '--porcelain', '--untracked-files=no']);
+        if (!status2.trim()) return; // recovered successfully
+        // Defensive: still dirty after recovery -- fall through to the generic error.
+      }
+      // Unattributable dirt remains (or recovery didn't fully clean).
+      const files = unattributable.length > 0
+        ? unattributable.slice(0, 8).join(', ')
+        : status.split('\n').map((l) => l.slice(3)).slice(0, 8).join(', ');
       throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} (uncommitted tracked changes: ${files}) -- refusing to switch branches; this is a git-state problem, not a draft problem. Find what wrote to ${repoRoot} and clean it.`);
     },
     createBranch: (name) => run(['checkout', '-b', name]),
