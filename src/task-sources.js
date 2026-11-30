@@ -26,6 +26,7 @@ const { findExistingWorkForEntry, linkEntryToExistingWork } = require('./brain-d
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { writeJsonAtomicSync: writeBrainDumpAtomic } = require('./atomic-write.js');
 const { rotationDemoted } = require('./premium-rotation.js');
+const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the claim order's band rule, shared with next-claimable-task.js (FF-1/1d)
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
@@ -472,9 +473,14 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
         : { isHubWork: false, hubKey: { isHubChild: false } };
       const isPremium = !!(parsed && parsed.premiumPriority);
       // A premium task that keeps getting blocked rotates behind fresh premium work (premium-rotation.js).
-      return { full, mtime, parsed, isPremium, demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey };
+      // Feature rank (FF-1/1d): looked up live, null when the task has no featureSlug or there is no usable map.
+      return { full, mtime, parsed, isPremium, demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed) };
     })
     .sort((a, b) => {
+      // The same band rule as pickClaimableTasks (src/feature-rank.js compareFeatureBand): premium, then ranked by rank, then unranked. A ranked
+      // task therefore goes before an unranked hub child. Inside a band the order below is the one of before.
+      const byBand = compareFeatureBand({ premium: a.isPremium, rank: a.featureRank }, { premium: b.isPremium, rank: b.featureRank });
+      if (byBand !== 0) return byBand;
       if (a.isPremium !== b.isPremium) return a.isPremium ? -1 : 1;
       if (a.demoted !== b.demoted) return a.demoted ? 1 : -1;
       if (a.isHubWork !== b.isHubWork) return a.isHubWork ? -1 : 1;

@@ -432,3 +432,32 @@ test('cli status with no map: synced false, reason missing, empty ranks, exit 0'
     assert.deepEqual(JSON.parse(out.join('')), { ranks: {}, receivedAt: null, count: 0, synced: false, reason: 'missing' });
   });
 });
+
+// --- the claim order's band rule (FF-1/1d): one function for both claim paths ---
+test('compareFeatureBand: premium, then ranked by rank ascending, then unranked; 0 inside a band so the caller keeps its own order', () => {
+  const { compareFeatureBand, featureBand } = featureRank;
+  const P = { premium: true, rank: null }; const PR = { premium: true, rank: 1 };
+  const R1 = { premium: false, rank: 1 }; const R5 = { premium: false, rank: 5 }; const U = { premium: false, rank: null };
+  assert.deepEqual([featureBand(true, 3), featureBand(false, 3), featureBand(false, 0), featureBand(false, null), featureBand(false, undefined), featureBand(false, 1.5)], [0, 1, 1, 2, 2, 2]);
+  assert.ok(compareFeatureBand(P, R1) < 0 && compareFeatureBand(R1, P) > 0, 'premium beats rank 1');
+  assert.ok(compareFeatureBand(R5, U) < 0 && compareFeatureBand(U, R5) > 0, 'ranked beats unranked');
+  assert.ok(compareFeatureBand(R1, R5) < 0 && compareFeatureBand(R5, R1) > 0, 'lower rank first');
+  assert.equal(compareFeatureBand(P, PR), 0, 'a rank does not order two premium tasks');
+  assert.equal(compareFeatureBand(U, { premium: false, rank: null }), 0);
+  assert.equal(compareFeatureBand(R5, { premium: false, rank: 5 }), 0);
+  assert.deepEqual([U, R5, P, R1].sort(compareFeatureBand), [P, R1, R5, U]);
+});
+
+test('rankForTask reads the task\'s featureSlug from the live map; null without a slug, an unlisted slug or a map', () => {
+  const dir = makeTmpDir();
+  withInstancesDir(dir, () => {
+    featureRank._resetCache();
+    assert.equal(featureRank.rankForTask({ featureSlug: 'a' }), null, 'no map');
+    featureRank.writeRankMap({ a: 3 }, new Date());
+    assert.equal(featureRank.rankForTask({ featureSlug: 'a' }), 3);
+    assert.equal(featureRank.rankForTask({ featureSlug: 'b' }), null);
+    assert.equal(featureRank.rankForTask({}), null);
+    assert.equal(featureRank.rankForTask(null), null);
+    assert.equal(featureRank.rankForTask({ featureSlug: 7 }), null);
+  });
+});
