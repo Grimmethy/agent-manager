@@ -38,7 +38,6 @@ function pipelineDirForHistory() {
  * still returns null for the caller.
  */
 function recordOwnerMismatch(sourceName, runningRoot, owners) {
-  ownerMismatchCounts[sourceName] = (ownerMismatchCounts[sourceName] || 0) + 1;
   const entry = {
     source: sourceName,
     taskId: null,
@@ -52,7 +51,9 @@ function recordOwnerMismatch(sourceName, runningRoot, owners) {
       process.stderr.write(`[owner-mismatch] source "${sourceName}": no pipeline directory resolved (pipelineDir, AGENT_MANAGER_PIPELINE_DIR and repoRoot all unset); owner-mismatch event NOT recorded\n`);
       return;
     }
-    if (!logPipelineEvent(dir, 'owner-mismatch', entry)) {
+    if (logPipelineEvent(dir, 'owner-mismatch', entry)) {
+      ownerMismatchCounts[sourceName] = (ownerMismatchCounts[sourceName] || 0) + 1;
+    } else {
       process.stderr.write(`[owner-mismatch] source "${sourceName}": failed to write owner-mismatch event to "${dir}"; event NOT recorded\n`);
     }
   } catch (err) {
