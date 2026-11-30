@@ -509,3 +509,72 @@ Benefits:
 - Provides clear error messages when version mismatch is detected, making debugging easier.
 - Aligns with git best practices for optimistic locking and version control hygiene.
 - Adds a defensive layer against race conditions in multi-apply scenarios.
+
+### AC-37 · AC-27a — Add sha256 hash-verification helper and unit tests
+Strength: Strong
+Split-Depth: 1
+Files: src/apply-adhoc-diff.js, src/apply-adhoc-diff.test.js
+
+Problem:
+The write-up requires content hashes to be recorded at approval time and verified before the adhoc diff is committed, but there is currently no helper that can compute sha256 of staged files and compare them against an approved set. Without this primitive, the verification gate (step 3 of the plan) cannot be wired in, and there is no unit-testable surface to prove the mismatch detection works before it is hooked into the apply path.
+
+Solution:
+Add a pure helper `verifyStagedFileHashes(stagedFiles, approvedHashes, repoRoot)` to `src/apply-adhoc-diff.js` that:
+- Iterates `stagedFiles` (file paths).
+- Reads each file from `repoRoot` via `fs.readFileSync`.
+- Computes `crypto.createHash('sha256').update(content).digest('hex')`.
+- Looks up the expected hash from `approvedHashes` (a `{ [path]: sha256hex }` map) by file path.
+- Returns `{ verified: true }` when every staged file has a matching expected hash.
+- Returns `{ verified: false, mismatches: [{ path, expected, actual }] }` when a file is missing from `approvedHashes` or its hash does not match.
+- Uses the existing `crypto` require (or adds one) alongside the other `require`s already at the top of the file.
+
+Add unit tests in `src/apply-adhoc-diff.test.js` covering:
+- All files match → returns `{ verified: true }`.
+- One file modified between approval and apply → returns `{ verified: false }` with the correct `path` and both `expected`/`actual` hashes.
+- File present in staged list but missing from `approvedHashes` → returns mismatch.
+- Empty `stagedFiles` list → returns `{ verified: true }` (edge case).
+- Use the existing `makeRepo` fixture pattern (real throwaway git repo) so file reads exercise the real filesystem.
+
+Benefits:
+Creates a pure, testable primitive that the integration pass (next sub-candidate) can call. Keeps the hash-computation logic isolated from the git-apply flow so it can be unit-tested without spinning up a full apply pipeline. Covers the four cases the write-up explicitly calls out (match, mismatch, missing-hash, empty list).
+
+### AC-38 · AC-27b — Wire verification gate into `applyAdhocDiff` after `git apply`
+Strength: Strong
+Split-Depth: 1
+Files: src/apply-adhoc-diff.js, src/apply-adhoc-diff.test.js
+Depends-On: AC-37
+
+Problem:
+The helper from AC-27a exists in isolation but is not yet called, so even if hashes are recorded at approval time (step 1 of the plan, handled separately) and passed in, no verification actually runs and a content substitution between approval and apply would be committed silently. Additionally, `applyAdhocDiff` currently has no way to receive the approved hashes — its signature is `applyAdhocDiff({ task, repoRoot, pipelineDir, exec })` with no approval-record parameter — so the call site has no hook to plug the hashes in.
+
+Solution:
+1. Extend the `applyAdhocDiff` signature to accept an `approvalHashes` option:
+   `function applyAdhocDiff({ task, repoRoot, pipelineDir, exec, approvalHashes })`
+   where `approvalHashes` is `{ [filePath]: sha256hex } | undefined`. When undefined, the gate is skipped (preserves backward compatibility with callers that have not yet been updated to record hashes).
+
+2. After the successful `git apply` (after the `--3way` fallback block completes without throwing) and BEFORE the acceptance-command gate, call the helper from AC-27a:
+   ```js
+   if (approvalHashes && Object.keys(approvalHashes).length > 0) {
+     const verification = verifyStagedFileHashes(files, approvalHashes, repoRoot);
+     if (!verification.verified) {
+       const detail = verification.mismatches.map((m) =>
+         `${m.path}: expected ${m.expected}, got ${m.actual}`
+       ).join('; ');
+       throw new Error(`content-hash verification failed: ${detail}`);
+     }
+   }
+   ```
+   This runs after `git apply` has staged the files (so `files` reflects what is on disk) and before any commit-like finalization, matching the write-up's "before adhoc diff commit" requirement.
+
+3. The thrown error message is distinct from the existing `git apply failed:` error (step 3 of the plan: "The error should be distinguishable from other failures (e.g., diff application errors) so callers can surface 'content substitution detected' to the user").
+
+4. Add an integration test in `src/apply-adhoc-diff.test.js` that:
+   - Creates a real diff via `makeRealDiff` with a known file content.
+   - Computes the sha256 of that content and passes it as `approvalHashes`.
+   - Mutates the file on disk between the `git apply` and the verification call (by calling `applyAdhocDiff` twice in the test: first to apply, then modifying the file, then calling again with the same `approvalHashes` — OR more cleanly, monkey-patches `fs.readFileSync` for the verification call to return altered content).
+   - Asserts the call throws an error whose message contains `content-hash verification failed` and the mismatched path.
+   - Asserts the commit was not created (by checking `git log` or the branch state).
+   Use the existing `makeRepo` + `git` fixture helpers already in the test file.
+
+Benefits:
+Activates the fail-closed gate end-to-end: any content substitution between approval and apply is caught and the apply is aborted with a distinguishable error. Backward-compatible — callers that do not yet pass `approvalHashes` see the previous behavior (gate skipped). The integration test validates the full flow (hash computation, comparison, abort) rather than just the helper in isolation. The error message format is stable so callers can detect this specific failure mode.
