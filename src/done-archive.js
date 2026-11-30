@@ -84,15 +84,6 @@ function monthBucket(d) {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
-// Single source of truth for the queue/done/_archived/<YYYY-MM>/ destination both passes use.
-function archiveDestDir(doneDir, now) {
-  return path.join(doneDir, ARCHIVE_DIRNAME, monthBucket(new Date(now)));
-}
-
-function ensureArchiveDir(destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
-}
-
 /**
  * Single source of truth for the queue/done/_archived/<YYYY-MM>/ destination that both
  * archive passes write into. The month bucket comes from `now`, not from file mtime.
