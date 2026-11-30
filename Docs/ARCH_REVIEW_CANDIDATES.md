@@ -3971,3 +3971,33 @@ Benefits:
 Eliminates a class of silent data-loss bugs caused by concurrent writes. The requeue operation becomes robust against both intra-process and cross-process races, ensuring that requeue intent is never silently dropped.
 
 NOTE: The second reviewer found no issues with the original draft (all claims verified against source, solutions deemed reasonable), so no changes were applied.
+
+### AC-857 · Silent swallow of owner-mismatch recording errors masks gate activity
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`recordOwnerMismatch` in `task-source-registry.js` is invoked whenever the owner guard rejects a task due to an owner mismatch. It delegates to `logPipelineEvent` to persist a history event, but if the pipeline directory cannot be resolved or the write fails, the error is silently swallowed and only a warning is written to stderr. This means owner mismatches — a critical correctness and security signal — may leave no audit trail at all in production, especially when stderr is not captured. The only observable artifact is an in-memory counter (`ownerMismatchCounts`) that is not exposed through any public API, making it unreachable by operators without direct process inspection.
+
+Solution:
+Make the recording failure observable and recoverable. First, expose `ownerMismatchCounts` (and a method to snapshot it) through a public API on the registry so operators can query gate activity. Second, have `recordOwnerMismatch` return a boolean or throw a typed `OwnerMismatchRecordingError` so the caller can decide whether to fail the task registration or log to a fallback destination. Third, add a fallback log path (e.g., a dedicated error log file or structured log sink) when the pipeline directory write fails, so the event is preserved even if the primary destination is unavailable.
+
+Benefits:
+Operators gain a reliable audit trail for owner-mismatch events regardless of pipeline directory availability, enabling detection of misconfigurations or security-relevant gate activity. The public counter exposes the signal through normal observability channels. The registry becomes more robust because recording failures no longer silently degrade correctness instrumentation.
+
+---
+
+### AC-858 · Config-read helpers fail closed without any signal to the operator
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`runningRootForOwnerGuard` and `pipelineDirForHistory` in `task-source-registry.js` read `config.js` inside try/catch blocks and return `null` on any failure. When `null` propagates back, the owner guard silently disables the source — `next()` returns nothing — and the source appears "not eligible" rather than "disabled due to config error." There is no warning, no error, and no public signal that the source was disabled because the configuration was broken (e.g., missing `repoRoot` or `pipelineDir`). Operators observing no tasks being generated have no way to distinguish a legitimately empty source from a misconfigured one.
+
+Solution:
+Emit an explicit warning (to stderr or a structured log) whenever `config.js` fails to read, including the specific missing field or error message. Consider having these helpers throw a typed `ConfigReadError` that the caller can catch and handle (e.g., by marking the source as disabled with a reason), rather than silently returning `null`. Add JSDoc documenting the failure mode and the conditions under which `null` or an exception is returned. Optionally, add a registry-level diagnostic method that reports which sources are disabled and why.
+
+Benefits:
+Operators are immediately aware when a source is disabled due to a configuration problem, eliminating the ambiguity between "no work produced" and "source is broken." The explicit failure mode is easier to test and reason about. Diagnostic visibility improves operational reliability by surfacing config issues before they silently cascade into missing task generation.
+
+NOTE: The independent critique found no issues with the draft — all claims were verified against the code and the solutions were deemed reasonable — so no changes were applied.
