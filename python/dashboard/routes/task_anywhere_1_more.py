@@ -26,46 +26,36 @@ def api_task_anywhere(task_id):
     state to look in (a worker's is in drafting/, review-runner's is in review/,
     apply-runner's is in approved/) -- rather than hardcode that mapping (fragile if a
     new instance type is added later), just search drafting first (the common case for
-    an actively 'working' instance), then every other state in order."""
-    from app import QUEUE_STATES, _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_json_safe
-    qdir = queue_dir()
-    if not qdir:
-        abort(404)
+    an actively 'working' instance), then every other state in order.
 
-    drafting_root = qdir / "drafting"
-    if drafting_root.is_dir():
-        for candidate in drafting_root.rglob(f"{task_id}.json"):
-            data = read_json_safe(candidate)
-            if data:
-                return jsonify({**data, "_foundState": "drafting", "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+    Accepts ?project=<label> to resolve the task in another registered project's queue.
+    Without the hint, falls back to the active project's queue as before."""
+    from app import QUEUE_STATES, _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_json_safe
+    import branch_projects
+
+    # Extract project hint from query parameter
+    project_hint = request.args.get("project")
+
+    # Use project_scope for cross-project resolution
+    from routes import project_scope
+    try:
+        registered = branch_projects.registered_projects(
+            __import__('app').get_active_repo_root()
+        )
+        data, found_state, project_label = project_scope.resolve_task_across_projects(
+            task_id, project_hint, registered, queue_dir
+        )
+    except Exception as e:
+        # If resolution fails (e.g., 404 from project_scope), fall back to old behavior
+        from flask import abort
+        if hasattr(e, 'code') and e.code == 404:
+            abort(404, description=f"task {task_id} not found in any queue state")
+        raise
 
     def _payload(data, found_state):
         return jsonify({**data, "_foundState": found_state, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
 
-    for state in QUEUE_STATES:
-        data = read_json_safe(qdir / state / f"{task_id}.json")
-        if data:
-            return _payload(data, state)
-
-    # A job-log / recent-tasks row can point at a task that has since been archived (by the
-    # daily done-archive pass or by hand) or that lives in adhoc/ -- none of which are in
-    # QUEUE_STATES. Check those too so the row still opens.
-    data = read_json_safe(qdir / "adhoc" / f"{task_id}.json")
-    if data:
-        return _payload(data, "adhoc")
-    data = read_json_safe(qdir / "done" / "_archived_no_action" / f"{task_id}.json")
-    if data:
-        return _payload(data, "archived")
-    dated_archive_root = qdir / "done" / "_archived"
-    if dated_archive_root.is_dir():
-        for month_dir in sorted(dated_archive_root.iterdir(), reverse=True):
-            if not month_dir.is_dir():
-                continue
-            data = read_json_safe(month_dir / f"{task_id}.json")
-            if data:
-                return _payload(data, "archived")
-
-    abort(404, description=f"task {task_id} not found in any queue state")
+    return _payload(data, found_state)
 
 
 def _registered_pipeline_adhoc_dirs():
