@@ -67,6 +67,10 @@ function handleArtifactOutcome(task, artifact, results, brainDumpPath) {
 // nothing, a failed commit, or a failed push stayed on the branch. This wrapper returns to main on EVERY exit once the triage branch has been entered.
 // (Ungated mode resets to main itself.) The pushed-or-local commit lives on the branch ref, so leaving the branch loses nothing.
 function applyDirectToMainBatch(tasks, { repoRoot, pipelineDir, secondBrainDir, brainDumpPath, gitRunner = createRealGitRunner(repoRoot) } = {}) {
+  // Compute gating flags BEFORE validation so the pre-flight can decide which methods are required.
+  const gated = !ungatedMainPushAllowed();
+  const hasOrigin = checkRemoteExists('origin', { cwd: repoRoot });
+  
   // Pre-flight validation: check only methods that will actually be called in this execution path.
   // Unconditional checks for methods always called at the top of this function.
   const alwaysRequired = ['quarantineDirtyTree', 'assertCleanTree'];
