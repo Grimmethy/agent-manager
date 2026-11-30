@@ -3971,3 +3971,51 @@ Benefits:
 Eliminates a class of silent data-loss bugs caused by concurrent writes. The requeue operation becomes robust against both intra-process and cross-process races, ensuring that requeue intent is never silently dropped.
 
 NOTE: The second reviewer found no issues with the original draft (all claims verified against source, solutions deemed reasonable), so no changes were applied.
+
+### AC-864 · AC-249a: Extract registry CRUD + tally + lifecycle into dedicated modules
+Strength: Strong
+Split-Depth: 1
+Files: src/concepts.js
+
+Problem:
+src/concepts.js is a single-file monolith mixing six distinct concerns (registry CRUD, lifecycle state machine, build-tally tracking, timeline computation, prompt instruction injection/extraction, path/slug helpers). The file is ~300 lines, making it hard to locate specific behavior, review changes safely, and understand the boundary between concerns. Specifically, the registry-CRUD functions (loadConcepts, writeConcepts, findConcept, createConcept), the build-tally function (recordConceptBuildTally), and the lifecycle state-machine functions (recordConceptResearch, shelveConcept, reopenConcept, shipConcept) all share the withConceptsLock wrapper and the STABLE_CONCEPT_STATUSES constant, but belong to different logical concerns.
+
+Solution:
+Split the six concern groups out of src/concepts.js into six focused modules:
+1. Create src/concept-registry.js: Extract loadConcepts, writeConcepts, findConcept, createConcept (and their private helpers: conceptsPath, createConceptUnlocked, withConceptsLock, LOCK_* constants, sleepMs, removeLockFile, tryRemoveStaleLock, STABLE_CONCEPT_STATUSES). Add a JSDoc block noting the module's single responsibility (registry CRUD with cross-process locking).
+2. Create src/concept-tally.js: Extract recordConceptBuildTally (and its private helper recordConceptBuildTallyUnlocked). Add a JSDoc block noting the module's single responsibility (build-tally tracking).
+3. Create src/concept-lifecycle.js: Extract recordConceptResearch, shelveConcept, reopenConcept, shipConcept (and their private helpers: recordConceptResearchUnlocked, shelveConceptUnlocked, reopenConceptUnlocked, shipConceptUnlocked). These share STABLE_CONCEPT_STATUSES which lives in concept-registry.js, so import it from there.
+4. Create src/concept-timeline.js: Move getConceptTimeline here. Preserve its current signature exactly -- it continues to accept loadBrainDump and listTaskHistory as injected dependencies. Move only the timeline-specific logic.
+5. Create src/concept-prompt.js: Extract CONCEPT_BUILD_INSTRUCTION, injectConceptBuildInstruction, extractConceptBuildReport (and their private helpers from marker-extraction.js integration).
+6. Create src/concept-path.js: Extract the slugify helper and any path/slug helpers.
+7. Rewrite src/concepts.js as a barrel: replace its body with re-exports from the six new modules, preserving the public API for existing call sites.
+8. Update src/incident-amplification-marker.js imports if it imports anything from src/concepts.js (it currently does not, so no change needed here).
+9. Update all other call sites that import from src/concepts.js to use the most specific import path.
+
+Benefits:
+Each concern group now has a single, focused file with a clear responsibility. Reviewers can change registry logic without touching timeline or prompt code. The barrel in src/concepts.js preserves backward compatibility for any remaining call sites. New contributors can find the function they need by concern group rather than scanning a 300-line file.
+
+### AC-865 · AC-249b: Migrate call sites to specific module imports
+Strength: Strong
+Split-Depth: 1
+Files: src/concepts.js, src/incident-amplification-marker.js
+Depends-On: AC-864
+
+Problem:
+After AC-249a lands, src/concepts.js becomes a barrel re-exporting from six new modules. All existing call sites that import from src/concepts.js should be migrated to import from the specific new module to make dependencies explicit and reduce coupling. This ensures the barrel is only used as a convenience during transition, not as the primary import path.
+
+Solution:
+1. Audit all imports of src/concepts.js across the codebase (including tests).
+2. For each import, migrate to the most specific path:
+   - If importing loadConcepts, writeConcepts, findConcept, createConcept: import from './concept-registry.js'
+   - If importing recordConceptBuildTally: import from './concept-tally.js'
+   - If importing recordConceptResearch, shelveConcept, reopenConcept, shipConcept: import from './concept-lifecycle.js'
+   - If importing getConceptTimeline: import from './concept-timeline.js'
+   - If importing CONCEPT_BUILD_INSTRUCTION, injectConceptBuildInstruction, extractConceptBuildReport: import from './concept-prompt.js'
+   - If importing slugify or path helpers: import from './concept-path.js'
+3. Update src/incident-amplification-marker.js if it imports anything from src/concepts.js (it currently does not, so no change needed).
+4. Verify no lock-helper code was introduced in any of the six new modules (the task scope is the six named concern groups only).
+5. Run the test suite to ensure all tests pass.
+
+Benefits:
+Call sites now depend on specific modules rather than the barrel, making the dependency graph explicit. This prevents accidental coupling to unrelated concerns and makes it clearer what each file actually uses. The barrel remains as a fallback for any remaining imports during the transition.
