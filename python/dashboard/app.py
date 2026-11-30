@@ -3567,6 +3567,10 @@ if __name__ == "__main__":
         print(f"[dashboard] backfilled {len(_filled)} env var(s) from agent-manager.env "
               f"(not started via launch.sh): {', '.join(sorted(_filled))}", file=sys.stderr)
 
+    # The carried conflict answers survive a reload of this process (branch_conflict_carry.Store): without them every reload re-checks every unmerged branch.
+    _carry_file = Path(os.environ.get("HOME") or "~").expanduser() / ".local/state/agent-manager/branch-conflict-carry.json"
+    print(f"[dashboard] conflict answers loaded from {_carry_file}: {branch_conflict_carry.Store.enable(_carry_file)}", file=sys.stderr)
+
     port = int(os.environ.get("AGENT_MANAGER_DASHBOARD_PORT", "7420"))
     # Default stays loopback-only; AGENT_MANAGER_DASHBOARD_HOST=0.0.0.0 (or a specific LAN
     # IP) opts into LAN access for the companion app (see lan_mutation_gate above for what

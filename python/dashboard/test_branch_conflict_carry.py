@@ -2,6 +2,7 @@
 
 Run: python -m unittest python.dashboard.test_branch_conflict_carry -v   (from the repo root)
 """
+import json
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,90 @@ class ResetsWithTheMemo(unittest.TestCase):
         fx.ask("b1")
         self.assertEqual(fx.checks, 2)
         self.assertEqual(cc.Carry.counts, {"checked": 1, "carried": 0})
+
+
+class SavedAcrossAReload(unittest.TestCase):
+    """Store: the answers written to a file and loaded again, as after a dashboard reload."""
+
+    def setUp(self):
+        cc.Carry.reset()
+        self.dir = tempfile.mkdtemp(prefix="conflict-carry-store-")
+        self.file = str(Path(self.dir) / "state" / "carry.json")
+        self.now = [1000.0]
+        cc.Store.clock = lambda: self.now[0]
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        cc.Store.disable()
+        cc.Store.clock = __import__("time").monotonic
+        cc.Carry.reset()
+
+    def reload(self):
+        """What a reload does: memory is empty, the file is read again."""
+        cc.Carry.reset()
+        return cc.Store.enable(self.file)
+
+    def test_off_by_default_nothing_is_written(self):
+        from unittest import mock
+        with mock.patch.object(cc.Store, "write") as write:
+            fx = Fx(files={"h1": ["src/a.js"]})
+            fx.ask("b1")
+            self.now[0] += 60
+            fx.ask("b2", "h2", "agent/other")
+            cc.Store.flush()
+            write.assert_not_called()
+        self.assertIsNone(cc.Store.path)
+        self.assertFalse(Path(self.file).exists())
+
+    def test_an_answer_checked_before_a_reload_is_carried_after_it(self):
+        self.assertEqual(cc.Store.enable(self.file), 0)
+        fx = Fx(moves={("b1", "b2"): ["docs/x.md"], ("b1", "b3"): ["src/a.js"]}, files={"h1": ["src/a.js"]}, results=[CONFLICT, CLEAN])
+        self.assertEqual(fx.ask("b1"), CONFLICT)
+        cc.Store.flush()
+        self.assertEqual(self.reload(), 1)
+        self.assertEqual(fx.ask("b2"), CONFLICT)          # main moved over the reload without touching the branch: carried, no check
+        self.assertEqual(fx.checks, 1)
+        self.assertEqual(self.reload(), 1)
+        self.assertEqual(fx.ask("b3"), CLEAN)             # main touched the file since the SAVED base: checked again
+        self.assertEqual(fx.checks, 2)
+
+    def test_writes_are_spaced_and_flush_writes_at_once(self):
+        cc.Store.enable(self.file)
+        fx = Fx(files={"h1": ["a"], "h2": ["b"], "h3": ["c"]})
+        fx.ask("b1", "h1", "agent/1")
+        self.assertFalse(Path(self.file).exists(), "the first answer came less than 5 seconds after enable")
+        self.now[0] += 6
+        fx.ask("b1", "h2", "agent/2")
+        self.assertEqual(len(json.loads(Path(self.file).read_text())["answers"]), 2)
+        fx.ask("b1", "h3", "agent/3")
+        self.assertEqual(len(json.loads(Path(self.file).read_text())["answers"]), 2, "written again only after the spacing")
+        cc.Store.flush()
+        self.assertEqual(len(json.loads(Path(self.file).read_text())["answers"]), 3)
+        self.assertEqual([p.name for p in Path(self.file).parent.iterdir()], ["carry.json"], "no temp file is left behind")
+
+    def test_a_missing_broken_or_wrong_shaped_file_loads_nothing_and_bad_entries_are_skipped(self):
+        self.assertEqual(cc.Store.enable(self.file), 0)
+        Path(self.file).parent.mkdir(parents=True, exist_ok=True)
+        for text in ("{ not json", "[1, 2]", json.dumps({"answers": "x"})):
+            Path(self.file).write_text(text)
+            self.assertEqual(self.reload(), 0, text)
+        good = {"repo": "/r", "branch": "agent/x", "head": "h1", "base": "b1", "result": CLEAN}
+        Path(self.file).write_text(json.dumps({"answers": [good, {**good, "branch": "agent/y", "result": FAILED}, {**good, "branch": "agent/z", "head": ""}, {"repo": "/r"}, 7]}))
+        self.assertEqual(self.reload(), 1)
+        fx = Fx(files={"h1": ["src/a.js"]})
+        self.assertEqual(fx.ask("b1", "h1", "agent/x"), CLEAN)
+        self.assertEqual(fx.checks, 0)
+        fx.ask("b1", "h1", "agent/y")
+        self.assertEqual(fx.checks, 1, "an answer saved as not checked is never trusted")
+
+    def test_a_file_that_cannot_be_written_never_breaks_an_answer(self):
+        cc.Store.enable(str(Path(self.dir) / "state"))     # a path that will be a directory
+        Path(self.dir, "state").mkdir()
+        self.now[0] += 6
+        fx = Fx(files={"h1": ["src/a.js"]})
+        self.assertEqual(fx.ask("b1"), CLEAN)
+        self.assertEqual(fx.ask("b1"), CLEAN)
+        self.assertEqual(fx.checks, 1)
 
 
 class RealGit(unittest.TestCase):
