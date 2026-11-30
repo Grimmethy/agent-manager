@@ -341,6 +341,31 @@ function missingAcceptanceGate(ctx) {
 }
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
+function testCoverageGate(ctx) {
+  const { task, repoRootForCheck } = ctx;
+  // AGENT_MANAGER_REVIEW_TEST_GATE: off | report | enforce, default report (unknown value counts as report).
+  // off: gate does nothing.
+  // report: gate NEVER rejects. Writes on the task record the field testCoverageGate = { mode: 'report', wouldReject, files, reason } and lets review go on.
+  // enforce: this piece treats it like report (FF-3 adds the rejection).
+  // A draft with no diff (a decompose plan, a noop) is not looked at.
+  const envVal = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  const mode = envVal === 'off' ? 'off' : envVal === 'enforce' ? 'enforce' : 'report';
+  if (mode === 'off') return null;
+  // Skip drafts with no diff (decompose plan, noop).
+  const changedFiles = changedFilesOfDiff(task.rawDiff || '');
+  if (changedFiles.length === 0) return null;
+  const { testCoverageVerdict } = require('./review-test-coverage.js');
+  const verdict = testCoverageVerdict({
+    changedFiles: changedFiles.map((f) => ({ path: f, status: 'modified' })),
+    taskText: task.title || '',
+    repoRoot: repoRootForCheck,
+  });
+  const wouldReject = verdict.needsTest;
+  task.testCoverageGate = { mode: 'report', wouldReject, files: verdict.files, reason: verdict.reason };
+  return null;
+}
+
+// ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
 function missingCodeShapeGate(ctx) {
   const { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim } = ctx;
   // Enforce code-diff presence for a source that registers requireCodeShapeInCandidate (function_length_review; 2026-09-08 brain-dump
@@ -393,9 +418,9 @@ function runDeterministicGates(base) {
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
   const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
-  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate], ctx2);
+  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate], ctx2);
   if (early2) return { early: early2 };
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
