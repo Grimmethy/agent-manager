@@ -461,3 +461,45 @@ test('rankForTask reads the task\'s featureSlug from the live map; null without 
     assert.equal(featureRank.rankForTask({ featureSlug: 7 }), null);
   });
 });
+
+// --- a hub piece takes its hub's feature at claim time (FF-1/1e, part A) ---
+function queueWithHub(hubId, hubRecord) {
+  const dir = makeTmpDir();
+  fs.mkdirSync(path.join(dir, 'queue', 'coordinating'), { recursive: true });
+  if (hubRecord !== undefined) fs.writeFileSync(path.join(dir, 'queue', 'coordinating', `${hubId}.json`), typeof hubRecord === 'string' ? hubRecord : JSON.stringify(hubRecord));
+  return dir;
+}
+
+test('resolveFeatureSlug: own slug first, else the owning hub\'s, else null; each hub record is read once per cache', () => {
+  const { resolveFeatureSlug } = featureRank;
+  const dir = queueWithHub('hub-1', { id: 'hub-1', featureSlug: ' feature-a ' });
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-1' }), 'feature-a', 'a child without a slug takes its hub\'s');
+  assert.equal(resolveFeatureSlug(dir, { promptContext: { decomposedFrom: 'hub-1' } }), 'feature-a');
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-1', featureSlug: 'feature-own' }), 'feature-own', 'a child with its own slug keeps it');
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-gone' }), null, 'no hub record');
+  assert.equal(resolveFeatureSlug(queueWithHub('hub-2', { id: 'hub-2' }), { parentHub: 'hub-2' }), null, 'a hub without a slug');
+  assert.equal(resolveFeatureSlug(queueWithHub('hub-3', 'not json'), { parentHub: 'hub-3' }), null);
+  assert.equal(resolveFeatureSlug(dir, { title: 'plain' }), null);
+  assert.equal(resolveFeatureSlug(dir, null), null);
+  assert.equal(resolveFeatureSlug(undefined, { parentHub: 'hub-1' }), null);
+  const cache = new Map();
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-1' }, cache), 'feature-a');
+  fs.writeFileSync(path.join(dir, 'queue', 'coordinating', 'hub-1.json'), JSON.stringify({ featureSlug: 'changed' }));
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-1' }, cache), 'feature-a', 'the cache answers within a tick');
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-1' }, new Map()), 'changed');
+  assert.equal(resolveFeatureSlug(dir, { parentHub: 'hub-gone' }, cache), null);
+  assert.deepEqual([...cache.entries()], [['hub-1', 'feature-a'], ['hub-gone', null]]);
+});
+
+test('rankForTask with the queue given ranks a hub piece by its hub\'s slug; without it only the task\'s own slug counts', () => {
+  const dir = queueWithHub('hub-1', { featureSlug: 'feature-a' });
+  withInstancesDir(makeTmpDir(), () => {
+    featureRank._resetCache();
+    featureRank.writeRankMap({ 'feature-a': 4, 'feature-own': 9 }, new Date());
+    const piece = { parentHub: 'hub-1' };
+    assert.equal(featureRank.rankForTask(piece, undefined, { pipelineDir: dir, cache: new Map() }), 4);
+    assert.equal(featureRank.rankForTask({ ...piece, featureSlug: 'feature-own' }, undefined, { pipelineDir: dir }), 9);
+    assert.equal(featureRank.rankForTask(piece), null);
+    assert.equal(featureRank.rankForTask({ parentHub: 'hub-gone' }, undefined, { pipelineDir: dir }), null);
+  });
+});

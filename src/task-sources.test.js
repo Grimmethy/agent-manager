@@ -3911,3 +3911,28 @@ test('both claim paths pick the same first task for the same fixture', () => {
     }
   });
 });
+
+test('both claim paths rank a hub piece by its hub\'s featureSlug (FF-1/1e): a piece of a ranked hub goes before an older ranked task of a lower feature', () => {
+  const { pickClaimableTasks } = require('./next-claimable-task.js');
+  withRankMap({ 'feature-top': 1, 'feature-low': 7 }, () => {
+    const tasks = [{ id: 'older-low', featureSlug: 'feature-low' }, { id: 'piece-of-top', promptContext: { rawText: 'x', decomposedFrom: 'hub-top' } }];
+    const hub = { id: 'hub-top', featureSlug: 'feature-top', subTasks: [{ id: 'piece-of-top', status: 'pending' }] };
+    const adhocDir = adhocRepoWith(tasks);
+    fs.mkdirSync(path.join(adhocDir, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(adhocDir, 'queue', 'coordinating', 'hub-top.json'), JSON.stringify(hub));
+    assert.equal(firstAdhoc(adhocDir), 'piece-of-top');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-hubslug-'));
+    const pendingDir = path.join(dir, 'queue', 'pending');
+    fs.mkdirSync(pendingDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'queue', 'coordinating', 'hub-top.json'), JSON.stringify(hub));
+    let t = Date.now() / 1000 - 1000;
+    for (const task of tasks) { const file = path.join(pendingDir, `${task.id}.json`); fs.writeFileSync(file, JSON.stringify({ title: task.id, source: 'manual', domain: 'default', ...task })); t += 10; fs.utimesSync(file, t, t); }
+    assert.equal(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0], 'piece-of-top.json');
+    // the same fixture with the hub record gone: the piece is unranked and the ranked task goes first, in both paths
+    fs.rmSync(path.join(dir, 'queue', 'coordinating', 'hub-top.json'));
+    fs.rmSync(path.join(adhocDir, 'queue', 'coordinating', 'hub-top.json'));
+    assert.equal(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0], 'older-low.json');
+    assert.equal(firstAdhoc(adhocDir), 'older-low');
+  });
+});
