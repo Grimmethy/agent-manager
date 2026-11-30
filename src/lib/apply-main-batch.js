@@ -31,6 +31,36 @@ function recordApplyOutcome(task, brainDumpPath, reason) {
   closeOriginatingBrainDumpEntry(task, brainDumpPath, normalizedReason);
 }
 
+// Handle artifact state outcomes (stale, skipped, needsConfirmation) and return whether
+// the artifact was handled (true) or should proceed to staging (false). Extracted from
+// applyDirectToMainBatchOnBranch to decouple error-handling logic from the main loop.
+// AC-807.
+function handleArtifactOutcome(task, artifact, results, brainDumpPath) {
+  // HUB0092 · 2/3: a source.apply that saw its source move past the approved draft
+  // (apply-group-a.js's stale guard: {skipped:true, stale:true, success:false}) used
+  // to be swallowed by the `artifact.skipped` branch below and recorded as
+  // succeeded:true -- the task landed in done/ as if the CURRENT file state had been
+  // reviewed and shipped, when in fact nothing was applied. (Sibling 1/3's guard in
+  // recordApplyOutcome was abandoned, so this inline check is the last gate before
+  // the success branch.) Route every stale artifact to the non-success shape the
+  // single-task path already uses for stale results (apply-group-a.js:51):
+  // succeeded:false, so recordApplyOutcome files it apply-failed, not applied.
+  if (artifact && artifact.stale === true) {
+    results[task.id] = { succeeded: false, stale: true, reason: artifact.reason || 'stale apply result -- source changed after approval, nothing applied' };
+    return true;
+  }
+  if (artifact && artifact.skipped) {
+    results[task.id] = { succeeded: true, doneMarker: artifact.reason };
+    recordApplyOutcome(task, brainDumpPath, artifact.reason);
+    return true;
+  }
+  if (artifact && artifact.needsConfirmation) {
+    results[task.id] = artifact; // -> awaiting-confirm/, nothing staged for this one
+    return true;
+  }
+  return false;
+}
+
 // The shared checkout must never be left on the triage branch. That branch is based on whatever main was when it was first created and is only brought up to date by merging main in on the next apply tick (never rebased: a rewritten branch was never pushed and looped, see git-runner.js prepareStackedBranch), so a
 // checkout parked on it (2026-09-20, PF: 4 h, 40 commits behind main) makes every read of "the repo" (plan grounding, review's live content, the staleness
 // sweep) see ancient code: false "file absent" flags, stale rejections. Only the single fully-successful path used to return to main; a batch that staged
@@ -89,26 +119,7 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   for (const task of eligible) {
     try {
       const artifact = writeArtifact(task, repoRoot, pipelineDir);
-      // HUB0092 · 2/3: a source.apply that saw its source move past the approved draft
-      // (apply-group-a.js's stale guard: {skipped:true, stale:true, success:false}) used
-      // to be swallowed by the `artifact.skipped` branch below and recorded as
-      // succeeded:true -- the task landed in done/ as if the CURRENT file state had been
-      // reviewed and shipped, when in fact nothing was applied. (Sibling 1/3's guard in
-      // recordApplyOutcome was abandoned, so this inline check is the last gate before
-      // the success branch.) Route every stale artifact to the non-success shape the
-      // single-task path already uses for stale results (apply-group-a.js:51):
-      // succeeded:false, so recordApplyOutcome files it apply-failed, not applied.
-      if (artifact && artifact.stale === true) {
-        results[task.id] = { succeeded: false, stale: true, reason: artifact.reason || 'stale apply result -- source changed after approval, nothing applied' };
-        continue;
-      }
-      if (artifact && artifact.skipped) {
-        results[task.id] = { succeeded: true, doneMarker: artifact.reason };
-        recordApplyOutcome(task, brainDumpPath, artifact.reason);
-        continue;
-      }
-      if (artifact && artifact.needsConfirmation) {
-        results[task.id] = artifact; // -> awaiting-confirm/, nothing staged for this one
+      if (handleArtifactOutcome(task, artifact, results, brainDumpPath)) {
         continue;
       }
       const files = artifact.files || [artifact.file];

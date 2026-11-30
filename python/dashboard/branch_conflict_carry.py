@@ -15,7 +15,10 @@ One `git diff --name-only <old main> <new main>` serves every branch of the repo
 
 Layout note: scripts/size-ratchet-check.js measures a top-level python def to the end of the FILE, so the helpers live in a small class and the entry point comes last.
 """
+import json
+import os
 import threading
+import time
 
 import branch_git_memo
 
@@ -27,7 +30,9 @@ class Carry:
     last = {}          # (repo, branch) -> {"head": sha, "base": sha, "result": dict}
     main_moves = {}    # (repo, old base, new base) -> frozenset of paths, or None when unreadable
     branch_files = {}  # (repo, head) -> frozenset of paths, or None when unreadable
-    counts = {"checked": 0, "carried": 0}
+    counts = {"checked": 0, "carried": 0, "shared": 0}
+    in_flight = {}     # (repo, branch, head, base) -> {"done": Event, "result": dict | None}: the real check that is running now
+    FLIGHT_WAIT_S = 180
     MAX_MOVES = 64     # main-move diffs kept; older ones are dropped
 
     @staticmethod
@@ -77,7 +82,81 @@ class Carry:
     def reset(cls):
         with cls.lock:
             cls.last.clear(); cls.main_moves.clear(); cls.branch_files.clear()
-            cls.counts.update(checked=0, carried=0)
+            cls.counts.update(checked=0, carried=0, shared=0); cls.in_flight.clear()
+
+
+class Store:
+    """The carried answers on disk, so a dashboard reload does not start again from nothing.
+
+    2026-11-30: the answers lived only in memory. Every merge that changed a dashboard file reloaded the dashboard, the next branch list then ran the real check for
+    every unmerged branch again (over a thousand checkouts, about half an hour under load), and verdict posts timed out behind it. Off until enable(path) is called,
+    which only the real server does at start (app.py): tests and one-off imports never read or write a state file. A file that is missing, unreadable or of another
+    shape is ignored. Writes are atomic (a temp file, then rename) and at most one every SAVE_EVERY_S seconds while checks are completing; flush() writes at once.
+    """
+    path = None
+    saved_at = 0.0
+    dirty = False
+    SAVE_EVERY_S = 5.0
+    clock = time.monotonic
+
+    @classmethod
+    def enable(cls, path):
+        """Start persisting to `path` and load what it holds. Returns the number of answers loaded."""
+        with Carry.lock:
+            cls.path = str(path)
+            cls.saved_at, cls.dirty = cls.clock(), False
+            try:
+                with open(cls.path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                return 0
+            loaded = 0
+            for item in data.get("answers", []) if isinstance(data, dict) else []:
+                try:
+                    repo, branch, head, base, result = item["repo"], item["branch"], item["head"], item["base"], item["result"]
+                except (KeyError, TypeError):
+                    continue
+                if not all(isinstance(x, str) and x for x in (repo, branch, head, base)) or not isinstance(result, dict) or result.get("checked") is not True:
+                    continue
+                Carry.last[(repo, branch)] = {"head": head, "base": base, "result": Carry.copy(result)}
+                loaded += 1
+            return loaded
+
+    @classmethod
+    def disable(cls):
+        with Carry.lock:
+            cls.path, cls.dirty = None, False
+
+    @classmethod
+    def changed(cls):
+        """Called (under Carry.lock) after an answer was stored: write now if the last write is old enough, else leave it for the next call or flush()."""
+        if not cls.path:
+            return
+        cls.dirty = True
+        if cls.clock() - cls.saved_at >= cls.SAVE_EVERY_S:
+            cls.write()
+
+    @classmethod
+    def flush(cls):
+        with Carry.lock:
+            if cls.path and cls.dirty:
+                cls.write()
+
+    @classmethod
+    def write(cls):
+        answers = [{"repo": k[0], "branch": k[1], "head": v["head"], "base": v["base"], "result": v["result"]} for k, v in Carry.last.items()]
+        tmp = f"{cls.path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(cls.path) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "answers": answers}, fh)
+            os.replace(tmp, cls.path)
+            cls.saved_at, cls.dirty = cls.clock(), False
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass   # nothing to clean up; the answers stay in memory and the next change tries again
 
 
 def conflict_answer(repo_root, branch, base_sha, head_sha, check, run_git):
@@ -103,13 +182,37 @@ def conflict_answer(repo_root, branch, base_sha, head_sha, check, run_git):
         if carried is not None:
             Carry.counts["carried"] += 1
             return Carry.copy(carried)
-    result = check()
+    # One real check per (branch, tip, main) at a time. The branch list is built by several requests at once after the cache is dropped (a verdict, a merge, a reload),
+    # and each of them used to run the same checkout-and-merge for the same branch: N requests meant N times the work (2026-11-30: 190 request threads, a status call
+    # taking 7 seconds). A caller that finds the check already running waits for it and takes its answer.
+    flight_key = (repo, branch, head_sha, base_sha)
     with Carry.lock:
-        Carry.counts["checked"] += 1
-        if isinstance(result, dict) and result.get("checked") is True and base_sha and head_sha:
-            Carry.last[key] = {"head": head_sha, "base": base_sha, "result": Carry.copy(result)}
-            Carry.branch_files.pop((repo, head_sha), None)   # read again against this base the next time main moves
-        # A check that failed stores nothing. An older answer, if there is one, keeps its OLDER base, so the next ask compares main's whole move since then and checks again.
+        waiting_for = Carry.in_flight.get(flight_key) if base_sha and head_sha else None
+        if waiting_for is None and base_sha and head_sha:
+            mine = Carry.in_flight[flight_key] = {"done": threading.Event(), "result": None}
+        else:
+            mine = None
+    if waiting_for is not None:
+        if waiting_for["done"].wait(Carry.FLIGHT_WAIT_S) and isinstance(waiting_for["result"], dict):
+            with Carry.lock:
+                Carry.counts["shared"] += 1
+            return Carry.copy(waiting_for["result"])
+        return check()   # the other caller failed or took too long: do the work ourselves, without storing over it
+    result = None
+    try:
+        result = check()
+    finally:
+        with Carry.lock:
+            Carry.counts["checked"] += 1
+            if isinstance(result, dict) and result.get("checked") is True and base_sha and head_sha:
+                Carry.last[key] = {"head": head_sha, "base": base_sha, "result": Carry.copy(result)}
+                Carry.branch_files.pop((repo, head_sha), None)   # read again against this base the next time main moves
+                Store.changed()
+            # A check that failed stores nothing. An older answer, if there is one, keeps its OLDER base, so the next ask compares main's whole move since then and checks again.
+            if mine is not None:
+                mine["result"] = result if isinstance(result, dict) else None
+                Carry.in_flight.pop(flight_key, None)
+                mine["done"].set()
     return result
 
 
