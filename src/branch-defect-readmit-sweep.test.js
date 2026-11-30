@@ -623,3 +623,72 @@ test('storeDefectVerdict: the shape a stamped verdict has, nothing for anything 
   assert.equal(storeDefectVerdict(store, 'b', 's2'), null); assert.equal(storeDefectVerdict(null, 'b', 's1'), null); assert.equal(storeDefectVerdict(store, 'zz', 's1'), null);
   assert.equal(defectVerdict({ promptContext: { priorVerdict: pv } }) !== null, true, 'and the sweep accepts it as a stamped verdict');
 });
+
+// ---- a worker verdict that rests only on named checks waits for a re-verification when the checks changed after it ----
+const sweepMod = require('./branch-defect-readmit-sweep.js');
+const SIZE_ONLY = 'Automated check (touched tests and conflict check only; the whole suite, mutation checks and reading the code were not done): 1 touched test(s) fail on the branch and not on origin/main: check: size-ratchet';
+const TEST_FAIL = 'Automated check (touched tests and conflict check only; the whole suite, mutation checks and reading the code were not done): 2 touched test(s) fail on the branch and not on origin/main: src/a.test.js, check: size-ratchet';
+
+test('checkOnlyVerdict: only a worker verdict whose every reason is a failing named check', () => {
+  const v = (reasons, source = 'worker') => ({ verdict: 'needs-work', source, reasons });
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY])), true);
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY.replace('check: size-ratchet', 'check: size-ratchet, check: lint')])), true);
+  assert.equal(sweepMod.checkOnlyVerdict(v([TEST_FAIL])), false, 'a failing test file beside the check is a real defect');
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY, 'The change does not do what it says.'])), false);
+  assert.equal(sweepMod.checkOnlyVerdict(v(['The change does not do what it says.'])), false);
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY], 'chat')), false, 'a person or the Needs-Work worker said so: acted on as before');
+  assert.equal(sweepMod.checkOnlyVerdict(v([SIZE_ONLY], 'manual')), false);
+  assert.equal(sweepMod.checkOnlyVerdict(v([])), false);
+  assert.equal(sweepMod.checkOnlyVerdict(null), false);
+});
+
+test('checksChangedAtMs: the commit time of the newest commit on main touching package.json or scripts; null when git cannot say', () => {
+  const calls = [];
+  const git = (root, args) => { calls.push(args); return { code: 0, out: '1795000000\n' }; };
+  assert.equal(sweepMod.checksChangedAtMs(git, '/r', 'main'), 1795000000000);
+  assert.deepEqual(calls[0], ['log', '-1', '--format=%ct', 'origin/main', '--', 'package.json', 'scripts']);
+  assert.equal(sweepMod.checksChangedAtMs(() => ({ code: 1, out: '' }), '/r', 'main'), null);
+  assert.equal(sweepMod.checksChangedAtMs(() => ({ code: 0, out: '' }), '/r', 'main'), null);
+  assert.equal(sweepMod.checksChangedAtMs(() => { throw new Error('boom'); }, '/r', 'main'), null);
+});
+
+// A world whose main has a scripts/ commit at a known time, and a task with a worker verdict recorded before or after it.
+function checkWorld(verdictAt, reasons, source = 'worker') {
+  const w = makeWorld();
+  fs.mkdirSync(path.join(w.repo, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(w.repo, 'scripts', 'check.js'), '// the check\n');
+  git(w.repo, 'add', '.');
+  execFileSync('git', ['commit', '-q', '-m', 'the check changes'], { cwd: w.repo, env: { ...process.env, GIT_COMMITTER_DATE: '2026-11-30T00:36:00Z', GIT_AUTHOR_DATE: '2026-11-30T00:36:00Z' } });
+  git(w.repo, 'push', '-q', 'origin', 'main');
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', verdict(w.head('agent/t1'), { source, at: verdictAt, reasons }));
+  return w;
+}
+
+test('a check-only worker verdict recorded BEFORE the checks last changed is reported as recheck and never requeued', async () => {
+  const w = checkWorld('2026-11-29T22:45:54Z', [SIZE_ONLY]);
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, env: OFF }); const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+  assert.deepEqual(s.recheck, [{ id: 't1', branch: 'agent/t1' }]);
+  assert.equal(s.requeued.length, 0); assert.equal(calls.length, 0);
+  assert.equal((readTask(w.pipelineDir, 't1').history || []).some((h) => h.stage === READMIT_STAGE), false);
+});
+
+test('a check-only worker verdict recorded AFTER the checks last changed is requeued as before', async () => {
+  const w = checkWorld('2026-11-30T00:40:00Z', [SIZE_ONLY]);
+  const { calls, requeue } = recorder();
+  const t0 = Date.now();
+  await run(w, t0, { requeue, env: OFF }); const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+  assert.equal(s.recheck.length, 0); assert.equal(s.requeued.length, 1); assert.equal(calls.length, 1);
+});
+
+test('an old verdict that names a failing test, or comes from a person, is requeued as before', async () => {
+  for (const [reasons, source] of [[[TEST_FAIL], 'worker'], [[SIZE_ONLY], 'chat'], [[SIZE_ONLY, 'It also breaks the retry.'], 'worker']]) {
+    const w = checkWorld('2026-11-29T22:45:54Z', reasons, source);
+    const { calls, requeue } = recorder();
+    const t0 = Date.now();
+    await run(w, t0, { requeue, env: OFF }); const s = await run(w, t0 + SETTLE_MS + 1000, { requeue, env: OFF });
+    assert.equal(s.recheck.length, 0, source); assert.equal(calls.length, 1, `${source} ${reasons.length}`);
+  }
+});

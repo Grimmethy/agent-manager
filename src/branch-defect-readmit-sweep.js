@@ -110,6 +110,34 @@ function storeDefectVerdict(store, branch, sha) {
 const storeMentionsDefect = (store, branch) => !!store && typeof store === 'object' && !!store[branch] && typeof store[branch] === 'object'
   && Object.values(store[branch]).some((x) => x && x.verdict === 'needs-work' && x.kind !== 'main-moved' && DEFECT_SOURCES.includes(x.source));
 
+// A verdict of the branch verifier whose every reason is a failing NAMED CHECK and no failing test: 'N touched test(s) fail on the branch and not on origin/<main>: check: size-ratchet'.
+// Such a verdict judges the branch against a rule, and the rule can change. 2026-11-30: the size check stopped failing branches (owner decision: over the cap never blocks a
+// change), but 79 branches still carried a needs-work verdict from before; this sweep requeued two reviewed tasks for it and their branches were deleted, although the change
+// itself had no defect. So a check-only verdict recorded BEFORE the checks' own code last changed on main is not acted on: the verifier reads the branch again when main moves, and
+// its fresh verdict (if the check still fails) is acted on as usual.
+const CHECK_ONLY_RE = /fail on the branch and not on origin\/[^:\s]+:\s*(.+)$/;
+function checkOnlyVerdict(pv) {
+  if (!pv || pv.source !== 'worker') return false;
+  const reasons = (Array.isArray(pv.reasons) ? pv.reasons : []).filter((r) => typeof r === 'string' && r.trim());
+  if (!reasons.length) return false;
+  return reasons.every((r) => {
+    const m = CHECK_ONLY_RE.exec(r.trim());
+    if (!m) return false;
+    const items = m[1].split(',').map((x) => x.trim()).filter(Boolean);
+    return items.length > 0 && items.every((x) => /^check: \S/.test(x));
+  });
+}
+// The commit time (ms) of the newest commit on main that touched where the named checks live: package.json (their commands) and scripts/ (their code). Null when unreadable,
+// and then the verdict is acted on as before.
+const CHECK_PATHS = ['package.json', 'scripts'];
+function checksChangedAtMs(git, repoRoot, mainBranch) {
+  try {
+    const r = git(repoRoot, ['log', '-1', '--format=%ct', `origin/${mainBranch}`, '--', ...CHECK_PATHS]);
+    const secs = r && r.code === 0 ? Number(String(r.out).trim()) : NaN;
+    return Number.isFinite(secs) && secs > 0 ? secs * 1000 : null;
+  } catch { return null; }
+}
+
 // How many times this task was already sent back by this sweep.
 function countReadmits(task) {
   return (Array.isArray(task && task.history) ? task.history : []).filter((e) => e && e.stage === READMIT_STAGE).length;
@@ -120,7 +148,7 @@ async function sweepBranchDefects({
   pipelineDir, repoRoot, mainBranch = 'main', now = Date.now(), dryRun = false,
   git = defaultGit, requeue = requeueBlockedTask, fetch = true, modeOverride = null, env = process.env, fsImpl = fs,
 } = {}) {
-  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], stale: [], requeued: [], exhausted: [], fromStore: [], errors: 0, journal: { events: journalOn(env), fullScan: false, eventRun: false, idle: false, corrections: 0 } };
+  const summary = { mode: modeOverride || mode(), checked: 0, observed: [], settling: [], stale: [], recheck: [], requeued: [], exhausted: [], fromStore: [], errors: 0, journal: { events: journalOn(env), fullScan: false, eventRun: false, idle: false, corrections: 0 } };
   if (summary.mode === 'off' || !pipelineDir || !repoRoot) return summary;
   const live = summary.mode === 'on' && !dryRun;
   const queueDir = path.join(pipelineDir, 'queue');
@@ -220,6 +248,7 @@ async function sweepBranchDefects({
   }
   if (fetch) git(repoRoot, ['fetch', '-q', 'origin']);
 
+  let checksChangedAt;   // when the named checks' own code last changed on main (ms); read once per run, only when a check-only verdict is met
   for (const { name, filePath, task, pv: stamped, branch } of candidates) {
     let pv = stamped;
     try {
@@ -238,6 +267,13 @@ async function sweepBranchDefects({
       }
       summary.checked += 1;
       if (pv.sha !== sha) { summary.stale.push({ id: task.id, branch }); continue; }   // the verdict is for an older commit
+      // A worker verdict that rests ONLY on named checks (package.json verifierChecks) is not a defect in the change when the check itself changed afterwards: it waits
+      // for the verifier to read the branch again (see checkOnlyVerdict above). Reported as `recheck`, never requeued.
+      if (checkOnlyVerdict(pv)) {
+        if (checksChangedAt === undefined) checksChangedAt = checksChangedAtMs(git, repoRoot, mainBranch);
+        const at = Date.parse(pv.at);
+        if (checksChangedAt !== null && Number.isFinite(at) && at < checksChangedAt) { summary.recheck.push({ id: task.id, branch }); continue; }
+      }
       if (countReadmits(task) >= MAX_READMITS) { summary.exhausted.push({ id: task.id, branch }); continue; }
 
       const prev = state[branch];
@@ -281,7 +317,7 @@ async function sweepBranchDefects({
   return summary;
 }
 
-module.exports = { sweepBranchDefects, defectVerdict, storeDefectVerdict, countReadmits, SETTLE_MS, MAX_READMITS, STATE_FILE, READMIT_STAGE };
+module.exports = { sweepBranchDefects, defectVerdict, storeDefectVerdict, countReadmits, checkOnlyVerdict, checksChangedAtMs, SETTLE_MS, MAX_READMITS, STATE_FILE, READMIT_STAGE };
 
 if (require.main === module) {
   const { getConfig } = require('./config.js');
