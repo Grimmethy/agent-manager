@@ -135,3 +135,21 @@ test('kill switch', () => {
   });
   delete process.env.AGENT_MANAGER_PRODUCT_SPEC_TO_HUB;
 });
+
+// FF-1/1e part B: a product-spec request that names a Feature Forge feature stamps it on the hub record and on every child.
+test('a request with a featureSlug stamps it on the hub and every child; a request without one stamps nothing', () => {
+  const filed = (request) => {
+    const dir = tmpRepo();
+    fs.writeFileSync(path.join(dir, 'Docs', 'PRODUCT_SPEC.md'), SPEC('one', 'two', 'three'));
+    fs.writeFileSync(path.join(dir, 'queue', 'product-spec-requests', 'r1.json'), JSON.stringify({ id: 'r1', buildHub: true, title: 'Feature R1', ...request }));
+    withEnv(dir, ({ sweep }) => { assert.equal(sweep({ pipelineDir: dir }).filedHubs, 1); });
+    const read = (sub) => fs.readdirSync(path.join(dir, 'queue', sub)).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(dir, 'queue', sub, f), 'utf8')));
+    return { hubs: read('coordinating'), children: read('adhoc') };
+  };
+  const a = filed({ featureSlug: ' spec-feature ' });
+  assert.equal(a.children.length, 3);
+  assert.ok(a.children.every((c) => c.featureSlug === 'spec-feature'));
+  assert.deepEqual(a.hubs.map((h) => h.featureSlug), ['spec-feature']);
+  const b = filed({});
+  assert.ok(b.children.every((c) => !('featureSlug' in c)) && b.hubs.every((h) => !('featureSlug' in h)));
+});
