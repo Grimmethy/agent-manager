@@ -336,6 +336,37 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
     }
   }
 
+  // 2026-11-30 (SAW three times in one day): mirror of the Python route's carry-diff rule.
+  // An approved record that failed ONLY at apply keeps its rawDiff and goes to approved/ so
+  // apply is tried again (not pending/drafting, which would drop the diff and force a full
+  // redraft from title).
+  function _isApprovedRecord(d) {
+    return d.localVerdict === 'approved' && Array.isArray(d.localVotes) && d.localVotes.length >= 2;
+  }
+  const _isApplyOnlyFailure = (
+    data.blockedStage === 'apply'
+    && !!data.rawDiff
+    && _isApprovedRecord(data)
+  );
+  if (_isApplyOnlyFailure) {
+    const _now = nowIso();
+    const _history = Array.isArray(data.history) ? [...data.history] : [];
+    _history.push({
+      stage: 'requeued_with_diff', at: _now,
+      detail: 'Apply failed on an approved record with rawDiff -- keeping diff and returning to approved/ for re-apply.',
+    });
+    delete data.blockedReason;
+    delete data.blockedStage;
+    const approvedDir = path.join(pipelineDir, 'queue', 'approved');
+    const approvedPath = path.join(approvedDir, `${taskId}.json`);
+    if (fs.existsSync(approvedPath)) return collisionError(taskId, 'approved');
+    fs.mkdirSync(approvedDir, { recursive: true });
+    data.history = _history;
+    writeAndUnlink(approvedPath, data, srcPath);
+    await classifyBestEffort(data, { reasonHint: 'apply-failed approved record, diff carried' });
+    return { ok: true, id: taskId, to: 'approved', diffCarried: true };
+  }
+
   const destPath = path.join(pipelineDir, 'queue', 'pending', `${taskId}.json`);
   if (fs.existsSync(destPath)) return collisionError(taskId, 'pending');
 

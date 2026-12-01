@@ -718,6 +718,42 @@ def api_task_requeue(state, task_id):
     if data.get("circuitBreaker") is True:
         return jsonify({"error": "circuit_breaker"}), 409
 
+    # 2026-11-30 (SAW three times in one day): a carried task whose apply failed kept its rawDiff
+    # across requeue only when the failure was at apply AND the record carried a reviewed diff
+    # (localVerdict 'approved' with two real votes). Otherwise the rawDiff was cleared and the task
+    # went to pending/drafting, losing the approved result and forcing a full redraft from title.
+    # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
+    # and go back to approved/ so apply is tried again (not pending/drafting).
+    def _isApprovedRecord(d):
+        return d.get("localVerdict") == "approved" and isinstance(d.get("localVotes"), list) and len(d.get("localVotes", [])) >= 2
+
+    _is_apply_only_failure = (
+        data.get("blockedStage") == "apply"
+        and bool(data.get("rawDiff"))
+        and _isApprovedRecord(data)
+    )
+    if _is_apply_only_failure:
+        _now = now_iso()
+        _history = list(data.get("history") or [])
+        _history.append({
+            "stage": "requeued_with_diff",
+            "at": _now,
+            "detail": "Apply failed on an approved record with rawDiff -- keeping diff and returning to approved/ for re-apply.",
+        })
+        # Strip the apply-failure state so the next apply pass does not re-detect it as blocked.
+        for _k in ("blockedReason", "blockedStage"):
+            data.pop(_k, None)
+        dest = qdir / "approved" / f"{task_id}.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            abort(409, description=f"'{task_id}' already has a task in approved/")
+        _carry_premium_fields(src, data)
+        data["history"] = _history
+        dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        src.unlink()
+        _record_manual_requeue(data, reason_hint="apply-failed approved record, diff carried", requeue_writer="manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+        return jsonify({"id": task_id, "requeued": True, "to": "approved", "diffCarried": True})
+
     # If this task was already applied to a branch that never merged (task-disposition.js's
     # 'pending-merge' -- an agent/<id> branch exists, ahead of main, unmerged), a requeue is
     # about to redo the same work from scratch on a FRESH branch, so the old one is now

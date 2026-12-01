@@ -421,10 +421,26 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
       task.applyRetryCount = retryCount + 1;
 
       // Redraft after a real content/conflict failure: clear the approved draft's fields together so the redraft never mixes two authors' work.
+      // 2026-11-30: rawDiff is KEPT for approved records that failed at apply -- the diff is the
+      // reviewed artifact, not a draft artifact. Clearing it forces a full redraft from title,
+      // which is exactly what the SAW incidents complained about.
       if (isApprovedRecord(task)) {
-        const cleared = ['rawDiff', 'localVotes', 'acceptanceResults', 'planResponse', 'implementResponse'].filter((k) => task[k] !== undefined);
+        const cleared = ['localVotes', 'acceptanceResults', 'planResponse', 'implementResponse'].filter((k) => task[k] !== undefined);
         for (const k of cleared) delete task[k];
         if (cleared.length) appendHistoryEvent(task, 'draft-fields-cleared', `redraft after apply failure: cleared ${cleared.join(', ')}`);
+      }
+
+      // 2026-11-30 (SAW rule #2): when the classifier detects a conflicting edit (base already
+      // changed by another task), park the task instead of retrying -- retrying would reproduce
+      // the same failure. Leave in blocked/ with a note, history event records why.
+      if (classification.classification === 'conflicting_edit') {
+        step = 'park';
+        task.applyRetryClassification = { classification: 'conflicting_edit', detail: classification.detail };
+        appendHistoryEvent(task, 'parked', `apply failed with conflicting edit, not retried: ${classification.detail}`);
+        step = 'write';
+        fs.writeFileSync(filePath, JSON.stringify(task, null, 2));
+        summary.held++;
+        continue;
       }
 
       // A find-string miss redrafts with the REAL nearby lines (lib/find-recheck.js), not just "find string not found": the redraft that failed this way
