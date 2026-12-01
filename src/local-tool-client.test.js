@@ -1766,6 +1766,18 @@ test('runPlanWithTools sums Ollama token counts across turns onto the result', a
   });
 });
 
+test('runPlanWithTools writes its running token sums and call count into the usageSink the caller passes', async () => {
+  const explore = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }], _usage: { prompt_eval_count: 1000, eval_count: 50, eval_duration: 7 } };
+  const finish = { role: 'assistant', content: 'RESOLUTION: implemented\ndid it', _usage: { prompt_eval_count: 1500, eval_count: 80, eval_duration: 9 } };
+  await withMockedChat([explore, finish], async (mod) => {
+    const usageSink = {};
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, usageSink });
+    assert.deepEqual(usageSink, { prompt_eval_count: 2500, eval_count: 130, eval_duration: 16, calls: 2 });
+    assert.equal(result.prompt_eval_count, 2500, 'the result is unchanged');
+  });
+  await withMockedChat([finish], async (mod) => { await mod.runPlanWithTools({ prompt: 'go' }); });   // no sink: nothing to write, no error
+});
+
 test('runPlanWithTools token counts default to 0 when the provider reports none', async () => {
   await withMockedChat([{ role: 'assistant', content: 'hi' }], async (mod) => {
     const result = await mod.runPlanWithTools({ prompt: 'go' });
