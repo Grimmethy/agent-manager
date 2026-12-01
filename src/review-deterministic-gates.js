@@ -17,6 +17,7 @@ const {
   isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft,
   verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces,
 } = require('./review-gate-helpers.js');
+const { classifyImplementationResponse } = require('./implementation-response-classifier.js');
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
 function ungroundedValueGate(ctx) {
@@ -256,11 +257,22 @@ function nonImplementationGate(ctx) {
     }
   }
   if (isNonImplementation && !isEmptyApprovalSource(task.source) && !isAdvisoryProseSource(task.source)) {
-    const reason = 'Deterministic gate: implementResponse is a bare tool-call request or meta-commentary, not a real implementation attempt -- no local-model review call spent (mechanically detectable, not a judgment call).';
+    // HUB1034-02 (2026-12-01): classify the response and record the type in task metadata for operator visibility.
+    // For 'meta-commentary', trigger an implementation retry path (return null to fall through) instead of blocking,
+    // since meta-commentary can often be resolved by re-running the implement step with clearer instructions.
+    // For 'tool-call-request' and 'concrete-change', keep existing block behavior (do not change retry logic).
+    const classification = classifyImplementationResponse(trimmedImplResponse);
+    task.lastClassificationType = classification.type;
+    if (classification.type === 'meta-commentary') {
+      const reason = `Deterministic gate: implementResponse classified as meta-commentary (details: ${classification.details}) -- triggering implementation retry path instead of blocking. Task metadata 'lastClassificationType' recorded for operator visibility.`;
+      appendHistoryEvent(task, 'retry', reason);
+      return null;
+    }
+    const blockReason = 'Deterministic gate: implementResponse is a bare tool-call request or meta-commentary, not a real implementation attempt -- no local-model review call spent (mechanically detectable, not a judgment call).';
     task.reviewProvider = 'deterministic-non-implementation';
-    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
-    appendHistoryEvent(task, 'blocked', reason);
-    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: blockReason });
+    appendHistoryEvent(task, 'blocked', blockReason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: blockReason, blockedStage: 'review', factCheckVerdict };
   }
   return null;
 }
