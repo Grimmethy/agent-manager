@@ -10,6 +10,7 @@ const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js');
 const { effectivePriority, rankPriorityOfTask, loadSourceRegistry, readTaskSafe, BOT_ADHOC_PRIORITY_PENALTY } = require('./workflow-priority.js');
 const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task lent to another node (leasedTo) is never claimed here
 const { overCap } = require('./cloud-pass-cap.js'); // a cloud lane leaves a task that had its cap of implement passes
+const { readCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit } = require('./critical-state.js'); // the one critical task or feature: claimed before premium
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
@@ -233,6 +234,10 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const pipelineDir = path.join(pendingDir, '..', '..');
   const hubKeyCache = new Map();
   const featureSlugCache = new Map(); // hub id -> featureSlug or null: each hub record is read once per tick (FF-1/1e)
+  // The critical slot (src/critical-state.js), read once per claim tick like the rank map. A critical TASK that is finished frees the slot here, on
+  // the tick that notices, so nothing has to watch for it. opts.criticalState (an object or null) replaces the file for tests.
+  let criticalState = opts.criticalState !== undefined ? opts.criticalState : readCritical(pipelineDir);
+  if (criticalState && opts.criticalState === undefined && clearIfTaskFinished(criticalState, pipelineDir, pipelineDir)) criticalState = null;
   const noHubKey = { rank: Infinity, createdAt: null };
 
   const { sourceEligibleHere, activeRepoIsCore } = require('./lib/source-scope.js');
@@ -387,7 +392,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
     const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
-    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
+    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, critical: isCritical(task, criticalState, { pipelineDir, cache: featureSlugCache }), featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
   }
 
   pinned.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -404,6 +409,9 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // When the rank map is not ok every row is unranked, so the order is exactly today's order and nothing throws.
   const withoutRank = (a, b) => (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs);
   rankable.sort((a, b) => {
+    // Critical first (owner 2026-12-01: higher than premium; one task or feature at a time). Among critical rows the order below still applies.
+    const byCritical = compareCritical(a.critical, b.critical);
+    if (byCritical !== 0) return byCritical;
     // The band rule itself lives in src/feature-rank.js (compareFeatureBand), shared with nextAdhocLikeTask in src/task-sources.js.
     const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
     const byBand = compareFeatureBand({ premium: isPremium(a), rank: a.featureRank }, { premium: isPremium(b), rank: b.featureRank });
@@ -413,6 +421,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
   recordHubTierAudit(rankable, instancesDir);
   recordFeatureRankAudit(rankable, instancesDir, withoutRank);
+  if (rankable.length && rankable[0].critical) recordCriticalAudit(instancesDir, { taskId: rankable[0].id, lane: instanceId, critical: `${criticalState.type} ${criticalState.id}`, ahead: rankable.filter((r) => !r.critical && r.premium).length });
   // Leave the top-ranked task for an idle preferred lane (see lanePreferenceGraceMs above), while it is still fresh.
   const now = opts.now !== undefined ? opts.now : Date.now();
   const graceMs = opts.graceMs !== undefined ? opts.graceMs : lanePreferenceGraceMs();

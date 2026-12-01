@@ -3936,3 +3936,20 @@ test('both claim paths rank a hub piece by its hub\'s featureSlug (FF-1/1e): a p
     assert.equal(firstAdhoc(adhocDir), 'older-low');
   });
 });
+
+// --- critical state in the second claim path: the same rule as pickClaimableTasks ---
+test('nextAdhocTask: the critical task or feature goes before premium; with nothing critical premium is first as before', () => {
+  withRankMap(null, () => {
+    const dir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    const critical = require('./critical-state.js');
+    const tasks = [{ id: 'premium-old', premiumPriority: true }, { id: 'plain-critical' }, { id: 'feature-piece', featureSlug: 'feature-a' }];
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
+    critical.setCritical({ type: 'task', id: 'plain-critical' }, dir);
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
+    critical.clearCritical(dir);
+    critical.setCritical({ type: 'feature', id: 'feature-a' }, dir);
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
+    critical.clearCritical(dir);
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
+  });
+});
