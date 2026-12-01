@@ -3505,6 +3505,7 @@ from routes.shared_misc import shared_misc_bp  # noqa: E402
 from routes.cloud_meter import cloud_meter_bp  # noqa: E402
 from routes.cloud_dial import cloud_dial_bp  # noqa: E402
 from routes.feature_rank import feature_rank_bp  # noqa: E402
+from routes.token_efficiency import token_efficiency_bp  # noqa: E402
 from routes.stalled_worker import stalled_worker_bp  # noqa: E402
 from routes.verifier_worker import verifier_worker_bp  # noqa: E402
 from routes.needswork_worker import needswork_worker_bp  # noqa: E402
@@ -3545,6 +3546,7 @@ app.register_blueprint(new_task_bp)
 app.register_blueprint(cloud_meter_bp)
 app.register_blueprint(cloud_dial_bp)
 app.register_blueprint(feature_rank_bp)
+app.register_blueprint(token_efficiency_bp)
 app.register_blueprint(stalled_worker_bp)
 app.register_blueprint(verifier_worker_bp)
 app.register_blueprint(needswork_worker_bp)
