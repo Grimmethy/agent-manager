@@ -17,6 +17,7 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
+const { withFixtureRepo, fakeLocalCall } = require('./local-draft-test-helpers.js');
 
 // The real decompose-pass primitive (prompt building + parsing) moved to the
 // agent-manager-hub-tasks plugin (S4b of the hub-tasks extraction, 2026-09-25); core now
@@ -68,6 +69,21 @@ const FAKE_DECOMPOSE_PASS = {
 };
 test.before(() => setDecomposePassRunner(FAKE_DECOMPOSE_PASS));
 test.after(() => setDecomposePassRunner(null));
+
+// Per-test registry clearing and require-cache reset to maintain isolation. The helper's
+// withFixtureRepo handles env setup/teardown; this ensures each test starts with a clean
+// state by clearing task-source, deterministic-recheck, and model-profile registries, and
+// by forcing fresh requires of task-sources, prompts, and local-draft modules.
+test.beforeEach(() => {
+  const { clearRegistry } = require('./task-source-registry.js');
+  clearRegistry();
+  require('./deterministic-recheck-registry.js').clearDeterministicRecheckRegistry();
+  const { clearModelProfileRegistry } = require('./model-profile-registry.js');
+  clearModelProfileRegistry();
+  delete require.cache[require.resolve('./task-sources.js')];
+  delete require.cache[require.resolve('./prompts.js')];
+  delete require.cache[require.resolve('./local-draft.js')];
+});
 
 // The hygiene sources -- observability/performance/function-length _review + _fix
 // (2026-08-27) and arch_review/arch_import/arch_discovery/unused_export (2026-08-27,
@@ -142,39 +158,10 @@ function registerHygieneStubs() {
   }
 }
 
-function withFixtureRepo(fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-lock-test-'));
-  process.env.AGENT_MANAGER_REPO_ROOT = dir;
-  process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
-  process.env.LOCAL_MODEL = 'test-local-model';
-  delete process.env.AGENT_MANAGER_FORCE_PROVIDER;
-  const { clearRegistry } = require('./task-source-registry.js');
-  clearRegistry();
-  require('./deterministic-recheck-registry.js').clearDeterministicRecheckRegistry();
-  const { clearModelProfileRegistry } = require('./model-profile-registry.js');
-  clearModelProfileRegistry();
-  delete require.cache[require.resolve('./task-sources.js')];
-  delete require.cache[require.resolve('./prompts.js')];
-  delete require.cache[require.resolve('./local-draft.js')];
-  require('./task-sources.js'); // registers 'adhoc' and friends' base config
-  require('./prompts.js'); // re-attaches buildPlanPrompt/buildImplementPrompt on top --
-  // both are needed after clearRegistry(): prompts.js wires its builders onto the
-  // registry as a module-load side effect, so if it stayed cached from an earlier test
-  // its updateTaskSource() calls never re-run, and every source ends up registered but
-  // missing its prompt builder (buildPlanPrompt() then throws "no prompt template for
-  // domain=...").
-  registerHygieneStubs();
-  const { draftTask } = require('./local-draft.js');
-  try {
-    return fn(draftTask, dir);
-  } finally {
-    delete process.env.AGENT_MANAGER_FORCE_PROVIDER;
-  }
-}
-
-function fakeLocalCall(response) {
-  return async () => ({ response, degenerate: null, attempts: 1 });
-}
+// withFixtureRepo and fakeLocalCall are now imported from ./local-draft-test-helpers.js
+// The helper provides the shared fixture and injected stub; per-test registry clearing
+// and require-cache reset are handled in test.beforeEach below to maintain isolation
+// while avoiding repeated mkdtemp overhead.
 
 // A plan string with enough substance (>=200 chars, >=2 numbered steps) to clear
 // runPlanPass's adhoc thin-plan gate, so a test exercising downstream tier/lock/history
@@ -207,7 +194,8 @@ function declineLocalTiers() {
 }
 
 test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls claude-client', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const { calls, withLockFn } = spyLock();
     const task = { id: 'adhoc-test-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
 
@@ -236,7 +224,8 @@ test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls 
 // budget to actually finish reasoning and emit visible text for this genuinely more
 // open-ended task genre.
 test('an adhoc task spawned by brain_dump_sort (promptContext.brainDumpEntryId) gets a higher plan-pass numPredict', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     let planNumPredict = null;
     const localCall = async (opts) => {
       if (opts.stage === 'plan' && planNumPredict === null) planNumPredict = opts.numPredict;
@@ -259,7 +248,8 @@ test('an adhoc task spawned by brain_dump_sort (promptContext.brainDumpEntryId) 
 });
 
 test('an ordinary adhoc task with no brainDumpEntryId keeps the standard plan-pass numPredict', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     let planNumPredict = null;
     const localCall = async (opts) => {
       if (opts.stage === 'plan' && planNumPredict === null) planNumPredict = opts.numPredict;
@@ -302,7 +292,8 @@ function splittingLocalCall() {
 }
 
 test('adhoc: the preliminary check splits a fresh task straight to decompose, no tier runs', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-predecomp', domain: 'adhoc', source: 'manual', title: 'big thing', promptContext: { rawText: 'build the plugin catalog, endpoints and UI' } };
     let tierRan = false;
     const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'should not be reached' }; };
@@ -326,7 +317,8 @@ test('adhoc: the preliminary check splits a fresh task straight to decompose, no
 test('adhoc: the preliminary check is a no-op when no decompose-pass runner is registered (plugin not loaded) -- falls through to the normal tier, does not block', async () => {
   setDecomposePassRunner(null); // this file's test.before default -- restored below, not left null for later tests
   try {
-    await withFixtureRepo(async (draftTask) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
       const task = { id: 'adhoc-nodegrade', domain: 'adhoc', source: 'manual', title: 'big thing', promptContext: { rawText: 'build the plugin catalog, endpoints and UI' } };
       let tierRan = false;
       const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
@@ -356,7 +348,8 @@ test('adhoc: the preliminary check is a no-op when no decompose-pass runner is r
 // now actually carries every piece's title + rawText, so the guidance's coverage-check
 // instructions have real content to judge.
 test('adhoc: the preliminary check writes the real sub-task titles/rawText into implementResponse, not just a content-free sentence', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-predecomp-review-content', domain: 'adhoc', source: 'manual', title: 'big thing', promptContext: { rawText: 'build the plugin catalog, endpoints and UI' } };
     await draftTask(task, {
       localCall: splittingLocalCall(),
@@ -373,7 +366,8 @@ test('adhoc: the preliminary check writes the real sub-task titles/rawText into 
 });
 
 test('adhoc: the preliminary check is skipped on a retry (localRejectCount set)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-predecomp-retry', domain: 'adhoc', source: 'manual', title: 'big thing', localRejectCount: 1, promptContext: { rawText: 'build the plugin catalog, endpoints and UI' } };
     let decomposeAsked = false;
 
@@ -398,7 +392,8 @@ test('adhoc: the preliminary check is skipped on a retry (localRejectCount set)'
 // clarification/ (local-worker.sh's own move-destination branch) via a distinct
 // needsClarification flag on both the task object and draftTask()'s own return value.
 test('an adhoc task whose agentic draft needs a human decision skips needs-review and sets task.needsClarification', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-test-needs-decision', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'build something with real open questions' } };
 
     const draftAdhocViaLocalAgenticWriteFn = async (t) => {
@@ -429,7 +424,8 @@ function seedWidget(dir) {
 }
 
 test('adhoc: the orient pass runs, stamps orientNotes + oriented + orient-done history, and feeds the write-agentic pass', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     seedWidget(dir);
     const { withLockFn } = spyLock();
     const task = { id: 'adhoc-orient', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' } };
@@ -494,7 +490,8 @@ test('adhoc: when reuse is refused the orient pass runs and the new notes are st
 });
 
 test('adhoc: a skipped orient pass records orient-done "skipped" and does NOT set oriented/orientNotes', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     seedWidget(dir);
     const { withLockFn } = spyLock();
     const task = { id: 'adhoc-orient-skip', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'tweak updateWidgetCache in src/widget.js' } };
@@ -510,7 +507,8 @@ test('adhoc: a skipped orient pass records orient-done "skipped" and does NOT se
 });
 
 test('adhoc: AGENT_MANAGER_ADHOC_ORIENT=false disables the orient pass entirely', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     seedWidget(dir);
     process.env.AGENT_MANAGER_ADHOC_ORIENT = 'false';
     try {
@@ -529,7 +527,8 @@ test('adhoc: AGENT_MANAGER_ADHOC_ORIENT=false disables the orient pass entirely'
 });
 
 test('adhoc: plan-critique (flag on) runs once, a "gaps" verdict triggers exactly one bounded re-plan', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     seedWidget(dir);
     process.env.AGENT_MANAGER_ADHOC_PLAN_CRITIQUE = 'true';
     try {
@@ -551,7 +550,8 @@ test('adhoc: plan-critique (flag on) runs once, a "gaps" verdict triggers exactl
 });
 
 test('adhoc: plan-critique is OFF by default (no flag) -- runPlanCritiqueFn never called', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     seedWidget(dir);
     let called = false;
     const task = { id: 'adhoc-nocritique', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' } };
@@ -566,7 +566,8 @@ test('adhoc: plan-critique is OFF by default (no flag) -- runPlanCritiqueFn neve
 });
 
 test('adhoc: the write-agentic pass gets no _priorInvestigation when there is no orient/plan grounding to seed it', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { withLockFn } = spyLock();
     const task = { id: 'adhoc-fwd-none', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
     let seenAtWriteTier = 'SENTINEL';
@@ -587,7 +588,8 @@ test('adhoc: the write-agentic pass gets no _priorInvestigation when there is no
 });
 
 test('adhoc: every lock-cycle (plan, decompose-check, write-agentic) is fully closed in turn, no nesting', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { calls, withLockFn } = spyLock();
     const task = { id: 'adhoc-test-2', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
     let callsAtWriteTier = null;
@@ -621,7 +623,8 @@ test('adhoc: every lock-cycle (plan, decompose-check, write-agentic) is fully cl
 // explicit 'draft-done' history checkpoint before the terminal 'needs-review', so the
 // dashboard's Pipeline History shows drafting finishing -- not just the next state opening.
 test('a successful draft appends draft-done immediately before needs-review, after implement-done', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-dd-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
     const draftAdhocViaLocalAgenticWriteFn = async (t) => {
       t.implementResponse = 'x';
@@ -649,7 +652,8 @@ test('a successful draft appends draft-done immediately before needs-review, aft
 
 test('a persist hook registered around a draft is flushed on every checkpoint, seeing history grow (not just once at the end)', async () => {
   const { setHistoryPersistHook } = require('./task-history.js');
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const snapshots = [];
     // main() registers exactly this shape of hook (there it rewrites the task JSON).
     setHistoryPersistHook((t) => snapshots.push((t.history || []).map((e) => e.stage)));
@@ -895,7 +899,8 @@ test('computeImplementBudget never returns implNumCtx below PINNED_NUM_CTX, even
 // do it, the task BLOCKS for a human -- it never reaches out to claude-client, and
 // Claude's paused state is irrelevant.
 test('an adhoc task blocks for a human (no Claude) when the local write-agentic pass declines', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-test-all-decline', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
 
     const result = await draftTask(task, {
@@ -916,7 +921,8 @@ test('an adhoc task blocks for a human (no Claude) when the local write-agentic 
 // looping in the multi-minute agentic pass) showed only '...-> plan-done'. The pass now
 // emits an 'implement-started' breadcrumb as it's entered.
 test('the adhoc write-agentic pass emits an implement-started checkpoint before it runs', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-tier-crumbs', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
 
     await draftTask(task, {
@@ -940,7 +946,8 @@ test('the adhoc write-agentic pass emits an implement-started checkpoint before 
 // only). With no AGENT_MANAGER_CLAUDE_SOURCES it blocks CLEANLY, before the plan pass,
 // with a legible reason -- it does NOT wedge or call Claude.
 test('a research task blocks cleanly with a "needs Claude" reason when not opted into AGENT_MANAGER_CLAUDE_SOURCES', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     delete process.env.AGENT_MANAGER_CLAUDE_SOURCES;
     const task = {
       id: 'research-test-noclaude', domain: 'research', source: 'research_task', title: 'test',
@@ -962,7 +969,8 @@ test('a research task blocks cleanly with a "needs Claude" reason when not opted
 
 // research still works when explicitly opted in + a token is set + not paused.
 test('a research task runs its Claude implement pass when research_task IS in AGENT_MANAGER_CLAUDE_SOURCES (token set, not paused)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     process.env.AGENT_MANAGER_CLAUDE_SOURCES = 'research_task';
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'test-token';
     const task = {
@@ -1021,7 +1029,8 @@ function makeResearchCounters() {
 }
 
 test('routing: "Research: current state of X" routes to draftResearchImplementFn (1 call), adhoc plan-stage localCall NOT called', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     process.env.AGENT_MANAGER_CLAUDE_SOURCES = 'research_task';
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'test-token';
     const c = makeResearchCounters();
@@ -1047,7 +1056,8 @@ test('routing: "Research: current state of X" routes to draftResearchImplementFn
 });
 
 test('routing: "Fix: truncated plan handling" does NOT route to draftResearchImplementFn', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const c = makeResearchCounters();
     const task = {
       id: 'research-route-2', domain: 'adhoc', source: 'manual',
@@ -1070,7 +1080,8 @@ test('routing: "Fix: truncated plan handling" does NOT route to draftResearchImp
 });
 
 test('routing: "  research: something  " (padded, lowercase) still routes to draftResearchImplementFn', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     process.env.AGENT_MANAGER_CLAUDE_SOURCES = 'research_task';
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'test-token';
     const c = makeResearchCounters();
@@ -1096,7 +1107,8 @@ test('routing: "  research: something  " (padded, lowercase) still routes to dra
 });
 
 test('an adhoc task with a real implemented resolution reaches the local write-agentic pass and lands in needs-review', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-test-write-tier', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
 
     let writeTierCalled = false;
@@ -1122,7 +1134,8 @@ test('an adhoc task with a real implemented resolution reaches the local write-a
 });
 
 test('a non-adhoc/research task locks around EVERY real call (plan, implement, critique) since all of them share the same resolved local backend', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { calls, withLockFn } = spyLock();
     const task = { id: 'default-test-1', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
@@ -1151,7 +1164,8 @@ test('a non-adhoc/research task locks around EVERY real call (plan, implement, c
 // strict-cite prompt variant (prompts.js's strictCiteConstraintBlock), and the retried
 // response must be what the task actually keeps.
 test('an oversized implement response (eval_count over the cap) gets exactly one strict-cite retry, and the retry result wins', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'oversized-test-1', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     const prompts = [];
@@ -1176,7 +1190,8 @@ test('an oversized implement response (eval_count over the cap) gets exactly one
 });
 
 test('a normal-sized implement response (eval_count under the cap) never triggers a retry', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'oversized-test-2', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     let callCount = 0;
@@ -1204,7 +1219,8 @@ test('a normal-sized implement response (eval_count under the cap) never trigger
 // each with its own correct stage and the task's real source (also previously dropped:
 // callImplementModel's own recordModelCall call never passed `source` either).
 test('recordModelCall is invoked for the plan and critique stages too, not just implement (the cost-tracking blind spot)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'default-test-2', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'a note to classify', tags: [] } };
 
     let callCount = 0;
@@ -1236,7 +1252,8 @@ test('recordModelCall is invoked for the plan and critique stages too, not just 
 // stays the default []), this test triggers the deterministic skip without needing to
 // mock the real grep-based fetch at all.
 test('arch_import skips the implement call entirely (deterministic empty, not left to the model) when the plan proposes zero search queries', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-import-test-1', domain: 'default', source: 'arch_import',
       title: 'test', promptContext: { sourceProject: 'other-repo', rating: 'Strong', itemTitle: 'x', itemRationale: 'y' },
@@ -1264,7 +1281,8 @@ test('arch_import skips the implement call entirely (deterministic empty, not le
 // both the dispatch (a 'projectSearch' source runs projectSearchFetch and stashes
 // searchResults) and the negative case (a source with no field runs no search).
 test('draftTask runs harness search iff the source declares harnessSearch, and picks the fetch by its value', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     // Prompt builders are irrelevant here (localCall is injected) -- reuse two the registry
@@ -1290,7 +1308,8 @@ test('draftTask runs harness search iff the source declares harnessSearch, and p
 // probe, so this skips on a machine with no network, like the harness-search test above relies on one.)
 const { isOnline: __isOnlineForSearchTest } = require('./connectivity-check.js');
 test('draftTask: a project search where every query errored is blocked as network_unavailable, never implemented, and uses no draft attempt', { skip: !__isOnlineForSearchTest({ forceRefresh: true }) && 'no network for the connectivity probe' }, async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     registerTaskSource('psearch_down_probe', { priority: 80, next: () => null, emptyApproval: true, harnessSearch: 'projectSearch' });
@@ -1335,7 +1354,8 @@ test('draftTask (archImport-kind source) also finds a real match in a loaded plu
 
   const prevCoreRoot = process.env.AGENT_MANAGER_CORE_REPO_ROOT;
   try {
-    await withFixtureRepo(async (draftTask, dir) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
       process.env.AGENT_MANAGER_CORE_REPO_ROOT = dir; // plugin repos are only grounded for the core repo
       const { registerTaskSource, updateTaskSource } = require('./task-source-registry.js');
       const p = require('./prompts.js');
@@ -1363,7 +1383,8 @@ test('draftTask (archImport-kind source) also finds a real match in a loaded plu
 });
 
 test('draftTask runs NO harness search for a source without harnessSearch (searchResults/harnessHits stay unset)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const localCall = async () => ({ response: 'QUERY: this must be ignored', degenerate: null, attempts: 1 });
     // trouble_log: an ordinary local source with no harnessSearch field.
     const task = { id: 'sa4-none', domain: 'default', source: 'trouble_log', title: 't', promptContext: {} };
@@ -1381,7 +1402,8 @@ test('draftTask runs NO harness search for a source without harnessSearch (searc
 // should ever need) is bypassed for the construction itself -- the exact JSON edit
 // directive is built directly from the task's own promptContext.
 test('a task with file+find+one fixedLiterals block fully specified skips the model entirely and constructs the exact edit directive', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'literal-edit-test-1', domain: 'default', source: 'manual', title: 'test',
       promptContext: {
@@ -1409,7 +1431,8 @@ test('a task with file+find+one fixedLiterals block fully specified skips the mo
 });
 
 test('a task with fixedLiterals but NO file field falls through to the normal implement path, not the deterministic short-circuit', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'literal-edit-test-2', domain: 'default', source: 'manual', title: 'test',
       promptContext: {
@@ -1465,7 +1488,8 @@ function makeGitOriginFor(dir) {
 }
 
 test('a script-extract move task with every symbol resolvable is applied deterministically -- zero model calls', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     writeHtmlWithFunctions(dir, 'python/dashboard/templates/index.html', 'function renderHardwareTab() {\n  return 1;\n}\nfunction other() {\n  return 2;\n}\n');
     makeGitOriginFor(dir);
     const task = {
@@ -1516,7 +1540,8 @@ function writeJsWithFunctions(dir, relPath, content) {
 }
 
 test('a script-extract move task on a PLAIN .js source is applied deterministically -- zero model calls', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     writeJsWithFunctions(dir, 'src/review-task.js',
       "'use strict';\n\nfunction isEmptyApprovalSource() {\n  return true;\n}\n\nfunction keepMe() {\n  return 2;\n}\n\nmodule.exports = { isEmptyApprovalSource, keepMe };\n");
     makeGitOriginFor(dir);
@@ -1555,7 +1580,8 @@ test('a script-extract move task on a PLAIN .js source is applied deterministica
 });
 
 test('a script-extract move task falls through to the normal path when the file has drifted since plan-validation (symbol no longer resolvable)', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     // The symbol named in promptContext is no longer there -- simulates an earlier
     // stacked move on the same branch already having removed/renamed it.
     writeHtmlWithFunctions(dir, 'python/dashboard/templates/index.html', 'function somethingElseEntirely() {}\n');
@@ -1589,7 +1615,8 @@ test('a script-extract move task falls through to the normal path when the file 
 // (not-yet-merged) stacked branch. Verified clean against itself, then failed a real
 // `git apply` once actually applied to the real branch.
 test('a stacked script-extract move reads the shared stacked branch, not main, for its source content', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     writeHtmlWithFunctions(dir, 'python/dashboard/templates/index.html', 'function renderHardwareTab() { return 1; }\n');
     makeGitOriginFor(dir);
     const { execFileSync } = require('child_process');
@@ -1630,7 +1657,8 @@ test('a stacked script-extract move reads the shared stacked branch, not main, f
 });
 
 test('a task without the deterministicApply marker never triggers the script-extract short-circuit', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     writeHtmlWithFunctions(dir, 'python/dashboard/templates/index.html', 'function renderHardwareTab() {}\n');
     const task = {
       id: 'script-extract-test-3', domain: 'adhoc', source: 'manual', title: 'test',
@@ -1668,7 +1696,8 @@ test('silent-catch plan cap: a dismissed plan over the cap is truncated, a genui
 // calls are bypassed entirely for a staleness_audit task whose original finding names a
 // rule this pipeline can re-run deterministically.
 test('a staleness_audit task for a still-live scanner finding skips the model entirely and reports "worth a fresh investigation"', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.writeFileSync(path.join(dir, 'worker.js'), 'try {\n  risky();\n} catch {}\n');
     const task = {
       id: 'staleness-audit-test-1', domain: 'default', source: 'staleness_audit', title: 'test',
@@ -1697,7 +1726,8 @@ test('a staleness_audit task for a still-live scanner finding skips the model en
 });
 
 test('a staleness_audit task for a resolved scanner finding skips the model entirely and reports "archive"', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.writeFileSync(path.join(dir, 'worker.js'), 'try {\n  risky();\n} catch (e) {\n  logger.error(e);\n}\n');
     const task = {
       id: 'staleness-audit-test-2', domain: 'default', source: 'staleness_audit', title: 'test',
@@ -1723,7 +1753,8 @@ test('a staleness_audit task for a resolved scanner finding skips the model enti
 });
 
 test('a staleness_audit task for an unsupported original source (e.g. adhoc) falls through to the normal harness-grounded path, not the deterministic short-circuit', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'staleness-audit-test-3', domain: 'default', source: 'staleness_audit', title: 'test',
       promptContext: {
@@ -2062,7 +2093,8 @@ test('parseCandidateSplit returns null for anything that is not a split attempt 
 });
 
 test('draftTask recognizes a split implement response, skips critique, and goes straight to needs-review', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-split-test-1', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: {
@@ -2103,7 +2135,8 @@ test('draftTask recognizes a split implement response, skips critique, and goes 
 });
 
 test('draftTask accepts a split from a noCandidateSplit source when the pre-split gate marked it mustPreSplit, and stamps children Split-Depth 1', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'pipeline-forensics-fix-presplit-1', domain: 'default', source: 'pipeline_forensics_fix', title: 'test',
       promptContext: {
@@ -2142,7 +2175,8 @@ const forensicsTask = (id, promptContext) => ({
 // Split-Depth >= 1 sub-candidate still too big, or a noCandidateSplit source's candidate proposing several extractions -- is routed
 // to the coordinator-hub system agent-manager already has for work that is too big for one pass.
 test('draftTask routes a split at the recursion cap (Split-Depth 1) to a coordinator hub instead of blocking', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = forensicsTask('forensics-fix-depthcap-hub-1', { body: 'Split-Depth: 1\nFiles: src/a.js', splitDepth: 1 });
     const result = await draftTask(task, { localCall: splitCall(SPLIT_JSON), withLockFn: async (dir, fn) => fn() });
     assert.notEqual(result.blocked, true);
@@ -2156,7 +2190,8 @@ test('draftTask routes a split at the recursion cap (Split-Depth 1) to a coordin
 });
 
 test('draftTask routes a noCandidateSplit source\'s split (not pre-split) to a coordinator hub instead of blocking', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = forensicsTask('forensics-fix-nosplit-hub-1', {});
     const result = await draftTask(task, { localCall: splitCall(SPLIT_JSON), withLockFn: async (dir, fn) => fn() });
     assert.notEqual(result.blocked, true);
@@ -2193,7 +2228,8 @@ test('end to end: an oversized candidate is drafted as a hub-routed split and ap
     },
   });
   try {
-    await withFixtureRepo(async (draftTask, dir) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
       const task = forensicsTask('forensics-fix-e2e-hub-1', {});
       const result = await draftTask(task, { localCall: splitCall(SPLIT_JSON), withLockFn: async (d, fn) => fn() });
       assert.notEqual(result.blocked, true);
@@ -2217,7 +2253,8 @@ test('end to end: an oversized candidate is drafted as a hub-routed split and ap
 });
 
 test('draftTask does NOT route to the hub when the split is malformed -- it still blocks with the invalid-split reason', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = forensicsTask('forensics-fix-invalid-split-1', { splitDepth: 1, body: 'Split-Depth: 1\nFiles: src/a.js' });
     const oneOnly = JSON.stringify({ mode: 'split', candidates: [{ title: 'only one', problem: 'p', solution: 's', benefits: 'b' }] });
     await draftTask(task, { localCall: splitCall(oneOnly), withLockFn: async (dir, fn) => fn() });
@@ -2231,7 +2268,8 @@ test('AGENT_MANAGER_CANDIDATE_SPLIT_TO_HUB=false restores the old block for a sp
   const prev = process.env.AGENT_MANAGER_CANDIDATE_SPLIT_TO_HUB;
   process.env.AGENT_MANAGER_CANDIDATE_SPLIT_TO_HUB = 'false';
   try {
-    await withFixtureRepo(async (draftTask) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
       const task = forensicsTask('forensics-fix-killswitch-1', { splitDepth: 1, body: 'Split-Depth: 1\nFiles: src/a.js' });
       await draftTask(task, { localCall: splitCall(SPLIT_JSON), withLockFn: async (dir, fn) => fn() });
       assert.equal(task.candidateSplitProposals, undefined);
@@ -2243,7 +2281,8 @@ test('AGENT_MANAGER_CANDIDATE_SPLIT_TO_HUB=false restores the old block for a sp
 });
 
 test('draftTask: a stale split from a PRIOR attempt does not survive a redraft that produces a normal fix', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = forensicsTask('forensics-fix-stale-split-1', {});
     task.candidateSplitProposals = [{ title: 'old a', problem: 'p', solution: 's' }, { title: 'old b', problem: 'p', solution: 's' }];
     task.candidateSplitRoute = 'hub';
@@ -2256,7 +2295,8 @@ test('draftTask: a stale split from a PRIOR attempt does not survive a redraft t
 // --- generic premiseCheck hook (arch-import-premise-check.js's call site) --------------
 
 test('draftTask blocks a split when the source\'s premiseCheck returns invalid-premise, and never sets candidateSplitProposals', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('premise_check_test_source')) {
@@ -2292,7 +2332,8 @@ test('draftTask blocks a split when the source\'s premiseCheck returns invalid-p
 });
 
 test('draftTask honors a split unchanged when the source has no premiseCheck registered (regression guard)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-split-nopremise-1', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: {
@@ -2317,7 +2358,8 @@ test('draftTask honors a split unchanged when the source has no premiseCheck reg
 });
 
 test('draftTask honors a split when the source\'s premiseCheck returns ok', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('premise_check_ok_source')) {
@@ -2353,7 +2395,8 @@ test('draftTask honors a split when the source\'s premiseCheck returns ok', asyn
 });
 
 test('draftTask never calls premiseCheck when the split is already blocked by the recursion cap (cheapest check first)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     let premiseCheckCalls = 0;
@@ -2389,7 +2432,8 @@ test('draftTask never calls premiseCheck when the split is already blocked by th
 });
 
 test('draftTask honors a split when the source\'s premiseCheck throws (advisory -- never blocks a real split on its own failure)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('premise_check_throws_source')) {
@@ -2429,7 +2473,8 @@ test('draftTask honors a split when the source\'s premiseCheck throws (advisory 
 // registers it, not just the five candidate-fulfillment ones premiseCheck is scoped to.
 
 test('draftTask blocks a draft as a review rejection when the source\'s postImplementCheck returns ungrounded', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('post_implement_check_ungrounded_source')) {
@@ -2463,7 +2508,8 @@ test('draftTask blocks a draft as a review rejection when the source\'s postImpl
 // worth a feedback-driven retry) apart from "the CANDIDATE's own premise is false"
 // (retrying redrafts against the same false premise every time).
 test('draftTask blocks a draft with an "Invalid premise:" prefix when the source\'s postImplementCheck returns invalid-premise', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('post_implement_check_invalid_premise_source')) {
@@ -2492,7 +2538,8 @@ test('draftTask blocks a draft with an "Invalid premise:" prefix when the source
 });
 
 test('draftTask proceeds normally when the source\'s postImplementCheck returns ok', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('post_implement_check_ok_source')) {
@@ -2523,7 +2570,8 @@ test('draftTask proceeds normally when the source\'s postImplementCheck returns 
 // AND a good implement, but the post-critique `if (task.blockedStage)` check took the STALE stamp for a gate that fired in THIS run
 // and returned the draft as blocked with attempt 1's reason -- burning both retries and escalating a healthy task to a human.
 test('draftTask: a stale blockedStage/blockedReason from a PRIOR attempt does not block a draft whose passes all succeeded', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('stale_blocked_state_source')) {
@@ -2552,7 +2600,8 @@ test('draftTask: a stale blockedStage/blockedReason from a PRIOR attempt does no
 });
 
 test('draftTask keeps postImplementCheck warnings on the task (not blocked) and clears them on the next pass', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     let warn = true;
@@ -2587,7 +2636,8 @@ test('draftTask keeps postImplementCheck warnings on the task (not blocked) and 
 // For candidateDocFormat sources (arch_discovery/arch_import) that is now a WARNING, not a block.
 async function draftWithCitation(sourceName, extraReg, id) {
   let out;
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource(sourceName)) {
@@ -2630,7 +2680,8 @@ test('critique-time grounding: a NON-candidateDocFormat source with the same dra
 });
 
 test('draftTask proceeds normally when the source has no postImplementCheck registered (regression guard)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'post-implement-none-1', domain: 'default', source: 'observability_review', title: 'test',
       promptContext: { candidateId: 'AC-1', title: 'x', files: ['src/x.js'], fetchedFiles: [{ path: 'src/x.js', content: 'function f(){}\n' }], body: 'Files: src/x.js' },
@@ -2648,7 +2699,8 @@ test('draftTask proceeds normally when the source has no postImplementCheck regi
 });
 
 test('draftTask proceeds normally when the source\'s postImplementCheck throws (advisory -- never blocks a real draft on its own failure)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource('post_implement_check_throws_source')) {
@@ -2680,7 +2732,8 @@ test('draftTask proceeds normally when the source\'s postImplementCheck throws (
 // proves the actual production wiring, not just the generic hook mechanism in isolation.
 
 test('draftTask blocks deep_dive as a review rejection when the write-up cites a class name absent from the real community files', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'deep-dive-wiring-test-1', domain: 'default', source: 'deep_dive', title: 'test',
       promptContext: {
@@ -2704,7 +2757,8 @@ test('draftTask blocks deep_dive as a review rejection when the write-up cites a
 });
 
 test('draftTask proceeds normally for a deep_dive write-up that is genuinely grounded in the real community files', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'deep-dive-wiring-test-2', domain: 'default', source: 'deep_dive', title: 'test',
       promptContext: {
@@ -2728,7 +2782,8 @@ test('draftTask proceeds normally for a deep_dive write-up that is genuinely gro
 });
 
 test('draftTask blocks a candidate-fulfillment source that says mode "split" but does not follow through with well-formed sub-candidates', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-split-test-2', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: {
@@ -2781,7 +2836,8 @@ const TWO_CHILDREN = JSON.stringify({ mode: 'split', candidates: [
 ] });
 
 test('draftTask retries a one-child candidate split once with the one-file-per-piece rule and accepts a real 2-piece answer', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = splitTooFewTask('split-too-few-1');
     const prompts = [];
     let n = 0;
@@ -2797,7 +2853,8 @@ test('draftTask retries a one-child candidate split once with the one-file-per-p
 });
 
 test('draftTask retries the too-few split only ONCE and then blocks as before; an already-retried task is not retried again', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = splitTooFewTask('split-too-few-2');
     let n = 0;
     const localCall = async () => { n += 1; return n === 1 ? { response: 'plan text', degenerate: null, attempts: 1 } : { response: ONE_CHILD, degenerate: null, attempts: 1 }; };
@@ -2815,7 +2872,8 @@ test('draftTask retries the too-few split only ONCE and then blocks as before; a
 });
 
 test('draftTask retries the implement call once when a candidate-fulfillment source writes an unverifiable find, and accepts the corrected retry', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
     const task = {
@@ -2853,7 +2911,8 @@ test('draftTask retries the implement call once when a candidate-fulfillment sou
 // mistake it already made once. It must survive onto task.priorRejectionFeedback so
 // prompts.js's priorRejectionBlock() folds it into the next attempt as a hard constraint.
 test('draftTask pushes the find-string correction onto task.priorRejectionFeedback so it survives a later full redraft', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'obs-fix-test-feedback', domain: 'default', source: 'observability_fix', title: 'test',
       promptContext: {
@@ -2883,7 +2942,8 @@ test('draftTask pushes the find-string correction onto task.priorRejectionFeedba
 // the plan re-roll above, applied to the implement-retry call site (local-draft.js's own
 // explicitly-named retry path).
 test('draftTask samples the implement-retry call at RETRY_TEMPERATURE, not the first implement attempt\'s temperature', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { RETRY_TEMPERATURE } = require('./local-draft.js');
     const task = {
       id: 'obs-fix-test-temp', domain: 'default', source: 'observability_fix', title: 'test',
@@ -2913,7 +2973,8 @@ test('draftTask samples the implement-retry call at RETRY_TEMPERATURE, not the f
 });
 
 test('draftTask does not retry a candidate-fulfillment source whose find string verifies correctly the first time', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
     const task = {
@@ -2945,7 +3006,8 @@ test('draftTask does not retry a candidate-fulfillment source whose find string 
 // branch was later lost -- the standalone src/draft-file-guard.js module survived, this
 // wiring did not).
 test('draftTask blocks BEFORE critique when a candidate-fulfillment implement response names a file that does not exist in the repo', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
     const task = {
@@ -2974,7 +3036,8 @@ test('draftTask blocks BEFORE critique when a candidate-fulfillment implement re
 });
 
 test('draftTask does NOT run the phantom-file guard for a non-candidateFulfillment source (deep_dive) even when its Files: line cites an external path', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'deep-dive-guard-scope-test', domain: 'default', source: 'deep_dive', title: 'test',
       promptContext: {
@@ -3005,7 +3068,8 @@ test('draftTask does NOT run the phantom-file guard for a non-candidateFulfillme
 // rejected there for the same reason. One bounded retry, same shape as the other
 // implement-stage retries in this file.
 test('draftTask retries once when a candidate-fulfillment implement response is neither JSON nor a FALSE POSITIVE line', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'obs-fix-noncompliant-1', domain: 'default', source: 'observability_fix', title: 'test',
       promptContext: {
@@ -3033,7 +3097,8 @@ test('draftTask retries once when a candidate-fulfillment implement response is 
 });
 
 test('draftTask does NOT retry when a candidate-fulfillment implement response is non-compliant twice in a row (bounded to one retry)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'obs-fix-noncompliant-2', domain: 'default', source: 'observability_fix', title: 'test',
       promptContext: {
@@ -3060,7 +3125,8 @@ test('draftTask does NOT retry when a candidate-fulfillment implement response i
 });
 
 test('draftTask does NOT retry an advisoryProse source\'s normal candidate write-up (not a JSON/FALSE-POSITIVE shape by design)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { updateTaskSource } = require('./task-source-registry.js');
     updateTaskSource('observability_review', { advisoryProse: true });
     const task = {
@@ -3084,7 +3150,8 @@ test('draftTask does NOT retry an advisoryProse source\'s normal candidate write
 });
 
 test('labelFor(task) returning undefined (LOCAL_MODEL unset) is treated as local, not a crash', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     delete process.env.LOCAL_MODEL; // the exact edge case local-client.js's own fallback-removal fix made newly possible
     const { calls, withLockFn } = spyLock();
     const task = { id: 'default-test-2', domain: 'default', source: 'brain_dump_sort', title: 'test', promptContext: { rawText: 'x', tags: [] } };
@@ -3104,7 +3171,8 @@ test('labelFor(task) returning undefined (LOCAL_MODEL unset) is treated as local
 // in draftTask() unconditionally passed think:true (or think:!hasFixedLiterals) with no
 // way for a profile's model choice to override it.
 test('a task whose model profile sets think:false never requests thinking, even though the call sites default to true', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const seenThinkValues = [];
     const localCall = async (opts) => {
       seenThinkValues.push(opts.think);
@@ -3121,7 +3189,8 @@ test('a task whose model profile sets think:false never requests thinking, even 
 });
 
 test('a task with NO model profile still defaults to think:true, unaffected by the brain-dump-cheap-local fix', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const seenThinkValues = [];
     const localCall = async (opts) => {
       seenThinkValues.push(opts.think);
@@ -3159,7 +3228,8 @@ const GATE_NO_AWAIT_CODE = 'for (const row of rows) {\n  total += row.amount;\n}
 const GATE_SYNC_IO_CODE = 'function init() {\n  for (let i = 0; i < 3; i++) {\n    const t = fs.readFileSync(paths[i]);\n  }\n}';
 
 test('draftTask turns a pre-dispatch gate archive verdict into a model-free FALSE POSITIVE draft ready for review', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     let callCount = 0;
     const localCall = async () => { callCount += 1; return { response: 'must never be called', degenerate: null, attempts: 1 }; };
     const task = {
@@ -3188,7 +3258,8 @@ test('draftTask turns a pre-dispatch gate archive verdict into a model-free FALS
 });
 
 test('the gate draft covers a snippet with no await, the sync-io-in-loop gate, and a task with no snippet text', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const cases = [
       ['sequential-await-in-loop', GATE_NO_AWAIT_CODE, /No await expression found/],
       ['sync-io-in-loop', GATE_SYNC_IO_CODE, /Bounded \(<=10\) loop in startup/],
@@ -3217,7 +3288,8 @@ test('gate-verdict: the draft is built only from the detector reason and the sni
 });
 
 test('draftTask skips the critique+revision pass entirely for an advisoryProse source', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     let callCount = 0;
     const localCall = async () => {
       callCount += 1;
@@ -3244,7 +3316,8 @@ test('draftTask skips the critique+revision pass entirely for an advisoryProse s
 });
 
 test('draftTask still runs the critique+revision pass for a non-advisoryProse source (observability_fix, unaffected)', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
     const task = {
@@ -3281,7 +3354,8 @@ function writeCurly(dir) { fs.mkdirSync(path.join(dir, 'src'), { recursive: true
 const STRAIGHT_FIND = '    <p>\n      Mark it as "Owner" and we follow up - within a day.\n    </p>';
 
 test('draftTask canonicalizes a find that differs from the file only by curly quotes / dashes -- no find-missing retry, replacement keeps the typography', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     writeCurly(dir);
     const task = curlyTask('typo-find-1');
     const calls = [];
@@ -3304,7 +3378,8 @@ test('draftTask canonicalizes a find that differs from the file only by curly qu
 });
 
 test('draftTask still retries (find-missing) when the find is genuinely not in the file -- canonicalization does not paper over a real mismatch', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     writeCurly(dir);
     const task = curlyTask('typo-find-2');
     let n = 0;
@@ -3341,7 +3416,8 @@ function critiqueRevisionScenario(reviseResponse) {
 }
 
 test('draftTask: a revision that is commentary, not edits, is discarded -- the original draft survives', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const { task, original } = await critiqueRevisionScenario('The critique flags a mismatch between the find string and the file. However, looking at the original draft...')(draftTask, dir);
     assert.equal(task.critiqueOutcome, 'issues-flagged');
     assert.equal(task.implementResponse, original, 'the original valid edits are kept');
@@ -3352,14 +3428,16 @@ test('draftTask: a revision that is commentary, not edits, is discarded -- the o
 });
 
 test('draftTask: a revision that IS valid edits replaces the draft as before (and a FALSE POSITIVE line counts as valid)', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const revised = JSON.stringify([{ mode: 'edit', file: 'src/Card.tsx', find: '  return (', replace: '  return ( // revised' }]);
     const { task } = await critiqueRevisionScenario(revised)(draftTask, dir);
     assert.equal(task.implementResponse, revised);
     assert.equal(task.revisionApplied, true);
     assert.equal(task.revisionDiscarded, undefined);
   });
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const { task } = await critiqueRevisionScenario('FALSE POSITIVE -- the code already does this.')(draftTask, dir);
     assert.equal(task.revisionApplied, true);
   });
@@ -3384,7 +3462,8 @@ test('revisionKeepsAnswerShape: only Group B sources are held to the JSON / FALS
 // src/lib/implement-critique.js) must skip (critique-skipped + return) rather than fall
 // through to recordCritique() / 'critique-done', which downstream read as a pass signal.
 test('draftTask skips (not passes) the critique pass when the critique call is degenerate', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
     const task = {
@@ -3423,7 +3502,8 @@ test('draftTask skips (not passes) the critique pass when the critique call is d
 // local-draft.js's post-critique blockedStage disposal returns blocked:true BEFORE
 // concludeDraft and the draft never enters the review vote.
 test('draftTask BLOCKS (not rubber-stamps) the draft when the critique call is degenerate', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
     const task = {
@@ -3459,7 +3539,8 @@ test('draftTask BLOCKS (not rubber-stamps) the draft when the critique call is d
 // The loop closes (2026-10-01): a draft blocked because its critique came back degenerate is re-admitted by reject-retry-check.js and, once the critique works, goes on to
 // review. Without the re-admission the new block would strand the task in queue/blocked/ for good.
 test('a draft blocked on a degenerate critique is requeued by reject-retry-check and then drafts through to review', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const { rejectRetryCheck } = require('./reject-retry-check.js');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'x.js'), 'function real() {\n  return 1;\n}\n');
@@ -3512,7 +3593,8 @@ test('a draft blocked on a degenerate critique is requeued by reject-retry-check
 // through to the plan call for domain==='research', and must NOT do so for any other
 // domain (a plain no-tool completion is correct everywhere else).
 test('draftTask grants the plan call real WebSearch/WebFetch tool access for a research-domain task (opted into Claude)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     process.env.AGENT_MANAGER_CLAUDE_SOURCES = 'research_task';
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'test-token';
     const task = {
@@ -3543,7 +3625,8 @@ test('draftTask grants the plan call real WebSearch/WebFetch tool access for a r
 });
 
 test('draftTask does NOT grant tool access to the plan call for a non-research domain', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'obs-fix-no-tools', domain: 'default', source: 'observability_fix', title: 'test',
       promptContext: {
@@ -3579,7 +3662,8 @@ test('draftTask does NOT grant tool access to the plan call for a non-research d
 // tests for the write shape itself; this covers the transition actually firing at the
 // right moments during a real draftTask() call.
 test('draftTask writes a queued heartbeat before the lock is held and a working one (with the real pass) once acquired', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     process.env.AGENT_MANAGER_INSTANCE_ID = 'worker-test';
     const task = { id: 'hb-test-1', domain: 'default', source: 'observability_fix', title: 'test', promptContext: { candidateId: 'AC-9', title: 'x', files: [], fetchedFiles: [], body: '' } };
     const instancesDir = path.join(dir, 'instances');
@@ -3607,7 +3691,8 @@ test('draftTask writes a queued heartbeat before the lock is held and a working 
 });
 
 test('draftTask writes no queued/working heartbeat at all when AGENT_MANAGER_INSTANCE_ID is unset', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     delete process.env.AGENT_MANAGER_INSTANCE_ID;
     const task = { id: 'hb-test-2', domain: 'default', source: 'observability_fix', title: 'test', promptContext: { candidateId: 'AC-9', title: 'x', files: [], fetchedFiles: [], body: '' } };
     const localCall = async () => ({ response: 'plan text', degenerate: null, attempts: 1 });
@@ -3629,7 +3714,8 @@ test('draftTask writes no queued/working heartbeat at all when AGENT_MANAGER_INS
 // paragraph first.
 
 test('arch_discovery: the plan call is made with allowEmpty:true, so an empty "nothing found" plan does not block', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     fs.writeFileSync(path.join(dir, 'util.js'), '// a small clean utility\nmodule.exports.noop = () => {};\n');
     const task = {
       id: 'arch-discovery-empty-plan-1', domain: 'default', source: 'arch_discovery', title: 'test',
@@ -3655,7 +3741,8 @@ test('arch_discovery: the plan call is made with allowEmpty:true, so an empty "n
 });
 
 test('arch_review (candidate-fulfillment): the plan call is NOT allowed to be empty -- an empty plan still blocks', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-empty-plan-1', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: { candidateId: 'AC-1', title: 'a real queued change', body: 'Problem/Solution/Benefits', files: ['src/x.js'], fetchedFiles: [] },
@@ -3686,7 +3773,8 @@ test('arch_review (candidate-fulfillment): the plan call is NOT allowed to be em
 // a degenerate plan response must yield blockedStage 'plan' and must NOT have triggered
 // the implement tier (proving the task was not requeued for implement retry).
 test('degenerate plan pass on an adhoc task routes to blockedStage "plan" (not implement retry)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     let implementTierRan = false;
     let planCalls = 0;
     const localCall = async () => {
@@ -3716,7 +3804,8 @@ test('degenerate plan pass on an adhoc task routes to blockedStage "plan" (not i
 });
 
 test('an implement pass that comes back degenerate blocks with blockedStage "implement" (it used to carry none: invisible to reject-retry-check, stuck forever)', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-empty-implement-1', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: { candidateId: 'AC-1', title: 'a real queued change', body: 'Problem/Solution/Benefits', files: ['src/x.js'], fetchedFiles: [] },
@@ -3741,7 +3830,8 @@ test('an implement pass that comes back degenerate blocks with blockedStage "imp
 // runImplementPass. Greenfield product_spec is byte-for-byte unchanged.
 
 test('brownfield lane: a product_spec_outline task runs the normal local plan+implement path (harness search, no Claude), lands needs-review', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     let callCount = 0;
     const seenPrompts = [];
     const localCall = async (opts) => {
@@ -3781,7 +3871,8 @@ test('brownfield lane: a product_spec_outline task runs the normal local plan+im
 });
 
 test('greenfield product_spec: unchanged -- runs the normal local plan+implement path', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     let sawPlanPrompt = false;
     const localCall = async (opts) => {
       if ((opts.prompt || '').includes('product specification document')) sawPlanPrompt = true;
@@ -3807,7 +3898,8 @@ test('greenfield product_spec: unchanged -- runs the normal local plan+implement
 // ---------------------------------------------------------------------------
 
 test('draft attempt record: a blocked adhoc run captures the plan text + the declining write-agentic tier', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'da-adhoc-blocked', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do the thing' } };
 
     const draftAdhocViaLocalAgenticWriteFn = async () => ({
@@ -3839,7 +3931,8 @@ test('draft attempt record: a blocked adhoc run captures the plan text + the dec
 });
 
 test('draft attempt record: requeued attempts accumulate -- every plan survives char-for-char', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'da-accumulate', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do it' } };
     const plans = [
       'First plan: short.',
@@ -3862,7 +3955,8 @@ test('draft attempt record: requeued attempts accumulate -- every plan survives 
 });
 
 test('draft attempt record: a plain successful non-adhoc draft records plan + implement + critique', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'da-standard-ok', domain: 'default', source: 'product_spec', title: 'seed',
       promptContext: { requestText: 'seed the spec', currentSpec: '', specExists: false, specRelPath: 'Docs/PRODUCT_SPEC.md', specMode: 'greenfield' },
@@ -3882,7 +3976,8 @@ test('draft attempt record: a plain successful non-adhoc draft records plan + im
 });
 
 test('draft attempt record: a degenerate plan pass records the reason instead of stale text, and still blocks', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'da-degen-plan', domain: 'default', source: 'product_spec', title: 'seed',
       promptContext: { requestText: 'seed', currentSpec: '', specExists: false, specRelPath: 'Docs/PRODUCT_SPEC.md', specMode: 'greenfield' },
@@ -3907,7 +4002,8 @@ test('lane escalation: a degenerate attempt on a small-tier lane stamps avoidLan
   const set = { AGENT_MANAGER_LANES_PATH: lanesFile, AGENT_MANAGER_LOCAL_GPU: '3090', AGENT_MANAGER_HOST_LOCAL_MODEL: 'big:27b', AGENT_MANAGER_INSTANCE_ID: 'worker-rx580' };
   for (const k of Object.keys(set)) { saved[k] = process.env[k]; process.env[k] = set[k]; }
   try {
-    await withFixtureRepo(async (draftTask) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
       const task = {
         id: 'esc-degen', domain: 'default', source: 'product_spec', title: 'seed',
         promptContext: { requestText: 'seed', currentSpec: '', specExists: false, specRelPath: 'Docs/PRODUCT_SPEC.md', specMode: 'greenfield' },
@@ -3924,7 +4020,8 @@ test('lane escalation: a degenerate attempt on a small-tier lane stamps avoidLan
 // --- Fix (2026-08-31, bra-1788142124203): plan-pass substance gate + prior-plan reuse ---
 
 test('runPlanPass (adhoc): a thin first plan is re-rolled once, and a substantive re-roll is kept', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-reroll', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do the thing' } };
     let n = 0;
     const localCall = async () => {
@@ -3948,7 +4045,8 @@ test('runPlanPass (adhoc): a thin first plan is re-rolled once, and a substantiv
 // plan re-roll above is a genuine same-prompt retry (identical planPrompt, second call) --
 // it must diversify, unlike the first attempt.
 test('runPlanPass (adhoc): the plan re-roll samples at RETRY_TEMPERATURE, not the first attempt\'s temperature', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { RETRY_TEMPERATURE } = require('./local-draft.js');
     const task = { id: 'adhoc-reroll-temp', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do the thing' } };
     const temps = [];
@@ -3993,7 +4091,8 @@ const BINDING_PLAN_ONE_STEP = [
 ].join('\n');
 
 test('runPlanPass (adhoc): an over-cap plan is rejected, and the re-planned one-step plan is kept', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-binding-rej', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do the thing' } };
     let n = 0;
     const localCall = async () => {
@@ -4017,7 +4116,8 @@ test('runPlanPass (adhoc): an over-cap plan is rejected, and the re-planned one-
 });
 
 test('runPlanPass (adhoc): a single-binding plan with a verbatim anchor passes with no rejection', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-binding-ok', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do the thing' } };
     let n = 0;
     const localCall = async () => {
@@ -4033,7 +4133,8 @@ test('runPlanPass (adhoc): a single-binding plan with a verbatim anchor passes w
 });
 
 test('runPlanPass (adhoc): a legitimate multi-binding plan is accepted on the second attempt, never dropped', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'adhoc-binding-acc', domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do the thing' } };
     let n = 0;
     const localCall = async () => {
@@ -4056,7 +4157,8 @@ test('runPlanPass (adhoc): a legitimate multi-binding plan is accepted on the se
 });
 
 test('runPlanPass (adhoc): two thin rolls fall back to a prior attempt\'s plan verbatim', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const priorPlan = [
       '1. Open python/dashboard/templates/index.html and locate renderTaskDetailModal / the actionHeader row.',
       '2. Add a "Send to chat" button there and wire it to a new POST endpoint in python/dashboard/app.py.',
@@ -4191,7 +4293,8 @@ test('refreshCandidateFetchedFiles is a no-op when there are no fetchedFiles / n
 // --- side-finding capture: strictOutputOnly opt-out (2026-09-05) --------------------
 
 test('a source registered strictOutputOnly:true (e.g. brain_dump_sort) gets allowSideFindings:false on every real call', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { getRegisteredSource } = require('./task-source-registry.js');
     assert.equal(getRegisteredSource('brain_dump_sort').strictOutputOnly, true, 'sanity check on the real registration this test depends on');
 
@@ -4216,7 +4319,8 @@ test('a source registered strictOutputOnly:true (e.g. brain_dump_sort) gets allo
 });
 
 test('a normal source (no strictOutputOnly) does not get allowSideFindings forced at all -- side-finding.js keeps its own true default', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-nonstrict-1', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: { candidateId: 'AC-1', title: 'x', files: ['src/apply-task.js'], fetchedFiles: [{ path: 'src/apply-task.js', content: 'function f() {}\n' }], body: 'Files: src/apply-task.js' },
@@ -4238,7 +4342,8 @@ test('a normal source (no strictOutputOnly) does not get allowSideFindings force
 });
 
 test('every real call site threads task.id and its own stage name into opts, so side-finding.js can trace a finding back to its source task', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = {
       id: 'arch-review-taskid-1', domain: 'default', source: 'arch_review', title: 'test',
       promptContext: { candidateId: 'AC-1', title: 'x', files: ['src/apply-task.js'], fetchedFiles: [{ path: 'src/apply-task.js', content: 'function f() {}\n' }], body: 'Files: src/apply-task.js' },
@@ -4323,7 +4428,8 @@ const sizeGateBlock = (problem) => `### AC-1 · A candidate\nStrength: Strong\nF
 
 async function runSizeGateDraft(sourceName, entryExtras, response, taskId) {
   let task;
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     if (!getRegisteredSource(sourceName)) {
@@ -4407,7 +4513,8 @@ function tfSeed(dir) {
 const JESTY = "describe('x', () => { it('y', () => { const f = jest.fn(); expect(f).toBeDefined(); }); });\n";
 
 test('test-framework gate: a created jest test in a node:test package blocks the draft BEFORE the critique call, naming the sibling test as the example', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     tfSeed(dir);
     const task = tfTask('tf-block-1');
     const localCall = tfScript('src/new.test.js', JESTY);
@@ -4425,7 +4532,8 @@ test('test-framework gate: a created jest test in a node:test package blocks the
 });
 
 test('test-framework gate: a node:test file in the same package passes through to the critique; so does a framework the same change adds', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     tfSeed(dir);
     const ok = tfTask('tf-ok-1');
     const call = tfScript('src/new.test.js', "const test = require('node:test');\ntest('n', () => {});\n");
@@ -4436,7 +4544,8 @@ test('test-framework gate: a node:test file in the same package passes through t
 });
 
 test('test-framework gate: the same files blocked a second time are waved through as an advisory, so a false positive cannot strand the task', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     tfSeed(dir);
     const task = tfTask('tf-repeat-1', { testFrameworkBlocked: ['src/new.test.js'] });
     const call = tfScript('src/new.test.js', JESTY);
@@ -4452,7 +4561,8 @@ test('test-framework gate: AGENT_MANAGER_TEST_FRAMEWORK_GATE=off disables it', a
   const prev = process.env.AGENT_MANAGER_TEST_FRAMEWORK_GATE;
   process.env.AGENT_MANAGER_TEST_FRAMEWORK_GATE = 'off';
   try {
-    await withFixtureRepo(async (draftTask, dir) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
       tfSeed(dir);
       const task = tfTask('tf-off-1');
       await draftTask(task, { localCall: tfScript('src/new.test.js', JESTY), withLockFn: async (d, fn) => fn() });
@@ -4510,7 +4620,8 @@ function continuationHarness(taskOverrides) {
 }
 
 test('an agentic continuation with its own prior plan makes no orient pass and no plan call, and keeps the plan and its acceptance criteria', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const h = continuationHarness({});
     await draftTask(h.task, h.deps);
     assert.equal(h.stages.filter((s) => s === 'plan').length, 0, 'no plan model call');
@@ -4523,7 +4634,8 @@ test('an agentic continuation with its own prior plan makes no orient pass and n
 });
 
 test('a continuation whose prior plan is thin still runs the plan pass', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const h = continuationHarness({ lastGoodPlan: '1. Do it.' });
     await draftTask(h.task, h.deps);
     assert.ok(h.stages.filter((s) => s === 'plan').length >= 1, 'a thin plan is not reused');
@@ -4531,7 +4643,8 @@ test('a continuation whose prior plan is thin still runs the plan pass', async (
 });
 
 test('a continuation whose prior plan has no CRITERIA: block still runs the plan pass', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const h = continuationHarness({ lastGoodPlan: CONTINUATION_PLAN.split('CRITERIA:')[0] });
     await draftTask(h.task, h.deps);
     assert.ok(h.stages.filter((s) => s === 'plan').length >= 1, 'no acceptance criteria derivable -> plan as before');
@@ -4539,7 +4652,8 @@ test('a continuation whose prior plan has no CRITERIA: block still runs the plan
 });
 
 test('a task that is not an agentic continuation still runs the plan pass even when it has a lastGoodPlan', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const h = continuationHarness({ isAgenticContinuation: undefined, priorPartialDiff: undefined });
     await draftTask(h.task, h.deps);
     assert.ok(h.stages.filter((s) => s === 'plan').length >= 1);
@@ -4562,7 +4676,8 @@ async function runArchImportWithImplementAnswer(implementAnswer) {
   const prevCoreRoot = process.env.AGENT_MANAGER_CORE_REPO_ROOT;
   const prevGrep = process.env.AGENT_MANAGER_GREP_DIRS;
   try {
-    await withFixtureRepo(async (draftTask, dir) => {
+    await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
       process.env.AGENT_MANAGER_CORE_REPO_ROOT = dir;
       process.env.AGENT_MANAGER_GREP_DIRS = 'src';
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -4602,7 +4717,8 @@ test('arch_import: a response that merely mentions the stub phrase is not treate
 });
 
 test('a source that does not opt in via skipImplementWhenNoHarnessHits keeps a "no real file to adapt" answer untouched', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const { registerTaskSource, updateTaskSource } = require('./task-source-registry.js');
     const p = require('./prompts.js');
     registerTaskSource('stub_probe_no_optin', { priority: 80, next: () => null, emptyApproval: true });
@@ -4619,7 +4735,8 @@ test('a source that does not opt in via skipImplementWhenNoHarnessHits keeps a "
 // Pure module tests are in src/lib/context-provenance.test.js; these integration tests
 // verify the stamp is actually attached by runPlanPass and survives persistence.
 test('draftTask attaches task.contextProvenance with expected shape', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const task = { id: 'context-provenance-shape', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
 
     let callCount = 0;
@@ -4649,7 +4766,8 @@ test('draftTask attaches task.contextProvenance with expected shape', async () =
 });
 
 test('draftTask: a task that names a real file is stamped as grounded (the stamp reads the grounding OBJECT, not its text); one that names nothing is not', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const fsx = require('fs');
     const pathx = require('path');
     fsx.mkdirSync(pathx.join(dir, 'src'), { recursive: true });
@@ -4683,7 +4801,8 @@ test('draftTask: a task that names a real file is stamped as grounded (the stamp
 });
 
 test('draftTask: contextProvenance survives persistence (write then read back)', async () => {
-  await withFixtureRepo(async (draftTask, dir) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('./local-draft.js');
     const task = { id: 'context-provenance-persist', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
 
     let callCount = 0;
@@ -4712,7 +4831,8 @@ test('draftTask: contextProvenance survives persistence (write then read back)',
 });
 
 test('draftTask: kill switch AGENT_MANAGER_CONTEXT_PROVENANCE=false removes the stamp', async () => {
-  await withFixtureRepo(async (draftTask) => {
+  await withFixtureRepo(async (dir) => {
+    const { draftTask } = require('/local-draft.js');
     const prevEnv = process.env.AGENT_MANAGER_CONTEXT_PROVENANCE;
     process.env.AGENT_MANAGER_CONTEXT_PROVENANCE = 'false';
     try {
