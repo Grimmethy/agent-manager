@@ -165,3 +165,19 @@ test('buildWorkersFilterBarHtml (moved out of renderWorkers to keep it under its
   vm.runInContext(src.slice(start, end), noToggle);
   assert.match(vm.runInContext('buildWorkersFilterBarHtml({})', noToggle), /<div><\/div>/);
 });
+
+test('workersRenderSignature: gpuSessionActive is optional: absent gives the same signature as before, and a session starting or ending changes it', () => {
+  const ctx = load();
+  const without = run(ctx, 'workersRenderSignature', parts(), ui);
+  assert.notEqual(without, '', 'an absent gpuSessionActive must not blank the signature');
+  const off = run(ctx, 'workersRenderSignature', parts({ gpuSessionActive: false }), ui);
+  const on = run(ctx, 'workersRenderSignature', parts({ gpuSessionActive: true }), ui);
+  assert.notEqual(off, on, 'a GPU session starting changes what the cards say, so it must change the signature');
+  assert.notEqual(without, on);
+  assert.equal(run(ctx, 'workersRenderSignature', parts({ gpuSessionActive: undefined }), ui), without, 'undefined is the same as absent');
+});
+
+test('workersRenderSignature: a null gpuSessionActive, like any other null part, means the page is not ready and gives an empty signature', () => {
+  assert.equal(run(load(), 'workersRenderSignature', parts({ gpuSessionActive: null }), ui), '');
+  assert.equal(run(load(), 'workersRenderSignature', parts({ stalledWorker: null }), ui), '', 'the other null guard still works');
+});
