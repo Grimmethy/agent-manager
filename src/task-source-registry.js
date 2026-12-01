@@ -1,19 +1,6 @@
 const { ownerAllows } = require('./source-owner-guard.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
-
-/**
- * Error thrown when a config read helper cannot resolve its value
- * (e.g. `config.js` is missing or a required field is absent) and no
- * fallback is available to the caller.
- */
-class ConfigReadError extends Error {
-  constructor(helper, field, message) {
-    super(`[${helper}] ${message}${field ? ` (accessing "${field}")` : ''}`);
-    this.name = 'ConfigReadError';
-    this.helper = helper;
-    this.field = field;
-  }
-}
+const { ConfigReadError, readRepoRoot } = require('./lib/read-config.js');
 
 /** Per-source count of owner-mismatch suppressions, keyed by source name. */
 const ownerMismatchCounts = {};
@@ -24,16 +11,7 @@ const ownerMismatchCounts = {};
  * @throws {ConfigReadError} if `config.js` cannot be read or `repoRoot` is missing.
  */
 function runningRootForOwnerGuard() {
-  let config;
-  try {
-    config = require('./config.js').getConfig();
-  } catch (err) {
-    throw new ConfigReadError('runningRootForOwnerGuard', 'config.js', err && err.message);
-  }
-  if (!config || typeof config !== 'object' || !('repoRoot' in config) || config.repoRoot === undefined || config.repoRoot === null) {
-    throw new ConfigReadError('runningRootForOwnerGuard', 'repoRoot', 'config.js exists but has no repoRoot field');
-  }
-  return config.repoRoot;
+  return readRepoRoot('runningRootForOwnerGuard');
 }
 
 /**
