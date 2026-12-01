@@ -101,10 +101,11 @@ test('fileRefactorTasks: dry-run files nothing and returns what it would file', 
   const result = await fileRefactorTasks({ offenders, pipelineDir, dryRun: true });
 
   assert.deepEqual(result.errors, []);
-  assert.equal(result.filed.length, 1);
-  assert.equal(result.filed[0].file, 'src/big.js');
-  assert.deepEqual(result.skippedOpen, []);
-  assert.deepEqual(result.deferred, []);
+  assert.equal(result.mode, 'dry-run');
+  assert.equal(result.wouldFile.length, 1);
+  assert.equal(result.wouldFile[0].file, 'src/big.js');
+  assert.equal(result.filed.length, 0);
+  assert.equal(result.skipped.length, 0);
 
   // No task file was written.
   const adhocFiles = fs.readdirSync(path.join(pipelineDir, 'queue', 'adhoc'));
@@ -122,9 +123,9 @@ test('fileRefactorTasks: honours maxNew', async () => {
   };
   const result = await fileRefactorTasks({ offenders, pipelineDir, dryRun: true, maxNew: 2 });
 
-  assert.equal(result.filed.length, 2);
-  assert.equal(result.deferred.length, 1);
-  assert.equal(result.deferred[0].file, 'src/c.js');
+  assert.equal(result.wouldFile.length, 2);
+  assert.equal(result.skipped.length, 1);
+  assert.equal(result.skipped[0].file, 'src/c.js');
 });
 
 test('fileRefactorTasks: reports an injected queue error without throwing', async () => {
@@ -142,6 +143,8 @@ test('fileRefactorTasks: reports an injected queue error without throwing', asyn
   process.env.AGENT_MANAGER_PIPELINE_DIR = pipelineDir;
   const origDomainsPath = process.env.AGENT_MANAGER_DOMAINS_PATH;
   process.env.AGENT_MANAGER_DOMAINS_PATH = domainsPath;
+  const origSizeRefactor = process.env.AGENT_MANAGER_SIZE_REFACTOR;
+  process.env.AGENT_MANAGER_SIZE_REFACTOR = 'on';
 
   try {
     const offenders = { files: { 'src/big.js': 600 }, functions: {} };
@@ -154,6 +157,8 @@ test('fileRefactorTasks: reports an injected queue error without throwing', asyn
     else process.env.AGENT_MANAGER_PIPELINE_DIR = origPipelineDir;
     if (origDomainsPath === undefined) delete process.env.AGENT_MANAGER_DOMAINS_PATH;
     else process.env.AGENT_MANAGER_DOMAINS_PATH = origDomainsPath;
+    if (origSizeRefactor === undefined) delete process.env.AGENT_MANAGER_SIZE_REFACTOR;
+    else process.env.AGENT_MANAGER_SIZE_REFACTOR = origSizeRefactor;
   }
 });
 

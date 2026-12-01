@@ -11,8 +11,12 @@
 //   fileRefactorTasks({ offenders, pipelineDir, dryRun, maxNew })
 //     Reads open tasks via the queue cache, calls decide, files each with
 //     queueAdhocTask (domain adhoc, source manual, NOT premium, raisedFrom
-//     'size-refactor-filer'). Never throws. Returns { filed, skippedOpen,
-//     deferred, errors }.
+//     'size-refactor-filer'). Never throws. Returns { filed, skipped,
+//     wouldFile, errors, mode }.
+//
+// State file: size-refactor-filer-state.json -- written after each run to
+// track which offenders have already been filed so re-runs don't duplicate
+// work.
 //
 // CLI:
 //   node src/size-refactor-filer.js --base <git ref> [--apply] [--max-new N]
@@ -37,6 +41,30 @@ const OPEN_STATES = new Set([
 // Marker prefix used to detect an existing task for the same file.
 const MARKER_PREFIX = '[size-refactor:';
 const MARKER_SUFFIX = ']';
+
+// State file path: next to this module.
+const STATE_FILE = path.join(__dirname, 'size-refactor-filer-state.json');
+
+// Load the state file (or return {} if it doesn't exist yet).
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// Save the state file.
+function saveState(state) {
+  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + '\n');
+}
+
+// Read the AGENT_MANAGER_SIZE_REFACTOR env var. Defaults to 'dry-run'.
+function getMode() {
+  const env = process.env.AGENT_MANAGER_SIZE_REFACTOR;
+  if (env === 'off' || env === 'dry-run' || env === 'on') return env;
+  return 'dry-run';
+}
 
 // Build the self-contained rawText for one file: WHY / WANTED / ACCEPTANCE.
 function buildRawText(file, offendersForFile) {
@@ -143,27 +171,47 @@ function readOpenTasks(pipelineDir) {
   return tasks;
 }
 
-// File refactor tasks. Never throws.
-async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew = 5 }) {
-  const result = { filed: [], skippedOpen: [], deferred: [], errors: [] };
+// File refactor tasks. Never throws. Returns { filed, skipped, wouldFile, errors, mode }.
+async function fileRefactorTasks({ offenders, pipelineDir, dryRun, maxNew = 5 }) {
+  const result = { filed: [], skipped: [], wouldFile: [], errors: [] };
+
+  const mode = getMode();
+  result.mode = mode;
+
+  // If mode is 'off', skip everything.
+  if (mode === 'off') {
+    return result;
+  }
 
   try {
     const openTasks = readOpenTasks(pipelineDir);
     const tasks = decide(offenders, openTasks);
 
+    // Load state to track which offenders have been filed.
+    const state = loadState();
+    const filedFiles = state.filed || {};
+
     let filedCount = 0;
     for (const task of tasks) {
-      if (filedCount >= maxNew) {
-        result.deferred.push(task);
+      // Skip if already filed (state file).
+      if (filedFiles[task.file]) {
+        result.skipped.push({ ...task, reason: 'already-filed' });
         continue;
       }
 
-      if (dryRun) {
-        result.filed.push(task);
+      // Cap new tasks per run.
+      if (filedCount >= maxNew) {
+        result.skipped.push({ ...task, reason: 'max-new' });
+        continue;
+      }
+
+      if (mode === 'dry-run') {
+        result.wouldFile.push(task);
         filedCount++;
         continue;
       }
 
+      // mode === 'on': actually file the task.
       try {
         const { getConfig } = require('./config.js');
         const { pipelineDir: pd, domainsPath } = getConfig();
@@ -182,6 +230,14 @@ async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew
         );
         result.filed.push({ ...task, id: record.id });
         filedCount++;
+
+        // Update state file.
+        filedFiles[task.file] = {
+          id: record.id,
+          filedAt: new Date().toISOString(),
+        };
+        state.filed = filedFiles;
+        saveState(state);
       } catch (e) {
         result.errors.push({ file: task.file, error: e.message });
       }
