@@ -8,13 +8,27 @@
 // blocked verdict routes into the same blockedStage:'review' path as the size gate.
 //
 // Kill switch: AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK=false.
+//
+// HUB PIECE RULE (feature 'a-piece-whose-work-already-exists-is-closed-and-a-hub-piece-is-never-split-into-a-hub-again', FF-2): a task that is itself a piece of
+// a hub (hubIdForTask: parentHub, or promptContext.decomposedFrom) is never accepted as a decomposition. On 2026-11-30 and 2026-12-01 lanes split such pieces
+// into nested hubs three levels deep (HUB1021 -> HUB1022 -> HUB1023; HUB0994-02 -> HUB1039), each level rebuilding a module the first had already built. The draft
+// is bounced here with a plain reason, before a review vote is spent, and goes through the normal reject-retry loop (the retry sees the reason).
+// Kill switch for this rule alone: AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false.
+// Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
+const { hubIdForTask } = require('./hub-priority.js');
+
+const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
 const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText} objects for resolution=decompose.';
 const DECOMPOSE_RE = /RESOLUTION:\s*decompose\b/i;
 const MAX_PARSE_ATTEMPTS = 400;
 
 function isEnabled() {
   return process.env.AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK !== 'false';
+}
+
+function hubPieceRuleEnabled() {
+  return process.env.AGENT_MANAGER_HUB_PIECE_NO_SPLIT !== 'false';
 }
 
 function clip(s, n) {
@@ -78,6 +92,14 @@ function runDecomposeStructureCheck(task, implementResponse) {
   const text = String(implementResponse || '');
   if (!isDecompose(task, text)) return null;
   const excerpt = clip(text, 400);
+  const hubId = hubPieceRuleEnabled() ? hubIdForTask(task) : null;
+  if (hubId) {
+    return {
+      verdict: 'blocked',
+      reason: `${HUB_PIECE_PREFIX} This task is a piece of hub ${hubId}. Build it as ONE change: pick the smallest change that does what the piece says and implement it. If the file the piece says to create is already on the base branch, answer RESOLUTION: no-changes-needed and name the file.`,
+      excerpt,
+    };
+  }
   const arr = parseSubTaskArray(text);
   if (arr === undefined) {
     return { verdict: 'blocked', reason: `${REQUIRED_PREFIX} No parseable JSON array was found in the draft.`, excerpt };
@@ -89,4 +111,4 @@ function runDecomposeStructureCheck(task, implementResponse) {
   return null;
 }
 
-module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX };
+module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX };
