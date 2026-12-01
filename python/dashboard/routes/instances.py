@@ -503,3 +503,90 @@ def api_instance_assign_task(instance_id):
         preempted = result["killed"]
 
     return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+
+
+@instances_bp.route("/api/instances/<instance_id>/pin-lane", methods=["POST"])
+def api_instance_pin_lane(instance_id):
+    """Pin a task to a worker lane (2026-09-08, Workers tab: "I need to be able to
+    select the task I want each worker to run"). This is a simpler, lane-focused
+    variant of assign-task: it only marks the lane as pinned to a task and returns
+    the lane's current state -- it does NOT preempt or kill the in-flight task.
+
+    Returns 200 with lane state and pin status when successful.
+    Returns 400 if the lane is already pinned (with a reason).
+    Returns 404 if the instance_id is not a known worker lane.
+    Returns 400 if taskId is missing from the body.
+    """
+    from app import _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
+    refusal = _worker_lane_refusal(instance_id)
+    if refusal:
+        abort(404, description=refusal)
+
+    body = request.get_json(silent=True) or {}
+    task_id = body.get("taskId")
+    if not task_id:
+        abort(400, description="taskId is required")
+
+    # Check if the lane is already pinned
+    inst_dir = instances_dir()
+    hb_path = inst_dir / f"{instance_id}.json" if inst_dir else None
+    if hb_path and hb_path.is_file():
+        hb_data = read_json_safe(hb_path) or {}
+        if hb_data.get("pinnedLane"):
+            abort(400, description=f"lane '{instance_id}' is already pinned to task '{hb_data['pinnedLane']}'")
+
+    # Record the pin in the heartbeat file
+    if inst_dir:
+        hb = read_json_safe(hb_path) or {}
+        hb["pinnedLane"] = task_id
+        hb["pinnedAt"] = datetime.now(timezone.utc).isoformat()
+        hb_path.write_text(json.dumps(hb, indent=2), encoding="utf-8")
+
+    # Return lane state and pin status
+    return jsonify({
+        "instanceId": instance_id,
+        "pinned": True,
+        "pinnedLane": task_id,
+        "pinnedAt": datetime.now(timezone.utc).isoformat(),
+        "status": "working",
+        "currentTaskId": task_id,
+    })
+
+
+@instances_bp.route("/api/instances/<instance_id>/unpin-lane", methods=["POST"])
+def api_instance_unpin_lane(instance_id):
+    """Remove the pin from a worker lane (2026-09-08, Workers tab: "allow me to
+    unpin a lane so it can resume normal claim behavior"). This clears the pinnedLane
+    marker and returns the lane's updated state.
+
+    Returns 200 with lane state when successful.
+    Returns 400 if the lane is not currently pinned (with a reason).
+    Returns 404 if the instance_id is not a known worker lane.
+    """
+    from app import _worker_lane_refusal, instances_dir, read_json_safe
+    refusal = _worker_lane_refusal(instance_id)
+    if refusal:
+        abort(404, description=refusal)
+
+    inst_dir = instances_dir()
+    hb_path = inst_dir / f"{instance_id}.json" if inst_dir else None
+    if not hb_path or not hb_path.is_file():
+        abort(400, description=f"lane '{instance_id}' has no heartbeat file")
+
+    hb_data = read_json_safe(hb_path) or {}
+    if not hb_data.get("pinnedLane"):
+        abort(400, description=f"lane '{instance_id}' is not currently pinned")
+
+    # Remove the pin
+    hb_data.pop("pinnedLane", None)
+    hb_data.pop("pinnedAt", None)
+    hb_path.write_text(json.dumps(hb_data, indent=2), encoding="utf-8")
+
+    # Return updated lane state
+    return jsonify({
+        "instanceId": instance_id,
+        "pinned": False,
+        "pinnedLane": None,
+        "status": hb_data.get("status", "unknown"),
+        "currentTaskId": hb_data.get("currentTaskId"),
+    })
