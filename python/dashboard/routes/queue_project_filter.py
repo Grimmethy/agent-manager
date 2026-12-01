@@ -146,6 +146,32 @@ def _bump_stat(key):
 # Rows for GET /api/queue: [{id, title, state, project, dependsOn}].
 # Dependencies resolve against the FULL store (all registered projects plus the active
 # queue), built BEFORE the project filter, so a cross-project dependency still resolves.
+#
+# Stuck states (blocked, needs-clarification) are enriched with waitingCount and sorted
+# by waiting count descending (highest first) so a human or cheap model can pick the
+# record that frees the most work. waitingCount is computed on-demand (triggered by
+# request) and does NOT use any timers, setInterval, setTimeout re-arming, or cron.
+
+_STUCK_STATES = {'blocked', 'needs-clarification'}
+
+
+def _compute_waiting_counts(pieces):
+    """Return {taskId: count} of how many other tasks directly depend on each.
+
+    Computed on-demand from the full piece list. Pure function, no I/O.
+    """
+    counts = {}
+    for piece in pieces:
+        tid = piece.get('id')
+        if not tid:
+            continue
+        counts.setdefault(tid, 0)
+        for dep in piece.get('dependsOn') or []:
+            if dep:
+                counts[dep] = counts.get(dep, 0) + 1
+    return counts
+
+
 def queue_response(project_param):
     full = collect_pieces(ALL)
     seen = {p.get('id') for p in full}
@@ -169,4 +195,14 @@ def queue_response(project_param):
             'project': piece.get('project'),
             'dependsOn': deps,
         })
-    return rows
+
+    # Enrich stuck states with waitingCount and sort by it descending.
+    waiting_counts = _compute_waiting_counts(full)
+    stuck_rows = [r for r in rows if r.get('state') in _STUCK_STATES]
+    for r in stuck_rows:
+        r['waitingCount'] = waiting_counts.get(r['id'], 0)
+    stuck_rows.sort(key=lambda r: (-r['waitingCount'], r['id']))
+
+    # Rebuild rows with stuck rows first (sorted), then the rest in original order.
+    other_rows = [r for r in rows if r.get('state') not in _STUCK_STATES]
+    return stuck_rows + other_rows
