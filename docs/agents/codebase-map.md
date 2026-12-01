@@ -212,5 +212,9 @@ finding from here before re-deriving it from scratch.
 a `blueprints/`-style package over time. If a route citation above looks wrong, check
 whether it moved there before assuming the row is simply stale.
 
+Size caps: `scripts/size-ratchet-check.js` lists files and functions over their caps (it never blocks); `src/size-refactor-filer.js` files one deduped
+refactor task per offending file; `src/size-refactor-on-merge.js` runs that for the files each merge changed (queue-events consumer `size-refactor`,
+dry-run by default) and has the `--catch-up` pass. See `docs/agents/size-ratchet.md` and `docs/agents/queue-events.md`.
+
 The Brain Dump and Concepts tabs' route lists aren't itemized yet (noted inline above)
 — add them the next time you're in that code and need the exact list.

@@ -177,6 +177,11 @@ async function sweepBranchConflicts({
       } catch (e) {
         console.error(`live-checkout-sync: ${e && e.message ? e.message : e}`);
       }
+      try {                                                // and file refactor tasks for files the merge left over their caps (dry-run by default)
+        await require('./size-refactor-on-merge').onBranchMerged(repoRoot, { env, pipelineDir });
+      } catch (e) {
+        console.error(`size-refactor-on-merge: ${e && e.message ? e.message : e}`);
+      }
     }
     summary.journal.fullScan = fullScan;
     if (fullScan || mergeEvent) {

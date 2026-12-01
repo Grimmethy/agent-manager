@@ -1290,7 +1290,7 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
 // to (a compliance gap no amount of prompt wording reliably closes), so shrinking the
 // window before the "stop exploring, edit now" nudge fires structurally bounds how much
 // re-verification a retry can do, rather than trying to argue the model out of doing it.
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT }) {
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1416,6 +1416,15 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
     usageAcc.prompt_eval_count += Number(u.prompt_eval_count) || 0;
     usageAcc.eval_count += Number(u.eval_count) || 0;
     usageAcc.eval_duration += Number(u.eval_duration) || 0;
+    // usageSink (optional, the caller's own object): the same running sums, written as they grow, so a caller whose loop THROWS (timeout, connection
+    // error) can still record what the turns before the failure cost. Without it such a pass left no model_calls row at all. `calls` counts the model
+    // answers that carried usage. Nothing here reads the sink back.
+    if (usageSink && typeof usageSink === 'object') {
+      usageSink.prompt_eval_count = usageAcc.prompt_eval_count;
+      usageSink.eval_count = usageAcc.eval_count;
+      usageSink.eval_duration = usageAcc.eval_duration;
+      usageSink.calls = (Number(usageSink.calls) || 0) + 1;
+    }
     require('./local-throughput.js').noteAttemptSample({ evalCount: Number(u.eval_count) || 0, evalDurationNs: Number(u.eval_duration) || 0 });
   };
   // Tool-loop audit (see tool-loop-audit.js's own header): one 'turn-end' line per model

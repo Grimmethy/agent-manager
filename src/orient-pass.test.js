@@ -70,3 +70,31 @@ test('notes are capped', async () => {
   });
   assert.ok(r.notes.length <= 4100, `notes were ${r.notes.length}`);
 });
+
+// --- a tool loop that throws still records the turns it completed (2026-12-01) ---
+test('an orient run that throws after some turns records one model_calls row with those turns and tokens, and still falls back to the grounding', async () => {
+  const rows = [];
+  let sinkSeen = null;
+  const r = await runOrientPass({ ...task('architectural thing'), id: 'adhoc-orient-throws-1' }, {
+    grounding: weak,
+    runPlan: async (args) => { sinkSeen = args.usageSink; Object.assign(args.usageSink, { calls: 3, prompt_eval_count: 9000, eval_count: 210, eval_duration: 7 }); throw new Error('gateway timeout'); },
+    recordModelCall: (row) => rows.push(row),
+  });
+  assert.ok(sinkSeen && typeof sinkSeen === 'object', 'the loop is handed a usage sink');
+  assert.equal(r.skipped, true);
+  assert.match(r.error, /gateway timeout/);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].stage, 'orient');
+  assert.deepEqual(rows[0].result, { turnsUsed: 3, prompt_eval_count: 9000, eval_count: 210, eval_duration: 7 });
+});
+
+test('an orient run that throws before any model call completed records nothing', async () => {
+  const rows = [];
+  const r = await runOrientPass({ ...task('architectural thing'), id: 'adhoc-orient-throws-1' }, {
+    grounding: weak,
+    runPlan: async () => { throw new Error('connection refused'); },
+    recordModelCall: (row) => rows.push(row),
+  });
+  assert.equal(r.skipped, true);
+  assert.deepEqual(rows, []);
+});
