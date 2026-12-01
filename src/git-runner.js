@@ -571,9 +571,14 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
               return;
             } catch (e) {
               try { run(['rebase', '--abort']); } catch { /* best-effort */ }
-              throw new Error(
-                `prepareStackedBranch: ${remote} is based on a stale point of ${mainBranch} (main has moved on since this rolling branch was last built) and neither merging the current ${mainBranch} into it nor rebasing its still-unmerged commits onto it worked -- needs a human to reconcile, not an automatic sync: ${e.message}`,
-              );
+              // Both merge and rebase failed -- try to rebuild the stacked branch
+              // from current main, replaying only the commits that are still unique.
+              // The rebuild either succeeds (and the branch is pushed) or throws a
+              // 'stale point' error with the conflicting paths appended, so the task
+              // is never left in a bare 'needs a human' block.
+              const { rebuildStaleStackedBranch } = require('./lib/stacked-rebuild.js');
+              rebuildStaleStackedBranch({ run, name, remote, mainBranch });
+              return;
             }
           }
         }
