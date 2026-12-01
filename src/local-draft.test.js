@@ -158,11 +158,6 @@ function registerHygieneStubs() {
   }
 }
 
-// withFixtureRepo and fakeLocalCall are now imported from ./local-draft-test-helpers.js
-// The helper provides the shared fixture and injected stub; per-test registry clearing
-// and require-cache reset are handled in test.beforeEach below to maintain isolation
-// while avoiding repeated mkdtemp overhead.
-
 // A plan string with enough substance (>=200 chars, >=2 numbered steps) to clear
 // runPlanPass's adhoc thin-plan gate, so a test exercising downstream tier/lock/history
 // behaviour doesn't also trip the one-time plan re-roll.
@@ -213,7 +208,7 @@ test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls 
     // (The decompose-check returns non-JSON here so the task falls through to the write
     // tier.)
     assert.deepEqual(calls, ['start', 'end', 'start', 'end', 'start', 'end']);
-  });
+  }, 'adhoc-lock-test');
 });
 
 // 2026-09-06: root-caused live -- 19 brain_dump_sort-spawned adhoc tasks ("implement
@@ -244,7 +239,7 @@ test('an adhoc task spawned by brain_dump_sort (promptContext.brainDumpEntryId) 
       },
     });
     assert.equal(planNumPredict, 2800);
-  });
+  }, 'adhoc-braindump-test');
 });
 
 test('an ordinary adhoc task with no brainDumpEntryId keeps the standard plan-pass numPredict', async () => {
@@ -265,7 +260,7 @@ test('an ordinary adhoc task with no brainDumpEntryId keeps the standard plan-pa
       },
     });
     assert.equal(planNumPredict, 1400);
-  });
+  }, 'adhoc-ordinary-test');
 });
 
 // 2026-09-02: the preliminary decompose check. A fresh adhoc task, after its blind plan
@@ -441,7 +436,7 @@ test('adhoc: the orient pass runs, stamps orientNotes + oriented + orient-done h
     assert.ok((task.history || []).some((h) => h.stage === 'orient-done'));
     assert.match(seenAtWriteTier, /Pre-plan orientation report/);
     assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
-  });
+  }, 'orient-pass-1');
 });
 
 test('adhoc: orient notes that still hold are reused: the orient pass is not run, the history says so, and the notes still feed the write pass', async () => {
@@ -465,7 +460,7 @@ test('adhoc: orient notes that still hold are reused: the orient pass is not run
     assert.equal(task.orientBaseSha, 'a'.repeat(40), 'reused notes keep the commit they were written against');
     assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === 'reused notes from aaaaaaa'));
     assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
-  });
+  }, 'orient-pass-2');
 });
 
 test('adhoc: when reuse is refused the orient pass runs and the new notes are stamped with the commit and text hash they were written against', async () => {
@@ -486,7 +481,7 @@ test('adhoc: when reuse is refused the orient pass runs and the new notes are st
     assert.match(task.orientNotes, /^NEW NOTES/);
     assert.deepEqual([task.orientBaseSha, task.orientTextHash], ['c'.repeat(40), 'new']);
     assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === '3 turn(s)'));
-  });
+  }, 'orient-pass-3');
 });
 
 test('adhoc: a skipped orient pass records orient-done "skipped" and does NOT set oriented/orientNotes', async () => {
