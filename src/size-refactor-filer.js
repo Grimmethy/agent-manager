@@ -200,6 +200,47 @@ function readOpenTasks(pipelineDir) {
   return tasks;
 }
 
+// Persistence-layer dedup: split offenders into deduped (new) vs skipped (already filed).
+// Reads the state file and checks taskHistory for entries matching the size-refactor marker
+// and the offender's file path with status 'filed'.
+// Returns { deduped: [...], skipped: [...] } where deduped contains offenders that need filing
+// and skipped contains offenders already tracked as filed in the state file.
+function dedupeByStateFile(offenders, pipelineDir) {
+  const state = readStateFile(pipelineDir);
+  const taskHistory = state.taskHistory || [];
+
+  const deduped = [];
+  const skipped = [];
+
+  // Collect all file paths from offenders.
+  const filePaths = new Set();
+  for (const key of Object.keys(offenders.files || {})) {
+    filePaths.add(key);
+  }
+  for (const key of Object.keys(offenders.functions || {})) {
+    const file = key.split('::')[0];
+    filePaths.add(file);
+  }
+
+  // Check each file path against the state file.
+  for (const filePath of filePaths) {
+    const isAlreadyFiled = taskHistory.some(
+      (entry) =>
+        entry.marker === 'size-refactor' &&
+        entry.filePath === filePath &&
+        entry.status === 'filed'
+    );
+
+    if (isAlreadyFiled) {
+      skipped.push(filePath);
+    } else {
+      deduped.push(filePath);
+    }
+  }
+
+  return { deduped, skipped };
+}
+
 // File refactor tasks. Never throws.
 async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew = 5 }) {
   const result = { filed: [], skippedOpen: [], deferred: [], errors: [] };
@@ -318,6 +359,7 @@ module.exports = {
   DEFAULT_MODE,
   DEFAULT_MAX_NEW,
   decide,
+  dedupeByStateFile,
   fileRefactorTasks,
   buildRawText,
   OPEN_STATES,
