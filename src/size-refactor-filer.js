@@ -11,8 +11,8 @@
 //   fileRefactorTasks({ offenders, pipelineDir, dryRun, maxNew })
 //     Reads open tasks via the queue cache, calls decide, files each with
 //     queueAdhocTask (domain adhoc, source manual, NOT premium, raisedFrom
-//     'size-refactor-filer'). Never throws. Returns { filed, skippedOpen,
-//     deferred, errors }.
+//     'size-refactor-filer'). Never throws. Returns { filed, skipped,
+//     wouldFile, errors, mode }.
 //
 // CLI:
 //   node src/size-refactor-filer.js --base <git ref> [--apply] [--max-new N]
@@ -143,24 +143,108 @@ function readOpenTasks(pipelineDir) {
   return tasks;
 }
 
+// Read the state file from the pipeline directory.
+// Returns { history: [] } if the file is missing or empty.
+function readStateFile(pipelineDir) {
+  const statePath = path.join(pipelineDir, 'size-refactor-filer-state.json');
+  try {
+    const content = fs.readFileSync(statePath, 'utf8');
+    if (!content.trim()) {
+      return { history: [] };
+    }
+    const parsed = JSON.parse(content);
+    return { history: parsed.history || [] };
+  } catch (e) {
+    if (e.code === 'ENOENT') {
+      return { history: [] };
+    }
+    throw e;
+  }
+}
+
+// Filter offenders by checking if their files appear in the state file history.
+// Returns a Set of file paths that should be skipped (already in history with marker 'size-refactor').
+function dedupeByStateFile(offenders, state) {
+  const skipFiles = new Set();
+  for (const entry of state.history) {
+    if (entry.marker === 'size-refactor' && entry.file) {
+      skipFiles.add(entry.file);
+    }
+  }
+  return skipFiles;
+}
+
+// Resolve the mode from the AGENT_MANAGER_SIZE_REFACTOR environment variable.
+// Returns 'off', 'dry-run', or 'on'. Defaults to 'dry-run' if not set or invalid.
+function resolveMode() {
+  const mode = process.env.AGENT_MANAGER_SIZE_REFACTOR;
+  if (mode === 'off' || mode === 'dry-run' || mode === 'on') {
+    return mode;
+  }
+  return 'dry-run';
+}
+
 // File refactor tasks. Never throws.
 async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew = 5 }) {
-  const result = { filed: [], skippedOpen: [], deferred: [], errors: [] };
+  const result = { filed: [], skipped: [], wouldFile: [], errors: [] };
 
   try {
+    const mode = resolveMode();
+    
+    // If mode is 'off', skip everything
+    if (mode === 'off') {
+      result.mode = false;
+      return result;
+    }
+    
+    result.mode = true;
+    
+    const state = readStateFile(pipelineDir);
+    const skipFiles = dedupeByStateFile(offenders, state);
+    
+    // Separate offenders into filtered (not in history) and skipped (in history)
+    const filteredOffenders = { files: {}, functions: {} };
+    const skippedOffenders = { files: {}, functions: {} };
+    
+    for (const [key, value] of Object.entries(offenders.files || {})) {
+      if (skipFiles.has(key)) {
+        skippedOffenders.files[key] = value;
+      } else {
+        filteredOffenders.files[key] = value;
+      }
+    }
+    for (const [key, value] of Object.entries(offenders.functions || {})) {
+      const file = key.split('::')[0];
+      if (skipFiles.has(file)) {
+        skippedOffenders.functions[key] = value;
+      } else {
+        if (!filteredOffenders.functions) filteredOffenders.functions = {};
+        filteredOffenders.functions[key] = value;
+      }
+    }
+    
+    // Add skipped offenders to result
+    for (const file of Object.keys(skippedOffenders.files)) {
+      result.skipped.push({ file, reason: 'state-file-dedup' });
+    }
+    for (const key of Object.keys(skippedOffenders.functions)) {
+      const file = key.split('::')[0];
+      result.skipped.push({ file, reason: 'state-file-dedup' });
+    }
+    
     const openTasks = readOpenTasks(pipelineDir);
-    const tasks = decide(offenders, openTasks);
-
+    const tasks = decide(filteredOffenders, openTasks);
+    
+    // Add all tasks to wouldFile
+    result.wouldFile = [...tasks];
+    
     let filedCount = 0;
     for (const task of tasks) {
       if (filedCount >= maxNew) {
-        result.deferred.push(task);
         continue;
       }
 
       if (dryRun) {
-        result.filed.push(task);
-        filedCount++;
         continue;
       }
 
@@ -186,8 +270,31 @@ async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew
         result.errors.push({ file: task.file, error: e.message });
       }
     }
+    
+    // Write state file if not in dry-run mode
+    if (!dryRun) {
+      const newHistory = [...state.history];
+      for (const task of result.filed) {
+        newHistory.push({
+          file: task.file,
+          marker: 'size-refactor',
+          timestamp: new Date().toISOString(),
+        });
+      }
+      for (const skip of result.skipped) {
+        newHistory.push({
+          file: skip.file,
+          marker: 'size-refactor',
+          timestamp: new Date().toISOString(),
+        });
+      }
+      
+      const statePath = path.join(pipelineDir, 'size-refactor-filer-state.json');
+      fs.writeFileSync(statePath, JSON.stringify({ history: newHistory }, null, 2));
+    }
   } catch (e) {
     result.errors.push({ error: e.message });
+    result.mode = true;
   }
 
   return result;
@@ -254,4 +361,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { decide, fileRefactorTasks, buildRawText, OPEN_STATES };
+module.exports = { decide, fileRefactorTasks, buildRawText, OPEN_STATES, readStateFile, dedupeByStateFile, resolveMode };
