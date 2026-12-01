@@ -503,3 +503,101 @@ def api_instance_assign_task(instance_id):
         preempted = result["killed"]
 
     return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+
+
+@instances_bp.route("/api/instances/<instance_id>/tasks/<task_id>/pin-lane", methods=["POST"])
+def api_instance_pin_lane(instance_id, task_id):
+    """Pin a specific task to a specific worker lane (2026-11-18, Workers tab: lane-level
+    pin that survives the current session and is surfaced in the card footer as
+    '📌 on for one task: <task-id>' with a Cancel button). Distinct from assign-task
+    (above): that one-shot override preempts the current worker and writes
+    task.pinnedWorker; this one marks the lane itself as 'working one pinned task' so
+    the card can show the persistent pin even when the worker is idle, and the pin is
+    cleared only by the matching unpin-lane route, not when the task gets claimed.
+
+    Each lane can have at most one pinned task at a time: if the lane already has a
+    pin (lane.pinnedTaskId is set in the heartbeat file), refuse with 409 and a reason
+    so the operator sees why the action was rejected.
+
+    Body: {lane_id} -- the lane to pin to; must match instance_id in the URL (the
+    route is scoped to one instance, so the body just confirms which lane is targeted).
+    The lane_id is validated against the URL parameter; a mismatch returns 400."""
+    from app import instances_dir, read_json_safe
+    body = request.get_json(silent=True) or {}
+    lane_id = body.get("lane_id")
+    if not lane_id:
+        abort(400, description="body must include lane_id")
+    if lane_id != instance_id:
+        abort(400, description=f"lane_id '{lane_id}' does not match instance_id '{instance_id}'")
+
+    inst_dir = instances_dir()
+    if not inst_dir:
+        abort(404, description="instances directory not available")
+
+    hb_path = inst_dir / f"{instance_id}.json"
+    if not hb_path.is_file():
+        abort(404, description=f"no heartbeat file for instance '{instance_id}'")
+
+    try:
+        hb_data = json.loads(hb_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        abort(500, description="could not read the heartbeat file")
+
+    # Check if the lane already has a pinned task
+    if hb_data.get("pinnedTaskId"):
+        abort(409, description=f"lane '{instance_id}' already has a pinned task: {hb_data['pinnedTaskId']}")
+
+    # Pin the task to this lane
+    hb_data["pinnedTaskId"] = task_id
+    hb_data.setdefault("history", []).append({
+        "stage": "lane-pinned",
+        "at": datetime.now(timezone.utc).isoformat(),
+        "detail": f"task {task_id} pinned to lane {instance_id}",
+    })
+    hb_path.write_text(json.dumps(hb_data, indent=2), encoding="utf-8")
+
+    return jsonify({
+        "success": True,
+        "instanceId": instance_id,
+        "pinnedTaskId": task_id,
+        "laneId": lane_id,
+    })
+
+
+@instances_bp.route("/api/instances/<instance_id>/tasks/<task_id>/unpin-lane", methods=["DELETE"])
+def api_instance_unpin_lane(instance_id, task_id):
+    """Clear the pinned task for a worker lane (2026-11-18, Workers tab: the Cancel
+    button next to the '📌 on for one task' footer). Removes lane.pinnedTaskId from
+    the heartbeat file so the lane returns to normal claim behavior.
+
+    Returns 200 on success (even if the lane had no pin -- idempotent), with the
+    updated lane state."""
+    from app import instances_dir, read_json_safe
+    inst_dir = instances_dir()
+    if not inst_dir:
+        abort(404, description="instances directory not available")
+
+    hb_path = inst_dir / f"{instance_id}.json"
+    if not hb_path.is_file():
+        abort(404, description=f"no heartbeat file for instance '{instance_id}'")
+
+    try:
+        hb_data = json.loads(hb_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        abort(500, description="could not read the heartbeat file")
+
+    was_pinned = hb_data.get("pinnedTaskId")
+    hb_data["pinnedTaskId"] = None
+    hb_data.setdefault("history", []).append({
+        "stage": "lane-unpinned",
+        "at": datetime.now(timezone.utc).isoformat(),
+        "detail": f"task {task_id} unpinned from lane {instance_id}",
+    })
+    hb_path.write_text(json.dumps(hb_data, indent=2), encoding="utf-8")
+
+    return jsonify({
+        "success": True,
+        "instanceId": instance_id,
+        "previouslyPinnedTaskId": was_pinned,
+        "pinnedTaskId": None,
+    })
