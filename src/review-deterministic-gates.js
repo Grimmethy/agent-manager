@@ -18,6 +18,7 @@ const {
   verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces,
 } = require('./review-gate-helpers.js');
 const { classifyImplementationResponse } = require('./implementation-response-classifier.js');
+const { detect429, retryWithBackoff } = require('./rate-limit-handler.js');
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
 function ungroundedValueGate(ctx) {
@@ -429,10 +430,56 @@ function runDeterministicGates(base) {
   if (early1) return { early: early1 };
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
-  const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
+  // Classify the implementation response to inform downstream processing
+  const responseClassification = classifyImplementationResponse(trimmedImplResponse);
+  const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty, responseClassification };
   const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate], ctx2);
   if (early2) return { early: early2 };
-  return { trimmedImplResponse };
+  return { trimmedImplResponse, responseClassification };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
+/**
+ * Wrap an async operation with 429 rate-limit retry logic.
+ * When a 429 is detected, sets task state to 'waiting' and retries with exponential backoff.
+ *
+ * @param {object} options
+ * @param {object} options.task - The task object (mutated on 429 to set status to 'waiting')
+ * @param {Function} options.fn - Async function to execute
+ * @param {string} options.stateKey - State key for backoff persistence (default: task.id)
+ * @param {number} [options.maxAttempts] - Override max attempts (default: from retryWithBackoff)
+ * @param {number} [options.baseMs] - Override base delay (default: from retryWithBackoff)
+ * @param {number} [options.capMs] - Override cap delay (default: from retryWithBackoff)
+ * @returns {Promise<*>}
+ */
+async function wrapWithRateLimitRetry(options) {
+  const { task, fn, stateKey, maxAttempts, baseMs, capMs } = options;
+  
+  if (typeof fn !== 'function') {
+    throw new TypeError('wrapWithRateLimitRetry: options.fn is required and must be a function');
+  }
+  
+  const key = stateKey || task.id || 'default';
+  
+  return retryWithBackoff({
+    fn: async (retryCtx) => {
+      const result = await fn(retryCtx);
+      return result;
+    },
+    maxAttempts,
+    baseMs,
+    capMs,
+    stateKey: key,
+    onRetry: (err, attempt, delayMs) => {
+      // When a 429 is detected, set task state to 'waiting' (not 'blocked')
+      // to indicate the task should be retried later, not permanently blocked
+      if (detect429(err) || detect429(err.response)) {
+        task.status = 'waiting';
+        task.reviewProvider = 'rate-limit-retry';
+        appendHistoryEvent(task, 'rate-limit-detected', 
+          `429 detected on attempt ${attempt}, retrying in ${delayMs}ms`);
+      }
+    },
+  });
+}
+
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate, runDeterministicGates, wrapWithRateLimitRetry };
