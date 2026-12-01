@@ -1568,3 +1568,36 @@ test('cloud pass cap: not applied when no local lane exists, when the task is pi
   finally { if (prev === undefined) delete process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES; else process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = prev; }
   assert.deepEqual(capAudit(instancesDir), []);
 });
+
+// --- critical state: claimed before premium and before feature rank (owner 2026-12-01) ---
+test('critical: a critical task is offered first, ahead of premium; with nothing critical the order is unchanged', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-plain', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'c-critical', { source: 'adhoc', humanQueued: true });
+  const lanes = [{ id: 'worker-3090' }];
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const base = { lanes, graceMs: 0, instancesDir };
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: null }), ['a-premium.json', 'b-plain.json', 'c-critical.json']);
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: { type: 'task', id: 'c-critical' } }), ['c-critical.json', 'a-premium.json', 'b-plain.json']);
+  const audit = fs.readFileSync(path.join(instancesDir, 'critical-claim-audit.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(audit.length, 1);
+  assert.deepEqual([audit[0].taskId, audit[0].lane, audit[0].critical], ['c-critical', 'worker-3090', 'task c-critical']);
+});
+
+test('critical: a critical feature puts every task of that feature first, in their usual order among themselves; safety rules still apply', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-feature-old', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'c-feature-premium', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a', premiumPriority: true });
+  writeTask(pendingDir, 'd-other', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-b' });
+  writeTask(pendingDir, 'e-feature-capped', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a', draftAttempts: capAttempts(3) });
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const criticalState = { type: 'feature', id: 'feature-a' };
+  const local = pickClaimableTasks(pendingDir, 'worker-3090', { lanes: [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }], graceMs: 0, instancesDir, criticalState });
+  assert.deepEqual(local.slice(0, 3).sort(), ['b-feature-old.json', 'c-feature-premium.json', 'e-feature-capped.json']);
+  assert.equal(local[0], 'c-feature-premium.json', 'among the critical rows premium still goes first');
+  assert.deepEqual(local.slice(3), ['a-premium.json', 'd-other.json']);
+  const cloud = pickClaimableTasks(pendingDir, 'worker-cloud2', { lanes: [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }], graceMs: 0, instancesDir, criticalState });
+  assert.equal(cloud.includes('e-feature-capped.json'), false, 'critical does not override the cloud pass cap');
+});
