@@ -31,6 +31,7 @@ const { runPlanWithTools, ORIENT_TURN_LIMIT, REQUEST_TIMEOUT_MS } = require('./l
 const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
+const { recordIfThrows } = require('./partial-usage.js');
 const { runAgenticDraftInWorktree, priorRejectionBlock, formatSubTaskProposalsForReview } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
@@ -837,13 +838,17 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // A continuation's prior edits are normally APPLIED to this worktree (agentic-draft-common.js applyPartialDiff) and the requeue note says
     // so. When that failed, the note is wrong for this run: hand the model the diff as text and say the edits are NOT on disk.
     const runPrompt = partialDiffFallbackPrompt(prompt, task, info);
-    const result = await runPlan({
+    const usageSink = {};   // filled by the tool loop as it goes: see the catch below
+    // A loop that throws (timeout, connection error, a lane switched off) used to leave NO model_calls row, although the turns before the failure were
+    // paid for: recordIfThrows records those turns and lets the error go on exactly as before.
+    const result = await recordIfThrows(runPlan({
       prompt: runPrompt,
       maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       source: task.source,
       taskId: task.id,
       stage: 'agentic-write',
       allowWrite: true,
+      usageSink,
       primaryRoot: worktreeDir,
       // Registered plugin/project repos, READ-ONLY (2026-10-16): cross-repo verification tasks need real path:line evidence from them; writes stay in worktreeDir.
       readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -860,7 +865,10 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       // edited a few turns after the soft nudge gets one firmer push: edit now or conclude
       // needs-human-decision -- decompose is off the table for a leaf.
       leafMustEdit: leafDecomposeLocked(task),
-    });
+    }), usageSink, (partial) => modelStatsSafe(recordModelCall, {
+      taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+      startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+    }));
     modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
