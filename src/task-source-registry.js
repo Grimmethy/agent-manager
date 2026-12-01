@@ -40,13 +40,11 @@ function pipelineDirForHistory() {
  * Record one owner-mismatch suppression for a single source: a history event and a per-source counter.
  * taskId is not known at the gate (the source has not produced a task yet), so it is logged as null.
  *
- * Three outcomes:
+ * Two outcomes:
  * - recorded: the history event is written to the pipeline directory.
- * - skipped: pipelineDirForHistory() returned null (no pipelineDir, no AGENT_MANAGER_PIPELINE_DIR, no repoRoot),
- *   so there is nowhere to write; a warning is written to stderr.
- * - failed: the directory resolved but the write failed (logPipelineEvent returned false or threw); a warning is
- *   written to stderr.
- * In the last two cases the per-source counter still increments, and the error is never rethrown, so the gate
+ * - not recorded: either `pipelineDirForHistory()` could not resolve a directory (ConfigReadError) or the
+ *   write failed (logPipelineEvent returned false or threw); a warning is written to stderr.
+ * In both cases the per-source counter still increments, and the error is never rethrown, so the gate
  * still returns null for the caller.
  */
 function recordOwnerMismatch(sourceName, runningRoot, owners) {
@@ -59,17 +57,17 @@ function recordOwnerMismatch(sourceName, runningRoot, owners) {
   };
   try {
     const dir = pipelineDirForHistory();
-    if (!dir) {
-      process.stderr.write(`[owner-mismatch] source "${sourceName}": no pipeline directory resolved (pipelineDir, AGENT_MANAGER_PIPELINE_DIR and repoRoot all unset); owner-mismatch event NOT recorded\n`);
-      return;
-    }
     if (logPipelineEvent(dir, 'owner-mismatch', entry)) {
       ownerMismatchCounts[sourceName] = (ownerMismatchCounts[sourceName] || 0) + 1;
     } else {
       process.stderr.write(`[owner-mismatch] source "${sourceName}": failed to write owner-mismatch event to "${dir}"; event NOT recorded\n`);
     }
   } catch (err) {
-    process.stderr.write(`[owner-mismatch] source "${sourceName}": error recording owner-mismatch event (${err && err.message}); event NOT recorded\n`);
+    if (err instanceof ConfigReadError) {
+      process.stderr.write(`[owner-mismatch] source "${sourceName}": pipeline directory not configured (${err.message}); owner-mismatch event NOT recorded\n`);
+    } else {
+      process.stderr.write(`[owner-mismatch] source "${sourceName}": error recording owner-mismatch event (${err && err.message}); event NOT recorded\n`);
+    }
   }
 }
 
@@ -327,4 +325,4 @@ function getVariantsOf(parent) {
 
 seedBuiltinAliases();
 
-module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources };
+module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources, ownerMismatchCounts };
