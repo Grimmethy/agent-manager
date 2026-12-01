@@ -4509,3 +4509,22 @@ Replace the direct import from `./task-sources.js` with an import from `./task-s
 
 Benefits:
 Eliminates hardcoded scope values in the sweep by reading from the registry (the source of truth). Makes the sweep consistent with other registry-aware callers. Ensures the sweep's scope check stays in sync with the source's registered scope without manual updates. Validates that the registry is the single source of truth for source configuration.
+
+### AC-899 · `orient-pass.js` uses weaker grep-based grounding text while ignoring richer anchor extraction from the same community
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/orient-pass.js`, `src/task-anchor-files.js`
+
+**Problem:**  
+`orient-pass.js` calls `buildPlanGrounding(task)` to obtain a grounding object `g`, then reads `g.text` as the grounding text for the orient prompt. This grep-based text covers only what the task names at a surface level. Meanwhile, `task-anchor-files.js` in the same community provides `anchorFilesPromptBlock(task)`, which extracts a much richer set of file references: `promptContext.prefetchedPaths` (computed earlier by the pipeline's anchor-match pass), literal repo-relative paths in the task text, backtick-quoted filenames, ADR number references, and grep-hit line numbers. The orient pass never uses this richer source, so the orient agent receives weaker grounding and must burn turns re-discovering what the anchor pass already extracted.
+
+**Solution:**  
+In `orient-pass.js`, add an import for `anchorFilesPromptBlock` from `./task-anchor-files.js`. Keep the existing `buildPlanGrounding` import and the `g = buildPlanGrounding(task)` call unchanged — `g` continues to feed `groundingCovers(task, g)` as the skip gate, since `groundingCovers` inspects the structure of `g` (not its text). For the grounding text itself, compute `const groundingText = anchorFilesPromptBlock(task) || g.text;` — use the richer anchor block when it returns a non-empty string, falling back to `g.text` only when the anchor pass produced nothing. This is a drop-in substitution into the existing `groundingText` variable that `buildOrientPrompt` already accepts.
+
+**Benefits:**
+- The orient agent receives the pipeline's own anchor-match output (`prefetchedPaths`) plus backtick/ADR/literal-path extraction instead of raw grep, reducing the turns needed to "confirm and fill the gaps."
+- Eliminates duplicated "what files does the task touch?" logic across `plan-grounding.js` and `task-anchor-files.js` for the orient tier; the richer source wins without removing the simpler one.
+- No contract change: `buildOrientPrompt` still receives a `groundingText` string, and `groundingCovers(task, g)` still gates the skip decision using the unchanged `g` structure.
+
+NOTE: No flags were applied because the independent critique verified all claims against the actual file contents and found no issues with the proposed change.
