@@ -86,7 +86,40 @@ function isAlreadyTagged(e) {
  *   session header, 273 real requests netted 0.27% total savings and 198/273 fell back to
  *   "original".
  */
+// A CLOUD lane that was switched off makes no further cloud call, even for the task it has in hand (owner 2026-12-01: the Haiku lane was switched off
+// because tokens were running out, and it made 3 more gateway calls in the next 45 seconds; the spend stopped only when the gateway was stopped by hand).
+// Every model call of a lane process goes through postJson / postJsonStream below, so the check sits here, before the request is written.
+//   - Only for a process that IS a lane (AGENT_MANAGER_INSTANCE_ID) calling a cloud lane's gateway (lanes.js isCloudEndpoint). A local lane, the dashboard,
+//     the chat plugin and every call to a local model are untouched: a local lane still finishes the task in hand.
+//   - Only the lane's own switch (worker-switch.js isSwitchedOff), not a node or global pause.
+//   - The call fails with the same code as an unreachable gateway (OLLAMA_CONNECTION_ERROR, plus laneSwitchedOff: true), so the task takes the path that
+//     already exists for that: the pass ends as an infrastructure error and the task is retried cleanly by a lane that is on.
+//   - Kill switch AGENT_MANAGER_CLOUD_OFF_STOPS_CALLS=false. Any failure of the check itself means "not off": it must never break a call.
+// Returns the error to reject with, or null.
+const guardDeps = {
+  isCloudEndpoint: (origin, env) => require('./lanes.js').isCloudEndpoint(origin, env),
+  isSwitchedOff: (id, env) => require('./worker-switch.js').isSwitchedOff(id, env),
+};
+const cloudOriginCache = new Map();
+function cloudLaneOffError(urlString, env = process.env, deps = guardDeps) {
+  try {
+    const id = env.AGENT_MANAGER_INSTANCE_ID;
+    if (!id || String(env.AGENT_MANAGER_CLOUD_OFF_STOPS_CALLS || '').trim().toLowerCase() === 'false') return null;
+    const u = new URL(urlString);
+    const origin = `${u.protocol}//${u.host}`;
+    const cacheable = env === process.env && deps === guardDeps;        // the lane registry does not change under a running lane process
+    let cloud = cacheable ? cloudOriginCache.get(origin) : undefined;
+    if (cloud === undefined) { cloud = !!deps.isCloudEndpoint(origin, env); if (cacheable) cloudOriginCache.set(origin, cloud); }
+    if (!cloud || !deps.isSwitchedOff(id, env)) return null;
+    return taggedError(`cloud lane ${id} is switched off: no cloud call was made`, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { laneSwitchedOff: true });
+  } catch (_) {
+    return null;
+  }
+}
+
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
+  const off = cloudLaneOffError(urlString);
+  if (off) return Promise.reject(off);
   const url = new URL(urlString);
   const payload = JSON.stringify(bodyObj);
   return new Promise((resolve, reject) => {
@@ -161,6 +194,8 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
  * left for the caller to notice via onLine, same as any other line.
  */
 function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
+  const off = cloudLaneOffError(urlString);
+  if (off) return Promise.reject(off);
   const url = new URL(urlString);
   const payload = JSON.stringify(Object.assign({}, bodyObj, { stream: true }));
   return new Promise((resolve, reject) => {
@@ -211,4 +246,4 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
   });
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError };
+module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps };

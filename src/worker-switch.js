@@ -161,11 +161,18 @@ function expireIfDue(id, env = process.env, now = Date.now()) {
   }
 }
 
-function isDisabled(id, env = process.env, now = Date.now()) {
+// The lane's OWN switch only: its Workers-tab marker, or an 'on until' time that has passed. A node or global pause is not counted here (isDisabled adds
+// those): a pause lets running tasks finish, while a cloud lane that was switched off must stop spending at once (src/ollama-http.js cloudLaneOffError).
+function isSwitchedOff(id, env = process.env, now = Date.now()) {
   if (!isValidWorkerId(id)) return false;
   if (fs.existsSync(path.join(switchDir(env), id))) return true;
   const limit = readEnabledUntil(id, env);                       // a time that has passed is off even before a tick turned it into the marker
-  if (limit && Date.parse(limit.until) <= toMs(now)) return true;
+  return !!(limit && Date.parse(limit.until) <= toMs(now));
+}
+
+function isDisabled(id, env = process.env, now = Date.now()) {
+  if (!isValidWorkerId(id)) return false;
+  if (isSwitchedOff(id, env, now)) return true;
   return readPause('node', env, now) !== null || readPause('global', env, now) !== null;
 }
 
@@ -201,7 +208,7 @@ function pauseStatus(env = process.env, now = Date.now()) {
   return { node: readPause('node', env, now), global: readPause('global', env, now), workers: listDisabled(env) };
 }
 
-module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, readPause, setPause, clearPause, pauseStatus };
+module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isSwitchedOff, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, readPause, setPause, clearPause, pauseStatus };
 
 function flagValue(args, name) {
   const i = args.indexOf(name);
