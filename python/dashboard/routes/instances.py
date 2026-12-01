@@ -196,6 +196,75 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+@instances_bp.route("/api/pin-task", methods=["POST"])
+def api_pin_task():
+    """Pin a task to a specific worker lane (src/pinned-lane.js).
+
+    Body: {"taskId": "<task-id>", "laneId": "<lane-id>"}.
+    Returns 200 with the pin status on success, 400 if the lane is already
+    active (pinned-lane.js throws "lane <id> is already active" when the
+    disabled-workers marker is absent), and 500 on any other failure.
+    """
+    from app import queue_dir
+    body = request.get_json(silent=True) or {}
+    task_id = body.get("taskId")
+    lane_id = body.get("laneId")
+    if not task_id or not lane_id:
+        abort(400, description="body must include taskId and laneId")
+    if not isinstance(task_id, str) or not isinstance(lane_id, str):
+        abort(400, description="taskId and laneId must be strings")
+    # Call pinTaskToLane via Node.js subprocess. pinned-lane.js's pinTaskToLane
+    # returns a promise that resolves to {laneId, taskId, success: true} when the
+    # pinned task completes; it rejects (throws) when the lane is already active
+    # ("lane <id> is already active") or the task/lane is unknown. We capture
+    # stdout (the resolved JSON from the wrapper) and stderr (any thrown error)
+    # and translate them into the proper HTTP status codes.
+    repo_root = os.environ.get("AGENT_MANAGER_REPO_ROOT") or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    script = (
+        "const { pinTaskToLane } = require('./src/pinned-lane.js');"
+        " pinTaskToLane(process.argv[1], process.argv[2])"
+        "   .then(r => process.stdout.write(JSON.stringify({status:'ok', pin: r})))"
+        "   .catch(e => { process.stderr.write(JSON.stringify({status:'error', message: e.message})); process.exit(1); });"
+    )
+    try:
+        result = subprocess.run(
+            ["node", "-e", script, task_id, lane_id],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=repo_root,
+            env={**os.environ, "AGENT_MANAGER_REPO_ROOT": repo_root},
+        )
+    except subprocess.TimeoutExpired:
+        return jsonify({"status": "error", "message": "pinTaskToLane timed out"}), 500
+    except OSError as e:
+        return jsonify({"status": "error", "message": f"failed to invoke node: {e}"}), 500
+    if result.returncode != 0:
+        # Translate pinned-lane.js's "lane is already active" error to HTTP 400.
+        error_body = {}
+        if result.stderr:
+            try:
+                error_body = json.loads(result.stderr)
+            except (json.JSONDecodeError, ValueError):
+                error_body = {"message": result.stderr.strip()}
+        message = error_body.get("message", result.stderr.strip()) or "pin-task failed"
+        if "already active" in message.lower():
+            return jsonify({"status": "error", "message": message}), 400
+        return jsonify({"status": "error", "message": message}), 500
+    try:
+        response = json.loads(result.stdout)
+    except (json.JSONDecodeError, ValueError):
+        return jsonify({"status": "error", "message": "invalid response from pinTaskToLane"}), 500
+    if response.get("status") == "error":
+        message = response.get("message", "pin-task failed")
+        if "already active" in message.lower():
+            return jsonify({"status": "error", "message": message}), 400
+        return jsonify({"status": "error", "message": message}), 500
+    return jsonify({"status": "ok", "pin": response.get("pin", {})}), 200
+
+
 @instances_bp.route("/api/instances/<instance_id>/recent-tasks")
 def api_instance_recent_tasks(instance_id):
     """Last 10 tasks a given instance actually completed (2026-08-23, Workers tab:
