@@ -50,6 +50,7 @@ const { fetchForQueries: archImportFetch } = require('./arch-import-fetch.js');
 const { resolveAccessibleRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('./task-history.js');
+const { checkTask: checkAlreadyExists } = require('./already-exists-check.js'); // a piece that only creates files already on the base is not drafted (dry-run by default)
 const { detectSerialIntent } = require('./serial-intent.js');
 const {
   beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordTier, finalizeDraftAttempt,
@@ -1904,6 +1905,14 @@ function selectDraftStrategy(task, injectedFns = {}) {
 }
 
 async function draftTask(task, deps = {}) {
+  // Already on the base? (src/already-exists-check.js; AGENT_MANAGER_CLOSE_EXISTING = off | dry-run | on, default dry-run). Before any pass or model call.
+  let existingRepoRoot = null;
+  try { existingRepoRoot = getConfig().repoRoot; } catch (_) { /* no repo configured: the check simply does not run */ }
+  const existing = existingRepoRoot ? checkAlreadyExists(task, { repoRoot: existingRepoRoot, ...(deps.alreadyExists || {}) }) : null;
+  if (existing) {
+    appendHistoryEvent(task, 'already-exists', `${existing.mode === 'on' ? 'not drafted' : 'dry-run: would not draft'}: ${existing.reason}`);
+    if (existing.mode === 'on') return { succeeded: true, blocked: true, blockedReason: existing.reason, blockedStage: 'plan' };
+  }
   // Pre-dispatch gate: a deterministic 'archive' verdict ends the drafting here, before
   // beginDraftAttempt/resolveDraftContext ever touch the task-source registry. It is expressed as a model-free
   // FALSE POSITIVE draft (lib/gate-verdict.js) and concluded like any other draft, so the task goes to review and
