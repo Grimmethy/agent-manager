@@ -4449,3 +4449,47 @@ Benefits:
 The registry's high-traffic interface no longer pulls in config and pipeline-history dependencies. The owner guard can be unit-tested directly with `node:test`, without registering a source. The mismatch counters become readable or are removed. The documentation matches the code's real behavior. The declared ordering avoids conflicts with the in-flight `readRepoRoot` change.
 
 NOTE: I did not add the `readRepoRoot` candidate's id to `Depends-On:` because that candidate was not shown in this session, so I identified it by description instead of inventing an id. Replace it with the real id when ordering.
+
+### AC-892 · Enforce source scope inside the task-source registry
+Strength: Strong
+Files: src/task-source-registry.js, src/lib/source-scope.js, src/pipeline-health-audit-sweep.js
+
+Problem:
+`registerTaskSource` wraps `next()` for `gate` and `owners`, so every caller that goes through the registry entry gets those checks. `scope: 'core'` is only metadata. `source-scope.js` is consulted separately at generation, at claim, and in each sweep. `pipeline-health-audit-sweep.js` has to rebuild a fake entry, `sourceEligibleHere({ scope: 'core' })`, which restates in the sweep what the source declared at registration. Any new direct-call sweep of a core source must remember to copy this check. Forgetting it is the failure the `source-scope.js` header describes: a core audit running against the wrong project.
+
+Solution:
+Two options, with different reach:
+
+1. Add scope enforcement as a third wrapper layer in `registerTaskSource` and `updateTaskSource`, next to `gateNext` and the owner guard. This covers only callers that go through the registry entry's `next()`. `pipeline-health-audit-sweep.js` imports `nextPipelineHealthAuditTask` and `writeTask` directly from `./task-sources.js` and never calls `getRegisteredSource(...).next`, so it would keep its own check unless it is rewired to go through the registry. Claim-time enforcement (`next-claimable-task`) applies to tasks already in `pending/` that `next()` did not produce, so it also remains a separate enforcement point.
+2. Expose a lookup that sweeps call by source name, `sourceEligibleHere(getRegisteredSource(name))`, so sweeps no longer hardcode the scope and read the declared value instead. The registry does not need to import `source-scope.js` for this option. Sweeps and claim code still call the check explicitly.
+
+If option 1 is chosen, the registry gains a new import of `src/lib/source-scope.js`. Before doing so, confirm that `source-scope.js` and its dependencies (such as `accessible-roots.js`) do not import the registry back, which would create a cycle.
+
+Benefits:
+Option 1 enforces the declared scope uniformly for every caller of the registry's `next()`. Combined with rewiring the sweep through the registry, it removes the sweep's synthetic entry. Option 2 removes the synthetic entries and the duplicated scope literal with a smaller change, but still relies on each sweep calling the check. Neither option alone removes the claim-time check.
+
+### AC-893 · Reconcile the `recordOwnerMismatch` / `pipelineDirForHistory` contract and make the mismatch counter observable
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+The JSDoc on `recordOwnerMismatch` describes a "skipped" outcome when `pipelineDirForHistory()` returns null. That function only returns a string or throws `ConfigReadError`, so the `if (!dir)` branch is dead. The case it claims to handle, where nothing is configured, lands in the generic catch and is reported as an "error recording" failure. `ownerMismatchCounts` is incremented only after a successful write and has no accessor in `module.exports`. The per-source counter the comments promise cannot be read by anything. It also omits the skipped and failed cases, so it undercounts exactly when history logging is broken.
+
+Solution:
+Pick one contract. Either `pipelineDirForHistory` returns null for "nowhere to write", and the caller handles that explicitly as a skip, or the dead branch and the "skipped" documentation are removed and the not-configured case is handled deliberately in the catch. Then export a read accessor for the counts, or delete the counter. If it stays, decide explicitly whether failed and skipped writes count, for example by incrementing before the write or tracking separate outcomes.
+
+Benefits:
+The code, its documentation and its error reporting agree. A not-configured setup is no longer misreported as a write error. Owner-mismatch counts become something an operator or test can read, and they stay accurate when history logging fails.
+
+### AC-894 · Split alias resolution and owner-guard wiring out of the task-source registry
+Strength: Worth exploring
+Files: src/task-source-registry.js, src/source-owner-guard.js
+
+Problem:
+`task-source-registry.js` is a hub with about 50 links. It holds storage, gate wrapping, owner-guard wiring with history logging, variant-parent resolution, and task-to-source alias resolution. The alias resolution also keeps its own unresolved-drop telemetry store. These pieces change for different reasons. `resolveSourceName` carries a long comment about brain-dump domain quirks, and it mutates the `unresolvedDrops` store as a side effect of what looks like a lookup. Because the pieces share one module, a change to any of them risks the others, and the registry's interface is wider than its core job.
+
+Solution:
+Move alias and name resolution, including the unresolved-drop record, into its own module that reads the registry through `getRegisteredSource`. Move the owner-guard wrapper and `recordOwnerMismatch` to the `source-owner-guard.js` side. The registry keeps only storage and the composition of wrappers, and the high link degree is spread across smaller interfaces. Ideally the telemetry write is made an explicit, separately named step rather than a hidden side effect of lookup.
+
+Benefits:
+Each module has one reason to change, and the registry becomes small and easy to reason about. Domain-specific alias quirks and drop telemetry can evolve without touching storage or wrapper logic. Callers that only need a lookup stop depending on history-logging code.
