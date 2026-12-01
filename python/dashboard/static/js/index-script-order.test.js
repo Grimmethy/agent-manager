@@ -27,7 +27,7 @@ function scriptTags(text) {
   while ((m = re.exec(text))) {
     const src = /\bsrc="([^"]+)"/.exec(m[1]);
     if (src) {
-      const file = /(?:^|[\/'"])js\/([A-Za-z0-9_.-]+\.js)/.exec(src[1]);
+      const file = /(?:^|[\/'"])js\/([^"']+\.js)/.exec(src[1]);
       tags.push({ src: src[1], file: file ? file[1] : null });
     } else {
       tags.push({ inline: true, at: m.index });
