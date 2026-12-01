@@ -238,6 +238,10 @@ function renderTaskDetailModal(task) {
     + `<button type="button" class="secondary" id="task-send-to-chat">Send to Chat</button> `
     + `<button type="button" class="${premiumOn ? 'action' : 'secondary'}" id="task-premium-priority" title="${premiumOn ? 'Currently claimed ahead of everything else in the queue, every pass, until turned off or the task completes. Click to turn off.' : 'Always claim this task first, every pass, regardless of source or age -- stays on until you turn it off or the task completes.'}">${premiumOn ? '★ Premium Priority (on)' : '☆ Set Premium Priority'}</button>`
     + (premiumProvenanceText(task, Date.now()) ? ` <span class="muted" id="task-premium-provenance">${escapeHtml(premiumProvenanceText(task, Date.now()))}</span>` : '')
+    // Critical (critical-control.js): ONE task or feature at a time, above premium. Drawn disabled until GET /api/critical answers (wired below).
+    + ` <button type="button" class="secondary" id="task-critical" disabled title="Reading the critical slot...">⚐ Critical</button>`
+    + ` <span class="muted" id="task-critical-note"></span>`
+    + `<div id="task-critical-error" class="muted" role="alert" style="display:none;color:#b3402e;margin-top:4px"></div>`
     + `</div>`;
   // Retire hub (HUB0441 3/3): only a coordinating hub gets the button. The panel stays hidden until clicked; the client sends the whole
   // sub-task list unfiltered and the server (routes/task.py api_hub_retire) decides which children are safe to archive.
@@ -496,7 +500,52 @@ function renderTaskDetailModal(task) {
       }
     };
   }
+  wireTaskCriticalControl(task);
   armTaskDetailAutoRefresh(task);
+}
+
+// The Critical button of the task modal. Reads the slot once when the modal is drawn, then: Set posts this task, Clear empties the slot. A refusal
+// (another task or feature is critical: HTTP 409) is shown as text under the buttons, where the person clicked, and nothing else changes.
+async function wireTaskCriticalControl(task) {
+  const btn = document.getElementById('task-critical');
+  if (!btn || !task || !task.id) return;
+  const note = document.getElementById('task-critical-note');
+  const errorBox = document.getElementById('task-critical-error');
+  const showError = (text) => { if (errorBox) { errorBox.textContent = text || ''; errorBox.style.display = text ? '' : 'none'; } };
+  const draw = (critical) => {
+    const state = criticalControlState(task, critical);
+    btn.textContent = state.label;
+    btn.title = state.title;
+    btn.className = state.on ? 'action' : 'secondary';
+    btn.dataset.criticalMode = state.mode;
+    btn.disabled = false;
+    if (note) note.textContent = criticalNoteText(task, critical);
+    btn.onclick = async () => {
+      btn.disabled = true;
+      showError('');
+      try {
+        const res = state.action === 'clear'
+          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+          : await fetch('/api/critical', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'task', id: task.id, by: 'operator-ui' }) });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409) { showError(data.error || 'Refused: another task or feature is critical.'); draw(data.current || critical); return; }
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(state.action === 'clear' ? 'Critical cleared' : 'Critical set: every lane that is on takes this task first', 'info');
+        draw(state.action === 'clear' ? null : (data.state || null));
+      } catch (e) {
+        showError('Could not change the critical state: ' + e.message);
+        btn.disabled = false;
+      }
+    };
+  };
+  try {
+    const res = await fetch('/api/critical');
+    const data = await res.json();
+    if (!res.ok || data.ok !== true) throw new Error(data.error || `HTTP ${res.status}`);
+    if (document.getElementById('task-critical') === btn) draw(data.critical || null);   // the modal may have been redrawn meanwhile
+  } catch (e) {
+    btn.title = 'The critical slot could not be read: ' + e.message;
+  }
 }
 
 function stopTaskDetailAutoRefresh() {
