@@ -907,3 +907,76 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
 });
+
+// 2026-10-31 (HUB1025 2/3): tests for the approved-diff hash verification wired into
+// applyAdhocDiff. Three cases: tampered rawDiff throws before git apply runs, legacy
+// task (no approvedDiffSha256) applies with a warning, and a matching hash returns
+// fileHashes in the result.
+
+test('applyAdhocDiff throws on tampered rawDiff before any git apply runs', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  // Compute the correct hash for the real diff, then tamper the diff itself.
+  const { sha256Text } = require('./approved-diff-hash.js');
+  const correctHash = sha256Text(rawDiff);
+  const tamperedDiff = rawDiff.replace('v2', 'v2-tampered');
+  assert.notEqual(tamperedDiff, rawDiff, 'test setup: tampered diff must differ from original');
+  const task = {
+    id: 'apply-test-tampered',
+    rawDiff: tamperedDiff,
+    approvedDiffSha256: correctHash,
+    adhocResolution: 'implemented',
+  };
+
+  assert.throws(
+    () => applyAdhocDiff({ task, repoRoot: repoDir }),
+    /Hash verification failed before apply.*approved diff hash mismatch/,
+    'must throw with a message naming the verification failure',
+  );
+  // The repo must be untouched -- no git apply ran.
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v1\n');
+});
+
+test('applyAdhocDiff applies a legacy task (no approvedDiffSha256) with a warning', (t) => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  // Legacy task: no approvedDiffSha256 field at all.
+  const task = {
+    id: 'apply-test-legacy',
+    rawDiff,
+    adhocResolution: 'implemented',
+  };
+
+  // Capture console.warn to verify the legacy warning fires.
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  try {
+    const result = applyAdhocDiff({ task, repoRoot: repoDir });
+    assert.deepEqual(result.files, ['tracked.txt']);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'tracked.txt'), 'utf8'), 'v2\n');
+    assert.ok(warnings.some((w) => /predates approvedDiffSha256 stamp/.test(w)), `expected legacy warning, got: ${warnings.join('; ')}`);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test('applyAdhocDiff returns fileHashes when the hash matches', () => {
+  const repoDir = makeRepo();
+  const rawDiff = makeRealDiff(repoDir, (dir) => fs.writeFileSync(path.join(dir, 'tracked.txt'), 'v2\n'));
+  const { sha256Text } = require('./approved-diff-hash.js');
+  const correctHash = sha256Text(rawDiff);
+  const task = {
+    id: 'apply-test-matching-hash',
+    rawDiff,
+    approvedDiffSha256: correctHash,
+    adhocResolution: 'implemented',
+  };
+
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.deepEqual(result.files, ['tracked.txt']);
+  assert.ok('fileHashes' in result, 'result must include fileHashes when apply succeeds');
+  assert.equal(typeof result.fileHashes, 'object', 'fileHashes must be an object');
+  assert.ok('tracked.txt' in result.fileHashes, 'fileHashes must include the applied file');
+  assert.equal(result.fileHashes['tracked.txt'], sha256Text('v2\n'), 'hash must match the applied file content');
+});

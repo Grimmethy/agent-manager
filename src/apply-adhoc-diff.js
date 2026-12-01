@@ -28,6 +28,7 @@ const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
+const { verifyApprovedDiffHash, computeFileHashes } = require('./approved-diff-hash.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -437,6 +438,19 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
     return artifact;
   }
 
+  // 2026-10-31 (HUB1025 2/3): verify the raw diff matches the approved hash before
+  // writing the temp patch. Legacy tasks (no approvedDiffSha256) get a warning and
+  // proceed; mismatched hashes throw to prevent applying a tampered diff.
+  let hashResult;
+  try {
+    hashResult = verifyApprovedDiffHash(task);
+  } catch (err) {
+    throw new Error(`Hash verification failed before apply: ${err.message}`);
+  }
+  if (hashResult.legacy) {
+    console.warn(`[applyAdhocDiff] task ${task.id} predates approvedDiffSha256 stamp; applying without hash verification`);
+  }
+
   const patchPath = path.join(os.tmpdir(), `adhoc-apply-${task.id}-${process.pid}.patch`);
   fs.writeFileSync(patchPath, rawDiff.endsWith('\n') ? rawDiff : `${rawDiff}\n`);
   try {
@@ -528,7 +542,12 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
       }
     }
 
-    return { files };
+    // 2026-10-31 (HUB1025 2/3): compute per-file hashes for the applied state.
+    // computeFileHashes skips files that no longer exist or escape repoRoot, so it's
+    // safe to call even if some files in `files` were deleted by the diff.
+    const fileHashes = computeFileHashes(repoRoot, files);
+
+    return { files, fileHashes };
   } catch (e) {
     if (/^acceptance command failed/.test(e.message || '')) throw e;
     const restoreNote = Array.isArray(e.unrestored) && e.unrestored.length ? `\n[restore incomplete -- left in place: ${e.unrestored.map((u) => `${u.file} (${u.error})`).join('; ')}]` : '';
