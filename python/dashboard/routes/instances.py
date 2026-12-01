@@ -196,6 +196,58 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+def _run_pinned_lane_cli(args):
+    """Run src/pinned-lane-cli.js (the one place that switches a cloud lane on for a pin and off again) and return (http status, parsed json).
+    The CLI prints exactly one JSON line; exit 1 with {"error": ...} means it refused (nothing was changed). Pin and unpin are rare operator
+    actions, so one node start per call is fine here (the dashboard's polling routes never call it)."""
+    from app import get_pipeline_dir
+    pipeline_dir = get_pipeline_dir()
+    if not pipeline_dir:
+        return 404, {"error": "no active pipeline"}
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_PIPELINE_DIR": str(pipeline_dir)}
+    try:
+        res = subprocess.run(["node", os.path.join(repo_root, "src", "pinned-lane-cli.js"), *args], capture_output=True, text=True, cwd=repo_root, env=env)
+    except OSError as e:
+        return 500, {"error": f"could not run node: {e}"}
+    try:
+        body = json.loads((res.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return 500, {"error": (res.stderr or res.stdout or "pinned-lane-cli printed nothing").strip()[:300]}
+    return (200 if res.returncode == 0 else 409), body
+
+
+@instances_bp.route("/api/pin-task", methods=["POST"])
+def api_pin_task():
+    """Pin a PENDING task to an otherwise-OFF cloud lane (src/pinned-lane.js): the lane's gateway and switch go on for that one task and off again
+    when the task has left the lane (the watchdog's settle, `pinned-lane-cli.js settle`). Body {"taskId", "laneId"}. 409 with {"error"} when refused
+    (lane already on, not a cloud lane, task not pending, second pin on the lane, no gateway unit): nothing was changed."""
+    body = request.get_json(silent=True) or {}
+    task_id, lane_id = body.get("taskId"), body.get("laneId")
+    if not isinstance(task_id, str) or not isinstance(lane_id, str) or not task_id or not lane_id:
+        abort(400, description="body must include taskId and laneId as strings")
+    status, out = _run_pinned_lane_cli(["pin", task_id, lane_id])
+    return jsonify(out), status
+
+
+@instances_bp.route("/api/unpin-task", methods=["POST"])
+def api_unpin_task():
+    """Take a cloud-lane pin back: clears the stamp while the task still waits and switches the lane off at once. Body {"laneId"}."""
+    body = request.get_json(silent=True) or {}
+    lane_id = body.get("laneId")
+    if not isinstance(lane_id, str) or not lane_id:
+        abort(400, description="body must include laneId as a string")
+    status, out = _run_pinned_lane_cli(["unpin", lane_id])
+    return jsonify(out), status
+
+
+@instances_bp.route("/api/pinned-lanes")
+def api_pinned_lanes():
+    """The pin records and where each pinned task is now (waiting / working / left)."""
+    status, out = _run_pinned_lane_cli(["status"])
+    return jsonify(out), status
+
+
 @instances_bp.route("/api/instances/<instance_id>/recent-tasks")
 def api_instance_recent_tasks(instance_id):
     """Last 10 tasks a given instance actually completed (2026-08-23, Workers tab:

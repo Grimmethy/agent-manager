@@ -287,6 +287,11 @@ while :; do
     else redo_supersede_result="$(node "${PACKAGE_SRC_DIR}/redo-supersede-sweep.js" 2>>"${HOME_LOGS}/redo-supersede-sweep.log")"; fi
     printf '[watchdog] redo-supersede-sweep: %s\n' "$redo_supersede_result" >&2
 
+    # Pinned cloud lanes (2026-12-01): a lane pinned to one task (POST /api/pin-task) is on only until that task has left it. This settles every pin whose task
+    # has left: the lane's switch goes off, then its gateway stops. With no pin record it is one directory listing; it never waits on a model.
+    pinned_lane_settle_result="$(node "${PACKAGE_SRC_DIR}/pinned-lane-cli.js" settle 2>>"${HOME_LOGS}/pinned-lane-settle.log")"
+    printf '[watchdog] pinned-lane-settle: %s\n' "$pinned_lane_settle_result" >&2
+
     # Brain-dump reconcile (HUB0226): closes a brain-dump entry when a task that names it has merged or been superseded. Why a poll and not an event: tasks reach
     # done/ from the dashboard merge route (python), apply-task (node) and sweeps, so there is no single writer to announce; the one signal all of them leave is the
     # mtime of queue/done (plus the brain dump file's own mtime). Idle cost: two stat calls and this node start; reconcile only runs when one moved, and a 6 hour
