@@ -43,6 +43,7 @@ const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
 const { runOrientPass } = require('./orient-pass.js');
+const { decideOrientReuse } = require('./orient-reuse.js'); // a retry reuses orient notes that still hold
 const { runPlanCritique } = require('./plan-critique.js');
 const { runSearches } = require('./project-search-fetch.js');
 const { fetchForQueries: archImportFetch } = require('./arch-import-fetch.js');
@@ -1023,7 +1024,7 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
 
 async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
-  runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn,
+  runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
   if (reusePriorPlanForContinuation(task, attempt)) return { blocked: false };
   if (skipPlanForDeterministicChecklist(task, attempt)) return { blocked: false };
@@ -1094,14 +1095,28 @@ async function runPlanPass(task, {
   let orientResult = null;
   if (substanceGated && grounding && process.env.AGENT_MANAGER_ADHOC_ORIENT !== 'false') {
     try {
-      const orient = await runOrientPassFn(task, { grounding, maybeLocked });
-      orientResult = orient;
-      recordOrient(attempt, { turnsUsed: orient.turnsUsed, skipped: orient.skipped });
-      appendHistoryEvent(task, 'orient-done', orient.skipped ? 'skipped (grep-covered)' : `${orient.turnsUsed} turn(s)`);
-      if (!orient.skipped && orient.notes) {
-        task._planGrounding = orient.notes;   // richer than the deterministic text
-        task.orientNotes = orient.notes;      // persisted -- fed to the write-agentic pass, visible for debugging
+      // Orient notes of an earlier attempt are reused when neither the task text nor a file they cite changed on the base (src/orient-reuse.js): a retry
+      // does not read the same code again. The check never throws; anything it cannot establish means orient again.
+      const reuse = orientReuseFn(task, { repoRoot: getConfig().repoRoot });
+      if (reuse && reuse.reuse) {
+        orientResult = { skipped: false, notes: task.orientNotes, turnsUsed: 0, reused: true };
+        task._planGrounding = task.orientNotes;
         task.oriented = true;
+        recordOrient(attempt, { turnsUsed: 0, skipped: false });
+        appendHistoryEvent(task, 'orient-done', reuse.why);
+      } else {
+        const orient = await runOrientPassFn(task, { grounding, maybeLocked });
+        orientResult = orient;
+        recordOrient(attempt, { turnsUsed: orient.turnsUsed, skipped: orient.skipped });
+        appendHistoryEvent(task, 'orient-done', orient.skipped ? 'skipped (grep-covered)' : `${orient.turnsUsed} turn(s)`);
+        if (!orient.skipped && orient.notes) {
+          task._planGrounding = orient.notes;   // richer than the deterministic text
+          task.orientNotes = orient.notes;      // persisted -- fed to the write-agentic pass, visible for debugging
+          task.oriented = true;
+          // What the notes were written against, so a later attempt can tell whether they still hold (null when the repo is not a git checkout: then never reused).
+          task.orientBaseSha = reuse && reuse.baseSha ? reuse.baseSha : null;
+          task.orientTextHash = reuse && reuse.textHash ? reuse.textHash : null;
+        }
       }
     } catch (e) {
       if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (it resumes later) -- never degrade to 'skipped'
@@ -1968,7 +1983,7 @@ async function runDraftPasses(task, attempt, {
   localCall = null, projectSearchFetch = runSearches, recordModelCall = defaultRecordModelCall,
   draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
   draftResearchImplementFn = draftResearchImplement, withLockFn = defaultWithLock,
-  isClaudePausedFn = isClaudePaused, runOrientPassFn = runOrientPass, runPlanCritiqueFn = runPlanCritique,
+  isClaudePausedFn = isClaudePaused, runOrientPassFn = runOrientPass, orientReuseFn, runPlanCritiqueFn = runPlanCritique,
 } = {}) {
   const { resolvedLocalCall, profileSupportsThink, resolvedCallIsLocal, maybeLocked, maybeLockedOn } =
     resolveDraftContext(task, { localCall, withLockFn });
@@ -2093,7 +2108,7 @@ async function runDraftPasses(task, attempt, {
       }
 
       const planOutcome = await runPlanPass(task, {
-        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, recordModelCall,
+        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
       });
       if (planOutcome.blocked) {
         // blockedStage must propagate here -- dropping it (the previous behavior) is
@@ -2164,7 +2179,7 @@ async function runDraftPasses(task, attempt, {
               task._decomposeHint = critique.gaps.find((g) => g.startsWith('SCOPE_TOO_BIG'));
             }
             const rePlan = await runPlanPass(task, {
-              maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn,
+              maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn,
             });
             delete task._planCritiqueFeedback;
             if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
