@@ -39,18 +39,82 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   if (!confirm(msg)) {
     return;
   }
-  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ taskId }),
-  });
+  // First try the lane-level pin (new endpoint) so the card shows the persistent
+  // '📌 on for one task' marker even when the worker is idle. If the lane already
+  // has a pin, fall back to the legacy assign-task override (which preempts).
+  let pinResp;
+  try {
+    pinResp = await fetch(`/api/instances/${encodeURIComponent(instanceId)}/tasks/${encodeURIComponent(taskId)}/pin-lane`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lane_id: instanceId }),
+    });
+  } catch (e) {
+    console.warn('[core-ui] pin-lane request failed', e);
+  }
+  if (pinResp && pinResp.status === 409) {
+    let reason = 'lane already has a pinned task';
+    try {
+      const body = await pinResp.json();
+      if (body && body.reason) reason = body.reason;
+    } catch (e) { /* ignore */ }
+    // Show the refusal reason inline near the lane -- find the card and append a
+    // temporary notice. renderWorkers() will clear it on the next poll once the
+    // operator dismisses it or the state changes.
+    const card = document.querySelector(`.worker-card[data-instance-id="${instanceId}"]`);
+    if (card) {
+      const meta = card.querySelector('.meta');
+      if (meta) {
+        const notice = document.createElement('span');
+        notice.className = 'pin-refusal';
+        notice.style.color = 'var(--bad)';
+        notice.style.marginLeft = '8px';
+        notice.innerHTML = ` · ⚠️ ${escapeHtml(reason)} · <a href="#" data-cancel-pin-refusal="1" style="color:var(--muted);text-decoration:underline">dismiss</a>`;
+        notice.querySelector('a').onclick = (e) => { e.preventDefault(); notice.remove(); };
+        meta.appendChild(notice);
+      }
+    }
+  } else if (pinResp && pinResp.ok) {
+    // Pin succeeded -- the card will re-render with the pinned-task marker on the
+    // next tick. Back to the type picker for this card's next assignment.
+    delete selectedWorkerTaskType[instanceId];
+    pendingWorkerAssign[instanceId] = taskId;
+  }
+  if (!pinResp || !pinResp.ok) {
+    // Fallback: try the legacy assign-task endpoint if the lane-level pin didn't
+    // work (e.g. 400/500, network error, or the endpoint isn't available).
+    try {
+      await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId }),
+      });
+    } catch (e) {
+      console.warn('[core-ui] assign-task fallback failed', e);
+    }
+  }
   // Back to the type picker for this card's next assignment, rather than staying
   // drilled into whatever type was just used -- the confirm() above already gated
   // this on the operator actually going through with it (a decline returns before
   // this point and leaves the drill-down as-is, so re-picking another task of the
   // same type doesn't require re-choosing the type too).
-  delete selectedWorkerTaskType[instanceId];
-  pendingWorkerAssign[instanceId] = taskId;
+  await renderWorkers();
+}
+
+// Cancel a lane-level pin (2026-11-18, Workers tab: the Cancel button next to
+// '📌 on for one task: <task-id>'). Calls DELETE /api/instances/<id>/tasks/<tid>/unpin-lane
+// and refreshes the lane state so the card drops the pinned marker.
+async function cancelPinLane(instanceId, taskId) {
+  try {
+    const resp = await fetch(`/api/instances/${encodeURIComponent(instanceId)}/tasks/${encodeURIComponent(taskId)}/unpin-lane`, {
+      method: 'DELETE',
+    });
+    if (!resp.ok) {
+      console.warn('[core-ui] unpin-lane request failed', resp.status, resp.statusText);
+    }
+  } catch (e) {
+    console.warn('[core-ui] unpin-lane request failed', e);
+  }
   await renderWorkers();
 }
 
@@ -343,6 +407,7 @@ async function renderWorkers(isPoll) {
         ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
         ${inst.currentTaskId && inst.hub ? ' · <span class="badge ok" title="This task belongs to hub ' + escapeAttr(inst.hub.label) + '" style="font-weight:700">🗂 ' + escapeHtml(hubTag(inst.hub)) + '</span>' : ''}
         ${inst.currentTaskId ? ' · working on <strong><a href="#" data-open-task-anywhere="' + escapeAttr(inst.currentTaskId) + '">' + escapeHtml(inst.currentTaskId) + '</a></strong>' + (inst.currentPass ? ' (' + escapeHtml(inst.currentPass) + ')' : '') + ' · ' + trajectoryLinkHtml(inst.currentTaskId) : ''}
+        ${inst.pinnedTaskId ? ' · <strong>📌 on for one task: <a href="#" data-open-task-anywhere="' + escapeAttr(inst.pinnedTaskId) + '">' + escapeHtml(inst.pinnedTaskId) + '</a></strong> · <a href="#" data-cancel-pin="1" data-instance-id="' + escapeAttr(inst.instanceId) + '" data-task-id="' + escapeAttr(inst.pinnedTaskId) + '" style="color:var(--muted);text-decoration:underline">Cancel</a>' : ''}
         ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
         ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
       </div>
@@ -361,6 +426,15 @@ async function renderWorkers(isPoll) {
   }
   main.querySelectorAll('.worker-card[data-instance-id]').forEach((card) => {
     card.onclick = () => toggleWorkerExpand(card.dataset.instanceId);
+  });
+  // Wire up the Cancel button for pinned lanes (2026-11-18, Workers tab: the Cancel
+  // button next to '📌 on for one task: <task-id>').
+  main.querySelectorAll('[data-cancel-pin]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPinLane(btn.dataset.instanceId, btn.dataset.taskId);
+    };
   });
   if (typeof wireWorkerSwitchButtons === 'function') wireWorkerSwitchButtons(main);
   if (typeof wireStalledWorkerSwitch === 'function') wireStalledWorkerSwitch(main);
