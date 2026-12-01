@@ -160,3 +160,19 @@ test('a lane with a pin record does not review: it goes on to its pinned task; a
   assert.equal(s.calls().length, 1);
   assert.match(s.calls()[0], /^reviewer-cloud2 --once/);
 });
+
+test('a pinned lane whose task has left settles itself on its next tick: the lane marker is written and the pin record removed; a task still waiting changes nothing', () => {
+  const s = sandbox();
+  const pins = path.join(s.root, 'pins');
+  fs.mkdirSync(pins);
+  const rec = (taskId) => fs.writeFileSync(path.join(pins, 'worker-cloud3.json'), JSON.stringify({ taskId, laneId: 'worker-cloud3', unit: 'cloud-providers-gw99.service', queueDir: path.join(s.A, 'queue'), gatewayStartedByPin: false }));
+  fs.writeFileSync(path.join(s.A, 'queue', 'pending', 'tw.json'), JSON.stringify({ id: 'tw', pinnedWorker: 'worker-cloud3' }));
+  rec('tw');
+  s.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(fs.existsSync(path.join(pins, 'worker-cloud3.json')), true, 'the task still waits: the pin stays');
+  assert.equal(fs.existsSync(path.join(s.root, 'switch', 'worker-cloud3')), false, 'and the lane stays on');
+  rec('gone');
+  s.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(fs.existsSync(path.join(pins, 'worker-cloud3.json')), false, 'the task left: the pin record is removed');
+  assert.equal(fs.existsSync(path.join(s.root, 'switch', 'worker-cloud3')), true, 'and the lane is switched off');
+});
