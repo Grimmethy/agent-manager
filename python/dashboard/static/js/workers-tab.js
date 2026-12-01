@@ -63,6 +63,38 @@ async function setClaudePaused(paused) {
   await renderWorkers();
 }
 
+// Pin a PENDING task to an otherwise-OFF cloud lane (src/pinned-lane.js): the lane's
+// gateway and switch go on for that one task and off again when the task has left
+// the lane. Body {taskId}. 409 with {error} when refused (lane already on, not a
+// cloud lane, task not pending, second pin on the lane, no gateway unit): nothing
+// was changed. The operator confirms the action before it fires.
+async function pinLane(instanceId) {
+  if (!confirm(`Pin this lane to the currently selected task?`)) return;
+  const taskId = pendingWorkerAssign[instanceId];
+  if (!taskId) {
+    alert('No task selected to pin.');
+    return;
+  }
+  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/pin-lane`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ taskId }),
+  });
+  await renderWorkers();
+}
+
+// Take a cloud-lane pin back: clears the stamp while the task still waits and
+// switches the lane off at once. Body {}. The operator confirms the action before
+// it fires.
+async function unpinLane(instanceId) {
+  if (!confirm(`Unpin this lane?`)) return;
+  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/unpin-lane`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  await renderWorkers();
+}
+
 async function toggleWorkerExpand(instanceId) {
   expandedWorkerId = expandedWorkerId === instanceId ? null : instanceId;
   await renderWorkers();
@@ -349,6 +381,10 @@ async function renderWorkers(isPoll) {
         ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId })) + '</span>' : ''}
         ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
         ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
+        ${inst.isPinned && inst.pinnedTaskId ? ' · <span class="badge ok" title="Lane is pinned to one task"><strong>on for one task: ' + escapeHtml(inst.pinnedTaskId) + '</strong></span>' : ''}
+      </div>
+      <div class="worker-card-actions">
+        ${inst.isPinned ? `<button onclick="event.stopPropagation(); unpinLane('${inst.instanceId}')" class="btn-secondary">Unpin</button>` : (canAssignTask(inst) ? `<button onclick="event.stopPropagation(); pinLane('${inst.instanceId}')" class="btn-secondary">Pin</button>` : '')}
       </div>
       ${expandedWorkerId === inst.instanceId ? `
       <div class="worker-recent-tasks">
