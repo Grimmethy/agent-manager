@@ -9,6 +9,7 @@ const { openQueueCache, readTaskCached } = require('./queue-cache.js');
 const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js'); // AGENT_MANAGER_PRIORITY_MODE=group ranks by the authored group order; absent = the registered priority
 const { effectivePriority, rankPriorityOfTask, loadSourceRegistry, readTaskSafe, BOT_ADHOC_PRIORITY_PENALTY } = require('./workflow-priority.js');
 const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task lent to another node (leasedTo) is never claimed here
+const { overCap } = require('./cloud-pass-cap.js'); // a cloud lane leaves a task that had its cap of implement passes
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
@@ -192,6 +193,21 @@ function listRankReasons(queueDir) {
   return out;
 }
 
+// One line in cloud-pass-cap-audit.log (instances dir) when a cloud lane leaves a task because of the pass cap; the same task and lane as the last line is
+// not written again, so a lane that keeps seeing the task on idle ticks does not grow the log. Best-effort: never affects claiming.
+function recordCloudCapAudit(instancesDir, entry) {
+  try {
+    const file = path.join(instancesDir, 'cloud-pass-cap-audit.log');
+    try {
+      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+      const last = JSON.parse(lines[lines.length - 1]);
+      if (last.taskId === entry.taskId && last.lane === entry.lane) return;
+    } catch (_) { /* no log yet / unreadable last line -- write */ }
+    fs.mkdirSync(instancesDir, { recursive: true });
+    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
+  } catch (_) { /* audit is best-effort */ }
+}
+
 // Returns every filename in pendingDir this instance may claim, in claim-attempt order:
 // tasks pinned to this instance first (oldest first), then everything else ranked by
 // resolved source priority ascending, then mtime ascending. The caller
@@ -287,6 +303,17 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
       };
       const avoidCtx = { lanes: claimLanes, source: avoidSource, alive: avoidAlive };
       if (laneAvoided(task, instanceId, laneCount, process.env, avoidCtx)) continue;
+    }
+
+    // Cloud pass cap (src/cloud-pass-cap.js): a CLOUD lane leaves a task that already had its cap of implement passes without a merged result. The task is
+    // not moved or changed: a local lane can still take it. Like lane avoidance, the skip only holds while a lane that is not a cloud lane exists, so the
+    // cap can never leave a task that nobody will claim. An explicit pin to this lane was handled above and still wins.
+    if (task && thisLane && thisLane.cloud === true) {
+      const capState = overCap({ task, lane: thisLane, env: process.env });
+      if (capState.over && claimLanes.some((l) => l && l.cloud !== true && l.id !== instanceId)) {
+        recordCloudCapAudit(routing.instancesDir, { taskId: task.id || name.replace(/\.json$/, ''), lane: instanceId, passes: capState.passes, cap: capState.cap });
+        continue;
+      }
     }
 
     // A lane with a taskClasses allowlist (lanes.js; e.g. an 8 GB GPU given only small bounded sources) is only offered tasks of

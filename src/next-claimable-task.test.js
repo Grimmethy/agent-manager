@@ -1529,3 +1529,42 @@ test('listRankReasons gives the rank facts per task id for pending and adhoc, a 
   try { assert.equal(listRankReasons(queueDir).ranked.rankReason, 'rank not synced'); assert.deepEqual(listRankReasons(path.join(dir, 'nowhere')), {}); }
   finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; require('./feature-rank.js')._resetCache(); }
 });
+
+// --- cloud pass cap at claim time (token efficiency FF-2) ---
+const capAttempts = (n) => Array.from({ length: n }, (_, i) => ({ attemptNo: i + 1, tiers: [{ tier: 'local-agentic-write', blocked: true }], outcome: 'blocked' }));
+const capAudit = (dir) => { try { return fs.readFileSync(path.join(dir, 'cloud-pass-cap-audit.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+
+test('cloud pass cap: a cloud lane leaves a task that had three implement passes; the local lane still takes it; one audit line, not one per tick', () => {
+  const pendingDir = setupPending();
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-instances-'));
+  writeTask(pendingDir, 'a-thrice', { source: 'adhoc', humanQueued: true, premiumPriority: true, draftAttempts: capAttempts(3) });
+  writeTask(pendingDir, 'b-twice', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(2) });
+  writeTask(pendingDir, 'c-fresh', { source: 'adhoc', humanQueued: true });
+  const lanes = [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }];
+  const opts = { lanes, graceMs: 0, instancesDir };
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud2', opts), ['b-twice.json', 'c-fresh.json']);
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', opts), ['a-thrice.json', 'b-twice.json', 'c-fresh.json']);
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  const audit = capAudit(instancesDir);
+  assert.equal(audit.length, 1);
+  assert.deepEqual([audit[0].taskId, audit[0].lane, audit[0].passes, audit[0].cap], ['a-thrice', 'worker-cloud2', 3, 3]);
+  assert.ok(fs.existsSync(path.join(pendingDir, 'a-thrice.json')), 'the task is not moved or changed');
+});
+
+test('cloud pass cap: not applied when no local lane exists, when the task is pinned to the cloud lane, or when the setting is off', () => {
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-instances-'));
+  const onlyCloud = setupPending();
+  writeTask(onlyCloud, 'a-thrice', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(5) });
+  assert.deepEqual(pickClaimableTasks(onlyCloud, 'worker-cloud2', { lanes: [{ id: 'worker-cloud2', cloud: true }, { id: 'worker-cloud3', cloud: true }], graceMs: 0, instancesDir }), ['a-thrice.json'], 'nobody else could take it');
+  const pinnedDir = setupPending();
+  writeTask(pinnedDir, 'a-pinned', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(5), pinnedWorker: 'worker-cloud2' });
+  const lanes = [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }];
+  assert.deepEqual(pickClaimableTasks(pinnedDir, 'worker-cloud2', { lanes, graceMs: 0, instancesDir }), ['a-pinned.json'], 'an explicit pin wins');
+  const offDir = setupPending();
+  writeTask(offDir, 'a-thrice', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(5) });
+  const prev = process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES;
+  process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = 'off';
+  try { assert.deepEqual(pickClaimableTasks(offDir, 'worker-cloud2', { lanes, graceMs: 0, instancesDir }), ['a-thrice.json']); }
+  finally { if (prev === undefined) delete process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES; else process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = prev; }
+  assert.deepEqual(capAudit(instancesDir), []);
+});
