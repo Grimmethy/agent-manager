@@ -28,6 +28,24 @@ const { getConfig } = require('./config.js');
 const { openQueueCache, readTaskCached, SCAN_DIRS } = require('./queue-cache.js');
 const { queueAdhocTask } = require('./queue-adhoc-task.js');
 
+// Contract constants for the size-refactor feature.
+const CONSUMER_NAME = 'size-refactor';
+const STATE_FILE = 'size-refactor-filer-state.json';
+const MODE_ENV = 'AGENT_MANAGER_SIZE_REFACTOR';
+const DEFAULT_MODE = 'dry-run';
+const DEFAULT_MAX_NEW = 5;
+
+// Resolve the active mode from AGENT_MANAGER_SIZE_REFACTOR.
+// Returns one of 'off', 'dry-run', 'on'; defaults to 'dry-run' if the env var
+// is unset, empty, or invalid (not in the allowed set).
+function resolveMode(env) {
+  const allowed = new Set(['off', 'dry-run', 'on']);
+  const raw = (env && env[MODE_ENV]) || process.env[MODE_ENV];
+  const value = (raw && String(raw).trim().toLowerCase()) || DEFAULT_MODE;
+  if (!allowed.has(value)) return DEFAULT_MODE;
+  return value;
+}
+
 // States that count as "open" for dedup purposes.
 const OPEN_STATES = new Set([
   'adhoc', 'pending', 'drafting', 'review', 'approved', 'awaiting-confirm',
@@ -254,4 +272,15 @@ if (require.main === module) {
   });
 }
 
-module.exports = { decide, fileRefactorTasks, buildRawText, OPEN_STATES };
+module.exports = {
+  CONSUMER_NAME,
+  STATE_FILE,
+  MODE_ENV,
+  DEFAULT_MODE,
+  DEFAULT_MAX_NEW,
+  decide,
+  fileRefactorTasks,
+  buildRawText,
+  OPEN_STATES,
+  resolveMode,
+};
