@@ -780,6 +780,9 @@ while :; do                                                                     
     continue
   fi
 
+  # A lane switched on for one pinned task turns itself off as soon as that task has left it (cloud_settle_pin, src/pinned-lane-cli.js settle).
+  cloud_settle_pin "$INSTANCE_ID"
+
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
   if ! "$PREMIUM_ONLY" && cloud_take_review "$INSTANCE_ID"; then
