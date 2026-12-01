@@ -200,65 +200,48 @@ function readOpenTasks(pipelineDir) {
   return tasks;
 }
 
-// Persistence-layer dedup: split offenders into deduped (new) vs skipped (already filed).
-// Reads the state file and checks taskHistory for entries matching the size-refactor marker
-// and the offender's file path with status 'filed'.
-// Returns { deduped: [...], skipped: [...] } where deduped contains offenders that need filing
-// and skipped contains offenders already tracked as filed in the state file.
-function dedupeByStateFile(offenders, pipelineDir) {
-  const state = readStateFile(pipelineDir);
-  const taskHistory = state.taskHistory || [];
-
-  const deduped = [];
-  const skipped = [];
-
-  // Collect all file paths from offenders.
-  const filePaths = new Set();
-  for (const key of Object.keys(offenders.files || {})) {
-    filePaths.add(key);
-  }
-  for (const key of Object.keys(offenders.functions || {})) {
-    const file = key.split('::')[0];
-    filePaths.add(file);
-  }
-
-  // Check each file path against the state file.
-  for (const filePath of filePaths) {
-    const isAlreadyFiled = taskHistory.some(
-      (entry) =>
-        entry.marker === 'size-refactor' &&
-        entry.filePath === filePath &&
-        entry.status === 'filed'
-    );
-
-    if (isAlreadyFiled) {
-      skipped.push(filePath);
-    } else {
-      deduped.push(filePath);
-    }
-  }
-
-  return { deduped, skipped };
-}
-
 // File refactor tasks. Never throws.
+// Returns { filed, skipped, wouldFile, errors, mode }.
+//   filed: tasks actually filed (mode 'on', not dry-run).
+//   skipped: tasks skipped by state-file dedup (already tracked as 'filed').
+//   wouldFile: tasks held back by maxNew limit or by mode 'off'/'dry-run'.
+//   errors: any errors encountered.
+//   mode: the resolved mode ('off', 'dry-run', or 'on').
 async function fileRefactorTasks({ offenders, pipelineDir, dryRun = true, maxNew = 5 }) {
-  const result = { filed: [], skippedOpen: [], deferred: [], errors: [] };
+  const result = { filed: [], skipped: [], wouldFile: [], errors: [], mode: resolveMode() };
 
   try {
     const openTasks = readOpenTasks(pipelineDir);
     const tasks = decide(offenders, openTasks);
 
-    let filedCount = 0;
+    // Split by state-file dedup: skipped (already filed) vs candidates.
+    const state = readStateFile(pipelineDir);
+    const taskHistory = state.taskHistory || [];
+    const candidates = [];
     for (const task of tasks) {
+      const isAlreadyFiled = taskHistory.some(
+        (entry) =>
+          entry.marker === CONSUMER_NAME &&
+          entry.filePath === task.file &&
+          entry.status === 'filed'
+      );
+      if (isAlreadyFiled) {
+        result.skipped.push(task);
+      } else {
+        candidates.push(task);
+      }
+    }
+
+    // Enforce maxNew: first maxNew go to filed/wouldFile, rest go to wouldFile.
+    let filedCount = 0;
+    for (const task of candidates) {
       if (filedCount >= maxNew) {
-        result.deferred.push(task);
+        result.wouldFile.push(task);
         continue;
       }
 
-      if (dryRun) {
-        result.filed.push(task);
-        filedCount++;
+      if (result.mode === 'off' || dryRun) {
+        result.wouldFile.push(task);
         continue;
       }
 
@@ -302,7 +285,7 @@ if (require.main === module) {
   const base = argv[baseIdx + 1];
   const apply = argv.includes('--apply');
   const maxNewIdx = argv.indexOf('--max-new');
-  const maxNew = maxNewIdx >= 0 ? Number(argv[maxNewIdx + 1]) || 5 : 5;
+  const maxNew = maxNewIdx >= 0 ? Number(argv[maxNewIdx + 1]) || DEFAULT_MAX_NEW : DEFAULT_MAX_NEW;
 
   const root = repoRoot();
   const changed = changedFiles(root, base);
@@ -344,7 +327,9 @@ if (require.main === module) {
   }
 
   const pipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..');
-  fileRefactorTasks({ offenders, pipelineDir, dryRun: !apply, maxNew }).then((result) => {
+  const mode = resolveMode();
+  const dryRun = mode === 'off' || (mode === 'dry-run' && !apply);
+  fileRefactorTasks({ offenders, pipelineDir, dryRun, maxNew }).then((result) => {
     console.log(JSON.stringify(result, null, 2));
   }).catch((e) => {
     console.error(e.message);
@@ -359,7 +344,6 @@ module.exports = {
   DEFAULT_MODE,
   DEFAULT_MAX_NEW,
   decide,
-  dedupeByStateFile,
   fileRefactorTasks,
   buildRawText,
   OPEN_STATES,
