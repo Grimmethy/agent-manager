@@ -46,6 +46,45 @@ function resolveMode(env) {
   return value;
 }
 
+// Resolve the state file path inside a pipeline directory.
+function stateFilePath(pipelineDir) {
+  return path.join(pipelineDir, STATE_FILE);
+}
+
+// Read the state file at pipelineDir/STATE_FILE. Returns { taskHistory: [] } on
+// missing/unreadable file (warns to stderr, never throws).
+function readStateFile(pipelineDir) {
+  const file = stateFilePath(pipelineDir);
+  try {
+    const data = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(data);
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.taskHistory)) {
+      return parsed;
+    }
+    return { taskHistory: [] };
+  } catch (e) {
+    process.stderr.write(`size-refactor-filer: cannot read state file ${file}: ${e.message}\n`);
+    return { taskHistory: [] };
+  }
+}
+
+// Write the state file at pipelineDir/STATE_FILE using atomic-ish write (temp + rename).
+// Creates the directory if missing. Never throws.
+function writeStateFile(pipelineDir, state) {
+  try {
+    fs.mkdirSync(pipelineDir, { recursive: true });
+  } catch (_) { /* ignore */ }
+  const file = stateFilePath(pipelineDir);
+  const tmp = `${file}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ }
+    process.stderr.write(`size-refactor-filer: cannot write state file ${file}: ${e.message}\n`);
+  }
+}
+
 // States that count as "open" for dedup purposes.
 const OPEN_STATES = new Set([
   'adhoc', 'pending', 'drafting', 'review', 'approved', 'awaiting-confirm',
@@ -283,4 +322,6 @@ module.exports = {
   buildRawText,
   OPEN_STATES,
   resolveMode,
+  readStateFile,
+  writeStateFile,
 };
