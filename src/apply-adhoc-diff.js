@@ -155,6 +155,9 @@ function isVerificationOnlySubTask(sub) {
 }
 
 function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
+  // The parent's Feature Forge feature, copied onto every piece (FF-1/1e part B). Only when the parent has one; the claim order also resolves it
+  // from the hub record at claim time (src/feature-rank.js resolveFeatureSlug), so a piece created before this still ranks with its feature.
+  const parentSlug = parentTask && typeof parentTask.featureSlug === 'string' && parentTask.featureSlug.trim() ? parentTask.featureSlug.trim() : null;
   const subTasks = inferMissingAfterLinks(rawSubTasks);
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
   fs.mkdirSync(adhocDir, { recursive: true });
@@ -261,6 +264,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
         promptContext: { rawText: sub.rawText, decomposedFrom: parentTaskId },
       };
       if (parentTask && parentTask.premiumPriority) routed.premiumPriority = true;
+      if (parentSlug) routed.featureSlug = parentSlug;
       fs.writeFileSync(path.join(adhocDir, `${ids[i]}.json`), JSON.stringify(routed, null, 2) + '\n');
       queued.push({ id: ids[i], title: sub.title });
       return;
@@ -294,6 +298,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
     const extra = extraCriteria.get(i);
     if (extra && extra.length) record.acceptanceCriteria = extra;
     if (parentTask && parentTask.premiumPriority) record.premiumPriority = true;
+    if (parentSlug) record.featureSlug = parentSlug;   // FF-1/1e part B: a piece carries its parent's Feature Forge feature from creation
     const prereq = validPrerequisiteHubs(sub.prerequisiteHubs); // hubs whose MERGE this piece waits for (hub-prerequisites.js)
     if (prereq) record.prerequisiteHubs = prereq;
     fs.writeFileSync(path.join(adhocDir, `${ids[i]}.json`), JSON.stringify(record, null, 2) + '\n');

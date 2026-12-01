@@ -509,3 +509,17 @@ Benefits:
 - Provides clear error messages when version mismatch is detected, making debugging easier.
 - Aligns with git best practices for optimistic locking and version control hygiene.
 - Adds a defensive layer against race conditions in multi-apply scenarios.
+
+### AC-39 · Acceptance-command output is cut silently, with no typed reason for a failed or missing result
+Strength: Worth exploring
+Source: bytedance-deer-flow — "Bounded-diff limits with typed "diff unavailable" reasons"
+Files: src/acceptance-command-gate.js
+
+Problem:
+`runAcceptanceCommand` in `src/acceptance-command-gate.js` is the apply-time evidence gate for adhoc tasks. It bounds what it keeps in two ways, and neither is reported. First, it keeps only the last 1500 characters of the command's output (`slice(-1500)`) on both the pass and fail paths, so a reader cannot tell a complete log from a cut one. Second, `execFileSync` runs with `maxBuffer` set to 4 MB. If the command exceeds that, or hits the 120 s timeout, the call throws and the catch block files the result as a generic `{ name: 'acceptance', status: 'fail' }`. The detail is just whatever `e.stdout`, `e.stderr` or `e.message` holds. An output overflow, a timeout and a real assertion failure all look the same. The 1500-character tail may also hold only the tail of a flood, not the failing line, and nothing signals that. Whoever consumes the check, whether a human or a small-context local reviewer, cannot tell that the evidence is incomplete.
+
+Solution:
+Add a typed reason to each check entry, in the spirit of the deer-flow "diff unavailable" reasons, but for command output instead of diffs. Candidate values are `truncated` (output exceeded the kept tail), `output-limit` (buffer overflow), `timeout`, and `exit-nonzero` (a genuine failure). Add a boolean `truncated` plus the original byte count whenever the tail cut drops data. Detect the overflow and timeout cases from the error's `code` and `signal` instead of treating every throw alike. Keep the existing `{ ok, checks }` shape and the pass/fail semantics, so current callers are unaffected. The new fields are purely additive. Keep the tail limit and make it a named constant, so the cap is explicit and tunable. The change needs no new files.
+
+Benefits:
+A failed acceptance check says why it failed. A timeout or output flood is no longer mistaken for a code defect, and a gate or reviewer that sees `truncated: true` knows it is judging incomplete evidence and can abstain or escalate instead of trusting a cut-off tail. Small-context local models still get a bounded detail string, but with an honest marker instead of silent cutting.

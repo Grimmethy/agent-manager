@@ -890,3 +890,20 @@ test('queueSubTasks: code pieces that carry their own tests, and a hub of tests 
   const noFiles = readQueuedAdhocTasks(b);
   for (const r of noFiles) assert.doesNotMatch(r.promptContext.rawText, /\nFiles:/);
 });
+
+// FF-1/1e part B: a decomposed task's pieces carry its Feature Forge feature from creation.
+test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimmed, and adds none when the parent has none or an empty one', () => {
+  const run = (over) => {
+    const repoDir = makeRepo();
+    const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+    applyAdhocDiff({ task: { id: 'apply-test-decompose-slug', rawDiff: '', adhocResolution: 'decompose',
+      subTaskProposals: [{ title: 'Piece one', rawText: 'First piece.' }, { title: 'Piece two', rawText: 'Second piece.' }], ...over }, repoRoot: repoDir, pipelineDir });
+    return readQueuedAdhocTasks(pipelineDir);
+  };
+  const withSlug = run({ featureSlug: ' sortable-feature-list ' });
+  assert.equal(withSlug.length, 2);
+  assert.ok(withSlug.every((q) => q.featureSlug === 'sortable-feature-list'));
+  assert.ok(run({}).every((q) => !('featureSlug' in q)));
+  assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
+  assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
+});
