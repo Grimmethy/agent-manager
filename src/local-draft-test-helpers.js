@@ -35,17 +35,23 @@ function getFixtureDir() {
 // withFixtureRepo: sets up env vars and a temp pipeline dir for a test, runs fn,
 // then tears down. The fixture dir itself is reused across calls (read-only after
 // first build), but each invocation gets a fresh AGENT_MANAGER_PIPELINE_DIR so
-// tests don't clobber each other's state.
-function withFixtureRepo(fn) {
+// tests don't clobber each other's state. When a second argument `subDirName` is
+// provided, a subdirectory is created within the fixture and passed to `fn` (and
+// used as the pipeline/repo root) so tests that write into the fixture get
+// isolated state instead of leaking into each other.
+function withFixtureRepo(fn, subDirName) {
   const dir = getFixtureDir();
+  const workDir = subDirName
+    ? fs.mkdirSync(path.join(dir, subDirName), { recursive: true }) || path.join(dir, subDirName)
+    : dir;
   const prevPipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
   const prevRepoRoot = process.env.AGENT_MANAGER_REPO_ROOT;
-  process.env.AGENT_MANAGER_REPO_ROOT = dir;
-  process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
+  process.env.AGENT_MANAGER_REPO_ROOT = workDir;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = workDir;
   process.env.LOCAL_MODEL = 'test-local-model';
   delete process.env.AGENT_MANAGER_FORCE_PROVIDER;
   try {
-    return fn(dir);
+    return fn(workDir);
   } finally {
     if (prevPipelineDir !== undefined) {
       process.env.AGENT_MANAGER_PIPELINE_DIR = prevPipelineDir;
