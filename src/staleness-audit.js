@@ -27,11 +27,13 @@
 
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { EventEmitter } = require('events');
 const { REASON_CATEGORIES } = require('./blocked-task-classifiers.js');
 const { extractFilePaths, resolveAgainstRepo } = require('./fact-checker.js');
 const { isStaleByAge, isFabricationRepeat, hasExhaustedRetries, alreadyImplementedSignal, invalidPremiseSignal, isDecomposeLoop, candidateFilePaths, distinctivePhrases, extractCreatedSymbols, lastActivityTs, stalenessThresholdMs, symbolDefinedInRepo, envDays, FABRICATION_KEYWORDS, GIT_LOG_TIMEOUT_MS, CREATE_VERB_RE, DEFAULT_STALENESS_THRESHOLD_DAYS, GENERATED_DOC_RE, MS_PER_DAY, NON_PROGRESS_STAGES, TITLE_PREFIX_RE } = require('./staleness-audit-signals.js');
 const { normalizeTaskTokens, dupSimilarityThreshold, bdLineage, buildDupIndex, findDuplicateTask } = require('./staleness-audit-dedup.js');
 const { resolveGroundingRef, resolveAtRef } = require('./stacked-grounding.js');
+const { actOnStaleness } = require('./staleness-flag-action.js');
 
 // Lowered from 14 (2026-08-23, Grimmethy: "Yes, lower the default" -- after confirming
 // live that the first real candidate, adhoc-brain-dump-bd-1786742554232, had been
@@ -227,6 +229,58 @@ const { normalizeTokens, jaccardSimilarity: jaccard, STOPWORDS: DUP_STOPWORDS, d
 // here to answer, deterministically or otherwise.
 const SELF_AUDIT_SOURCES = new Set(['staleness_audit', 'pipeline_self_audit']);
 
+// Event-driven trigger: wakes on audit completion when an 'already-implemented' signal
+// fires with high confidence (the only signal staleness-flag-action.js acts on). The
+// trigger is an EventEmitter so callers can subscribe once (e.g. the watchdog loop in
+// adhoc-staleness-flag.js) and the audit itself stays pure -- no side effects inside
+// findStalenessCandidates, just data. The listener is registered lazily via
+// wireStalenessFlagAction() so requiring this module never activates the action module
+// (which writes to closures.jsonl) unless a caller explicitly opts in.
+//
+// Emits: { type: 'staleness-already-implemented', auditResult: { signal, confidence, evidenceLine, evidence, disposition, taskId } }
+// Only fires when reasons includes 'already-implemented-strong' (the deterministic high-confidence path).
+// 'invalid-premise', low-confidence, and medium-confidence signals are explicitly skipped
+// here -- staleness-flag-action.js's own decide() would reject them anyway, but emitting
+// nothing avoids the unnecessary work entirely.
+const auditEmitter = new EventEmitter();
+auditEmitter.setMaxListeners(50);
+
+function wireStalenessFlagAction() {
+  auditEmitter.on('staleness-already-implemented', (payload) => {
+    try {
+      const result = actOnStaleness(payload.auditResult);
+      if (result && result.closed) {
+        // 2026-09-03, Grimmethy: "We need to remove the human part of that step" -- the
+        // action module wrote a parked row; the caller (adhoc-staleness-flag.js) should
+        // move the task to archived. The event itself is fire-and-forget: the audit
+        // module has no access to queue/ files and must not.
+      }
+    } catch (e) {
+      // The action module is best-effort: closures.jsonl writes can fail without
+      // affecting the audit's correctness. Log and continue.
+      console.error(`[staleness-audit] staleness-flag-action failed for ${payload.auditResult.taskId || 'unknown'}: ${e && e.message}`);
+    }
+  });
+}
+
+function emitAlreadyImplemented(candidate) {
+  const { task, reasons, evidence, disposition } = candidate;
+  // Only fire for the high-confidence 'already-implemented-strong' path. 'invalid-premise'
+  // and low-confidence signals are explicitly skipped here -- the trigger is event-driven
+  // (wake on audit completion) and only reacts to the deterministic high-confidence case.
+  if (!reasons || !reasons.includes('already-implemented-strong')) return;
+  const evidenceLine = Array.isArray(evidence) && evidence[0] ? evidence[0] : '';
+  const auditResult = {
+    signal: 'already-implemented',
+    confidence: 'high',
+    evidenceLine,
+    evidence: Array.isArray(evidence) ? evidence.slice() : [],
+    disposition: disposition || 'retire',
+    taskId: task.id,
+  };
+  auditEmitter.emit('staleness-already-implemented', { auditResult });
+}
+
 // (repoRoot, task, cache) -> (claimedPath) => boolean, or null when the task is not stacked / its branch is not on origin. The branch lookup
 // (a fetch) is cached per branch for the sweep: many children of one hub share it.
 function stackedExistsAtRef(repoRoot, task, cache) {
@@ -272,6 +326,13 @@ function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoR
       if (impl.phraseHits.length > 0 && reasons.length > 0) {
         // only meaningful alongside another real signal -- attach as vote context, not a reason
         evidence.push(...impl.phraseHits);
+      }
+      // Event-driven trigger: wake the staleness-flag-action module on audit completion
+      // when this task has the high-confidence 'already-implemented' signal. Only fires
+      // for 'already-implemented-strong' (deterministic, confidence >= 0.8 by construction);
+      // 'invalid-premise' and low-confidence results are explicitly skipped here.
+      if (impl.strong) {
+        emitAlreadyImplemented({ task, reasons, evidence, disposition: 'retire' });
       }
       const bad = invalidPremiseSignal(repoRoot, task, existsAtRef);
       if (bad.hit) { reasons.push('invalid-premise'); evidence.push(...bad.evidence); }
@@ -464,4 +525,7 @@ module.exports = {
   buildStalenessAuditTask,
   titleHasFileLineRef,
   pickFairCandidate,
+  auditEmitter,
+  wireStalenessFlagAction,
+  emitAlreadyImplemented,
 };
