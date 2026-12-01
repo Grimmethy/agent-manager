@@ -332,3 +332,25 @@ test('CLI: until, until-show, until-clear and expire; is-disabled is what the ti
   assert.equal(run('until-show', 'worker-cloud2').stdout.trim(), 'null');
   assert.equal(run('is-disabled', 'worker-cloud2').status, 1);
 });
+
+// --- isSwitchedOff: the lane's own switch only (used to stop a switched-off cloud lane's calls) ---
+test('isSwitchedOff is true for the lane marker or a passed on-until time, and false under a node or global pause alone', () => {
+  const sw = require('./worker-switch.js');
+  const env = tmpEnv();
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), false);
+  sw.setDisabled('worker-cloud2', true, env);
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), true);
+  assert.equal(sw.isSwitchedOff('worker-3090', env), false);
+  sw.setDisabled('worker-cloud2', false, env);
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), false);
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  sw.setEnabledUntil('worker-cloud2', '2026-12-01T11:00:00Z', 'test', env);
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env, now), true, 'the on-until time has passed');
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env, Date.parse('2026-12-01T10:00:00Z')), false);
+  sw.clearEnabledUntil('worker-cloud2', env);
+  sw.setPause('global', { reason: 'test', source: 'test' }, env);
+  assert.notEqual(sw.readPause('global', env), null);
+  assert.equal(sw.isDisabled('worker-cloud2', env), true, 'a pause still disables the lane for claiming');
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), false, 'but it is not the lane switch: running tasks finish');
+  assert.equal(sw.isSwitchedOff('../etc', env), false);
+});
