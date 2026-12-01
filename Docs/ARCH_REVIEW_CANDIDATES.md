@@ -4210,19 +4210,6 @@ Standardize the error handling contract between the two modules. Either both sho
 Benefits:
 Developers can predict behavior when config is missing or invalid. Debugging configuration issues becomes more consistent and reliable. The system's failure modes are more transparent and easier to reason about.
 
-### AC-879 · ghost-debt.js signature-based deduplication is non-obvious and easy to misuse
-Strength: Strong
-Files: src/ghost-debt.js
-
-Problem:
-The `fileGhostDebt` function deduplicates by `buildSignature(category, reasonText)`, not by `task.id`. This means different tasks with the same failure class are deduplicated, with only the first task's ghost debt being filed. The behavior is documented but subtle, and developers might expect each task to be filed separately, leading to silent data loss.
-
-Solution:
-Add a clear warning in the JSDoc that the function deduplicates by failure signature, not by task. Consider adding a `force: true` option to bypass deduplication for specific tasks when needed. Document the deduplication behavior with examples to make it more obvious.
-
-Benefits:
-Developers understand the deduplication behavior upfront and can make informed decisions. They can bypass deduplication when needed for specific tasks. The risk of silent data loss is reduced.
-
 ### AC-880 · task-source-registry.js recordOwnerMismatch has a complex error path that's hard to debug
 Strength: Worth exploring
 Files: src/task-source-registry.js
