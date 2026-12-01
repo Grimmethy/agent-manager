@@ -4480,3 +4480,32 @@ Move alias and name resolution, including the unresolved-drop record, into its o
 
 Benefits:
 Each module has one reason to change, and the registry becomes small and easy to reason about. Domain-specific alias quirks and drop telemetry can evolve without touching storage or wrapper logic. Callers that only need a lookup stop depending on history-logging code.
+
+### AC-897 · AC-892a: Enforce source scope at registration and update time in the task-source registry
+Strength: Strong
+Split-Depth: 1
+Files: src/task-source-registry.js
+
+Problem:
+The task-source registry currently has no awareness of source scope. Sources marked `scope: 'core'` (which audit agent-manager itself) can be registered and called from any project context, even though `src/lib/source-scope.js` already provides `sourceEligibleHere()` to validate scope eligibility. This means core-scoped sources can silently run against the wrong project, causing the live bugs documented in source-scope.js (pipeline_health_audit outranking hygiene reviews, ghost debt findings filed into the wrong project, doc_drift_fix failing on missing README). The registry currently wraps `gate` and `owners` but has no wrapper for scope enforcement.
+
+Solution:
+Import `source-scope.js` at the top of `src/task-source-registry.js`. Inside `registerTaskSource`, after the existing `gate` and `owners` wrappers, add a third wrapper layer that validates the source's declared `scope` against the current context by calling `sourceEligibleHere(entry)` where `entry` is the full registry entry being registered. Apply the same wrapper pattern to `updateTaskSource` so updates also enforce scope. The wrapper should reject (return null or skip registration) if the scope is not eligible in the current context, following the fail-open convention already established in `sourceEligibleHere` for config-read errors.
+
+Benefits:
+Prevents core-scoped sources from silently running against the wrong project at registration time. Provides a single enforcement point for scope validation (the registry) rather than requiring each caller to implement its own scope check. Leverages the existing `sourceEligibleHere` function and `AGENT_MANAGER_CORE_SOURCES_ANYWHERE` env var gate. Eliminates the class of bugs where core-scoped sources audit the wrong project.
+
+### AC-898 · AC-892b: Rewire pipeline-health-audit-sweep to read scope from the registry
+Strength: Strong
+Split-Depth: 1
+Files: src/pipeline-health-audit-sweep.js
+Depends-On: AC-897
+
+Problem:
+The pipeline-health-audit-sweep currently imports directly from `./task-sources.js` and constructs a synthetic source entry with `scope: 'core'` to call `sourceEligibleHere`. This hardcodes the scope check rather than reading it from the registry, which is the source of truth for source configuration. If the source's scope is ever changed or if additional scope-aware sources are added, the sweep would need manual updates. The sweep should use the registry API to read the scope from the registered source entry, consistent with how other callers use the registry.
+
+Solution:
+Replace the direct import from `./task-sources.js` with an import from `./task-source-registry.js`. Replace the synthetic entry construction (`sourceEligibleHere({ scope: 'core' })`) with a call to `getRegisteredSource('pipeline_health_audit')` to read the scope from the registry, then pass that entry to `sourceEligibleHere`. The sweep should still call `nextPipelineHealthAuditTask()` from task-sources.js for the actual task generation, but the scope eligibility check should read from the registry. Update the `eligible` parameter default to read from the registry rather than constructing a synthetic entry.
+
+Benefits:
+Eliminates hardcoded scope values in the sweep by reading from the registry (the source of truth). Makes the sweep consistent with other registry-aware callers. Ensures the sweep's scope check stays in sync with the source's registered scope without manual updates. Validates that the registry is the single source of truth for source configuration.
