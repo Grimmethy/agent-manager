@@ -4417,3 +4417,35 @@ Generate the `LIFECYCLE_STAGES` content dynamically from the source functions (e
 
 Benefits:
 Prevents the dashboard from showing outdated function names and field names. Reduces maintenance burden by making the drift explicit. Ensures users always see accurate information about what the system actually does.
+
+### AC-890 · Centralize eligibility wrapping so `updateTaskSource` cannot bypass the owner guard
+Strength: Strong
+Files: src/task-source-registry.js
+
+Problem:
+`registerTaskSource` wraps a source's `next` for both `gate` and `owners`, but `updateTaskSource` re-applies only the gate, via `gateNext` and `gatedNextFns`. The owner guard has no equivalent, so two paths are unguarded today. In the first, a source is registered with `owners` but no `next`, and `next` is attached later through `updateTaskSource`, the pattern its doc comment describes. The guard is never installed, because the owner branch requires `typeof config.next === 'function'` at registration. In the second, a guarded source has its `next` replaced through `updateTaskSource(name, { next })`, and `Object.assign` overwrites the guarded wrapper with the raw function. In both cases an owner-restricted source runs on a non-owner repo with no owner-mismatch event and no counter increment. The root cause is that eligibility policy (gate, owners) lives in inline wrappers in two functions with different coverage.
+
+Solution:
+Keep the raw `next` and the policy fields (`gate`, `owners`) on the registry entry. Build the guarded `next` in one place, for example an `applyEligibility(name, entry)` helper, that both `registerTaskSource` and `updateTaskSource` call after merging. The helper should guard against double-wrapping, as `gatedNextFns` does now, and should apply gate and owner checks in a single consistent order. Add `node:test` cases for "owners declared, `next` attached later" and "`next` replaced after registration", each asserting that a non-owner repo gets the mismatch event and does not run the source.
+
+Benefits:
+An owner-restricted source can no longer run on a non-owner repo by way of a late-attached or replaced `next`. The eligibility rules have one definition, so a future policy field gets the same coverage on register and update. The two bypass cases get regression tests.
+
+### AC-891 · Extract the owner-guard wrapper out of the task-source registry
+Strength: Worth exploring
+Files: src/task-source-registry.js
+
+Depends-On: AC-200, and the pending candidate that adds `readRepoRoot` and deletes the local `ConfigReadError` class in `src/task-source-registry.js`
+
+Problem:
+`src/task-source-registry.js` has a link-degree of 50 and mixes several unrelated concerns with source storage. These include config reads (`runningRootForOwnerGuard`, `pipelineDirForHistory`), pipeline-history logging (`recordOwnerMismatch`), per-source mismatch counters, alias resolution and drop tracking, and variant-chain logic. Anything that requires the registry therefore transitively depends on `config.js`, `pipeline-history.js` and `source-owner-guard.js`. The owner-guard behavior can only be tested by going through registration. The `ownerMismatchCounts` counters are written but never exposed in `module.exports`, so nothing can read them. The `recordOwnerMismatch` JSDoc also describes a "skipped" outcome when `pipelineDirForHistory()` returns null. That function never returns null; it throws `ConfigReadError`. The `if (!dir)` branch is dead, and the real "skipped" case goes through the generic catch.
+
+Solution:
+Apply this only after AC-200 and after the pending `readRepoRoot` candidate, because both edit code this extraction moves. AC-200 creates the single eligibility step that the registry will call into the new module. The `readRepoRoot` candidate rewrites `runningRootForOwnerGuard()` and removes the local `ConfigReadError` class. The extraction must therefore move the already-deduplicated `readRepoRoot('runningRootForOwnerGuard')` call, not the older duplicated read logic.
+
+Move the owner-guard wrapper into its own module: the config read, the `ownerAllows` check, mismatch recording and the counters. Leave `pipelineDirForHistory()`'s fallback chain unchanged, and leave the catch in `registerTaskSource()` as the `readRepoRoot` candidate left it. Those are that candidate's constraints, and this extraction relocates the code without altering it. The new module should expose a counter reader, or drop the counters if nothing needs them. Remove the dead `if (!dir)` branch and correct the JSDoc to describe the `ConfigReadError` path that actually produces the "skipped" outcome. If `ConfigReadError` now comes from a shared module, import it from there.
+
+Benefits:
+The registry's high-traffic interface no longer pulls in config and pipeline-history dependencies. The owner guard can be unit-tested directly with `node:test`, without registering a source. The mismatch counters become readable or are removed. The documentation matches the code's real behavior. The declared ordering avoids conflicts with the in-flight `readRepoRoot` change.
+
+NOTE: I did not add the `readRepoRoot` candidate's id to `Depends-On:` because that candidate was not shown in this session, so I identified it by description instead of inventing an id. Replace it with the real id when ordering.
