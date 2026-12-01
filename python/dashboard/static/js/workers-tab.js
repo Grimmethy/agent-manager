@@ -88,7 +88,7 @@ async function pinLane(instanceId) {
 // it fires.
 async function unpinLane(instanceId) {
   if (!confirm(`Unpin this lane?`)) return;
-  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/unpin-lane`, {
+  const res = await fetch(`/api/instances/${encodeURIComponent(instanceId)}/unpin-lane`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
   });
@@ -384,7 +384,7 @@ async function renderWorkers(isPoll) {
         ${inst.isPinned && inst.pinnedTaskId ? ' · <span class="badge ok" title="Lane is pinned to one task"><strong>on for one task: ' + escapeHtml(inst.pinnedTaskId) + '</strong></span>' : ''}
       </div>
       <div class="worker-card-actions">
-        ${inst.isPinned ? `<button onclick="event.stopPropagation(); unpinLane('${inst.instanceId}')" class="btn-secondary">Unpin</button>` : (canAssignTask(inst) ? `<button onclick="event.stopPropagation(); pinLane('${inst.instanceId}')" class="btn-secondary">Pin</button>` : '')}
+        ${inst.isPinned ? `<button onclick="event.stopPropagation(); unpinLane('${inst.instanceId}')" class="btn-secondary">Cancel</button>` : (canAssignTask(inst) ? `<button onclick="event.stopPropagation(); pinLane('${inst.instanceId}')" class="btn-secondary">Pin</button>` : '')}
       </div>
       ${expandedWorkerId === inst.instanceId ? `
       <div class="worker-recent-tasks">
