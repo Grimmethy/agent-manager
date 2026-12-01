@@ -448,6 +448,51 @@ test('adhoc: the orient pass runs, stamps orientNotes + oriented + orient-done h
   });
 });
 
+test('adhoc: orient notes that still hold are reused: the orient pass is not run, the history says so, and the notes still feed the write pass', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    seedWidget(dir);
+    const { withLockFn } = spyLock();
+    const task = { id: 'adhoc-orient-reuse', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' },
+      orientNotes: 'CURRENT STATE: widget.js has a cache\nEDIT LOCATION: src/widget.js:40', orientBaseSha: 'a'.repeat(40), orientTextHash: 'h' };
+    let ran = 0; let asked = null; let seenAtWriteTier;
+    await draftTask(task, {
+      localCall: fakeLocalCall(PLAN_STUB),
+      withLockFn,
+      orientReuseFn: (t, opts) => { asked = { id: t.id, repoRoot: opts.repoRoot }; return { reuse: true, why: 'reused notes from aaaaaaa', baseSha: 'b'.repeat(40), textHash: 'h' }; },
+      runOrientPassFn: async () => { ran += 1; return { notes: 'NEW NOTES', turnsUsed: 4, skipped: false }; },
+      draftAdhocViaLocalAgenticWriteFn: async (t) => { seenAtWriteTier = t._priorInvestigation; t.adhocResolution = 'implemented'; t.implementResponse = 'RESOLUTION: implemented\ndone'; return { succeeded: true }; },
+    });
+    assert.equal(ran, 0, 'the orient pass must not run');
+    assert.equal(asked.id, 'adhoc-orient-reuse');
+    assert.ok(asked.repoRoot);
+    assert.match(task.orientNotes, /CURRENT STATE: widget\.js has a cache/);
+    assert.equal(task.orientBaseSha, 'a'.repeat(40), 'reused notes keep the commit they were written against');
+    assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === 'reused notes from aaaaaaa'));
+    assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
+  });
+});
+
+test('adhoc: when reuse is refused the orient pass runs and the new notes are stamped with the commit and text hash they were written against', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    seedWidget(dir);
+    const { withLockFn } = spyLock();
+    const task = { id: 'adhoc-orient-again', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' },
+      orientNotes: 'OLD NOTES about src/widget.js', orientBaseSha: 'a'.repeat(40), orientTextHash: 'old' };
+    let ran = 0;
+    await draftTask(task, {
+      localCall: fakeLocalCall(PLAN_STUB),
+      withLockFn,
+      orientReuseFn: () => ({ reuse: false, why: '1 cited file(s) changed on the base (src/widget.js)', baseSha: 'c'.repeat(40), textHash: 'new' }),
+      runOrientPassFn: async () => { ran += 1; return { notes: 'NEW NOTES: src/widget.js:41', turnsUsed: 3, skipped: false }; },
+      draftAdhocViaLocalAgenticWriteFn: async (t) => { t.adhocResolution = 'implemented'; t.implementResponse = 'RESOLUTION: implemented\ndone'; return { succeeded: true }; },
+    });
+    assert.equal(ran, 1);
+    assert.match(task.orientNotes, /^NEW NOTES/);
+    assert.deepEqual([task.orientBaseSha, task.orientTextHash], ['c'.repeat(40), 'new']);
+    assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === '3 turn(s)'));
+  });
+});
+
 test('adhoc: a skipped orient pass records orient-done "skipped" and does NOT set oriented/orientNotes', async () => {
   await withFixtureRepo(async (draftTask, dir) => {
     seedWidget(dir);
