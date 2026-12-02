@@ -22,6 +22,18 @@ if "$ONCE" && [[ "${AGENT_MANAGER_PREMIUM_ONLY_TICK:-}" == "true" ]]; then PREMI
 filter_premium_names() {
   node -e 'const fs=require("fs"),path=require("path"),d=process.argv[1];for(const n of fs.readFileSync(0,"utf8").split("\n")){if(!n)continue;try{if(JSON.parse(fs.readFileSync(path.join(d,n),"utf8")).premiumPriority===true)console.log(n)}catch(e){}}' "$1" 2>/dev/null
 }
+# Automatic change-review items go AFTER everything else (2026-12-02): a change_review item reviews a commit that is already merged, while every other item in review/ (a build
+# piece, a hub piece, a hand carry) is work that still waits to merge. Reads file names (one per line) on stdin and prints them in the same order, except that names starting
+# with change-review- (but not the change-review-fix- repair tasks, which are build work) are printed last, also in their original order.
+order_blocking_first() {
+  local line
+  local -a late=()
+  while IFS= read -r line; do
+    if [[ "$line" == change-review-* && "$line" != change-review-fix-* ]]; then late+=("$line"); else printf '%s\n' "$line"; fi
+  done
+  if (( ${#late[@]} > 0 )); then printf '%s\n' "${late[@]}"; fi
+  return 0
+}
 filter_node_draft_names() {
   node -e 'const fs=require("fs"),path=require("path"),d=process.argv[1];for(const n of fs.readFileSync(0,"utf8").split("\n")){if(!n)continue;try{const t=JSON.parse(fs.readFileSync(path.join(d,n),"utf8"));if(typeof t.fromNode==="string"&&t.fromNode)console.log(n)}catch(e){}}' "$1" 2>/dev/null
 }
@@ -235,7 +247,7 @@ while :; do
   while IFS= read -r name; do
     [[ "$name" == *.json ]]                                                    || continue        # only process JSON files, same filter as local-worker.sh's own claim loop (and same class of bug fixed there: a bare `!` would silently skip every real task file).
     items+=("$name")
-  done < <(if "$TICK_NODE_DRAFT_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_node_draft_names "$review_dir"; elif "$TICK_PREMIUM_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_premium_names "$review_dir"; else ls -1tr "$review_dir" 2>/dev/null; fi)   # -t: sort by mtime; -r: reverse (oldest first) -- see this loop's own comment below for why lexical order was wrong.
+  done < <(if "$TICK_NODE_DRAFT_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_node_draft_names "$review_dir"; elif "$TICK_PREMIUM_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_premium_names "$review_dir"; else ls -1tr "$review_dir" 2>/dev/null | order_blocking_first; fi)   # -t: sort by mtime; -r: reverse (oldest first) -- see this loop's own comment below for why lexical order was wrong.
 
   # Iterate each item currently sitting in review/, oldest-first BY FILE MTIME (fixed
   # 2026-08-20, Grimmethy: "we need to build this sort of analysis into the daily report"
