@@ -657,3 +657,17 @@ Return the record from `applyAdhocDiff` alongside `files`. In src/apply-task.js,
 
 Benefits:
 The apply step gets an independent record of what changed on disk, separate from the worker's claim. A mismatch between the patch's declared files and the observed changes becomes visible to reviewers. The 3-way fallback gets a checkable outcome, since any file it changes outside the patch's list appears in the record.
+
+### AC-48 · Give the abandoned-recheck state a small load/save interface and attribute each correction to its actor
+Strength: Worth exploring
+Source: builderio-agent-native — "PinStatus lifecycle and PinStorage interface for queue items"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js
+
+Problem:
+`src/abandoned-recheck.js` keeps its own state in a single JSON file under `queue/`. `loadState` and `saveState` read and write that file directly, and `scanForAbandoned` and `recheckAbandoned` reach into the result. There is no seam between the recheck logic and the storage, so the only way to test it is through real temp directories. Its transitions are also stamped less precisely than they could be. A correction is recorded with `appendHistoryEvent(record, outcome.stage, 'abandoned-recheck: ...')`, so the actor is only implied by a text prefix in `detail`. A later reader cannot tell which pass, or which worker, made the change without parsing that string.
+
+Solution:
+Put the state behind a small interface with `load`, `save`, and a status-filtered `list`, and have `recheckAbandoned` take it as an injected dependency. The file-backed version keeps today's behavior. The tests can then pass an in-memory backend, so the throttle and watermark cases run without touching disk. Give each correction an explicit actor field, for example `changedBy: 'abandoned-recheck'`, instead of relying on the detail prefix, so the history can be filtered by who made each change. This is adapted from the original finding's lifecycle stamping. The file-backed store and the existing `queue/<state>/` directory layout stay as they are. The original page-keyed and annotation-specific fields do not apply here.
+
+Benefits:
+The recheck logic becomes testable without a filesystem, and the test file no longer needs its own temp-directory setup for every case. Each automated correction in a record's history carries a machine-readable actor, so an audit can filter for it directly. The change is narrow: one module and its test file.
