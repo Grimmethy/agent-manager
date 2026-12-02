@@ -12,6 +12,7 @@ const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task
 const { overCap } = require('./cloud-pass-cap.js'); // a cloud lane leaves a task that had its cap of implement passes
 const { readCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit } = require('./critical-state.js'); // the one critical task or feature: claimed before premium
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
+const { pinnedLaneState } = require('./pinned-lane.js'); // return the parsed pin record for a lane, or null
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -286,12 +287,18 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   let probesOffered = 0;
   // Node this worker runs on (multi-node): opts.nodeId wins; absent = the AGENT_MANAGER_NODE_ID env, so existing callers behave the same.
   const nodeId = opts.nodeId !== undefined ? opts.nodeId : process.env.AGENT_MANAGER_NODE_ID;
+  // Pinned lane: when this lane has a pin, only consider pending tasks stamped for it.
+  // Lanes without a pin record keep their current behaviour.
+  const pinRecord = pinnedLaneState(instanceId, opts.env || process.env);
   const pinned = [];
   const rankable = [];
   for (const { name, dir, src } of candidates) {
     const { task, mtimeMs } = readTaskCached(src, path.join(dir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
+    // Pinned lane: when this lane has a pin, only consider tasks stamped for it;
+    // if no matching pending task exists, the lane gets nothing this tick.
+    if (pinRecord && pinnedWorker !== instanceId) continue;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
     if (pinnedWorker === instanceId) {
