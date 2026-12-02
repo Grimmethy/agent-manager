@@ -10,7 +10,7 @@ const path = require('node:path');
 const html = fs.readFileSync(path.join(__dirname, '..', '..', 'templates', 'index.html'), 'utf8');
 const read = (f) => fs.readFileSync(path.join(__dirname, f), 'utf8');
 const jobs = read('branches-joblist-hardware-tabs.js');
-const discovery = read('analytics-and-discovery.js');
+const discovery = read('lib/deep-dive.js');
 const body = (start) => { const i = html.indexOf(start); assert.ok(i >= 0, start); const o = html.indexOf('{', i); return html.slice(o + 1, html.indexOf('}', o)); };
 const declaration = (b, prop) => { const m = new RegExp(`(?:^|;|\\s)${prop}:\\s*([^;]+);`).exec(b + ';'); return m ? m[1].trim() : null; };
 
