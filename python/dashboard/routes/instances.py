@@ -460,11 +460,12 @@ def api_instance_assignable_tasks(instance_id):
     to scripts/gpu-arbiter-cli.js: source resolution depends on the real registered
     task sources + config overrides and must never be re-derived in Python, where it could silently drift from the Node source of truth that
     local-worker.sh's actual claim loop uses."""
-    from app import ENV_FILE_PATH, PACKAGE_ROOT, _worker_lane_refusal, queue_dir, read_env_file
+    from app import ENV_FILE_PATH, PACKAGE_ROOT, _queue_dir_for_project_label, _worker_lane_refusal, queue_dir, read_env_file
     refusal = _worker_lane_refusal(instance_id)
     if refusal:
         abort(404, description=refusal)
-    qdir = queue_dir()
+    project = request.args.get("project")
+    qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         return jsonify({"items": []})
     script = PACKAGE_ROOT / "src" / "next-claimable-task.js"
@@ -512,7 +513,7 @@ def api_instance_assign_task(instance_id):
     or just relocating it if it's merely sitting in that lane's own drafting/ backlog)
     and moves it into pending/ first, so everything below operates on it the same way
     either way."""
-    from app import _kill_and_requeue_instance, _relocate_task_to_pending, _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
+    from app import _kill_and_requeue_instance, _queue_dir_for_project_label, _relocate_task_to_pending, _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
     # Checked before any relocate/kill: an opted-out heartbeat (assignable: false) is refused here, so its process is never killed.
     refusal = _worker_lane_refusal(instance_id)
     if refusal:
@@ -523,7 +524,8 @@ def api_instance_assign_task(instance_id):
     if not task_id:
         abort(400, description="taskId is required")
 
-    qdir = queue_dir()
+    project = body.get("project")
+    qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         abort(404)
 
