@@ -1,0 +1,106 @@
+'use strict';
+
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { move, update, fingerprint } = require('./queue-owner');
+
+const roots = [];
+after(() => {
+  for (const d of roots) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function mkPipeline() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-owner-test-'));
+  roots.push(d);
+  return d;
+}
+function fileAt(p, state, taskId) {
+  return path.join(p, 'queue', state, `${taskId}.json`);
+}
+function put(p, state, taskId, obj) {
+  fs.mkdirSync(path.join(p, 'queue', state), { recursive: true });
+  fs.writeFileSync(fileAt(p, state, taskId), JSON.stringify(obj));
+}
+function readJson(f) {
+  return JSON.parse(fs.readFileSync(f, 'utf8'));
+}
+function countCopies(p, taskId) {
+  const q = path.join(p, 'queue');
+  let n = 0;
+  for (const st of fs.readdirSync(q)) {
+    if (fs.existsSync(fileAt(p, st, taskId))) n++;
+  }
+  return n;
+}
+
+test('record moved by another writer is not recreated at its old path', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T1', { taskId: 'T1', title: 'a' });
+  fs.mkdirSync(path.join(p, 'queue', 'approved'), { recursive: true });
+  fs.renameSync(fileAt(p, 'pending', 'T1'), fileAt(p, 'approved', 'T1'));
+  const r = update('T1', { title: 'b' }, { pipelineDir: p, expectedState: 'pending' });
+  assert.equal(r.updated, false);
+  assert.equal(r.reason, 'moved-elsewhere');
+  assert.equal(fs.existsSync(fileAt(p, 'pending', 'T1')), false);
+  assert.equal(readJson(fileAt(p, 'approved', 'T1')).title, 'a');
+});
+
+test('moving a vanished record does not create it', () => {
+  const p = mkPipeline();
+  const r = move('NOPE', 'review', { pipelineDir: p });
+  assert.equal(r.reason, 'gone');
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'NOPE')), false);
+});
+
+test('clash quarantines the incoming copy and records history on the existing record', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'T1', { taskId: 'T1', title: 'incoming' });
+  put(p, 'approved', 'T1', { taskId: 'OTHER', title: 'existing' });
+  const r = move('T1', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'clash');
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'T1')), false);
+  const q = path.join(p, 'queue', 'clash', 'T1.clash');
+  assert.equal(r.quarantine, q);
+  assert.equal(readJson(q).taskId, 'T1');
+  const existing = readJson(fileAt(p, 'approved', 'T1'));
+  assert.equal(existing.taskId, 'OTHER');
+  assert.equal(existing.history.length, 1);
+  assert.equal(existing.history[0].type, 'clash');
+  assert.equal(existing.history[0].quarantine, q);
+});
+
+test('update sets lastOutcome and fingerprint ignores volatile fields', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T3', {
+    taskId: 'T3', title: 'a', updatedAt: 't1', heartbeat: 1, claimedAt: 'c1', pinnedWorker: 'w1', history: [],
+  });
+  const expectedFp = fingerprint(readJson(fileAt(p, 'pending', 'T3')));
+  update('T3', { updatedAt: 't2', heartbeat: 2, claimedAt: 'c2', pinnedWorker: 'w2' },
+    { pipelineDir: p, outcome: 'approved', at: '2026-01-01T00:00:00.000Z' });
+  const after = readJson(fileAt(p, 'pending', 'T3'));
+  assert.equal(after.lastOutcome.outcome, 'approved');
+  assert.equal(after.lastOutcome.at, '2026-01-01T00:00:00.000Z');
+  assert.equal(after.lastOutcome.fingerprint, expectedFp);
+  assert.equal(fingerprint({ ...after, updatedAt: 't9', heartbeat: 99, claimedAt: 'c9' }), after.lastOutcome.fingerprint);
+});
+
+test('racing moves end with exactly one record', () => {
+  const p = mkPipeline();
+  // Same record already placed at the destination by another writer.
+  put(p, 'review', 'T4', { taskId: 'T4' });
+  put(p, 'approved', 'T4', { taskId: 'T4' });
+  const a = move('T4', 'approved', { pipelineDir: p });
+  assert.equal(a.reason, 'raced');
+  assert.equal(countCopies(p, 'T4'), 1);
+
+  // Two sequential moves of the same record: the second finds it already in place.
+  put(p, 'review', 'T5', { taskId: 'T5' });
+  const b1 = move('T5', 'approved', { pipelineDir: p });
+  const b2 = move('T5', 'approved', { pipelineDir: p });
+  assert.equal(b1.moved, true);
+  assert.equal(b2.reason, 'already-there');
+  assert.equal(countCopies(p, 'T5'), 1);
+});
