@@ -601,3 +601,17 @@ Keep the existing checks and their codes, but have the gate run every check and 
 
 Benefits:
 Drafts that are structurally wrong are rejected before any vote is spent on them. A retry receives the complete set of faults and their valid alternatives in one message, so fewer retry cycles are needed, and that matters most for weaker local models.
+
+### AC-45 · Record a reason string beside the complexity tier
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Ordered first-match rule table with a reason string"
+Files: src/task-complexity-score.js
+
+Problem:
+`scoreTaskComplexity` in `src/task-complexity-score.js` returns a `suggestedTier` of `'low'` or `'high'` from a single threshold (`score <= 1`), but returns no reason for it. The result carries the factor breakdown, so a reader can rebuild the score, yet the tier itself is unexplained. A later routing pass that consumes this tier would have no record of why a task was sent to the cheap or the reasoning model. The file says the score is informational only and is not yet wired into `providerFor()` or `reasoningTierFor()`. Nothing is recorded about a tier decision today, so none can be audited later. By contrast, `policyChangeCheck` in `src/review-advisory-checks.js` already stores `route` and `reason` on `task.policyChange` and writes them to history. That is the pattern the tier lacks.
+
+Solution:
+Add a `tierReason` string to the object `scoreTaskComplexity` returns, in the same first-match style as the policy decision. For example: `score 0-1: 'low: at most one complexity factor fired'`, or `score 2-5: 'high: N factors fired (list)'`. Keep the existing `suggestedTier` value unchanged so no caller changes behaviour. This is a pure, additive change inside the inert function and does not touch routing. When the wiring is approved, the routing site should copy `tierReason` onto the task record the same way `policyChangeCheck` copies its reason, so each per-task tier decision can be read from the record and the review output. The wiring itself stays a separate sign-off, as the file already states. This change does not modify `src/review-advisory-checks.js`.
+
+Benefits:
+Any future per-task tier decision will carry its own explanation from the start, which makes routing decisions auditable without a second pass over the factors. The change costs one string per call, adds no I/O, and leaves current behaviour intact. It also brings the complexity scorer in line with the reason-recording already used in the review advisory checks.
