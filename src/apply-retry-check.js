@@ -221,6 +221,30 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
       // check owns" reasoning reject-retry-check.js's own isReviewRejection() guard uses.
       if (!isApplyFailure(task)) continue;
 
+      // Approved record hit a transient network error at apply: re-apply the approved result (never redraft it). Runs BEFORE the infra
+      // short-circuit below, because a "Could not resolve host" failure also matches INFRA_APPLY_RE and would otherwise be held there
+      // and never reach this release. Bounded by its own counter, which never touches applyRetryCount, so a long outage cannot burn
+      // the redraft budget.
+      if (isApprovedRecord(task) && isNetworkApplyFailure(task) && approvedDirResolved) {
+        if ((Number(task.applyNetworkReleases) || 0) < APPLY_NETWORK_MAX_RELEASES) {
+          const reason = String(task.blockedReason || '').slice(0, 200);
+          task.applyNetworkReleases = (Number(task.applyNetworkReleases) || 0) + 1;
+          delete task.blockedReason;
+          delete task.blockedStage;
+          task.status = 'approved';
+          appendHistoryEvent(task, 'approved', `apply retried after ${reason}`);
+          step = 'write';
+          fs.mkdirSync(approvedDirResolved, { recursive: true });
+          fs.writeFileSync(path.join(approvedDirResolved, name), JSON.stringify(task, null, 2));
+          step = 'unlink';
+          fs.unlinkSync(filePath);
+          summary.released++;
+        } else {
+          summary.held++;
+        }
+        continue;
+      }
+
       // Infra short-circuit -- see isInfraApplyFailure's own header. Before the retry-count logic and regardless of
       // applyRetryCount: the failure says nothing about this task, so it neither burns a retry nor gets redrafted.
       if (isInfraApplyFailure(task)) {
@@ -362,26 +386,6 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
           // Classification is best-effort; a failure here should not block the retry.
           console.warn('[apply-retry-check] patch classification failed:', classifyErr.message);
         }
-      }
-
-      // Approved record hit a transient network error at apply: re-apply the approved result (never redraft it). Bounded by its own counter,
-      // which never touches applyRetryCount, so a long outage cannot burn the redraft budget.
-      if (isApprovedRecord(task) && isNetworkApplyFailure(task) && approvedDirResolved) {
-        if ((Number(task.applyNetworkReleases) || 0) < APPLY_NETWORK_MAX_RELEASES) {
-          const reason = String(task.blockedReason || '').slice(0, 200);
-          task.applyNetworkReleases = (Number(task.applyNetworkReleases) || 0) + 1;
-          delete task.blockedReason;
-          delete task.blockedStage;
-          task.status = 'approved';
-          appendHistoryEvent(task, 'approved', `apply retried after ${reason}`);
-          fs.mkdirSync(approvedDirResolved, { recursive: true });
-          fs.writeFileSync(path.join(approvedDirResolved, name), JSON.stringify(task, null, 2));
-          fs.unlinkSync(filePath);
-          summary.released++;
-        } else {
-          summary.held++;
-        }
-        continue;
       }
 
       const retryCount = Number(task.applyRetryCount) || 0;
