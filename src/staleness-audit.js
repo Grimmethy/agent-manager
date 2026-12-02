@@ -32,6 +32,7 @@ const { extractFilePaths, resolveAgainstRepo } = require('./fact-checker.js');
 const { isStaleByAge, isFabricationRepeat, hasExhaustedRetries, alreadyImplementedSignal, invalidPremiseSignal, isDecomposeLoop, candidateFilePaths, distinctivePhrases, extractCreatedSymbols, lastActivityTs, stalenessThresholdMs, symbolDefinedInRepo, envDays, FABRICATION_KEYWORDS, GIT_LOG_TIMEOUT_MS, CREATE_VERB_RE, DEFAULT_STALENESS_THRESHOLD_DAYS, GENERATED_DOC_RE, MS_PER_DAY, NON_PROGRESS_STAGES, TITLE_PREFIX_RE } = require('./staleness-audit-signals.js');
 const { normalizeTaskTokens, dupSimilarityThreshold, bdLineage, buildDupIndex, findDuplicateTask } = require('./staleness-audit-dedup.js');
 const { resolveGroundingRef, resolveAtRef } = require('./stacked-grounding.js');
+const { applyAlreadyImplementedClose } = require('./staleness-flag-action.js');
 
 // Lowered from 14 (2026-08-23, Grimmethy: "Yes, lower the default" -- after confirming
 // live that the first real candidate, adhoc-brain-dump-bd-1786742554232, had been
@@ -268,7 +269,16 @@ function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoR
         touchedFiles = gitCheck.files;
       }
       const impl = alreadyImplementedSignal(repoRoot, task, existsAtRef);
-      if (impl.strong) { reasons.push('already-implemented-strong'); evidence.push(...impl.strongEvidence); }
+      if (impl.strong) {
+        reasons.push('already-implemented-strong');
+        evidence.push(...impl.strongEvidence);
+        // Wire trigger: invoke applyAlreadyImplementedClose for each evidence line
+        // when strong evidence of already-implemented state is detected.
+        for (const evidenceLine of impl.strongEvidence) {
+          const formattedEvidence = `already-implemented: ${evidenceLine}`;
+          applyAlreadyImplementedClose(formattedEvidence);
+        }
+      }
       if (impl.phraseHits.length > 0 && reasons.length > 0) {
         // only meaningful alongside another real signal -- attach as vote context, not a reason
         evidence.push(...impl.phraseHits);

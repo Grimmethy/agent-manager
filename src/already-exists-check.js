@@ -102,4 +102,9 @@ function checkTask(task, { repoRoot, env = process.env, gitFn = git, now = () =>
   }
 }
 
-module.exports = { checkTask, decide, targetsOf, baseReader, mode, ledgerPath, LEDGER };
+// Pure. Returns a close payload for a given record identifier.
+function closeRecord(recordId) {
+  return { status: 'closed', recordId };
+}
+
+module.exports = { checkTask, decide, targetsOf, baseReader, mode, ledgerPath, LEDGER, closeRecord };
