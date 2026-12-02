@@ -131,13 +131,15 @@ def api_instances():
             r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], index=hub_indexes[key], qdir=task_qdir)
     # Operator on/off switch (src/worker-switch.js): worker lanes carry `switchable` and `disabled` so the Workers tab can draw the toggle. A switched-off worker
     # that is still finishing a task shows status working with disabled true ("turning off after this task"); once idle its heartbeat status is disabled.
-    from worker_switch import disabled_workers, is_switchable, enabled_until
+    from worker_switch import disabled_workers, is_switchable, enabled_until, until_passed
     off = disabled_workers()
     for r in results:
         if is_switchable(r.get("instanceId")):
             r["switchable"] = True
-            r["disabled"] = r["instanceId"] in off
-            r["onUntil"] = enabled_until(r["instanceId"])
+            on_until = enabled_until(r["instanceId"])
+            # A passed on-until time is off now, even before the lane's own tick writes the disabled marker (the node rule: worker-switch.js isSwitchedOff).
+            r["disabled"] = r["instanceId"] in off or until_passed(on_until)
+            r["onUntil"] = on_until
     # Lane metadata (HUB0325 · 1/6): one call per request, cached for a few seconds
     # by worker_lane_defs() -- no new subprocess per poll.
     try:

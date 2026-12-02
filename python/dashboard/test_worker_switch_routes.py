@@ -114,6 +114,31 @@ class WorkerSwitchRoutesTest(unittest.TestCase):
         with mock.patch.object(app, "worker_lane_ids", return_value=[]):
             self.assertEqual(self._set("worker-cloud", {"enabled": False}).status_code, 200)
 
+    def _write_until(self, iid, text):
+        self.switches.mkdir(parents=True, exist_ok=True)
+        (self.switches / f"{iid}.until").write_text(text, encoding="utf-8")
+
+    def test_an_on_until_time_in_the_past_lists_the_lane_as_disabled_before_its_tick_runs(self):
+        self._write_until("worker-cloud", json.dumps({"until": "2020-01-01T00:00:00Z", "setAt": "2019-12-31T00:00:00Z", "source": "dashboard"}))
+        got = self._instances()["worker-cloud"]
+        self.assertIs(got["disabled"], True)
+        self.assertEqual(got["onUntil"], "2020-01-01T00:00:00Z")
+        self.assertFalse((self.switches / "worker-cloud").exists(), "the list route reads only; the lane's own tick writes the marker")
+
+    def test_an_on_until_time_in_the_future_lists_the_lane_as_enabled(self):
+        self._write_until("worker-cloud", json.dumps({"until": "2999-01-01T00:00:00Z"}))
+        got = self._instances()["worker-cloud"]
+        self.assertIs(got["disabled"], False)
+        self.assertEqual(got["onUntil"], "2999-01-01T00:00:00Z")
+
+    def test_a_broken_or_non_date_until_file_is_no_limit_and_never_switches_a_lane_off(self):
+        self._write_until("worker-cloud", "{not json")
+        self.assertIs(self._instances()["worker-cloud"]["disabled"], False)
+        self._write_until("worker-cloud", json.dumps({"until": "soon"}))
+        got = self._instances()["worker-cloud"]
+        self.assertIs(got["disabled"], False)
+        self.assertIsNone(got["onUntil"])
+
     def test_listing_the_workers_never_starts_node(self):
         self._set("worker-cloud", {"enabled": False})
         with mock.patch.object(worker_switch, "_run", _never_called("node (worker_switch._run)")):
