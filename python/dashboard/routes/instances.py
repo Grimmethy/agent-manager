@@ -561,3 +561,67 @@ def api_instance_assign_task(instance_id):
         preempted = result["killed"]
 
     return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+
+
+@instances_bp.route("/api/instances/<instance_id>/pin-lane", methods=["POST"])
+def api_instance_pin_lane(instance_id):
+    """Pin a task to a worker lane: the lane's gateway and switch go on for that one
+    task (src/pinned-lane.js). Body {\"taskId\"}. 400 with reason when the lane is
+    already pinned (nothing was changed). 404 when the lane is opted out or unknown.
+    200 with {\"lane\", \"pinStatus\"} on success."""
+    from app import _worker_lane_refusal, instances_dir, read_json_safe
+    # Refusal check before any write: an opted-out heartbeat is refused here so its
+    # process is never touched.
+    refusal = _worker_lane_refusal(instance_id)
+    if refusal:
+        abort(404, description=refusal)
+
+    body = request.get_json(silent=True) or {}
+    task_id = body.get("taskId")
+    if not task_id:
+        abort(400, description="taskId is required")
+
+    inst_dir = instances_dir()
+    if not inst_dir or not inst_dir.is_dir():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+    hb_path = inst_dir / f"{instance_id}.json"
+    if not hb_path.is_file():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+
+    hb = read_json_safe(hb_path)
+    if hb is None:
+        hb = {}
+    existing_pin = hb.get("pinnedTaskId")
+    if existing_pin:
+        abort(400, description=f"lane is already pinned to '{existing_pin}'")
+
+    hb["pinnedTaskId"] = task_id
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    hb_path.write_text(json.dumps(hb, indent=2), encoding="utf-8")
+
+    return jsonify({"lane": instance_id, "pinStatus": "pinned"})
+
+
+@instances_bp.route("/api/instances/<instance_id>/unpin-lane", methods=["POST"])
+def api_instance_unpin_lane(instance_id):
+    """Clear the pin on a worker lane. 404 when the lane is unknown (not in instances
+    dir). 200 with {\"lane\", \"pinStatus\"} on success; idempotent when the lane is
+    already unpinned."""
+    from app import instances_dir, read_json_safe
+    inst_dir = instances_dir()
+    if not inst_dir:
+        abort(404, description=f"'{instance_id}' is not a known instance")
+    if not inst_dir.is_dir():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+    hb_path = inst_dir / f"{instance_id}.json"
+    if not hb_path.is_file():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+
+    hb = read_json_safe(hb_path)
+    if hb is None:
+        hb = {}
+    was_pinned = bool(hb.get("pinnedTaskId"))
+    hb.pop("pinnedTaskId", None)
+    hb_path.write_text(json.dumps(hb, indent=2), encoding="utf-8")
+
+    return jsonify({"lane": instance_id, "pinStatus": "unpinned"})
