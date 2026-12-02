@@ -217,6 +217,9 @@ function buildWorkersFilterBarHtml(workerModels) {
 // so the UI reflects what the operator just did -- only the poll-driven call (isPoll
 // === true) is skipped, and only when focus is currently inside one of this tab's own
 // selects, i.e. the operator is actively mid-choice. The next 5s tick tries again.
+// Pin state for the Workers tab pin control (worker-pin-state.js): the indexed GET /api/pinned-lanes map, and per-lane refusal text from the last failed pin/unpin (cleared on success).
+let pinsByLaneState = new Map();
+const pinRefusals = {};
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
@@ -239,7 +242,7 @@ async function renderWorkers(isPoll) {
   // call-level data (review-task.js's majorityVote never calls recordCall, see that
   // route's own docstring) so it keeps the existing terminal-state recent-tasks view.
   const expandedIsWorker = !!(expandedWorkerId && expandedWorkerId.startsWith('worker'));
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode] = await Promise.all([
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, pinnedLanes] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -264,8 +267,11 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/pipeline-ops-workers').catch(() => null),
     // GPU session state (forge mode) so a stale card can say why it is yielding: fail soft, any failure counts as no session.
     fetchJson('/api/pipeline/forge-mode').catch(() => null),
+    // Pin state (worker-pin-state.js): fail soft -- a failed read just shows no pins.
+    fetchJson('/api/pinned-lanes').catch(() => null),
   ]);
   const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
+  pinsByLaneState = typeof indexPins === 'function' ? indexPins(pinnedLanes) : new Map();
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
   // follow-up, Grimmethy after live-testing the override: "the only tasks I have
   // access to... are pipeline debrief tasks. The task I want, autodecomp, is in
@@ -313,7 +319,7 @@ async function renderWorkers(isPoll) {
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
   const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
     { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
-    { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
+    { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, pins: [...pinsByLaneState.values()].map((p) => p.laneId + ':' + p.position + ':' + p.taskId).join('|'), pinErrors: JSON.stringify(pinRefusals), completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
   const shown = instances;
@@ -341,6 +347,7 @@ async function renderWorkers(isPoll) {
           ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
         </div>
       </div>
+      ${pinControlHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '')}
       <div class="meta">
         pid ${inst.pid ?? '-'} · model ${inst.model || '-'} · heartbeat ${fmtAge(inst.heartbeatAgeSeconds)} ago
         ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
@@ -398,6 +405,8 @@ async function renderWorkers(isPoll) {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = async (e) => {
       e.stopPropagation();
+      // A pin control's task select pins on its Pin button instead; it must not assign.
+      if (sel.closest('.pin-control')) return;
       const taskId = sel.value;
       const opt = sel.selectedOptions[0];
       const title = opt && opt.dataset.title;
@@ -407,11 +416,55 @@ async function renderWorkers(isPoll) {
       await setWorkerTask(sel.dataset.instanceId, taskId, title, sourceLane);
     };
   });
+  // Pin control wiring: Pin POSTs {taskId, laneId} to /api/pin-task; Unpin POSTs {laneId} to /api/unpin-task. Either way one re-render follows; a failure keeps its text on the card.
+  const postPinAction = async (url, payload, laneId) => {
+    try {
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok) delete pinRefusals[laneId];
+      else pinRefusals[laneId] = typeof refusalText === 'function' ? refusalText(res.status, body) : 'Request failed (HTTP ' + res.status + ')';
+    } catch (e) {
+      pinRefusals[laneId] = 'Request failed (network error)';
+    }
+    await renderWorkers(false);
+  };
+  main.querySelectorAll('.pin-go').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const laneId = btn.dataset.pinLane;
+      const sel = btn.closest('.pin-control').querySelector('.worker-task-select');
+      const taskId = sel ? sel.value : '';
+      if (!taskId) { pinRefusals[laneId] = 'Choose a task to pin first.'; renderWorkers(false); return; }
+      postPinAction('/api/pin-task', { taskId, laneId }, laneId);
+    };
+  });
+  main.querySelectorAll('.pin-unpin').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const laneId = btn.dataset.pinLane;
+      postPinAction('/api/unpin-task', { laneId }, laneId);
+    };
+  });
   main.querySelectorAll('[data-open-task-anywhere]').forEach((link) => {
     link.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openTaskAnywhere(link.dataset.openTaskAnywhere); };
   });
   if (typeof wireWorkersViewToggle === 'function') wireWorkersViewToggle(main);
   updateStaleTimers();
+}
+
+// Pin control for a cloud lane (worker-pin-state.js decides the state). Off: the task picker plus a Pin button. Pinned: the pinned task, its position, and an Unpin button.
+// Any refusal from the last pin/unpin request shows in this card's error element.
+function pinControlHtml(inst, items, selectedType) {
+  if (inst.provider !== 'cloud' || typeof cardStateFor !== 'function') return '';
+  const lane = escapeAttr(inst.instanceId);
+  const refusal = pinRefusals[inst.instanceId] || '';
+  const errorHtml = refusal ? `<div class='pin-error'>${escapeHtml(refusal)}</div>` : '';
+  const base = cardStateFor({ laneId: inst.instanceId }, pinsByLaneState, '');
+  if (base.state === 'pinned-waiting' || base.state === 'pinned-working') {
+    const pin = pinsByLaneState.get(inst.instanceId);
+    return `<div class='pin-control' data-pin-lane='${lane}'><span class='meta'>${escapeHtml(base.text)} · ${escapeHtml(pin.taskId)} · position ${escapeHtml(pin.position)}</span> <button class='pin-unpin' data-pin-lane='${lane}'>Unpin</button>${errorHtml}</div>`;
+  }
+  return `<div class='pin-control' data-pin-lane='${lane}'>${buildTaskPickerHtml(inst, items, selectedType)} <button class='pin-go' data-pin-lane='${lane}'>Pin</button>${errorHtml}</div>`;
 }
 
 function fmtDuration(sec) {
