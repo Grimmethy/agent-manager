@@ -98,6 +98,7 @@ def _pieces_in(qdir, label):
                 "state": state,
                 "dependsOn": list(deps) if isinstance(deps, (list, tuple)) else [],
                 "project": label,
+                "dependentsTotal": data.get("dependentsTotal"),
             })
     return out
 
@@ -143,6 +144,60 @@ def _bump_stat(key):
     queue_filter_stats[key] = queue_filter_stats.get(key, 0) + 1
 
 
+# Stuck states get a waitingCount and are ordered by it, highest first.
+_STUCK_STATES = ('blocked', 'needs-clarification')
+
+
+def _reverse_map(full):
+    """Map each task id to the set of task ids whose dependsOn lists it."""
+    rev = {}
+    for p in full:
+        if not isinstance(p, dict):
+            continue
+        for dep in p.get('dependsOn') or []:
+            rev.setdefault(dep, set()).add(p.get('id'))
+    return rev
+
+
+def _waiting_count_for(tid, piece, rev):
+    # Source: the task's dependentsTotal field when present, otherwise a cycle-safe
+    # breadth-first count of distinct tasks that transitively depend on tid.
+    total = piece.get('dependentsTotal')
+    if total is not None:
+        return total
+    seen = {tid}
+    frontier = [tid]
+    count = 0
+    while frontier:
+        nxt = []
+        for node in frontier:
+            for dependent in rev.get(node, ()):
+                if dependent not in seen:
+                    seen.add(dependent)
+                    count += 1
+                    nxt.append(dependent)
+        frontier = nxt
+    return count
+
+
+def _enrich_rows(rows, full):
+    """Add waitingCount to stuck rows and order the stuck rows by it.
+
+    Stuck rows keep their slots; non-stuck rows keep their original order.
+    """
+    rev = _reverse_map(full)
+    by_id = {p.get('id'): p for p in full if isinstance(p, dict)}
+    stuck = []
+    for i, row in enumerate(rows):
+        if row.get('state') in _STUCK_STATES:
+            row['waitingCount'] = _waiting_count_for(row['id'], by_id.get(row['id'], {}), rev)
+            stuck.append(i)
+    ordered = sorted((rows[i] for i in stuck), key=lambda r: (-r['waitingCount'], str(r['id'])))
+    for i, row in zip(stuck, ordered):
+        rows[i] = row
+    return rows
+
+
 # Rows for GET /api/queue: [{id, title, state, project, dependsOn}].
 # Dependencies resolve against the FULL store (all registered projects plus the active
 # queue), built BEFORE the project filter, so a cross-project dependency still resolves.
@@ -169,4 +224,4 @@ def queue_response(project_param):
             'project': piece.get('project'),
             'dependsOn': deps,
         })
-    return rows
+    return _enrich_rows(rows, full)
