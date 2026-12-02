@@ -1001,25 +1001,40 @@ def api_task_answer_clarification(task_id):
     session's transcript already gets folded in as (see api_discuss_end's needs-
     clarification branch), just without ever opening a session.
     Body: {"answer": "<free text, or the clicked option's label+description>"}."""
-    from app import _record_manual_requeue, read_json_safe, read_project_registry
+    from app import _record_manual_requeue, read_json_safe, read_project_registry, resolve_project_entry
     body = request.get_json(silent=True) or {}
 
-    # Extract project name using clear multi-line logic to avoid malformed ternary
+    # Extract project value from body or query string, then normalise it through the
+    # shared registry lookup so a label, a repoRoot, or a symlinked path all resolve to
+    # the same entry. `_qdir_for_request` later re-reads body["project"] (or ?project=)
+    # and routes through `resolve_scope`; feeding it the canonical repoRoot from the
+    # entry keeps both lookups consistent.
     if isinstance(body, dict) and "project" in body:
-        project_name = body["project"]
+        project_value = body["project"]
     else:
-        project_name = request.args.get("project")
-    
-    # Validate project name against registered projects
-    if project_name:
-        registered_projects = read_project_registry()
-        valid_labels = [p.get("label", "") for p in registered_projects if isinstance(p, dict)]
-        # Also check against repoRoot for backward compatibility
-        valid_roots = [p.get("repoRoot", "") for p in registered_projects if isinstance(p, dict)]
-        
-        if project_name not in valid_labels and project_name not in valid_roots:
-            abort(400, description=f"unknown project '{project_name}' -- valid projects: {', '.join(valid_labels) or '(none registered)'}")
-    
+        project_value = request.args.get("project")
+
+    entry = resolve_project_entry(project_value) if project_value else None
+    if project_value and entry is None:
+        # List every valid label and repoRoot so the operator can pick one -- the old
+        # code only listed labels, which broke callers that addressed a project by
+        # repoRoot (or a symlink to one).
+        registered = [p for p in read_project_registry() if isinstance(p, dict)]
+        valid_labels = [p.get("label", "") for p in registered if p.get("label")]
+        valid_roots = [p.get("repoRoot", "") for p in registered if p.get("repoRoot")]
+        parts = []
+        if valid_labels:
+            parts.append(f"labels: {', '.join(valid_labels)}")
+        if valid_roots:
+            parts.append(f"repoRoots: {', '.join(valid_roots)}")
+        abort(400, description=f"unknown project '{project_value}' -- valid projects: {'; '.join(parts) or '(none registered)'}")
+
+    # Feed the canonical repoRoot back into the body so `_qdir_for_request` ->
+    # `resolve_scope` resolves the same project deterministically.
+    if entry is not None:
+        body = dict(body)
+        body["project"] = entry.get("repoRoot")
+
     qdir, scope = _qdir_for_request(body)
     if not qdir:
         abort(404)
