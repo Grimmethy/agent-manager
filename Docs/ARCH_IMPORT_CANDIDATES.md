@@ -637,3 +637,23 @@ The host code in this file builds these inputs from the git, queue, and journal 
 
 Benefits:
 The two-sightings settle rule, the one-redraft limit, the exhausted path, and the no-work early exit could each be unit-tested with node:test using fixed timestamps and hand-built context objects, with no live queue, remote, or git repository. A regression in the gate would be caught by a test rather than by a stuck or wrongly requeued branch in production. The side-effecting code would shrink to a thin wrapper around the two decisions.
+
+### AC-47 · Before/after snapshot as an apply verification record
+Strength: Worth exploring
+Source: bytedance-deer-flow, "Before/after snapshot diff as an apply verification record"
+Files: src/apply-adhoc-diff.js, src/apply-adhoc-diff.test.js, src/apply-task.js
+
+Problem:
+`applyAdhocDiff` in src/apply-adhoc-diff.js applies a patch to the repo and returns `{ files }`, the list of files the patch claims to touch. Nothing records what actually changed on disk. On failure, `restoreFilesAfterFailedApply` rolls files back to HEAD, but on success no independent before/after comparison is kept. The 3-way fallback path can also touch files beyond the patch's own list, and those changes are currently invisible. Reviewers therefore rely on the worker's account of the apply rather than an observed record of it.
+
+Solution:
+Snapshot the whole target tree, not just the patch's declared file list. Concretely, the snapshot covers every path from `git ls-files -z --cached --others --exclude-standard`, hashed by content (sha256). Take the snapshot immediately before the `git apply` call in `applyAdhocDiff`. Take the second snapshot after the apply and the acceptance gate succeed, in the success path of src/apply-task.js. Diff the two snapshots into a structured result:
+- a summary (counts of added, modified, deleted, and untouched paths);
+- per-path entries with `path`, `status` (added, modified, deleted, or untouched), and `before`/`after` content hashes.
+
+Because the scope is the full tree, any file changed during the apply window appears in the diff, whether or not the patch listed it. This includes files touched by the 3-way fallback. Paths already dirty before the apply show up only if their content changed during the apply window, so pre-existing uncommitted work is not misreported as the patch's effect.
+
+Return the record from `applyAdhocDiff` alongside `files`. In src/apply-task.js, attach it to the queue item before commit so majority-vote reviewers can use it as ground truth. Take only the snapshot-diff-result shape from the original finding, not any event-store plumbing. Cover the record shape, the out-of-list-change case, and the pre-dirty-file case in src/apply-adhoc-diff.test.js.
+
+Benefits:
+The apply step gets an independent record of what changed on disk, separate from the worker's claim. A mismatch between the patch's declared files and the observed changes becomes visible to reviewers. The 3-way fallback gets a checkable outcome, since any file it changes outside the patch's list appears in the record.
