@@ -68,6 +68,7 @@ class EndToEndTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"AGENT_MANAGER_INSTANCES_DIR": str(self.dir)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        os.environ.pop("AGENT_MANAGER_CRITICAL_STATE_DIR", None)  # never the real machine-wide slot (restored by patcher.stop)
         self.client = app.app.test_client()
 
     def test_empty_then_set_then_a_second_is_409_with_the_reason_then_clear(self):

@@ -4,7 +4,7 @@
 // Owner, 2026-12-01: "Critical state is meant to be fill the Gap that premium tasks filled except that only one task/ feature can be critical at a
 // time. It is a higher priority than premium and cannot be queued in sequence."
 //
-// One slot, one file: <shared instances dir>/critical-state.json = { type: 'task' | 'feature', id, setAt, setBy }. It lives next to the feature rank
+// One slot, one file: <AGENT_MANAGER_CRITICAL_STATE_DIR, else the shared instances dir>/critical-state.json = { type: 'task' | 'feature', id, setAt, setBy }. It lives next to the feature rank
 // map (not in one project's pipeline dir) because the slot is global: lanes claim across projects and there is exactly one critical thing.
 //   - set while the slot is taken is REFUSED with a reason naming the current holder: there is no waiting list. Clear first, then set.
 //   - a critical TASK covers that task and, when it was split, the pieces of its hub. A critical FEATURE covers every task whose feature slug is
@@ -28,7 +28,15 @@ const AUDIT_FILE = 'critical-claim-audit.log';
 const TYPES = ['task', 'feature'];
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,299}$/;
 
-const statePath = (pipelineDir) => path.join(sharedInstancesDir(pipelineDir || process.cwd()), FILE_NAME);
+// ONE slot for the whole machine (2026-12-02, carried by hand; Feature Forge 'Critical state' FF-8): AGENT_MANAGER_CRITICAL_STATE_DIR, when set, is the
+// single folder every reader and writer uses, whatever project is active and whatever AGENT_MANAGER_INSTANCES_DIR a lane runs with. Without it the
+// slot followed sharedInstancesDir(pipelineDir) -- <pipelineDir>/instances, or the lane's AGENT_MANAGER_INSTANCES_DIR -- so switching the active
+// project silently moved the lanes to a different (empty) slot file (2026-12-02: agent-manager/instances vs agent-manager-pipeline-ops-pipeline/
+// instances). Unset keeps that old per-project behaviour, which every test relies on; the setting goes in agent-manager.env, read on each call.
+const statePath = (pipelineDir) => {
+  const shared = String(process.env.AGENT_MANAGER_CRITICAL_STATE_DIR || '').trim();
+  return path.join(shared || sharedInstancesDir(pipelineDir || process.cwd()), FILE_NAME);
+};
 
 // The registered project root whose queue holds <id>.json (pending, review or adhoc), or null. Run once per slot: at set time, or at read for an old slot
 // with no `project` key. Lazy require: pool-projects.js loads its own helpers, so a top-level require here is a cycle risk.
