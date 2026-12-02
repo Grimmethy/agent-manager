@@ -706,3 +706,25 @@ Keep the existing `decide` function pure so the locking stays confined to `takeT
 
 Benefits:
 Each lane's counter is updated from current state under mutual exclusion, so concurrent workers stop overwriting each other's counts and the every-Nth cadence stays predictable across lanes. A crashed worker cannot leave a permanent lock, so the starvation case the header describes (a lane going days without a turn) cannot be caused by this change. Contention or stale-lock failures fall back to the existing home-only behaviour instead of throwing. The change stays within `takeTurn` and its helpers and keeps the synchronous signature.
+
+### AC-50 · Re-ask a verdict vote once on an unparseable reply, quoting the bad reply back
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Closed candidate list + retry-with-feedback + tolerant reader for LLM verdicts"
+Files: the vote helper that `resolvedMajorityVote` calls (per the extraction map, `majorityVote` in the models plugin, src/local-client.js, step 6a). `src/review-vote-decision.js` is read-only for this item.
+
+Problem:
+The review verdict comes from a 3-vote majority over a closed set of three answers: approve, reject, and needs-changes. Votes that can't be classified are excluded from the tally and counted as vote errors. That exclusion is the intended behavior and should stay. The gap is that a vote whose reply can't be classified gets no second attempt. The model is never told what it returned or asked to answer from the closed set again. A reply that is merely malformed, such as one with a stray preamble, markdown, or a numbered list, is therefore lost as a missing vote. Repeated formatting misses can leave the review without a confident majority, even when the model's intent was clear. The current code records each failure but gives the model no feedback.
+
+Solution:
+Make two changes, both inside the vote helper and not in the review module:
+
+1. **Tolerant reader.** Before matching, normalize each reply. Trim whitespace, strip markdown emphasis and backticks, remove leading list numbering and trailing punctuation, and match case-insensitively against the three labels: `APPROVE`, `REJECT`, `NEEDS-CHANGES`. A reply that matches none of them after normalization is unparsed.
+
+2. **One re-ask on a failed parse.** Send the same prompt again with a short note. The note quotes the first 40 characters of the bad reply and restates the three allowed answers. A reply that still doesn't parse is excluded from the tally, as it is now, and is not defaulted to any side. The retry is limited to one attempt per vote.
+
+The closed set, the exclusion rule, and the decision logic in `src/review-vote-decision.js` stay the same. That module still receives only the tally and the `voteErrors` it already reads.
+
+Note: the identifiers `runVoteAndDecide`, `resolvedMajorityVote`, `classifyVote`, `realVoteCount`, and `voteErrors` come from the original draft and have not been checked against the source. Confirm them, along with the claim that the module already excludes unparsed votes and that repeated misses block the task, before accepting this item.
+
+Benefits:
+Malformed but clear replies get a normalization pass and one corrected attempt before they count as lost votes. Fewer tasks fall into the no-confident-majority block because of formatting alone. The closed set and the exclusion rule stay fixed, so a retry cannot turn an unclear reply into an approval. The quoted bad reply also makes `voteErrors` more useful for diagnosis, because each failed parse records why it failed.
