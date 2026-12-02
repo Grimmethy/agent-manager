@@ -877,6 +877,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   try {
     const verdict = await runAgenticDraftInWorktree(task, {
       runInWorktree: doRun,
+      maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
     const giveUp = await runGiveUpSplit(task, verdict);
