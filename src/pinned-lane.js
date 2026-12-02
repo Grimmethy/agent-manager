@@ -24,6 +24,7 @@ const path = require('path');
 const { setDisabled, isSwitchedOff } = require('./worker-switch.js');
 const { laneById } = require('./lanes.js');
 const gw = require('./gateway-control.js');
+const { readProjects } = require('./pool-projects.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -65,12 +66,23 @@ function cloudLane(laneId, env) {
   return lane;
 }
 
-// opts: { queueDir (required), env, gateway (the gateway-control API, injectable), now }
+// The pipeline dir of a REGISTERED project (projects.json, pooled or not) whose repo root is `project`; throws naming the reason when there is none.
+const realOr = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); } };
+function registeredPipelineDir(project, projectsPath) {
+  const want = realOr(project);
+  const entry = readProjects(projectsPath).find((e) => e && e.repoRoot && e.pipelineDir && realOr(e.repoRoot) === want);
+  if (!entry) throw new Error(`project ${project} is not registered in projects.json; the pin is refused`);
+  if (!fs.existsSync(path.join(entry.pipelineDir, 'queue'))) throw new Error(`project ${project} is registered but has no queue/ under ${entry.pipelineDir}`);
+  return entry.pipelineDir;
+}
+
+// opts: { queueDir (required unless project), project (repo root registered in projects.json), projectsPath, env, gateway (the gateway-control API, injectable), now }
 function pinTaskToLane(taskId, laneId, opts = {}) {
   const env = opts.env || process.env;
   const g = opts.gateway || gw;
-  const queueDir = opts.queueDir;
-  if (!queueDir) throw new Error('queueDir is required');
+  const pipelineDir = opts.project ? registeredPipelineDir(opts.project, opts.projectsPath || env.AGENT_MANAGER_PROJECTS_PATH) : (opts.queueDir ? path.dirname(opts.queueDir) : null);
+  const queueDir = opts.project ? path.join(pipelineDir, 'queue') : opts.queueDir;
+  if (!queueDir) throw new Error('queueDir is required (or a registered project)');
   if (!/^[A-Za-z0-9._-]+$/.test(String(taskId || ''))) throw new Error(`'${taskId}' is not a task id`);
 
   const lane = cloudLane(laneId, env);
@@ -87,7 +99,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
   const wasActive = g.isGatewayActive(unit, { env });
-  const pin = { taskId, laneId, unit, queueDir, gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
   writeJsonAtomic(pinFile(laneId, env), pin);
 
   const started = wasActive ? { ok: true } : g.startGateway(unit, { env });
