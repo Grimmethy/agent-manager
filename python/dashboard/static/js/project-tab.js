@@ -154,7 +154,7 @@ function drainsNoteHtml(status) {
 // Render shm-sweep status line: shows current /dev/shm inode usage and last sweep info.
 function _renderShmSweepStatus(shmSweep) {
   if (!shmSweep || shmSweep.sweeper_not_yet_run) {
-    return '<div class="meta">shm-sweep: not yet run</div>';
+    return '<div class="meta">shm: 0 free / 0 total | sweeper: not yet run</div>';
   }
   const inodeUsage = shmSweep.inode_usage || {};
   const lastSweep = shmSweep.last_sweep || {};
@@ -163,7 +163,7 @@ function _renderShmSweepStatus(shmSweep) {
   const timestamp = lastSweep.timestamp || 'unknown';
   const removedCount = lastSweep.removed_count || 0;
   const formattedTime = timestamp !== 'unknown' ? new Date(timestamp).toLocaleString() : 'unknown';
-  return `<div class="meta">shm-sweep: ${free} free of ${total} inodes, last sweep ${formattedTime} (removed ${removedCount})</div>`;
+  return `<div class="meta">shm: ${free} free / ${total} total | last sweep: ${formattedTime} (removed ${removedCount})</div>`;
 }
 
 async function refreshPipelineStatus() {
