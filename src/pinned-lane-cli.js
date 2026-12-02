@@ -10,6 +10,7 @@
 
 const path = require('path');
 const pl = require('./pinned-lane.js');
+const hook = require('./task-state-hook.js');
 
 function flag(args, name) { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; }
 
@@ -21,7 +22,7 @@ function main(argv = process.argv.slice(2), env = process.env) {
     return pl.pinTaskToLane(a, b, { env, queueDir: path.join(dir, 'queue') });
   }
   if (cmd === 'unpin') return pl.unpinLane(a, { env });
-  if (cmd === 'settle') return { settled: pl.settlePins({ env }) };
+  if (cmd === 'settle') return { settled: pl.settlePins({ env, onSettled: hook.onTaskLeftLane }) };
   if (cmd === 'status') return { pins: pl.listPins(env).map((p) => ({ ...p, position: pl.taskPosition(p) })) };
   throw new Error('usage: pinned-lane-cli.js pin <taskId> <laneId> [--pipeline-dir D] | unpin <laneId> | settle | status');
 }
