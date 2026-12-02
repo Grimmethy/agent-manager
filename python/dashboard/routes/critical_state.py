@@ -73,8 +73,8 @@ def set_critical(body, run=None):
     return {"ok": False, "error": str(data.get("error") or err or "not set")}, 400
 
 
-def clear(run=None):
-    data, code, err = _answer(run, "clear")
+def clear(run=None, by="dashboard"):
+    data, code, err = _answer(run, "clear", "--by", by)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500
     return data, 200

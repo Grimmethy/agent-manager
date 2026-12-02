@@ -87,6 +87,18 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/critical").get_json()["critical"], None)
         self.assertEqual(self.client.post("/api/critical", json={"type": "task", "id": "adhoc-x-1796000000001"}).status_code, 200)
 
+    def test_dashboard_clear_writes_one_ledger_line_with_by_dashboard(self):
+        self.client.post("/api/critical", json={"type": "feature", "id": "feature-a"})
+        res = self.client.post("/api/critical/clear")
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(set(body.keys()), {"ok", "cleared"})
+        self.assertEqual(body["cleared"]["id"], "feature-a")
+        rows = [json.loads(line) for line in (self.dir / "slot-ledger.jsonl").read_text().splitlines() if line.strip()]
+        clears = [row for row in rows if row.get("outcome") == "clear"]
+        self.assertEqual(len(clears), 1)
+        self.assertEqual(clears[0]["by"], "dashboard")
+
     def test_a_bad_body_is_400_and_writes_nothing(self):
         self.assertEqual(self.client.post("/api/critical", json={"type": "task", "id": "has space"}).status_code, 400)
         self.assertEqual(self.client.post("/api/critical", json={"id": "x"}).status_code, 400)
