@@ -20,6 +20,10 @@ if ! "$ONCE"; then export AGENT_MANAGER_DAEMON_PID="$$"; fi
 # resumes, seeds and claims premium tasks only, so it can never take (or generate) that project's regular work. Ignored without --once.
 PREMIUM_ONLY=false
 if "$ONCE" && [[ "${AGENT_MANAGER_PREMIUM_ONLY_TICK:-}" == "true" ]]; then PREMIUM_ONLY=true; fi
+# Critical reach recursion guard + stuck backoff: a borrowed tick must not itself borrow (nested borrowing), and a critical task that is stuck
+# in another project must not cause a nested spawn every tick (backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS, default 300, 0 = no backoff).
+CRITICAL_BORROW_TICKS=0
+if "$ONCE" && [[ "${AGENT_MANAGER_CRITICAL_BORROW_TICK:-}" == "true" ]]; then CRITICAL_BORROW_TICKS=1; fi
 # Exit 0 when the task file's top-level premiumPriority is true (same test as pool-projects.js hasPremium).
 is_premium_file() {
   node -e 'try{process.exit(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).premiumPriority===true?0:1)}catch(e){process.exit(1)}' "$1" 2>/dev/null
@@ -693,6 +697,52 @@ pinned_project_draft() {
   return 0
 }
 
+# Critical reach (FF-6): when the critical slot (src/critical-state.js) names a task in ANOTHER registered project, run ONE borrowed --once tick there, the way
+# borrow_premium_from_projects does. Inside that tick the claim order already puts the critical task and its hub pieces first. Returns 0 when the borrowed tick did work,
+# 1 otherwise (no critical task elsewhere, or it claimed nothing) so the home tick runs as usual. A slot naming home, or an empty slot, is skipped.
+# Recursion guard: a borrowed tick must not itself borrow (CRITICAL_BORROW_TICKS > 0 means we are in a borrowed tick).
+# Backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS (default 300, 0 = no backoff). If the critical task is stuck in another project, skip borrowing for the backoff period.
+borrow_critical_from_project() {
+  if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
+  local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
+  if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
+    local last_borrow="${CRITICAL_BORROW_LAST_AT:-0}"
+    local now_secs
+    now_secs="$(date +%s)"
+    if (( now_secs - last_borrow < backoff_secs )); then
+      printf 'critical-borrow %s: backoff (last borrow %s secs ago, backoff %s secs)\n' "$INSTANCE_ID" "$(( now_secs - last_borrow ))" "$backoff_secs" >>"$LOG_FILE"
+      return 1
+    fi
+  fi
+  local target='' env_args=() rc=0
+  target="$(node -e '
+    const fs = require("fs");
+    const cs = require(process.argv[1] + "/src/critical-state.js");
+    const pp = require(process.argv[1] + "/src/pool-projects.js");
+    const slot = cs.readCritical(process.argv[2]);
+    if (!slot || !slot.project) process.exit(0);
+    const home = fs.realpathSync(process.argv[2]);
+    const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
+    if (!hit || fs.realpathSync(hit.pipelineDir) === home) process.exit(0);
+    process.stdout.write(hit.pipelineDir);
+  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" 2>>"$LOG_FILE")" || return 1
+  [[ -n "$target" ]] || return 1
+  mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$target" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  (( ${#env_args[@]} > 0 )) || return 1
+  printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$target"
+  CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
+  CRITICAL_BORROW_LAST_AT="$(date +%s)"
+  env "${env_args[@]}" AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
+  CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
+  if (( rc == 10 || rc == 11 )); then
+    did_work=true
+    if (( rc == 11 )); then TICK_HAD_INFRA_FAILURE=true; fi
+    return 0
+  fi
+  if (( rc != 0 )); then printf '[worker-%s] critical borrowed tick from %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc" >&2; fi
+  return 1
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home tick: when the home project has no premium work for this lane
 # and another registered project (pooled or not) does, run ONE premium-only --once tick there (least-recently-premium-borrowed first) and
@@ -791,6 +841,7 @@ while :; do                                                                     
   printf '[worker-%s] tick at %s — searching for new drafts...\n' "$INSTANCE_ID" "$(date -u '+%FT%T.%NZ' 2>/dev/null)"    # status message at top of each iteration — same information PowerShell's Write-Verbose emits but using printf for format-safety (avoids issues if variable contents include '%' characters which would be interpreted as string-formatting directives by `echo -e` on some systems, breaking log output).
   write_heartbeat_file "$INSTANCE_ID" "idle" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"   # so the dashboard's Workers tab sees this instance exists even on a tick that claims nothing -- previously never called anywhere in this script, which is why no workers ever showed up regardless of whether the process was alive.
 
+  if borrow_critical_from_project; then end_of_tick_pause; continue; fi   # FF-6: a critical task in another project is claimed first (one borrowed tick)
   mkdir -p "$HOME_LOGS" 2>/dev/null                                              # ensure base home logs dir exists — PowerShell's New-Item creates the folder automatically when it doesn't exist (we mirror that behavior explicitly here because bash's redirection won't auto-create parent dirs the way PS does).
   [[ -r "$HOME_LOGS" ]]                                                          || mkdir -p "$HOME_LOGS"                  # ensure log dir exists (might not have been created yet between launch.sh running and this script actually reaching this step). Same pattern as PowerShell's `$logFolder = if (-not (Test-Path $dir)) { New-Item ... } else { $dir }` conditional creation block which is what we're replacing with simpler shell here.
 
