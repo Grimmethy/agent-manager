@@ -844,7 +844,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
 // words ("com", "net", "org") can never read as "a path".
 const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
 
-function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = []) {
+function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = [], gitRef) {
   const warnings = [];
   const unconfirmedCitations = [];
   // No grounding material -> nothing to strip, but the symbol-presence warning below reads the REPO (not sourceText), and local-draft's pre-filter calls
@@ -886,7 +886,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
       const fileContents = new Map();
       for (const claimedPath of citedPaths) {
         try {
-          const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+          const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
           if (resolvedPath) fileContents.set(claimedPath, fs.readFileSync(resolvedPath, 'utf8'));
         } catch { /* unreadable/unresolvable -> fail-open, no warning */ }
       }
@@ -930,7 +930,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
 // CREATE targets are deliberately excluded (extractCreateModeTargets) for the same reason
 // checkDraft excludes them: a path that doesn't exist YET is the normal, correct shape for
 // a create claim, not fabrication.
-function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
+function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
   const failures = [];
   const createModeTargets = extractCreateModeTargets(draftText);
 
@@ -944,7 +944,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
     const claimedLine = parseInt(token.slice(lastColon + 1), 10);
     seenPaths.add(claimedPath);
     if (createModeTargets.has(claimedPath)) continue;
-    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) {
       failures.push(`fabricated path: ${token}`);
       continue;
@@ -963,7 +963,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
 
   for (const claimedPath of barePaths) {
     if (seenPaths.has(claimedPath) || createModeTargets.has(claimedPath)) continue;
-    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) failures.push(`fabricated path: ${claimedPath}`);
   }
 
@@ -1066,7 +1066,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
   const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref);
-  const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots);
+  const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
   if (unconfirmedCitations.length > 0) {
