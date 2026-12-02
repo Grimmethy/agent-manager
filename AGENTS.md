@@ -350,6 +350,20 @@ self-contained, tested unit of work as a race against the next `resetToMain()` -
   function name) to check before spending time on recovery that isn't needed. If it comes
   back empty, *then* treat it as a real wipe and check `git stash list`.
 
+### The apply clone must stay clean (any repo, not just this one)
+
+Apply refuses to run on a repo with modified tracked files ("apply clone is dirty"). Keep every checkout clean.
+
+1. Before finishing, run `git status --untracked-files=no` in every repo you touched. Commit your own work locally. Never push unless asked.
+2. When apply is blocked as dirty, name the dirty files first with `git status`. Clean up with a labelled stash or a commit. Never discard or reset.
+3. A dirty `Docs/*_CANDIDATES.md` is generated pipeline output. Stash it with a label, and leave it alone while `apply-task.js --batch` is running.
+4. Requeue only records whose `blockedReason` is the dirty clone, and only for repos that are clean now: `POST /api/task/blocked/<id>/requeue?project=<repoRoot>`. Never requeue a pile into a still-dirty repo.
+5. A bulk requeue adds load to the pipeline. Say so in your report.
+
+The code fix is tracked as the Feature Forge entry "Dirty apply clones stop piling up" (HUB0349, HUB0350). It is not merged; do not describe it as done.
+
+Trim this subsection when the dirty-apply-clone feature entry has merged.
+
 ## Local model and GPU: never call Ollama directly; go through the arbiter
 
 - A session or agent never calls Ollama (`localhost:11434`, `/api/chat`, `/api/generate`) directly, not even to "just test". A direct call bypasses the arbiter and overlaps pipeline calls on the one shared model. On 2026-11-25 a session's hand-run grill rounds held `ornith:35b` for up to ~7.7 minutes beside live pipeline calls.

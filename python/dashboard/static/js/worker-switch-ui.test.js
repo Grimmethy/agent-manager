@@ -166,6 +166,14 @@ test('enableBody: no limit sends exactly {enabled:true}; 12 and other 36 add hou
   for (const bad of [0, -1, 'abc', '', undefined]) assert.equal(b('other', bad), null);
 });
 
+test('a past on-until lane renders as switched off, never as on until', () => {
+  const { ctx } = load();
+  ctx.__i = { instanceId: 'worker-cloud', status: 'idle', switchable: true, disabled: true, onUntil: '2020-01-01T00:00:00Z' };
+  const html = vm.runInContext('buildWorkerSwitchHtml(__i, "")', ctx);
+  assert.ok(html.includes('switched off: on-until time passed'), html);
+  assert.ok(!html.includes('on until'), html);
+});
+
 test('onUntilText: today, tomorrow and null', () => {
   const { ctx } = load();
   const t = (iso, now) => { ctx.__i = iso; ctx.__n = now; return vm.runInContext('onUntilText(__i, __n)', ctx); };

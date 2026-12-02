@@ -1522,3 +1522,36 @@ test('resolveAgenticDraft: forcedSummary with REAL text but no RESOLUTION line s
     assert.ok(!task.turnBudgetExhausted);
   });
 });
+
+test('resolveAgenticDraft: premature budget-exhausted tag (9 of 35) with partial diff still requeues, but does not spend a continuation', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    const task = { id: 'prem-1', agenticContinuationCount: 0 };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nout of budget', forcedSummary: false, turnsUsed: 9, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+      maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.agenticContinuationCount, 0);
+    assert.match(task.priorPartialDiff, /a\.txt/);
+    assert.deepEqual(task.prematureBudgetTag, { turnsUsed: 9, maxTurns: 35 });
+    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+  });
+});
+
+test('resolveAgenticDraft: budget-exhausted tag at 30 of 35 turns is NOT premature and still spends a continuation', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    const task = { id: 'prem-2', agenticContinuationCount: 0 };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nout of budget', forcedSummary: false, turnsUsed: 30, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+      maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.agenticContinuationCount, 1);
+    assert.equal(task.prematureBudgetTag, undefined);
+    assert.doesNotMatch(out.blockedReason, /premature budget tag/);
+  });
+});
