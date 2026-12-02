@@ -39,6 +39,7 @@ PID_DIR="${HOME}/.local/state/agent-manager/pids"
 mkdir -p "$PID_DIR" 2>/dev/null
 # Shared with python/dashboard/app.py (proactive_sweep_lock_path): whoever starts the proactive decompose sweep takes this lock first.
 PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
+BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 
 # HOME_LOGS: temp dir for watchdog status logs (same shape PS pipeline-doctor.ps1 uses).
 HOME_LOGS="$(mktemp -d)"
@@ -296,8 +297,10 @@ while :; do
     # done/ from the dashboard merge route (python), apply-task (node) and sweeps, so there is no single writer to announce; the one signal all of them leave is the
     # mtime of queue/done (plus the brain dump file's own mtime). Idle cost: two stat calls and this node start; reconcile only runs when one moved, and a 6 hour
     # full run counts what the mtimes missed. AGENT_MANAGER_BRAIN_DUMP_RECONCILE=off|dry-run|on (default dry-run). See brain-dump-reconcile-sweep.js.
-    brain_dump_reconcile_result="$(node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js" 2>>"${HOME_LOGS}/brain-dump-reconcile-sweep.log")"
-    printf '[watchdog] brain-dump-reconcile-sweep: %s\n' "$brain_dump_reconcile_result" >&2
+    # Run DETACHED and single-instance (2026-12-02, measured: a run took 20 to 28 minutes at 100% CPU, three times in one day, and ran INLINE in this tick, so all 14
+    # triggers (merger, manager, drains) and the restart of dead lanes waited behind it). start_singleton_bg takes a kernel lock (a second tick never starts a second copy)
+    # and the sweep's one JSON summary line goes to its log, like the proactive sweep below.
+    start_singleton_bg "$BRAIN_DUMP_RECONCILE_LOCK" "${HOME_LOGS}/brain-dump-reconcile-sweep.log" node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js"
 
     # Expiry sweep (2026-09-24, change_review flood): retires a QUEUED task whose subject went stale while it waited, for any source that
     # declares an `expiry` hook on its registration (change_review: a review of a commit older than its recency window). Source-agnostic --
