@@ -555,3 +555,17 @@ If the candidate fails the confidence check, or if the mean of the sanity answer
 
 Benefits:
 Shaky medium-confidence flags are less likely to be stamped on a weak 2-of-3 vote. Each vote carries more information without adding model calls, because the sanity questions share the existing request. Skipping missing answers keeps a partly answered voter from distorting the result. The change is contained in one module and does not touch the queue state machine.
+
+### AC-42 · Whitelist proposal-shape check with specific retry reasons in the decompose draft gate
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Strict whitelist validation gate returning (ok, message)"
+Files: src/lib/decompose-draft-gate.js
+
+Problem:
+`validateDecomposeDraft` in src/lib/decompose-draft-gate.js answers only whether the draft contains a parseable JSON array of sub-task proposals. Once `parseSubTaskProposals` returns a non-empty array, the gate returns `{ ok: true, subTasks, reformatted }` without looking at the keys or types inside each proposal. The file's own header describes each proposal as `{title, rawText[, after]}`, but nothing in the gate enforces that. A local-model draft that invents a key, or sends `title` as a number, passes the gate and reaches the review/apply queue. The only failure reason the gate can produce is the generic `'No valid JSON array of sub-task proposals found in draft'`, which says nothing about what is wrong, so a retry prompt built from it gives the local worker nothing to correct.
+
+Solution:
+Keep the existing two-step flow, then add a third step in `validateDecomposeDraft` that runs over `subTasks` before the `ok: true` return. Use a fixed allowed-key set of `title`, `rawText` and `after`. For each proposal, reject any key outside that set and name the key and the array index in the reason, for example `"proposal 2 has unknown key 'priority'; allowed: title, rawText, after"`. Check types before values, so `title` and `rawText` must be non-empty strings and `after` may be absent or a string. Each failure returns `{ ok: false, reason }` as a single line, using the same return shape callers already receive. Leave the existing error class `DecomposeDraftSchemaError` in the same file unchanged. Its message is the place a caller would pass the new reason, but nothing in this file needs to change for it. Only the design is taken from the original finding: unknown-key rejection, type checks before value checks, and one actionable line per error. The skill-specific rules (name format, length limits, banned characters) are not used.
+
+Benefits:
+Structurally broken drafts fail deterministically before they enter the review queue, which is cheaper than spending a majority-vote review round on them. The reason string names the exact key or index to fix, so it can be sent back to the local worker as retry feedback. The gate's output contract does not change, so existing callers of `validateDecomposeDraft` are unaffected.
