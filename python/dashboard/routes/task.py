@@ -75,6 +75,31 @@ def _qdir_for_request(body=None, queue_only=False):
         return (qdir, None) if qdir else (queue_dir(), None)
     return (scope["qdir"], scope) if scope else (queue_dir(), None)
 
+
+def _hub_project_for_request(body=None):
+    """(pipeline_dir, repo_root, error_response) for hub routes (2026-11-10, HUB1112).
+
+    Mirrors _qdir_for_request's project lookup but answers 409 with a reason for an
+    unregistered project instead of aborting 404. Returns (None, None, (jsonify, 409))
+    when the project is not registered, so the caller can return the error response
+    directly. Returns (pipeline_dir, repo_root, None) when the project is registered
+    (or absent, in which case pipeline_dir is the active project's pipeline dir and
+    repo_root is the active repo root).
+    """
+    from app import get_active_repo_root, queue_dir
+    project = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+    if not project:
+        return queue_dir().parent, get_active_repo_root(), None
+    import branch_projects
+    try:
+        scope = branch_projects.resolve_scope(project, get_active_repo_root())
+    except LookupError as e:
+        return None, None, (jsonify({"ok": False, "reason": str(e)}), 409)
+    if scope is None:
+        return queue_dir().parent, get_active_repo_root(), None
+    return scope["qdir"].parent, scope["repoRoot"], None
+
+
 # 2026-09-17, root-caused live: /resolve and /answer below both move a held task from
 # queue/needs-clarification/ into queue/adhoc/ for "a fresh draft pass", but neither ever
 # clears the STALE blockedReason/blockedStage/status/localRejectCount fields the task
@@ -413,9 +438,9 @@ def api_hub_add_piece(hub_id):
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         abort(400, description="body must be a JSON object")
-    qdir, _scope = _qdir_for_request(body)
-    if not qdir:
-        abort(404)
+    pipeline_dir, repo_root, err = _hub_project_for_request(body)
+    if err is not None:
+        return err
     adopt = body.get("adopt")
     title = body.get("title")
     raw_text = body.get("rawText")
@@ -424,11 +449,14 @@ def api_hub_add_piece(hub_id):
     if not adopt and not (isinstance(title, str) and title.strip() and isinstance(raw_text, str) and raw_text.strip()):
         abort(400, description="give a title and a rawText for a new piece, or adopt: <child id>")
     script = PACKAGE_ROOT / "src" / "hub-add-piece.js"
-    args = ["node", str(script), hub_id, "--pipeline-dir", str(qdir.parent), "--who", "dashboard"]
+    args = ["node", str(script), hub_id, "--pipeline-dir", str(pipeline_dir), "--who", "dashboard"]
     reason = body.get("reason")
     if isinstance(reason, str) and reason.strip():
         args += ["--reason", reason.strip()]
     tmp_path = None
+    env = {**os.environ, **read_env_file(ENV_FILE_PATH)}
+    if repo_root:
+        env["HUB_REPO_ROOT"] = str(repo_root)
     try:
         if adopt:
             args += ["--adopt", adopt.strip()]
@@ -444,7 +472,7 @@ def api_hub_add_piece(hub_id):
             args += ["--title", title.strip(), "--prompt-context-file", tmp_path]
             if isinstance(body.get("dependsOn"), list) and body["dependsOn"]:
                 args += ["--depends-on", ",".join(str(d) for d in body["dependsOn"])]
-        cp = subprocess.run(args, capture_output=True, text=True, timeout=60, env={**os.environ, **read_env_file(ENV_FILE_PATH)})
+        cp = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
         result = json.loads((cp.stdout or "{}").strip().splitlines()[-1])
     except Exception as e:  # noqa: BLE001 -- surface a clean error, never a stack trace
         abort(500, description=f"add-piece failed: {e}")
