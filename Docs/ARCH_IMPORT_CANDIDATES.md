@@ -523,3 +523,99 @@ Add a typed reason to each check entry, in the spirit of the deer-flow "diff una
 
 Benefits:
 A failed acceptance check says why it failed. A timeout or output flood is no longer mistaken for a code defect, and a gate or reviewer that sees `truncated: true` knows it is judging incomplete evidence and can abstain or escalate instead of trusting a cut-off tail. Small-context local models still get a bounded detail string, but with an honest marker instead of silent cutting.
+
+### AC-40 · Deterministic artifact check before the review vote in auto-confirm-review
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Post-hoc deterministic verification of tool output"
+Files: src/auto-confirm-review.js, src/auto-confirm-review.test.js
+
+Problem:
+`src/auto-confirm-review.js` decides whether a held forensics or debrief report is filed or archived using only a small majority vote of model CONFIRM or DENY answers. The forensics prompt asks the model whether the report's RECOMMENDED FOLLOW-UP FIX should become an AC-NNN candidate, and the model reads the report text itself. Nothing mechanical checks that the report contains the sections the downstream step needs, such as a well-formed candidate block. A model can vote CONFIRM on a report whose structure is broken, and the gate has no structured evidence to weigh against that vote. The test file `src/auto-confirm-review.test.js` covers vote counts and stamps, but it has no case for a report whose structure is wrong.
+
+Solution:
+Add a deterministic check that runs on the held artifact before any votes are requested. It re-reads the report, looks for the required sections by pattern, and returns a small structured verdict: `status` (pass or fail), a total count of problems, a per-type summary, and at most 20 locations. The gate then passes that verdict into the vote prompt as evidence. A failing structural check holds the task for a human and does not reach a CONFIRM. The check is pure code with no model call, so it is cheap and runs on every held task. The shape (deterministic check, structured verdict, capped detail) is taken from the finding. The check itself is specific to this pipeline's report formats, not copied from the original.
+
+Benefits:
+A CONFIRM can no longer come from a model vote alone when the artifact is structurally broken. Humans get a short, capped list of concrete problems instead of a vote outcome with no reason. The new tests in `src/auto-confirm-review.test.js` can pin the verdict shape for both the forensics and debrief report types.
+
+### AC-42 · Whitelist proposal-shape check with specific retry reasons in the decompose draft gate
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Strict whitelist validation gate returning (ok, message)"
+Files: src/lib/decompose-draft-gate.js
+
+Problem:
+`validateDecomposeDraft` in src/lib/decompose-draft-gate.js answers only whether the draft contains a parseable JSON array of sub-task proposals. Once `parseSubTaskProposals` returns a non-empty array, the gate returns `{ ok: true, subTasks, reformatted }` without looking at the keys or types inside each proposal. The file's own header describes each proposal as `{title, rawText[, after]}`, but nothing in the gate enforces that. A local-model draft that invents a key, or sends `title` as a number, passes the gate and reaches the review/apply queue. The only failure reason the gate can produce is the generic `'No valid JSON array of sub-task proposals found in draft'`, which says nothing about what is wrong, so a retry prompt built from it gives the local worker nothing to correct.
+
+Solution:
+Keep the existing two-step flow, then add a third step in `validateDecomposeDraft` that runs over `subTasks` before the `ok: true` return. Use a fixed allowed-key set of `title`, `rawText` and `after`. For each proposal, reject any key outside that set and name the key and the array index in the reason, for example `"proposal 2 has unknown key 'priority'; allowed: title, rawText, after"`. Check types before values, so `title` and `rawText` must be non-empty strings and `after` may be absent or a string. Each failure returns `{ ok: false, reason }` as a single line, using the same return shape callers already receive. Leave the existing error class `DecomposeDraftSchemaError` in the same file unchanged. Its message is the place a caller would pass the new reason, but nothing in this file needs to change for it. Only the design is taken from the original finding: unknown-key rejection, type checks before value checks, and one actionable line per error. The skill-specific rules (name format, length limits, banned characters) are not used.
+
+Benefits:
+Structurally broken drafts fail deterministically before they enter the review queue, which is cheaper than spending a majority-vote review round on them. The reason string names the exact key or index to fix, so it can be sent back to the local worker as retry feedback. The gate's output contract does not change, so existing callers of `validateDecomposeDraft` are unaffected.
+
+### AC-43 · Count and log the votes majorityVote silently drops
+Strength: Worth exploring
+Source: bytedance-deer-flow, "Tolerant, deduplicating reader for loosely structured entries"
+Files: src/claude-client.js, src/local-client.js, src/claude-client.test.js
+
+Problem:
+In `majorityVote()` in src/claude-client.js, two paths discard a vote with no trace: a result flagged `degenerate` hits `continue`, and a response whose `classify()` returns null is never pushed into `votes`. The only accounting is the `voteErrors` array for calls that threw. A local model that emits malformed or empty verdicts therefore shrinks the effective sample, and the returned tally looks like a clean n-vote result. Nothing records that a vote was lost, so a run that reached quorum on 2 of 5 usable votes is indistinguishable from one that had 5. The same silent-drop pattern appears in the mirrored `majorityVote()` in src/local-client.js, which the harness documents as an exact twin of the Claude version.
+
+Solution:
+Make the same change in both copies so they stay identical. Keep the current behavior: malformed or degenerate votes still don't count toward the tally. Add a `dropped` array alongside `votes` and `voteErrors`, where each entry records a short reason (`'degenerate'` with the degenerate kind, or `'unclassified'`) and the vote index. Return it with the existing result object so callers can see how many votes were discarded and why. The per-call loop can't produce duplicate votes, so no dedupe step is needed.
+
+Apply the change to `majorityVote()` in src/local-client.js in the same commit, keeping the two bodies textually identical. If src/local-client.js has its own test file, add the same test there; that file was not visible when this draft was written.
+
+Test scope: the header of src/claude-client.test.js, as visible to me, says that `call()`'s retry-on-degenerate loop and `majorityVote()`'s tally logic are "intentionally" excluded, but the sentence is truncated in my copy. Before landing the change, read the full sentence. If it excludes tally logic outright, the test below cannot live in this file as written. In that case, either move the test to a file whose scope covers `majorityVote()`, or get the header scope amended first. The test itself stubs `classify` to return null for one vote and a degenerate response for another, then asserts that the tally excludes both and that `dropped` reports both with their reasons. It does not exercise the retry loop.
+
+Benefits:
+Callers and the dashboard can distinguish "the model agreed" from "most of the model's answers were unusable," which is the difference that matters when a local model is unreliable. The change is additive: the tally logic and early-exit are untouched, and the returned shape gains a field instead of changing one. Because both copies change together, the mirror invariant holds. The cost of keeping them in sync, and of any future port, should be stated when the change lands.
+
+### AC-44 · Collect every substance problem in one pre-apply pass, not just the first
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Validate-then-apply gate with exhaustive error collection"
+Files: src/adhoc-diff-sanity.js, src/adhoc-diff-sanity.test.js
+
+Problem:
+The adhoc diff gate in `src/adhoc-diff-sanity.js` reports one problem per check. `adhocDiffSubstanceProblem` and `adhocNoChangesClaimProblem` each return a single `{ code, reason, retryFeedback }` object, so a draft with several structural faults (for example a false file-creation claim, a forbidden path, and a missing citation block) surfaces only the first one. The drafting model then gets one error, retries, and may hit the next fault on the following attempt. Each of those retries costs a draft cycle, and the cost falls hardest on weaker local models, which tend to repeat the same class of error when they are told only one thing is wrong. The existing tests in `src/adhoc-diff-sanity.test.js` assert on the singular `p.code` and `p.reason`, which confirms the one-error contract.
+
+Solution:
+Keep the existing checks and their codes, but have the gate run every check and collect all failures into a list before returning. Each entry keeps its `code`, `reason`, and `retryFeedback`. The retry prompt is built from the full list, and each entry names the valid alternative where one exists, such as the paths the task is allowed to touch or the citation format that is expected. The gate still returns a single verdict: if any check failed, nothing is applied and the draft goes back for another attempt. Existing single-problem callers keep working by reading the first entry of the list, and the new tests in `src/adhoc-diff-sanity.test.js` should cover a draft that fails two checks at once. The review majority vote stays where it is, behind this pre-apply gate.
+
+Benefits:
+Drafts that are structurally wrong are rejected before any vote is spent on them. A retry receives the complete set of faults and their valid alternatives in one message, so fewer retry cycles are needed, and that matters most for weaker local models.
+
+### AC-45 · Record a reason string beside the complexity tier
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Ordered first-match rule table with a reason string"
+Files: src/task-complexity-score.js
+
+Problem:
+`scoreTaskComplexity` in `src/task-complexity-score.js` returns a `suggestedTier` of `'low'` or `'high'` from a single threshold (`score <= 1`), but returns no reason for it. The result carries the factor breakdown, so a reader can rebuild the score, yet the tier itself is unexplained. A later routing pass that consumes this tier would have no record of why a task was sent to the cheap or the reasoning model. The file says the score is informational only and is not yet wired into `providerFor()` or `reasoningTierFor()`. Nothing is recorded about a tier decision today, so none can be audited later. By contrast, `policyChangeCheck` in `src/review-advisory-checks.js` already stores `route` and `reason` on `task.policyChange` and writes them to history. That is the pattern the tier lacks.
+
+Solution:
+Add a `tierReason` string to the object `scoreTaskComplexity` returns, in the same first-match style as the policy decision. For example: `score 0-1: 'low: at most one complexity factor fired'`, or `score 2-5: 'high: N factors fired (list)'`. Keep the existing `suggestedTier` value unchanged so no caller changes behaviour. This is a pure, additive change inside the inert function and does not touch routing. When the wiring is approved, the routing site should copy `tierReason` onto the task record the same way `policyChangeCheck` copies its reason, so each per-task tier decision can be read from the record and the review output. The wiring itself stays a separate sign-off, as the file already states. This change does not modify `src/review-advisory-checks.js`.
+
+Benefits:
+Any future per-task tier decision will carry its own explanation from the start, which makes routing decisions auditable without a second pass over the factors. The change costs one string per call, adds no I/O, and leaves current behaviour intact. It also brings the complexity scorer in line with the reason-recording already used in the review advisory checks.
+
+### AC-46 · Pull the requeue gate out of the sweep's git and queue I/O
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Separate pure decision logic from host wiring"
+Files: src/branch-conflict-readmit-sweep.js
+
+Problem:
+The header of `src/branch-conflict-readmit-sweep.js` states a set of gating rules: a task must be in done/ with terminalDisposition 'pending-merge', its branch must still exist on origin and be ahead of main, the conflict must be seen on two runs at least SETTLE_MS apart for the same head sha, there is at most one redraft per task, and a second conflict is reported as `exhausted`. In the visible code, the decision to requeue is interleaved with git fetches, the queue listing, and the state file. The `getSnapshot` closure lazily builds `buildQueueSnapshot(pipelineDir)`, and `liveSiblingsOnBranch` is handed that snapshot. The decision therefore cannot be exercised without a repository, a remote, and a queue directory, and the SETTLE_MS timing rule is only testable by controlling real time.
+
+The file also has an early exit that happens before any per-task work. With the journal enabled, a run that drained no `branch_merged` event and has no first sighting awaiting its second look returns before any queue listing, snapshot build, or per-branch git call. Any extracted gate has to reproduce that exit, or it will do git and queue work on runs that currently do none.
+
+Solution:
+Adapt the pattern the sweep already half-uses. Split the work into two pure functions, both taking plain objects with `now` and other nondeterminism passed in as parameters:
+
+1. A run-level gate, `shouldScanThisRun(runInput)`. Its input includes the drained `branch_merged` events, the journal-enabled flag, and the pending first-sighting records. It returns `false` in the case where the current code returns early, so the host skips listing, snapshot, and git calls. Otherwise it returns `true`.
+
+2. A per-candidate decision, `decideReadmit(candidateContext)`. Its context holds the task's disposition, the latest applied branch, whether the branch is ahead of main, whether a live sibling exists, the prior sighting (head sha and timestamp), the attempt count, and the current time. It returns one of `requeue`, `wait`, `exhausted`, or `skip`. The early-return case from step 1 is expressed as `skip` for any candidate the run-level gate has already excluded.
+
+The host code in this file builds these inputs from the git, queue, and journal reads, calls the pure functions, and performs the side effects. The existing scope rules stay the same, and the behaviour of the AGENT_MANAGER_CONFLICT_READMIT modes is unchanged. I have only seen the header and the visible `getSnapshot` code, so the exact function boundaries and the journal-state field names still need to be confirmed against the full file before any edit.
+
+Benefits:
+The two-sightings settle rule, the one-redraft limit, the exhausted path, and the no-work early exit could each be unit-tested with node:test using fixed timestamps and hand-built context objects, with no live queue, remote, or git repository. A regression in the gate would be caught by a test rather than by a stuck or wrongly requeued branch in production. The side-effecting code would shrink to a thin wrapper around the two decisions.
