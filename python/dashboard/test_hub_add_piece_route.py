@@ -111,6 +111,78 @@ class HubAddPieceRoute(unittest.TestCase):
         self.assertIn("switched off", r.get_json()["error"])
         self.assertEqual(len(self.hub_now()["subTasks"]), 3)
 
+    def test_a_registered_foreign_project_routes_the_piece_to_its_queue(self):
+        """POST /api/hub/<id>/pieces with ?project= on a registered non-active project lands the piece
+        in that project's queue and hub, not the active one (HUB1112)."""
+        import branch_projects
+        # Second project: its own pipeline with its own coordinating hub.
+        foreign_root = Path(tempfile.mkdtemp(prefix="hub-foreign-"))
+        foreign_pipeline = foreign_root / "pipeline"
+        foreign_q = foreign_pipeline / "queue"
+        foreign_q.mkdir(parents=True, exist_ok=True)
+        foreign_hub_id = "foreign-hub-99"
+        foreign_hub = {"id": foreign_hub_id, "title": "Foreign hub", "hubLabel": "HUB0999",
+                       "source": "manual", "domain": "adhoc", "subTasks": [{"id": "HUB0999-01-dummy", "title": "HUB0999 · 1/1 · dummy", "status": "pending-merge", "phase": "built"}],
+                       "history": [], "premiumPriority": False}
+        write(foreign_q / "coordinating" / f"{foreign_hub_id}.json", foreign_hub)
+        foreign_repo_root = str(foreign_root)
+
+        # Mock registered_projects so the foreign root looks like a registered project.
+        fake_registry = [
+            {"repoRoot": "/repo", "label": "active"},
+            {"repoRoot": foreign_repo_root, "label": "foreign"},
+        ]
+        fake_scope = {
+            "label": "foreign",
+            "repoRoot": foreign_repo_root,
+            "pipelineDir": str(foreign_pipeline),
+            "repoPath": Path(foreign_repo_root),
+            "qdir": foreign_q,
+        }
+        with mock.patch.object(branch_projects, "registered_projects", return_value=[
+            {"label": "active", "repoRoot": "/repo", "pipelineDir": str(self.pipeline), "active": True},
+            {"label": "foreign", "repoRoot": foreign_repo_root, "pipelineDir": str(foreign_pipeline), "active": False},
+        ]), mock.patch.object(branch_projects, "resolve_scope", return_value=fake_scope):
+            r = self.client.post(
+                f"/api/hub/{foreign_hub_id}/pieces",
+                json={"title": "foreign piece", "rawText": "do the foreign thing"},
+                query_string={"project": foreign_repo_root},
+            )
+        self.assertEqual(r.status_code, 200, r.get_json())
+        body = r.get_json()
+        self.assertTrue(body["ok"])
+        # The piece must land in the FOREIGN hub's subTasks, not the active one.
+        foreign_hub_data = json.loads((foreign_q / "coordinating" / f"{foreign_hub_id}.json").read_text())
+        foreign_ids = [s["id"] for s in foreign_hub_data["subTasks"]]
+        self.assertIn(body["id"], foreign_ids)
+        active_hub_data = json.loads((self.q / "coordinating" / "adhoc-big-task-111.json").read_text())
+        active_ids = [s["id"] for s in active_hub_data["subTasks"]]
+        self.assertNotIn(body["id"], active_ids)
+        # The child record itself must live in the foreign queue, not the active one.
+        child_file = foreign_q / "adhoc" / f"{body['id']}.json"
+        self.assertTrue(child_file.exists(), f"child not in foreign queue: {child_file}")
+
+    def test_an_unregistered_project_returns_409_with_reason(self):
+        """POST /api/hub/<id>/pieces with ?project= on an unregistered project returns 409 with a reason
+        before touching the JS subprocess (HUB1112)."""
+        import branch_projects
+        with mock.patch.object(branch_projects, "registered_projects", return_value=[
+            {"label": "active", "repoRoot": "/repo", "pipelineDir": str(self.pipeline), "active": True},
+        ]), mock.patch.object(branch_projects, "resolve_scope", side_effect=LookupError("'bogus-project' is not a registered project")):
+            r = self.client.post(
+                "/api/hub/adhoc-big-task-111/pieces",
+                json={"title": "t", "rawText": "r"},
+                query_string={"project": "bogus-project"},
+            )
+        self.assertEqual(r.status_code, 409)
+        body = r.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("reason", body)
+        self.assertIn("bogus-project", body["reason"])
+        # The hub must be untouched: no child record written, no subTask appended.
+        active_hub_data = json.loads((self.q / "coordinating" / "adhoc-big-task-111.json").read_text())
+        self.assertEqual(len(active_hub_data["subTasks"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
