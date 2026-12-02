@@ -334,6 +334,30 @@ test('adhoc: the preliminary check splits a fresh task straight to decompose, no
   });
 });
 
+test('adhoc: a coordinator piece (promptContext.decomposedFrom) is NOT split again by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-piece-noresplit', domain: 'adhoc', source: 'manual', title: 'one piece', promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-1' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: markTier,
+    });
+
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a leaf piece');
+    assert.equal(tierRan, true, 'the piece proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+    assert.equal((task.history || []).some((e) => /preliminary size check -> decompose/.test(e.detail || '')), false);
+  });
+});
+
 test('adhoc: the preliminary check is a no-op when no decompose-pass runner is registered (plugin not loaded) -- falls through to the normal tier, does not block', async () => {
   setDecomposePassRunner(null); // this file's test.before default -- restored below, not left null for later tests
   try {
