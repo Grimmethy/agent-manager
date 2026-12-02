@@ -41,7 +41,8 @@
 //   provider    optional 'ollama' (default, today's behaviour) | 'cloud'. A 'cloud' lane's ollamaUrl is the cloud-providers gateway (an
 //               Ollama-compatible endpoint that forwards to a cloud model), not a GPU. It is EXPLICIT and BOUNDED: it takes an OPTIONAL
 //               taskClasses allowlist (absent or null = any task source; a non-empty array = an allowlist; an empty array or non-array drops the entry), preempt must be 'never',
-//               and it cannot run a reviewer daemon. numCtx/numBatch are ignored (they describe a GPU). A cloud lane carries provider:'cloud'
+//               and it cannot run a reviewer daemon. numCtx/numBatch are ignored (they describe a GPU); a cloud lane's context budget is
+//               `contextTokens` instead (whole number 8192..1000000, default 160000 -> AGENT_MANAGER_LANE_NUM_CTX). A cloud lane carries provider:'cloud'
 //               and cloud:true on its lane object; ollama lanes keep their exact shape (those keys are absent, read them as false).
 //               'script' (2026-11-02): a lane whose work is a SCRIPT HANDLER (src/script-handler-registry.js), not a model draft -- ollamaUrl is the service the script
 //               talks to (the GPU broker for the llm-tuner), `model` is optional (default 'script'). Bounded like a cloud lane (a non-empty taskClasses allowlist is REQUIRED, preempt
@@ -68,6 +69,14 @@ const REPO = path.resolve(__dirname, '..');
 const LANE_ID_RE = /^worker-[a-z0-9]+$/;
 const PREEMPT_MODES = ['always', 'age-gated', 'never'];
 const PROVIDERS = ['ollama', 'cloud', 'script'];
+// contextTokens (cloud lanes only, 2026-12-02): the context budget the agentic loop's forced-summary check uses on a cloud lane
+// (local-tool-client.js compares its token estimate with PINNED_NUM_CTX, which gpu-capacity.js reads from AGENT_MANAGER_LANE_NUM_CTX).
+// Without it a cloud lane inherited the local 24 GB card's 49152 pin, so every cloud agentic pass whose prompt starts at 24-43k tokens was
+// forced to wrap up after 2-10 turns (pipeline-history context-budget rows, 2026-12-02) and the pass ended as 'budget-exhausted' or
+// 'infra-error'. The gateway ignores num_ctx, so this only moves agent-manager's own check. Default = 80% of a 200k-token cloud window.
+const CLOUD_DEFAULT_CONTEXT_TOKENS = 160000;
+const CLOUD_CONTEXT_TOKENS_MIN = 8192;
+const CLOUD_CONTEXT_TOKENS_MAX = 1000000;
 
 let registryError = false; // set when the registry file exists but cannot be read or parsed (the --env CLI refuses to print a lane then)
 let detectedGpu; // cached per process
@@ -161,6 +170,16 @@ function laneFromEntry(raw, index) {
     if (!Number.isInteger(raw.numBatch) || raw.numBatch < 32 || raw.numBatch > 8192) { warnOnce(`${where} (${id}) numBatch must be a whole number between 32 and 8192; skipped`); return null; }
     numBatch = raw.numBatch;
   }
+  let contextTokens = null;
+  if (cloud) {
+    contextTokens = CLOUD_DEFAULT_CONTEXT_TOKENS;
+    if (raw.contextTokens !== undefined && raw.contextTokens !== null) {
+      if (!Number.isInteger(raw.contextTokens) || raw.contextTokens < CLOUD_CONTEXT_TOKENS_MIN || raw.contextTokens > CLOUD_CONTEXT_TOKENS_MAX) {
+        warnOnce(`${where} (${id}) contextTokens must be a whole number between ${CLOUD_CONTEXT_TOKENS_MIN} and ${CLOUD_CONTEXT_TOKENS_MAX}; skipped`); return null;
+      }
+      contextTokens = raw.contextTokens;
+    }
+  }
   if (raw.reviewer !== undefined && typeof raw.reviewer !== 'boolean') { warnOnce(`${where} (${id}) reviewer must be true or false; skipped`); return null; }
   if (bounded && raw.reviewer === true) { warnOnce(`${where} (${id}) a ${provider} lane cannot run a reviewer daemon; skipped`); return null; }
   const preempt = raw.preempt === undefined ? 'never' : raw.preempt;
@@ -218,6 +237,7 @@ function laneFromEntry(raw, index) {
     env: {
       OLLAMA_URL: String(raw.ollamaUrl).trim(), LOCAL_MODEL: model, AGENT_MANAGER_GPU_YIELD_APPS: '',
       ...(numCtx ? { AGENT_MANAGER_LANE_NUM_CTX: String(numCtx) } : {}),
+      ...(contextTokens ? { AGENT_MANAGER_LANE_NUM_CTX: String(contextTokens) } : {}),
       ...(numBatch ? { AGENT_MANAGER_LANE_NUM_BATCH: String(numBatch) } : {}),
     },
     local: false,
@@ -233,7 +253,7 @@ function laneFromEntry(raw, index) {
     model,
     tier,
     reserve,
-    ...(cloud ? { provider: 'cloud', cloud: true, reviews } : {}),
+    ...(cloud ? { provider: 'cloud', cloud: true, reviews, contextTokens } : {}),
     ...(script ? { provider: 'script', script: true } : {}),
   };
 }
