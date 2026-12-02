@@ -42,6 +42,10 @@ function writeJsonAtomic(file, obj) {
 }
 
 function readPin(laneId, env = process.env) { return readJson(pinFile(laneId, env)); }
+
+// Public helper: return the parsed pin record for a lane, or null when no pin exists.
+// Shares the record path with readPin / settlePin via pinFile().
+function pinnedLaneState(laneId, env = process.env) { return readPin(laneId, env); }
 function listPins(env = process.env) {
   let names = [];
   try { names = fs.readdirSync(pinsDir(env)).filter((n) => /^worker-[a-z0-9]+\.json$/.test(n)); } catch { return []; }
@@ -140,4 +144,4 @@ function unpinLane(laneId, opts = {}) {
   return settlePin(pin, { env, gateway: opts.gateway || gw, force: false });
 }
 
-module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane };
+module.exports = { pinsDir, readPin, pinnedLaneState, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane };
