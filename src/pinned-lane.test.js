@@ -214,3 +214,40 @@ assert.ok(msg.includes('/no/such/repo'));
   assert.equal(isSwitchedOff(LANE, env), true);
   assert.equal(pl.readPin(LANE, env), null);
 });
+
+
+// ---- a pin on a task this node can never claim is refused (multi-node leases, src/node-affinity.js) ----
+const dirState = (w) => JSON.stringify([w.calls(), fs.readdirSync(w.d('queue', 'pending')), fs.existsSync(w.d('pins')) ? fs.readdirSync(w.d('pins')) : []]);
+
+test('a task leased to another node is refused with the reason and nothing changes: no pin record, no gateway call, task unstamped, lane still off', () => {
+  const w = world();
+  const p = w.task('t-leased', { leasedTo: 'grimm' });
+  const before = dirState(w);
+  const text = fs.readFileSync(p, 'utf8');
+  assert.throws(() => pl.pinTaskToLane('t-leased', LANE, { env: w.env, queueDir: w.queueDir }), /is leased to node grimm, but worker-pintest runs on node wok and would never claim it/);
+  assert.equal(dirState(w), before, 'no systemctl call, no pin file');
+  assert.equal(fs.readFileSync(p, 'utf8'), text, 'the task file is byte for byte the same');
+  assert.equal(isSwitchedOff(LANE, w.env), true);
+});
+
+test('the same leased task is pinned on the node it is leased to; an unleased task is refused on a node that is not the ledger owner', () => {
+  const w = world();
+  const p = w.task('t-lent', { leasedTo: 'grimm' });
+  const onGrimm = { ...w.env, AGENT_MANAGER_NODE_ID: 'grimm' };
+  const pin = pl.pinTaskToLane('t-lent', LANE, { env: onGrimm, queueDir: w.queueDir });
+  assert.equal(pin.state, 'waiting');
+  assert.equal(readTask(p).pinnedWorker, LANE);
+  const w2 = world();
+  w2.task('t-home');
+  assert.throws(() => pl.pinTaskToLane('t-home', LANE, { env: { ...w2.env, AGENT_MANAGER_NODE_ID: 'grimm' }, queueDir: w2.queueDir }), /belongs to the ledger owner node, but worker-pintest runs on node grimm/);
+  assert.equal(isSwitchedOff(LANE, w2.env), true);
+});
+
+test('the refusal agrees with the real picker: the picker offers a task leased to another node to nobody on this node, pin or no pin', () => {
+  const nct = require('./next-claimable-task.js');
+  const w = world();
+  const p = w.task('t-skipped', { leasedTo: 'grimm', pinnedWorker: LANE });
+  w.task('t-plain');
+  const picked = nct.pickClaimableTasks(path.dirname(p), LANE);
+  assert.deepEqual(picked.map((x) => (typeof x === 'string' ? x : x.name)), ['t-plain.json']);
+});

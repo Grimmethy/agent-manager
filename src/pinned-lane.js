@@ -26,6 +26,7 @@ const { laneById } = require('./lanes.js');
 const gw = require('./gateway-control.js');
 const { readProjects } = require('./pool-projects.js');
 const { isDependencySatisfied } = require('./task-sources.js');
+const { workerNode, claimableOnNode } = require('./node-affinity.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -100,6 +101,13 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   }
   if (!task) throw new Error(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
   if (task.pinnedWorker && task.pinnedWorker !== laneId) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
+  // The picker (src/next-claimable-task.js) skips, BEFORE it looks at a pin, every task that is not claimable on the worker's node (a task leased to another node, or an
+  // unleased task on a node that is not the ledger owner): a pin on such a task would wait for ever while the lane claims other work. Refuse it here, with the reason,
+  // before anything is written. Same rule, same function (src/node-affinity.js).
+  if (!claimableOnNode(task, env.AGENT_MANAGER_NODE_ID)) {
+    const leased = typeof task.leasedTo === 'string' ? task.leasedTo.trim() : '';
+    throw new Error(`'${taskId}' ${leased ? `is leased to node ${leased}` : 'belongs to the ledger owner node'}, but ${laneId} runs on node ${workerNode(env.AGENT_MANAGER_NODE_ID)} and would never claim it: the pin is refused and nothing changes`);
+  }
   if (fromAdhoc) {
     // An adhoc task moves to pending only when every dependsOn predecessor is merged; otherwise it stays in adhoc and nothing is written.
     const deps = Array.isArray(task.dependsOn) ? task.dependsOn : [];
