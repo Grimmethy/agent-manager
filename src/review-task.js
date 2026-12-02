@@ -590,7 +590,10 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   const preVoteBlock = runPreVoteChecks({ task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (preVoteBlock) return preVoteBlock;
 
-  return runVoteAndDecide({ task, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
+  // HUB0503: a format-only REJECT of a valid decompose package gets one re-review (see review-format-retry.js).
+  // Required lazily: review-format-retry.js requires this module at top level, so a top-level require here would cycle.
+  const { runWithFormatRetry } = require('./review-format-retry.js');
+  return runWithFormatRetry(() => runVoteAndDecide({ task, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome }), task);
 }
 
 async function reviewTask(task, opts = {}) {
