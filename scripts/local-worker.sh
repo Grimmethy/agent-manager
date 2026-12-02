@@ -789,17 +789,19 @@ while :; do                                                                     
   # for it to do this tick. One-shot node call, no loop or timer.
   if [[ "$INSTANCE_ID" =~ ^worker-cloud[0-9]*$ ]]; then
     _pin_check="$(node -e '
-      const { pinnedLaneState } = require("'"${PACKAGE_SRC_DIR}"'/pinned-lane.js");
+      const pl = require("'"${PACKAGE_SRC_DIR}"'/pinned-lane.js");
       const { isSwitchedOff } = require("'"${PACKAGE_SRC_DIR}"'/worker-switch.js");
       const lane = process.argv[1];
-      const pin = pinnedLaneState(lane);
+      const pin = (pl.pinnedLaneState || pl.readPin)(lane);
       if (!pin || isSwitchedOff(lane)) { console.log("gone"); } else { console.log("active"); }
     ' "$INSTANCE_ID" 2>/dev/null || echo "error")"
-    if [[ "$_pin_check" == "gone" ]]; then
-      printf '[worker-%s] pin settled (lane off or record gone) -- ending tick\n' "$INSTANCE_ID" >&2
-      if "$ONCE"; then exit 0; fi
-      end_of_tick_pause
-      continue
+    if [[ "$_pin_check" == "active" ]]; then
+      PIN_WAS_ACTIVE=true
+    elif [[ "$_pin_check" == "gone" && "${PIN_WAS_ACTIVE:-false}" == true ]]; then
+      # The pin this process was serving has left (record deleted or lane switched off): this lane stops ticking for good.
+      # A lane that was never pinned (no record, switch on) reads as 'gone' too, but PIN_WAS_ACTIVE is unset, so it keeps working.
+      printf '[worker-%s] pin settled (lane off or record gone) -- lane stops ticking\n' "$INSTANCE_ID" >&2
+      exit 0
     fi
   fi
 
