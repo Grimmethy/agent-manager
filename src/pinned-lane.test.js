@@ -184,3 +184,33 @@ test('a gateway that was already running before the pin is left running; the lan
   assert.equal(w.calls().some((c) => / stop /.test(c)), false, 'no stop call for a gateway this pin did not start');
   assert.equal(w.active(), true);
 });
+
+test('project: a pending task of a registered non-active project is pinned there, and the pin records that pipelineDir', () => {
+  const w = world();
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-other-'));
+  const otherRepo = path.join(other, 'repo'); fs.mkdirSync(otherRepo);
+  const otherPipe = path.join(other, 'pipe');
+  fs.mkdirSync(path.join(otherPipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(otherPipe, 'queue', 'pending', 'p1.json'), JSON.stringify({ id: 'p1', history: [] }));
+  fs.writeFileSync(w.d('projects.json'), JSON.stringify([{ label: 'other', repoRoot: otherRepo, pipelineDir: otherPipe }]));
+  const env = { ...w.env, AGENT_MANAGER_PROJECTS_PATH: w.d('projects.json') };
+  pl.pinTaskToLane('p1', LANE, { env, project: otherRepo, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, env);
+  assert.equal(pin.pipelineDir, otherPipe);
+  assert.equal(readTask(path.join(otherPipe, 'queue', 'pending', 'p1.json')).pinnedWorker, LANE);
+  assert.equal(fs.existsSync(w.d('queue', 'pending', 'p1.json')), false, 'the active queue is untouched');
+  assert.equal(pl.taskPosition(pin), 'waiting');
+});
+
+test('project: an unregistered project is refused with the reason, and nothing changes', () => {
+  const w = world();
+  w.task('u1');
+  fs.writeFileSync(w.d('projects.json'), '[]');
+  const env = { ...w.env, AGENT_MANAGER_PROJECTS_PATH: w.d('projects.json') };
+  let msg = '';
+  try { pl.pinTaskToLane('u1', LANE, { env, project: '/no/such/repo', queueDir: w.queueDir }); } catch (e) { msg = e.message; }
+  assert.match(msg, /not registered/);
+assert.ok(msg.includes('/no/such/repo'));
+  assert.equal(isSwitchedOff(LANE, env), true);
+  assert.equal(pl.readPin(LANE, env), null);
+});

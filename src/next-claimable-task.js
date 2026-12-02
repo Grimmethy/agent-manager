@@ -292,6 +292,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const pinRecord = pinnedLaneState(instanceId, opts.env || process.env);
   const pinned = [];
   const rankable = [];
+  // Self-review exclusion (opts.laneCount >= 2 only): a review item drafted by this instance is not offered back to it.
+  const selfReviewLaneCount = typeof opts.laneCount === 'number' ? opts.laneCount : 0;
   for (const { name, dir, src } of candidates) {
     const { task, mtimeMs } = readTaskCached(src, path.join(dir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
@@ -301,8 +303,13 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     if (pinRecord && pinnedWorker !== instanceId) continue;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
+    // Self-review exclusion: a queue/review/ item this instance drafted is not offered back to it when there are 2+ lanes. Pinned-to-this-instance items and unstamped items are kept.
+    if (dir === reviewDir && selfReviewLaneCount >= 2 && pinnedWorker !== instanceId && task && typeof task.draftedBy === 'string' && task.draftedBy !== '' && task.draftedBy === instanceId) {
+      if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: 'self-review-excluded' });
+      continue;
+    }
     if (pinnedWorker === instanceId) {
-      pinned.push({ name, mtimeMs, premium });
+      pinned.push({ name, mtimeMs, premium, review: dir === reviewDir });
       continue;
     }
 
@@ -410,7 +417,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
     const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
-    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, critical: isCritical(task, criticalState, { pipelineDir, cache: featureSlugCache }), featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
+    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, review: dir === reviewDir, critical: isCritical(task, criticalState, { pipelineDir, cache: featureSlugCache }), featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
   }
 
   pinned.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -434,6 +441,9 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
     const byBand = compareFeatureBand({ premium: isPremium(a), rank: a.featureRank }, { premium: isPremium(b), rank: b.featureRank });
     if (byBand !== 0) return byBand;
+    // Review-first within the band: a queue/review/ candidate ahead of a queue/pending/ one (feature rank above still decides across bands).
+    const byReview = (b.review ? 1 : 0) - (a.review ? 1 : 0);
+    if (byReview !== 0) return byReview;
     return withoutRank(a, b);
   });
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
