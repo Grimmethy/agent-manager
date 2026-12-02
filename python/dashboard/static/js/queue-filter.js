@@ -53,4 +53,14 @@ function renderQueueProjectFilter(container, opts) {
   return select;
 }
 
-if (typeof module !== 'undefined') module.exports = { renderQueueProjectFilter };
+// The query-string tail for the queue list request: the task-type filter (`source`) and the project filter, BOTH when both are set. 'all' is sent as project=all
+// (the server answers every registered project's items for it); an empty project value sends nothing (the active project). Pure: no DOM, no fetch.
+// 2026-12-02: renderQueueTab used `sourceFilter ? '&source=..' : '' + project`, which ignores the project whenever a task type is chosen, and sent nothing for
+// 'all', so the Needs Clarification list could never show other projects' items.
+function queueFilterQuery(sourceFilter, projectValue) {
+  const source = sourceFilter ? '&source=' + encodeURIComponent(sourceFilter) : '';
+  const project = projectValue ? '&project=' + encodeURIComponent(projectValue) : '';
+  return source + project;
+}
+
+if (typeof module !== 'undefined') module.exports = { renderQueueProjectFilter, queueFilterQuery };
