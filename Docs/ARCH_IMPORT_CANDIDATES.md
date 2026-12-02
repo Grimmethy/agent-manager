@@ -587,3 +587,17 @@ Test scope: the header of src/claude-client.test.js, as visible to me, says that
 
 Benefits:
 Callers and the dashboard can distinguish "the model agreed" from "most of the model's answers were unusable," which is the difference that matters when a local model is unreliable. The change is additive: the tally logic and early-exit are untouched, and the returned shape gains a field instead of changing one. Because both copies change together, the mirror invariant holds. The cost of keeping them in sync, and of any future port, should be stated when the change lands.
+
+### AC-44 · Collect every substance problem in one pre-apply pass, not just the first
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Validate-then-apply gate with exhaustive error collection"
+Files: src/adhoc-diff-sanity.js, src/adhoc-diff-sanity.test.js
+
+Problem:
+The adhoc diff gate in `src/adhoc-diff-sanity.js` reports one problem per check. `adhocDiffSubstanceProblem` and `adhocNoChangesClaimProblem` each return a single `{ code, reason, retryFeedback }` object, so a draft with several structural faults (for example a false file-creation claim, a forbidden path, and a missing citation block) surfaces only the first one. The drafting model then gets one error, retries, and may hit the next fault on the following attempt. Each of those retries costs a draft cycle, and the cost falls hardest on weaker local models, which tend to repeat the same class of error when they are told only one thing is wrong. The existing tests in `src/adhoc-diff-sanity.test.js` assert on the singular `p.code` and `p.reason`, which confirms the one-error contract.
+
+Solution:
+Keep the existing checks and their codes, but have the gate run every check and collect all failures into a list before returning. Each entry keeps its `code`, `reason`, and `retryFeedback`. The retry prompt is built from the full list, and each entry names the valid alternative where one exists, such as the paths the task is allowed to touch or the citation format that is expected. The gate still returns a single verdict: if any check failed, nothing is applied and the draft goes back for another attempt. Existing single-problem callers keep working by reading the first entry of the list, and the new tests in `src/adhoc-diff-sanity.test.js` should cover a draft that fails two checks at once. The review majority vote stays where it is, behind this pre-apply gate.
+
+Benefits:
+Drafts that are structurally wrong are rejected before any vote is spent on them. A retry receives the complete set of faults and their valid alternatives in one message, so fewer retry cycles are needed, and that matters most for weaker local models.
