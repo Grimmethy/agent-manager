@@ -615,3 +615,25 @@ Add a `tierReason` string to the object `scoreTaskComplexity` returns, in the sa
 
 Benefits:
 Any future per-task tier decision will carry its own explanation from the start, which makes routing decisions auditable without a second pass over the factors. The change costs one string per call, adds no I/O, and leaves current behaviour intact. It also brings the complexity scorer in line with the reason-recording already used in the review advisory checks.
+
+### AC-46 · Pull the requeue gate out of the sweep's git and queue I/O
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Separate pure decision logic from host wiring"
+Files: src/branch-conflict-readmit-sweep.js
+
+Problem:
+The header of `src/branch-conflict-readmit-sweep.js` states a set of gating rules: a task must be in done/ with terminalDisposition 'pending-merge', its branch must still exist on origin and be ahead of main, the conflict must be seen on two runs at least SETTLE_MS apart for the same head sha, there is at most one redraft per task, and a second conflict is reported as `exhausted`. In the visible code, the decision to requeue is interleaved with git fetches, the queue listing, and the state file. The `getSnapshot` closure lazily builds `buildQueueSnapshot(pipelineDir)`, and `liveSiblingsOnBranch` is handed that snapshot. The decision therefore cannot be exercised without a repository, a remote, and a queue directory, and the SETTLE_MS timing rule is only testable by controlling real time.
+
+The file also has an early exit that happens before any per-task work. With the journal enabled, a run that drained no `branch_merged` event and has no first sighting awaiting its second look returns before any queue listing, snapshot build, or per-branch git call. Any extracted gate has to reproduce that exit, or it will do git and queue work on runs that currently do none.
+
+Solution:
+Adapt the pattern the sweep already half-uses. Split the work into two pure functions, both taking plain objects with `now` and other nondeterminism passed in as parameters:
+
+1. A run-level gate, `shouldScanThisRun(runInput)`. Its input includes the drained `branch_merged` events, the journal-enabled flag, and the pending first-sighting records. It returns `false` in the case where the current code returns early, so the host skips listing, snapshot, and git calls. Otherwise it returns `true`.
+
+2. A per-candidate decision, `decideReadmit(candidateContext)`. Its context holds the task's disposition, the latest applied branch, whether the branch is ahead of main, whether a live sibling exists, the prior sighting (head sha and timestamp), the attempt count, and the current time. It returns one of `requeue`, `wait`, `exhausted`, or `skip`. The early-return case from step 1 is expressed as `skip` for any candidate the run-level gate has already excluded.
+
+The host code in this file builds these inputs from the git, queue, and journal reads, calls the pure functions, and performs the side effects. The existing scope rules stay the same, and the behaviour of the AGENT_MANAGER_CONFLICT_READMIT modes is unchanged. I have only seen the header and the visible `getSnapshot` code, so the exact function boundaries and the journal-state field names still need to be confirmed against the full file before any edit.
+
+Benefits:
+The two-sightings settle rule, the one-redraft limit, the exhausted path, and the no-work early exit could each be unit-tested with node:test using fixed timestamps and hand-built context objects, with no live queue, remote, or git repository. A regression in the gate would be caught by a test rather than by a stuck or wrongly requeued branch in production. The side-effecting code would shrink to a thin wrapper around the two decisions.
