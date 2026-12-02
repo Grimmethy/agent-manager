@@ -873,6 +873,31 @@ test('checkDraft threads a ref through to still flag a genuinely fabricated fiel
     'a value that is fabricated everywhere, including on the stacked branch, must still be flagged');
 });
 
+// --- hub-branch resolution via gitRef: a file only on a stacked branch resolves --------------
+test('resolveAgainstRepoDetailed resolves a file that exists only on a hub branch via gitRef', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fact-checker-hub-'));
+  try {
+    const git = (...a) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+    git('init', '-q');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
+    git('add', 'a.txt');
+    git('commit', '-q', '-m', 'a');
+    git('checkout', '-q', '-b', 'hub');
+    fs.writeFileSync(path.join(dir, 'only-on-hub.js'), '// hub');
+    git('add', 'only-on-hub.js');
+    git('commit', '-q', '-m', 'hub');
+    git('checkout', '-q', '-');
+    assert.equal(resolveAgainstRepoDetailed(dir, 'only-on-hub.js', [], 'hub').resolvedVia, 'hub-branch');
+    assert.equal(resolveAgainstRepoDetailed(dir, 'only-on-hub.js', []).resolvedPath, null);
+    assert.equal(resolveAgainstRepoDetailed(dir, 'only-on-hub.js', [], 'no-such-ref').resolvedPath, null);
+    assert.equal(resolveAgainstRepoDetailed(dir, 'a.txt', [], 'hub').resolvedVia, 'exact');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- checkRevertsAPriorFix (2026-09-08) -------------------------------------------------
 // Root-caused live: change-review-fix-ac-1 auto-drafted (and got approved) a revert of a
 // `throw err` back to `continue`, unaware that `throw` was the deliberate resolution of an
