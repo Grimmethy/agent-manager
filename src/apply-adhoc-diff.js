@@ -327,6 +327,19 @@ function buildDecomposedPlan(task, pipelineDir) {
   if (!subTasks.length) {
     return { skipped: true, reason: 'RESOLUTION: decompose but no sub-task proposals survived to apply time -- nothing queued' };
   }
+  // A hub of ONE sub-task is the same work again: it adds a lane draft, two reviews,
+  // and a coordinating record, and nothing is built. When decompose yields exactly one
+  // sub-task, skip the hub and proceed to implement with the sub-task's sharper text.
+  // This applies to hub pieces and to ordinary pieces alike.
+  if (subTasks.length === 1) {
+    const single = subTasks[0];
+    return {
+      kind: 'one-piece',
+      subTask: single,
+      task,
+      reason: `Decompose yielded one piece, building it directly: ${single.title}`,
+    };
+  }
   const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }
@@ -418,7 +431,22 @@ function restoreFilesAfterFailedApply(files, repoRoot) {
 
 function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
   if (task && task.adhocResolution === 'decompose') {
-    return buildDecomposedPlan(task, pipelineDir);
+    const plan = buildDecomposedPlan(task, pipelineDir);
+    // One-piece case: skip hub creation, proceed with the sub-task's sharper text.
+    if (plan && plan.kind === 'one-piece') {
+      const { subTask, task: originalTask } = plan;
+      // Replace the task's implementResponse with the sub-task's rawText, which is
+      // sharper and more actionable than the original. The task will then proceed to
+      // implement with this new text, without the overhead of a hub.
+      originalTask.implementResponse = subTask.rawText;
+      originalTask.adhocResolution = 'implemented';
+      return {
+        skipped: true,
+        reason: plan.reason,
+        onePiece: true,
+      };
+    }
+    return plan;
   }
 
   const rawDiff = (task && task.rawDiff) || '';
