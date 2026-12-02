@@ -22,6 +22,15 @@ const path = require('path');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
+const ledger = require('./critical-state-ledger.js');
+
+// Best-effort ledger write: a failed append is counted and never blocks a set or a clear.
+let ledgerErrors = 0;
+function logLedger(pipelineDir, entry) {
+  try { ledger.appendLedger(pipelineDir, entry); } catch { ledgerErrors += 1; }
+}
+const ledgerErrorCount = () => ledgerErrors;
+const _resetLedgerErrorCount = () => { ledgerErrors = 0; };
 
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
@@ -51,6 +60,7 @@ function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
   if (!ID_RE.test(clean)) return { ok: false, refused: false, error: `critical: ${type === 'task' ? 'a task id' : 'a feature slug'} is needed (letters, digits, dots, dashes, underscores)` };
   const current = readCritical(pipelineDir);
   if (current && current.type === type && current.id === clean) return { ok: true, state: current, unchanged: true };
+  if (current) logLedger(pipelineDir, { outcome: 'refused', type, id: clean, by: setBy ? String(setBy).slice(0, 80) : null, heldBy: describe(current) });
   if (current) return { ok: false, refused: true, current, error: `refused: ${describe(current)} is critical. Only one task or feature can be critical at a time; clear it first.` };
   const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null };
   const file = statePath(pipelineDir);
@@ -58,12 +68,14 @@ function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`);
   fs.renameSync(tmp, file);
+  logLedger(pipelineDir, { outcome: 'set', type, id: clean, by: state.setBy });
   return { ok: true, state };
 }
 
 // Clear the slot. -> { ok: true, cleared: the old slot or null }.
-function clearCritical(pipelineDir) {
+function clearCritical(pipelineDir, { by = null, reason = null } = {}) {
   const current = readCritical(pipelineDir);
+  if (current) logLedger(pipelineDir, { outcome: 'clear', type: current.type, id: current.id, setAt: current.setAt, setBy: current.setBy, by: by ? String(by).slice(0, 80) : null, reason });
   try { fs.unlinkSync(statePath(pipelineDir)); } catch { /* already clear */ }
   return { ok: true, cleared: current };
 }
@@ -92,7 +104,7 @@ function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
     try { finished = fs.readdirSync(done, { withFileTypes: true }).some((d) => d.isDirectory() && d.name.startsWith('_') && fs.existsSync(path.join(done, d.name, name))); } catch { finished = false; }
   }
   if (!finished) return false;
-  clearCritical(statePipelineDir);
+  clearCritical(statePipelineDir, { by: 'self-clear', reason: 'task in queue/done' });
   return true;
 }
 
@@ -116,8 +128,8 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   const byIdx = argv.indexOf('--by');
   const setBy = byIdx >= 0 ? argv[byIdx + 1] : undefined;
   const print = (o) => out(`${JSON.stringify(o)}\n`);
-  if (cmd === 'status') { print({ ok: true, critical: readCritical(pipelineDir) }); return 0; }
-  if (cmd === 'clear') { print(clearCritical(pipelineDir)); return 0; }
+  if (cmd === 'status') { const critical = readCritical(pipelineDir); print(critical ? { ok: true, critical } : { ok: true, critical: null, lastClear: ledger.readLastClear(pipelineDir) || 'cleared outside the app (no ledger entry)' }); return 0; }
+  if (cmd === 'clear') { print(clearCritical(pipelineDir, { by: setBy || null, reason: 'cli clear' })); return 0; }
   if (cmd === 'set-task' || cmd === 'set-feature') {
     const r = setCritical({ type: cmd === 'set-task' ? 'task' : 'feature', id: arg, setBy }, pipelineDir, now());
     print(r);
@@ -127,6 +139,6 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   return 2;
 }
 
-module.exports = { readCritical, setCritical, clearCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+module.exports = { ledgerErrorCount, _resetLedgerErrorCount, readCritical, setCritical, clearCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
 
 if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));

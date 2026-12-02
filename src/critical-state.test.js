@@ -7,6 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const cs = require('./critical-state.js');
+const ledger = require('./critical-state-ledger.js');
+
+const readLedger = (dir) => (fs.existsSync(path.join(dir, ledger.LEDGER_FILE)) ? fs.readFileSync(path.join(dir, ledger.LEDGER_FILE), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
 
 // Every test gets its own instances dir, so the real critical-state.json is never read or written.
 function withInstances(fn) {
@@ -107,10 +110,67 @@ test('the audit line is written once per task and lane, not once per tick', () =
   assert.ok(lines[0].ts);
 });
 
+test('CLI clear with --by writes one clear line with that by', () => withInstances((dir) => {
+  const cli = path.join(__dirname, 'critical-state.js');
+  cs.setCritical({ type: 'task', id: 'adhoc-six-1796000000006', setBy: 'owner' }, dir, NOW);
+  const r = spawnSync(process.execPath, [cli, 'clear', '--by', 'owner'], { env: { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir, AGENT_MANAGER_PIPELINE_DIR: dir }, encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  const clears = readLedger(dir).filter((l) => l.outcome === 'clear');
+  assert.equal(clears.length, 1);
+  assert.deepEqual([clears[0].by, clears[0].id], ['owner', 'adhoc-six-1796000000006']);
+}));
+
+test('clearIfTaskFinished on a queue/done task writes one self-clear line', () => withInstances((dir) => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-pipe-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  const id = 'adhoc-seven-1796000000007';
+  cs.setCritical({ type: 'task', id }, dir, NOW);
+  fs.writeFileSync(path.join(pipe, 'queue', 'done', `${id}.json`), '{}');
+  assert.equal(cs.clearIfTaskFinished(cs.readCritical(dir), pipe, dir), true);
+  const selfClears = readLedger(dir).filter((l) => l.outcome === 'clear' && l.by === 'self-clear');
+  assert.equal(selfClears.length, 1);
+  assert.equal(selfClears[0].reason, 'task in queue/done');
+}));
+
+test('Case A: a task in queue/coordinating keeps the slot, returns false, and writes no self-clear line', () => withInstances((dir) => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-pipe-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'coordinating'), { recursive: true });
+  const id = 'adhoc-eight-1796000000008';
+  cs.setCritical({ type: 'task', id }, dir, NOW);
+  fs.writeFileSync(path.join(pipe, 'queue', 'coordinating', `${id}.json`), '{}');
+  assert.equal(cs.clearIfTaskFinished(cs.readCritical(dir), pipe, dir), false);
+  assert.equal(cs.readCritical(dir).id, id);
+  assert.equal(readLedger(dir).filter((l) => l.by === 'self-clear').length, 0);
+}));
+
+test('Case B: a queue/done task still clears when the ledger append throws; the error counter is 1', () => withInstances((dir) => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-pipe-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  const id = 'adhoc-nine-1796000000010';
+  cs.setCritical({ type: 'task', id }, dir, NOW);
+  fs.writeFileSync(path.join(pipe, 'queue', 'done', `${id}.json`), '{}');
+  cs._resetLedgerErrorCount();
+  const real = ledger.appendLedger;
+  ledger.appendLedger = () => { throw new Error('forced append failure'); };
+  try { assert.equal(cs.clearIfTaskFinished(cs.readCritical(dir), pipe, dir), true); } finally { ledger.appendLedger = real; }
+  assert.equal(cs.readCritical(dir), null);
+  assert.equal(cs.ledgerErrorCount(), 1);
+}));
+
+test('status with an empty slot names the last logged clear', () => withInstances((dir) => {
+  const cli = path.join(__dirname, 'critical-state.js');
+  cs.setCritical({ type: 'task', id: 'adhoc-ten-1796000000011', setBy: 'owner' }, dir, NOW);
+  cs.clearCritical(dir, { by: 'owner', reason: 'manual' });
+  const r = spawnSync(process.execPath, [cli, 'status'], { env: { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir, AGENT_MANAGER_PIPELINE_DIR: dir }, encoding: 'utf8' });
+  const out = JSON.parse(r.stdout.trim());
+  assert.equal(out.critical, null);
+  assert.deepEqual([out.lastClear.by, out.lastClear.id], ['owner', 'adhoc-ten-1796000000011']);
+}));
+
 test('command line: status, set-task, a refused set exits 3, clear', () => withInstances((dir) => {
   const cli = path.join(__dirname, 'critical-state.js');
   const run = (...args) => { const r = spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir, AGENT_MANAGER_PIPELINE_DIR: dir }, encoding: 'utf8' }); return { code: r.status, out: JSON.parse(r.stdout.trim().split('\n').pop()) }; };
-  assert.deepEqual(run('status'), { code: 0, out: { ok: true, critical: null } });
+  assert.deepEqual(run('status'), { code: 0, out: { ok: true, critical: null, lastClear: 'cleared outside the app (no ledger entry)' } });
   const set = run('set-task', 'adhoc-five-1796000000005', '--by', 'owner');
   assert.deepEqual([set.code, set.out.ok, set.out.state.setBy], [0, true, 'owner']);
   const second = run('set-feature', 'feature-a');
