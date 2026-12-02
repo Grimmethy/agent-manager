@@ -465,3 +465,28 @@ points it at `/media/model-cache/github/agent-manager-hygiene/register.js`.
   "never edit the live checkout" rule as this repo — `apply-task.js`'s `resetToMain()` and
   the plugin's own `node_modules/agent-manager` symlink both point at the live tree). Its
   `npm test` runs against that symlink.
+
+## Critical state: one task or one feature at a time
+
+The critical state is one slot holding one task or one feature. Every lane offers it first, before premium and before feature rank. It is a claim-order rule only: it does not switch a lane on, change a model, or bypass a lane's allowlist, the cloud pass cap, review, apply, or the merge checks. See `CONTEXT.md` ("critical state") and `docs/design-notes/critical-state.md`.
+
+CLI (from the repo root; each command prints one JSON object, and `set-*` exits 3 when refused):
+
+- `node src/critical-state.js status`
+- `node src/critical-state.js set-task <task id> [--by who]`
+- `node src/critical-state.js set-feature <slug> [--by who]`
+- `node src/critical-state.js clear [--by who]`
+
+Dashboard routes:
+
+- `GET /api/critical` returns the current slot, or `null`.
+- `POST /api/critical` with `{type, id, by}` sets the slot. It answers 409 with the reason when the slot is taken.
+- `POST /api/critical/clear` empties the slot.
+
+Rules:
+
+- Setting a second task or feature while the slot is taken is refused, and the refusal names the current holder. Clear first, then set. Setting the same thing again is fine and changes nothing.
+- A critical task clears itself when its record reaches `queue/done`. The claim tick that reads the slot does this check.
+- A critical feature is not timed out. Clear it by hand (or let Feature Forge clear it when the feature is Done).
+- Slot location: if `AGENT_MANAGER_CRITICAL_STATE_DIR` is set (in `agent-manager.env`), there is one slot for the whole machine. If it is unset, each project keeps its old per-project slot under its shared instances dir.
+- Each claim of critical work is logged as one line in `instances/critical-claim-audit.log`. A repeat of the same task and lane as the last line is not written again.
