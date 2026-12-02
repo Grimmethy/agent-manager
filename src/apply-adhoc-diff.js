@@ -28,6 +28,7 @@ const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
+const { checkPieceContract } = require('./piece-contract-check.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -158,7 +159,30 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
   // The parent's Feature Forge feature, copied onto every piece (FF-1/1e part B). Only when the parent has one; the claim order also resolves it
   // from the hub record at claim time (src/feature-rank.js resolveFeatureSlug), so a piece created before this still ranks with its feature.
   const parentSlug = parentTask && typeof parentTask.featureSlug === 'string' && parentTask.featureSlug.trim() ? parentTask.featureSlug.trim() : null;
-  const subTasks = inferMissingAfterLinks(rawSubTasks);
+  // Contract check (src/piece-contract-check.js): a piece whose instruction sentence tells the implementer
+  // to use a field/flag/provider/option that no SHARED CONTRACT signature declares is refused before anything
+  // is written. Runs before allocateHubSerial, so a refused piece never takes a serial or reaches the write loop.
+  const refused = [];
+  const admittedRaw = [];
+  const admittedFromRaw = new Map(); // original proposal index -> admitted index
+  (Array.isArray(rawSubTasks) ? rawSubTasks : []).forEach((sub, i) => {
+    const contract = checkPieceContract(sub && sub.rawText);
+    if (contract) {
+      refused.push({ verdict: 'blocked', reason: 'text-contradiction: a piece tells the implementer to use a field/flag/provider/option that its SHARED CONTRACT does not declare', excerpt: contract.quotes });
+      return;
+    }
+    admittedFromRaw.set(i, admittedRaw.length);
+    admittedRaw.push(sub);
+  });
+  // `after` indices name positions in the ORIGINAL proposal list; re-map them onto the admitted list.
+  // A link to a refused piece is dropped -- that piece is never queued, so there is nothing to wait on.
+  const remappedRaw = admittedRaw.map((sub) => {
+    if (!Number.isInteger(sub.after)) return sub;
+    const mapped = admittedFromRaw.get(sub.after);
+    const { after, ...rest } = sub;
+    return mapped === undefined ? rest : { ...rest, after: mapped };
+  });
+  const subTasks = inferMissingAfterLinks(remappedRaw);
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
   fs.mkdirSync(adhocDir, { recursive: true });
   // HUB#### serial (hub-serial.js): every member's id and title carries its hub's label so a member is recognisable as part of a hub.
@@ -310,6 +334,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
   queued.hubSerial = hubSerial;
   queued.hubLabel = hubLabel;
   queued.testDependencyUnresolved = testDependencyUnresolved;
+  queued.blocked = refused;
   return queued;
 }
 
