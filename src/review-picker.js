@@ -29,3 +29,41 @@ function orderReviewItems(items, criticalSlot) {
 }
 
 module.exports = { orderReviewItems };
+
+// CLI (HUB1117 2/2): node src/review-picker.js <reviewDir> <slotPath> <projectLabel>
+// Reads the .json files in reviewDir, orders them oldest-first by mtime, then applies orderReviewItems. Prints one TSV line per pick:
+// project, file name, id, reason (critical|premium|rest), passed (how many items a critical item moved ahead of).
+if (require.main === module) {
+  const fs = require('fs');
+  const path = require('path');
+  const [reviewDir, slotPath, project] = process.argv.slice(2);
+  let slot = null;
+  try { slot = JSON.parse(fs.readFileSync(slotPath, 'utf8')); } catch { slot = null; }
+  let names = [];
+  try { names = fs.readdirSync(reviewDir).filter((n) => n.endsWith('.json')); } catch { names = []; }
+  const items = [];
+  for (const name of names) {
+    const full = path.join(reviewDir, name);
+    let task;
+    try { task = JSON.parse(fs.readFileSync(full, 'utf8')); } catch { continue; }
+    items.push({
+      project: project || 'home',
+      name,
+      id: typeof task.id === 'string' && task.id ? task.id : name.replace(/\.json$/, ''),
+      hubId: typeof task.hubId === 'string' ? task.hubId : undefined,
+      tier: task.premiumPriority === true ? 'premium' : undefined,
+      mtime: fs.statSync(full).mtimeMs,
+    });
+  }
+  items.sort((a, b) => (a.mtime - b.mtime) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const ordered = orderReviewItems(items, slot);
+  const slotId = slot && slot.type === 'task' && typeof slot.id === 'string' ? slot.id : null;
+  const anchors = slotId ? items.filter((it) => it.id === slotId) : [];
+  const anchorProject = anchors.length === 1 ? anchors[0].project : undefined;
+  ordered.forEach((it, pos) => {
+    const critical = anchorProject !== undefined && it.project === anchorProject && (it.id === slotId || it.hubId === slotId);
+    const reason = critical ? 'critical' : (it.tier === 'premium' ? 'premium' : 'rest');
+    const passed = critical ? Math.max(0, items.indexOf(it) - pos) : 0;
+    process.stdout.write([it.project, it.name, it.id, reason, passed].join('\t') + '\n');
+  });
+}
