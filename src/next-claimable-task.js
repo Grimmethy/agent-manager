@@ -12,6 +12,10 @@ const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task
 const { overCap } = require('./cloud-pass-cap.js'); // a cloud lane leaves a task that had its cap of implement passes
 const { readCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit } = require('./critical-state.js'); // the one critical task or feature: claimed before premium
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
+const { isPinWaiting, blockPin, unblockPin, readPin } = require('./pinned-lane.js'); // pin status: 'waiting' | 'blocked'
+
+// Hub piece pattern: hubId matches HUB####-NN (e.g. HUB0001-01)
+const HUB_PIECE_RE = /^HUB\d{4}-\d{2}$/;
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -214,7 +218,114 @@ function recordCloudCapAudit(instancesDir, entry) {
 // resolved source priority ascending, then mtime ascending. The caller
 // (local-worker.sh) iterates this list attempting an atomic claim (mv -n) on each in
 // turn, same as it did with the old inline script's output.
+// Try to claim a pinned task for this lane. Returns the task name if successful, null otherwise.
+// Checks pin status ('waiting' | 'blocked'), handles hub pieces by matching hubId pattern.
+// Falls through (returns null) if the pinned task cannot be claimed due to dependsOn or stacked grounding.
+function tryClaimPinnedTask(pendingDir, instanceId) {
+  // Determine the lane id for this instance. The instanceId is typically the lane id (e.g. 'worker-3090').
+  // If the instanceId matches the lane pattern, use it directly.
+  const laneId = instanceId;
+  
+  // Check if there's a waiting pin for this lane
+  if (!isPinWaiting(laneId)) return null;
+  
+  // Read the pin record to get the task id
+  const pin = readPin(laneId);
+  if (!pin || pin.status !== 'waiting') return null;
+  
+  const taskId = pin.taskId;
+  const pendingPath = path.join(pendingDir, `${taskId}.json`);
+  
+  // Read the task file
+  let task = null;
+  try {
+    task = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
+  } catch (_) {
+    return null; // unreadable task file
+  }
+  
+  // Check if the task still has pinnedWorker set to this lane
+  if (!task || task.pinnedWorker !== laneId) return null;
+  
+  // Handle hub pieces: if the task has a hubId matching HUB####-NN, check if it's a hub piece
+  const hubId = task.hubId || '';
+  const isHubPiece = HUB_PIECE_RE.test(hubId);
+  
+  // If it's a hub piece, check if the hub is active and the task is still a valid child
+  if (isHubPiece) {
+    const pipelineDir = path.join(pendingDir, '..', '..');
+    try {
+      const hubRecordsDir = path.join(pipelineDir, 'queue', 'coordinating');
+      if (fs.existsSync(hubRecordsDir)) {
+        const hubFiles = fs.readdirSync(hubRecordsDir).filter((f) => f.endsWith('.json'));
+        const hubFile = hubFiles.find((f) => {
+          const hubIdFromName = f.replace(/\.json$/, '');
+          return hubIdFromName === hubId;
+        });
+        if (!hubFile) return null; // hub no longer exists
+      }
+    } catch (_) {
+      // If we can't verify the hub, proceed with claiming
+    }
+  }
+  
+  // Check dependsOn: if the task has unmet dependencies, skip and block the pin
+  if (Array.isArray(task.dependsOn) && task.dependsOn.length > 0) {
+    const depsBase = path.join(pendingDir, '..');
+    const { isDependencySatisfied } = require('./task-sources.js');
+    const unmet = task.dependsOn.find((dep) => !isDependencySatisfied(depsBase, dep));
+    if (unmet !== undefined) {
+      // Block the pin and fall through to normal queue scan
+      blockPin(laneId, `dependsOn: ${unmet}`);
+      return null;
+    }
+  }
+  
+  // Check stacked grounding: if the task is already claimed by another lane, skip
+  const draftingPath = path.join(pendingDir, '..', 'drafting', laneId, `${taskId}.json`);
+  if (fs.existsSync(draftingPath)) {
+    // Task is already in drafting for this lane -- should not happen, but handle gracefully
+    return null;
+  }
+  
+  // Check if the task is claimed by another lane
+  const allLanes = [];
+  try {
+    const lanesModule = require('./lanes.js');
+    const lanes = lanesModule.getLanes();
+    if (Array.isArray(lanes)) {
+      for (const l of lanes) {
+        if (l.id !== laneId) {
+          const otherDraftingPath = path.join(pendingDir, '..', 'drafting', l.id, `${taskId}.json`);
+          if (fs.existsSync(otherDraftingPath)) {
+            // Task is claimed by another lane -- block the pin and fall through
+            blockPin(laneId, 'stackedGrounding');
+            return null;
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // If we can't check other lanes, proceed with claiming
+  }
+  
+  // Task is claimable -- unblock the pin (in case it was previously blocked)
+  try {
+    unblockPin(laneId);
+  } catch (_) {
+    // Ignore unblock errors
+  }
+  
+  return taskId;
+}
+
 function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
+  // Pin priority: if this lane has a waiting pin, attempt to claim the pinned task first.
+  // Hub pieces (hubId matches HUB####-NN) are handled by matching the hubId pattern.
+  // If the pinned task cannot be claimed due to dependsOn or stacked grounding, skip and fall through.
+  const pinnedTaskName = tryClaimPinnedTask(pendingDir, instanceId);
+  if (pinnedTaskName) return opts.withPremium ? [{ name: pinnedTaskName, premium: false }] : [pinnedTaskName];
+
   // The task files come through the RAM cache (queue-cache.js): a tick that finds the directory unchanged reads no task file. names() is [] for an
   // unreadable directory, like the readdir it replaces; with nothing listed nothing below could be returned or recorded, so stop here (this early return is an optimisation: the result is [] either way).
   const cache = openQueueCache(pendingDir);

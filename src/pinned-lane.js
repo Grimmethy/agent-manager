@@ -113,7 +113,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
   const wasActive = g.isGatewayActive(unit, { env });
-  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString(), status: 'waiting' };
   writeJsonAtomic(pinFile(laneId, env), pin);
 
   const started = wasActive ? { ok: true } : g.startGateway(unit, { env });
@@ -154,6 +154,41 @@ function settlePins(opts = {}) {
   return listPins(env).map((pin) => settlePin(pin, { env, gateway: opts.gateway || gw }));
 }
 
+// Block a pin: update status to 'blocked' with a reason (e.g. 'dependsOn', 'stackedGrounding').
+// The pin record stays on disk so the claim loop can see it; the lane remains on.
+function blockPin(laneId, reason, opts = {}) {
+  const env = opts.env || process.env;
+  const pin = readPin(laneId, env);
+  if (!pin) throw new Error(`${laneId} has no pinned task`);
+  if (pin.status === 'blocked') return pin; // already blocked
+  pin.status = 'blocked';
+  pin.blockReason = String(reason || 'blocked');
+  pin.blockedAt = new Date().toISOString();
+  writeJsonAtomic(pinFile(laneId, env), pin);
+  return pin;
+}
+
+// Unblock a pin: revert status to 'waiting', clear block metadata.
+function unblockPin(laneId, opts = {}) {
+  const env = opts.env || process.env;
+  const pin = readPin(laneId, env);
+  if (!pin) throw new Error(`${laneId} has no pinned task`);
+  if (pin.status === 'waiting') return pin; // already waiting
+  pin.status = 'waiting';
+  delete pin.blockReason;
+  delete pin.blockedAt;
+  writeJsonAtomic(pinFile(laneId, env), pin);
+  return pin;
+}
+
+// Is the pin in 'waiting' state (ready to be claimed)?
+function isPinWaiting(laneId, opts = {}) {
+  const env = opts.env || process.env;
+  const pin = readPin(laneId, env);
+  if (!pin) return false;
+  return pin.status === 'waiting';
+}
+
 // The operator takes the pin back: clear the stamp when the task is still waiting, then settle at once.
 function unpinLane(laneId, opts = {}) {
   const env = opts.env || process.env;
@@ -170,4 +205,4 @@ function unpinLane(laneId, opts = {}) {
   return settlePin(pin, { env, gateway: opts.gateway || gw, force: false });
 }
 
-module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane };
+module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane, blockPin, unblockPin, isPinWaiting };
