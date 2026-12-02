@@ -569,3 +569,21 @@ Keep the existing two-step flow, then add a third step in `validateDecomposeDraf
 
 Benefits:
 Structurally broken drafts fail deterministically before they enter the review queue, which is cheaper than spending a majority-vote review round on them. The reason string names the exact key or index to fix, so it can be sent back to the local worker as retry feedback. The gate's output contract does not change, so existing callers of `validateDecomposeDraft` are unaffected.
+
+### AC-43 · Count and log the votes majorityVote silently drops
+Strength: Worth exploring
+Source: bytedance-deer-flow, "Tolerant, deduplicating reader for loosely structured entries"
+Files: src/claude-client.js, src/local-client.js, src/claude-client.test.js
+
+Problem:
+In `majorityVote()` in src/claude-client.js, two paths discard a vote with no trace: a result flagged `degenerate` hits `continue`, and a response whose `classify()` returns null is never pushed into `votes`. The only accounting is the `voteErrors` array for calls that threw. A local model that emits malformed or empty verdicts therefore shrinks the effective sample, and the returned tally looks like a clean n-vote result. Nothing records that a vote was lost, so a run that reached quorum on 2 of 5 usable votes is indistinguishable from one that had 5. The same silent-drop pattern appears in the mirrored `majorityVote()` in src/local-client.js, which the harness documents as an exact twin of the Claude version.
+
+Solution:
+Make the same change in both copies so they stay identical. Keep the current behavior: malformed or degenerate votes still don't count toward the tally. Add a `dropped` array alongside `votes` and `voteErrors`, where each entry records a short reason (`'degenerate'` with the degenerate kind, or `'unclassified'`) and the vote index. Return it with the existing result object so callers can see how many votes were discarded and why. The per-call loop can't produce duplicate votes, so no dedupe step is needed.
+
+Apply the change to `majorityVote()` in src/local-client.js in the same commit, keeping the two bodies textually identical. If src/local-client.js has its own test file, add the same test there; that file was not visible when this draft was written.
+
+Test scope: the header of src/claude-client.test.js, as visible to me, says that `call()`'s retry-on-degenerate loop and `majorityVote()`'s tally logic are "intentionally" excluded, but the sentence is truncated in my copy. Before landing the change, read the full sentence. If it excludes tally logic outright, the test below cannot live in this file as written. In that case, either move the test to a file whose scope covers `majorityVote()`, or get the header scope amended first. The test itself stubs `classify` to return null for one vote and a degenerate response for another, then asserts that the tally excludes both and that `dropped` reports both with their reasons. It does not exercise the retry loop.
+
+Benefits:
+Callers and the dashboard can distinguish "the model agreed" from "most of the model's answers were unusable," which is the difference that matters when a local model is unreliable. The change is additive: the tally logic and early-exit are untouched, and the returned shape gains a field instead of changing one. Because both copies change together, the mirror invariant holds. The cost of keeping them in sync, and of any future port, should be stated when the change lands.
