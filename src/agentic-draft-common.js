@@ -491,7 +491,7 @@ function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
 // is `(worktreeDir) => Promise<{ response, degenerate?, ... }>` -- the model call, already
 // pointed at the worktree. Returns the same shape resolveAgenticDraft does (or
 // { succeeded:false, reason } for a worktree-setup failure).
-async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repoRoot, retriedForTurnBudget = false } = {}) {
+async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repoRoot, retriedForTurnBudget = false, maxTurns } = {}) {
   const resolvedRepoRoot = repoRoot || getConfig().repoRoot;
   const mainBranch = detectDefaultBranch(resolvedRepoRoot);
   // 2026-09-08, root-caused live: a stacked task's worktree used to be built from
@@ -523,7 +523,7 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
     const result = await runInWorktree(worktreeDir, { partialDiff });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget });
+    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
@@ -786,8 +786,15 @@ function resolveNeedsHuman(ctx) {
   // heuristics' own structural gates (forcedSummary, capturedDiff) are reliable
   // predictors of "did the model mean budget exhaustion" -- the tag itself already says.
   if (blockerType === 'budget-exhausted') {
+    // Premature tag: the model said budget-exhausted after using well under the turn cap
+    // (e.g. 9 of 35). Such a tag does not spend a continuation.
+    const turnsUsedNum = ctx.result && ctx.result.turnsUsed;
+    const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+    const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
+    if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
-      task.agenticContinuationCount = continuations + 1;
+      if (!premature) task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
@@ -795,7 +802,7 @@ function resolveNeedsHuman(ctx) {
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}`,
         ...meta,
         capturedDiff,
       };
@@ -929,7 +936,7 @@ function resolveNeedsHuman(ctx) {
 // subTaskProposals, needsClarification) and returns a draftTask-shaped verdict. Provider-
 // neutral: reads only `result.response` / `result.degenerate` and stages the worktree's
 // diff. `retriedForTurnBudget` only tunes the "did not end with RESOLUTION" note.
-function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false }) {
+function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false, maxTurns = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35 }) {
   const summary = (result && result.response) || '';
   // Both cleared on every outcome; set true again below only for the specific
   // draft-stage blocks a redraft could plausibly fix, which reject-retry-check.js then
@@ -975,7 +982,7 @@ function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedFor
   // Shared context for the three early-exit helpers (degenerate first, then the two
   // no-resolution paths) -- see resolveDegenerate / resolveNoResolutionForced /
   // resolveNoResolutionUnforced above.
-  const ctx = { task, result, worktreeDir, modelLabel, retriedForTurnBudget, summary, meta, bestEffortDiff };
+  const ctx = { task, result, worktreeDir, modelLabel, retriedForTurnBudget, summary, meta, bestEffortDiff, maxTurns };
 
   if (result && result.degenerate) {
     return resolveDegenerate(ctx);
