@@ -63,6 +63,72 @@ function writeTask(pendingDir, id, extra = {}) {
   return task;
 }
 
+const { describe, beforeEach, afterEach } = require('node:test');
+
+// Self-review exclusion (queue/review/ items drafted by this instance are not offered back to it when laneCount >= 2).
+describe('self-review exclusion', () => {
+  let savedReview;
+  beforeEach(() => { savedReview = process.env.AGENT_MANAGER_LANE_DOES_REVIEW; process.env.AGENT_MANAGER_LANE_DOES_REVIEW = 'true'; });
+  afterEach(() => {
+    if (savedReview === undefined) delete process.env.AGENT_MANAGER_LANE_DOES_REVIEW;
+    else process.env.AGENT_MANAGER_LANE_DOES_REVIEW = savedReview;
+  });
+
+  function setupReviewRoot() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'next-claimable-task-review-'));
+    const pendingDir = path.join(root, 'queue', 'pending');
+    const reviewDir = path.join(root, 'queue', 'review');
+    fs.mkdirSync(pendingDir, { recursive: true });
+    fs.mkdirSync(reviewDir, { recursive: true });
+    return { pendingDir, reviewDir };
+  }
+
+  function writeReviewTask(dir, name, fields) {
+    const task = { id: name, source: 'trouble_log', promptContext: {}, ...fields };
+    fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(task, null, 2));
+    return task;
+  }
+
+  test('laneCount 2 excludes the drafter\'s own review item and reports it to onSkip', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'mine', { draftedBy: 'worker-A' });
+    writeReviewTask(reviewDir, 'theirs', { draftedBy: 'worker-B' });
+    const skips = [];
+    const items = pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2, onSkip: (s) => skips.push(s) });
+    assert.deepEqual(items, ['theirs.json']);
+    assert.deepEqual(skips.map((s) => ({ name: s.name, reason: s.reason })), [{ name: 'mine.json', reason: 'self-review-excluded' }]);
+  });
+
+  test('laneCount 1 does not apply the filter: the drafter\'s own review item is returned', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'mine', { draftedBy: 'worker-A' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 1 }), ['mine.json']);
+  });
+
+  test('laneCount 2 still returns an unstamped review item and a review item pinned to this instance', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'plain', {});
+    writeReviewTask(reviewDir, 'pinned-mine', { draftedBy: 'worker-A', pinnedWorker: 'worker-A' });
+    writeReviewTask(reviewDir, 'other', { draftedBy: 'worker-B' });
+    const items = pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2 });
+    assert.deepEqual([...items].sort(), ['other.json', 'pinned-mine.json', 'plain.json']);
+  });
+
+  test('a pending item with the same name as the drafter\'s own review item is still returned', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'shared', { draftedBy: 'worker-A' });
+    writeTask(pendingDir, 'shared', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2 }), ['shared.json']);
+  });
+
+  test('a review item sorts before a pending item', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'pending-item', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'review-item', {});
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2 }), ['review-item.json', 'pending-item.json']);
+  });
+});
+
 test('with no pins, ranks by resolved source priority ascending, then mtime ascending', () => {
   const pendingDir = setupPending();
   writeTask(pendingDir, 'low-tier-a', { source: 'trouble_log' });     // priority 20

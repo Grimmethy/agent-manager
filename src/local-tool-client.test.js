@@ -6,7 +6,10 @@
 // runPlanWithTools()'s own multi-turn loop already has its network call mocked out
 // wherever it's exercised elsewhere in this package's callers.
 
-const test = require('node:test');
+const { after, test } = require('node:test');
+
+// Scratch dirs created by the fixture helpers below; removed once when this file finishes.
+const scratchDirs = new Set();
 const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
@@ -24,8 +27,14 @@ function execSyncGitInit(dir) {
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
 }
 
+after(() => {
+  for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true });
+  scratchDirs.clear();
+});
+
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-test-'));
+  scratchDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   delete require.cache[require.resolve('./local-tool-client.js')];
@@ -920,6 +929,7 @@ test('withApplyLock genuinely blocks a concurrent real bash flock attempt on the
 // stubbed at the ollama-http.js boundary; the single-flight lock is a no-op here.
 function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallResponse = 'fallback reply' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-loop-test-'));
+  scratchDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   if (killSwitch) {

@@ -8,6 +8,7 @@ const { resolveSourceName } = require('./task-source-registry.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { classifyCoveringFailures, formatTestName } = require('./review-differential-tests.js');
+const { renderFailureText, summarizeRunnerFailures } = require('./lib/verification-failure-text.js');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -54,7 +55,7 @@ function extractTaskDiff(task) {
 // existing status/at/tests/commands shape stays put for the voters and the redraft feedback.
 function summariseExecutedVerification(ev) {
   const at = new Date().toISOString();
-  const failedTests = (ev.tests && Array.isArray(ev.tests.failures) ? ev.tests.failures : []).slice(0, 10).map((f) => String(f).slice(0, 300));
+  const failedTests = (ev.tests && Array.isArray(ev.tests.failures) ? ev.tests.failures : []).slice(0, 10).map((f) => renderFailureText(f));
   return {
     ran: true,
     result: ev.status,
@@ -95,7 +96,7 @@ function executedVerificationBlockReason(ev, options = {}) {
   const bits = [];
   if (ev.tests && ev.tests.passed === false) {
     const failures = (ev.tests.failures || []).slice(0, 5);
-    const names = failures.join('; ');
+    const names = summarizeRunnerFailures(failures);
     // List only the tests that FAILED, not all tests that were run. The full ran list is
     // preserved in ev.tests.ran for logging/auditing but is not part of the failure message
     // because unrelated tests that happen to be in the suite (pre-existing failures or

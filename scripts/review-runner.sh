@@ -314,11 +314,11 @@ while :; do
 
     if [[ "$review_succeeded" == "true" && "$review_verdict" == "approved" ]]; then
       mkdir -p "${QUEUE_DIR}/approved" >/dev/null 2>&1
-      mv -n "$file" "${QUEUE_DIR}/approved/${name}"
+      node "${PACKAGE_SRC_DIR}/review-move.js" "$file" "${QUEUE_DIR}/approved" "${QUEUE_DIR}/review-clash" >/dev/null
       printf '[review-%s] approved %s -- queued for apply-task.sh\n' "$INSTANCE_ID" "$task_id"
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "blocked" ]]; then
       mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-      mv -n "$file" "${QUEUE_DIR}/blocked/${name}"
+      node "${PACKAGE_SRC_DIR}/review-move.js" "$file" "${QUEUE_DIR}/blocked" "${QUEUE_DIR}/review-clash" >/dev/null
       printf '[review-%s] blocked %s: %s\n' "$INSTANCE_ID" "$task_id" "$review_result" >&2
     elif grep -qE "the Forge family holds the GPU" <<< "$review_result"; then
       # Forge GPU session (2026-10-14): local-client.js refused to START a model call because PromptForge holds the GPU (comfyui-lease)
@@ -429,7 +429,7 @@ while :; do
 
         if [[ "$action" == "block" ]]; then
           mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-          mv -n "$file" "${QUEUE_DIR}/blocked/${name}"
+          node "${PACKAGE_SRC_DIR}/review-move.js" "$file" "${QUEUE_DIR}/blocked" "${QUEUE_DIR}/review-clash" >/dev/null
           printf '[review-%s] giving up on %s after %s failed review attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" >&2
         fi
         # action == "continue": stays in review/, counter reset -- next tick's normal
