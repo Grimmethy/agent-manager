@@ -3227,7 +3227,24 @@ if (require.main === module) {
       }
     }
   }
-  if (fs.existsSync(pendingDir)) inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(fs.readdirSync(pendingDir).filter((f) => f.endsWith('.json')).map((f) => path.join(pendingDir, f))));
+  if (fs.existsSync(pendingDir)) {
+    const pendingFiles = fs.readdirSync(pendingDir).filter((f) => f.endsWith('.json')).map((f) => path.join(pendingDir, f));
+    const nodeId = process.env.AGENT_MANAGER_NODE_ID;
+    if (nodeId) {
+      const { claimableOnNode } = require('./node-affinity.js');
+      const { laneAllowsSource, getLanes } = require('./lanes.js');
+      const localLanes = getLanes().filter((lane) => lane.local);
+      inFlightFiles.push(...pendingFiles.filter((file) => {
+        let task;
+        try { task = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return true; }
+        if (task === null || typeof task !== 'object') return true;
+        if (!claimableOnNode(task, nodeId)) return false;
+        return Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+      }));
+    } else {
+      inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(pendingFiles));
+    }
+  }
   const instancesDir = sharedInstancesDir(pipelineDir);
   const alreadyPending = generationThrottled(inFlightFiles.length, instancesDir);
 
