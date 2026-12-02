@@ -226,7 +226,13 @@ def api_pin_task():
     task_id, lane_id = body.get("taskId"), body.get("laneId")
     if not isinstance(task_id, str) or not isinstance(lane_id, str) or not task_id or not lane_id:
         abort(400, description="body must include taskId and laneId as strings")
-    status, out = _run_pinned_lane_cli(["pin", task_id, lane_id])
+    project = body.get("project")
+    if project is not None and (not isinstance(project, str) or not project.strip()):
+        abort(400, description="project must be a non-empty string when given")
+    args = ["pin", task_id, lane_id]
+    if project:
+        args += ["--project", project]
+    status, out = _run_pinned_lane_cli(args)
     return jsonify(out), status
 
 
