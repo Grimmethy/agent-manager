@@ -530,6 +530,25 @@ def read_project_registry() -> list:
     return data
 
 
+def resolve_project_entry(value):
+    """Pure lookup over the registry: returns the entry whose label or repoRoot matches `value`,
+    or None. `value` may be a label or a repoRoot (normalized the same way the registry stores
+    it). No directory scan, no external process calls, no timers -- it only reads the registry loader."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    normalized = os.path.normpath(text)
+    for entry in read_project_registry():
+        if entry.get("label") == text:
+            return entry
+        root = entry.get("repoRoot")
+        if root and os.path.normpath(root) == normalized:
+            return entry
+    return None
+
+
 def record_project_registry_entry(repo_root: str, pipeline_dir: str, domains_path: str):
     """Upserts one entry keyed by normalized repoRoot (moves it to the front if already
     present, same normalize-before-compare reasoning as record_project_used, so a
