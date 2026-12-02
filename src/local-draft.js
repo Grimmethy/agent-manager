@@ -2427,7 +2427,14 @@ async function main() {
   // code path that reads the task some other way) where a stale pin could survive into
   // whatever writeTaskJson persists next, instead of being a live guess about which path
   // missed it.
-  if (task.pinnedWorker) delete task.pinnedWorker;
+  //
+  // HUB1096 (4/4): when the task is being requeued as a continuation of an earlier
+  // agentic pass (task.isAgenticContinuation), KEEP the pinnedWorker stamp so
+  // pinnedLaneState.taskPosition() reads 'waiting' rather than 'left' and the lane
+  // stays on for its own task. The unpinned requeue path is unchanged: tasks without
+  // pinnedWorker or tasks that are NOT a continuation still have it stripped, so an
+  // ordinary requeue still clears a stale pin.
+  if (task.pinnedWorker && task.isAgenticContinuation !== true) delete task.pinnedWorker;
 
   // Flush every Pipeline-History checkpoint to disk the moment it's recorded, so a long
   // draft's progress (draft-started, plan-done, harness-search, implement-done, ...) shows
