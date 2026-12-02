@@ -728,3 +728,33 @@ Note: the identifiers `runVoteAndDecide`, `resolvedMajorityVote`, `classifyVote`
 
 Benefits:
 Malformed but clear replies get a normalization pass and one corrected attempt before they count as lost votes. Fewer tasks fall into the no-confident-majority block because of formatting alone. The closed set and the exclusion rule stay fixed, so a retry cannot turn an unclear reply into an approval. The quoted bad reply also makes `voteErrors` more useful for diagnosis, because each failed parse records why it failed.
+
+### AC-51 · Pure settled-transition diff for abandoned-record scans
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Settled-transition diff for queue status announcements"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js
+
+Problem:
+`scanForAbandoned` in src/abandoned-recheck.js detects terminal records by reading `queue/done/` and mutating a persisted `abandoned` id list in place. The decision of which ids newly settled is interleaved with filesystem reads, `statSync` calls, and the mtime watermark, so the logic cannot be tested without building a temp pipeline directory. The test file src/abandoned-recheck.test.js has to create real directories for every case. It also tracks only the one `abandoned` terminal state. There is no notion of "this id was active last scan and is terminal now," so an id that settles between two scans is caught only indirectly, through the watermark and the one-minute overlap.
+
+Solution:
+Extract a pure function, `diffSettled(state, candidates)`, with no I/O.
+
+- `state` is `{ seeded: boolean, byId: { [id]: lastSeenState } }`.
+- `candidates` is the list of `{id, state}` pairs the caller chooses to check.
+- It returns `{ settled: string[], nextState }`.
+
+Rules:
+- **First read (`seeded: false`):** record every candidate's current state, report nothing, and set `seeded: true`. This is the only case that reports nothing, so the first read is distinguished by the flag rather than by map emptiness.
+- **Later reads (`seeded: true`):** report an id when its current state is terminal and its previous state is non-terminal or absent. An id absent from `byId` counts as previously non-terminal, so an id that first appears already terminal is reported once. Every candidate's state is written to `nextState`, so it is not reported again on the next scan.
+
+Caller scope: `scanForAbandoned` passes only candidates whose ids are currently in the persisted abandoned set, mapped from `queue/done/` records to `{id, state}`. This keeps the transition being tracked (abandoned to healed/terminal) and bounds state size to the abandoned count. Entries are dropped from `byId` once they are reported as settled, so the file does not grow with every completed task.
+
+Migration: the state file currently stores a bare id list. On load, detect the old shape (a JSON array, or an object without a `version` field) and convert it to `{ seeded: true, byId: { [id]: "abandoned" } }`. Seeding as `true` keeps existing abandoned ids from being re-announced on the first run after the change. The new format is written on the next save. If the file is unreadable, fall back to `{ seeded: false, byId: {} }` and log that a reseed happened.
+
+`scanForAbandoned` becomes a thin wrapper that reads `done/`, filters to the persisted abandoned ids, calls `diffSettled`, and writes `nextState`. The state-to-stage mapping stays specific to agent-manager.
+
+Tests: add node:test cases in src/abandoned-recheck.test.js for `diffSettled` covering first read, a later terminal transition, an id first seen already terminal, no re-report on the following scan, and the migration conversion. None of these need a filesystem.
+
+Benefits:
+The settle-once logic becomes directly unit-testable with no temp directories. The first-read and new-but-already-terminal behaviors are explicit, tested rules, not side effects of the mtime watermark. The migration rule prevents both re-announcing old abandoned ids and silently dropping them. The recheck's state stays bounded to abandoned ids. The same pure function could back a future queue status announcement, but the recheck itself only uses the abandoned-scoped path. The change is confined to two files that already share a test harness. The fit is partial: the current scan only detects `abandoned`, so the state mapping needs real work before this applies to the drafting/review/apply queue.
