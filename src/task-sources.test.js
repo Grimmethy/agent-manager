@@ -1,5 +1,8 @@
 'use strict';
 
+// The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
+delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+
 // Unit tests for task-sources.js. The arch_import machinery moved to the
 // agent-manager-hygiene plugin (2026-08-27) -- see agent-manager-hygiene/src/arch.test.js.
 //

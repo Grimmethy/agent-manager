@@ -7,6 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const cs = require('./critical-state.js');
+// The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
+delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
 
 // Every test gets its own instances dir, so the real critical-state.json is never read or written.
 function withInstances(fn) {
@@ -119,3 +121,51 @@ test('command line: status, set-task, a refused set exits 3, clear', () => withI
   assert.equal(run('clear').out.cleared.id, 'adhoc-five-1796000000005');
   assert.equal(run('bogus').code, 2);
 }));
+
+// ---- one slot for the whole machine: AGENT_MANAGER_CRITICAL_STATE_DIR (2026-12-02, FF-8) ----
+function withSharedDir(fn) {
+  const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-shared-'));
+  const prev = process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+  process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = shared;
+  try { return fn(shared); } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR; else process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = prev; }
+}
+
+test('shared dir: a slot set from one project is the slot every other project reads and clears; no per-project file is written', () => withSharedDir((shared) => {
+  const a = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-proj-a-'));
+  const b = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-proj-b-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  try {
+    process.env.AGENT_MANAGER_INSTANCES_DIR = path.join(a, 'instances');   // a lane whose home is project A
+    const r = cs.setCritical({ type: 'task', id: 'adhoc-shared-1796000000009', setBy: 'owner' }, a, NOW);
+    assert.equal(r.ok, true);
+    process.env.AGENT_MANAGER_INSTANCES_DIR = path.join(b, 'instances');   // a lane whose home is project B
+    assert.deepEqual(cs.readCritical(b), r.state, 'project B sees the slot set from A');
+    assert.equal(fs.existsSync(path.join(shared, cs.FILE_NAME)), true, 'the one file is in the shared dir');
+    assert.equal(fs.existsSync(path.join(a, 'instances', cs.FILE_NAME)), false, 'nothing per project');
+    assert.equal(cs.setCritical({ type: 'task', id: 'adhoc-other-1796000000010' }, b, NOW).refused, true, 'B is refused: the one slot is taken');
+    assert.deepEqual(cs.clearCritical(b), { ok: true, cleared: r.state });
+    process.env.AGENT_MANAGER_INSTANCES_DIR = path.join(a, 'instances');
+    assert.equal(cs.readCritical(a), null, 'cleared for A too');
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev;
+  }
+}));
+
+test('shared dir: the CLI run under two different pipeline dirs reads and writes the same slot; unset, each project has its own as before', () => {
+  const a = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-cli-a-'));
+  const b = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-cli-b-'));
+  const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-cli-shared-'));
+  const base = { ...process.env };
+  delete base.AGENT_MANAGER_INSTANCES_DIR;
+  const run = (dir, extra, ...args) => JSON.parse(spawnSync(process.execPath, [path.join(__dirname, 'critical-state.js'), ...args], { env: { ...base, AGENT_MANAGER_PIPELINE_DIR: dir, ...extra }, encoding: 'utf8' }).stdout);
+  const on = { AGENT_MANAGER_CRITICAL_STATE_DIR: shared };
+  assert.equal(run(a, on, 'set-task', 'adhoc-cli-shared-1796000000011').ok, true);
+  assert.equal(run(b, on, 'status').critical.id, 'adhoc-cli-shared-1796000000011');
+  assert.equal(run(b, on, 'clear').cleared.id, 'adhoc-cli-shared-1796000000011');
+  assert.equal(run(a, on, 'status').critical, null);
+  const off = { AGENT_MANAGER_CRITICAL_STATE_DIR: '' };
+  assert.equal(run(a, off, 'set-task', 'adhoc-cli-a-only-1796000000012').ok, true);
+  assert.equal(run(b, off, 'status').critical, null, 'unset: project B does not see project A slot');
+  assert.equal(run(a, off, 'status').critical.id, 'adhoc-cli-a-only-1796000000012');
+  assert.equal(fs.existsSync(path.join(a, 'instances', cs.FILE_NAME)), true, 'unset: the old per-project file');
+});
