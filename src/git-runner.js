@@ -576,7 +576,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
               // The rebuild either succeeds (and the branch is pushed) or throws a
               // 'stale point' error with the conflicting paths appended, so the task
               // is never left in a bare 'needs a human' block.
-              const { rebuildStaleStackedBranch } = require('./lib/stacked-rebuild.js');
+              const { rebuildStaleStackedBranch } = require('./lib/rebuildStaleStackedBranch.js');
               rebuildStaleStackedBranch({ run, name, remote, mainBranch });
               return;
             }
