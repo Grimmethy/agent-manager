@@ -117,28 +117,29 @@ class TaskRoutesProjectParamTest(unittest.TestCase):
 
     # --- unregistered project ---
 
-    def _unregistered(self, path, **kw):
+    def _unregistered(self, path, status, **kw):
         self.nc("A", "t3")
         self.nc("B", "t3")
         before = (self.snapshot("A"), self.snapshot("B"))
         r = self.client.post(path, **kw)
-        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.status_code, status)
         self.assertEqual((self.snapshot("A"), self.snapshot("B")), before)
         self.assertEqual(self.requeues, [])
         return r
 
     def test_unregistered_project_is_404_json_and_changes_nothing(self):
         bogus = str(self.tmp / "nowhere")
-        r = self._unregistered(f"/api/task/needs-clarification/t3/answer?project={bogus}", json={"answer": "x"})
+        r = self._unregistered(f"/api/task/needs-clarification/t3/answer?project={bogus}", 400, json={"answer": "x"})
         body = r.get_json()
         self.assertIsInstance(body, dict)
-        self.assertIn("not a registered project", body["description"])
-        self._unregistered("/api/task/needs-clarification/t3/resolve", json={"project": bogus})
+        self.assertIn("unknown project", body["description"])
+        self.assertIn("valid projects: A, B", body["description"])
+        self._unregistered("/api/task/needs-clarification/t3/resolve", 404, json={"project": bogus})
 
     @unittest.expectedFailure
     def test_unregistered_project_error_names_the_registered_keys(self):
         # Contract wants the 404 text to list the registered keys; branch_projects.resolve_scope's message does not (yet).
-        r = self._unregistered(f"/api/task/needs-clarification/t3/answer?project={self.tmp / 'nowhere'}", json={"answer": "x"})
+        r = self._unregistered(f"/api/task/needs-clarification/t3/answer?project={self.tmp / 'nowhere'}", 400, json={"answer": "x"})
         text = json.dumps(r.get_json())
         for root in self.roots.values():
             self.assertIn(root, text)
