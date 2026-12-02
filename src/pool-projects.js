@@ -357,49 +357,6 @@ function markPremiumEmpty(pipelineDir, { role = 'worker', lane = null, now = new
 // Returns an array of task objects read from the project's queue (pending, review, adhoc stages in that order). Empty array when the project has no
 // claimable work or when onlyCritical is true and no task matches the critical slot.
 //
-// When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
-// pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
-// homeProject, and timestamp fields. Best-effort: never breaks the caller.
-function borrowFromProject(project, opts = {}) {
-  if (!project || !project.pipelineDir) return [];
-  const { onlyCritical = false, criticalTaskId = null } = opts;
-  const tasks = [];
-  const stages = ['pending', 'review', 'adhoc'];
-  for (const stage of stages) {
-    const dir = path.join(project.pipelineDir, 'queue', stage);
-    let files;
-    try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { continue; }
-    for (const file of files) {
-      try {
-        const task = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
-        if (!task || typeof task !== 'object') continue;
-        if (onlyCritical) {
-          if (!criticalTaskId) continue;
-          if (task.id !== criticalTaskId && hubIdForTask(task) !== criticalTaskId && task.hubPieceOf !== criticalTaskId) continue;
-        }
-        tasks.push(task);
-      } catch { /* unreadable task: skip */ }
-    }
-  }
-  if (onlyCritical && tasks.length === 0 && criticalTaskId) {
-    // Borrow failed: could not find any task matching the critical slot in this project.
-    // Write a history event to the home project so the failure is visible alongside other audit trails.
-    try {
-      const homePipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
-      if (homePipelineDir) {
-        const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
-        require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
-          criticalTaskId,
-          criticalProject: project.label || path.basename(project.pipelineDir),
-          homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
-          timestamp: new Date().toISOString(),
-        });
-      }
-    } catch { /* best-effort audit trail */ }
-  }
-  return tasks;
-}
-
 // ---- stalled reviews (2026-11-10) ----
 // A record can sit in some project's queue/review/ with nobody reviewing it: 2026-11-10 a premium pf-backend record waited 22+ minutes because every reviewer
 // daemon was yielding its tick to host memory pressure (the broker marker said tight/critical), and NOTHING said so. stalledReviews lists the records that have
@@ -518,43 +475,75 @@ function poolEnvArgs(project, homeInstancesDir) {
   return [...unset.flatMap((k) => ['-u', k]), ...Object.entries(set).map(([k, v]) => `${k}=${v}`)];
 }
 
-// borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue/pending/*.json, oldest-first (file mtime,
-// then id). `project` is a repo root. opts.onlyCritical keeps only the task that isCritical() covers for opts.criticalTaskId (the task itself, or a
+// borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue (pending, review, adhoc stages), oldest-first (file mtime,
+// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the task that isCritical() covers for opts.criticalTaskId (the task itself, or a
 // piece of its hub). opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
+//
+// When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
+// pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
+// homeProject, and timestamp fields. Best-effort: never breaks the caller.
 function borrowFromProject(project, opts = {}) {
   try {
-    const want = real(String(project || ''));
-    const entry = registeredProjects({ projectsPath: opts.projectsPath, active: opts.active }).find((p) => real(p.repoRoot) === want);
-    if (!entry) return [];
-    const dir = path.join(entry.pipelineDir, 'queue', 'pending');
-    let names;
-    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
+    let entry;
+    if (project && typeof project === 'object' && project.pipelineDir) {
+      // project is a project object with pipelineDir
+      entry = { pipelineDir: project.pipelineDir, repoRoot: project.repoRoot, label: project.label };
+    } else {
+      // project is a repo root string, look it up
+      const want = real(String(project || ''));
+      entry = registeredProjects({ projectsPath: opts.projectsPath, active: opts.active }).find((p) => real(p.repoRoot) === want);
+      if (!entry) return [];
+    }
+    const { onlyCritical = false, criticalTaskId = null } = opts;
+    const stages = ['pending', 'review', 'adhoc'];
     const rows = [];
-    for (const name of names) {
-      const file = path.join(dir, name);
-      let rec;
-      try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
-      if (!rec || typeof rec !== 'object') continue;
-      let mtime = 0;
-      try { mtime = fs.statSync(file).mtimeMs; } catch { /* keep 0 */ }
-      rows.push({ id: String(rec.id || name.replace(/\.json$/, '')), rec, file, mtime });
+    for (const stage of stages) {
+      const dir = path.join(entry.pipelineDir, 'queue', stage);
+      let names;
+      try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { continue; }
+      for (const name of names) {
+        const file = path.join(dir, name);
+        let rec;
+        try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+        if (!rec || typeof rec !== 'object') continue;
+        let mtime = 0;
+        try { mtime = fs.statSync(file).mtimeMs; } catch { /* keep 0 */ }
+        rows.push({ id: String(rec.id || name.replace(/\.json$/, '')), rec, file, mtime });
+      }
     }
     rows.sort((a, b) => a.mtime - b.mtime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let picked = rows;
-    if (opts.onlyCritical) {
-      if (!opts.criticalTaskId) return [];
+    if (onlyCritical) {
+      if (!criticalTaskId) return [];
       const { isCritical } = require('./critical-state.js');
-      const slot = { type: 'task', id: String(opts.criticalTaskId) };
+      const slot = { type: 'task', id: String(criticalTaskId) };
       picked = rows.filter((r) => isCritical({ ...r.rec, id: r.id }, slot, { pipelineDir: entry.pipelineDir }));
     }
-    return picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
+    const tasks = picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
+    if (onlyCritical && tasks.length === 0 && criticalTaskId) {
+      // Borrow failed: could not find any task matching the critical slot in this project.
+      // Write a history event to the home project so the failure is visible alongside other audit trails.
+      try {
+        const homePipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
+        if (homePipelineDir) {
+          const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
+          require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
+            criticalTaskId,
+            criticalProject: entry.label || path.basename(entry.pipelineDir),
+            homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch { /* best-effort audit trail */ }
+    }
+    return tasks;
   } catch { return []; }
 }
 
 module.exports = {
   enabled, poolProjects, poolEnvFor, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
-  borrowFromProject, stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
+  stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };
 
 if (require.main === module) {
