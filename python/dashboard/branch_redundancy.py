@@ -141,16 +141,50 @@ def _conflicts(run_git, repo_root, a, b):
     return (not ok) and bool(_CONFLICT_RE.search(out))
 
 
-def find_alternatives(branches, repo_root, main_branch, run_git):
+def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None):
     """{branch: (verdict, reasons)} for branches that have a rival from a different hub.
 
     `branches` are the tab's branch dicts (need 'branch' and 'subject'). See the module docstring for the rule.
+
+    `verdicts` is the per-branch verdict store from branch_verdicts.load_verdicts():
+    ``{branch: {sha: {verdict, reasons, source, verifiedAt}}}``. Branches whose latest recorded verdict is
+    ``discard`` are treated as decided and are never presented as a live rival (a discarded branch cannot
+    itself land, so it cannot be a genuine conflict for anything still open). Both the branch being judged
+    and the potential rival are filtered this way; a discarded branch is never named in another branch's
+    'alternative to' / 'superseded by' reason.
+
+    A logger.info line is emitted for every branch skipped because of its discard verdict, so the filter
+    is auditable without changing the return shape.
     """
+    import logging
+    _log = logging.getLogger(f"{__name__}.find_alternatives")
+    v = verdicts or {}
+
+    def _is_discarded(branch):
+        """True if any recorded verdict for `branch` is 'discard' (latest by verifiedAt)."""
+        per_branch = v.get(branch) or {}
+        if not per_branch:
+            return False
+        latest_ts = None
+        for sha, rec in per_branch.items():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("verdict") != "discard":
+                continue
+            ts = rec.get("verifiedAt", "") or ""
+            if latest_ts is None or ts > latest_ts:
+                latest_ts = ts
+        return latest_ts is not None
+
     info = {}
     for b in branches:
+        name = b["branch"]
+        if _is_discarded(name):
+            _log.info("find_alternatives: skipping %s (branch has a discard verdict)", name)
+            continue
         label = hub_label(b.get("subject"))
         if label:
-            info[b["branch"]] = {"label": label, "files": set(_changed_files(run_git, repo_root, main_branch, b["branch"])), "rewires": None}
+            info[name] = {"label": label, "files": set(_changed_files(run_git, repo_root, main_branch, name)), "rewires": None}
     out = {}
     names = sorted(info)
     for i, a in enumerate(names):
@@ -166,6 +200,10 @@ def find_alternatives(branches, repo_root, main_branch, run_git):
             ra, rb = info[a]["rewires"], info[b]["rewires"]
             shared = ", ".join(sorted(ia["files"] & ib["files"]))
             for me, rival, mine, theirs in ((a, b, ra, rb), (b, a, rb, ra)):
+                # A rival that already carries a discard verdict is not a live option: never name it.
+                if _is_discarded(rival):
+                    _log.info("find_alternatives: skipping rival %s for %s (rival has a discard verdict)", rival, me)
+                    continue
                 rl = info[rival]["label"]
                 if mine is False and theirs is True:
                     res = ("discard", [f"superseded by {rival} ({rl}): the two cannot both merge (they conflict in {shared}), and {rival} rewires the code while this branch only adds unused helpers"])
