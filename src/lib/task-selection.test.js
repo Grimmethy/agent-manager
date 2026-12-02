@@ -125,10 +125,24 @@ test('hub-tier: a hub child held by an unresolved earlier sibling does not preem
       id: 'hub-x', status: 'coordinating', createdAt: '2026-09-01T00:00:00Z',
       subTasks: [{ id: 'sib0', status: 'pending-merge' }, { id: 'hub-child', status: 'queued' }],
     });
-    writeTask(pipelineDir, 'adhoc', 'hub-child.json', { id: 'hub-child', title: 'hub child', parentHub: 'hub-x' });
+    writeTask(pipelineDir, 'adhoc', 'hub-child.json', { id: 'hub-child', title: 'hub child', parentHub: 'hub-x', dependsOn: ['sib0'] });
     writeTask(pipelineDir, 'adhoc', 'plain-adhoc.json', { id: 'plain-adhoc', title: 'plain adhoc' });
     const task = getNextTask();
     assert.equal(task.id, 'probe-hygiene', 'the held hub child falls through, and the plain adhoc fallback the loader returns must not preempt the walk');
+  });
+  clearRegistry();
+});
+
+test('hub-tier: a hub child with no dependsOn is NOT held by a pending-merge earlier sibling on a non-stacked branch', () => {
+  withRepo(os.tmpdir(), (pipelineDir) => {
+    registerFakes();
+    writeTask(pipelineDir, 'coordinating', 'hub-x.json', {
+      id: 'hub-x', status: 'coordinating', createdAt: '2026-09-01T00:00:00Z',
+      subTasks: [{ id: 'sib0', status: 'pending-merge' }, { id: 'hub-child', status: 'queued' }],
+    });
+    writeTask(pipelineDir, 'adhoc', 'hub-child.json', { id: 'hub-child', title: 'hub child', parentHub: 'hub-x' });
+    const task = getNextTask();
+    assert.equal(task.id, 'hub-child', 'with no dependsOn and no shared stacked branch the child is not held, so it generates ahead of the priority-1 source');
   });
   clearRegistry();
 });
