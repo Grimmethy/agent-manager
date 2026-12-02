@@ -79,3 +79,14 @@ test('unstubbed: the real --env-args CLI resolves a temp registered pipeline and
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('stubbed: a same-project pin written with a trailing slash still returns null and never spawns', () => {
+  const spawn = () => { throw new Error('spawn must not run'); };
+  assert.equal(draftArgv({ pipelineDir: `${PIPELINE_DIR}/` }, 'worker-1', PIPELINE_DIR, INSTANCES, spawn), null);
+});
+
+test('stubbed: a cross-project argv always ends with --once for the lane', () => {
+  const spawn = () => ({ status: 0, stdout: 'FOO=1\n', stderr: '' });
+  const argv = draftArgv(PIN, 'worker-2', PIPELINE_DIR, INSTANCES, spawn);
+  assert.deepEqual(argv.slice(-4), ['bash', 'scripts/local-worker.sh', 'worker-2', '--once']);
+});

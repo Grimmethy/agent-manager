@@ -175,6 +175,32 @@ function reclaimBorrowedTickOrphan({ pipelineDir, instanceId, taskId }) {
   return { reclaimed: 1 };
 }
 
+// Reclaims orphaned drafts from the drafting/<lane>/ folders of LIVE lanes in a BORROWED project
+// (run by scripts/pool-sweeps.sh). A lane's startup reclaim only covers its own HOME project, and a
+// borrowed --once tick never reclaims, so a dead --once child's draft can sit in a live lane's folder
+// forever. Each file goes through reclaimBorrowedTickOrphan's checks (currentTaskId, /proc holder,
+// zombie threshold). Lanes whose daemon is not alive are left to reclaimRetiredLaneDrafts.
+function reclaimBorrowedLaneOrphans({ pipelineDir, laneIds, alive = pidAlive }) {
+  const draftingRoot = path.join(pipelineDir, 'queue', 'drafting');
+  const instancesDir = sharedInstancesDir(pipelineDir);
+  const out = { lanes: [], reclaimed: 0, ids: [] };
+  for (const laneId of laneIds) {
+    let names = [];
+    try { names = fs.readdirSync(path.join(draftingRoot, laneId)).filter((f) => f.endsWith('.json')); } catch { continue; }
+    if (names.length === 0) continue;
+    let hb = null;
+    try { hb = JSON.parse(fs.readFileSync(path.join(instancesDir, `${laneId}.json`), 'utf8')); } catch { /* no heartbeat */ }
+    if (!hb || !alive(hb.pid)) continue; // not a live lane here -- retired-lane sweep owns it
+    out.lanes.push(laneId);
+    for (const name of names) {
+      const taskId = name.replace(/\.json$/, '');
+      const r = reclaimBorrowedTickOrphan({ pipelineDir, instanceId: laneId, taskId });
+      if (r.reclaimed) { out.reclaimed += r.reclaimed; out.ids.push(taskId); }
+    }
+  }
+  return out;
+}
+
 function main() {
   if (process.argv[2] === '--borrowed') {
     const [, , , instanceId, taskId] = process.argv;
@@ -192,6 +218,11 @@ function main() {
     process.exit(1);
   }
   const { pipelineDir } = getConfig();
+  if (instanceId === '--borrowed-lanes') {
+    const { getLanes } = require('./lanes.js');
+    process.stdout.write(`${JSON.stringify(reclaimBorrowedLaneOrphans({ pipelineDir, laneIds: getLanes().map((l) => l.id) }))}\n`);
+    return;
+  }
   if (instanceId === '--retired-lanes') {
     const { getLanes } = require('./lanes.js');
     process.stdout.write(`${JSON.stringify(reclaimRetiredLaneDrafts({ pipelineDir, laneIds: getLanes().map((l) => l.id) }))}\n`);
@@ -201,7 +232,7 @@ function main() {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-module.exports = { reclaimOrphanedDrafts, reclaimRetiredLaneDrafts, reclaimBorrowedTickOrphan, destinationDirFor };
+module.exports = { reclaimOrphanedDrafts, reclaimRetiredLaneDrafts, reclaimBorrowedTickOrphan, reclaimBorrowedLaneOrphans, destinationDirFor };
 
 if (require.main === module) {
   main();

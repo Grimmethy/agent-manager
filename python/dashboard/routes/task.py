@@ -52,13 +52,32 @@ def _is_apply_only_failure(task):
     return True
 
 
-def _qdir_for_request(body=None, queue_only=False):
+def _registered_project_entry(value, registry):
+    """The registry entry a project value names, or None: matches the label, the repoRoot as written, or the SAME directory spelled another way (a symlinked path,
+    a trailing slash): the registry holds one spelling and callers use others (2026-12-02: the answer route answered 400 'unknown project' for a path that named
+    a registered project through a symlink, and 404 for its label). Pure: reads only the registry list it is given and resolves paths."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    entries = [p for p in registry if isinstance(p, dict)]
+    for p in entries:
+        if p.get("label") == text:
+            return p
+    real = os.path.realpath(text)
+    for p in entries:
+        root = p.get("repoRoot")
+        if root and (root == text or os.path.realpath(root) == real):
+            return p
+    return None
+
+
+def _qdir_for_request(body=None, queue_only=False, project=None):
     """(queue dir, scope) for the project a request names (2026-10-30). `?project=<repoRoot>` (or "project" in a JSON body) selects another registered
     project's queue exactly like the branch and premium routes do (branch_projects.resolve_scope); absent or equal to the active project = the active
     project's queue as before, scope None. An unregistered project is a 404 and never falls back to the active one. `queue_only=True` (the archive route) also accepts a registered project that is not its own git repo, via
     queue_projects.resolve_queue_dir; every other caller keeps the git-repo requirement."""
     from app import get_active_repo_root, queue_dir
-    project = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+    project = project or request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
     if not project:
         return queue_dir(), None
     import branch_projects
@@ -1038,17 +1057,17 @@ def api_task_answer_clarification(task_id):
     else:
         project_name = request.args.get("project")
     
-    # Validate project name against registered projects
+    # Validate project name against registered projects (label, repoRoot, or the same directory spelled another way) and look the queue up by the REGISTERED root
+    registered_root = None
     if project_name:
         registered_projects = read_project_registry()
-        valid_labels = [p.get("label", "") for p in registered_projects if isinstance(p, dict)]
-        # Also check against repoRoot for backward compatibility
-        valid_roots = [p.get("repoRoot", "") for p in registered_projects if isinstance(p, dict)]
-        
-        if project_name not in valid_labels and project_name not in valid_roots:
+        entry = _registered_project_entry(project_name, registered_projects)
+        if entry is None:
+            valid_labels = [p.get("label", "") for p in registered_projects if isinstance(p, dict)]
             abort(400, description=f"unknown project '{project_name}' -- valid projects: {', '.join(valid_labels) or '(none registered)'}")
-    
-    qdir, scope = _qdir_for_request(body)
+        registered_root = entry.get("repoRoot")
+
+    qdir, scope = _qdir_for_request(body, project=registered_root)
     if not qdir:
         abort(404)
     src = qdir / "needs-clarification" / f"{task_id}.json"

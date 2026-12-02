@@ -49,7 +49,8 @@ function buildWorkerSwitchHtml(inst, host) {
     'going-off-idle': '<span class="badge warn" title="Switched off: it stops claiming at its next tick">turning off…</span>',
   };
   const id = workerSwitchEsc(inst.instanceId);
-  const until = onUntilText(inst.onUntil, new Date());
+  const untilPassed = inst.disabled === true && !!inst.onUntil && new Date(inst.onUntil).getTime() <= Date.now();
+  const until = untilPassed ? 'switched off: on-until time passed' : onUntilText(inst.onUntil, new Date());
   const options = WORKER_ON_FOR_CHOICES.map((c, i) => '<option value="' + c.value + '"' + (i === 0 ? ' selected' : '') + '>' + c.label + '</option>').join(' ');
   const control = '<span class="worker-switch-limit-wrap" style="margin-left:6px">on for '
     + '<select class="worker-switch-limit" data-instance-id="' + id + '" title="How long the lane stays on before it switches itself off"> ' + options + ' </select> '

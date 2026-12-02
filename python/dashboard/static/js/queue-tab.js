@@ -163,8 +163,7 @@ async function renderQueueTab(state) {
   queueLoadInFlight = true;
   const sourceFilter = queueSourceFilter[state] || '';
   const projectValue = queueProjectFilter[state] || 'active';
-  const filterQS = sourceFilter ? `&source=${encodeURIComponent(sourceFilter)}` : '' +
-    (projectValue && projectValue !== 'all' ? `&project=${encodeURIComponent(projectValue)}` : '');
+  const filterQS = queueFilterQuery(sourceFilter, projectValue);   // python/dashboard/static/js/queue-filter.js (pure, tested)
   // Hub Tasks tab sort (2026-09-09, Grimmethy: "I'd like the hubs to be sortable either
   // alphabetically by name or by priority"). Only the coordinating state honours it;
   // 'priority' (the default) = explicit hubPriority asc, then unranked hubs oldest-first.

@@ -179,7 +179,7 @@ function findByBasename(root, basename, maxResults = 10) {
 //                 a single match under an extraRoot when the bare walk was ambiguous)
 // A non-'exact' hit is still a REAL file -- just cited with an imprecise path. Callers use
 // resolvedVia to treat that as a citation nit, not fabrication.
-function resolveAgainstRepoDetailed(repoRoot, candidatePath, extraRoots = []) {
+function resolveAgainstRepoDetailed(repoRoot, candidatePath, extraRoots = [], gitRef) {
   const normalized = candidatePath.replace(/\\/g, '/').replace(/^\.?\//, '');
 
   const exact = path.join(repoRoot, normalized);
@@ -188,6 +188,27 @@ function resolveAgainstRepoDetailed(repoRoot, candidatePath, extraRoots = []) {
   for (const r of extraRoots) {
     const full = path.join(repoRoot, r, normalized);
     if (fs.existsSync(full)) return { resolvedPath: full, resolvedVia: 'prefix' };
+  }
+
+  // A file that exists only on a stacked task's hub branch (not in the working tree): check the
+  // git object database at the given ref. Any git failure falls through to the not-found result.
+  if (typeof gitRef === 'string' && gitRef.trim() && !gitRef.trim().startsWith('-')) {
+    const { execFileSync } = require('child_process');
+    let refOk = false;
+      try {
+        execFileSync('git', ['rev-parse', '--verify', '--quiet', gitRef], { cwd: repoRoot, stdio: 'ignore' });
+        refOk = true;
+      } catch (e) {
+        // ref unknown -- fall through to the basename walk and not-found result.
+      }
+      if (refOk) {
+        try {
+          execFileSync('git', ['cat-file', '-e', gitRef + ':' + normalized], { cwd: repoRoot, stdio: 'ignore' });
+          return { resolvedPath: path.join(repoRoot, normalized), resolvedVia: 'hub-branch' };
+        } catch (e) {
+          // file not present at that ref -- fall through.
+        }
+      }
   }
 
   const basename = path.basename(normalized);
@@ -233,7 +254,7 @@ function checkFilePaths(text, repoRoot, extraRoots = [], ref) {
         // could not confirm against the stacked ref -- fall through to the working-tree check below.
       }
     }
-    const { resolvedPath, resolvedVia, candidates } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath, resolvedVia, candidates } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, ref);
     return { claimedPath, exists: !!resolvedPath, resolvedPath, resolvedVia, candidates: candidates || [] };
   });
 }
@@ -823,7 +844,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
 // words ("com", "net", "org") can never read as "a path".
 const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
 
-function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = []) {
+function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = [], gitRef) {
   const warnings = [];
   const unconfirmedCitations = [];
   // No grounding material -> nothing to strip, but the symbol-presence warning below reads the REPO (not sourceText), and local-draft's pre-filter calls
@@ -865,7 +886,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
       const fileContents = new Map();
       for (const claimedPath of citedPaths) {
         try {
-          const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+          const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
           if (resolvedPath) fileContents.set(claimedPath, fs.readFileSync(resolvedPath, 'utf8'));
         } catch { /* unreadable/unresolvable -> fail-open, no warning */ }
       }
@@ -909,7 +930,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
 // CREATE targets are deliberately excluded (extractCreateModeTargets) for the same reason
 // checkDraft excludes them: a path that doesn't exist YET is the normal, correct shape for
 // a create claim, not fabrication.
-function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
+function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
   const failures = [];
   const createModeTargets = extractCreateModeTargets(draftText);
 
@@ -923,7 +944,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
     const claimedLine = parseInt(token.slice(lastColon + 1), 10);
     seenPaths.add(claimedPath);
     if (createModeTargets.has(claimedPath)) continue;
-    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) {
       failures.push(`fabricated path: ${token}`);
       continue;
@@ -942,7 +963,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
 
   for (const claimedPath of barePaths) {
     if (seenPaths.has(claimedPath) || createModeTargets.has(claimedPath)) continue;
-    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) failures.push(`fabricated path: ${claimedPath}`);
   }
 
@@ -1045,7 +1066,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
   const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref);
-  const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots);
+  const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
   if (unconfirmedCitations.length > 0) {
