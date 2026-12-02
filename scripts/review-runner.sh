@@ -264,6 +264,21 @@ while :; do
     [[ -f "$file" && -s "$file" ]]                                             || continue        # it moved between our listing and our claim
     task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$file" 2>/dev/null)"
 
+    # Loop detector (HUB1120 3/4): skip an item whose record is unchanged since its last recorded review result (queue-owner lastOutcome),
+    # so a re-queued-but-identical item is not re-reviewed forever. Exit 3 = skip; any other exit (0, 2, anything else) proceeds as normal.
+    # Skips are noticed in queue/loop-notices.jsonl -- filter that file by taskId to find a wrongly dismissed item. The check is per item, inline on the
+    # claim, with no timer. Skip uses continue so the next item is still considered (never break/exit). Checked for both review outcomes at claim time.
+    skip_unchanged=false
+    for loop_outcome in approved blocked; do
+      rc=0
+      if [[ -n "$task_id" ]]; then node "${SCRIPT_DIR}/../src/loop-detector.js" "$task_id" "$loop_outcome" >>"$LOG_FILE" 2>&1 || rc=$?; fi
+      if (( rc == 3 )); then skip_unchanged=true; break; fi
+    done
+    if [[ "$skip_unchanged" == true ]]; then
+      printf '[review-%s] skipping %s -- unchanged since its last review result (loop-detector)\n' "$INSTANCE_ID" "$name" >&2
+      continue
+    fi
+
     # 2026-08-27, Grimmethy: "Review should never be gated behind claude. Please allow
     # the local model to review them." Review-task.js's own majorityVote call is now
     # ALWAYS the local backend (see its own matching comment) -- never Claude, regardless
