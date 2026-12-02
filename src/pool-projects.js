@@ -349,6 +349,57 @@ function markPremiumEmpty(pipelineDir, { role = 'worker', lane = null, now = new
   markEmpty(pipelineDir, { now, file, ttlMs, role: premiumRoleKey(role, lane) });
 }
 
+// Borrow tasks from a specific project. `project` is one of the objects returned by poolProjects() / registeredProjects() / premiumProjects()
+// (shape: { label, repoRoot, pipelineDir, domainsPath, applyRepoRoot, grepDirs }). `opts` accepts:
+//   - onlyCritical: when true, only return tasks that cover the critical slot (task.id, hubIdForTask(task), or task.hubPieceOf matches the slot id).
+//     Requires criticalTaskId in opts.
+//   - criticalTaskId: the critical task id (used with onlyCritical to filter).
+// Returns an array of task objects read from the project's queue (pending, review, adhoc stages in that order). Empty array when the project has no
+// claimable work or when onlyCritical is true and no task matches the critical slot.
+//
+// When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
+// pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
+// homeProject, and timestamp fields. Best-effort: never breaks the caller.
+function borrowFromProject(project, opts = {}) {
+  if (!project || !project.pipelineDir) return [];
+  const { onlyCritical = false, criticalTaskId = null } = opts;
+  const tasks = [];
+  const stages = ['pending', 'review', 'adhoc'];
+  for (const stage of stages) {
+    const dir = path.join(project.pipelineDir, 'queue', stage);
+    let files;
+    try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { continue; }
+    for (const file of files) {
+      try {
+        const task = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+        if (!task || typeof task !== 'object') continue;
+        if (onlyCritical) {
+          if (!criticalTaskId) continue;
+          if (task.id !== criticalTaskId && hubIdForTask(task) !== criticalTaskId && task.hubPieceOf !== criticalTaskId) continue;
+        }
+        tasks.push(task);
+      } catch { /* unreadable task: skip */ }
+    }
+  }
+  if (onlyCritical && tasks.length === 0 && criticalTaskId) {
+    // Borrow failed: could not find any task matching the critical slot in this project.
+    // Write a history event to the home project so the failure is visible alongside other audit trails.
+    try {
+      const homePipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
+      if (homePipelineDir) {
+        const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
+        require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
+          criticalTaskId,
+          criticalProject: project.label || path.basename(project.pipelineDir),
+          homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
+          timestamp: new Date().toISOString(),
+        });
+      }
+    } catch { /* best-effort audit trail */ }
+  }
+  return tasks;
+}
+
 // ---- stalled reviews (2026-11-10) ----
 // A record can sit in some project's queue/review/ with nobody reviewing it: 2026-11-10 a premium pf-backend record waited 22+ minutes because every reviewer
 // daemon was yielding its tick to host memory pressure (the broker marker said tight/critical), and NOTHING said so. stalledReviews lists the records that have
@@ -470,7 +521,7 @@ function poolEnvArgs(project, homeInstancesDir) {
 module.exports = {
   enabled, poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
-  stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
+  borrowFromProject, stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };
 
 if (require.main === module) {
