@@ -351,6 +351,59 @@ def _registered_projects_payload():
 
 
 @pipeline_1_more_bp.route("/api/pipeline/status")
+def _read_shm_sweep_status():
+    """Read the most recent shm-sweep ledger entry to report sweep status.
+    
+    Returns a dict with shm_sweep data:
+    - If sweeper has run: {inode_usage: {free, total}, last_sweep: {timestamp, removed_count}}
+    - If sweeper hasn't run yet: {sweeper_not_yet_run: True}
+    """
+    import os
+    from pathlib import Path
+    
+    ledger_path = os.path.join(
+        os.path.expanduser("~"),
+        ".local",
+        "state",
+        "agent-manager",
+        "shm-sweep-ledger.jsonl"
+    )
+    
+    try:
+        if not Path(ledger_path).is_file():
+            return {"sweeper_not_yet_run": True}
+        
+        # Read the last line of the ledger (most recent sweep)
+        with open(ledger_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        
+        if not lines:
+            return {"sweeper_not_yet_run": True}
+        
+        last_line = lines[-1].strip()
+        if not last_line:
+            return {"sweeper_not_yet_run": True}
+        
+        import json
+        entry = json.loads(last_line)
+        
+        # entry format: {timestamp, removed, inodesBefore: {free, total}, inodesAfter: {free, total}, errors: []}
+        return {
+            "inode_usage": {
+                "free": entry.get("inodesAfter", {}).get("free", 0),
+                "total": entry.get("inodesAfter", {}).get("total", 0),
+            },
+            "last_sweep": {
+                "timestamp": entry.get("timestamp", ""),
+                "removed_count": entry.get("removed", 0),
+            }
+        }
+    except (OSError, json.JSONDecodeError, KeyError):
+        # If we can't read the ledger for any reason, report sweeper not run
+        return {"sweeper_not_yet_run": True}
+
+
+@pipeline_1_more_bp.route("/api/pipeline/status")
 def api_pipeline_status():
     from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, read_env_file
     env = read_env_file(ENV_FILE_PATH)
@@ -368,6 +421,8 @@ def api_pipeline_status():
         # implied by mode; they're per-repoRoot and persisted the same way REPO_ROOT is.
         "includeApply": env.get("AGENT_MANAGER_INCLUDE_APPLY", "false") == "true",
         "skipPush": env.get("AGENT_MANAGER_APPLY_SKIP_PUSH", "true") == "true",
+        # shm-sweep status: current /dev/shm inode usage and last sweep info
+        "shm_sweep": _read_shm_sweep_status(),
     })
 
 

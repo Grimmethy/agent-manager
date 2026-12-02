@@ -151,6 +151,21 @@ function drainsNoteHtml(status) {
   return `<div class="meta">Drains still running: ${status.drains.map((d) => escapeHtml(d.name)).join(', ')}. A stop ends them; the watchdog stops stragglers.</div>`;
 }
 
+// Render shm-sweep status line: shows current /dev/shm inode usage and last sweep info.
+function _renderShmSweepStatus(shmSweep) {
+  if (!shmSweep || shmSweep.sweeper_not_yet_run) {
+    return '<div class="meta">shm-sweep: not yet run</div>';
+  }
+  const inodeUsage = shmSweep.inode_usage || {};
+  const lastSweep = shmSweep.last_sweep || {};
+  const free = inodeUsage.free || 0;
+  const total = inodeUsage.total || 0;
+  const timestamp = lastSweep.timestamp || 'unknown';
+  const removedCount = lastSweep.removed_count || 0;
+  const formattedTime = timestamp !== 'unknown' ? new Date(timestamp).toLocaleString() : 'unknown';
+  return `<div class="meta">shm-sweep: ${free} free of ${total} inodes, last sweep ${formattedTime} (removed ${removedCount})</div>`;
+}
+
 async function refreshPipelineStatus() {
   const panel = document.getElementById('pipeline-panel');
   if (!panel) return;
@@ -164,11 +179,13 @@ async function refreshPipelineStatus() {
 
   if (status.running) {
     const applyLabel = status.includeApply ? (status.skipPush ? 'Apply Runner on, pushing (stays on branch)' : 'Apply Runner on, pushing') : 'Apply Runner off';
+    const shmSweepHtml = _renderShmSweepStatus(status.shm_sweep);
     panel.innerHTML = `
       <div class="row">
         <span>Live pipeline running against <strong>${escapeHtml(status.activeRepoRoot || '?')}</strong> (${escapeHtml(applyLabel)})</span>
         <span class="badge ok">RUNNING</span>
       </div>
+      ${shmSweepHtml}
     `;
   } else if (status.stoppable) {
     // Daemons are alive but _pipeline_running() isn't confirming (e.g. a worker blocked
