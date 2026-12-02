@@ -265,6 +265,25 @@ process_drafting_file() {
     # The pattern is the FORGE_PAUSE_MESSAGE text (pinned by src/local-client-forge-pause.test.js so the copies cannot drift).
     printf '[worker-%s] draft paused for a Forge GPU session -- not counted as a failure; %s stays in drafting/ and resumes when the lease clears\n' "$INSTANCE_ID" "$task_id" >&2
     TICK_HAD_INFRA_FAILURE=true
+  elif grep -qE "cloud lane [A-Za-z0-9._-]+ is switched off: no cloud call was made" <<< "$draft_result"; then
+    # Cloud lane switched off while it held this task (a pin settling, the Workers-tab switch; src/ollama-http.js cloudLaneOffError makes no call and says so).
+    # That is the LANE going away, not a failure of the task and not an outage: no draftFailureCount increment, no infra-requeue round, no block, no
+    # draft attempt (the pass never ran). The task goes straight back to pending/ for any lane to claim, with a history line that says why.
+    # The pattern is the cloudLaneOffError message text (pinned by scripts/local-worker-lane-off-release.test.js so the two copies cannot drift).
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: lane switched off (" + String(process.argv[2] || "").slice(0, 160) + ") -- no draft attempt recorded, not counted against this task" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$draft_result"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] cloud lane switched off while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
+    TICK_HAD_INFRA_FAILURE=true
   elif quota_resume="$(printf '%s' "$draft_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$wpath" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
     # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a draft failure
     # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in drafting/ and the existing per-tick
