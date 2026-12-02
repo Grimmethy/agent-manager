@@ -69,11 +69,17 @@ function readCritical(pipelineDir) {
     const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
     if (s && TYPES.includes(s.type) && typeof s.id === 'string' && ID_RE.test(s.id)) {
       let project = s.project;
-      if (project === undefined) {   // an old slot with no project key: one lookup, written back so later ticks do not scan again (null is a resolved answer)
-        project = lookupProject(s.id);
-        try { writeSlot({ ...s, project }, pipelineDir); } catch { /* keep the answer for this read */ }
+      if (project === undefined) {   // an old slot with no project key: one lookup, written back only when found so later ticks do not scan again
+        const found = lookupProject(s.id);
+        if (found) {
+          project = found;
+          try { writeSlot({ ...s, project }, pipelineDir); } catch { /* keep the answer for this read */ }
+        }
+        // if not found, project stays undefined — we do not write null back, so the slot keeps no project key
       }
-      return { type: s.type, id: s.id, setAt: s.setAt || null, setBy: s.setBy || null, project: project || null };
+      const result = { type: s.type, id: s.id, setAt: s.setAt || null, setBy: s.setBy || null };
+      if (project !== undefined) result.project = project;   // keep null (a resolved "not found") or a string; drop undefined (never looked up)
+      return result;
     }
   } catch { /* nothing critical */ }
   return null;
@@ -92,7 +98,11 @@ function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
   const current = readCritical(pipelineDir);
   if (current && current.type === type && current.id === clean) return { ok: true, state: current, unchanged: true };
   if (current) return { ok: false, refused: true, current, error: `refused: ${describe(current)} is critical. Only one task or feature can be critical at a time; clear it first.` };
-  const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null, project: type === 'task' ? lookupProject(clean) : null };
+  const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null };
+  if (type === 'task') {
+    const project = lookupProject(clean);
+    if (project) state.project = project;
+  }
   const file = statePath(pipelineDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
