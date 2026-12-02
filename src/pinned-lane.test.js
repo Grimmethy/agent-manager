@@ -214,3 +214,90 @@ assert.ok(msg.includes('/no/such/repo'));
   assert.equal(isSwitchedOff(LANE, env), true);
   assert.equal(pl.readPin(LANE, env), null);
 });
+
+test('pinned hub piece (seq 1) is claimed before three arch-import-* tasks', () => {
+  const nct = require('./next-claimable-task.js');
+  const w = world();
+  fs.mkdirSync(w.d('pins'), { recursive: true });
+  // Create a stacked hub piece (seq 1) with a HUB####-NN hubId
+  const hubPiece = {
+    id: 'hub-piece-001',
+    title: 'Hub Piece 1',
+    hubId: 'HUB0001-01',
+    history: [],
+  };
+  fs.writeFileSync(w.d('queue', 'pending', 'hub-piece-001.json'), JSON.stringify(hubPiece));
+  // Create three arch-import-* tasks
+  for (let i = 1; i <= 3; i++) {
+    w.task(`arch-import-${i}`);
+  }
+  // Manually create a pin record (bypass gateway start)
+  const pin = {
+    taskId: 'hub-piece-001',
+    laneId: LANE,
+    unit: 'cloud-providers-gw99.service',
+    queueDir: w.queueDir,
+    pipelineDir: w.d('queue', '..'),
+    gatewayStartedByPin: false,
+    pinnedAt: new Date().toISOString(),
+    status: 'waiting',
+  };
+  fs.writeFileSync(w.d('pins', `${LANE}.json`), JSON.stringify(pin));
+  // Stamp pinnedWorker on the task
+  const taskPath = w.d('queue', 'pending', 'hub-piece-001.json');
+  const task = JSON.parse(fs.readFileSync(taskPath, 'utf8'));
+  task.pinnedWorker = LANE;
+  fs.writeFileSync(taskPath, JSON.stringify(task));
+  // Verify the pin is waiting
+  assert.equal(pl.isPinWaiting(LANE, { env: w.env }), true);
+  // Claim tasks -- the pinned hub piece should be first
+  const claimed = nct.pickClaimableTasks(w.d('queue', 'pending'), LANE, { env: w.env });
+  assert.ok(claimed.length > 0, 'should claim at least one task');
+  // The first claimed task should be the pinned hub piece
+  const first = claimed[0];
+  const firstId = first.name || first.id;
+  assert.equal(firstId, 'hub-piece-001', `expected hub-piece-001 first, got ${firstId}`);
+});
+
+test('pinned piece with unmet dependsOn shows blocked status with reason', () => {
+  const nct = require('./next-claimable-task.js');
+  const w = world();
+  fs.mkdirSync(w.d('pins'), { recursive: true });
+  // Create a task with dependsOn on an unmerged piece
+  const blockedTask = {
+    id: 'blocked-task-001',
+    title: 'Blocked Task',
+    dependsOn: ['unmerged-piece-xyz'],
+    history: [],
+  };
+  fs.writeFileSync(w.d('queue', 'pending', 'blocked-task-001.json'), JSON.stringify(blockedTask));
+  // Manually create a pin record (bypass gateway start)
+  const pin = {
+    taskId: 'blocked-task-001',
+    laneId: LANE,
+    unit: 'cloud-providers-gw99.service',
+    queueDir: w.queueDir,
+    pipelineDir: w.d('queue', '..'),
+    gatewayStartedByPin: false,
+    pinnedAt: new Date().toISOString(),
+    status: 'waiting',
+  };
+  fs.writeFileSync(w.d('pins', `${LANE}.json`), JSON.stringify(pin));
+  // Stamp pinnedWorker on the task
+  const taskPath = w.d('queue', 'pending', 'blocked-task-001.json');
+  const task = JSON.parse(fs.readFileSync(taskPath, 'utf8'));
+  task.pinnedWorker = LANE;
+  fs.writeFileSync(taskPath, JSON.stringify(task));
+  // Verify the pin is initially waiting
+  assert.equal(pl.isPinWaiting(LANE, w.env), true);
+  // Claim tasks -- the blocked task should not be claimed
+  const claimed = nct.pickClaimableTasks(w.d('queue', 'pending'), LANE, w.env);
+  const claimedIds = claimed.map((c) => c.name || c.id);
+  assert.ok(!claimedIds.includes('blocked-task-001'), 'blocked task should not be claimed');
+  // Verify the pin is now blocked with reason
+  const updatedPin = pl.readPin(LANE, w.env);
+  assert.ok(updatedPin, 'pin record should exist');
+  assert.equal(updatedPin.status, 'blocked', `expected status 'blocked', got '${updatedPin.status}'`);
+  assert.equal(updatedPin.reason, 'dependsOn-unmerged', `expected reason 'dependsOn-unmerged', got '${updatedPin.reason}'`);
+  assert.ok(updatedPin.blockedAt, 'blockedAt timestamp should be set');
+});

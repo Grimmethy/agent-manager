@@ -154,7 +154,7 @@ function settlePins(opts = {}) {
   return listPins(env).map((pin) => settlePin(pin, { env, gateway: opts.gateway || gw }));
 }
 
-// Block a pin: update status to 'blocked' with a reason (e.g. 'dependsOn', 'stackedGrounding').
+// Block a pin: update status to 'blocked' with a reason (e.g. 'dependsOn-unmerged', 'stacked-grounding', 'task-not-found').
 // The pin record stays on disk so the claim loop can see it; the lane remains on.
 function blockPin(laneId, reason, opts = {}) {
   const env = opts.env || process.env;
@@ -162,7 +162,7 @@ function blockPin(laneId, reason, opts = {}) {
   if (!pin) throw new Error(`${laneId} has no pinned task`);
   if (pin.status === 'blocked') return pin; // already blocked
   pin.status = 'blocked';
-  pin.blockReason = String(reason || 'blocked');
+  pin.reason = String(reason || 'blocked');
   pin.blockedAt = new Date().toISOString();
   writeJsonAtomic(pinFile(laneId, env), pin);
   return pin;
@@ -175,7 +175,7 @@ function unblockPin(laneId, opts = {}) {
   if (!pin) throw new Error(`${laneId} has no pinned task`);
   if (pin.status === 'waiting') return pin; // already waiting
   pin.status = 'waiting';
-  delete pin.blockReason;
+  delete pin.reason;
   delete pin.blockedAt;
   writeJsonAtomic(pinFile(laneId, env), pin);
   return pin;

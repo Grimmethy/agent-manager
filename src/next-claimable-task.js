@@ -241,7 +241,9 @@ function tryClaimPinnedTask(pendingDir, instanceId) {
   try {
     task = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
   } catch (_) {
-    return null; // unreadable task file
+    // Task file does not exist or is unreadable -- block the pin and fall through
+    blockPin(laneId, 'task-not-found');
+    return null;
   }
   
   // Check if the task still has pinnedWorker set to this lane
@@ -275,8 +277,8 @@ function tryClaimPinnedTask(pendingDir, instanceId) {
     const { isDependencySatisfied } = require('./task-sources.js');
     const unmet = task.dependsOn.find((dep) => !isDependencySatisfied(depsBase, dep));
     if (unmet !== undefined) {
-      // Block the pin and fall through to normal queue scan
-      blockPin(laneId, `dependsOn: ${unmet}`);
+      // Block the pin with reason: dependsOn-unmerged
+      blockPin(laneId, 'dependsOn-unmerged');
       return null;
     }
   }
@@ -299,7 +301,7 @@ function tryClaimPinnedTask(pendingDir, instanceId) {
           const otherDraftingPath = path.join(pendingDir, '..', 'drafting', l.id, `${taskId}.json`);
           if (fs.existsSync(otherDraftingPath)) {
             // Task is claimed by another lane -- block the pin and fall through
-            blockPin(laneId, 'stackedGrounding');
+            blockPin(laneId, 'stacked-grounding');
             return null;
           }
         }
