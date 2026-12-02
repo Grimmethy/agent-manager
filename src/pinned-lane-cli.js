@@ -16,6 +16,8 @@ function flag(args, name) { const i = args.indexOf(name); return i >= 0 ? args[i
 function main(argv = process.argv.slice(2), env = process.env) {
   const [cmd, a, b] = argv;
   if (cmd === 'pin') {
+    const project = flag(argv, '--project');
+    if (project) return pl.pinTaskToLane(a, b, { env, project });
     const dir = flag(argv, '--pipeline-dir') || env.AGENT_MANAGER_PIPELINE_DIR;
     if (!dir) throw new Error('--pipeline-dir (or AGENT_MANAGER_PIPELINE_DIR) is required');
     return pl.pinTaskToLane(a, b, { env, queueDir: path.join(dir, 'queue') });

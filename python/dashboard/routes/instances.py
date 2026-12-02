@@ -131,13 +131,15 @@ def api_instances():
             r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], index=hub_indexes[key], qdir=task_qdir)
     # Operator on/off switch (src/worker-switch.js): worker lanes carry `switchable` and `disabled` so the Workers tab can draw the toggle. A switched-off worker
     # that is still finishing a task shows status working with disabled true ("turning off after this task"); once idle its heartbeat status is disabled.
-    from worker_switch import disabled_workers, is_switchable, enabled_until
+    from worker_switch import disabled_workers, is_switchable, enabled_until, until_passed
     off = disabled_workers()
     for r in results:
         if is_switchable(r.get("instanceId")):
             r["switchable"] = True
-            r["disabled"] = r["instanceId"] in off
-            r["onUntil"] = enabled_until(r["instanceId"])
+            on_until = enabled_until(r["instanceId"])
+            # A passed on-until time is off now, even before the lane's own tick writes the disabled marker (the node rule: worker-switch.js isSwitchedOff).
+            r["disabled"] = r["instanceId"] in off or until_passed(on_until)
+            r["onUntil"] = on_until
     # Lane metadata (HUB0325 · 1/6): one call per request, cached for a few seconds
     # by worker_lane_defs() -- no new subprocess per poll.
     try:
@@ -226,7 +228,13 @@ def api_pin_task():
     task_id, lane_id = body.get("taskId"), body.get("laneId")
     if not isinstance(task_id, str) or not isinstance(lane_id, str) or not task_id or not lane_id:
         abort(400, description="body must include taskId and laneId as strings")
-    status, out = _run_pinned_lane_cli(["pin", task_id, lane_id])
+    project = body.get("project")
+    if project is not None and (not isinstance(project, str) or not project.strip()):
+        abort(400, description="project must be a non-empty string when given")
+    args = ["pin", task_id, lane_id]
+    if project:
+        args += ["--project", project]
+    status, out = _run_pinned_lane_cli(args)
     return jsonify(out), status
 
 
@@ -454,11 +462,12 @@ def api_instance_assignable_tasks(instance_id):
     to scripts/gpu-arbiter-cli.js: source resolution depends on the real registered
     task sources + config overrides and must never be re-derived in Python, where it could silently drift from the Node source of truth that
     local-worker.sh's actual claim loop uses."""
-    from app import ENV_FILE_PATH, PACKAGE_ROOT, _worker_lane_refusal, queue_dir, read_env_file
+    from app import ENV_FILE_PATH, PACKAGE_ROOT, _queue_dir_for_project_label, _worker_lane_refusal, queue_dir, read_env_file
     refusal = _worker_lane_refusal(instance_id)
     if refusal:
         abort(404, description=refusal)
-    qdir = queue_dir()
+    project = request.args.get("project")
+    qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         return jsonify({"items": []})
     script = PACKAGE_ROOT / "src" / "next-claimable-task.js"
@@ -506,7 +515,7 @@ def api_instance_assign_task(instance_id):
     or just relocating it if it's merely sitting in that lane's own drafting/ backlog)
     and moves it into pending/ first, so everything below operates on it the same way
     either way."""
-    from app import _kill_and_requeue_instance, _relocate_task_to_pending, _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
+    from app import _kill_and_requeue_instance, _queue_dir_for_project_label, _relocate_task_to_pending, _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
     # Checked before any relocate/kill: an opted-out heartbeat (assignable: false) is refused here, so its process is never killed.
     refusal = _worker_lane_refusal(instance_id)
     if refusal:
@@ -517,7 +526,8 @@ def api_instance_assign_task(instance_id):
     if not task_id:
         abort(400, description="taskId is required")
 
-    qdir = queue_dir()
+    project = body.get("project")
+    qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         abort(404)
 

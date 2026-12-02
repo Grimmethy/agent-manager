@@ -22,6 +22,18 @@ if "$ONCE" && [[ "${AGENT_MANAGER_PREMIUM_ONLY_TICK:-}" == "true" ]]; then PREMI
 filter_premium_names() {
   node -e 'const fs=require("fs"),path=require("path"),d=process.argv[1];for(const n of fs.readFileSync(0,"utf8").split("\n")){if(!n)continue;try{if(JSON.parse(fs.readFileSync(path.join(d,n),"utf8")).premiumPriority===true)console.log(n)}catch(e){}}' "$1" 2>/dev/null
 }
+# Automatic change-review items go AFTER everything else (2026-12-02): a change_review item reviews a commit that is already merged, while every other item in review/ (a build
+# piece, a hub piece, a hand carry) is work that still waits to merge. Reads file names (one per line) on stdin and prints them in the same order, except that names starting
+# with change-review- (but not the change-review-fix- repair tasks, which are build work) are printed last, also in their original order.
+order_blocking_first() {
+  local line
+  local -a late=()
+  while IFS= read -r line; do
+    if [[ "$line" == change-review-* && "$line" != change-review-fix-* ]]; then late+=("$line"); else printf '%s\n' "$line"; fi
+  done
+  if (( ${#late[@]} > 0 )); then printf '%s\n' "${late[@]}"; fi
+  return 0
+}
 filter_node_draft_names() {
   node -e 'const fs=require("fs"),path=require("path"),d=process.argv[1];for(const n of fs.readFileSync(0,"utf8").split("\n")){if(!n)continue;try{const t=JSON.parse(fs.readFileSync(path.join(d,n),"utf8"));if(typeof t.fromNode==="string"&&t.fromNode)console.log(n)}catch(e){}}' "$1" 2>/dev/null
 }
@@ -235,7 +247,7 @@ while :; do
   while IFS= read -r name; do
     [[ "$name" == *.json ]]                                                    || continue        # only process JSON files, same filter as local-worker.sh's own claim loop (and same class of bug fixed there: a bare `!` would silently skip every real task file).
     items+=("$name")
-  done < <(if "$TICK_NODE_DRAFT_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_node_draft_names "$review_dir"; elif "$TICK_PREMIUM_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_premium_names "$review_dir"; else ls -1tr "$review_dir" 2>/dev/null; fi)   # -t: sort by mtime; -r: reverse (oldest first) -- see this loop's own comment below for why lexical order was wrong.
+  done < <(if "$TICK_NODE_DRAFT_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_node_draft_names "$review_dir"; elif "$TICK_PREMIUM_ONLY"; then ls -1tr "$review_dir" 2>/dev/null | filter_premium_names "$review_dir"; else ls -1tr "$review_dir" 2>/dev/null | order_blocking_first; fi)   # -t: sort by mtime; -r: reverse (oldest first) -- see this loop's own comment below for why lexical order was wrong.
 
   # Iterate each item currently sitting in review/, oldest-first BY FILE MTIME (fixed
   # 2026-08-20, Grimmethy: "we need to build this sort of analysis into the daily report"
@@ -263,6 +275,21 @@ while :; do
     claim_review_item "$name" || continue                                      # another review daemon has it
     [[ -f "$file" && -s "$file" ]]                                             || continue        # it moved between our listing and our claim
     task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$file" 2>/dev/null)"
+
+    # Loop detector (HUB1120 3/4): skip an item whose record is unchanged since its last recorded review result (queue-owner lastOutcome),
+    # so a re-queued-but-identical item is not re-reviewed forever. Exit 3 = skip; any other exit (0, 2, anything else) proceeds as normal.
+    # Skips are noticed in queue/loop-notices.jsonl -- filter that file by taskId to find a wrongly dismissed item. The check is per item, inline on the
+    # claim, with no timer. Skip uses continue so the next item is still considered (never break/exit). Checked for both review outcomes at claim time.
+    skip_unchanged=false
+    for loop_outcome in approved blocked; do
+      rc=0
+      if [[ -n "$task_id" ]]; then node "${SCRIPT_DIR}/../src/loop-detector.js" "$task_id" "$loop_outcome" >>"$LOG_FILE" 2>&1 || rc=$?; fi
+      if (( rc == 3 )); then skip_unchanged=true; break; fi
+    done
+    if [[ "$skip_unchanged" == true ]]; then
+      printf '[review-%s] skipping %s -- unchanged since its last review result (loop-detector)\n' "$INSTANCE_ID" "$name" >&2
+      continue
+    fi
 
     # 2026-08-27, Grimmethy: "Review should never be gated behind claude. Please allow
     # the local model to review them." Review-task.js's own majorityVote call is now
@@ -313,12 +340,12 @@ while :; do
     review_verdict="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.verdict||"")}catch(e){console.log("")}')"
 
     if [[ "$review_succeeded" == "true" && "$review_verdict" == "approved" ]]; then
-      mkdir -p "${QUEUE_DIR}/approved" >/dev/null 2>&1
-      node "${PACKAGE_SRC_DIR}/review-move.js" "$file" "${QUEUE_DIR}/approved" "${QUEUE_DIR}/review-clash" >/dev/null
+      # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).
+      node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "approved" "$QUEUE_DIR/.." >/dev/null
       printf '[review-%s] approved %s -- queued for apply-task.sh\n' "$INSTANCE_ID" "$task_id"
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "blocked" ]]; then
-      mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-      node "${PACKAGE_SRC_DIR}/review-move.js" "$file" "${QUEUE_DIR}/blocked" "${QUEUE_DIR}/review-clash" >/dev/null
+      # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).
+      node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "blocked" "$QUEUE_DIR/.." >/dev/null
       printf '[review-%s] blocked %s: %s\n' "$INSTANCE_ID" "$task_id" "$review_result" >&2
     elif grep -qE "the Forge family holds the GPU" <<< "$review_result"; then
       # Forge GPU session (2026-10-14): local-client.js refused to START a model call because PromptForge holds the GPU (comfyui-lease)
@@ -335,19 +362,21 @@ while :; do
       # failure happens before any model call, so a tick costs nothing) and ONE history note says what to run; the fix is
       # scripts/ensure-task-domains.sh <pipeline dir>, after which the next tick reviews it normally. Pinned by src/review-config-failure.test.js.
       printf '[review-%s] cannot review %s: %s -- a configuration problem, not counted as a failure; it stays in review/ (run scripts/ensure-task-domains.sh on this pipeline)\n' "$INSTANCE_ID" "$task_id" "$review_result" >&2
+      # 2026-12-08, FF-4/4a: migrated from inline fs.writeFileSync to queue-owner.update() -- the write is now atomic (writeJsonAtomic: tmp + rename) and the record's current location is resolved by scanning every queue folder, never trusted from a passed path.
       node -e '
-        const fs = require("fs");
-        const p = process.argv[1];
-        try {
-          const o = JSON.parse(fs.readFileSync(p, "utf8"));
-          o.history = o.history || [];
-          const last = o.history[o.history.length - 1];
-          if (!last || last.stage !== "config-error") {
-            o.history.push({ stage: "config-error", at: new Date().toISOString(), detail: "review cannot run: the pipeline task-domains.json does not list this task domain -- run scripts/ensure-task-domains.sh <pipeline dir>; not counted as a failure" });
-            fs.writeFileSync(p, JSON.stringify(o, null, 2));
-          }
-        } catch (e) { /* leave the file as it is */ }
-      ' "$file"
+        const qo = require(process.argv[1]);
+        const taskId = process.argv[2];
+        const pipelineDir = process.argv[3];
+        const loc = qo.find(taskId, {pipelineDir});
+        if (!loc) process.exit(0);
+        const rec = loc.data;
+        rec.history = rec.history || [];
+        const last = rec.history[rec.history.length - 1];
+        if (!last || last.stage !== "config-error") {
+          rec.history.push({ stage: "config-error", at: new Date().toISOString(), detail: "review cannot run: the pipeline task-domains.json does not list this task domain -- run scripts/ensure-task-domains.sh <pipeline dir>; not counted as a failure" });
+          qo.update(taskId, { history: rec.history }, { pipelineDir });
+        }
+      ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.."
     elif quota_resume="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$file" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
       # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a review failure
       # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in review/ and the existing per-tick
@@ -370,31 +399,36 @@ while :; do
       # is fine and stays (a transient Ollama timeout SHOULD just succeed on a later
       # tick) -- what was missing is a bound and an eventual give-up, mirroring the
       # draft-call fix's same infra-vs-not distinction and requeue-round budget.
+      # 2026-12-08, FF-4/4a: migrated from inline fs.writeFileSync to queue-owner.update() -- the write is now atomic (writeJsonAtomic: tmp + rename) and the record's current location is resolved by scanning every queue folder, never trusted from a passed path.
       review_failure_count="$(node -e '
-        const fs = require("fs");
-        const p = process.argv[1];
-        try {
-          const o = JSON.parse(fs.readFileSync(p, "utf8"));
-          o.reviewFailureCount = (o.reviewFailureCount || 0) + 1;
-          fs.writeFileSync(p, JSON.stringify(o, null, 2));
-          console.log(o.reviewFailureCount);
-        } catch (e) { console.log(1); }
-      ' "$file")"
+        const qo = require(process.argv[1]);
+        const taskId = process.argv[2];
+        const pipelineDir = process.argv[3];
+        const loc = qo.find(taskId, {pipelineDir});
+        if (!loc) { console.log(1); process.exit(0); }
+        const rec = loc.data;
+        rec.reviewFailureCount = (rec.reviewFailureCount || 0) + 1;
+        qo.update(taskId, { reviewFailureCount: rec.reviewFailureCount }, { pipelineDir });
+        console.log(rec.reviewFailureCount);
+      ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/..")"
 
       if [[ "${review_failure_count:-1}" -ge "${REVIEW_FAILURE_RETRY_LIMIT:-5}" ]]; then
+        # 2026-12-08, FF-4/4a: migrated from inline fs.readFileSync/fs.writeFileSync to queue-owner.find/update() -- the write is now atomic (writeJsonAtomic: tmp + rename) and the record's current location is resolved by scanning every queue folder, never trusted from a passed path.
         action="$(node -e '
-          const fs = require("fs");
-          const p = process.argv[1];
-          const reviewResult = process.argv[2];
-          const failureCount = process.argv[3];
-          const infraRequeueLimit = parseInt(process.argv[4], 10) || 3;
+          const qo = require(process.argv[1]);
+          const taskId = process.argv[2];
+          const pipelineDir = process.argv[3];
+          const reviewResult = process.argv[4];
+          const failureCount = process.argv[5];
+          const infraRequeueLimit = parseInt(process.argv[6], 10) || 3;
           // 2026-09-05, Grimmethy: kept in sync with local-worker.sh own identical copy --
           // a review call can hit the same model not pulled on this lane own Ollama host
           // 404 a draft call can (e.g. a review vote falling back to a cheap model tag),
           // so the pattern gap fixed there applies here too.
           const INFRA_FAILURE_PATTERN = /timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
-          let o;
-          try { o = JSON.parse(fs.readFileSync(p, "utf8")); } catch (e) { console.log("block"); process.exit(0); }
+          const loc = qo.find(taskId, {pipelineDir});
+          if (!loc) { console.log("block"); process.exit(0); }
+          const o = loc.data;
           // 2026-08-26, Grimmethy: "we have one big problem that keeps repeating" -- same
           // fix as local-worker.sh own identical INFRA_FAILURE_PATTERN copy: a review
           // call whose process gets killed before writing ANY output produces
@@ -413,7 +447,7 @@ while :; do
               at: new Date().toISOString(),
               detail: `review call failed ${failureCount} times in a row on an apparent infra outage (most recent: ${reviewResult}) -- staying in review/ for another round (survived outage round ${o.reviewInfraRequeueCount}/${infraRequeueLimit}) instead of retrying forever unbounded`,
             });
-            fs.writeFileSync(p, JSON.stringify(o, null, 2));
+            qo.update(taskId, { reviewInfraRequeueCount: o.reviewInfraRequeueCount, reviewFailureCount: 0, history: o.history }, { pipelineDir });
             console.log("continue");
           } else {
             const reason = isInfra
@@ -422,14 +456,15 @@ while :; do
             o.blockedStage = "review";
             o.blockedReason = reason;
             o.history.push({ stage: "blocked", at: new Date().toISOString(), detail: reason });
-            fs.writeFileSync(p, JSON.stringify(o, null, 2));
+            qo.update(taskId, { blockedStage: "review", blockedReason: reason, history: o.history }, { pipelineDir });
             console.log("block");
           }
-        ' "$file" "$review_result" "$review_failure_count" "${REVIEW_INFRA_REQUEUE_LIMIT:-3}")"
+        ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_result" "$review_failure_count" "${REVIEW_INFRA_REQUEUE_LIMIT:-3}")"
 
         if [[ "$action" == "block" ]]; then
           mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
-          node "${PACKAGE_SRC_DIR}/review-move.js" "$file" "${QUEUE_DIR}/blocked" "${QUEUE_DIR}/review-clash" >/dev/null
+          # FF-4/4a: queue-owner.move() replaces review-move.js here as well (quarantines on clash, never clobbers).
+          node -e "require(process.argv[1]).move(process.argv[2], 'blocked', {pipelineDir: process.argv[3]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." >/dev/null
           printf '[review-%s] giving up on %s after %s failed review attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" >&2
         fi
         # action == "continue": stays in review/, counter reset -- next tick's normal

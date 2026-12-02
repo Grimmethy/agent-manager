@@ -232,7 +232,7 @@ test('cloud: an entry with a taskClasses allowlist becomes a bounded lane carryi
   assert.equal(lane.preempt, 'never');
   assert.equal(lane.reviewer, false);
   assert.equal(lane.numCtx, null);
-  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7450', LOCAL_MODEL: 'claude-haiku-5-5', AGENT_MANAGER_GPU_YIELD_APPS: '' });
+  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7450', LOCAL_MODEL: 'claude-haiku-5-5', AGENT_MANAGER_GPU_YIELD_APPS: '', AGENT_MANAGER_LANE_NUM_CTX: '160000' });
 });
 
 test('cloud: taskClasses may be absent or null -- the lane carries null (any task source); an array stays an allowlist', () => {
@@ -308,7 +308,8 @@ test('cloud: numCtx and numBatch describe a GPU, so they are ignored (even inval
   assert.equal(lane.id, 'worker-cloud');
   assert.equal(lane.numCtx, null);
   assert.equal(lane.numBatch, null);
-  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'LOCAL_MODEL', 'OLLAMA_URL']);
+  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'AGENT_MANAGER_LANE_NUM_CTX', 'LOCAL_MODEL', 'OLLAMA_URL']);
+  assert.equal(lane.env.AGENT_MANAGER_LANE_NUM_CTX, '160000', 'the cloud context budget, not the ignored numCtx');
 });
 
 test('cloud: laneAllowsSource ignores the allowlist -- cloud lanes claim any source', () => {
@@ -560,4 +561,52 @@ test('scope: CLI --env prints LANE_PROJECTS and LANE_RAISED_FROM_PREFIX (empty f
   assert.ok(unscoped.includes('LANE_RAISED_FROM_PREFIX='), 'unscoped lane prints LANE_RAISED_FROM_PREFIX=');
   assert.ok(scoped.includes('LANE_PROJECTS=core'), 'scoped lane prints its projects');
   assert.ok(scoped.includes('LANE_RAISED_FROM_PREFIX=core/'), 'scoped lane prints its raisedFromPrefix');
+});
+
+// ---- contextTokens: a cloud lane's own context budget (2026-12-02) ----
+test('contextTokens: a cloud lane defaults to 160000 in its env and on the lane object', () => {
+  const lane = getLanes(withRegistry([CLOUD]))[1];
+  assert.equal(lane.contextTokens, 160000);
+  assert.equal(lane.env.AGENT_MANAGER_LANE_NUM_CTX, '160000');
+});
+
+test('contextTokens: a whole number 8192..1000000 is used as given', () => {
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: 8192 }]))[1].env.AGENT_MANAGER_LANE_NUM_CTX, '8192');
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: 120000 }]))[1].contextTokens, 120000);
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: 1000000 }]))[1].env.AGENT_MANAGER_LANE_NUM_CTX, '1000000');
+  assert.equal(getLanes(withRegistry([{ ...CLOUD, contextTokens: null }]))[1].contextTokens, 160000, 'null = the default');
+});
+
+test('contextTokens: out of range or not a whole number drops the cloud entry, siblings survive', () => {
+  const realWrite = process.stderr.write;
+  process.stderr.write = () => true;
+  try {
+    assert.deepEqual(idsOf([{ ...CLOUD, contextTokens: 8191 }, RX580]), ['worker-3090', 'worker-rx580']);
+    assert.deepEqual(idsOf([{ ...CLOUD, gpu: 'cbig', contextTokens: 1000001 }]), ['worker-3090']);
+    assert.deepEqual(idsOf([{ ...CLOUD, gpu: 'cfrac', contextTokens: 120000.5 }]), ['worker-3090']);
+    assert.deepEqual(idsOf([{ ...CLOUD, gpu: 'cstr', contextTokens: '120000' }]), ['worker-3090']);
+  } finally {
+    process.stderr.write = realWrite;
+  }
+});
+
+test('contextTokens: ollama and script lanes keep their exact shape (no contextTokens key, no context env unless numCtx)', () => {
+  const plain = getLanes(withRegistry([RX580]))[1];
+  assert.equal('contextTokens' in plain, false);
+  assert.equal(plain.env.AGENT_MANAGER_LANE_NUM_CTX, undefined);
+  const withKey = getLanes(withRegistry([{ ...RX580, contextTokens: 120000 }]))[1];
+  assert.equal(withKey.id, 'worker-rx580');
+  assert.equal('contextTokens' in withKey, false);
+  assert.equal(withKey.env.AGENT_MANAGER_LANE_NUM_CTX, undefined, 'contextTokens is ignored on an ollama lane');
+  const script = getLanes(withRegistry([{ gpu: 'tuner', provider: 'script', ollamaUrl: 'http://127.0.0.1:7449', taskClasses: ['x'] }]))[1];
+  assert.equal('contextTokens' in script, false);
+  assert.equal(script.env.AGENT_MANAGER_LANE_NUM_CTX, undefined);
+});
+
+test('contextTokens: gpu-capacity reads the cloud lane env as the pinned context the forced-summary check compares with', () => {
+  const { execFileSync } = require('node:child_process');
+  const env = getLanes(withRegistry([CLOUD]))[1].env;
+  const out = execFileSync(process.execPath, ['-e', "process.stdout.write(String(require('./src/gpu-capacity.js').PINNED_NUM_CTX))"],
+    { cwd: path.join(__dirname, '..'), env: { ...process.env, ...env } }).toString();
+  assert.equal(out, '160000');
 });

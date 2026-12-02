@@ -196,6 +196,16 @@ function parseSubTaskProposals(value) {
   return Array.isArray(parsed) && parsed.length >= 2 ? parsed : null;
 }
 
+// -> the one line buildVerdictPrompt adds after a decompose's IMPLEMENT draft: whether task.subTaskProposals is a valid structured array of 2+
+// {title, rawText} entries, and how many. An entry missing a non-empty title or rawText makes the whole array invalid here.
+function structuredSubTasksLine(task) {
+  const list = parseSubTaskProposals(task && task.subTaskProposals);
+  const valid = !!list && list.every((p) => p && typeof p === 'object' && typeof p.title === 'string' && p.title.trim() && typeof p.rawText === 'string' && p.rawText.trim());
+  return valid
+    ? `STRUCTURED SUB-TASKS ON THE RECORD: a valid array of ${list.length} {title, rawText} entries, validated by the pipeline; the numbered list above is their rendering.`
+    : 'STRUCTURED SUB-TASKS ON THE RECORD: NONE VALID -- the record holds no array of 2+ entries that each have a title and rawText, so this decompose cannot be filed as it stands.';
+}
+
 // review-task.js reads each source's own review-gate guidance off the registry
 // (source.reviewGuidance / source.reviewCompletenessQuestion, set in src/task-sources.js
 // or by an AGENT_MANAGER_REGISTER_PATH plugin) instead of an if (task.source === ...) chain.
@@ -308,6 +318,11 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('--- IMPLEMENT draft ---');
   lines.push(renderImplementResponseForReview(task.implementResponse));
   lines.push('');
+  // 2026-12-02 (carried by hand): a decompose's implementResponse is a NUMBERED LIST rendered from task.subTaskProposals (formatSubTaskProposalsForReview),
+  // while the guidance used to say the drafter 'produced a JSON array' and to reject malformed JSON -- the reviewer rejected valid decomposes as
+  // 'numbered prose, not the required JSON array' (HUB0503: 5 of 18 grimm packages; four agent-manager pieces on 2026-12-02, each with a valid 2-5 entry
+  // array on the record). State the structured array's real validity from the record so the format question is answered by data, not by the prose.
+  if (task.adhocResolution === 'decompose') lines.push(structuredSubTasksLine(task), '');
   // 2026-08-24 (pipeline hardening): only reaches here when critiqueOutcome ===
   // 'issues-flagged' AND revisionApplied is true -- the unaddressed-critique case
   // (revision failed/never happened) is a deterministic reject BEFORE this prompt is
@@ -685,7 +700,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();

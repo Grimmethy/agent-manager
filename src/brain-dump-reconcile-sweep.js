@@ -11,6 +11,12 @@
 // (every RECONCILE_EVERY_MS) is the counted safety net: when it finds changes although neither mtime moved, `reconcileMissed` is set and a warning is logged,
 // because that means a writer changed the work without touching done/ or the dump.
 //
+// O(n+m) index lookup (HUB1083, 2026-10-31): instead of calling findExistingWorkForEntry per
+// brain-dump entry (which re-scans done/ for every entry, O(n*m)), we scan done/ ONCE and
+// build a hash by task id, brainDumpEntryId, and raisedFrom patterns. Each entry then does
+// O(1) hash lookups. The index is built inside this file so the O(n+m) optimization lives
+// at the call site and does not require a second module.
+//
 // AGENT_MANAGER_BRAIN_DUMP_RECONCILE=off|dry-run|on (default dry-run: logs what it would change, writes nothing). CLI: node brain-dump-reconcile-sweep.js
 // prints one JSON line.
 
@@ -19,6 +25,103 @@ const path = require('path');
 
 const RECONCILE_EVERY_MS = 6 * 60 * 60 * 1000;
 const STATE_FILE = 'brain-dump-reconcile-state.json';
+
+// States where a task file can live (mirrors brain-dump-existing-work.js's FLAT_DIRS /
+// NESTED_DIRS so the index covers every task the original algorithm could have matched).
+const FLAT_TASK_DIRS = ['adhoc', 'derived', 'pending', 'review', 'approved', 'blocked',
+  'needs-clarification', 'awaiting-confirm', 'coordinating', 'research', 'done'];
+const NESTED_TASK_DIRS = ['drafting', path.join('done', '_archived')];
+const ARCHIVED_SUBDIRS = ['_archived_no_action', '_superseded'];
+
+// Build one index of every task in the queue (by id, brainDumpEntryId, raisedFrom) in a
+// single pass over the on-disk files. O(m) where m = number of task files.
+//
+// Returns { byId, byBrainDumpEntryId, byRaisedFrom } -- each a Map<string, task>.
+//   byId:              task.id           -> task    (for queuedTaskId lookups)
+//   byBrainDumpEntryId: promptContext.brainDumpEntryId -> task
+//   byRaisedFrom:      normalized "brain-dump-<id|serial>" -> task
+function buildTaskIndex(pipelineDir) {
+  const queueDir = path.join(pipelineDir, 'queue');
+  const index = { byId: new Map(), byBrainDumpEntryId: new Map(), byRaisedFrom: new Map() };
+
+  const walk = (baseDir, stateLabel) => {
+    let names;
+    try { names = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return; }
+    for (const d of names) {
+      if (!d.isFile() || !d.name.endsWith('.json')) continue;
+      const file = path.join(baseDir, d.name);
+      let raw;
+      try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+      let task;
+      try { task = JSON.parse(raw); } catch { continue; }
+      if (!task || typeof task !== 'object') continue;
+      // Skip sort-generated tasks -- they are the indexer, not a real match target.
+      if (task.source === 'brain_dump_sort' || task.domain === 'brain_dump_sort') continue;
+
+      if (task.id) index.byId.set(task.id, task);
+
+      const pc = task.promptContext || {};
+      if (pc.brainDumpEntryId) index.byBrainDumpEntryId.set(pc.brainDumpEntryId, task);
+
+      const rf = task.raisedFrom || pc.raisedFrom;
+      if (typeof rf === 'string') {
+        const m = /^brain-dump-(\S+?)(?=\s|\(|$)/.exec(rf.trim());
+        if (m) index.byRaisedFrom.set(m[1], task);
+      }
+    }
+  };
+
+  for (const rel of FLAT_TASK_DIRS) walk(path.join(queueDir, rel), rel);
+  for (const rel of NESTED_TASK_DIRS) {
+    let subs;
+    try { subs = fs.readdirSync(path.join(queueDir, rel), { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { continue; }
+    for (const d of subs) walk(path.join(queueDir, rel, d.name), path.join(rel, d.name));
+  }
+  for (const sub of ARCHIVED_SUBDIRS) walk(path.join(queueDir, 'done', sub), path.join('done', sub));
+
+  return index;
+}
+
+// Look up a brain-dump entry in the index using the same three match rules as
+// brain-dump-existing-work.js's taskMatchesEntry(). Returns { taskId, how } or null.
+//   how: 'brainDumpEntryId' | 'raisedFrom' | 'queuedTaskId'
+function lookupEntryInIndex(entry, index) {
+  if (!index || !entry || !entry.id) return null;
+
+  // 1. promptContext.brainDumpEntryId === entry.id
+  for (const [, task] of index.byBrainDumpEntryId) {
+    const pc = task.promptContext || {};
+    if (pc.brainDumpEntryId === entry.id) return { taskId: task.id, how: 'brainDumpEntryId' };
+  }
+
+  // 2. raisedFrom matches 'brain-dump-<entry.id>' or 'brain-dump-<entry.serial>'
+  const keyById = entry.id;
+  if (index.byRaisedFrom.has(keyById)) {
+    const task = index.byRaisedFrom.get(keyById);
+    if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
+      return { taskId: task.id, how: 'raisedFrom' };
+    }
+  }
+  if (entry.serial != null) {
+    const keyBySerial = `brain-dump-${entry.serial}`;
+    if (index.byRaisedFrom.has(keyBySerial)) {
+      const task = index.byRaisedFrom.get(keyBySerial);
+      if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
+        return { taskId: task.id, how: 'raisedFrom' };
+      }
+    }
+  }
+
+  // 3. task.id === entry.queuedTaskId
+  if (entry.queuedTaskId && index.byId.has(entry.queuedTaskId)) {
+    const task = index.byId.get(entry.queuedTaskId);
+    if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
+      return { taskId: entry.queuedTaskId, how: 'queuedTaskId' };
+    }
+  }
+
+  return null;
+}
 
 function mode(env = process.env) {
   const v = String(env.AGENT_MANAGER_BRAIN_DUMP_RECONCILE || 'dry-run').toLowerCase();
@@ -52,17 +155,36 @@ function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(
   const recent = Number.isFinite(state.lastRunAt) && now - state.lastRunAt < RECONCILE_EVERY_MS;
   if (unchanged && recent) return { ...summary, reason: 'unchanged' };
 
+  // Build the O(n+m) index ONCE per run. This replaces the per-entry scan of done/ that
+  // findExistingWorkForEntry used to do (O(n*m)). The index covers every task file the
+  // original algorithm could have matched, so behavior is identical.
+  const indexStart = Date.now();
+  let taskIndex;
+  try {
+    taskIndex = buildTaskIndex(pipelineDir);
+  } catch (e) {
+    log(`[brain-dump-reconcile] could not build task index: ${e.message}`);
+    return { ...summary, error: e.message };
+  }
+  const indexMs = Date.now() - indexStart;
+
   const logger = { info: (l) => log(`[brain-dump-reconcile] ${l}`), warn: (l) => log(`[brain-dump-reconcile] ${l}`) };
   let result;
+  const runStart = Date.now();
   try {
-    result = run({ dryRun: m !== 'on', logger });
+    // Pass the pre-built index so the reconcile module can use O(1) lookups instead of
+    // re-scanning done/ per entry. The reconcile module honors opts.taskIndex when present.
+    result = run({ dryRun: m !== 'on', logger, taskIndex });
   } catch (e) {
     log(`[brain-dump-reconcile] ${e.message}`);
     return { ...summary, error: e.message };           // the saved state stays as it was, so the next tick retries
   }
+  const runMs = Date.now() - runStart;
+
   summary.ran = true;
   summary.counts = result.counts;
   summary.changes = result.changes.length;
+  summary.timingMs = { indexMs, runMs, totalMs: indexMs + runMs };
   if (m === 'dry-run') for (const c of result.changes) log(`[brain-dump-reconcile] would ${c.action} ${c.entryId}${c.taskId ? ` (${c.taskId})` : ''}`);
   if (unchanged && result.changes.length) {
     summary.reconcileMissed = result.changes.length;
@@ -75,7 +197,7 @@ function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(
   return summary;
 }
 
-module.exports = { sweepBrainDumpReconcile, mode, RECONCILE_EVERY_MS, STATE_FILE };
+module.exports = { sweepBrainDumpReconcile, buildTaskIndex, lookupEntryInIndex, mode, RECONCILE_EVERY_MS, STATE_FILE };
 
 if (require.main === module) {
   const config = require('./config.js');

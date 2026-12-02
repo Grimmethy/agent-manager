@@ -22,6 +22,8 @@ const { isClaudePaused } = require('../claude-pause.js');
 const { writeHeartbeatFile } = require('../heartbeat.js');
 const { loadTaskImages } = require('./task-images.js');
 const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomainTask, draftDoneDetail, concludeDraft } = require('./draft-lifecycle.js');
+const { isLeafTask } = require('./task-leaf.js');
+const { shapeBlocksDecompose } = require('../task-shape.js');
 
 function resolveDraftContext(task, { localCall, withLockFn }) {
   // Resolved here rather than as a static default param: the right backend depends on the
@@ -285,6 +287,8 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     && !task.rescopedFromDecompose
     && !task.autoDecomposeCount
     && !task.atomic // a file-decompose child IS the output of a decomposition -- re-splitting it loops
+    && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
+    && !shapeBlocksDecompose(task) // a one-file-fix (task-shape.js) is off the table for the preliminary split
     && task.adhocResolution !== 'decompose';
   if (preliminaryDecomposeEnabled && isFreshAdhoc) {
     const split = await ctx.maybeLocked(ctx.resolvedCallIsLocal !== false, () => runDecomposePassIfAvailable(task, { mode: 'preliminary', call: ctx.resolvedLocalCall }), 'decompose-check');

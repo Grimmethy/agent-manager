@@ -20,6 +20,10 @@ if ! "$ONCE"; then export AGENT_MANAGER_DAEMON_PID="$$"; fi
 # resumes, seeds and claims premium tasks only, so it can never take (or generate) that project's regular work. Ignored without --once.
 PREMIUM_ONLY=false
 if "$ONCE" && [[ "${AGENT_MANAGER_PREMIUM_ONLY_TICK:-}" == "true" ]]; then PREMIUM_ONLY=true; fi
+# Critical reach recursion guard + stuck backoff: a borrowed tick must not itself borrow (nested borrowing), and a critical task that is stuck
+# in another project must not cause a nested spawn every tick (backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS, default 300, 0 = no backoff).
+CRITICAL_BORROW_TICKS=0
+if "$ONCE" && [[ "${AGENT_MANAGER_CRITICAL_BORROW_TICK:-}" == "true" ]]; then CRITICAL_BORROW_TICKS=1; fi
 # Exit 0 when the task file's top-level premiumPriority is true (same test as pool-projects.js hasPremium).
 is_premium_file() {
   node -e 'try{process.exit(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).premiumPriority===true?0:1)}catch(e){process.exit(1)}' "$1" 2>/dev/null
@@ -264,6 +268,25 @@ process_drafting_file() {
     # top while the lease holds. Without this branch the failure counting below could permanently block a good task.
     # The pattern is the FORGE_PAUSE_MESSAGE text (pinned by src/local-client-forge-pause.test.js so the copies cannot drift).
     printf '[worker-%s] draft paused for a Forge GPU session -- not counted as a failure; %s stays in drafting/ and resumes when the lease clears\n' "$INSTANCE_ID" "$task_id" >&2
+    TICK_HAD_INFRA_FAILURE=true
+  elif grep -qE "cloud lane [A-Za-z0-9._-]+ is switched off: no cloud call was made" <<< "$draft_result"; then
+    # Cloud lane switched off while it held this task (a pin settling, the Workers-tab switch; src/ollama-http.js cloudLaneOffError makes no call and says so).
+    # That is the LANE going away, not a failure of the task and not an outage: no draftFailureCount increment, no infra-requeue round, no block, no
+    # draft attempt (the pass never ran). The task goes straight back to pending/ for any lane to claim, with a history line that says why.
+    # The pattern is the cloudLaneOffError message text (pinned by scripts/local-worker-lane-off-release.test.js so the two copies cannot drift).
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: lane switched off (" + String(process.argv[2] || "").slice(0, 160) + ") -- no draft attempt recorded, not counted against this task" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$draft_result"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] cloud lane switched off while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
     TICK_HAD_INFRA_FAILURE=true
   elif quota_resume="$(printf '%s' "$draft_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$wpath" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
     # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a draft failure
@@ -557,6 +580,38 @@ fi
 # ticks for the backoff to actually lengthen; reset to 0 the moment any tick's work is
 # NOT an infra failure (a real success, a non-infra block, or a genuinely idle tick).
 CONSECUTIVE_INFRA_FAILURES=0
+# A lane that claims nothing (operator switch off, or turned off by the cloud-agent dial) releases every item left in ITS OWN drafting folder back to
+# pending/ (2026-12-02, carried by hand). Before this, "a task already in drafting/ waits there until the worker is switched back on": a cloud lane is
+# normally off and comes on only for a pin, so a leftover whose draft had failed (worker-cloud2, 'Ollama endpoint http://127.0.0.1:7480 is not reachable',
+# 2026-12-02 17:53Z) sat in drafting/worker-cloud2/ for 2h50m with no route to release it. Same shape as the switched-off-mid-draft release: one history
+# line, mv -n (an existing pending/ copy is never overwritten), no draft attempt, no failure count. Runs only at the top of an off tick, so nothing in this
+# process is drafting the item.
+release_drafting_leftovers_while_off() {
+  local why="$1" dir="${QUEUE_DIR}/drafting/${INSTANCE_ID}" name wpath
+  [[ -d "$dir" ]] || return 0
+  for wpath in "$dir"/*.json; do
+    [[ -f "$wpath" ]] || continue
+    name="$(basename "$wpath")"
+    if [[ -e "${QUEUE_DIR}/pending/${name}" ]]; then
+      printf '[worker-%s] %s: %s also exists in pending/ -- left in drafting/ (never overwritten)\n' "$INSTANCE_ID" "$why" "$name" >&2
+      continue
+    fi
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: " + process.argv[2] + " with this item left in its drafting folder -- no draft attempt recorded, not counted as a failure" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$why"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] %s -- released leftover %s back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$why" "$name" >&2
+  done
+}
+
 SWITCHED_OFF_TICKS=0                                                     # consecutive ticks this worker has been switched off by the operator (worker_switched_off); only used to print one line on each transition
 DIAL_OFF_TICKS=0                                                         # consecutive ticks this cloud lane has been turned off by the cloud-agent dial (cloud_dial_off); only used to print one line on each transition
 PLAN_LIMIT_OFF_TICKS=0                                                   # consecutive ticks this cloud lane has held because its gateway is at the plan limit (cloud_plan_limited); only used to print the hold and resume lines once
@@ -640,6 +695,86 @@ end_of_tick_pause() {
   fi
 }
 
+# Pinned-project draft (FF-1/1b, HUB1122): a lane pinned to a task whose pipeline is a DIFFERENT registered project drafts that task in that project's own
+# pipeline, through one bounded --once run (src/pinned-project-draft.js draftArgv). Every skip leaves one $LOG_FILE line naming its reason: no-pin, same-project,
+# empty-argv, env-empty, error. The hook never continues, exits or sleeps: it returns and the tick falls through to the lane's own seed and claim.
+pinned_project_draft() {
+  local pin_dir="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}"
+  if [[ ! -f "${pin_dir}/${INSTANCE_ID}.json" ]]; then printf 'pinned-draft %s: no-pin\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 0; fi
+  local out=() reason a=() rc=0
+  mapfile -t out < <(node -e '
+    const path = require("path");
+    const root = process.argv[1];
+    const { readPin } = require(path.join(root, "src/pinned-lane.js"));
+    const { draftArgv } = require(path.join(root, "src/pinned-project-draft.js"));
+    const [lane, pipe, inst] = process.argv.slice(2);
+    const pin = readPin(lane);
+    if (!pin || !pin.pipelineDir) console.log("no-pin");
+    else if (path.resolve(pin.pipelineDir) === path.resolve(pipe)) console.log("same-project");
+    else {
+      let argv = null;
+      try { argv = draftArgv(pin, lane, pipe, inst); } catch (e) { console.log("error"); console.error(e.message); argv = undefined; }
+      if (argv === undefined) { /* error already printed */ }
+      else if (!argv) console.log("empty-argv");
+      else { console.log("argv"); for (const t of argv) console.log(t); }
+    }
+  ' "${SCRIPT_DIR}/.." "$INSTANCE_ID" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  reason="${out[0]:-error}"
+  if [[ "$reason" != argv ]]; then printf 'pinned-draft %s: %s\n' "$INSTANCE_ID" "$reason" >>"$LOG_FILE"; return 0; fi
+  a=("${out[@]:1}")                                   # env <tokens> bash scripts/local-worker.sh <lane> --once
+  if (( ${#a[@]} < 2 )) || [[ "${a[1]}" == bash ]]; then printf 'pinned-draft %s: env-empty\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 0; fi
+  printf '[worker-%s] pinned task: drafting it in its own project\n' "$INSTANCE_ID"
+  (cd "${SCRIPT_DIR}/.." && "${a[@]}") >>"$LOG_FILE" 2>&1 || rc=$?
+  if (( rc != 0 )); then printf 'pinned-draft %s: drafted run exited %s (treated as done)\n' "$INSTANCE_ID" "$rc" >>"$LOG_FILE"; fi
+  return 0
+}
+
+# Critical reach (FF-6): when the critical slot (src/critical-state.js) names a task in ANOTHER registered project, run ONE borrowed --once tick there, the way
+# borrow_premium_from_projects does. Inside that tick the claim order already puts the critical task and its hub pieces first. Returns 0 when the borrowed tick did work,
+# 1 otherwise (no critical task elsewhere, or it claimed nothing) so the home tick runs as usual. A slot naming home, or an empty slot, is skipped.
+# Recursion guard: a borrowed tick must not itself borrow (CRITICAL_BORROW_TICKS > 0 means we are in a borrowed tick).
+# Backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS (default 300, 0 = no backoff). If the critical task is stuck in another project, skip borrowing for the backoff period.
+borrow_critical_from_project() {
+  if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
+  local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
+  if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
+    local last_borrow="${CRITICAL_BORROW_LAST_AT:-0}"
+    local now_secs
+    now_secs="$(date +%s)"
+    if (( now_secs - last_borrow < backoff_secs )); then
+      printf 'critical-borrow %s: backoff (last borrow %s secs ago, backoff %s secs)\n' "$INSTANCE_ID" "$(( now_secs - last_borrow ))" "$backoff_secs" >>"$LOG_FILE"
+      return 1
+    fi
+  fi
+  local target='' env_args=() rc=0
+  target="$(node -e '
+    const fs = require("fs");
+    const cs = require(process.argv[1] + "/src/critical-state.js");
+    const pp = require(process.argv[1] + "/src/pool-projects.js");
+    const slot = cs.readCritical(process.argv[2]);
+    if (!slot || !slot.project) process.exit(0);
+    const home = fs.realpathSync(process.argv[2]);
+    const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
+    if (!hit || fs.realpathSync(hit.pipelineDir) === home) process.exit(0);
+    process.stdout.write(hit.pipelineDir);
+  ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" 2>>"$LOG_FILE")" || return 1
+  [[ -n "$target" ]] || return 1
+  mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$target" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  (( ${#env_args[@]} > 0 )) || return 1
+  printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$target"
+  CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
+  CRITICAL_BORROW_LAST_AT="$(date +%s)"
+  env "${env_args[@]}" AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
+  CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
+  if (( rc == 10 || rc == 11 )); then
+    did_work=true
+    if (( rc == 11 )); then TICK_HAD_INFRA_FAILURE=true; fi
+    return 0
+  fi
+  if (( rc != 0 )); then printf '[worker-%s] critical borrowed tick from %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc" >&2; fi
+  return 1
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home tick: when the home project has no premium work for this lane
 # and another registered project (pooled or not) does, run ONE premium-only --once tick there (least-recently-premium-borrowed first) and
@@ -684,13 +819,14 @@ while :; do                                                                     
 
   # Operator switch (Workers tab toggle, src/worker-switch.js). A worker switched off claims, resumes and borrows NOTHING, but stays alive and heartbeats status
   # "disabled", so the watchdog leaves it alone and the claim loop treats the lane as not alive (capability-routing.js laneAliveFromHeartbeat), never as a place
-  # a task can be steered to. Checked FIRST each tick: a task already in drafting/ waits there until the worker is switched back on, and a task that is mid-flight
-  # when the switch flips finishes first (the check is once per tick).
+  # a task can be steered to. Checked FIRST each tick: a task left in this worker's drafting/ goes back to pending/ (release_drafting_leftovers_while_off),
+  # and a task that is mid-flight when the switch flips finishes first (the check is once per tick).
   if worker_switched_off "$INSTANCE_ID"; then
     if (( SWITCHED_OFF_TICKS == 0 )); then
       printf '[worker-%s] %s\n' "$INSTANCE_ID" "$(worker_switch_message "$INSTANCE_ID")" >&2
     fi
     SWITCHED_OFF_TICKS=$((SWITCHED_OFF_TICKS + 1))
+    release_drafting_leftovers_while_off "lane switched off by the operator"
     write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"
     if "$ONCE"; then exit 0; fi
     sleep "${AGENT_MANAGER_SWITCHED_OFF_PAUSE_S:-${ORC_TICK_SECS:-30}}"     # orc-common.sh pins ORC_TICK_SECS to 30; this knob exists so a test can poll fast
@@ -707,6 +843,7 @@ while :; do                                                                     
       printf '[worker-%s] turned off by the cloud-agent dial -- claiming nothing until the dial is raised.\n' "$INSTANCE_ID" >&2
     fi
     DIAL_OFF_TICKS=$((DIAL_OFF_TICKS + 1))
+    release_drafting_leftovers_while_off "lane turned off by the cloud-agent dial"
     write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "dial" "$STARTED_AT"
     if "$ONCE"; then exit 0; fi
     sleep "${AGENT_MANAGER_SWITCHED_OFF_PAUSE_S:-${ORC_TICK_SECS:-30}}"
@@ -738,6 +875,7 @@ while :; do                                                                     
   printf '[worker-%s] tick at %s — searching for new drafts...\n' "$INSTANCE_ID" "$(date -u '+%FT%T.%NZ' 2>/dev/null)"    # status message at top of each iteration — same information PowerShell's Write-Verbose emits but using printf for format-safety (avoids issues if variable contents include '%' characters which would be interpreted as string-formatting directives by `echo -e` on some systems, breaking log output).
   write_heartbeat_file "$INSTANCE_ID" "idle" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"   # so the dashboard's Workers tab sees this instance exists even on a tick that claims nothing -- previously never called anywhere in this script, which is why no workers ever showed up regardless of whether the process was alive.
 
+  if borrow_critical_from_project; then end_of_tick_pause; continue; fi   # FF-6: a critical task in another project is claimed first (one borrowed tick)
   mkdir -p "$HOME_LOGS" 2>/dev/null                                              # ensure base home logs dir exists — PowerShell's New-Item creates the folder automatically when it doesn't exist (we mirror that behavior explicitly here because bash's redirection won't auto-create parent dirs the way PS does).
   [[ -r "$HOME_LOGS" ]]                                                          || mkdir -p "$HOME_LOGS"                  # ensure log dir exists (might not have been created yet between launch.sh running and this script actually reaching this step). Same pattern as PowerShell's `$logFolder = if (-not (Test-Path $dir)) { New-Item ... } else { $dir }` conditional creation block which is what we're replacing with simpler shell here.
 
@@ -814,6 +952,14 @@ while :; do                                                                     
     continue
   fi
 
+  # A non-cloud lane does ONE review as a task when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true' (lane_take_review, scripts/agent-manager-common.sh); off by default.
+  if ! "$PREMIUM_ONLY" && lane_take_review "$INSTANCE_ID"; then
+    did_work=true
+    if "$ONCE"; then exit 10; fi
+    end_of_tick_pause
+    continue
+  fi
+
   # GPU headroom check -- before spending any real model call this tick, see whether the
   # GPU actually has room for it and, if not, ask TheAgent to stop a known idle app
   # (ComfyUI/n8n) sitting on VRAM this pipeline doesn't need but isn't using either. Best
@@ -825,6 +971,7 @@ while :; do                                                                     
 
   # Premium reach: another project's premium task goes before this lane's home REGULAR work (home premium still wins -- see the function).
   if ! "$ONCE" && borrow_premium_from_projects; then end_of_tick_pause; continue; fi
+  if ! "$ONCE"; then pinned_project_draft; fi   # a pinned task in another registered project is drafted there; falls through to this lane's own seed and claim
 
   # Seed pending/ with a new task if the queue has room to generate one -- local-worker.ps1
   # calls this every tick (task-sources.js's own CLI header: "Safe to call on every worker
@@ -992,6 +1139,15 @@ while :; do                                                                     
       # (Lane/tier filtering no longer exists: src/next-claimable-task.js returns every task this
       # instance may claim, in priority order; only the pinnedWorker operator override narrows it.)
 
+      if "$claim_succeeded"; then
+        # Loop detector (HUB1120 4/4): skip an item whose record is unchanged since its last recorded result. Exit 3 = skip; any other exit (0 = proceed, 2 = usage/read error) proceeds as normal.
+        ld_rc=0
+        node "${PACKAGE_SRC_DIR}/loop-detector.js" "$task_id" "draft" 2>>"$LOG_FILE" || ld_rc=$?
+        if [[ "$ld_rc" -eq 3 ]]; then
+          printf '[worker-%s] loop-detector: %s unchanged since its last result -- skipping claim\n' "$INSTANCE_ID" "$task_id" >&2
+          claim_succeeded=false
+        fi
+      fi
       if "$claim_succeeded"; then                                               # actual claim action: rename pending/$name -> drafting/${INSTANCE_ID}/$name (use mv because we don't want to COPY — mv is atomic on same filesystem which prevents race where another loop picks up the same draft after we 'claimed' it). Bash's `mv` works for this; equivalent of PowerShell's `Move-Item -Force` which would do identical work under its file-system abstraction but bash doesn't need `-Force`.
         mkdir -p "${QUEUE_DIR}/drafting/${INSTANCE_ID}" >/dev/null 2>&1 # ensure destination exists before moving into it — bash's mv doesn't auto-create parent dirs; if we didn't mkdir we'd get 'No such file or directory' error on first claim attempt which would look like daemon failed but actually just meant the folder wasn't created yet (same issue PowerShell hits too and they handle with pre-creation pattern via -Force flag on New-Item).
 
@@ -1017,6 +1173,26 @@ while :; do                                                                     
         # lost) if it didn't land.
         if ! mv -n "$wpath" "$new_wpath" 2>/dev/null || [[ ! -f "$new_wpath" ]]; then
           printf '[worker-%s] lost claim race for %s (another lane claimed it first this tick) -- skipping\n' "$INSTANCE_ID" "$name" >&2
+          continue
+        fi
+
+        # Premium-only re-check (2026-10-20, HUB0813 1/3): the top-of-tick gate at line 674
+        # only runs once per tick, before the claim loop. A --once borrowed child can be
+        # borrowed across ticks, and the operator may flip the switch between the home tick's
+        # gate check and this child's claim step (the child is a separate bash process, not
+        # held by the home daemon). Without a second check, a switched-off worker could still
+        # claim a premium task via a borrowed tick -- bypassing the operator's kill switch.
+        # Re-check immediately before the claim: if the switch is now on, behave exactly like
+        # the top-of-tick gate did (increment SWITCHED_OFF_TICKS, print transition message on
+        # first tick, write disabled heartbeat, exit 0 for --once) so the borrowed child
+        # claims nothing and the operator sees consistent state.
+        if "$PREMIUM_ONLY" && worker_switched_off "$INSTANCE_ID"; then
+          if (( SWITCHED_OFF_TICKS == 0 )); then
+            printf '[worker-%s] %s\\n' "$INSTANCE_ID" "$(worker_switch_message "$INSTANCE_ID")" >&2
+          fi
+          SWITCHED_OFF_TICKS=$((SWITCHED_OFF_TICKS + 1))
+          write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"
+          if "$ONCE"; then exit 0; fi
           continue
         fi
 

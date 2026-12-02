@@ -202,6 +202,26 @@ class QueueStateLatencyTests(unittest.TestCase):
         self.assertEqual(rows['alpha-9999']['dependsOn'], [
             {'taskId': 'gamma-0000', 'state': 'pending', 'project': 'gamma'}])
 
+    def test_unchanged_folder_performs_zero_per_file_stats(self):
+        # Second request against an unchanged folder must not stat any record file.
+        # Count os.stat calls on .json files inside the fixture tree.
+        self._get(self.URL)  # warm the cache
+        stat_calls = []
+        real_stat = os.stat
+
+        def _track_stat(path, *a, **kw):
+            s = str(path)
+            if s.startswith(str(self.tmp)) and s.endswith('.json'):
+                stat_calls.append(s)
+            return real_stat(path, *a, **kw)
+
+        with mock.patch.object(os, 'stat', _track_stat):
+            data = self._get(self.URL)
+        self.assertEqual(len(data['items']), 10)
+        self.assertEqual(data['total'], self.total)
+        self.assertEqual(len(stat_calls), 0,
+                         'unchanged folder must not stat any record file: %s' % stat_calls)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -13,6 +13,8 @@ const { overCap } = require('./cloud-pass-cap.js'); // a cloud lane leaves a tas
 const { readCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit } = require('./critical-state.js'); // the one critical task or feature: claimed before premium
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 const { pinnedLaneState } = require('./pinned-lane.js'); // return the parsed pin record for a lane, or null
+const { lanePreferenceGraceMs } = require('./lib/lane-preference.js');
+const { recordHubTierAudit, recordFeatureRankAudit, recordCloudCapAudit } = require('./lib/claim-audit.js');
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -76,23 +78,9 @@ const { pinnedLaneState } = require('./pinned-lane.js'); // return the parsed pi
 // tired of manually selecting it every pass" -- pinnedWorker still exists for "run THIS
 // on THAT specific lane right now"; premiumPriority is for "keep this at the front of
 // the queue no matter which lane gets to it next, for as long as it takes."
-//
-// Lane preference (2026-09-20, Grimmethy: "I'd like the system to default to using the 3090 over the p40 in the
-// event that there is only one task"). Every lane claims any pending task, so which lane got a lone task was
-// whichever worker happened to tick first -- often the P40 (slower), while the 3090 sat idle. The FIRST lane in
-// lanes.js (the host GPU) is the preferred one: a secondary lane leaves the top-ranked pending task for it while
-// that lane is alive and idle. The reservation is time-boxed (AGENT_MANAGER_LANE_PREFERENCE_GRACE_SECS, default 120,
-// 0 = off) so a preferred lane that is idle but can't actually claim (VRAM guard, yielding to ComfyUI) never strands
-// work: once the task has waited the grace period the secondary lane takes it. Only the top task is held -- with
-// two or more claimable, the extras still go to the secondary lane at once. Pinned tasks are never held.
-const LANE_PREFERENCE_GRACE_SECS_DEFAULT = 120;
+
 const PREFERRED_LANE_HEARTBEAT_FRESH_MS = 90 * 1000; // an idle lane heartbeats every tick (~30s)
 
-function lanePreferenceGraceMs(env = process.env) {
-  const raw = env.AGENT_MANAGER_LANE_PREFERENCE_GRACE_SECS;
-  const secs = raw === undefined || raw === '' ? LANE_PREFERENCE_GRACE_SECS_DEFAULT : Number(raw);
-  return Number.isFinite(secs) && secs > 0 ? secs * 1000 : 0;
-}
 
 // True when `instanceId` is a secondary lane and the preferred lane is alive and idle right now.
 function preferredLaneIsIdle({ instanceId, instancesDir, lanes, now = Date.now() }) {
@@ -108,56 +96,7 @@ function preferredLaneIsIdle({ instanceId, instancesDir, lanes, now = Date.now()
   }
 }
 
-// Audit trail for the hub tier (AGENTS.md "build for after-the-fact audit"): when the head-of-queue task is in the hub tier and a
-// non-hub candidate would have outranked it by its natural priority, append one JSON line to <instances>/hub-tier-audit.log naming
-// both. Written from the claim path, so a line identical (task + displaced task) to the previous one is skipped -- an idle-tick
-// re-evaluation of the same queue must not grow the log. Best-effort: never affects claiming, and stdout (names only) is untouched.
-function recordHubTierAudit(rankable, instancesDir) {
-  try {
-    const head = rankable[0];
-    if (!head || !head.hubTier || head.priority !== HUB_TIER_PRIORITY) return;
-    const displaced = rankable.slice(1).find((r) => !r.hubTier && r.naturalPriority < head.naturalPriority);
-    if (!displaced) return;
-    const file = path.join(instancesDir, 'hub-tier-audit.log');
-    const entry = {
-      ts: new Date().toISOString(), taskId: head.id, hubId: head.hubId, hubRank: head.hubKey.rank,
-      naturalRank: head.naturalPriority, displacedTaskId: displaced.id, displacedRank: displaced.naturalPriority,
-    };
-    try {
-      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
-      const last = JSON.parse(lines[lines.length - 1]);
-      if (last.taskId === entry.taskId && last.displacedTaskId === entry.displacedTaskId) return;
-    } catch (_) { /* no log yet / unreadable last line -- write */ }
-    fs.mkdirSync(instancesDir, { recursive: true });
-    fs.appendFileSync(file, JSON.stringify(entry) + '\n');
-  } catch (_) { /* audit is best-effort */ }
-}
 
-// Audit trail for the feature-rank order (FF-1/1f), modelled on recordHubTierAudit: when the head of the queue is there BECAUSE of its feature rank
-// (another task would be first under the same order without rank), append one JSON line to feature-rank-claim-audit.log in the instances dir. A line
-// identical to the last one (same task, same displaced task) is not written again, so idle ticks do not grow the log. Best-effort: never affects claiming.
-// (Its own file: feature-rank-audit.log already holds the rank map's state changes, written by src/feature-rank.js, with another row shape.)
-// `withoutRank` is the comparator of before (priority, hub key, mtime); premium rows sort first in it too, so a premium head is never audited here.
-function recordFeatureRankAudit(rankable, instancesDir, withoutRank) {
-  try {
-    const head = rankable[0];
-    if (!head || head.featureRank === null || head.featureRank === undefined) return;
-    const first = rankable.slice().sort(withoutRank)[0];
-    if (!first || first.id === head.id) return;
-    const file = path.join(instancesDir, 'feature-rank-claim-audit.log');
-    const entry = {
-      ts: new Date().toISOString(), taskId: head.id, featureSlug: head.featureSlug || null, rank: head.featureRank,
-      displacedTaskId: first.id, displacedRank: first.featureRank === undefined ? null : first.featureRank, displacedPriority: first.priority,
-    };
-    try {
-      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
-      const last = JSON.parse(lines[lines.length - 1]);
-      if (last.taskId === entry.taskId && last.displacedTaskId === entry.displacedTaskId) return;
-    } catch (_) { /* no log yet / unreadable last line -- write */ }
-    fs.mkdirSync(instancesDir, { recursive: true });
-    fs.appendFileSync(file, JSON.stringify(entry) + '\n');
-  } catch (_) { /* audit is best-effort */ }
-}
 
 // Why a task stands where it does in the feature-rank order, as one short string for the dashboard. Pure.
 //   premium                      it is premium: rank does not order it
@@ -195,20 +134,6 @@ function listRankReasons(queueDir) {
   return out;
 }
 
-// One line in cloud-pass-cap-audit.log (instances dir) when a cloud lane leaves a task because of the pass cap; the same task and lane as the last line is
-// not written again, so a lane that keeps seeing the task on idle ticks does not grow the log. Best-effort: never affects claiming.
-function recordCloudCapAudit(instancesDir, entry) {
-  try {
-    const file = path.join(instancesDir, 'cloud-pass-cap-audit.log');
-    try {
-      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
-      const last = JSON.parse(lines[lines.length - 1]);
-      if (last.taskId === entry.taskId && last.lane === entry.lane) return;
-    } catch (_) { /* no log yet / unreadable last line -- write */ }
-    fs.mkdirSync(instancesDir, { recursive: true });
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
-  } catch (_) { /* audit is best-effort */ }
-}
 
 // Returns every filename in pendingDir this instance may claim, in claim-attempt order:
 // tasks pinned to this instance first (oldest first), then everything else ranked by

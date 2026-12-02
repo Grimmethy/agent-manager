@@ -121,7 +121,10 @@ test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
     id: 'apply-test-decompose-empty',
     rawDiff: '',
     adhocResolution: 'decompose',
-    subTaskProposals: [{ title: 'Piece one', rawText: 'First.' }],
+    subTaskProposals: [
+      { title: 'Piece one', rawText: 'First.' },
+      { title: 'Piece two', rawText: 'Second.' },
+    ],
   };
 
   const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
@@ -300,7 +303,10 @@ test('applyAdhocDiff does not add premiumPriority to sub-tasks when the parent w
     id: 'apply-test-decompose-not-premium',
     rawDiff: '',
     adhocResolution: 'decompose',
-    subTaskProposals: [{ title: 'Piece one', rawText: 'First piece.' }],
+    subTaskProposals: [
+      { title: 'Piece one', rawText: 'First piece.' },
+      { title: 'Piece two', rawText: 'Second piece.' },
+    ],
   };
 
   applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });

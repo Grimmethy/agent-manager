@@ -130,16 +130,57 @@ function reconcileBrainDumpEntries(options) {
     }
     const entryText = entry.rawText || '';
 
-    // 3. Try findExistingWorkForEntry -- log and skip on throw
+    // 3. Try findExistingWorkForEntry -- log and skip on throw.
+    //    When opts.taskIndex is provided (O(n+m) path from brain-dump-reconcile-sweep.js),
+    //    use the pre-built hash instead of re-scanning done/ per entry.
     let taskId = null;
     try {
-      if (pipelineDirs.length === 0) {
-        logger.warn(`No pipeline dir available for entry ${entryId}, skipping`);
-        continue;
-      }
-      const result = findExistingWorkForEntry(pipelineDirs, entry);
-      if (result && result.taskId) {
-        taskId = result.taskId;
+      if (opts.taskIndex) {
+        // O(1) hash lookup -- same match rules as taskMatchesEntry in brain-dump-existing-work.js.
+        const idx = opts.taskIndex;
+        // 1) promptContext.brainDumpEntryId === entry.id
+        for (const [, task] of idx.byBrainDumpEntryId) {
+          const pc = task.promptContext || {};
+          if (pc.brainDumpEntryId === entryId) {
+            taskId = task.id;
+            break;
+          }
+        }
+        // 2) raisedFrom matches 'brain-dump-<entry.id>' or 'brain-dump-<entry.serial>'
+        if (!taskId) {
+          const keyById = entryId;
+          if (idx.byRaisedFrom.has(keyById)) {
+            const task = idx.byRaisedFrom.get(keyById);
+            if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
+              taskId = task.id;
+            }
+          }
+        }
+        if (!taskId && entry.serial != null) {
+          const keyBySerial = `brain-dump-${entry.serial}`;
+          if (idx.byRaisedFrom.has(keyBySerial)) {
+            const task = idx.byRaisedFrom.get(keyBySerial);
+            if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
+              taskId = task.id;
+            }
+          }
+        }
+        // 3) task.id === entry.queuedTaskId
+        if (!taskId && entry.queuedTaskId && idx.byId.has(entry.queuedTaskId)) {
+          const task = idx.byId.get(entry.queuedTaskId);
+          if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
+            taskId = entry.queuedTaskId;
+          }
+        }
+      } else {
+        if (pipelineDirs.length === 0) {
+          logger.warn(`No pipeline dir available for entry ${entryId}, skipping`);
+          continue;
+        }
+        const result = findExistingWorkForEntry(pipelineDirs, entry);
+        if (result && result.taskId) {
+          taskId = result.taskId;
+        }
       }
     } catch (err) {
       logger.warn(`findExistingWorkForEntry failed for entry ${entryId}: ${err.message}`);

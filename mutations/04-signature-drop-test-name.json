@@ -1,0 +1,8 @@
+[
+  {
+    "name": "M4: drop number normalization from failureSignature",
+    "file": "src/lib/verification-failure-signature.js",
+    "find": "    .replace(/\\d+/g, 'N')\n    .replace(/[a-f0-9]{7,}/g, 'H')\n    .replace(/\\\\d+/g, 'N')",
+    "replace": "    .replace(/[a-f0-9]{7,}/g, 'H')"
+  }
+]

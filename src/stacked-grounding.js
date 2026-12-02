@@ -16,7 +16,12 @@
 
 const path = require('path');
 const { createRealGitRunner } = require('./git-runner.js');
-const { runGit } = require('./git-env.js');
+const { execFileSync } = require('child_process');
+// GIT_ENV and execFileSync were dropped from this module by AC-151 (2026-11-18, the move to git-env.js); AC-164's redo (2026-11-19) then added
+// refHasBlob/refExists, which call execFileSync with GIT_ENV and GIT_TIMEOUT_MS -- three names this module no longer defined. Every resolveAtRef
+// call threw 'execFileSync is not defined' and every caller swallowed it, so the stacked-branch rescue (plan-target guard, review fact-check) never worked.
+const { GIT_ENV, runGit } = require('./git-env.js');
+const { gitTimeoutMs } = require('./lib/git-timeout.js');   // AGENT_MANAGER_GIT_TIMEOUT_MS (default 60000), read on each call -- the same timeout runGit uses
 
 // Returns the stacked branch's plain name (e.g. "agent/decompose-autodecomp-...") if
 // `task` is a stacked child AND that branch genuinely exists on origin right now, else
@@ -76,7 +81,7 @@ function grepAtRef(repoRoot, ref, pattern, paths) {
 // Callers must have verified the ref (refExists) first, so a git answer of non-zero here means the path is absent.
 function refHasBlob(repoRoot, ref, p) {
   try {
-    return execFileSync('git', ['cat-file', '-t', `origin/${ref}:${p}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'blob';
+    return execFileSync('git', ['cat-file', '-t', `origin/${ref}:${p}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs(), stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'blob';
   } catch (e) {
     if (e && typeof e.status === 'number' && !e.signal) return false;
     throw new Error(`resolveAtRef: git cat-file failed for origin/${ref}:${p}: ${e && e.message ? e.message : e}`, { cause: e });
@@ -86,7 +91,7 @@ function refHasBlob(repoRoot, ref, p) {
 // True when origin/<ref> resolves to a commit. Exit 1 (--quiet, unknown ref) is false; any other failure rethrows.
 function refExists(repoRoot, ref) {
   try {
-    execFileSync('git', ['rev-parse', '--verify', '--quiet', `origin/${ref}^{commit}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] });
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', `origin/${ref}^{commit}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs(), stdio: ['ignore', 'pipe', 'ignore'] });
     return true;
   } catch (e) {
     if (e && e.status === 1 && !e.signal && !e.code) return false;

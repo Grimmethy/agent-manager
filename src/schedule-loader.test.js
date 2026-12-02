@@ -280,6 +280,19 @@ test('rejects invalid job kind', () => {
   });
 });
 
+test('live schedule.json contains no placeholder entries', () => {
+  const placeholders = ['morning-standup', 'weekend-check', 'daily-backup', 'midday-break'];
+  const livePath = path.join(__dirname, '..', 'schedule.json');
+
+  const result = loadSchedule(livePath);
+  assert.equal(result.ok, true, result.error);
+
+  const ids = result.entries.map((e) => e.id);
+  for (const name of placeholders) {
+    assert.ok(!ids.includes(name), `placeholder ${name} must not be in schedule.json`);
+  }
+});
+
 test('rejects empty entries array', () => {
   withTempDir((dir) => {
     const file = path.join(dir, 'schedule.json');

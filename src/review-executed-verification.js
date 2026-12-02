@@ -8,6 +8,8 @@ const { resolveSourceName } = require('./task-source-registry.js');
 const { resolveGroundingRef } = require('./stacked-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { classifyCoveringFailures, formatTestName } = require('./review-differential-tests.js');
+const { renderFailureText, summarizeRunnerFailures } = require('./lib/verification-failure-text.js');
+const { failureSignature, routeVerdict } = require('./lib/verification-failure-signature.js');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -54,7 +56,7 @@ function extractTaskDiff(task) {
 // existing status/at/tests/commands shape stays put for the voters and the redraft feedback.
 function summariseExecutedVerification(ev) {
   const at = new Date().toISOString();
-  const failedTests = (ev.tests && Array.isArray(ev.tests.failures) ? ev.tests.failures : []).slice(0, 10).map((f) => String(f).slice(0, 300));
+  const failedTests = (ev.tests && Array.isArray(ev.tests.failures) ? ev.tests.failures : []).slice(0, 10).map((f) => renderFailureText(f));
   return {
     ran: true,
     result: ev.status,
@@ -95,7 +97,7 @@ function executedVerificationBlockReason(ev, options = {}) {
   const bits = [];
   if (ev.tests && ev.tests.passed === false) {
     const failures = (ev.tests.failures || []).slice(0, 5);
-    const names = failures.join('; ');
+    const names = summarizeRunnerFailures(failures);
     // List only the tests that FAILED, not all tests that were run. The full ran list is
     // preserved in ev.tests.ran for logging/auditing but is not part of the failure message
     // because unrelated tests that happen to be in the suite (pre-existing failures or
@@ -292,7 +294,17 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
             task.reviewProvider = 'deterministic-gate-replay';
             recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
             appendHistoryEvent(task, 'blocked', reason);
-            return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+            const newSignature = failureSignature(reason);
+            const previousSignature = task.lastVerdictSignature;
+            const routed = routeVerdict(reason, previousSignature);
+            if (routed.state === 'needs-fix') {
+              task.status = 'needs-fix';
+              task.blockedReason = `Repeated executed-verification failure: ${reason}`;
+              task.blockedStage = 'review';
+              appendHistoryEvent(task, 'advisory', `Executed verification failed again with the same signature (${newSignature.slice(0, 80)}...). Marked needs-fix instead of blocked to avoid retry loop.`);
+            }
+            task.lastVerdictSignature = routed.signature;
+            return { succeeded: true, verdict: routed.state === 'needs-fix' ? 'blocked' : 'blocked', blockedReason: task.blockedReason || reason, blockedStage: 'review', factCheckVerdict };
           }
         }
       }
@@ -301,7 +313,17 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
         task.reviewProvider = 'deterministic-repro-check';
         recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reproBlock });
         appendHistoryEvent(task, 'blocked', reproBlock);
-        return { succeeded: true, verdict: 'blocked', blockedReason: reproBlock, blockedStage: 'review', factCheckVerdict };
+        const newSignature = failureSignature(reproBlock);
+        const previousSignature = task.lastVerdictSignature;
+        const routed = routeVerdict(reproBlock, previousSignature);
+        if (routed.state === 'needs-fix') {
+          task.status = 'needs-fix';
+          task.blockedReason = `Repeated executed-verification failure: ${reproBlock}`;
+          task.blockedStage = 'review';
+          appendHistoryEvent(task, 'advisory', `Executed verification failed again with the same signature (${newSignature.slice(0, 80)}...). Marked needs-fix instead of blocked to avoid retry loop.`);
+        }
+        task.lastVerdictSignature = routed.signature;
+        return { succeeded: true, verdict: routed.state === 'needs-fix' ? 'blocked' : 'blocked', blockedReason: task.blockedReason || reproBlock, blockedStage: 'review', factCheckVerdict };
       }
       // Test pinning check: if the covering tests pass on the base without the diff, the diff is unnecessary.
       // Mode 'block' blocks; any other mode (default: advisory) downgrades to evidence for the voters.
@@ -315,7 +337,17 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
           task.reviewProvider = 'deterministic-test-pinning';
           recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
           appendHistoryEvent(task, 'blocked', reason);
-          return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+          const newSignature = failureSignature(reason);
+          const previousSignature = task.lastVerdictSignature;
+          const routed = routeVerdict(reason, previousSignature);
+          if (routed.state === 'needs-fix') {
+            task.status = 'needs-fix';
+            task.blockedReason = `Repeated executed-verification failure: ${reason}`;
+            task.blockedStage = 'review';
+            appendHistoryEvent(task, 'advisory', `Executed verification failed again with the same signature (${newSignature.slice(0, 80)}...). Marked needs-fix instead of blocked to avoid retry loop.`);
+          }
+          task.lastVerdictSignature = routed.signature;
+          return { succeeded: true, verdict: routed.state === 'needs-fix' ? 'blocked' : 'blocked', blockedReason: task.blockedReason || reason, blockedStage: 'review', factCheckVerdict };
         } else {
           // Advisory path (pinningMode !== 'block' OR refactor escape)
           task.testPinningAdvisory = ev.blockedTests;
@@ -341,6 +373,21 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
               if (blocking.length) {
                 // Blocking: some failures pass on the base, so the diff caused them.
                 // Fall through to the existing block path below.
+                const baseReason = `Deterministic gate: covering tests fail on branch but pass on base (${blocking.length} test(s) diff-caused)`;
+                task.reviewProvider = 'deterministic-base-differential';
+                recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: baseReason });
+                appendHistoryEvent(task, 'blocked', baseReason);
+                const newSignature = failureSignature(baseReason);
+                const previousSignature = task.lastVerdictSignature;
+                const routed = routeVerdict(baseReason, previousSignature);
+                if (routed.state === 'needs-fix') {
+                  task.status = 'needs-fix';
+                  task.blockedReason = `Repeated executed-verification failure: ${baseReason}`;
+                  task.blockedStage = 'review';
+                  appendHistoryEvent(task, 'advisory', `Executed verification failed again with the same signature (${newSignature.slice(0, 80)}...). Marked needs-fix instead of blocked to avoid retry loop.`);
+                }
+                task.lastVerdictSignature = routed.signature;
+                return { succeeded: true, verdict: routed.state === 'needs-fix' ? 'blocked' : 'blocked', blockedReason: task.blockedReason || baseReason, blockedStage: 'review', factCheckVerdict };
               } else if (advisory.length) {
                 // Advisory only: all failures are pre-existing. Pass the gate with an advisory line.
                 advisoryNames = advisory.map(formatTestName);
@@ -360,7 +407,17 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
         task.reviewProvider = 'deterministic-executed-verification';
         recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
         appendHistoryEvent(task, 'blocked', reason);
-        return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+        const newSignature = failureSignature(reason);
+        const previousSignature = task.lastVerdictSignature;
+        const routed = routeVerdict(reason, previousSignature);
+        if (routed.state === 'needs-fix') {
+          task.status = 'needs-fix';
+          task.blockedReason = `Repeated executed-verification failure: ${reason}`;
+          task.blockedStage = 'review';
+          appendHistoryEvent(task, 'advisory', `Executed verification failed again with the same signature (${newSignature.slice(0, 80)}...). Marked needs-fix instead of blocked to avoid retry loop.`);
+        }
+        task.lastVerdictSignature = routed.signature;
+        return { succeeded: true, verdict: routed.state === 'needs-fix' ? 'blocked' : 'blocked', blockedReason: task.blockedReason || reason, blockedStage: 'review', factCheckVerdict };
       }
     }
   }

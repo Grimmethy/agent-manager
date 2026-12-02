@@ -424,10 +424,7 @@ function hubStatusGroundingBlock(task) {
 // sub-task the model proposed. Either way it is a confirmed-atomic leaf -- offering it the
 // "decompose / too large" escape hatch (which it then over-picks and dead-ends on) is
 // exactly wrong.
-function isLeafTask(task) {
-  const ctx = (task && task.promptContext) || {};
-  return !!(ctx.decomposedFrom || (task && task.rescopedFromDecompose));
-}
+const { isLeafTask } = require('./lib/task-leaf.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -880,6 +877,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   try {
     const verdict = await runAgenticDraftInWorktree(task, {
       runInWorktree: doRun,
+      maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
     const giveUp = await runGiveUpSplit(task, verdict);
