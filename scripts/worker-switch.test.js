@@ -130,3 +130,31 @@ test('a broken switch never stalls a worker: with node unable to run the switch 
   const code = Number((r.stdout.match(/exit=(\d+)/) || [])[1]);
   assert.ok(Number.isInteger(code) && code !== 0, `any failure to read the switch must be a non-zero exit (only 0 means switched off), got ${r.stdout}`);
 });
+
+// 2026-12-02 (carried by hand): a switched-off worker releases what is left in ITS drafting folder back to pending/ (it used to wait there until the
+// worker was switched back on -- a normally-off cloud lane never was).
+test('a switched-off worker releases its own drafting leftovers to pending/ with a history line, never overwriting a pending copy', () => {
+  const sb = sandbox();
+  const own = path.join(sb.A, 'queue', 'drafting', 'worker-x');
+  const other = path.join(sb.A, 'queue', 'drafting', 'worker-y');
+  fs.mkdirSync(own, { recursive: true }); fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(own, 'left-over.json'), JSON.stringify({ id: 'left-over', domain: 'default', source: 'trouble_log', title: 'l', history: [{ stage: 'draft-attempt' }] }));
+  fs.writeFileSync(path.join(own, 'dup.json'), JSON.stringify({ id: 'dup', which: 'drafting' }));
+  fs.writeFileSync(path.join(sb.A, 'queue', 'pending', 'dup.json'), JSON.stringify({ id: 'dup', which: 'pending' }));
+  fs.writeFileSync(path.join(other, 'not-mine.json'), JSON.stringify({ id: 'not-mine' }));
+  assert.equal(sb.cli('disable', 'worker-x').status, 0);
+  const r = spawnSync('bash', [SCRIPT, 'worker-x', '--once'], { encoding: 'utf8', timeout: 60000, env: sb.env });
+  assert.equal(r.status, 0, r.stderr);
+  const released = JSON.parse(fs.readFileSync(path.join(sb.A, 'queue', 'pending', 'left-over.json'), 'utf8'));
+  assert.equal(fs.existsSync(path.join(own, 'left-over.json')), false, 'moved out of drafting/');
+  const last = released.history[released.history.length - 1];
+  assert.equal(last.stage, 'requeued');
+  assert.match(last.detail, /^released: lane switched off by the operator with this item left in its drafting folder -- no draft attempt recorded, not counted as a failure$/);
+  assert.equal(released.history.filter((h) => h.stage === 'draft-attempt').length, 1, 'no draft attempt added');
+  assert.match(r.stderr, /\[worker-worker-x\] lane switched off by the operator -- released leftover left-over\.json back to pending\//);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(sb.A, 'queue', 'pending', 'dup.json'), 'utf8')).which, 'pending', 'the pending copy is never overwritten');
+  assert.equal(fs.existsSync(path.join(own, 'dup.json')), true, 'the duplicate stays in drafting/');
+  assert.match(r.stderr, /dup\.json also exists in pending\/ -- left in drafting\//);
+  assert.equal(fs.existsSync(path.join(other, 'not-mine.json')), true, "another worker's drafting folder is not touched");
+  assert.ok(fs.existsSync(sb.taskFile), 'and the waiting task is still not claimed');
+});
