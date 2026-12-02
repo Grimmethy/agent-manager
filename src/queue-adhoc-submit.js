@@ -36,7 +36,7 @@ function main() {
     return;
   }
 
-  const { title, promptContext, premium, pipelineDir, raisedFrom } = input;
+  const { title, promptContext, premium, pipelineDir, raisedFrom, replaces: payloadReplaces } = input;
   if (typeof title !== 'string' || !title.trim()) {
     fail('title must be a non-empty string');
     return;
@@ -65,6 +65,32 @@ function main() {
   process.env.AGENT_MANAGER_DOMAINS_PATH = domainsPath;
   if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = process.cwd();
 
+  // Parse --replaces <id> and --replaces=<id> from the CLI flags (argv[3..]). Each value is split on
+  // commas, trimmed, and empties are dropped. Payload replaces (argv[2].replaces) come first, then
+  // flag values -- the library (queueAdhocTask / normalizeReplaces) handles dedup, validation, and
+  // refusal, so this layer does not duplicate that work.
+  //
+  // A trailing --replaces with no value (no next argv, or next argv is another flag) fails with exit 1
+  // and a clear message rather than silently dropping the flag -- the operator asked for a replaces
+  // target and we cannot guess what it was, so refusing loudly is the only safe behavior.
+  const flagReplaces = [];
+  for (let i = 3; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    if (arg === '--replaces') {
+      const next = process.argv[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        fail('--replaces requires a task id (got nothing)');
+        return;
+      }
+      i++;
+      const ids = next.split(',').map((s) => s.trim()).filter(Boolean);
+      flagReplaces.push(...ids);
+    } else if (arg.startsWith('--replaces=')) {
+      const ids = arg.slice('--replaces='.length).split(',').map((s) => s.trim()).filter(Boolean);
+      flagReplaces.push(...ids);
+    }
+  }
+
   try {
     const { record, filePath } = queueAdhocTask(
       {
@@ -73,6 +99,10 @@ function main() {
         domain: 'adhoc',
         premiumPriority: premium === true,
         raisedFrom,
+        replaces: [
+          ...(payloadReplaces === undefined ? [] : Array.isArray(payloadReplaces) ? payloadReplaces : payloadReplaces.split(',').map((s) => s.trim()).filter(Boolean)),
+          ...flagReplaces,
+        ],
       },
       { pipelineDir: pipeline, domainsPath },
     );
