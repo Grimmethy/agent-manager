@@ -112,7 +112,9 @@ function defaultCloudLaneIds(env = process.env) {
 }
 
 // Is this cloud lane turned off by the dial? Fails open (see the header).
-function isLaneOff(laneId, env = process.env, cloudLaneIds = undefined) {
+function isLaneOff(laneId, env = process.env, cloudLaneIds = undefined, opts = {}) {
+  // A pinned lane (a live pin exists for it, see src/pinned-lane.js) is exempt from the dial and is never reported off by it.
+  if (opts && opts.pinned === true) return false;
   try {
     const { count } = read(env);
     if (count === null) return false;
