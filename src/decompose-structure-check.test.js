@@ -90,3 +90,48 @@ test('the kill switches: the hub rule alone, and the whole structure check', () 
   process.env[KEY] = 'false';
   assert.equal(runDecomposeStructureCheck(piece, VALID), null);
 });
+
+// --- piece contract check wired in (HUB1091-03): report by default, refuse and off on request ---
+const MODE_KEY = 'AGENT_MANAGER_PIECE_CONTRACT_CHECK';
+const savedMode = process.env[MODE_KEY];
+afterEach(() => { if (savedMode === undefined) delete process.env[MODE_KEY]; else process.env[MODE_KEY] = savedMode; });
+
+const BAD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nUse the timeoutMs option to bound the call.';
+const GOOD_RAW = 'SHARED CONTRACT (use exactly these names):\nbuildIndex(entries) -> Map\n\nCall buildIndex once per run.';
+const withPieces = (pieces) => `RESOLUTION: decompose\n${JSON.stringify(pieces)}\nsplit because big`;
+
+test('piece contract check, default (report): a contradictory piece passes but returns an advisory with both quotes', () => {
+  delete process.env[MODE_KEY];
+  const r = runDecomposeStructureCheck({}, withPieces([{ title: 'ok', rawText: GOOD_RAW }, { title: 'bad', rawText: BAD_RAW }]));
+  assert.equal(r.verdict, 'pass');
+  assert.equal(r.advisories.length, 1);
+  assert.match(r.advisories[0], /report mode, nothing refused/);
+  assert.match(r.advisories[0], /piece 2 "bad"/);
+  assert.match(r.advisories[0], /buildIndex\(entries\)/);
+  assert.match(r.advisories[0], /timeoutMs option/);
+});
+
+test('piece contract check: consistent pieces still return null', () => {
+  delete process.env[MODE_KEY];
+  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'ok', rawText: GOOD_RAW }])), null);
+});
+
+test('piece contract check, refuse: the same draft is blocked with a plain reason and both quotes', () => {
+  process.env[MODE_KEY] = 'refuse';
+  const r = runDecomposeStructureCheck({}, withPieces([{ title: 'bad', rawText: BAD_RAW }]));
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.reason, /text contradicts its own contract/);
+  assert.match(r.reason, /timeoutMs option/);
+});
+
+test('piece contract check, off (and any other value but refuse/off means report): off checks nothing', () => {
+  process.env[MODE_KEY] = 'off';
+  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'bad', rawText: BAD_RAW }])), null);
+  process.env[MODE_KEY] = 'whatever';
+  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'bad', rawText: BAD_RAW }])).verdict, 'pass');
+});
+
+test('piece contract check: a piece without rawText or a throwing check never blocks the draft', () => {
+  delete process.env[MODE_KEY];
+  assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract' }])), null);
+});

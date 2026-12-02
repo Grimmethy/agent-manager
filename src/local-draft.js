@@ -1669,6 +1669,9 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   } catch (e) {
     decomposeGate = null;
   }
+  if (decomposeGate && Array.isArray(decomposeGate.advisories)) {
+    for (const note of decomposeGate.advisories) appendHistoryEvent(task, 'advisory', String(note).slice(0, 500));   // report mode of the piece contract check: noted, never blocking
+  }
   if (decomposeGate && decomposeGate.verdict === 'blocked') {
     const blockedReason = String(decomposeGate.reason || '(no detail)').slice(0, 500);
     recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
