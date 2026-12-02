@@ -580,6 +580,38 @@ fi
 # ticks for the backoff to actually lengthen; reset to 0 the moment any tick's work is
 # NOT an infra failure (a real success, a non-infra block, or a genuinely idle tick).
 CONSECUTIVE_INFRA_FAILURES=0
+# A lane that claims nothing (operator switch off, or turned off by the cloud-agent dial) releases every item left in ITS OWN drafting folder back to
+# pending/ (2026-12-02, carried by hand). Before this, "a task already in drafting/ waits there until the worker is switched back on": a cloud lane is
+# normally off and comes on only for a pin, so a leftover whose draft had failed (worker-cloud2, 'Ollama endpoint http://127.0.0.1:7480 is not reachable',
+# 2026-12-02 17:53Z) sat in drafting/worker-cloud2/ for 2h50m with no route to release it. Same shape as the switched-off-mid-draft release: one history
+# line, mv -n (an existing pending/ copy is never overwritten), no draft attempt, no failure count. Runs only at the top of an off tick, so nothing in this
+# process is drafting the item.
+release_drafting_leftovers_while_off() {
+  local why="$1" dir="${QUEUE_DIR}/drafting/${INSTANCE_ID}" name wpath
+  [[ -d "$dir" ]] || return 0
+  for wpath in "$dir"/*.json; do
+    [[ -f "$wpath" ]] || continue
+    name="$(basename "$wpath")"
+    if [[ -e "${QUEUE_DIR}/pending/${name}" ]]; then
+      printf '[worker-%s] %s: %s also exists in pending/ -- left in drafting/ (never overwritten)\n' "$INSTANCE_ID" "$why" "$name" >&2
+      continue
+    fi
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: " + process.argv[2] + " with this item left in its drafting folder -- no draft attempt recorded, not counted as a failure" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$why"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] %s -- released leftover %s back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$why" "$name" >&2
+  done
+}
+
 SWITCHED_OFF_TICKS=0                                                     # consecutive ticks this worker has been switched off by the operator (worker_switched_off); only used to print one line on each transition
 DIAL_OFF_TICKS=0                                                         # consecutive ticks this cloud lane has been turned off by the cloud-agent dial (cloud_dial_off); only used to print one line on each transition
 PLAN_LIMIT_OFF_TICKS=0                                                   # consecutive ticks this cloud lane has held because its gateway is at the plan limit (cloud_plan_limited); only used to print the hold and resume lines once
@@ -787,13 +819,14 @@ while :; do                                                                     
 
   # Operator switch (Workers tab toggle, src/worker-switch.js). A worker switched off claims, resumes and borrows NOTHING, but stays alive and heartbeats status
   # "disabled", so the watchdog leaves it alone and the claim loop treats the lane as not alive (capability-routing.js laneAliveFromHeartbeat), never as a place
-  # a task can be steered to. Checked FIRST each tick: a task already in drafting/ waits there until the worker is switched back on, and a task that is mid-flight
-  # when the switch flips finishes first (the check is once per tick).
+  # a task can be steered to. Checked FIRST each tick: a task left in this worker's drafting/ goes back to pending/ (release_drafting_leftovers_while_off),
+  # and a task that is mid-flight when the switch flips finishes first (the check is once per tick).
   if worker_switched_off "$INSTANCE_ID"; then
     if (( SWITCHED_OFF_TICKS == 0 )); then
       printf '[worker-%s] %s\n' "$INSTANCE_ID" "$(worker_switch_message "$INSTANCE_ID")" >&2
     fi
     SWITCHED_OFF_TICKS=$((SWITCHED_OFF_TICKS + 1))
+    release_drafting_leftovers_while_off "lane switched off by the operator"
     write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"
     if "$ONCE"; then exit 0; fi
     sleep "${AGENT_MANAGER_SWITCHED_OFF_PAUSE_S:-${ORC_TICK_SECS:-30}}"     # orc-common.sh pins ORC_TICK_SECS to 30; this knob exists so a test can poll fast
@@ -810,6 +843,7 @@ while :; do                                                                     
       printf '[worker-%s] turned off by the cloud-agent dial -- claiming nothing until the dial is raised.\n' "$INSTANCE_ID" >&2
     fi
     DIAL_OFF_TICKS=$((DIAL_OFF_TICKS + 1))
+    release_drafting_leftovers_while_off "lane turned off by the cloud-agent dial"
     write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "dial" "$STARTED_AT"
     if "$ONCE"; then exit 0; fi
     sleep "${AGENT_MANAGER_SWITCHED_OFF_PAUSE_S:-${ORC_TICK_SECS:-30}}"
