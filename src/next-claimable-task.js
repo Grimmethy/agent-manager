@@ -219,7 +219,18 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // unreadable directory, like the readdir it replaces; with nothing listed nothing below could be returned or recorded, so stop here (this early return is an optimisation: the result is [] either way).
   const cache = openQueueCache(pendingDir);
   const names = cache.names();
-  if (names.length === 0) return [];
+  // Review queue (AGENT_MANAGER_LANE_DOES_REVIEW === 'true' only, read per call): <pipelineDir>/queue/review/ items join the candidate set, deduped by name
+  // with pending winning. Nothing touches queue/review/ while the switch is off.
+  const reviewOn = process.env.AGENT_MANAGER_LANE_DOES_REVIEW === 'true';
+  const reviewDir = reviewOn ? path.join(pendingDir, '..', 'review') : null;
+  const reviewCache = reviewOn ? openQueueCache(reviewDir) : null; // an unreadable/missing directory lists as [] (same as pending/)
+  const pendingSet = new Set(names);
+  const reviewNames = reviewOn ? reviewCache.names().filter((n) => !pendingSet.has(n)) : [];
+  if (names.length === 0 && reviewNames.length === 0) return [];
+  const candidates = [
+    ...names.map((name) => ({ name, dir: pendingDir, src: cache })),
+    ...reviewNames.map((name) => ({ name, dir: reviewDir, src: reviewCache })),
+  ];
 
   // Side-effect requires: task-sources.js's registerTaskSource() calls populate
   // task-source-registry.js's registry as a load-time side effect -- must be required
@@ -277,8 +288,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const nodeId = opts.nodeId !== undefined ? opts.nodeId : process.env.AGENT_MANAGER_NODE_ID;
   const pinned = [];
   const rankable = [];
-  for (const name of names) {
-    const { task, mtimeMs } = readTaskCached(cache, path.join(pendingDir, name));
+  for (const { name, dir, src } of candidates) {
+    const { task, mtimeMs } = readTaskCached(src, path.join(dir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
@@ -431,6 +442,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     if (preferredLaneIsIdle({ instanceId, instancesDir, lanes, now })) rankable.shift();
   }
   cache.save();
+  if (reviewCache) reviewCache.save();
   const ordered = [...pinned, ...rankable];
   // opts.withPremium: rows { name, premium } instead of names, so a caller that wants only the premium tasks (a premium-only borrowed tick) needs no second read of every file.
   return opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name);
