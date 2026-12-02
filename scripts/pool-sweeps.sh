@@ -100,3 +100,4 @@ for s in "${SWEEPS[@]}"; do
 done
 node "${PACKAGE_SRC_DIR}/done-archive.js" --check-due >>"${HOME_LOGS}/pool-done-archive.log" 2>&1 || true
 node "${PACKAGE_SRC_DIR}/reclaim-orphaned-drafts.js" --retired-lanes >>"${HOME_LOGS}/pool-reclaim-orphaned-drafts.log" 2>&1 || true
+node "${PACKAGE_SRC_DIR}/reclaim-orphaned-drafts.js" --borrowed-lanes >>"${HOME_LOGS}/pool-reclaim-orphaned-drafts.log" 2>&1 || true
