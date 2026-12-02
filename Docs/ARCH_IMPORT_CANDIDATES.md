@@ -523,3 +523,17 @@ Add a typed reason to each check entry, in the spirit of the deer-flow "diff una
 
 Benefits:
 A failed acceptance check says why it failed. A timeout or output flood is no longer mistaken for a code defect, and a gate or reviewer that sees `truncated: true` knows it is judging incomplete evidence and can abstain or escalate instead of trusting a cut-off tail. Small-context local models still get a bounded detail string, but with an honest marker instead of silent cutting.
+
+### AC-40 · Deterministic artifact check before the review vote in auto-confirm-review
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Post-hoc deterministic verification of tool output"
+Files: src/auto-confirm-review.js, src/auto-confirm-review.test.js
+
+Problem:
+`src/auto-confirm-review.js` decides whether a held forensics or debrief report is filed or archived using only a small majority vote of model CONFIRM or DENY answers. The forensics prompt asks the model whether the report's RECOMMENDED FOLLOW-UP FIX should become an AC-NNN candidate, and the model reads the report text itself. Nothing mechanical checks that the report contains the sections the downstream step needs, such as a well-formed candidate block. A model can vote CONFIRM on a report whose structure is broken, and the gate has no structured evidence to weigh against that vote. The test file `src/auto-confirm-review.test.js` covers vote counts and stamps, but it has no case for a report whose structure is wrong.
+
+Solution:
+Add a deterministic check that runs on the held artifact before any votes are requested. It re-reads the report, looks for the required sections by pattern, and returns a small structured verdict: `status` (pass or fail), a total count of problems, a per-type summary, and at most 20 locations. The gate then passes that verdict into the vote prompt as evidence. A failing structural check holds the task for a human and does not reach a CONFIRM. The check is pure code with no model call, so it is cheap and runs on every held task. The shape (deterministic check, structured verdict, capped detail) is taken from the finding. The check itself is specific to this pipeline's report formats, not copied from the original.
+
+Benefits:
+A CONFIRM can no longer come from a model vote alone when the artifact is structurally broken. Humans get a short, capped list of concrete problems instead of a vote outcome with no reason. The new tests in `src/auto-confirm-review.test.js` can pin the verdict shape for both the forensics and debrief report types.
