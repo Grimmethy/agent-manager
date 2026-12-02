@@ -36,7 +36,7 @@ function world() {
     'esac', '',
   ].join('\n'), { mode: 0o755 });
   const env = {
-    HOME: '/nonexistent-home', PATH: `${d('bin')}:${process.env.PATH}`, AGENT_MANAGER_LANES_PATH: d('lanes.json'), AGENT_MANAGER_LOCAL_GPU: '3090',
+    HOME: '/nonexistent-home', PATH: `${d('bin')}:${process.env.PATH || '/usr/local/bin:/usr/bin:/bin'}`, AGENT_MANAGER_LANES_PATH: d('lanes.json'), AGENT_MANAGER_LOCAL_GPU: '3090',
     AGENT_MANAGER_SYSTEMD_USER_DIR: d('units'), AGENT_MANAGER_DISABLED_WORKERS_DIR: d('switch'), AGENT_MANAGER_PINNED_LANES_DIR: d('pins'),
     FAKE_LOG: d('systemctl.log'), FAKE_STATE: d('state'), FAKE_FAIL_START: d('fail-start'), FAKE_FAIL_STOP: d('fail-stop'),
   };
@@ -87,11 +87,20 @@ test('claim case 2: a pinned lane never picks an unpinned premium task', () => {
   const ordered = nct.pickClaimableTasks(pendingDir, LANE, { env: w.env });
   assert.ok(Array.isArray(ordered), 'pickClaimableTasks returns an array');
   assert.equal(ordered[0], 'pin-a.json', `pin task wins the claim, got: ${JSON.stringify(ordered)}`);
-  // The premium task is still in the candidate set (it's claimable), but it never sits
-  // ahead of the pinned task: pinned rows always lead the array.
-  const premiumIdx = ordered.indexOf('premium-x.json');
-  const pinIdx = ordered.indexOf('pin-a.json');
-  assert.ok(premiumIdx > pinIdx, `premium must trail the pinned task, order: ${JSON.stringify(ordered)}`);
+  // A pinned lane never picks an unpinned premium task: it is ABSENT from the ordered list, so pin-a.json is the only entry.
+  assert.equal(ordered.includes('premium-x.json'), false, `premium-x.json must be absent for a pinned lane, order: ${JSON.stringify(ordered)}`);
+  assert.deepEqual(ordered, ['pin-a.json']);
+});
+
+test('a pinned lane never borrows another project\'s task: a task from another project is never in the pinned lane\'s claim list', () => {
+  const w = world();
+  w.task('pin-b');
+  pl.pinTaskToLane('pin-b', LANE, { env: w.env, queueDir: w.queueDir });
+  // A task that belongs to ANOTHER project (a premium borrow candidate) sits in this pending/ dir.
+  w.task('borrowed-y', { project: '/other/repo', premiumPriority: true });
+  const ordered = nct.pickClaimableTasks(w.d('queue', 'pending'), LANE, { env: w.env });
+  assert.equal(ordered.includes('borrowed-y.json'), false, `a pinned lane must not take another project's task, order: ${JSON.stringify(ordered)}`);
+  assert.deepEqual(ordered, ['pin-b.json']);
 });
 
 test('claim case 3: a continuation requeue keeps the pin so the lane does not settle early', () => {

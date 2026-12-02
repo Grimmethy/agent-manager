@@ -783,6 +783,9 @@ borrow_critical_from_project() {
 # Premium share (2026-11-29): with premium work at home the tie never ended and other projects' premium tasks were never claimed, so
 # every Nth premium turn of a lane now goes to another project (see src/premium-share.js).
 borrow_premium_from_projects() {
+  # A lane holding a pin claims ONLY its own pinned task: no premium borrow from another project while the pin is active or settling.
+  local pin_file_dir="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}"
+  if [[ -f "${pin_file_dir}/${INSTANCE_ID}.json" ]]; then return 1; fi
   [[ "${AGENT_MANAGER_PREMIUM_REACH:-true}" != "false" ]] || return 1
   local pipes=() env_args=() pipe rc why='home has no premium work'
   if node "${PACKAGE_SRC_DIR}/pool-projects.js" --has-premium "$PIPELINE_DIR" worker "$INSTANCE_ID" 2>>"$LOG_FILE"; then
