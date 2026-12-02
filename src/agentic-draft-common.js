@@ -149,20 +149,25 @@ const RERUN_NOT_A_QUESTION_RE = /\bno (?:open |real |actual )?(?:design )?(?:que
 // blockedReason, and appending the history event.
 function detectPrerequisiteStop(text) {
   if (!text || typeof text !== 'string') return null;
+  // BLOCKER-TYPE is authoritative: a tagged block is never a prerequisite stop.
+  if (BLOCKER_TYPE_RE.test(text)) return null;
 
   const lines = text.split('\n');
   for (const line of lines) {
     const trimmed = line.trim();
+    // Descriptive list items (e.g. '- Renders a search input for needs-clarification...') are not stops.
+    if (!trimmed || trimmed.startsWith('- ')) continue;
 
-    // Check for lines starting with 'STOP' or 'PREREQUISITE' (case-insensitive)
-    if (/^(?:STOP|PREREQUISITE)\b/i.test(trimmed)) {
+    // Strip quoted spans first so mentions inside quotes never count as a stop.
+    const unquoted = trimmed.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
+
+    // A line starting STOP or PREREQUISITE is a stop instruction.
+    if (/^(?:STOP|PREREQUISITE)\b/i.test(unquoted)) {
       return trimmed.slice(0, 600);
     }
 
-    // Check for 'needs-clarification' outside quotes
-    // Remove quoted sections first to avoid false positives
-    const unquoted = trimmed.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
-    if (/needs-clarification\b/i.test(unquoted)) {
+    // A line saying the task must/has to/should go, be sent, or be moved to needs-clarification.
+    if (/\b(?:must|has to|should)\s+(?:go|be sent|be moved)\s+to\s+needs-clarification\b/i.test(unquoted)) {
       return trimmed.slice(0, 600);
     }
   }
@@ -754,11 +759,12 @@ function resolveNeedsHuman(ctx) {
   // we just weren't listening. reject-retry-check.js bounds retries by MAX_LOCAL_REJECT_RETRIES;
   // a prerequisite stop bypasses that entirely because retrying would just reproduce
   // the same stop (the prerequisite hasn't been satisfied).
-  const prereqStop = detectPrerequisiteStop(summary);
+  // BLOCKER_TYPE_RE is checked before the prerequisite check (it is authoritative).
+  const prereqStop = BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary);
   if (prereqStop) {
     task.blockedStage = 'needs-clarification';
     task.blockedReason = prereqStop;
-    appendHistoryEvent(task, 'prerequisite-stop', { reason: prereqStop });
+    appendHistoryEvent(task, 'prerequisite-stop', prereqStop);
     return {
       succeeded: true,
       blocked: true,
