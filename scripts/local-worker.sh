@@ -1032,6 +1032,15 @@ while :; do                                                                     
       # (Lane/tier filtering no longer exists: src/next-claimable-task.js returns every task this
       # instance may claim, in priority order; only the pinnedWorker operator override narrows it.)
 
+      if "$claim_succeeded"; then
+        # Loop detector (HUB1120 4/4): skip an item whose record is unchanged since its last recorded result. Exit 3 = skip; any other exit (0 = proceed, 2 = usage/read error) proceeds as normal.
+        ld_rc=0
+        node "${PACKAGE_SRC_DIR}/loop-detector.js" "$task_id" "draft" 2>>"$LOG_FILE" || ld_rc=$?
+        if [[ "$ld_rc" -eq 3 ]]; then
+          printf '[worker-%s] loop-detector: %s unchanged since its last result -- skipping claim\n' "$INSTANCE_ID" "$task_id" >&2
+          claim_succeeded=false
+        fi
+      fi
       if "$claim_succeeded"; then                                               # actual claim action: rename pending/$name -> drafting/${INSTANCE_ID}/$name (use mv because we don't want to COPY — mv is atomic on same filesystem which prevents race where another loop picks up the same draft after we 'claimed' it). Bash's `mv` works for this; equivalent of PowerShell's `Move-Item -Force` which would do identical work under its file-system abstraction but bash doesn't need `-Force`.
         mkdir -p "${QUEUE_DIR}/drafting/${INSTANCE_ID}" >/dev/null 2>&1 # ensure destination exists before moving into it — bash's mv doesn't auto-create parent dirs; if we didn't mkdir we'd get 'No such file or directory' error on first claim attempt which would look like daemon failed but actually just meant the folder wasn't created yet (same issue PowerShell hits too and they handle with pre-creation pattern via -Force flag on New-Item).
 
