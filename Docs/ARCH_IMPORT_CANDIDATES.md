@@ -537,3 +537,21 @@ Add a deterministic check that runs on the held artifact before any votes are re
 
 Benefits:
 A CONFIRM can no longer come from a model vote alone when the artifact is structurally broken. Humans get a short, capped list of concrete problems instead of a vote outcome with no reason. The new tests in `src/auto-confirm-review.test.js` can pin the verdict shape for both the forensics and debrief report types.
+
+### AC-41 · Add oriented sanity gates to the staleness CONFIRM/DENY vote
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Pair one choice question with oriented yes/no gate questions in a single request"
+Files: src/adhoc-staleness-flag.js
+
+Problem:
+`src/adhoc-staleness-flag.js` handles medium-confidence staleness candidates with a local CONFIRM/DENY majority vote. The vote is controlled by `VOTES`, `MIN_AGREEING`, and `VOTE_ENABLED`, and it is off by default. A vote is a single bit per voter, so a shaky candidate can still reach a 2-of-3 CONFIRM. Nothing in the flag path asks a voter a second question that could expose a weak case, such as whether the cited evidence actually refers to the same task. A 2-of-3 CONFIRM on a weak candidate therefore stamps a flag with the same weight as a strong one.
+
+Solution:
+Keep the existing CONFIRM/DENY question as the one choice-style question. Add a few yes/no sanity questions in the same voter request, each phrased so that "yes" points the same way, with inverted questions flipped before averaging. Skip any question a voter does not answer instead of counting it as zero.
+
+Use the per-candidate CONFIRM count as the confidence source. For each candidate, count the CONFIRM votes actually cast out of `VOTES`, and treat the candidate as confident only if that count meets `MIN_AGREEING`. `MIN_AGREEING` is a fixed threshold, so comparing it to a constant would not separate candidates. The per-candidate count is what varies. Confirm the exact semantics of `MIN_AGREEING` in the code before implementing.
+
+If the candidate fails the confidence check, or if the mean of the sanity answers falls below a threshold, downgrade a CONFIRM to inconclusive and leave the medium flag for the human. Local voters do not return probabilities, so no model score is used. Treat the sanity threshold as a new tunable that must be set by measurement, since the original finding gives no evidence for its value. Gate the whole change behind an environment flag, like the existing vote switch, so the default behavior does not change.
+
+Benefits:
+Shaky medium-confidence flags are less likely to be stamped on a weak 2-of-3 vote. Each vote carries more information without adding model calls, because the sanity questions share the existing request. Skipping missing answers keeps a partly answered voter from distorting the result. The change is contained in one module and does not touch the queue state machine.
