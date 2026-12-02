@@ -35,6 +35,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const path = require('path');
 const { getConfig } = require('./config.js');
 const { appendHistoryEvent } = require('./task-history.js');
+const { WORKER_ZOMBIE_THRESHOLD_SECONDS } = require('./heartbeat-thresholds.js');
 
 function destinationDirFor(_domain) {
   return 'pending';
@@ -133,7 +134,58 @@ function reclaimRetiredLaneDrafts({ pipelineDir, laneIds, alive = pidAlive }) {
   return out;
 }
 
+// Reclaims one orphaned draft from a BORROWED tick: a file sitting in drafting/<instanceId>/
+// that the lane is not currently working on, that no local-draft process holds, and whose last
+// history event is older than the zombie threshold. Only ever acts when called (no timer).
+function fileHeldByProcess(filePath) {
+  let pids = [];
+  try { pids = fs.readdirSync('/proc').filter((p) => /^\d+$/.test(p)); } catch { return false; }
+  for (const pid of pids) {
+    try {
+      const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+      if (args.includes(filePath)) return true;
+    } catch { /* process exited or unreadable */ }
+  }
+  return false;
+}
+
+function reclaimBorrowedTickOrphan({ pipelineDir, instanceId, taskId }) {
+  const srcPath = path.join(pipelineDir, 'queue', 'drafting', instanceId, `${taskId}.json`);
+  if (!fs.existsSync(srcPath)) return { reclaimed: 0 };
+
+  let hb = null;
+  try { hb = JSON.parse(fs.readFileSync(path.join(sharedInstancesDir(pipelineDir), `${instanceId}.json`), 'utf8')); } catch { /* no heartbeat */ }
+  if (hb && hb.currentTaskId === taskId) return { reclaimed: 0 };
+  if (fileHeldByProcess(srcPath)) return { reclaimed: 0 };
+
+  let task;
+  try { task = JSON.parse(fs.readFileSync(srcPath, 'utf8')); } catch { return { reclaimed: 0 }; }
+  const hist = Array.isArray(task.history) ? task.history : [];
+  const lastAt = hist.length ? Date.parse(hist[hist.length - 1].at) : NaN;
+  if (!Number.isFinite(lastAt) || Date.now() - lastAt < WORKER_ZOMBIE_THRESHOLD_SECONDS * 1000) return { reclaimed: 0 };
+
+  const destDir = path.join(pipelineDir, 'queue', 'pending');
+  fs.mkdirSync(destDir, { recursive: true });
+  const destPath = path.join(destDir, `${taskId}.json`);
+  if (fs.existsSync(destPath)) return { reclaimed: 0 };
+
+  appendHistoryEvent(task, 'reclaimed', `reclaimed: borrowed-tick orphan of ${instanceId}`);
+  fs.writeFileSync(srcPath, JSON.stringify(task, null, 2));
+  fs.renameSync(srcPath, destPath);
+  return { reclaimed: 1 };
+}
+
 function main() {
+  if (process.argv[2] === '--borrowed') {
+    const [, , , instanceId, taskId] = process.argv;
+    const pipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
+    if (!instanceId || !taskId || !pipelineDir) {
+      console.error('Usage: AGENT_MANAGER_PIPELINE_DIR=<dir> node reclaim-orphaned-drafts.js --borrowed <instanceId> <taskId>');
+      process.exit(1);
+    }
+    process.stdout.write(`${JSON.stringify(reclaimBorrowedTickOrphan({ pipelineDir, instanceId, taskId }))}\n`);
+    return;
+  }
   const instanceId = process.argv[2];
   if (!instanceId) {
     console.error('Usage: node reclaim-orphaned-drafts.js <instanceId> | --retired-lanes');
@@ -149,7 +201,7 @@ function main() {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-module.exports = { reclaimOrphanedDrafts, reclaimRetiredLaneDrafts, destinationDirFor };
+module.exports = { reclaimOrphanedDrafts, reclaimRetiredLaneDrafts, reclaimBorrowedTickOrphan, destinationDirFor };
 
 if (require.main === module) {
   main();
