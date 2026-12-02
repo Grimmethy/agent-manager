@@ -111,7 +111,7 @@ function clearCritical(pipelineDir) {
 // Is this task covered by the slot? `ctx` = { pipelineDir (the queue the task sits in), cache (hub id -> slug) } for the feature lookup.
 function isCritical(task, state, ctx = {}) {
   if (!state || !task || typeof task !== 'object') return false;
-  if (state.type === 'task') return task.id === state.id || hubIdForTask(task) === state.id;
+  if (state.type === 'task') return task.id === state.id || hubIdForTask(task) === state.id || task.hubPieceOf === state.id;
   const slug = ctx.pipelineDir ? resolveFeatureSlug(ctx.pipelineDir, task, ctx.cache) : (typeof task.featureSlug === 'string' ? task.featureSlug.trim() : null);
   return !!slug && slug === state.id;
 }
