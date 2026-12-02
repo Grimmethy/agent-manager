@@ -143,7 +143,54 @@ def _bump_stat(key):
     queue_filter_stats[key] = queue_filter_stats.get(key, 0) + 1
 
 
+_STUCK_STATES = ('blocked', 'needs-clarification')
+
+
+def _waiting_counts(full):
+    '''Map each task id to how many distinct tasks transitively depend on it.
+
+    Built from dependsOn across the FULL store. Computed when a request arrives
+    (queue_response); no timer, poll or watcher. A visited set makes cycles terminate.
+    '''
+    reverse = {}
+    for p in full:
+        if not isinstance(p, dict):
+            continue
+        for dep in p.get('dependsOn') or []:
+            reverse.setdefault(dep, set()).add(p.get('id'))
+    counts = {}
+    for p in full:
+        if not isinstance(p, dict):
+            continue
+        tid = p.get('id')
+        seen = {tid}
+        stack = [tid]
+        while stack:
+            for dependent in reverse.get(stack.pop(), ()):
+                if dependent not in seen:
+                    seen.add(dependent)
+                    stack.append(dependent)
+        counts[tid] = len(seen) - 1
+    return counts
+
+
+def _sort_stuck_rows(rows, counts):
+    '''Attach waitingCount to blocked/needs-clarification rows and order them by it.
+
+    Highest count first, id ascending as the tie-break. Stuck rows take the slots
+    they already held; every other row keeps its keys and position.
+    '''
+    slots = [i for i, r in enumerate(rows) if r.get('state') in _STUCK_STATES]
+    for i in slots:
+        rows[i]['waitingCount'] = counts.get(rows[i]['id'], 0)
+    ordered = sorted((rows[i] for i in slots), key=lambda r: (-r['waitingCount'], str(r['id'])))
+    for i, row in zip(slots, ordered):
+        rows[i] = row
+    return rows
+
+
 # Rows for GET /api/queue: [{id, title, state, project, dependsOn}].
+# Stuck rows (blocked, needs-clarification) also carry waitingCount, sorted descending.
 # Dependencies resolve against the FULL store (all registered projects plus the active
 # queue), built BEFORE the project filter, so a cross-project dependency still resolves.
 def queue_response(project_param):
@@ -169,4 +216,4 @@ def queue_response(project_param):
             'project': piece.get('project'),
             'dependsOn': deps,
         })
-    return rows
+    return _sort_stuck_rows(rows, _waiting_counts(full))
