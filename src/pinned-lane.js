@@ -25,6 +25,7 @@ const { setDisabled, isSwitchedOff } = require('./worker-switch.js');
 const { laneById } = require('./lanes.js');
 const gw = require('./gateway-control.js');
 const { readProjects } = require('./pool-projects.js');
+const { isDependencySatisfied } = require('./task-sources.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -89,10 +90,23 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   if (!isSwitchedOff(laneId, env)) throw new Error(`${laneId} is already on; a pin is only for a lane that is off (use assign-task for a lane that is running)`);
   if (readPin(laneId, env)) throw new Error(`${laneId} already has a pinned task (${readPin(laneId, env).taskId}); one task per lane`);
 
-  const taskPath = path.join(queueDir, 'pending', `${taskId}.json`);
-  const task = readJson(taskPath);
+  const pendingPath = path.join(queueDir, 'pending', `${taskId}.json`);
+  const adhocPath = path.join(queueDir, 'adhoc', `${taskId}.json`);
+  let task = readJson(pendingPath);
+  let fromAdhoc = false;
+  if (!task) {
+    task = readJson(adhocPath);
+    fromAdhoc = !!task;
+  }
   if (!task) throw new Error(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
   if (task.pinnedWorker && task.pinnedWorker !== laneId) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
+  if (fromAdhoc) {
+    // An adhoc task moves to pending only when every dependsOn predecessor is merged; otherwise it stays in adhoc and nothing is written.
+    const deps = Array.isArray(task.dependsOn) ? task.dependsOn : [];
+    const depsBase = pipelineDir || path.dirname(queueDir);
+    const unmet = deps.find((dep) => !isDependencySatisfied(depsBase, dep));
+    if (unmet !== undefined) throw new Error(`'${taskId}' is in queue/adhoc/ and dependsOn ${unmet} is not merged yet; the pin is refused and the task stays in adhoc`);
+  }
 
   const unit = g.gatewayUnitFor(lane, env);
   if (!unit) throw new Error(`no cloud-providers gateway unit serves ${laneId} (port of ${lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL)})`);
@@ -111,7 +125,11 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   task.pinnedWorker = laneId;
   task.history = Array.isArray(task.history) ? task.history : [];
   task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only` });
-  try { writeJsonAtomic(taskPath, task); } catch (e) {
+  try {
+    // An adhoc task is moved: the stamped record is written to queue/pending/ and only then is the adhoc file removed.
+    writeJsonAtomic(pendingPath, task);
+    if (fromAdhoc) fs.unlinkSync(adhocPath);
+  } catch (e) {
     settlePin(pin, { env, gateway: g, force: true });
     throw new Error(`could not stamp the task: ${e.message}; the lane stays off`);
   }
