@@ -328,7 +328,7 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
     # Cross-branch pass (needs the whole list): open rivals from different hubs that cannot both merge.
     import branch_redundancy, branch_reverify
     try:
-        alternatives = branch_redundancy.find_alternatives(branches, repo_root, (branches[0].get("mainBranch") if branches else None) or "master", run_git)
+        alternatives = branch_redundancy.find_alternatives(branches, repo_root, (branches[0].get("mainBranch") if branches else None) or "master", run_git, verdicts=verdicts)
     except Exception as exc:  # noqa: BLE001 -- best-effort; a failure here must never break the branch list
         logger.warning("Alternative-branch check failed (non-fatal): %s", exc)
         alternatives = {}
