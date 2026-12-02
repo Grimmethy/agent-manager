@@ -659,6 +659,40 @@ end_of_tick_pause() {
   fi
 }
 
+# Pinned-project draft (FF-1/1b, HUB1122): a lane pinned to a task whose pipeline is a DIFFERENT registered project drafts that task in that project's own
+# pipeline, through one bounded --once run (src/pinned-project-draft.js draftArgv). Every skip leaves one $LOG_FILE line naming its reason: no-pin, same-project,
+# empty-argv, env-empty, error. The hook never continues, exits or sleeps: it returns and the tick falls through to the lane's own seed and claim.
+pinned_project_draft() {
+  local pin_dir="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}"
+  if [[ ! -f "${pin_dir}/${INSTANCE_ID}.json" ]]; then printf 'pinned-draft %s: no-pin\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 0; fi
+  local out=() reason a=() rc=0
+  mapfile -t out < <(node -e '
+    const path = require("path");
+    const root = process.argv[1];
+    const { readPin } = require(path.join(root, "src/pinned-lane.js"));
+    const { draftArgv } = require(path.join(root, "src/pinned-project-draft.js"));
+    const [lane, pipe, inst] = process.argv.slice(2);
+    const pin = readPin(lane);
+    if (!pin || !pin.pipelineDir) console.log("no-pin");
+    else if (path.resolve(pin.pipelineDir) === path.resolve(pipe)) console.log("same-project");
+    else {
+      let argv = null;
+      try { argv = draftArgv(pin, lane, pipe, inst); } catch (e) { console.log("error"); console.error(e.message); argv = undefined; }
+      if (argv === undefined) { /* error already printed */ }
+      else if (!argv) console.log("empty-argv");
+      else { console.log("argv"); for (const t of argv) console.log(t); }
+    }
+  ' "${SCRIPT_DIR}/.." "$INSTANCE_ID" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  reason="${out[0]:-error}"
+  if [[ "$reason" != argv ]]; then printf 'pinned-draft %s: %s\n' "$INSTANCE_ID" "$reason" >>"$LOG_FILE"; return 0; fi
+  a=("${out[@]:1}")                                   # env <tokens> bash scripts/local-worker.sh <lane> --once
+  if (( ${#a[@]} < 2 )) || [[ "${a[1]}" == bash ]]; then printf 'pinned-draft %s: env-empty\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 0; fi
+  printf '[worker-%s] pinned task: drafting it in its own project\n' "$INSTANCE_ID"
+  (cd "${SCRIPT_DIR}/.." && "${a[@]}") >>"$LOG_FILE" 2>&1 || rc=$?
+  if (( rc != 0 )); then printf 'pinned-draft %s: drafted run exited %s (treated as done)\n' "$INSTANCE_ID" "$rc" >>"$LOG_FILE"; fi
+  return 0
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home tick: when the home project has no premium work for this lane
 # and another registered project (pooled or not) does, run ONE premium-only --once tick there (least-recently-premium-borrowed first) and
@@ -830,6 +864,7 @@ while :; do                                                                     
 
   # Premium reach: another project's premium task goes before this lane's home REGULAR work (home premium still wins -- see the function).
   if ! "$ONCE" && borrow_premium_from_projects; then end_of_tick_pause; continue; fi
+  if ! "$ONCE"; then pinned_project_draft; fi   # a pinned task in another registered project is drafted there; falls through to this lane's own seed and claim
 
   # Seed pending/ with a new task if the queue has room to generate one -- local-worker.ps1
   # calls this every tick (task-sources.js's own CLI header: "Safe to call on every worker
