@@ -14,6 +14,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
+
+// Every scratch dir withFixtureRepo() creates is recorded here so one file-level hook
+// removes them all after the run (test hygiene: no leftover local-draft-lock-test-* dirs).
+const leakedDirs = new Set();
+test.after(() => {
+  for (const dir of leakedDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  leakedDirs.clear();
+});
 const path = require('path');
 const { EventEmitter } = require('events');
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
@@ -144,6 +154,7 @@ function registerHygieneStubs() {
 
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-lock-test-'));
+  leakedDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   process.env.LOCAL_MODEL = 'test-local-model';
