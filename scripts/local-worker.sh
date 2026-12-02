@@ -783,6 +783,26 @@ while :; do                                                                     
   # A lane switched on for one pinned task turns itself off as soon as that task has left it (cloud_settle_pin, src/pinned-lane-cli.js settle).
   cloud_settle_pin "$INSTANCE_ID"
 
+  # In-tick pin-gone check: re-read the pin record after settle. If the pin file was deleted
+  # (settle finished) or the lane switch is now off, end this tick before review, generation,
+  # leftover resume, and the pending claim -- the lane is no longer pinned, so there is nothing
+  # for it to do this tick. One-shot node call, no loop or timer.
+  if [[ "$INSTANCE_ID" =~ ^worker-cloud[0-9]*$ ]]; then
+    _pin_check="$(node -e '
+      const { pinnedLaneState } = require("'"${PACKAGE_SRC_DIR}"'/pinned-lane.js");
+      const { isSwitchedOff } = require("'"${PACKAGE_SRC_DIR}"'/worker-switch.js");
+      const lane = process.argv[1];
+      const pin = pinnedLaneState(lane);
+      if (!pin || isSwitchedOff(lane)) { console.log("gone"); } else { console.log("active"); }
+    ' "$INSTANCE_ID" 2>/dev/null || echo "error")"
+    if [[ "$_pin_check" == "gone" ]]; then
+      printf '[worker-%s] pin settled (lane off or record gone) -- ending tick\n' "$INSTANCE_ID" >&2
+      if "$ONCE"; then exit 0; fi
+      end_of_tick_pause
+      continue
+    fi
+  fi
+
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
   if ! "$PREMIUM_ONLY" && cloud_take_review "$INSTANCE_ID"; then
