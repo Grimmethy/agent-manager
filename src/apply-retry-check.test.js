@@ -423,7 +423,7 @@ test('approved record blocked on a network error returns to approved/ with its d
   const { root, blockedDir, pendingDir } = setupDirs();
   const approvedDir = path.join(root, 'queue', 'approved');
   writeBlockedTask(blockedDir, 'net-1', {
-    blockedReason: 'git fetch failed: Could not resolve host: github.com',
+    blockedReason: 'git fetch failed: connection reset by peer',
     localVerdict: 'approved', localVotes: APPROVED_VOTES, rawDiff: 'DIFF-A', applyRetryCount: 0,
   });
   const summary = applyRetryCheck({ blockedDir, pendingDir, approvedDir, recordModelOutcome: () => {} });
@@ -434,6 +434,8 @@ test('approved record blocked on a network error returns to approved/ with its d
   assert.equal(out.rawDiff, 'DIFF-A');
   assert.deepEqual(out.localVotes, APPROVED_VOTES);
   assert.equal(out.applyRetryCount, 0, 'redraft budget untouched');
+  assert.equal(out.localVerdict, 'approved');
+  assert.equal(out.blockedStage, 'apply');
   assert.ok(out.history.some((h) => /^apply retried after /.test(h.detail || '')));
 });
 

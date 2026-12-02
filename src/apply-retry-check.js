@@ -371,7 +371,6 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
           const reason = String(task.blockedReason || '').slice(0, 200);
           task.applyNetworkReleases = (Number(task.applyNetworkReleases) || 0) + 1;
           delete task.blockedReason;
-          delete task.blockedStage;
           task.status = 'approved';
           appendHistoryEvent(task, 'approved', `apply retried after ${reason}`);
           fs.mkdirSync(approvedDirResolved, { recursive: true });
