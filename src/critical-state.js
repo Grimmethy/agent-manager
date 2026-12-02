@@ -30,11 +30,51 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,299}$/;
 
 const statePath = (pipelineDir) => path.join(sharedInstancesDir(pipelineDir || process.cwd()), FILE_NAME);
 
-// -> the slot { type, id, setAt, setBy }, or null when nothing is critical (no file, an unreadable file, or a file that is not a valid slot).
+// The registered project root whose queue holds <id>.json (pending, review or adhoc), or null. Run once per slot: at set time, or at read for an old slot
+// with no `project` key. Lazy require: pool-projects.js loads its own helpers, so a top-level require here is a cycle risk.
+// Hub pieces: a task whose `hubPieceOf` field names the critical id also counts (the critical task was split, the pieces live in the same project).
+function lookupProject(id) {
+  let projects = [];
+  try { projects = require('./pool-projects.js').registeredProjects(); } catch { return null; }
+  for (const p of projects) {
+    for (const sub of ['pending', 'review', 'adhoc']) {
+      const queueDir = path.join(p.pipelineDir, 'queue', sub);
+      try {
+        const files = fs.readdirSync(queueDir);
+        for (const f of files) {
+          if (!f.endsWith('.json')) continue;
+          const task = JSON.parse(fs.readFileSync(path.join(queueDir, f), 'utf8'));
+          if (task && typeof task === 'object') {
+            if (task.id === id) return p.repoRoot;
+            if (task.hubPieceOf === id) return p.repoRoot;
+          }
+        }
+      } catch { /* skip this dir */ }
+    }
+  }
+  return null;
+}
+
+function writeSlot(state, pipelineDir) {
+  const file = statePath(pipelineDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`);
+  fs.renameSync(tmp, file);
+}
+
+// -> the slot { type, id, setAt, setBy, project }, or null when nothing is critical (no file, an unreadable file, or a file that is not a valid slot).
 function readCritical(pipelineDir) {
   try {
     const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
-    if (s && TYPES.includes(s.type) && typeof s.id === 'string' && ID_RE.test(s.id)) return { type: s.type, id: s.id, setAt: s.setAt || null, setBy: s.setBy || null };
+    if (s && TYPES.includes(s.type) && typeof s.id === 'string' && ID_RE.test(s.id)) {
+      let project = s.project;
+      if (project === undefined) {   // an old slot with no project key: one lookup, written back so later ticks do not scan again (null is a resolved answer)
+        project = lookupProject(s.id);
+        try { writeSlot({ ...s, project }, pipelineDir); } catch { /* keep the answer for this read */ }
+      }
+      return { type: s.type, id: s.id, setAt: s.setAt || null, setBy: s.setBy || null, project: project || null };
+    }
   } catch { /* nothing critical */ }
   return null;
 }
@@ -52,7 +92,7 @@ function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
   const current = readCritical(pipelineDir);
   if (current && current.type === type && current.id === clean) return { ok: true, state: current, unchanged: true };
   if (current) return { ok: false, refused: true, current, error: `refused: ${describe(current)} is critical. Only one task or feature can be critical at a time; clear it first.` };
-  const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null };
+  const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null, project: type === 'task' ? lookupProject(clean) : null };
   const file = statePath(pipelineDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
