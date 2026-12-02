@@ -671,3 +671,38 @@ Put the state behind a small interface with `load`, `save`, and a status-filtere
 
 Benefits:
 The recheck logic becomes testable without a filesystem, and the test file no longer needs its own temp-directory setup for every case. Each automated correction in a record's history carries a machine-readable actor, so an audit can filter for it directly. The change is narrow: one module and its test file.
+
+### AC-49 · Per-lane turn counter loses updates under concurrent workers
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Re-read shared state before read-modify-write"
+Files: src/premium-share.js
+
+Problem:
+`takeTurn` in `src/premium-share.js` reads the whole premium-share state file, computes the next count for one lane, then writes the entire object back. The write uses `{ ...state, turns: { ...turns, [key]: result.count } }`, where `state` and `turns` were read at the start of the call. If two workers run `takeTurn` at the same moment, for the same lane or for different lanes, each write overwrites the other's counter with a stale value. The `${file}.${process.pid}.tmp` naming avoids temp-file collisions, but `renameSync` is still last-writer-wins. A lane's count can then reset or skip, so the every-Nth share cadence drifts. Because the state is advisory, the effect is unfair scheduling rather than data corruption, but it is silent.
+
+Solution:
+Serialise the read-compute-write sequence in `takeTurn` with a lock file, and make the lock safe to recover from.
+
+1. **Acquire.** Create `${file}.lock` with `fs.openSync(lockPath, 'wx')`. Write a small JSON body into it: `{ pid, token, createdAt }`, where `token` is a random string such as `crypto.randomUUID()`. If the open succeeds, the caller owns the lock.
+
+2. **Retry synchronously.** `takeTurn` is synchronous and is also invoked from the `--turn` CLI path, so the retry must block without becoming async. Use `Atomics.wait` on a scratch buffer, which Node permits on the main thread:
+   ```js
+   const sleepMs = (ms) =>
+     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+   ```
+   Retry the `'wx'` open every 10 ms until a fixed deadline of about 250 ms. The deadline must stay well above the length of the critical section, which is a single small JSON read and write.
+
+3. **Recover stale locks.** On `EEXIST`, read the lock file and treat it as stale if either:
+   - the owning pid is dead, checked with `process.kill(pid, 0)` throwing `ESRCH`, or
+   - `createdAt` is older than a threshold such as 5 seconds, which is far longer than any healthy critical section.
+
+   If the lock is stale, remove it and retry the open. Before unlinking, re-read the lock and confirm it still has the same `token`. This narrows the race where two workers both judge the same lock stale. A small residual window remains, which is acceptable for advisory state. Document it in a comment.
+
+4. **Fail safe.** If the lock cannot be acquired before the deadline, return the existing "keep turn at home" result. Do not throw. This preserves the module's never-throws contract and makes lock contention degrade to the current behaviour rather than to an error.
+
+5. **Release.** Run the read-compute-write sequence inside `try { ... } finally { release }`. Release unlinks the lock only if the file's `token` still matches the one this process wrote, so a worker never removes another worker's lock.
+
+Keep the existing `decide` function pure so the locking stays confined to `takeTurn`. Do not copy the original finding's re-read approach verbatim. Re-reading only narrows the window between read and write and does not close it.
+
+Benefits:
+Each lane's counter is updated from current state under mutual exclusion, so concurrent workers stop overwriting each other's counts and the every-Nth cadence stays predictable across lanes. A crashed worker cannot leave a permanent lock, so the starvation case the header describes (a lane going days without a turn) cannot be caused by this change. Contention or stale-lock failures fall back to the existing home-only behaviour instead of throwing. The change stays within `takeTurn` and its helpers and keeps the synchronous signature.
