@@ -272,27 +272,97 @@ def api_task_archive(state, task_id):
     job.md) is exactly this action for a held task the user decides isn't worth chasing
     down an anchor for. 'awaiting-confirm' included the same day, same reasoning -- DENYING
     a delete-containing batch (the awaiting-confirm gate's own opposite of /confirm below)
-    is exactly this action too: give up on it rather than let it apply."""
-    from app import _archive_task_file, _stamp_manual_archive
-    if state not in ("blocked", "done", "needs-clarification", "awaiting-confirm", "adhoc", "pending"):
-        abort(400, description="only a blocked, done, needs-clarification, awaiting-confirm, adhoc or pending task can be archived")
+    is exactly this action too: give up on it rather than let it apply.
+    
+    Queue-owner resolution (HUB1128): resolve the task's actual folder via _find_task_record_anywhere
+    rather than trusting the request path, so a task moved between folders between request formation
+    and execution is archived from its real location. Refuse with 409 if the task is already in
+    queue/done/ or queue/_archived_/*. For queue/review/ and queue/drafting/, refuse with 409 only
+    if an instance in instances/*.json has a live (non-stale) currentTaskId claim on this task --
+    a stale claim (older than WORKING_STALE_SECONDS / OTHER_STALE_SECONDS) is treated as dead and
+    does not block the archive."""
+    from app import (
+        _archive_task_file, _find_task_record_anywhere, _stamp_manual_archive,
+        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, instances_dir, parse_hb_timestamp,
+        read_json_safe,
+    )
     body = request.get_json(silent=True) or {}
-    qdir, _scope = _qdir_for_request(body, queue_only=True)   # ?project=<repoRoot> archives in that registered project's queue (2026-11-02, cross-project workers; a non-git project too, 2026-11-13)
+    qdir, _scope = _qdir_for_request(body, queue_only=True)
     if not qdir:
         abort(404)
-    src = qdir / state / f"{task_id}.json"
+    
+    # Resolve the task's ACTUAL folder, not the one the request path claims.
+    data, resolved_state = _find_task_record_anywhere(qdir, task_id)
+    if not data:
+        abort(404)
+    
+    # Refuse terminal folders: done/ and _archived_/* are not movable.
+    if resolved_state in ("done", "archived", "superseded"):
+        if resolved_state == "archived":
+            archived_file = qdir / "done" / "_archived_no_action" / f"{task_id}.json"
+            if archived_file.is_file():
+                folder = "queue/done/_archived_no_action"
+            else:
+                folder = "queue/done/_archived/<YYYY-MM>/"
+        elif resolved_state == "superseded":
+            folder = "queue/done/_superseded"
+        else:
+            folder = "queue/done"
+        return jsonify({"error": f"'{task_id}' is already in {folder}", "folder": folder, "holdingLane": None}), 409
+    
+    # Resolve the source path based on the actual folder.
+    src = None
+    if resolved_state == "review":
+        src = qdir / "review" / f"{task_id}.json"
+    elif resolved_state == "drafting":
+        drafting = qdir / "drafting"
+        if drafting.is_dir():
+            for lane in drafting.iterdir():
+                candidate = lane / f"{task_id}.json"
+                if lane.is_dir() and candidate.is_file():
+                    src = candidate
+                    break
+    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending"):
+        src = qdir / resolved_state / f"{task_id}.json"
+    
+    if not src:
+        abort(404)
+    
+    # For review/ and drafting/: check for live instance claims.
+    if resolved_state in ("review", "drafting"):
+        inst_dir = instances_dir()
+        if inst_dir and inst_dir.is_dir():
+            now = datetime.now(timezone.utc)
+            for f in inst_dir.glob("*.json"):
+                inst = read_json_safe(f)
+                if not inst or not isinstance(inst, dict):
+                    continue
+                if inst.get("currentTaskId") != task_id:
+                    continue
+                last_hb = parse_hb_timestamp(inst.get("lastHeartbeat"))
+                if not last_hb:
+                    continue
+                age = (now - last_hb).total_seconds()
+                threshold = WORKING_STALE_SECONDS if inst.get("status") == "working" else OTHER_STALE_SECONDS
+                if age <= threshold:
+                    # Live claim: refuse.
+                    holding_lane = inst.get("instanceId")
+                    folder = f"queue/{resolved_state}"
+                    return jsonify({"error": f"'{task_id}' is currently held by '{holding_lane}' in {folder}", "folder": folder, "holdingLane": holding_lane}), 409
+    
     if not src.is_file():
         abort(404)
+    
     dest = qdir / "done" / "_archived_no_action" / src.name
     if dest.exists():
-        abort(409, description=f"an archived copy of '{src.stem}' already exists")
+        return jsonify({"error": f"an archived copy of '{src.stem}' already exists", "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
     # Record what this archive MEANS before moving it (see _stamp_manual_archive): without a disposition the task is
     # "unclassified" forever and silently blocks anything that dependsOn it.
-    stamped = _stamp_manual_archive(src, state, body.get("reason"))
+    stamped = _stamp_manual_archive(src, resolved_state, body.get("reason"))
     try:
         _archive_task_file(qdir, src)
     except FileExistsError as e:
-        abort(409, description=str(e))
+        return jsonify({"error": str(e), "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
     return jsonify({"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None})
 
 

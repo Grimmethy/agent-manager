@@ -518,8 +518,41 @@ function poolEnvArgs(project, homeInstancesDir) {
   return [...unset.flatMap((k) => ['-u', k]), ...Object.entries(set).map(([k, v]) => `${k}=${v}`)];
 }
 
+// borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue/pending/*.json, oldest-first (file mtime,
+// then id). `project` is a repo root. opts.onlyCritical keeps only the task that isCritical() covers for opts.criticalTaskId (the task itself, or a
+// piece of its hub). opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
+function borrowFromProject(project, opts = {}) {
+  try {
+    const want = real(String(project || ''));
+    const entry = registeredProjects({ projectsPath: opts.projectsPath, active: opts.active }).find((p) => real(p.repoRoot) === want);
+    if (!entry) return [];
+    const dir = path.join(entry.pipelineDir, 'queue', 'pending');
+    let names;
+    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { return []; }
+    const rows = [];
+    for (const name of names) {
+      const file = path.join(dir, name);
+      let rec;
+      try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+      if (!rec || typeof rec !== 'object') continue;
+      let mtime = 0;
+      try { mtime = fs.statSync(file).mtimeMs; } catch { /* keep 0 */ }
+      rows.push({ id: String(rec.id || name.replace(/\.json$/, '')), rec, file, mtime });
+    }
+    rows.sort((a, b) => a.mtime - b.mtime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    let picked = rows;
+    if (opts.onlyCritical) {
+      if (!opts.criticalTaskId) return [];
+      const { isCritical } = require('./critical-state.js');
+      const slot = { type: 'task', id: String(opts.criticalTaskId) };
+      picked = rows.filter((r) => isCritical({ ...r.rec, id: r.id }, slot, { pipelineDir: entry.pipelineDir }));
+    }
+    return picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
+  } catch { return []; }
+}
+
 module.exports = {
-  enabled, poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
+  enabled, poolProjects, poolEnvFor, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
   borrowFromProject, stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };
