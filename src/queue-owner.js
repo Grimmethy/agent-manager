@@ -182,11 +182,17 @@ function update(taskId, patch, opts) {
   }
   const next = { ...loc.data, ...(patch || {}) };
   if (opts.outcome !== undefined) {
-    next.lastOutcome = {
-      fingerprint: fingerprint(next),
-      outcome: opts.outcome,
-      at: opts.at || new Date().toISOString(),
-    };
+    // Record lastOutcome only when the record's fingerprint differs from the one stored by the
+    // previous lastOutcome. Writes to lastOutcome happen only here.
+    const fp = fingerprint(next);
+    const prev = loc.data.lastOutcome && loc.data.lastOutcome.fingerprint;
+    if (fp !== prev) {
+      next.lastOutcome = {
+        fingerprint: fp,
+        outcome: opts.outcome,
+        at: opts.at || new Date().toISOString(),
+      };
+    }
   }
   if (!fs.existsSync(loc.path)) return { updated: false, reason: 'moved-elsewhere' };
   writeJsonAtomic(loc.path, next);
