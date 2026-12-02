@@ -589,6 +589,8 @@ async function reviewTask(task, opts = {}) {
       const oldReason = task.blockedReason;
       delete task.blockedReason;
       delete task.blockedStage;
+      delete task.blockedLabel;
+      delete task.blockedLabelQuotes;
       delete task.blockedAt;
       if (hadBlock) appendHistoryEvent(task, 'unblocked-by-review', String(oldReason ?? '').slice(0, 120));
     }
@@ -634,10 +636,42 @@ async function main() {
     if (result.verdict === 'blocked') {
       task.blockedReason = result.blockedReason;
       if (result.blockedStage) task.blockedStage = result.blockedStage;
+      const contradiction = detectTextContradiction(task, result.blockedReason);   // a label only, never a different verdict
+      if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
     writeTaskJson(taskPath, task);
   }
   process.stdout.write(JSON.stringify(result));
+}
+
+// TEXT CONTRADICTION LABEL (feature 'a piece whose text contradicts itself ...', HUB1091-04). When review blocks a draft, the reason often quotes a sentence of the task
+// ("the task explicitly says \"...\"") while the lane's own plan explicitly refused to follow it ("should not need a cloud check"). Both halves were right about one half of
+// the text, so a retry changes nothing and the TEXT needs a corrected line. Deterministic, no model call: the label is set only when (1) a double-quoted phrase of the review
+// reason (after trimming trailing punctuation) appears VERBATIM in the piece text AND (2) a sentence of the plan carries a refusal phrase (should not, does not, do not, not need,
+// must not, cannot) and shares a distinctive word (5+ letters) with some quoted phrase of the reason. No plan on the record = no label (it is never guessed from the reason alone).
+const REFUSAL_RE = /\b(should not|does not|do not|not need|must not|cannot|can't|won't)\b/i;
+
+function quotedPhrases(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(/["\u201c]([^"\u201d]{8,400})["\u201d]/g)) {
+    const q = m[1].replace(/\s+/g, ' ').replace(/[\s.,;:!]+$/, '').trim();
+    if (q.length >= 8) out.push(q);
+  }
+  return out;
+}
+
+function detectTextContradiction(task, reason) {
+  const pieceText = String((task && task.promptContext && task.promptContext.rawText) || '').replace(/\s+/g, ' ');
+  const plan = String((task && task.planResponse) || '');
+  if (!pieceText || !plan || !reason) return null;
+  const quotes = quotedPhrases(reason);
+  const inPiece = quotes.find((q) => pieceText.includes(q));
+  if (!inPiece) return null;
+  const words = new Set(quotes.flatMap((q) => (q.toLowerCase().match(/[a-z][a-z-]{4,}/g) || [])));
+  const sentences = plan.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  const refusal = sentences.find((sent) => REFUSAL_RE.test(sent) && (sent.toLowerCase().match(/[a-z][a-z-]{4,}/g) || []).some((w) => words.has(w)));
+  if (!refusal) return null;
+  return { blockedLabel: 'text-contradiction', quotes: { taskSentence: inPiece.slice(0, 300), planRefusal: refusal.slice(0, 300) } };
 }
 
 // Pure decision helper for runReview's inconclusive-vote branch: adhoc tasks with no
@@ -651,7 +685,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();
