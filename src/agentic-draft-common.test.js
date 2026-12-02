@@ -1295,6 +1295,39 @@ test('prepareAdhocWorktree succeeds again for the same task id after its working
   }
 });
 
+test('prepareAdhocWorktree recovers from a leftover directory and branch at its deterministic paths, leaving exactly one worktree there', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  try {
+    const { worktreeDir, branchName } = agenticWorktreePaths('sync-check-leftover-dir-test');
+    fs.mkdirSync(worktreeDir, { recursive: true });
+    fs.writeFileSync(path.join(worktreeDir, 'stale.txt'), 'leftover\n');
+    execFileSync('git', ['branch', branchName, 'main'], { cwd: repoDir, encoding: 'utf8' });
+
+    const prep = prepareAdhocWorktree(repoDir, 'main', worktreeDir, branchName);
+    assert.equal(prep.ok, true, `expected ok, got: ${prep.reason}`);
+    assert.equal(fs.existsSync(path.join(worktreeDir, 'stale.txt')), false, 'the stale leftover file should be gone');
+
+    const list = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' });
+    const entries = list.split('\n').filter(l => l.startsWith('worktree ') && l.includes(path.basename(worktreeDir)));
+    assert.equal(entries.length, 1, `expected exactly one worktree at ${worktreeDir}, got: ${entries.join(', ')}`);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareAdhocWorktree returns ok:false with a reason naming the fetch when origin cannot be fetched', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  try {
+    execFileSync('git', ['remote', 'remove', 'origin'], { cwd: repoDir, encoding: 'utf8' });
+    const { worktreeDir, branchName } = agenticWorktreePaths('sync-check-fetch-fail-test');
+    const prep = prepareAdhocWorktree(repoDir, 'main', worktreeDir, branchName);
+    assert.equal(prep.ok, false);
+    assert.match(prep.reason, /fetch/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 // --- runAgenticDraftInWorktree: stacked-branch worktree base (2026-09-08 incident) ---
 
 // A sibling task's commit lives ONLY on the shared stacked branch, never merged to main --

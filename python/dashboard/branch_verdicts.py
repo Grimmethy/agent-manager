@@ -282,6 +282,9 @@ def run_deterministic_checks(repo_root, main_branch, branch, run_git, extra_reas
     if dupes and dupes[0] == "discard":
         return dupes  # every candidate is a recurring duplicate: nothing here is worth keeping
     reasons = list(dupes[1]) if dupes else []
+    inert = branch_redundancy.check_inert_additions(run_git, repo_root, main_branch, branch)
+    if inert:
+        reasons.extend(inert[1])
     conflict = _check_conflicts(run_git, repo_root, main_branch, branch)
     if conflict:
         reasons.extend(conflict[1])
@@ -328,7 +331,7 @@ def enrich_branches_with_verdicts(queue_dir, repo_root, branches, run_git, hub_l
     # Cross-branch pass (needs the whole list): open rivals from different hubs that cannot both merge.
     import branch_redundancy, branch_reverify
     try:
-        alternatives = branch_redundancy.find_alternatives(branches, repo_root, (branches[0].get("mainBranch") if branches else None) or "master", run_git)
+        alternatives = branch_redundancy.find_alternatives(branches, repo_root, (branches[0].get("mainBranch") if branches else None) or "master", run_git, verdicts=verdicts)
     except Exception as exc:  # noqa: BLE001 -- best-effort; a failure here must never break the branch list
         logger.warning("Alternative-branch check failed (non-fatal): %s", exc)
         alternatives = {}

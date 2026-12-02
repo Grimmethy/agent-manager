@@ -65,7 +65,58 @@ function normalizeStacked(stacked) {
   return { branch, seq, total };
 }
 
-function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom, featureSlug }, { pipelineDir, domainsPath }) {
+// replaces (HUB1087): the ids of existing tasks this filing supersedes. Accepts an array or a comma-separated string; returns the trimmed, de-duplicated
+// list in first-seen order. Any other type, or an id that could escape the queue folder, is refused before anything is written.
+function normalizeReplaces(replaces) {
+  if (replaces === undefined || replaces === null) return [];
+  let parts;
+  if (Array.isArray(replaces)) parts = replaces;
+  else if (typeof replaces === 'string') parts = replaces.split(',');
+  else throw new Error('queueAdhocTask: replaces must be an array or comma-separated string');
+  const out = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') throw new Error('queueAdhocTask: replaces must be an array or comma-separated string');
+    const id = part.trim();
+    if (!id) continue;
+    if (id.includes('/') || id.includes('\\') || id.includes('..')) throw new Error(`queueAdhocTask: replaces id is not a plain task id (got ${JSON.stringify(id)})`);
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+// Folders that may hold a replaced task's <id>.json: each queue state under the pipeline dir and under queue/, plus every done/_archived* folder.
+// Folders that do not exist are skipped, so a missing archive folder never refuses a valid target.
+function replacesSearchDirs(pipelineDir) {
+  const states = ['pending', 'review', 'approved', 'blocked', 'done', 'coordinating'];
+  const dirs = [];
+  for (const root of [pipelineDir, path.join(pipelineDir, 'queue')]) {
+    for (const state of states) dirs.push(path.join(root, state));
+    const doneDir = path.join(root, 'done');
+    if (fs.existsSync(doneDir)) {
+      for (const entry of fs.readdirSync(doneDir, { withFileTypes: true })) {
+        // done/_archived/<YYYY-MM>/, done/_archived_no_action/ and done/_superseded/: the archive folder itself AND its dated subfolders (the real layout puts
+        // an archived task at done/_archived/2026-11/<id>.json, so looking only at the folder would call a real archived task missing).
+        if (!entry.isDirectory() || !(entry.name.startsWith('_archived') || entry.name === '_superseded')) continue;
+        const archive = path.join(doneDir, entry.name);
+        dirs.push(archive);
+        for (const sub of fs.readdirSync(archive, { withFileTypes: true })) if (sub.isDirectory()) dirs.push(path.join(archive, sub.name));
+      }
+    }
+  }
+  return dirs.filter((dir) => fs.existsSync(dir));
+}
+
+// Every id must exist as <id>.json in at least one searched folder. Checks all ids (no early exit) and throws ONE error naming every missing id.
+function resolveReplaces(ids, { pipelineDir }) {
+  if (!ids.length) return;
+  const dirs = replacesSearchDirs(pipelineDir);
+  const missing = ids.filter((id) => !dirs.some((dir) => fs.existsSync(path.join(dir, `${id}.json`))));
+  if (missing.length) {
+    throw new Error(`queueAdhocTask: replaces target(s) not found: ${missing.join(', ')} (searched ${dirs.length} folder(s) under ${pipelineDir})`);
+  }
+}
+
+function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom, featureSlug, replaces }, { pipelineDir, domainsPath }) {
   if (!title) throw new Error('queueAdhocTask: title is required');
   if (!promptContext) throw new Error('queueAdhocTask: promptContext is required');
   const cleanStacked = stacked === undefined || stacked === null ? undefined : normalizeStacked(stacked);
@@ -87,6 +138,10 @@ function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriori
   if (!validDomains.includes(resolvedDomain)) {
     throw new Error(`Invalid domain '${resolvedDomain}'. Valid domains: ${validDomains.join(', ')}`);
   }
+
+  // Validate replaces before anything is created: a refused filing must leave no adhoc directory or file behind.
+  const cleanReplaces = normalizeReplaces(replaces);
+  resolveReplaces(cleanReplaces, { pipelineDir });
 
   const id = `adhoc-${capSlug(slugify(title))}-${Date.now()}`;
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
@@ -132,6 +187,8 @@ function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriori
     // featureSlug: the Feature Forge feature this task belongs to (--feature-slug). Top-level, so the claim order can look its rank up in the shared
     // rank map (src/feature-rank.js) at claim time; the rank itself is never stored on the task.
     ...(cleanFeatureSlug !== undefined ? { featureSlug: cleanFeatureSlug.trim() } : {}),
+    // replaces (HUB1087): the superseded task ids, written only when non-empty so filings without it stay byte-identical.
+    ...(cleanReplaces.length ? { replaces: cleanReplaces } : {}),
   };
   const filePath = path.join(adhocDir, `${id}.json`);
   fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + '\n');
@@ -283,4 +340,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { queueAdhocTask, slugify, defaultTaskDomain, normalizeStacked, stackedFromArgs };
+module.exports = { queueAdhocTask, slugify, defaultTaskDomain, normalizeStacked, stackedFromArgs, normalizeReplaces, resolveReplaces };

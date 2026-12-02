@@ -265,6 +265,25 @@ process_drafting_file() {
     # The pattern is the FORGE_PAUSE_MESSAGE text (pinned by src/local-client-forge-pause.test.js so the copies cannot drift).
     printf '[worker-%s] draft paused for a Forge GPU session -- not counted as a failure; %s stays in drafting/ and resumes when the lease clears\n' "$INSTANCE_ID" "$task_id" >&2
     TICK_HAD_INFRA_FAILURE=true
+  elif grep -qE "cloud lane [A-Za-z0-9._-]+ is switched off: no cloud call was made" <<< "$draft_result"; then
+    # Cloud lane switched off while it held this task (a pin settling, the Workers-tab switch; src/ollama-http.js cloudLaneOffError makes no call and says so).
+    # That is the LANE going away, not a failure of the task and not an outage: no draftFailureCount increment, no infra-requeue round, no block, no
+    # draft attempt (the pass never ran). The task goes straight back to pending/ for any lane to claim, with a history line that says why.
+    # The pattern is the cloudLaneOffError message text (pinned by scripts/local-worker-lane-off-release.test.js so the two copies cannot drift).
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: lane switched off (" + String(process.argv[2] || "").slice(0, 160) + ") -- no draft attempt recorded, not counted against this task" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$draft_result"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] cloud lane switched off while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
+    TICK_HAD_INFRA_FAILURE=true
   elif quota_resume="$(printf '%s' "$draft_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$wpath" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
     # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a draft failure
     # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in drafting/ and the existing per-tick
@@ -780,9 +799,20 @@ while :; do                                                                     
     continue
   fi
 
+  # A lane switched on for one pinned task turns itself off as soon as that task has left it (cloud_settle_pin, src/pinned-lane-cli.js settle).
+  cloud_settle_pin "$INSTANCE_ID"
+
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
   if ! "$PREMIUM_ONLY" && cloud_take_review "$INSTANCE_ID"; then
+    did_work=true
+    if "$ONCE"; then exit 10; fi
+    end_of_tick_pause
+    continue
+  fi
+
+  # A non-cloud lane does ONE review as a task when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true' (lane_take_review, scripts/agent-manager-common.sh); off by default.
+  if ! "$PREMIUM_ONLY" && lane_take_review "$INSTANCE_ID"; then
     did_work=true
     if "$ONCE"; then exit 10; fi
     end_of_tick_pause
@@ -992,6 +1022,26 @@ while :; do                                                                     
         # lost) if it didn't land.
         if ! mv -n "$wpath" "$new_wpath" 2>/dev/null || [[ ! -f "$new_wpath" ]]; then
           printf '[worker-%s] lost claim race for %s (another lane claimed it first this tick) -- skipping\n' "$INSTANCE_ID" "$name" >&2
+          continue
+        fi
+
+        # Premium-only re-check (2026-10-20, HUB0813 1/3): the top-of-tick gate at line 674
+        # only runs once per tick, before the claim loop. A --once borrowed child can be
+        # borrowed across ticks, and the operator may flip the switch between the home tick's
+        # gate check and this child's claim step (the child is a separate bash process, not
+        # held by the home daemon). Without a second check, a switched-off worker could still
+        # claim a premium task via a borrowed tick -- bypassing the operator's kill switch.
+        # Re-check immediately before the claim: if the switch is now on, behave exactly like
+        # the top-of-tick gate did (increment SWITCHED_OFF_TICKS, print transition message on
+        # first tick, write disabled heartbeat, exit 0 for --once) so the borrowed child
+        # claims nothing and the operator sees consistent state.
+        if "$PREMIUM_ONLY" && worker_switched_off "$INSTANCE_ID"; then
+          if (( SWITCHED_OFF_TICKS == 0 )); then
+            printf '[worker-%s] %s\\n' "$INSTANCE_ID" "$(worker_switch_message "$INSTANCE_ID")" >&2
+          fi
+          SWITCHED_OFF_TICKS=$((SWITCHED_OFF_TICKS + 1))
+          write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"
+          if "$ONCE"; then exit 0; fi
           continue
         fi
 

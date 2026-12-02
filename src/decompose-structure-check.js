@@ -17,6 +17,7 @@
 // Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
 const { hubIdForTask } = require('./hub-priority.js');
+const { checkPieceContract } = require('./piece-contract-check.js');
 
 const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
 const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText} objects for resolution=decompose.';
@@ -29,6 +30,25 @@ function isEnabled() {
 
 function hubPieceRuleEnabled() {
   return process.env.AGENT_MANAGER_HUB_PIECE_NO_SPLIT !== 'false';
+}
+
+// PIECE CONTRACT CHECK (feature 'a piece whose text contradicts itself is stopped before a lane drafts it', HUB1091-03): each proposed sub-task's rawText goes through
+// checkPieceContract (src/piece-contract-check.js). AGENT_MANAGER_PIECE_CONTRACT_CHECK = report (default: the finding is returned as an advisory and the draft passes) |
+// refuse (the draft is bounced with both quoted sentences) | off. REPORT is the default on purpose: measured on the live queue, the check flags 8 of 1,143 contract pieces
+// and most of the 7 beyond the real case look like false positives, so refusing is the owner's switch.
+function pieceContractMode() {
+  const v = String(process.env.AGENT_MANAGER_PIECE_CONTRACT_CHECK || 'report').trim().toLowerCase();
+  return v === 'off' || v === 'refuse' ? v : 'report';
+}
+
+function pieceContractFindings(arr) {
+  const out = [];
+  arr.forEach((piece, i) => {
+    let found = null;
+    try { found = checkPieceContract(piece && piece.rawText); } catch { found = null; }   // a throwing check never blocks a draft
+    if (found) out.push({ index: i, title: String((piece && piece.title) || '').slice(0, 80), quotes: found.quotes });
+  });
+  return out;
 }
 
 function clip(s, n) {
@@ -107,6 +127,18 @@ function runDecomposeStructureCheck(task, implementResponse) {
   const problem = invalidElementProblem(arr);
   if (problem) {
     return { verdict: 'blocked', reason: `${REQUIRED_PREFIX} Invalid array: ${problem}.`, excerpt };
+  }
+  const mode = pieceContractMode();
+  if (mode !== 'off') {
+    const findings = pieceContractFindings(arr);
+    if (findings.length) {
+      const f = findings[0];
+      const detail = `piece ${f.index + 1} "${f.title}": contract says "${clip(f.quotes[0], 160)}" but the instruction says "${clip(f.quotes[1], 160)}" (names a value no contract signature carries)`;
+      if (mode === 'refuse') {
+        return { verdict: 'blocked', reason: `A piece's text contradicts its own contract: ${detail}. Rewrite the piece so the instruction and the contract agree.`, excerpt };
+      }
+      return { verdict: 'pass', advisories: [`piece-contract check (report mode, nothing refused): ${detail}${findings.length > 1 ? `; ${findings.length - 1} more piece(s) flagged` : ''}`], excerpt };
+    }
   }
   return null;
 }

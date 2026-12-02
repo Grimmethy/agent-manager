@@ -24,6 +24,8 @@ const path = require('path');
 const { setDisabled, isSwitchedOff } = require('./worker-switch.js');
 const { laneById } = require('./lanes.js');
 const gw = require('./gateway-control.js');
+const { readProjects } = require('./pool-projects.js');
+const { isDependencySatisfied } = require('./task-sources.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -65,29 +67,53 @@ function cloudLane(laneId, env) {
   return lane;
 }
 
-// opts: { queueDir (required), env, gateway (the gateway-control API, injectable), now }
+// The pipeline dir of a REGISTERED project (projects.json, pooled or not) whose repo root is `project`; throws naming the reason when there is none.
+const realOr = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); } };
+function registeredPipelineDir(project, projectsPath) {
+  const want = realOr(project);
+  const entry = readProjects(projectsPath).find((e) => e && e.repoRoot && e.pipelineDir && realOr(e.repoRoot) === want);
+  if (!entry) throw new Error(`project ${project} is not registered in projects.json; the pin is refused`);
+  if (!fs.existsSync(path.join(entry.pipelineDir, 'queue'))) throw new Error(`project ${project} is registered but has no queue/ under ${entry.pipelineDir}`);
+  return entry.pipelineDir;
+}
+
+// opts: { queueDir (required unless project), project (repo root registered in projects.json), projectsPath, env, gateway (the gateway-control API, injectable), now }
 function pinTaskToLane(taskId, laneId, opts = {}) {
   const env = opts.env || process.env;
   const g = opts.gateway || gw;
-  const queueDir = opts.queueDir;
-  if (!queueDir) throw new Error('queueDir is required');
+  const pipelineDir = opts.project ? registeredPipelineDir(opts.project, opts.projectsPath || env.AGENT_MANAGER_PROJECTS_PATH) : (opts.queueDir ? path.dirname(opts.queueDir) : null);
+  const queueDir = opts.project ? path.join(pipelineDir, 'queue') : opts.queueDir;
+  if (!queueDir) throw new Error('queueDir is required (or a registered project)');
   if (!/^[A-Za-z0-9._-]+$/.test(String(taskId || ''))) throw new Error(`'${taskId}' is not a task id`);
 
   const lane = cloudLane(laneId, env);
   if (!isSwitchedOff(laneId, env)) throw new Error(`${laneId} is already on; a pin is only for a lane that is off (use assign-task for a lane that is running)`);
   if (readPin(laneId, env)) throw new Error(`${laneId} already has a pinned task (${readPin(laneId, env).taskId}); one task per lane`);
 
-  const taskPath = path.join(queueDir, 'pending', `${taskId}.json`);
-  const task = readJson(taskPath);
+  const pendingPath = path.join(queueDir, 'pending', `${taskId}.json`);
+  const adhocPath = path.join(queueDir, 'adhoc', `${taskId}.json`);
+  let task = readJson(pendingPath);
+  let fromAdhoc = false;
+  if (!task) {
+    task = readJson(adhocPath);
+    fromAdhoc = !!task;
+  }
   if (!task) throw new Error(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
   if (task.pinnedWorker && task.pinnedWorker !== laneId) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
+  if (fromAdhoc) {
+    // An adhoc task moves to pending only when every dependsOn predecessor is merged; otherwise it stays in adhoc and nothing is written.
+    const deps = Array.isArray(task.dependsOn) ? task.dependsOn : [];
+    const depsBase = pipelineDir || path.dirname(queueDir);
+    const unmet = deps.find((dep) => !isDependencySatisfied(depsBase, dep));
+    if (unmet !== undefined) throw new Error(`'${taskId}' is in queue/adhoc/ and dependsOn ${unmet} is not merged yet; the pin is refused and the task stays in adhoc`);
+  }
 
   const unit = g.gatewayUnitFor(lane, env);
   if (!unit) throw new Error(`no cloud-providers gateway unit serves ${laneId} (port of ${lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL)})`);
 
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
   const wasActive = g.isGatewayActive(unit, { env });
-  const pin = { taskId, laneId, unit, queueDir, gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
   writeJsonAtomic(pinFile(laneId, env), pin);
 
   const started = wasActive ? { ok: true } : g.startGateway(unit, { env });
@@ -99,7 +125,11 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   task.pinnedWorker = laneId;
   task.history = Array.isArray(task.history) ? task.history : [];
   task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only` });
-  try { writeJsonAtomic(taskPath, task); } catch (e) {
+  try {
+    // An adhoc task is moved: the stamped record is written to queue/pending/ and only then is the adhoc file removed.
+    writeJsonAtomic(pendingPath, task);
+    if (fromAdhoc) fs.unlinkSync(adhocPath);
+  } catch (e) {
     settlePin(pin, { env, gateway: g, force: true });
     throw new Error(`could not stamp the task: ${e.message}; the lane stays off`);
   }

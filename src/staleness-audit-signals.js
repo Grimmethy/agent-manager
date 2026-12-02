@@ -127,6 +127,12 @@ function existsAnywhere(repoRoot, claimedPath, existsAtRef) {
   try { return existsAtRef(claimedPath) === true; } catch { return false; }
 }
 
+// Evidence line format consumed by src/staleness-flag-action.js's PREFIX 'already-implemented: '.
+// Each line is one of:
+//   asks to create `<sym>` -- but <path> already exists
+//   asks to create `<sym>` -- but it already exists on this task's branch
+//   asks to add `<sym>` -- but it is already defined in <where>
+// The consumer prepends 'already-implemented: ' to form the full evidence string.
 function alreadyImplementedSignal(repoRoot, task, existsAtRef = null) {
   if (!repoRoot) return { strong: false, strongEvidence: [], phraseHits: [] };
   const strongEvidence = [];

@@ -95,7 +95,14 @@ def api_hub_insert_piece(hub_id):
     if not title or not raw_text:
         return jsonify({"ok": False, "error": "title and rawText are required"}), 400
 
-    pipeline_dir = os.environ.get("AGENT_MANAGER_PIPELINE_DIR", "").strip()
+    # Resolve the project the request names (or the active one if none) so the piece lands
+    # in the right project's queue / hub subTasks. An unregistered project is a 409 with a
+    # reason, returned before any subprocess is spawned.
+    from routes.task import _hub_project_for_request
+    pipeline_dir, repo_root, error_response = _hub_project_for_request(body)
+    if error_response is not None:
+        return error_response
+
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as fh:
         json.dump({"rawText": raw_text}, fh)
         pc_file = fh.name
@@ -104,8 +111,11 @@ def api_hub_insert_piece(hub_id):
     args += ["--before", str(before)] if before else ["--after", str(after)]
     if pipeline_dir:
         args += ["--pipeline-dir", pipeline_dir]
+    env = os.environ.copy()
+    if repo_root:
+        env["AGENT_MANAGER_REPO_ROOT"] = repo_root
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
     finally:
         try:
             os.unlink(pc_file)

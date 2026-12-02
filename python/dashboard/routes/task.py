@@ -28,6 +28,30 @@ def _clean_requeue_feedback(raw):
     return cleaned[:REQUEUE_FEEDBACK_MAX_CHARS] or None
 
 
+def _is_apply_only_failure(task):
+    """Check if task failed only at apply and has a rawDiff to preserve.
+    
+    A carried task whose apply failed keeps its rawDiff across requeue only when:
+    - The failure was at apply stage (blockedStage == 'apply')
+    - The record carried a reviewed diff (localVerdict == 'approved' with 2+ votes)
+    - The task has a rawDiff field
+    
+    Otherwise the rawDiff was cleared and the task went to pending/drafting, losing
+    the approved result and forcing a full redraft from title.
+    """
+    if not task.get('rawDiff'):
+        return False
+    if task.get('blockedStage') != 'apply':
+        return False
+    # Check if this is an approved record (localVerdict 'approved' with 2+ real votes)
+    if task.get('localVerdict') != 'approved':
+        return False
+    local_votes = task.get('localVotes', [])
+    if not isinstance(local_votes, list) or len(local_votes) < 2:
+        return False
+    return True
+
+
 def _qdir_for_request(body=None, queue_only=False):
     """(queue dir, scope) for the project a request names (2026-10-30). `?project=<repoRoot>` (or "project" in a JSON body) selects another registered
     project's queue exactly like the branch and premium routes do (branch_projects.resolve_scope); absent or equal to the active project = the active
@@ -50,6 +74,31 @@ def _qdir_for_request(body=None, queue_only=False):
             abort(404, description=str(e2))
         return (qdir, None) if qdir else (queue_dir(), None)
     return (scope["qdir"], scope) if scope else (queue_dir(), None)
+
+
+def _hub_project_for_request(body=None):
+    """(pipeline_dir, repo_root, error_response) for hub routes (2026-11-10, HUB1112).
+
+    Mirrors _qdir_for_request's project lookup but answers 409 with a reason for an
+    unregistered project instead of aborting 404. Returns (None, None, (jsonify, 409))
+    when the project is not registered, so the caller can return the error response
+    directly. Returns (pipeline_dir, repo_root, None) when the project is registered
+    (or absent, in which case pipeline_dir is the active project's pipeline dir and
+    repo_root is the active repo root).
+    """
+    from app import get_active_repo_root, queue_dir
+    project = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+    if not project:
+        return queue_dir().parent, get_active_repo_root(), None
+    import branch_projects
+    try:
+        scope = branch_projects.resolve_scope(project, get_active_repo_root())
+    except LookupError as e:
+        return None, None, (jsonify({"ok": False, "reason": str(e)}), 409)
+    if scope is None:
+        return queue_dir().parent, get_active_repo_root(), None
+    return scope["qdir"].parent, scope["repoRoot"], None
+
 
 # 2026-09-17, root-caused live: /resolve and /answer below both move a held task from
 # queue/needs-clarification/ into queue/adhoc/ for "a fresh draft pass", but neither ever
@@ -389,9 +438,9 @@ def api_hub_add_piece(hub_id):
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         abort(400, description="body must be a JSON object")
-    qdir, _scope = _qdir_for_request(body)
-    if not qdir:
-        abort(404)
+    pipeline_dir, repo_root, err = _hub_project_for_request(body)
+    if err is not None:
+        return err
     adopt = body.get("adopt")
     title = body.get("title")
     raw_text = body.get("rawText")
@@ -400,11 +449,14 @@ def api_hub_add_piece(hub_id):
     if not adopt and not (isinstance(title, str) and title.strip() and isinstance(raw_text, str) and raw_text.strip()):
         abort(400, description="give a title and a rawText for a new piece, or adopt: <child id>")
     script = PACKAGE_ROOT / "src" / "hub-add-piece.js"
-    args = ["node", str(script), hub_id, "--pipeline-dir", str(qdir.parent), "--who", "dashboard"]
+    args = ["node", str(script), hub_id, "--pipeline-dir", str(pipeline_dir), "--who", "dashboard"]
     reason = body.get("reason")
     if isinstance(reason, str) and reason.strip():
         args += ["--reason", reason.strip()]
     tmp_path = None
+    env = {**os.environ, **read_env_file(ENV_FILE_PATH)}
+    if repo_root:
+        env["HUB_REPO_ROOT"] = str(repo_root)
     try:
         if adopt:
             args += ["--adopt", adopt.strip()]
@@ -420,7 +472,7 @@ def api_hub_add_piece(hub_id):
             args += ["--title", title.strip(), "--prompt-context-file", tmp_path]
             if isinstance(body.get("dependsOn"), list) and body["dependsOn"]:
                 args += ["--depends-on", ",".join(str(d) for d in body["dependsOn"])]
-        cp = subprocess.run(args, capture_output=True, text=True, timeout=60, env={**os.environ, **read_env_file(ENV_FILE_PATH)})
+        cp = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
         result = json.loads((cp.stdout or "{}").strip().splitlines()[-1])
     except Exception as e:  # noqa: BLE001 -- surface a clean error, never a stack trace
         abort(500, description=f"add-piece failed: {e}")
@@ -717,6 +769,34 @@ def api_task_requeue(state, task_id):
     # file stays in queue/blocked/. A missing or non-True field is a no-op.
     if data.get("circuitBreaker") is True:
         return jsonify({"error": "circuit_breaker"}), 409
+
+    # 2026-11-30 (SAW three times in one day): a carried task whose apply failed kept its rawDiff
+    # across requeue only when the failure was at apply AND the record carried a reviewed diff
+    # (localVerdict 'approved' with two real votes). Otherwise the rawDiff was cleared and the task
+    # went to pending/drafting, losing the approved result and forcing a full redraft from title.
+    # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
+    # and go back to approved/ so apply is tried again (not pending/drafting).
+    if _is_apply_only_failure(data):
+        _now = now_iso()
+        _history = list(data.get("history") or [])
+        _history.append({
+            "stage": "requeued_with_diff",
+            "at": _now,
+            "detail": "Apply failed on an approved record with rawDiff -- keeping diff and returning to approved/ for re-apply.",
+        })
+        # Strip the apply-failure state so the next apply pass does not re-detect it as blocked.
+        for _k in ("blockedReason", "blockedStage"):
+            data.pop(_k, None)
+        dest = qdir / "approved" / f"{task_id}.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            abort(409, description=f"'{task_id}' already has a task in approved/")
+        _carry_premium_fields(src, data)
+        data["history"] = _history
+        dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        src.unlink()
+        _record_manual_requeue(data, reason_hint="apply-failed approved record, diff carried", requeue_writer="manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+        return jsonify({"id": task_id, "requeued": True, "to": "approved", "diffCarried": True})
 
     # If this task was already applied to a branch that never merged (task-disposition.js's
     # 'pending-merge' -- an agent/<id> branch exists, ahead of main, unmerged), a requeue is

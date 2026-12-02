@@ -123,3 +123,9 @@ Enable with `systemctl --user enable --now am-stuck-notifier.service`. It is not
 
 Idle wake rate on an idle queue: 1 wake per 600 seconds (one per timeout interval), measured by running `--drain` against an empty `blocked/` and `needs-clarification/` for one hour and counting timeout events. That is ~144 idle wakes per day per home queue; pooled queues add one wake per timeout per extra project.
 
+## Historical context
+
+The lines in `notify/notify-log.jsonl` that show outcome `no-url` are historical: they were written before `AGENT_MANAGER_NOTIFY_URL` was added to `agent-manager.env` on **2026-11-29**. Those entries record attempts to send notifications when the URL was unset, so the log notes the failure but nothing reached the phone.
+
+Nothing has triggered a send since the latest implementation. The announce-once flow (`announce_state_file` at `notify/announced_ids.json`, `notify_log_path` at `notify/notify-log.jsonl`, invoked via `node_script` `src/notify.js` from `owner_holds_rows` in `python/dashboard/routes/owner_holds.py`) uses `announce_once_key` to dedupe per-row announcements. The `owner_holds.py` module itself has not yet been implemented, so no rows have been processed through this path.
+

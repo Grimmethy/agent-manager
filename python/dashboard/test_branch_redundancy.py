@@ -183,6 +183,89 @@ class Alternatives(unittest.TestCase):
         self.assertEqual(self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "Triage batch: 1 candidate-doc update(s)"}), {})
 
 
+class AlternativesDiscardFilter(unittest.TestCase):
+    """The discard filter: a branch already decided 'discard' must not be presented as a live rival.
+
+    Regression test for the real case where a branch with a deterministic discard verdict (e.g. from a prior
+    triage run) was still named in another branch's 'alternative to' reason, misleading the feature manager
+    into thinking a viable alternative existed when the named rival was already closed.
+    """
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.write("mod.js", "function big() {\n  step1();\n  step2();\n  step3();\n}\n")
+        self.fx.write("other.js", "function o() {}\n")
+        self.fx.commit("mod")
+        git(["push", "origin", "master"], self.fx.work)
+
+    def _branch(self, name, files):
+        self.fx.branch_from_master(name)
+        for k, v in files.items():
+            self.fx.write(k, v)
+        self.fx.commit(name)
+        self.fx.push(name)
+
+    def _make_verdicts(self, discarded_branch):
+        """Build a verdicts dict where one branch already carries a discard verdict (any SHA)."""
+        return {discarded_branch: {"abc123": {"verdict": "discard", "reasons": ["prior triage"], "source": "deterministic", "verifiedAt": "2026-11-15T00:00:00Z"}}}
+
+    def test_a_discarded_rival_is_not_named_in_alternative_reason(self):
+        """Branch A (un-decided) conflicts with B (discard). A must NOT get 'alternative to B'.
+
+        C is the real rival from a different hub (both add-only, same file) and the only one that should be named.
+        The original code would have named B as an alternative to A (and vice versa) even though B is already closed.
+        """
+        # All three add-only at the same spot, different hub labels -> would all be mutual alternatives without the filter.
+        add_a = "function big() {\n  step1();\n  newHelperCall();\n  step2();\n  step3();\n}\n"
+        add_b = "function big() {\n  step1();\n  otherHelperCall();\n  step2();\n  step3();\n}\n"
+        add_c = "function big() {\n  step1();\n  thirdHelperCall();\n  step2();\n  step3();\n}\n"
+        self._branch("agent/A", {"mod.js": add_a})
+        self._branch("agent/B", {"mod.js": add_b})
+        self._branch("agent/C", {"mod.js": add_c})
+        verdicts = self._make_verdicts("agent/B")
+        res = br.find_alternatives(
+            [{"branch": "agent/A", "subject": "HUB0001 · 1/2 · add helpers"},
+             {"branch": "agent/B", "subject": "HUB0002 · 1/2 · add helpers"},
+             {"branch": "agent/C", "subject": "HUB0003 · 1/2 · add helpers"}],
+            self.fx.work, "master", run_git, verdicts=verdicts,
+        )
+        # B is discarded: A must NOT mention B as an alternative.
+        self.assertNotIn("agent/B", res, "a discarded branch must not be named in another branch's alternative reason")
+        # C is undecided and conflicts with A (both add-only): the existing needs-work reason still appears.
+        self.assertIn("agent/C", res)
+        self.assertEqual(res["agent/C"][0], "needs-work")
+        self.assertIn("alternative to agent/A (HUB0001)", res["agent/C"][1][0])
+
+    def test_without_discard_verdict_the_existing_alternative_reason_reappears(self):
+        """With B undecided, A and B are alternatives exactly as the original code produced (regression guard)."""
+        add_a = "function big() {\n  step1();\n  newHelperCall();\n  step2();\n  step3();\n}\n"
+        add_b = "function big() {\n  step1();\n  otherHelperCall();\n  step2();\n  step3();\n}\n"
+        self._branch("agent/A", {"mod.js": add_a})
+        self._branch("agent/B", {"mod.js": add_b})
+        res = br.find_alternatives(
+            [{"branch": "agent/A", "subject": "HUB0001 · 1/2 · add helpers"},
+             {"branch": "agent/B", "subject": "HUB0002 · 1/2 · add helpers"}],
+            self.fx.work, "master", run_git, verdicts={},
+        )
+        self.assertIn("agent/B", res)
+        self.assertEqual(res["agent/B"][0], "needs-work")
+        self.assertIn("alternative to agent/A (HUB0001)", res["agent/B"][1][0])
+
+    def test_a_discarded_branch_is_not_itself_presented_as_an_alternative(self):
+        """A discarded branch must not show up as a key in the result at all (it is never judged)."""
+        rewire = "function big() {\n  stepA();\n  step2();\n  step3();\n}\n"
+        add_same = "function big() {\n  step1();\n  newHelperCall();\n  step2();\n  step3();\n}\n"
+        self._branch("agent/A", {"mod.js": rewire})
+        self._branch("agent/B", {"mod.js": add_same})
+        verdicts = self._make_verdicts("agent/B")
+        res = br.find_alternatives(
+            [{"branch": "agent/A", "subject": "HUB0001 · 1/2 · rewire"},
+             {"branch": "agent/B", "subject": "HUB0002 · 1/2 · add helpers"}],
+            self.fx.work, "master", run_git, verdicts=verdicts,
+        )
+        self.assertNotIn("agent/B", res)
+
+
 class MergeResults(unittest.TestCase):
     def test_discard_beats_needs_work_beats_nothing_and_reasons_are_combined_without_duplicates(self):
         self.assertEqual(br.merge_results((None, []), ("discard", ["x"])), ("discard", ["x"]))

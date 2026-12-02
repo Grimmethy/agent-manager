@@ -219,7 +219,18 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // unreadable directory, like the readdir it replaces; with nothing listed nothing below could be returned or recorded, so stop here (this early return is an optimisation: the result is [] either way).
   const cache = openQueueCache(pendingDir);
   const names = cache.names();
-  if (names.length === 0) return [];
+  // Review queue (AGENT_MANAGER_LANE_DOES_REVIEW === 'true' only, read per call): <pipelineDir>/queue/review/ items join the candidate set, deduped by name
+  // with pending winning. Nothing touches queue/review/ while the switch is off.
+  const reviewOn = process.env.AGENT_MANAGER_LANE_DOES_REVIEW === 'true';
+  const reviewDir = reviewOn ? path.join(pendingDir, '..', 'review') : null;
+  const reviewCache = reviewOn ? openQueueCache(reviewDir) : null; // an unreadable/missing directory lists as [] (same as pending/)
+  const pendingSet = new Set(names);
+  const reviewNames = reviewOn ? reviewCache.names().filter((n) => !pendingSet.has(n)) : [];
+  if (names.length === 0 && reviewNames.length === 0) return [];
+  const candidates = [
+    ...names.map((name) => ({ name, dir: pendingDir, src: cache })),
+    ...reviewNames.map((name) => ({ name, dir: reviewDir, src: reviewCache })),
+  ];
 
   // Side-effect requires: task-sources.js's registerTaskSource() calls populate
   // task-source-registry.js's registry as a load-time side effect -- must be required
@@ -277,14 +288,21 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const nodeId = opts.nodeId !== undefined ? opts.nodeId : process.env.AGENT_MANAGER_NODE_ID;
   const pinned = [];
   const rankable = [];
-  for (const name of names) {
-    const { task, mtimeMs } = readTaskCached(cache, path.join(pendingDir, name));
+  // Self-review exclusion (opts.laneCount >= 2 only): a review item drafted by this instance is not offered back to it.
+  const selfReviewLaneCount = typeof opts.laneCount === 'number' ? opts.laneCount : 0;
+  for (const { name, dir, src } of candidates) {
+    const { task, mtimeMs } = readTaskCached(src, path.join(dir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
+    // Self-review exclusion: a queue/review/ item this instance drafted is not offered back to it when there are 2+ lanes. Pinned-to-this-instance items and unstamped items are kept.
+    if (dir === reviewDir && selfReviewLaneCount >= 2 && pinnedWorker !== instanceId && task && typeof task.draftedBy === 'string' && task.draftedBy !== '' && task.draftedBy === instanceId) {
+      if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: 'self-review-excluded' });
+      continue;
+    }
     if (pinnedWorker === instanceId) {
-      pinned.push({ name, mtimeMs, premium });
+      pinned.push({ name, mtimeMs, premium, review: dir === reviewDir });
       continue;
     }
 
@@ -392,7 +410,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
     const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
-    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, critical: isCritical(task, criticalState, { pipelineDir, cache: featureSlugCache }), featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
+    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, review: dir === reviewDir, critical: isCritical(task, criticalState, { pipelineDir, cache: featureSlugCache }), featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
   }
 
   pinned.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -416,6 +434,9 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
     const byBand = compareFeatureBand({ premium: isPremium(a), rank: a.featureRank }, { premium: isPremium(b), rank: b.featureRank });
     if (byBand !== 0) return byBand;
+    // Review-first within the band: a queue/review/ candidate ahead of a queue/pending/ one (feature rank above still decides across bands).
+    const byReview = (b.review ? 1 : 0) - (a.review ? 1 : 0);
+    if (byReview !== 0) return byReview;
     return withoutRank(a, b);
   });
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
@@ -431,6 +452,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     if (preferredLaneIsIdle({ instanceId, instancesDir, lanes, now })) rankable.shift();
   }
   cache.save();
+  if (reviewCache) reviewCache.save();
   const ordered = [...pinned, ...rankable];
   // opts.withPremium: rows { name, premium } instead of names, so a caller that wants only the premium tasks (a premium-only borrowed tick) needs no second read of every file.
   return opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name);

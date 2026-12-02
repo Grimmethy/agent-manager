@@ -176,10 +176,45 @@ worker_switch_message() {
 # `review-runner.sh reviewer-<gpu> --once` under this worker's own env (OLLAMA_URL = the lane's gateway, LOCAL_MODEL = its model): --once reviews one item and exits 10 when it
 # did, 0 when it found nothing; the runner's per-item claim already keeps two workers off one item. AGENT_MANAGER_CLOUD_REVIEW_RUNNER overrides the runner path (tests).
 # No timer or loop here: the caller's tick is the trigger.
+# cloud_settle_pin <instance_id> -> a cloud lane that has a pin record asks src/pinned-lane-cli.js to settle it: when the pinned task has left the lane the lane is switched
+# off and its gateway stopped within one tick, instead of waiting for the watchdog tick (which can run long). Only a worker-cloud / worker-cloudN instance WITH a record
+# spawns node; every other tick is one file test. A failure is ignored: the watchdog settles too.
+cloud_settle_pin() {
+  local id="${1:-}"
+  [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 0
+  [[ -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  node "${here}/../src/pinned-lane-cli.js" settle >/dev/null 2>&1 || true
+}
+
+# lane_take_review <instance_id> -> the same one-item review as cloud_take_review, for a NON-cloud worker lane, only when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true'
+# (merge reviewers into workers, FF-2/2a: a lane does a review as one of its tasks, through the claim-safe `review-runner.sh reviewer-<gpu> --once`, the same code path and
+# vote output as today's reviewer daemon). Exit 0 when it reviewed an item (the caller ends the tick), 1 when it did nothing. With the switch off, for a cloud lane (it has its
+# own cloud_take_review) or for any id that is not a worker-<gpu> lane it returns 1 at once and spawns nothing. AGENT_MANAGER_LANE_REVIEW_RUNNER overrides the runner (tests).
+# No timer or loop here: the caller's tick is the trigger.
+lane_take_review() {
+  local id="${1:-}"
+  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" ]] || return 1
+  [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
+  [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
+  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1 || return 1
+  local runner="${AGENT_MANAGER_LANE_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  local rc=0
+  bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  [[ $rc -eq 10 ]]
+}
+
 cloud_take_review() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   [[ "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]] || return 1
+  # A lane switched on for ONE pinned task (src/pinned-lane.js, pin record in the pinned-lanes dir) does that task only: it must not spend the lane on reviews first.
+  [[ ! -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 1
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
   local here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

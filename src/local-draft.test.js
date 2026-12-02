@@ -14,6 +14,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
+
+// Every scratch dir withFixtureRepo() creates is recorded here so one file-level hook
+// removes them all after the run (test hygiene: no leftover local-draft-lock-test-* dirs).
+const leakedDirs = new Set();
+test.after(() => {
+  for (const dir of leakedDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  leakedDirs.clear();
+});
 const path = require('path');
 const { EventEmitter } = require('events');
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
@@ -144,6 +154,7 @@ function registerHygieneStubs() {
 
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-lock-test-'));
+  leakedDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   process.env.LOCAL_MODEL = 'test-local-model';
@@ -320,6 +331,30 @@ test('adhoc: the preliminary check splits a fresh task straight to decompose, no
     assert.equal(task.subTaskProposals.length, 3);
     assert.equal(task.status, 'needs-review');
     assert.ok((task.history || []).some((e) => /preliminary size check -> decompose/.test(e.detail || '')));
+  });
+});
+
+test('adhoc: a coordinator piece (promptContext.decomposedFrom) is NOT split again by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-piece-noresplit', domain: 'adhoc', source: 'manual', title: 'one piece', promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-1' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: markTier,
+    });
+
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a leaf piece');
+    assert.equal(tierRan, true, 'the piece proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+    assert.equal((task.history || []).some((e) => /preliminary size check -> decompose/.test(e.detail || '')), false);
   });
 });
 

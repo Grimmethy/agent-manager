@@ -145,3 +145,104 @@ test('cloud_take_review spawns no node when queue/review/ holds no .json file, a
   assert.equal(asks(), 1, 'one ask when a .json waits: ' + r.stderr);
   assert.equal(r.stdout.trim(), 'skipped', 'the fake runner exited 0, so nothing was reviewed');
 });
+
+test('a lane with a pin record does not review: it goes on to its pinned task; another lane still reviews', () => {
+  const s = sandbox();
+  s.item();
+  const pins = path.join(s.root, 'pins');
+  fs.mkdirSync(pins);
+  fs.writeFileSync(path.join(pins, 'worker-cloud3.json'), '{"taskId":"t","laneId":"worker-cloud3"}');
+  const t = s.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(t.status, 0, t.stderr);
+  assert.equal(s.calls().length, 0, 'the pinned lane did not call the review runner');
+  const other = s.tick('worker-cloud2', { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(other.status, 10, other.stderr);
+  assert.equal(s.calls().length, 1);
+  assert.match(s.calls()[0], /^reviewer-cloud2 --once/);
+});
+
+test('a pinned lane whose task has left settles itself on its next tick: the lane marker is written and the pin record removed; a task still waiting changes nothing', () => {
+  const s = sandbox();
+  const pins = path.join(s.root, 'pins');
+  fs.mkdirSync(pins);
+  const rec = (taskId) => fs.writeFileSync(path.join(pins, 'worker-cloud3.json'), JSON.stringify({ taskId, laneId: 'worker-cloud3', unit: 'cloud-providers-gw99.service', queueDir: path.join(s.A, 'queue'), gatewayStartedByPin: false }));
+  fs.writeFileSync(path.join(s.A, 'queue', 'pending', 'tw.json'), JSON.stringify({ id: 'tw', pinnedWorker: 'worker-cloud3' }));
+  rec('tw');
+  s.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(fs.existsSync(path.join(pins, 'worker-cloud3.json')), true, 'the task still waits: the pin stays');
+  assert.equal(fs.existsSync(path.join(s.root, 'switch', 'worker-cloud3')), false, 'and the lane stays on');
+  rec('gone');
+  s.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(fs.existsSync(path.join(pins, 'worker-cloud3.json')), false, 'the task left: the pin record is removed');
+  assert.equal(fs.existsSync(path.join(s.root, 'switch', 'worker-cloud3')), true, 'and the lane is switched off');
+});
+
+// --- a NON-cloud lane does one review as a task, only behind AGENT_MANAGER_LANE_DOES_REVIEW === 'true' (merge reviewers into workers, FF-2/2a) ---
+// The same sandbox and fake runner: lane_take_review calls `review-runner.sh reviewer-<gpu> --once` through AGENT_MANAGER_LANE_REVIEW_RUNNER, so no model is ever called.
+function laneTick(s, id, value) {
+  const extra = { AGENT_MANAGER_LANE_REVIEW_RUNNER: s.env.AGENT_MANAGER_CLOUD_REVIEW_RUNNER };
+  if (value !== undefined) extra.AGENT_MANAGER_LANE_DOES_REVIEW = value;
+  return s.tick(id, extra);
+}
+
+test('lane review: with the switch exactly "true" a non-cloud lane reviews one unclaimed item first, as reviewer-<gpu> --once, and the tick ends with exit 10', () => {
+  const s = sandbox();
+  s.item();
+  const t = laneTick(s, 'worker-testgpu', 'true');
+  assert.equal(t.status, 10, t.stderr);
+  const calls = s.calls();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /^reviewer-testgpu --once \|/);
+  assert.equal(t.hb.currentPass, 'review');
+});
+
+test('lane review: switch unset, "false", "TRUE", "1" or empty never starts a review from a non-cloud lane', () => {
+  for (const v of [undefined, 'false', 'TRUE', '1', '']) {
+    const s = sandbox();
+    s.item();
+    const t = laneTick(s, 'worker-testgpu', v);
+    assert.equal(t.status, 0, `value ${JSON.stringify(v)}: ${t.stderr}`);
+    assert.equal(s.calls().length, 0, `value ${JSON.stringify(v)}`);
+  }
+});
+
+test('lane review: a review held by a live claim, or no review at all, is not reviewed again and the lane goes on', () => {
+  const s = sandbox();
+  s.item();
+  s.claim('r1.json', String(process.pid));
+  const t = laneTick(s, 'worker-testgpu', 'true');
+  assert.equal(t.status, 0, t.stderr);
+  assert.equal(s.calls().length, 0);
+  const none = sandbox();
+  assert.equal(laneTick(none, 'worker-testgpu', 'true').status, 0);
+  assert.equal(none.calls().length, 0);
+});
+
+test('lane review: a lane id that is not a worker-<gpu> lane never reviews, and a cloud lane still reviews through its own path (one call, not two)', () => {
+  const s = sandbox();
+  s.item();
+  assert.equal(laneTick(s, 'reviewer-x', 'true').status, 0);
+  assert.equal(s.calls().length, 0);
+  const c = sandbox();
+  c.item();
+  const t = laneTick(c, 'worker-cloud3', 'true');
+  assert.equal(t.status, 10, t.stderr);
+  assert.equal(c.calls().length, 1);
+  assert.match(c.calls()[0], /^reviewer-cloud3 --once/);
+});
+
+test('lane review: when the runner finds nothing to review (exit 0) the lane carries on to its normal tick, and a pinned cloud lane does not fall into the lane path', () => {
+  const s = sandbox({ runnerExit: 0 });
+  s.item();
+  const t = laneTick(s, 'worker-testgpu', 'true');
+  assert.equal(t.status, 0, t.stderr);
+  assert.equal(s.calls().length, 1, 'the runner was asked once and found nothing');
+  const p = sandbox();
+  p.item();
+  const pins = path.join(p.root, 'pins');
+  fs.mkdirSync(pins);
+  fs.writeFileSync(path.join(pins, 'worker-cloud3.json'), '{"taskId":"t","laneId":"worker-cloud3"}');
+  const pt = p.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins, AGENT_MANAGER_LANE_DOES_REVIEW: 'true', AGENT_MANAGER_LANE_REVIEW_RUNNER: p.env.AGENT_MANAGER_CLOUD_REVIEW_RUNNER });
+  assert.equal(pt.status, 0, pt.stderr);
+  assert.equal(p.calls().length, 0, 'a pinned cloud lane reviews nothing, with the switch on too');
+});
