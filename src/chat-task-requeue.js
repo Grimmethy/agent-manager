@@ -109,14 +109,14 @@ async function classifyBestEffort(task, opts) {
   }
 }
 
-// Pure: the LAST `Files:` line of an answer replaces the FIRST `Files:` line of the task text (the one the guards read). Returns
+// Pure: the LAST `Files:` (or `CORRECTED Files:`) line of an answer/requeue feedback replaces the FIRST `Files:` line of the task text (the one the guards read). Returns
 // { rawText, replaced: { old, new } | null }. An answer with no `Files:` line, or a task with no earlier one, changes nothing.
 function replaceFilesLine(rawText, answer) {
   const text = String(rawText || '');
-  const answers = [...String(answer || '').matchAll(/^Files:[ \t]*(\S.*)$/gim)];
+  const answers = [...String(answer || '').matchAll(/^(?:CORRECTED )?Files:[ \t]*(\S.*)$/gim)];
   if (!answers.length) return { rawText: text, replaced: null };
   const next = answers[answers.length - 1][1].trim();
-  const earlier = /^Files:[ \t]*(\S.*)$/im.exec(text);
+  const earlier = /^(?:CORRECTED )?Files:[ \t]*(\S.*)$/im.exec(text);
   if (!earlier) return { rawText: text, replaced: null };
   const old = earlier[1].trim();
   if (old === next) return { rawText: text, replaced: null };
@@ -274,7 +274,7 @@ function repeatedBlockerMatch(task) {
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
-async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false } = {}) {
+async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback } = {}) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
@@ -284,6 +284,22 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   const found = state === 'archived' ? findArchived(pipelineDir, taskId) : findAt(pipelineDir, state, taskId);
   if (!found) return notFoundError(taskId, state === 'archived' ? 'done/_archived*' : state);
   const { path: srcPath, data } = found;
+
+  // 2026-12-03 (HUB1166-01 burned 5 retries on a stale `Files:` line): a human-supplied
+  // requeue feedback containing a `Files:` or `CORRECTED Files:` line REPLACES the task's
+  // earlier one so the plan gate reads the corrected path on the next attempt. The original
+  // stays in history; only the planning view is corrected.
+  if (feedback) {
+    const swapped = replaceFilesLine(data.promptContext.rawText || '', feedback);
+    if (swapped.replaced) {
+      data.promptContext.rawText = swapped.rawText;
+      data.history = data.history || [];
+      data.history.push({
+        stage: 'files-line-replaced', at: nowIso(),
+        detail: `Files line replaced by requeue feedback: "${swapped.replaced.old}" -> "${swapped.replaced.new}"`,
+      });
+    }
+  }
 
   if (state === 'blocked' && !force) {
     const repeat = repeatedBlockerMatch(data);
