@@ -132,6 +132,74 @@ describe('self-review exclusion', () => {
   });
 });
 
+// Review pin offered first even when AGENT_MANAGER_LANE_DOES_REVIEW is off (2026-12-01: a pinned
+// review item is a one-shot "run this on this lane" and must be offered regardless of the review switch).
+describe('review pin offered first (review switch off)', () => {
+  let savedReview;
+  beforeEach(() => { savedReview = process.env.AGENT_MANAGER_LANE_DOES_REVIEW; delete process.env.AGENT_MANAGER_LANE_DOES_REVIEW; });
+  afterEach(() => {
+    if (savedReview === undefined) delete process.env.AGENT_MANAGER_LANE_DOES_REVIEW;
+    else process.env.AGENT_MANAGER_LANE_DOES_REVIEW = savedReview;
+  });
+
+  function setupReviewRoot() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'next-claimable-task-reviewpin-'));
+    const pendingDir = path.join(root, 'queue', 'pending');
+    const reviewDir = path.join(root, 'queue', 'review');
+    fs.mkdirSync(pendingDir, { recursive: true });
+    fs.mkdirSync(reviewDir, { recursive: true });
+    return { pendingDir, reviewDir };
+  }
+
+  function writeReviewTask(dir, name, fields) {
+    const task = { id: name, source: 'trouble_log', promptContext: {}, ...fields };
+    fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(task, null, 2));
+    return task;
+  }
+
+  test('a lane with a pinned review item gets that item first, even with AGENT_MANAGER_LANE_DOES_REVIEW unset', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'low-priority', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'pinned-review', { pinnedWorker: 'worker-A' });
+    const items = pickClaimableTasks(pendingDir, 'worker-A');
+    assert.deepEqual(items[0], 'pinned-review.json');
+    assert.deepEqual(items.slice(1), ['low-priority.json']);
+  });
+
+  test('a non-pinned review item is NOT offered when AGENT_MANAGER_LANE_DOES_REVIEW is off', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'low-priority', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'unpinned-review', {});
+    const items = pickClaimableTasks(pendingDir, 'worker-A');
+    assert.deepEqual(items, ['low-priority.json']);
+  });
+
+  test('a pinned review item drafted by this lane is still offered (pin overrides self-review exclusion)', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'low-priority', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'mine-pinned', { draftedBy: 'worker-A', pinnedWorker: 'worker-A' });
+    const items = pickClaimableTasks(pendingDir, 'worker-A');
+    assert.deepEqual(items[0], 'mine-pinned.json');
+  });
+
+  test('a pinned review item pinned to ANOTHER lane is not offered to this lane', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'low-priority', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'pinned-other', { pinnedWorker: 'worker-B' });
+    const items = pickClaimableTasks(pendingDir, 'worker-A');
+    assert.deepEqual(items, ['low-priority.json']);
+  });
+
+  test('when review is on, an unpinned review item is still offered (existing behaviour preserved)', () => {
+    process.env.AGENT_MANAGER_LANE_DOES_REVIEW = 'true';
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'low-priority', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'unpinned-review', {});
+    const items = pickClaimableTasks(pendingDir, 'worker-A');
+    assert.deepEqual(items[0], 'unpinned-review.json');
+  });
+});
+
 test('with no pins, ranks by resolved source priority ascending, then mtime ascending', () => {
   const pendingDir = setupPending();
   writeTask(pendingDir, 'low-tier-a', { source: 'trouble_log' });     // priority 20
@@ -1741,20 +1809,22 @@ test('review queue claimability: a premium review item ranks above a non-premium
   assert.equal(got.includes('p-old.json'), true);
 });
 
-test('review queue claimability: with the switch off nothing lists, stats or reads queue/review/ at all', () => {
+test('review queue claimability: with the switch off only pinned items are offered', () => {
   const pendingDir = setupPending();
   writeTask(pendingDir, 'p1');
-  writeReviewTask(pendingDir, 'r1');
+  writeReviewTask(pendingDir, 'r1'); // unpinned: not offered when switch is off
+  writeReviewTask(pendingDir, 'r-pinned', { pinnedWorker: 'worker-3090' }); // pinned: offered even when switch is off
   const reviewDir = path.join(pendingDir, '..', 'review');
   const touched = [];
   const real = { readdirSync: fs.readdirSync, statSync: fs.statSync, readFileSync: fs.readFileSync, existsSync: fs.existsSync };
   for (const fn of Object.keys(real)) fs[fn] = function (p, ...rest) { if (String(p).startsWith(reviewDir)) touched.push(`${fn} ${p}`); return real[fn].call(this, p, ...rest); };
   try {
-    assert.deepEqual(withReviewSwitch(undefined, () => pickClaimableTasks(pendingDir, 'worker-3090')), ['p1.json']);
+    const got = withReviewSwitch(undefined, () => pickClaimableTasks(pendingDir, 'worker-3090'));
+    assert.deepEqual(got, ['r-pinned.json', 'p1.json'], 'pinned review item is first, unpinned is excluded');
+    assert.ok(touched.length > 0, 'queue/review/ was touched to check for pinned items');
   } finally {
     Object.assign(fs, real);
   }
-  assert.deepEqual(touched, [], 'queue/review/ was not touched while the switch is off');
 });
 
 // Pin-only mode: LOCAL_WORKER_PIN_ONLY=1 restricts claims to the lane's waiting pin.

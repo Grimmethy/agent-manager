@@ -154,10 +154,22 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // Review queue (AGENT_MANAGER_LANE_DOES_REVIEW === 'true' only, read per call): <pipelineDir>/queue/review/ items join the candidate set, deduped by name
   // with pending winning. Nothing touches queue/review/ while the switch is off.
   const reviewOn = process.env.AGENT_MANAGER_LANE_DOES_REVIEW === 'true';
-  const reviewDir = reviewOn ? path.join(pendingDir, '..', 'review') : null;
+  const reviewDir = path.join(pendingDir, '..', 'review'); // always resolve; we read pinned items from here regardless of the switch
   const reviewCache = reviewOn ? openQueueCache(reviewDir) : null; // an unreadable/missing directory lists as [] (same as pending/)
   const pendingSet = new Set(names);
-  const reviewNames = reviewOn ? reviewCache.names().filter((n) => !pendingSet.has(n)) : [];
+  // When review is on: every non-pending review item joins the candidate set (existing behaviour).
+  // When review is off: only items pinned to this instance are offered (a pinned review item is a one-shot "run this on this lane" even though the lane's review switch is down).
+  let reviewNames = reviewOn ? reviewCache.names().filter((n) => !pendingSet.has(n)) : [];
+  if (!reviewOn && reviewNames.length === 0) {
+    try {
+      const reviewNamesRaw = reviewCache ? reviewCache.names() : fs.readdirSync(reviewDir).filter((n) => n.endsWith('.json'));
+      for (const n of reviewNamesRaw) {
+        if (pendingSet.has(n)) continue;
+        const { task } = readTaskSafe(path.join(reviewDir, n));
+        if (task && task.pinnedWorker === instanceId) reviewNames.push(n);
+      }
+    } catch (_) { /* unreadable review dir: no pinned review items to offer */ }
+  }
   if (names.length === 0 && reviewNames.length === 0) return [];
   const candidates = [
     ...names.map((name) => ({ name, dir: pendingDir, src: cache })),
