@@ -146,18 +146,29 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null };
 }
 
-// Node code sync (FF-6 / 6d): after a heartbeat the registry answered (result.sent is true), AGENT_MANAGER_CODE_PULL set to dry-run or on asks src/node-code-sync-run.js syncCode
-// to look for newer code wok published (and, with on, apply it). Off, unset or anything else returns before the sync module is even loaded. It runs after the result line is
-// printed, never changes the exit code or the printed line, and a failure is one stderr line. The checkout is the one this file runs from; the pipeline dir comes from
-// AGENT_MANAGER_PIPELINE_DIR. syncCode is injectable for tests.
-async function syncAfterHeartbeat(result, env, err, syncCode) {
-  if (!result || result.sent !== true) return;
+// Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
+// module is loaded). After a heartbeat the registry answered (result.sent is true) src/node-code-sync-run.js syncCode looks for newer code wok published (and, with on, applies it);
+// then, answered or not, src/node-code-restart-step.js codeRestartStep drains and restarts what an applied update needs and judges the rollback marker. Both run after the result line
+// is printed, never change the exit code or the printed line, and a failure is one stderr line. The checkout is the one this file runs from; the pipeline dir comes from
+// AGENT_MANAGER_PIPELINE_DIR. syncCode and restartStep are injectable for tests.
+async function syncAfterHeartbeat(result, env, err, syncCode, restartStep) {
   if (!['dry-run', 'on'].includes(env.AGENT_MANAGER_CODE_PULL)) return;
+  const nodeRepoDir = path.resolve(__dirname, '..');
+  const pipelineDir = env.AGENT_MANAGER_PIPELINE_DIR;
+  const answered = !!result && result.sent === true;
+  if (answered) {
+    try {
+      const sync = syncCode || require('./node-code-sync-run.js').syncCode;
+      await sync({ env, nodeRepoDir, pipelineDir });
+    } catch (e) {
+      err(`code sync: ${String((e && e.message) || e).slice(0, 200)}`);
+    }
+  }
   try {
-    const sync = syncCode || require('./node-code-sync-run.js').syncCode;
-    await sync({ env, nodeRepoDir: path.resolve(__dirname, '..'), pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+    const step = restartStep || require('./node-code-restart-step.js').codeRestartStep;
+    await step({ env, nodeRepoDir, pipelineDir, heartbeatOk: answered });
   } catch (e) {
-    err(`code sync: ${String((e && e.message) || e).slice(0, 200)}`);
+    err(`code restart: ${String((e && e.message) || e).slice(0, 200)}`);
   }
 }
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
@@ -167,7 +178,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
     return 2;
   }
   out(JSON.stringify(result));
-  await syncAfterHeartbeat(result, env, err, deps.syncCode);
+  await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
   return 0;
 }
 
