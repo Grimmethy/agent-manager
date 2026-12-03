@@ -98,3 +98,6 @@ A service used across multiple plugins/repos (e.g., gpu-broker, cloud-providers,
 
 **Merge gate / READY record**:
 Evidence for the exact head SHA on main: branch equals reviewed diff, merges cleanly, tests pass on the trial merge, mutants rejected, diff does only what the task asked. Gated main, RESTATED: main changes only through ONE path, the merge gate, and only with a recorded READY evidence record for that exact head SHA. Nothing else may push to main: no worker, no plugin, no hand git push. The Kernel enforces the single-path rule; the merge plugin supplies the gate. A human merge is just another caller of the same path. See `docs/design-notes/2026-09-19-gated-main-incident.md` for the incident that prompted this clarification.
+
+**Critical state**:
+The critical state is one slot holding one task or one feature, offered first by every lane, before premium and before feature rank. It is only a claim-order rule: it does not switch a lane on, change a model, or bypass a lane's allowlist, the cloud pass cap, review, apply, or the merge checks. A second claim while the slot is taken is refused. See `docs/design-notes/critical-state.md`.
