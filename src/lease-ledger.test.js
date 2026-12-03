@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const L = require('./lease-ledger.js');
+const { detectTaskState } = require('./node-intake-server.js');
 
 const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
 
@@ -173,4 +174,41 @@ test('settleExpired: an unknown answer clears leasedTo in EVERY pipeline dir, no
   const result = await L.settleExpired({ askNode: async () => 'unknown', pipelineDirs: dirs, now: T0 + 5000, env });
   assert.equal(result.released.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).leasedTo, undefined);
+});
+
+test('detectTaskState: a copy only in queue/adhoc or queue/pending is unknown, not in-progress', () => {
+  const { dir, env } = tmp();
+  for (const state of ['adhoc', 'pending']) {
+    fs.mkdirSync(path.join(dir, 'queue', state), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'queue', state, `only-${state}.json`), JSON.stringify({ id: `only-${state}` }));
+    assert.equal(detectTaskState(`only-${state}`, dir, null, dir, { env }), 'unknown', `queue/${state} copy`);
+  }
+});
+
+test('a genuinely in-progress lease renews at most RENEW_CAP times without a new event, then is reclaimed', async () => {
+  const { dir, env } = tmp();
+  const pipe = path.join(dir, 'pipe');
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'pending', 't3.json'), JSON.stringify({ id: 't3', leasedTo: 'grimm' }));
+  const pipelineDirs = [pipe];
+  L.lendLease('t3', 'grimm', { ttlMs: 1000, now: T0, env });
+  const inProgress = async () => 'in-progress';
+  let now = T0 + 1000;
+  for (let i = 0; i < L.RENEW_CAP; i++) {
+    const r = await L.settleExpired({ askNode: inProgress, pipelineDirs, now, env });
+    assert.equal(r.renewed.length, 1, `renewal ${i + 1}`);
+    now = Date.parse(L.leaseFor('t3', env).expiresAt);
+  }
+  assert.equal(L.leaseFor('t3', env).renewals, L.RENEW_CAP);
+  const last = await L.settleExpired({ askNode: inProgress, pipelineDirs, now, env });
+  assert.equal(last.renewed.length, 0, 'no renewal past the cap');
+  assert.equal(last.released.length, 1, 'reclaimed once the cap is reached');
+  assert.equal(L.leaseFor('t3', env).renewals, L.RENEW_CAP);
+});
+
+test('findOrphanedLeasedTo reports a leasedTo node that has no lent lease, and nothing once the lease is lent', () => {
+  const tasks = [{ id: 't1', leasedTo: 'n1' }, { id: 't2', leasedTo: 'n2' }];
+  const leases = [{ taskId: 't1', nodeId: 'n1', state: 'lent' }];
+  assert.deepEqual(L.findOrphanedLeasedTo(tasks, leases), [{ taskId: 't2', node: 'n2' }]);
+  assert.deepEqual(L.findOrphanedLeasedTo([{ id: 't1', leasedTo: 'n1' }], leases), []);
 });
