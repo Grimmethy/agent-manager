@@ -112,6 +112,57 @@ function renderStaleCheck() {
   return () => gen !== renderGeneration;
 }
 
+// First-fetch retry with loading placeholder (HUB1140 4/4): when a tab's first fetch
+// times out and there's no cached data in #main, show a loading skeleton and retry once
+// after a short fixed delay. This prevents the dashboard from flashing an error on a slow
+// initial load (e.g. adhoc-tasks taking 21s on first open) while still surfacing errors
+// on the retry. Bounded: exactly one retry, no re-arming timer.
+const FIRST_FETCH_RETRY_DELAY_MS = 3000;
+const MAX_FIRST_FETCH_RETRIES = 1;
+
+function _hasRealContent() {
+  const main = document.getElementById('main');
+  if (!main || !main.children.length) return false;
+  // Reject empty/error placeholders as "no cached data"
+  const text = main.textContent || '';
+  return text.trim().length > 0 && !text.includes('Error loading data');
+}
+
+async function withFirstFetchRetry(renderFn) {
+  let attempts = 0;
+  let lastError = null;
+  while (attempts <= MAX_FIRST_FETCH_RETRIES) {
+    attempts += 1;
+    try {
+      await renderFn();
+      return; // success
+    } catch (e) {
+      lastError = e;
+      // Only retry on timeout/AbortError AND when there's no cached data
+      const isTimeout = e.message && (e.message.includes('timed out') || e.name === 'AbortError');
+      if (isTimeout && attempts <= MAX_FIRST_FETCH_RETRIES && !_hasRealContent()) {
+        // Show loading placeholder before retry
+        const main = document.getElementById('main');
+        if (main) {
+          main.innerHTML = typeof skeletonHtml === 'function'
+            ? skeletonHtml({ caption: 'Retrying...' })
+            : `<div class="empty">Retrying... (this may take a moment)</div>`;
+        }
+        // Single bounded retry after fixed delay
+        await new Promise((resolve) => setTimeout(resolve, FIRST_FETCH_RETRY_DELAY_MS));
+      } else {
+        // No more retries or not a timeout: surface the error
+        throw e;
+      }
+    }
+  }
+  // Exhausted retries: surface last error
+  const main = document.getElementById('main');
+  if (main) {
+    main.innerHTML = `<div class="empty">Error loading data: ${lastError ? lastError.message : 'request failed'}</div>`;
+  }
+}
+
 // In-flight guard for the 5s refresh() poll: setInterval fires regardless of whether the
 // last cycle finished, so a slow server stacked N concurrent cycles, each rebuilding #main.
 // A cycle older than maxMs no longer blocks, so one hung request can't wedge polling forever
@@ -794,4 +845,4 @@ function adhocStateLabel(state) {
 // (`module` is undefined there, so this is a no-op in production) -- the guard exists
 // solely so safeSourceNames is requireable from a Node test, the first test coverage
 // this file has ever had.
-if (typeof module !== 'undefined') module.exports = { formatPauseLength, memoryChipModel, navOrder, safeSourceNames, bumpRenderGeneration, renderStaleCheck, runRefreshGuarded, _resetRenderStateForTest };
+if (typeof module !== 'undefined') module.exports = { formatPauseLength, memoryChipModel, navOrder, safeSourceNames, bumpRenderGeneration, renderStaleCheck, runRefreshGuarded, _resetRenderStateForTest, withFirstFetchRetry };
