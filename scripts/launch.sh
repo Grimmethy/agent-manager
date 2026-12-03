@@ -252,6 +252,9 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   # A lane's own env (e.g. the P40 VM's OLLAMA_URL/LOCAL_MODEL) is scoped to just that child
   # process via `env`, so the other lanes and the reviewer keep talking to the host's Ollama.
   # A remote lane's worker overrides LOCAL_MODEL in its own process; keep the host's model visible to src/lanes.js (capability tiers).
+  # Review work: when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true', lanes also pick up review work from queue/review/ (src/next-claimable-task.js
+  # pickClaimableTasks, and lane_take_review in scripts/agent-manager-common.sh). The switch is off by default. launch.sh does not set
+  # AGENT_MANAGER_LANE_DOES_REVIEW itself: it arrives through the set -a sourcing of agent-manager.env at the top of this script.
   export AGENT_MANAGER_HOST_LOCAL_MODEL="${AGENT_MANAGER_HOST_LOCAL_MODEL:-${LOCAL_MODEL:-}}"
   while IFS= read -r lane_id; do
     [[ -n "$lane_id" ]] || continue
