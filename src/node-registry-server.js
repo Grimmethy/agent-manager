@@ -32,9 +32,10 @@ const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behin
 const { notify } = require('./notify.js');
 const { readPause } = require('./worker-switch.js');
 const { claimNext } = require('./node-claim.js');
-const { leaseFor, returnLease, settleExpired } = require('./lease-ledger.js');
+const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases } = require('./lease-ledger.js');
+const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
-const { findRecordFile, releaseStaleLeasedTo } = require('./lend-task.js');
+const { findRecordFile, releaseStaleLeasedTo, reclaimExpired } = require('./lend-task.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -89,9 +90,29 @@ function clearLeasedTo(taskId, nodeId, pipelineDirs) {
       if (!record || typeof record !== 'object' || record.leasedTo !== nodeId) return;
       const { leasedTo, ...rest } = record;
       writeJsonAtomicSync(file, rest);
-    } catch (e) { /* best effort: the ledger row is the truth */ }
+    } catch (e) { console.error(`settle: clearing leasedTo on ${taskId} failed`, e); }
     return;
   }
+}
+
+// Every task record (*.json) under the pipeline directories, for the orphan check. An unreadable file is logged and skipped.
+function readPipelineTasks(pipelineDirs) {
+  const tasks = [];
+  const walk = (dir) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { console.error(`settle: cannot read ${dir}`, e); return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(full); continue; }
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      try {
+        const rec = JSON.parse(fs.readFileSync(full, 'utf8'));
+        if (rec && typeof rec === 'object') tasks.push(rec);
+      } catch (e) { console.error(`settle: cannot read ${full}`, e); }
+    }
+  };
+  for (const dir of pipelineDirs) walk(dir);
+  return tasks;
 }
 
 function createServer({
@@ -121,7 +142,7 @@ function createServer({
         await sendNotice({ level: 'summary', key: `node-behind-recovered:${rec.id}:${rec.previousBehindSince}`, title: `${rec.id} caught up with wok's code`, text: `${rec.id} runs ${short(rec.codeSha)} again, the sha wok published.` }, { env, now });
         markBehindNotified(rec.id, null, env);
       }
-    } catch (e) { /* the notice is best effort */ }
+    } catch (e) { console.error(`notify: behind notice for ${rec && rec.id} failed`, e); }
   };
   const handleHeartbeat = async (res, payload) => {
     let rec;
@@ -133,23 +154,76 @@ function createServer({
     await sendBehindNotices(rec);
     try {
       await sweep(env, now());
-    } catch (e) { /* the alert is best effort: a failed sweep must not fail the heartbeat */ }
+    } catch (e) { console.error('sweep: stale-node sweep failed', e); }
     const pause = readPause('global', env, now());
     return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString() });
+  };
+
+  // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
+  const onDue = () => { runSettlePass('timer'); };
+  const runSettlePass = async (via) => {
+    const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
+    let settled = null;
+    try {
+      settled = await settleExpired({ askNode: settleAskNode, pipelineDirs, now: now(), env });
+      const released = settled.released || [];
+      const blocked = settled.blocked || [];
+      counts.renewed = settled.renewed.length;
+      counts.reclaimed = released.length;
+      const failedIds = new Set(settled.failed || []);
+      counts.failed += failedIds.size;
+      counts.settled = settled.merged.length + settled.renewed.length + released.filter((r) => !failedIds.has(r.taskId)).length + blocked.length;
+      for (const row of [...settled.merged, ...blocked, ...released]) disarmSettle(row.taskId);
+      for (const row of settled.renewed) armSettle(row.taskId, Date.parse(row.expiresAt), onDue);
+    } catch (e) {
+      counts.failed += 1;
+      console.error('settle: settleExpired failed', e);
+    }
+    try {
+      releaseStaleLeasedTo({ pipelineDirs, env });
+    } catch (e) {
+      counts.failed += 1;
+      console.error('settle: releaseStaleLeasedTo failed', e);
+    }
+    if (settled && (settled.released || []).length && pipelineDirs.length) {
+      try {
+        const seen = new Set((settled.released || []).map((r) => r.taskId));
+        for (const row of reclaimExpired({ pipelineDirs, now: now(), env })) {
+          if (seen.has(row.taskId)) continue;
+          seen.add(row.taskId);
+          counts.reclaimed += 1;
+        }
+      } catch (e) {
+        counts.failed += 1;
+        console.error('settle: reclaimExpired failed', e);
+      }
+    }
+    try {
+      for (const o of findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env))) {
+        console.log(`settle: orphan leasedTo taskId=${o.taskId} node=${o.node}`);
+      }
+    } catch (e) {
+      counts.failed += 1;
+      console.error('settle: orphan check failed', e);
+    }
+    console.log(`settle: settled=${counts.settled} reclaimed=${counts.reclaimed} renewed=${counts.renewed} failed=${counts.failed} via=${via}`);
+    return counts;
+  };
+  // Arms a settle timer for every lease already 'lent' in the ledger. Called once at startup.
+  const armExistingLeases = () => {
+    for (const lease of listLeases(env)) {
+      if (lease && lease.state === 'lent') armSettle(lease.taskId, Date.parse(lease.expiresAt), onDue);
+    }
   };
 
   const handleClaim = async (res, payload, registered) => {
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
     if (registered && registered.paused) return idle();
-    try {
-      await settleExpired({ askNode: settleAskNode, pipelineDirs, now: now(), env });
-    } catch (e) { /* settle is best effort: a failed settlement must not fail the claim */ }
-    try {
-      releaseStaleLeasedTo({ pipelineDirs, env });
-    } catch (e) { /* healing is best effort too: it never fails a claim */ }
+    await runSettlePass('claim');
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string') : [];
     const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held });
     if (!result || !result.task) return idle();
+    if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);
     return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo });
   };
 
@@ -158,6 +232,7 @@ function createServer({
     if (typeof payload.taskId !== 'string' || !payload.taskId) return send(res, 400, { ok: false, error: 'taskId required' });
     if (typeof recordEvent !== 'function') return send(res, 503, { ok: false, error: 'events unavailable' });
     await recordEvent({ id: payload.id, taskId: payload.taskId, event: payload.event });
+    if (payload.event === 'merged') disarmSettle(payload.taskId);
     return send(res, 200, { ok: true });
   };
 
@@ -167,6 +242,7 @@ function createServer({
     if (!lease || lease.nodeId !== payload.id) return send(res, 409, { ok: false, error: 'lease is not held by this node' });
     const returned = release(payload.taskId, { env });
     if (!returned) return send(res, 409, { ok: false, error: 'no lent lease for this task' });
+    disarmSettle(payload.taskId);
     clearLeasedTo(payload.taskId, lease.nodeId, pipelineDirs);
     return send(res, 200, { ok: true });
   };
@@ -178,7 +254,7 @@ function createServer({
     '/release': handleRelease,
   };
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       const url = String(req.url || '').split('?')[0];
       const route = Object.prototype.hasOwnProperty.call(routes, url) ? routes[url] : null;
@@ -206,16 +282,20 @@ function createServer({
       return send(res, 500, { ok: false, error: 'internal error' });
     }
   });
+  server.armExistingLeases = armExistingLeases;
+  return server;
 }
 
 if (require.main === module) {
   const host = String(process.env.AGENT_MANAGER_NODES_BIND || '').trim() || '127.0.0.1';
   const port = Number(process.env.AGENT_MANAGER_NODES_PORT) || 7471;
   // The standalone service records node events on the lease ledger and claims from the pipelines named in AGENT_MANAGER_NODE_PIPELINE_DIRS.
-  createServer({
+  const server = createServer({
     recordEvent: (e) => require('./lease-ledger.js').recordEvent(e.taskId, e.event),
     pipelineDirs: parsePipelineDirs(process.env.AGENT_MANAGER_NODE_PIPELINE_DIRS),
-  }).listen(port, host, () => process.stdout.write(`node registry intake listening on ${host}:${port}\n`));
+  });
+  server.armExistingLeases();
+  server.listen(port, host, () => process.stdout.write(`node registry intake listening on ${host}:${port}\n`));
 }
 
 module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs };

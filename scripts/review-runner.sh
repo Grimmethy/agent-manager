@@ -266,6 +266,22 @@ while :; do
   # immediately after an 'approved' result; this script's single `while :; do ... sleep
   # 30; done` loop has no equivalent fast-repeat path, so processing the whole snapshot
   # per tick is what keeps a backlog from taking N*30s longer than it needs to).
+  # Critical-first order (HUB1117): review-picker.js reorders the mtime list above (critical task and its hub pieces first, then premium, then the rest).
+  # Skipped in the filter-only modes, which already narrow the list. The slot is read by node inside review-picker.js, not in bash.
+  if ! { "$TICK_NODE_DRAFT_ONLY" || "$TICK_PREMIUM_ONLY"; } && (( ${#items[@]} > 1 )); then
+    picker_out="$(node "${PACKAGE_SRC_DIR}/review-picker.js" "$review_dir" "${INSTANCES_DIR}/critical-state.json" "$(basename "$PIPELINE_DIR")" 2>>"$LOG_FILE")" || picker_out=""
+    if [[ -n "$picker_out" ]]; then
+      items=()
+      while IFS=$'\t' read -r p_proj p_name p_id p_reason p_passed; do
+        [[ -n "$p_name" ]] || continue
+        items+=("$p_name")
+        printf 'picked %s/%s reason=%s\n' "$p_proj" "$p_id" "$p_reason" >>"$LOG_FILE"
+        if [[ "$p_reason" == critical ]] && (( p_passed > 0 )); then
+          printf 'critical-first: moved %s ahead of %s items\n' "$p_id" "$p_passed" >>"$LOG_FILE"
+        fi
+      done <<< "$picker_out"
+    fi
+  fi
   # Review path is single-lane: the reviewer is always Ornith (see header, line 96), so no lane gate applies to this loop.
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item

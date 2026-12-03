@@ -606,6 +606,24 @@ class MergeLockBusy(Exception):
 # import; by the time a helper runs, app.py is fully initialised and the import is a dict
 # lookup (and tests patch these names on `app`). ---
 
+def _piece_for_branch(hub, branch):
+    """The hub's piece (its `subTasks` entry) whose branch is `branch`, or None.
+
+    `hub["pieceBranches"]` maps piece_id -> branch name. A single-branch hub has no
+    pieceBranches entry for the branch, so this returns None and the caller keeps the
+    whole-hub readiness gate."""
+    piece_branches = hub.get("pieceBranches") or {}
+    if not isinstance(piece_branches, dict):
+        return None
+    piece_id = next((pid for pid, b in piece_branches.items() if b == branch), None)
+    if piece_id is None:
+        return None
+    for st in hub.get("subTasks") or []:
+        if str(st.get("id") or st.get("pieceId") or "") == str(piece_id):
+            return st
+    return None
+
+
 def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     """Step 1: prove this branch is one THIS process itself offered, then run the two
     409 gates (unmerged hub sibling that would conflict, then a hub that is not finished).
@@ -655,7 +673,21 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     # branch still missing its wiring commit + integration-gate pass) is not safe to merge
     # -- doing so 404s the moved routes. Block it unless the caller explicitly forces.
     hub = match.get("hub")
-    if hub and not hub.get("readyToMerge") and not force:
+    piece = _piece_for_branch(hub, branch) if hub else None
+    if piece is not None:
+        # A piece branch of a hub is judged on ITS OWN readiness, not the whole hub's: a
+        # ready piece merges while its hub is still coordinating. Never forced: an unready
+        # piece is refused and its unmet prerequisite is named.
+        if not piece.get("readyToMerge"):
+            deps = [str(d) for d in (piece.get("dependsOn") or [])]
+            raise PermissionError(
+                f"'{branch}' is piece {piece.get('id') or piece.get('pieceId') or '?'} of coordinator "
+                f"hub {hub.get('id')}, which is not ready to merge yet (phase: "
+                f"{piece.get('phase') or 'unknown'}"
+                + (f"; waits on piece(s): {', '.join(deps)}" if deps else "")
+                + "). Merge its prerequisite piece(s) first."
+            )
+    elif hub and not hub.get("readyToMerge") and not force:
         prog = hub.get("progress") or {}
         gate = (hub.get("integrationGate") or {}).get("status")
         raise PermissionError(

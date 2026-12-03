@@ -13,8 +13,7 @@
 //   401 missing or wrong token, 403 the request does not come from AGENT_MANAGER_LENDER_ADDRESS (when that is set), 404 any other path,
 //   405 any other method on /status.
 //
-// The /status endpoint answers where a task is in the pipeline without modifying anything. 'in-progress' means the record is in queue/adhoc, pending,
-// drafting, review, approved, node-outbox or coordinating. 'merged' means the record is in queue/done with a mergedAt, or its history has an 'applied' stage
+// The /status endpoint answers where a task is in the pipeline without modifying anything. 'in-progress' means the record is in queue/drafting, review, approved, node-outbox or coordinating. A copy only in queue/adhoc or queue/pending is 'unknown'. 'merged' means the record is in queue/done with a mergedAt, or its history has an 'applied' stage
 // and its branch is an ancestor of origin/<base> (checked via an injectable git function, default git merge-base --is-ancestor). Anything else is 'unknown'.
 //
 // The record is written, stamped with `leasedTo: <lease.nodeId>`, atomically into <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc/<id>.json.
@@ -95,13 +94,13 @@ function validateStatusBody(body) {
 }
 
 // Detects where a task is in the pipeline without modifying anything.
-// 'in-progress' = record is in queue/adhoc, pending, drafting, review, approved, node-outbox or coordinating.
+// 'in-progress' = record is in queue/drafting, review, approved, node-outbox or coordinating. A copy only in queue/adhoc or queue/pending is 'unknown'.
 // 'merged' = record is in queue/done with mergedAt, OR history has applied stage and branch is ancestor of origin/<base>.
 // 'blocked' = record is in queue/blocked or queue/needs-clarification (and is not merged): the node cannot go on with it, so wok should take it back.
 // 'unknown' = anything else (awaiting-confirm, absent).
 function detectTaskState(taskId, pipelineDir, gitFn, repoDir = process.cwd(), { env = process.env, baseGitFn = defaultBaseGitFn } = {}) {
   const queueDir = path.join(pipelineDir, 'queue');
-  const inProgressStates = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'node-outbox', 'coordinating'];
+  const inProgressStates = ['drafting', 'review', 'approved', 'node-outbox', 'coordinating'];
   for (const state of inProgressStates) {
     const file = path.join(queueDir, state, `${taskId}.json`);
     if (fs.existsSync(file)) return 'in-progress';

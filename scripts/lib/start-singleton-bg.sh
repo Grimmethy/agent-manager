@@ -12,18 +12,20 @@
 #   - if LOCKFILE is already held the call is a silent no-op;
 #   - without flock, CMD still runs in the background, unlocked, with one warning on stderr.
 
+. "$(dirname "${BASH_SOURCE[0]}")/bg-priority.sh"
+
 start_singleton_bg() {
   local lockfile="$1" logfile="$2"
   shift 2
   if ! command -v flock >/dev/null 2>&1; then
     printf '[start-singleton-bg] flock not found -- starting %s in the background without a lock\n' "$1" >&2
-    ( "$@" >>"$logfile" 2>&1 & ) >/dev/null 2>&1
+    ( $(bg_priority_prefix) "$@" >>"$logfile" 2>&1 & ) >/dev/null 2>&1
     return 0
   fi
   (
     exec 9>"$lockfile" || exit 0
     flock -n 9 || exit 0
-    exec "$@" >>"$logfile" 2>&1
+    exec $(bg_priority_prefix) "$@" >>"$logfile" 2>&1
   ) >/dev/null 2>&1 &
   disown 2>/dev/null || true
   return 0

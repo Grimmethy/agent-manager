@@ -108,9 +108,15 @@ function rebuildStaleStackedBranch({ run, name, remote, mainBranch }) {
   const dry = dryRunConflictPaths({ run, mainRef, oldSha });
   try { run(['checkout', '-B', name, rescue]); } catch { try { run(['checkout', '-B', name, oldSha]); } catch { /* best-effort */ } }
   const paths = [...new Set([...failedPaths, ...dry])];
+  const stepName = kept && kept.length > 0 ? 'cherry-pick' : 'rebase';
+  const reason = paths.length ? `conflicting paths: ${paths.join(', ')}` : 'no conflicting paths reported';
   throw new Error(
-    `prepareStackedBranch: ${remote} is based on a stale point of ${mainBranch} (main has moved on since this rolling branch was last built) and neither merging the current ${mainBranch} into it nor rebasing its still-unmerged commits onto it worked -- needs a human to reconcile, not an automatic sync: merge-aware rebase and cherry-pick replay both conflicted (old tip kept on ${rescue}); conflicting paths: ${paths.length ? paths.join(', ') : '(unknown)'}`,
+    `prepareStackedBranch: ${stepName} failed: ${reason} (old tip kept on ${rescue})`,
   );
 }
 
-module.exports = { rebuildStaleStackedBranch, keptCommitShas };
+function prepareStackedBranch({ run, name, remote, mainBranch }) {
+  return rebuildStaleStackedBranch({ run, name, remote, mainBranch });
+}
+
+module.exports = { rebuildStaleStackedBranch, prepareStackedBranch, keptCommitShas };

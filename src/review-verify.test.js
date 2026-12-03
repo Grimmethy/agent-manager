@@ -99,6 +99,13 @@ describe('capFailureMessages with test names (plain strings)', () => {
     assert.deepEqual(withDiff.filter((n) => onBase.includes(n)), ['already red on the base']);
   });
 
+  it('unwraps an object message to its text, never [object Object]', () => {
+    const result = capFailureMessages([{ name: 'test1', message: { message: 'inner text' } }], 100);
+    assert.equal(result[0].name, 'test1');
+    assert.equal(result[0].message, 'inner text');
+    assert.ok(!result[0].message.includes('[object Object]'));
+  });
+
   it('caps objects and leaves names alone in a mixed list', () => {
     const result = capFailureMessages(['a name', { name: 't', message: 'y'.repeat(30) }], 10);
     assert.equal(result[0], 'a name');

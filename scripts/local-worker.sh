@@ -889,6 +889,10 @@ while :; do                                                                     
   fi
   lane_warm_after_pause "$INSTANCE_ID" "$HEARTBEAT_MODEL" "$STARTED_AT"   # no-op unless the lease was just released: reload the model before claiming
 
+  # A lane switched on for one pinned task turns itself off as soon as that task has left it (cloud_settle_pin, src/pinned-lane-cli.js settle). Settle FIRST
+  # so an endpoint-down or RAM-yield tick still clears the pin before any other work runs -- the lane must not claim anything while a pin is pending.
+  cloud_settle_pin "$INSTANCE_ID"
+
   # Endpoint circuit breaker (2026-10-23, Grimmethy: the rx580 lane sat idle for 12 h after grimm hard-reset and its Ollama never came back; "this is a recurring
   # event"). While this lane's Ollama endpoint does not answer, claim and resume NOTHING: every draft would fail identically, burn the task's infra requeue
   # rounds and park it in blocked/ (540 failed ticks and six parked tasks that night). Wait and re-probe instead; the heartbeat says why (pass
@@ -917,9 +921,6 @@ while :; do                                                                     
     sleep "${ORC_TICK_SECS:-30}"
     continue
   fi
-
-  # A lane switched on for one pinned task turns itself off as soon as that task has left it (cloud_settle_pin, src/pinned-lane-cli.js settle).
-  cloud_settle_pin "$INSTANCE_ID"
 
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
@@ -1093,6 +1094,13 @@ while :; do                                                                     
       items+=("$name")
     done < <(node "${PACKAGE_SRC_DIR}/next-claimable-task.js" "$pdir" "$INSTANCE_ID" --with-premium 2>/dev/null)
 
+    # Pin gate: a cloud lane with an active pin may only claim the pinned task. Read the pin file directly (waitingOrWorkingPin returns null for finished pins, so it cannot be used here).
+    PIN_FILE="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${INSTANCE_ID}.json"
+    PINNED_TASK_ID=""
+    if [[ -f "$PIN_FILE" ]]; then
+      PINNED_TASK_ID=$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.taskId||"")}catch(e){}' "$PIN_FILE" 2>/dev/null) || PINNED_TASK_ID=""
+    fi
+
     # Iterate each pending draft, process if ready:
     for name in "${items[@]}"; do                                             # loop over collected filenames one at a time — bash array iteration via `${array[@]}` syntax (each element becomes separate word when quoted). Equivalent of PowerShell's `foreach ($item in $drafts)` which we're mirroring here since both languages use the same conceptual model for "do this to every X in collection".
       wpath="${pdir:?}/$name"                                                     # full path to file being processed — ${pdir?} forces pdir to be defined (prevents silently using empty var that would otherwise expand to /filename with leading slash). We're inside process substitution so pdir is available via outer-shell variable inheritance; bash doesn't strictly enforce this for local scopes but we use ? expansion for safety since typos in $pdir could write files to unexpected locations which would be confusing debugging story.
@@ -1112,6 +1120,12 @@ while :; do                                                                     
         if [[ -n "$task_id" ]]; then                                            # guard: only mark success if some task id came back — same pattern as PowerShell's `$id = $result | ConvertTo-Json -Depth 3 | ... ; if ($null -ne $Id){...}; }'` conditional check that follows the data flow from parsing through to use.
           claim_succeeded=true                                                   # set to true only after successful extraction — mirrors what `try { $ok = true; ... } catch {}; if($ok)...` would do in PowerShell for same intent. We use explicit boolean assignment via string-true/strings-false rather than relying on exit codes being reliable because node's output can silently fail without non-zero exit code (e.g. malformed JSON that returns undefined taskId).
         fi
+      fi
+
+      # Pin gate: if this lane has an active pin, only the pinned task may be claimed. The pin file is read once before the loop; if settle just cleared it, PINNED_TASK_ID is empty and the gate is a no-op.
+      if [[ -n "$PINNED_TASK_ID" && "$task_id" != "$PINNED_TASK_ID" ]]; then
+        printf '[worker-%s] pin gate: skipping %s (pinned to %s)\\n' "$INSTANCE_ID" "$task_id" "$PINNED_TASK_ID" >&2
+        continue
       fi
 
       # (Lane/tier filtering no longer exists: src/next-claimable-task.js returns every task this
