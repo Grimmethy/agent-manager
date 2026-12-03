@@ -726,3 +726,26 @@ Eliminates dead code that could confuse future readers about the testing strateg
 
 **SIDE-FINDING**: Misleading test-instruction comment
 The comment on lines 22-23 of `src/rx580-automation.js` references "calling the internal reset exposed for testing" which no longer exists. This could cause future developers to search for a non-existent reset function or assume the module has a testing API it doesn't actually expose.
+
+### AC-48 · Remove unused `shmInodeStats` export from `shm-sweep-status.js`
+Strength: Strong
+Symbol: shmInodeStats
+
+**Strength:** Strong
+
+**Files:** `src/shm-sweep-status.js`
+
+**Problem:**
+The function `shmInodeStats` is defined at lines 58-71 of `src/shm-sweep-status.js` and exported on line 75, but no production code in the codebase imports or calls it. A static grep found zero call sites across the entire repository. The only consumer is `test/shm-sweep-status.test.js`, which only verifies the module's exports. The export appears to be a leftover from a previous version of the codebase.
+
+**Solution:**
+Remove the `shmInodeStats` function definition (lines 58-71) and its corresponding entry from the `module.exports` object (line 75) in `src/shm-sweep-status.js`. No call sites need to be updated since none exist.
+
+**Benefits:**
+Eliminates dead code that could confuse future readers about the module's purpose. Reduces the public API surface of the module to only the functions that are actually used (`readLastLedgerLine`).
+
+---
+
+**Verdict: GENUINE**
+
+The function `shmInodeStats` is genuinely dead code. The static call-site search returned zero results, the only file referencing the module is a test file, and there are no dynamic usage patterns (string-based references, eval, dynamic require) that would bypass static analysis. The export is a leftover that can be safely removed.
