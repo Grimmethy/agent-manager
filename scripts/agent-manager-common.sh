@@ -698,7 +698,7 @@ write_heartbeat_file() {
   # Approved currentPass values -- must match APPROVED_PASS_SET in src/heartbeat.js (HUB1142).
   if [[ -n "$pass" ]]; then
     case "$pass" in
-      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|planlimit) ;;
+      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|planlimit|orient|plan-critique|implement-retry|decompose-check|candidate-premise|deep-dive-grounding|local-agentic-write) ;;
       *) echo "write_heartbeat_file: unapproved currentPass \"$pass\"" >&2; return 1 ;;
     esac
   fi
