@@ -1295,6 +1295,39 @@ test('prepareAdhocWorktree succeeds again for the same task id after its working
   }
 });
 
+test('prepareAdhocWorktree recovers from a leftover directory and branch at its deterministic paths, leaving exactly one worktree there', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  try {
+    const { worktreeDir, branchName } = agenticWorktreePaths('sync-check-leftover-dir-test');
+    fs.mkdirSync(worktreeDir, { recursive: true });
+    fs.writeFileSync(path.join(worktreeDir, 'stale.txt'), 'leftover\n');
+    execFileSync('git', ['branch', branchName, 'main'], { cwd: repoDir, encoding: 'utf8' });
+
+    const prep = prepareAdhocWorktree(repoDir, 'main', worktreeDir, branchName);
+    assert.equal(prep.ok, true, `expected ok, got: ${prep.reason}`);
+    assert.equal(fs.existsSync(path.join(worktreeDir, 'stale.txt')), false, 'the stale leftover file should be gone');
+
+    const list = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repoDir, encoding: 'utf8' });
+    const entries = list.split('\n').filter(l => l.startsWith('worktree ') && l.includes(path.basename(worktreeDir)));
+    assert.equal(entries.length, 1, `expected exactly one worktree at ${worktreeDir}, got: ${entries.join(', ')}`);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareAdhocWorktree returns ok:false with a reason naming the fetch when origin cannot be fetched', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  try {
+    execFileSync('git', ['remote', 'remove', 'origin'], { cwd: repoDir, encoding: 'utf8' });
+    const { worktreeDir, branchName } = agenticWorktreePaths('sync-check-fetch-fail-test');
+    const prep = prepareAdhocWorktree(repoDir, 'main', worktreeDir, branchName);
+    assert.equal(prep.ok, false);
+    assert.match(prep.reason, /fetch/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 // --- runAgenticDraftInWorktree: stacked-branch worktree base (2026-09-08 incident) ---
 
 // A sibling task's commit lives ONLY on the shared stacked branch, never merged to main --
@@ -1487,5 +1520,58 @@ test('resolveAgenticDraft: forcedSummary with REAL text but no RESOLUTION line s
     assert.equal(out.needsClarification, true);
     assert.equal(task.adhocResolution, 'needs-human-decision');
     assert.ok(!task.turnBudgetExhausted);
+  });
+});
+
+test('resolveAgenticDraft: premature budget-exhausted tag (9 of 35) with partial diff still requeues, but does not spend a continuation', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    const task = { id: 'prem-1', agenticContinuationCount: 0 };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nout of budget', forcedSummary: false, turnsUsed: 9, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+      maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.agenticContinuationCount, 0);
+    assert.match(task.priorPartialDiff, /a\.txt/);
+    assert.deepEqual(task.prematureBudgetTag, { turnsUsed: 9, maxTurns: 35 });
+    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+  });
+});
+
+test('resolveAgenticDraft: budget-exhausted tag at 30 of 35 turns is NOT premature and still spends a continuation', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    const task = { id: 'prem-2', agenticContinuationCount: 0 };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nout of budget', forcedSummary: false, turnsUsed: 30, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+      maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.agenticContinuationCount, 1);
+    assert.equal(task.prematureBudgetTag, undefined);
+    assert.doesNotMatch(out.blockedReason, /premature budget tag/);
+  });
+});
+
+test('resolveAgenticDraft: premature budget-exhausted tag with unset agenticContinuationCount renders 0/2, not undefined/2', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    // NOTE: agenticContinuationCount is intentionally OMITTED -- the bug only surfaces when
+    // the field is absent from the input task, so setting it to 0 above (in other tests)
+    // would mask the defect.
+    const task = { id: 'prem-undef' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nout of budget', forcedSummary: false, turnsUsed: 9, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+      maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.agenticContinuationCount, undefined, 'the premature path must not write the counter');
+    assert.doesNotMatch(out.blockedReason, /undefined/);
+    assert.match(out.blockedReason, /continuation 0\/2/);
+    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
   });
 });

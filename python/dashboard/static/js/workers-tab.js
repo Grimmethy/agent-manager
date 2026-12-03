@@ -54,15 +54,6 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   await renderWorkers();
 }
 
-async function setClaudePaused(paused) {
-  await fetch('/api/claude-pause', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paused }),
-  });
-  await renderWorkers();
-}
-
 async function toggleWorkerExpand(instanceId) {
   expandedWorkerId = expandedWorkerId === instanceId ? null : instanceId;
   await renderWorkers();
@@ -191,15 +182,11 @@ async function refreshNewestCompletedTasks() {
   }
 }
 
-// The Workers tab's top bar: the view toggle and the Pause Claude checkbox (moved out of renderWorkers to keep it under its size-ratchet cap).
+// The Workers tab's top bar: the view toggle (moved out of renderWorkers to keep it under its size-ratchet cap).
 function buildWorkersFilterBarHtml(workerModels) {
   return `
     <div class="worker-filter-bar" style="margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px">
       ${typeof workersViewToggleHtml === 'function' ? workersViewToggleHtml('cards') : '<div></div>'}
-      <label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer" title="Stops every automated Claude call pipeline-wide (worker-reasoning's plan pass, adhoc/research's implement calls, review votes) until unchecked -- preserves your subscription's token budget.">
-        <input type="checkbox" id="claude-pause-toggle" style="margin:0" ${workerModels.claudePaused ? 'checked' : ''}>
-        Pause Claude (preserve subscription tokens)
-      </label>
     </div>
   `;
 }
@@ -239,7 +226,10 @@ async function renderWorkers(isPoll) {
   // call-level data (review-task.js's majorityVote never calls recordCall, see that
   // route's own docstring) so it keeps the existing terminal-state recent-tasks view.
   const expandedIsWorker = !!(expandedWorkerId && expandedWorkerId.startsWith('worker'));
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers] = await Promise.all([
+  // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
+  if (!isPoll) await refreshOwnerHoldsStrip();
+  const ownerHoldsStrip = getOwnerHoldsStripHtml();
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -262,7 +252,10 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/context-worker/impact').catch(() => null),
     // Pipeline-ops worker cards (pipeline-ops-workers-panel.js): fail soft the same way.
     fetchJson('/api/pipeline-ops-workers').catch(() => null),
+    // GPU session state (forge mode) so a stale card can say why it is yielding: fail soft, any failure counts as no session.
+    fetchJson('/api/pipeline/forge-mode').catch(() => null),
   ]);
+  const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
   // follow-up, Grimmethy after live-testing the override: "the only tasks I have
   // access to... are pipeline debrief tasks. The task I want, autodecomp, is in
@@ -309,7 +302,7 @@ async function renderWorkers(isPoll) {
   });
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
   const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
-    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance },
+    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
     { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
@@ -322,7 +315,7 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
@@ -332,7 +325,7 @@ async function renderWorkers(isPoll) {
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
         ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '') : ''}
         <div class="badge-col">
-          <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? 'STALE' : statusLabel(inst.status)}</span>
+          <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
           ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
           <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
           ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
@@ -343,6 +336,7 @@ async function renderWorkers(isPoll) {
         ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
         ${inst.currentTaskId && inst.hub ? ' · <span class="badge ok" title="This task belongs to hub ' + escapeAttr(inst.hub.label) + '" style="font-weight:700">🗂 ' + escapeHtml(hubTag(inst.hub)) + '</span>' : ''}
         ${inst.currentTaskId ? ' · working on <strong><a href="#" data-open-task-anywhere="' + escapeAttr(inst.currentTaskId) + '">' + escapeHtml(inst.currentTaskId) + '</a></strong>' + (inst.currentPass ? ' (' + escapeHtml(inst.currentPass) + ')' : '') + ' · ' + trajectoryLinkHtml(inst.currentTaskId) : ''}
+        ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId })) + '</span>' : ''}
         ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
         ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
       </div>
@@ -373,10 +367,6 @@ async function renderWorkers(isPoll) {
   if (typeof wireContextWorkerExpand === 'function') wireContextWorkerExpand(main, renderWorkers);
   if (typeof wirePipelineOpsWorkerSwitch === 'function') wirePipelineOpsWorkerSwitch(main);
   if (typeof wirePipelineOpsWorkerExpand === 'function') wirePipelineOpsWorkerExpand(main, renderWorkers);
-  const claudePauseToggle = main.querySelector('#claude-pause-toggle');
-  if (claudePauseToggle) {
-    claudePauseToggle.onchange = (e) => setClaudePaused(e.target.checked);
-  }
   main.querySelectorAll('.worker-model-select').forEach((sel) => {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => { e.stopPropagation(); setWorkerModel(sel.dataset.instanceId, sel.value); };

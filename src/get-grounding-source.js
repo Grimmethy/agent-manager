@@ -58,6 +58,36 @@ const LIVE_FETCH_MAX_CHARS_PER_FILE = 4000;
 const { extractRequestObjectTokens } = require('./request-object-tokens.js');
 const MAX_HITS_PER_OBJECT = 4;
 
+// 2026-11-04 (HUB0XXX): adhoc draft cites a field (e.g. `TEST_EXIT`) that lives in the
+// task's `promptContext` but the adhoc grounding source only ever included `rawText`.
+// The deterministic gate then flagged it as "ungrounded-field: TEST_EXIT in adhoc" and
+// disqualifed the draft before any review vote ran. Fix: when assembling the adhoc
+// grounding source, walk every string/array value in `promptContext` and include it so
+// the gate's lookup finds the value the draft legitimately cites.
+function extractPromptContextValues(promptContext) {
+  if (!promptContext || typeof promptContext !== 'object') return [];
+  const values = [];
+  function walk(obj) {
+    if (typeof obj === 'string') {
+      if (obj.trim()) values.push(obj);
+      return;
+    }
+    if (Array.isArray(obj)) {
+      for (const item of obj) walk(item);
+      return;
+    }
+    if (typeof obj === 'object') {
+      for (const key of Object.keys(obj)) {
+        walk(obj[key]);
+      }
+    }
+  }
+  for (const key of Object.keys(promptContext)) {
+    walk(promptContext[key]);
+  }
+  return values;
+}
+
 // The worklog tiers that belong to the task's current draft attempt: those whose `at` is not before the latest 'draft-started' history event. Pure.
 function tiersOfCurrentAttempt(tiers, history) {
   const list = Array.isArray(tiers) ? tiers : [];
@@ -314,6 +344,23 @@ function main() {
     if (pc.csvRow) parts.push(JSON.stringify(pc.csvRow));
     if (pc.body) parts.push(String(pc.body));
     if (pc.noteContent) parts.push(String(pc.noteContent));
+    // 2026-11-04: adhoc rawText is the human's original request -- the ONLY place TEST_EXIT
+    // (and similar identifiers) can appear for tasks like HUB0733/HUB0840/arch-import-anomalyco-opencode-168.
+    // Without this, any value the human named but no other pc field contains gets flagged as
+    // "ungrounded" even though it's literally in the request the draft is responding to.
+    // Always include rawText for adhoc so the human's own words are verifiable against the draft's claims.
+    if (task.domain === 'adhoc' && pc.rawText) parts.push(String(pc.rawText));
+    // 2026-11-04 (follow-up): rawText alone is not enough when TEST_EXIT lives in a
+    // different pc field (e.g. pc.goalMdFull, pc.body, or a nested structure). For adhoc,
+    // also dump every string/array value from promptContext so the deterministic gate's
+    // lookup has something to match against. This is the "all fields" approach that
+    // prevents false ungrounded-field flags regardless of which pc field holds the value.
+    if (task.domain === 'adhoc') {
+      const allValues = extractPromptContextValues(pc);
+      for (const val of allValues) {
+        if (val && !parts.includes(val)) parts.push(val);
+      }
+    }
     if (pc.files) {
       for (const f of [].concat(pc.files)) {
         if (f.content) parts.push(String(f.content));
@@ -438,10 +485,64 @@ function main() {
     if (objGrounding) parts.push(objGrounding);
   }
 
+  // 2026-11-03: recorded tool/command output from the task's own execution. The fact-check
+  // gate previously rejected drafts citing values (like shell exit codes) that appeared in
+  // the task's own toolCallLog but not in static source files -- the gate treated only
+  // static files as "grounding" and missed values produced by commands run during the task.
+  // This block extracts stdout, stderr, and exit codes from every tier's toolCallLog so
+  // they are available for the fact-check to confirm against.
+  if (task.draftAttempts) {
+    const recordedOutputs = extractRecordedToolOutput(task.draftAttempts);
+    if (recordedOutputs.length > 0) {
+      parts.push([
+        '=== RECORDED TOOL/COMMAND OUTPUT (from the task\'s own execution -- values the drafter ' +
+        'actually saw and produced. A claim matching this output is CONFIRMED by the task itself, ' +
+        'not fabricated. ===',
+        ...recordedOutputs,
+      ].join('\n'));
+    }
+  }
+
   process.stdout.write(parts.join('\n\n'));
 }
 
-module.exports = { tiersOfCurrentAttempt, extractLiveRepoGrounding, refreshFetchedFileContent, extractRequestObjectTokens, buildRequestObjectGrounding, main };
+// Extract recorded tool/command output from draft attempts. The actual shape is:
+//   task.draftAttempts[].tiers[].toolCallLog: [{ tool, args, result: { exitCode, stdout, stderr } }]
+// We extract stdout, stderr, and exit codes from each tool call, tagged with the tool name
+// and stage for traceability.
+function extractRecordedToolOutput(draftAttempts) {
+  if (!Array.isArray(draftAttempts)) return [];
+  const outputs = [];
+  for (const attempt of draftAttempts) {
+    if (!attempt || !Array.isArray(attempt.tiers)) continue;
+    for (const tier of attempt.tiers) {
+      if (!tier || !Array.isArray(tier.toolCallLog)) continue;
+      const stage = tier.stage || 'unknown';
+      for (const call of tier.toolCallLog) {
+        if (!call || typeof call !== 'object') continue;
+        const tool = call.tool || 'unknown';
+        const result = call.result;
+        if (!result || typeof result !== 'object') continue;
+        const lines = [];
+        if (result.exitCode !== undefined && result.exitCode !== null) {
+          lines.push(`  tool=${tool} exit_code=${result.exitCode}`);
+        }
+        if (result.stdout && typeof result.stdout === 'string' && result.stdout.trim()) {
+          lines.push(`  tool=${tool} stdout:\n${result.stdout}`);
+        }
+        if (result.stderr && typeof result.stderr === 'string' && result.stderr.trim()) {
+          lines.push(`  tool=${tool} stderr:\n${result.stderr}`);
+        }
+        if (lines.length > 0) {
+          outputs.push(`[stage=${stage}] ${lines.join('\n')}`);
+        }
+      }
+    }
+  }
+  return outputs;
+}
+
+module.exports = { tiersOfCurrentAttempt, extractLiveRepoGrounding, refreshFetchedFileContent, extractRequestObjectTokens, buildRequestObjectGrounding, extractRecordedToolOutput, main };
 
 if (require.main === module) {
   main();

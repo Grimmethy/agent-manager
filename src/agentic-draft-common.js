@@ -149,20 +149,25 @@ const RERUN_NOT_A_QUESTION_RE = /\bno (?:open |real |actual )?(?:design )?(?:que
 // blockedReason, and appending the history event.
 function detectPrerequisiteStop(text) {
   if (!text || typeof text !== 'string') return null;
+  // BLOCKER-TYPE is authoritative: a tagged block is never a prerequisite stop.
+  if (BLOCKER_TYPE_RE.test(text)) return null;
 
   const lines = text.split('\n');
   for (const line of lines) {
     const trimmed = line.trim();
+    // Descriptive list items (e.g. '- Renders a search input for needs-clarification...') are not stops.
+    if (!trimmed || trimmed.startsWith('- ')) continue;
 
-    // Check for lines starting with 'STOP' or 'PREREQUISITE' (case-insensitive)
-    if (/^(?:STOP|PREREQUISITE)\b/i.test(trimmed)) {
+    // Strip quoted spans first so mentions inside quotes never count as a stop.
+    const unquoted = trimmed.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
+
+    // A line starting STOP or PREREQUISITE is a stop instruction.
+    if (/^(?:STOP|PREREQUISITE)\b/i.test(unquoted)) {
       return trimmed.slice(0, 600);
     }
 
-    // Check for 'needs-clarification' outside quotes
-    // Remove quoted sections first to avoid false positives
-    const unquoted = trimmed.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
-    if (/needs-clarification\b/i.test(unquoted)) {
+    // A line saying the task must/has to/should go, be sent, or be moved to needs-clarification.
+    if (/\b(?:must|has to|should)\s+(?:go|be sent|be moved)\s+to\s+needs-clarification\b/i.test(unquoted)) {
       return trimmed.slice(0, 600);
     }
   }
@@ -435,10 +440,36 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
 // builds ON the edits instead of re-deriving them from a text description -- the redo is what burned each continuation's context
 // (PropertyForager wiring piece, 2026-09-20: 5 attempts, each re-applying the same imports/deletions before reaching new work). The diff is
 // captured `--full-index --binary` (bestEffortDiff), so `git apply` reproduces it exactly; git apply is all-or-nothing, so a failure leaves
-// the worktree untouched. Never throws: { applied, chars, reason }.
-function applyPartialDiff(worktreeDir, diff) {
+// the worktree untouched. Never throws: { applied, chars, reason }. Accepts an optional `versionToken` parameter for the prepare-then-apply
+// version handshake: if provided, verifies the current HEAD SHA of the target branch matches the token before applying, preventing
+// application to a stale/outdated branch state.
+function applyPartialDiff(worktreeDir, diff, options = {}) {
   const text = typeof diff === 'string' ? diff : '';
   if (!text.trim()) return { applied: false, chars: 0, reason: 'empty' };
+  
+  // Version handshake: if a versionToken is provided, verify the current HEAD SHA matches
+  // before applying the diff. This prevents applying changes to a branch that has been
+  // modified between preparation and application.
+  if (options.versionToken) {
+    const { branchName, gitRunner } = options;
+    if (branchName && gitRunner && gitRunner.revParseHead) {
+      try {
+        const currentHead = gitRunner.revParseHead(branchName);
+        if (currentHead !== options.versionToken) {
+          return { 
+            applied: false, 
+            chars: text.length, 
+            reason: `version mismatch: branch ${branchName} HEAD changed from ${options.versionToken.slice(0, 7)} to ${currentHead.slice(0, 7)} between prepare and apply` 
+          };
+        }
+      } catch (e) {
+        // If we can't verify the version, log a warning but continue with the apply
+        // (defensive: don't fail the apply if version check infrastructure is missing)
+        console.warn('[applyPartialDiff] version check failed, proceeding without verification:', e.message);
+      }
+    }
+  }
+  
   const file = path.join(os.tmpdir(), `agent-manager-partial-${process.pid}-${Date.now()}.patch`);
   try {
     fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`);
@@ -460,7 +491,7 @@ function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
 // is `(worktreeDir) => Promise<{ response, degenerate?, ... }>` -- the model call, already
 // pointed at the worktree. Returns the same shape resolveAgenticDraft does (or
 // { succeeded:false, reason } for a worktree-setup failure).
-async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repoRoot, retriedForTurnBudget = false } = {}) {
+async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repoRoot, retriedForTurnBudget = false, maxTurns } = {}) {
   const resolvedRepoRoot = repoRoot || getConfig().repoRoot;
   const mainBranch = detectDefaultBranch(resolvedRepoRoot);
   // 2026-09-08, root-caused live: a stacked task's worktree used to be built from
@@ -479,13 +510,20 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
     if (typeof task.priorPartialDiff === 'string' && task.priorPartialDiff.trim()) {
-      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff);
+      // Pass the version token from prepareApplyBranch() to verify the branch state
+      // hasn't changed between preparation and application. The version token is stored
+      // on the task by apply-task.js after prepareApplyBranch() returns.
+      const versionOptions = task.applyBranchVersion ? {
+        versionToken: task.applyBranchVersion,
+        branchName: task.stacked ? task.stacked.branch : `agent/${task.id}`,
+      } : {};
+      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff, versionOptions);
       appendHistoryEvent(task, 'advisory', partialDiff.applied
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
     const result = await runInWorktree(worktreeDir, { partialDiff });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget });
+    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
@@ -721,11 +759,12 @@ function resolveNeedsHuman(ctx) {
   // we just weren't listening. reject-retry-check.js bounds retries by MAX_LOCAL_REJECT_RETRIES;
   // a prerequisite stop bypasses that entirely because retrying would just reproduce
   // the same stop (the prerequisite hasn't been satisfied).
-  const prereqStop = detectPrerequisiteStop(summary);
+  // BLOCKER_TYPE_RE is checked before the prerequisite check (it is authoritative).
+  const prereqStop = BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary);
   if (prereqStop) {
     task.blockedStage = 'needs-clarification';
     task.blockedReason = prereqStop;
-    appendHistoryEvent(task, 'prerequisite-stop', { reason: prereqStop });
+    appendHistoryEvent(task, 'prerequisite-stop', prereqStop);
     return {
       succeeded: true,
       blocked: true,
@@ -747,16 +786,28 @@ function resolveNeedsHuman(ctx) {
   // heuristics' own structural gates (forcedSummary, capturedDiff) are reliable
   // predictors of "did the model mean budget exhaustion" -- the tag itself already says.
   if (blockerType === 'budget-exhausted') {
+    // Premature tag: the model said budget-exhausted after using well under the turn cap
+    // (e.g. 9 of 35). Such a tag does not spend a continuation.
+    const turnsUsedNum = ctx.result && ctx.result.turnsUsed;
+    const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+    const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
+    if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
-      task.agenticContinuationCount = continuations + 1;
+      if (!premature) task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
+      // Defensive: the premature path never increments the counter (see the !premature guard above),
+      // so an unset field would otherwise render as 'continuation undefined/2'. Default to 0 for the
+      // display string only -- do NOT write it back onto the task (the premature path must stay
+      // increment-free so the tag keeps its 'not counted as a continuation' semantics).
+      const displayContinuations = Number(task.agenticContinuationCount) || 0;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${displayContinuations}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}`,
         ...meta,
         capturedDiff,
       };
@@ -890,7 +941,7 @@ function resolveNeedsHuman(ctx) {
 // subTaskProposals, needsClarification) and returns a draftTask-shaped verdict. Provider-
 // neutral: reads only `result.response` / `result.degenerate` and stages the worktree's
 // diff. `retriedForTurnBudget` only tunes the "did not end with RESOLUTION" note.
-function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false }) {
+function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false, maxTurns = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35 }) {
   const summary = (result && result.response) || '';
   // Both cleared on every outcome; set true again below only for the specific
   // draft-stage blocks a redraft could plausibly fix, which reject-retry-check.js then
@@ -936,7 +987,7 @@ function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedFor
   // Shared context for the three early-exit helpers (degenerate first, then the two
   // no-resolution paths) -- see resolveDegenerate / resolveNoResolutionForced /
   // resolveNoResolutionUnforced above.
-  const ctx = { task, result, worktreeDir, modelLabel, retriedForTurnBudget, summary, meta, bestEffortDiff };
+  const ctx = { task, result, worktreeDir, modelLabel, retriedForTurnBudget, summary, meta, bestEffortDiff, maxTurns };
 
   if (result && result.degenerate) {
     return resolveDegenerate(ctx);

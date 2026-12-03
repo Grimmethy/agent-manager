@@ -386,5 +386,111 @@ class NonAssignableHeartbeatTest(AssignTaskTestBase):
         self.assertIn(self.RUNNER, cards)
         self.assertIs(cards[self.RUNNER].get("assignable"), False)
 
+class ProjectParamTest(AssignTaskTestBase):
+    """FF-3/3a: both assign-task and assignable-tasks accept an optional `project`
+    parameter that routes the operation to a registered project's queue instead of
+    the active one. This covers the new behaviour without touching the existing
+    default-path tests above."""
+
+    def setUp(self):
+        super().setUp()
+        # The active project's queue is self.queue. Add a second "registered" project
+        # whose queue lives at self.queue / ".." / "other-project" / queue -- but since
+        # TemporaryDirectory gives us a real path, we build a sibling dir and point the
+        # project registry at it.
+        self.other_root = Path(self._tmp.name) / "other-project"
+        self.other_queue = self.other_root / "queue" / "pending"
+        self.other_queue.mkdir(parents=True)
+        self._reg_patch = mock.patch(
+            "app.read_project_registry",
+            return_value=[{"label": "other-project", "pipelineDir": str(self.other_root)}],
+        )
+        self._reg_patch.start()
+
+    def tearDown(self):
+        self._reg_patch.stop()
+        super().tearDown()
+
+    def _post_with_project(self, instance_id, task_id, project=None):
+        body = {"taskId": task_id}
+        if project is not None:
+            body["project"] = project
+        return self.client.post(
+            f"/api/instances/{instance_id}/assign-task",
+            data=json.dumps(body), content_type="application/json",
+        )
+
+    # --- assign-task, project branch ---
+
+    def test_assign_task_writes_to_project_queue_when_project_given(self):
+        self._hb("worker-1", status="idle", pass_="idle", pid=None, task_id=None)
+        self._pending_task("t-active")  # goes into the active project's pending/
+        # Place the task in the OTHER project's pending/ instead.
+        other_pending = self.other_queue
+        other_pending.mkdir(parents=True, exist_ok=True)
+        obj = {"id": "t-other", "title": "Other project task", "source": "adhoc", "history": []}
+        (other_pending / "t-other.json").write_text(json.dumps(obj), encoding="utf-8")
+
+        resp = self._post_with_project("worker-1", "t-other", project="other-project")
+
+        self.assertEqual(resp.status_code, 200)
+        pinned = json.loads((other_pending / "t-other.json").read_text())
+        self.assertEqual(pinned["pinnedWorker"], "worker-1")
+        self.assertTrue(any(h["stage"] == "operator-assigned" for h in pinned["history"]))
+        # The active project's pending/ is untouched.
+        self.assertFalse((self.queue / "pending" / "t-other.json").exists())
+
+    def test_assign_task_without_project_uses_active_queue(self):
+        self._hb("worker-1", status="idle", pass_="idle", pid=None, task_id=None)
+        self._pending_task("t-active")
+
+        resp = self._post_with_project("worker-1", "t-active")
+
+        self.assertEqual(resp.status_code, 200)
+        pinned = json.loads((self.queue / "pending" / "t-active.json").read_text())
+        self.assertEqual(pinned["pinnedWorker"], "worker-1")
+
+    def test_assign_task_rejects_unregistered_project_without_writing(self):
+        self._hb("worker-1", status="idle", pass_="idle", pid=None, task_id=None)
+        self._pending_task("t-active")
+
+        resp = self._post_with_project("worker-1", "t-active", project="does-not-exist")
+
+        self.assertEqual(resp.status_code, 404)
+        pending = json.loads((self.queue / "pending" / "t-active.json").read_text())
+        self.assertNotIn("pinnedWorker", pending)
+
+    # --- assignable-tasks, project branch ---
+
+    def test_assignable_tasks_lists_from_project_queue_when_project_given(self):
+        self._hb("worker-1", status="idle", pass_="idle", pid=None, task_id=None)
+        # Put a task in the OTHER project's pending/
+        other_pending = self.other_queue
+        other_pending.mkdir(parents=True, exist_ok=True)
+        obj = {"id": "t-other", "title": "Other project task", "source": "adhoc", "history": []}
+        (other_pending / "t-other.json").write_text(json.dumps(obj), encoding="utf-8")
+
+        resp = self.client.get(
+            "/api/instances/worker-1/assignable-tasks",
+            query_string={"project": "other-project"},
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        items = resp.get_json()["items"]
+        ids = {i["id"] for i in items}
+        self.assertIn("t-other", ids)
+
+    def test_assignable_tasks_without_project_uses_active_queue(self):
+        self._hb("worker-1", status="idle", pass_="idle", pid=None, task_id=None)
+        self._pending_task("t-active")
+
+        resp = self.client.get("/api/instances/worker-1/assignable-tasks")
+
+        self.assertEqual(resp.status_code, 200)
+        items = resp.get_json()["items"]
+        ids = {i["id"] for i in items}
+        self.assertIn("t-active", ids)
+
+
 if __name__ == "__main__":
     unittest.main()

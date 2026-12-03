@@ -15,6 +15,7 @@ import main_push_gate as gate  # noqa: E402
 from gate_test_support import BRANCH, NOW, SHA, EdgeBase, env_without_bypass, ledger, make_queue, rec  # noqa: E402
 
 CHECKER = [f"{safe.CHECKER_PREFIX} (deterministic): docs-only: every deterministic check passed", "Not checked by this worker: reading the code against the ask."]
+CODE_CHECKED = [f"{safe.CODE_CHECKED_PREFIX} (2 file(s), +45/-0); new polls seen: 0 (enforce)", "Not checked by this worker: reading the code against the ask, mutation checks and a real-data smoke. The class is narrow on purpose."]
 
 
 class Fx:
@@ -150,6 +151,49 @@ class TestRules(unittest.TestCase):
         with env_without_bypass():
             self.assertEqual(self.check(q, lambda: calls.append(1) or Fx.facts()), {"allowed": True, "bypass": False})
         self.assertEqual((calls, ledger(q)), ([], []))
+
+
+class TestCodeChecked(unittest.TestCase):
+    """A checker merge from the code class (owner decision 2026-12-02) is READY for a class 'other' diff; nothing else about the gate loosens."""
+
+    def check(self, q, loader):
+        return gate.assert_main_push_ready(q, BRANCH, SHA, caller="t", task_id="T1", now=NOW, diff_facts_loader=loader)
+
+    def test_a_code_checked_checker_merge_passes_for_class_other_and_writes_one_audit_row(self):
+        q = make_queue({BRANCH: {SHA: Fx.worker(reasons=list(CODE_CHECKED))}})
+        with env_without_bypass():
+            self.assertEqual(self.check(q, lambda: Fx.facts("other", files=2)), {"allowed": True, "bypass": False, "viaClass": "other"})
+        self.assertEqual([(r["outcome"], r["class"], r["headSha"]) for r in ledger(q)], [("allowed-worker-class", "other", SHA)])
+
+    def test_a_plain_checker_merge_for_class_other_is_still_refused(self):
+        q = make_queue({BRANCH: {SHA: Fx.worker()}})
+        with env_without_bypass(), self.assertRaisesRegex(gate.MainPushNotReady, "class is 'other'"):
+            self.check(q, lambda: Fx.facts("other"))
+
+    def test_a_code_checked_merge_still_refuses_a_forbidden_path_and_an_unreadable_diff(self):
+        q = make_queue({BRANCH: {SHA: Fx.worker(reasons=list(CODE_CHECKED))}})
+        with env_without_bypass(), self.assertRaisesRegex(gate.MainPushNotReady, "forbidden paths: node_modules"):
+            self.check(q, lambda: Fx.facts("other", ["node_modules"]))
+
+        def boom():
+            raise RuntimeError("git exploded")
+        with env_without_bypass(), self.assertRaisesRegex(gate.MainPushNotReady, "could not be read"):
+            self.check(q, boom)
+
+    def test_only_the_exact_sentence_qualifies_and_the_source_must_still_be_the_worker(self):
+        near = [CODE_CHECKED[0].replace("every mutant killed", "some mutants killed"), CODE_CHECKED[1]]
+        q = make_queue({BRANCH: {SHA: Fx.worker(reasons=near)}})
+        with env_without_bypass(), self.assertRaisesRegex(gate.MainPushNotReady, "class is 'other'"):
+            self.check(q, lambda: Fx.facts("other"))
+        q = make_queue({BRANCH: {SHA: Fx.worker(source="deterministic", reasons=list(CODE_CHECKED))}})
+        with env_without_bypass(), self.assertRaisesRegex(gate.MainPushNotReady, "not a human source"):
+            self.check(q, lambda: Fx.facts("other"))
+
+    def test_the_code_checked_marker_is_read_from_the_first_reason_only(self):
+        self.assertTrue(safe.code_checked_applies({"reasons": list(CODE_CHECKED)}))
+        self.assertFalse(safe.code_checked_applies({"reasons": ["Not checked", CODE_CHECKED[0]]}))
+        self.assertFalse(safe.code_checked_applies({"reasons": []}))
+        self.assertFalse(safe.code_checked_applies({}))
 
 
 class TestEdge(EdgeBase):

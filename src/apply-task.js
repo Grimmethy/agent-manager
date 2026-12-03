@@ -349,7 +349,12 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // branch) is a swap point as of S5b of the hub-tasks extraction (2026-09-25) -- see
     // apply-branch-prep-route.js for the real logic (moved there verbatim as the default,
     // always-installed implementation; there is no "unregistered" state here).
-    const { branchName, stacked } = getApplyBranchPrep().prepareApplyBranch(task, { gitRunner, commitsDirectlyToMain });
+    const { branchName, stacked, targetVersion } = getApplyBranchPrep().prepareApplyBranch(task, { gitRunner, commitsDirectlyToMain });
+    // Store the version token on the task so downstream code (agentic draft flow) can
+    // use it to verify the branch state hasn't changed between preparation and application.
+    if (targetVersion) {
+      task.applyBranchVersion = targetVersion;
+    }
 
     // Abandon this apply's branch checkout on an early-return path. For a normal throwaway
     // agent/<id> branch that means delete it. For a STACKED decompose branch it does NOT:
@@ -445,6 +450,15 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // coordinator in queue/coordinating/ tracking the sub-tasks it just queued.
     // recordApplyOutcome maps `coordinating` to its own applyStage / task.status, and
     // apply-task.sh moves the file to queue/coordinating/.
+    // One-piece case: decompose yielded exactly one sub-task, so skip the hub and
+    // proceed with the sub-task's sharper text. The task's adhocResolution is already
+    // set to 'implemented' by applyAdhocDiff, so it will fall through to the normal
+    // implementation path below.
+    if (artifact && artifact.onePiece) {
+      abandonBranch();
+      closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
+      return { succeeded: true, doneMarker: artifact.reason };
+    }
     if (artifact && artifact.coordinating) {
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);

@@ -152,6 +152,45 @@ test('fetchForQueries({ roots }): an extra root has no dirs allowlist -- searche
   });
 });
 
+// --- FF-2: single retry with widened terms on zero initial hits -------------------------
+
+test('fetchForQueries retries once with widened terms when zero hits initially', () => {
+  // A hyphenated query that doesn't appear verbatim, but whose parts DO appear.
+  const primary = makeRepo({ 'src/a.js': 'const harnessConfig = 1;\nconst harnessInit = 2;\n' });
+  withRepoConfig(primary, 'src', () => {
+    const result = fetchForQueries(['harness-config-init']);
+    // Initial query "harness-config-init" returns 0 hits; widened "harness" should match.
+    assert.ok(result.hits.length > 0, 'expected widened retry to find something');
+    // All hits should be tagged with a widened (shorter) query, not the original.
+    for (const h of result.hits) {
+      assert.notEqual(h.query, 'harness-config-init');
+      assert.ok(h.query.length < 'harness-config-init'.length);
+    }
+  });
+});
+
+test('fetchForQueries does not retry when initial search returns hits', () => {
+  const primary = makeRepo({ 'src/a.js': 'function exactMatchFn() {}\n' });
+  withRepoConfig(primary, 'src', () => {
+    const result = fetchForQueries(['exactMatchFn']);
+    assert.equal(result.hits.length, 1);
+    assert.equal(result.hits[0].query, 'exactMatchFn');
+    // No widened query should appear -- the initial search succeeded.
+    assert.ok(!result.hits.some((h) => h.query !== 'exactMatchFn'),
+      'no widened retry query should appear when initial search succeeds');
+  });
+});
+
+test('fetchForQueries concludes zero hits after retry if still no match', () => {
+  const primary = makeRepo({ 'src/a.js': 'const unrelatedTerm = 1;\n' });
+  withRepoConfig(primary, 'src', () => {
+    // "xyzzy-nonexistent-term" -- parts "xyzzy" and "nonexistent" and "term" all absent.
+    const result = fetchForQueries(['xyzzy-nonexistent-term']);
+    assert.equal(result.hits.length, 0,
+      'expected zero hits when even widened terms don\'t match');
+  });
+});
+
 // 2026-09-19, ghost-in-the-machine retroactive audit of the pipeline_debrief blocked/
 // bucket: fetchForQueries used to require a matched file's ENTIRE content to fit the shared
 // MAX_CONTENT_CHARS (12000) budget or be skipped outright -- fine for a small utility file,

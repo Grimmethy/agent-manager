@@ -48,23 +48,80 @@ function buildWorkerSwitchHtml(inst, host) {
     'going-off-working': '<span class="badge warn" title="Switched off: it finishes its current task, then claims nothing">turning off after this task</span>',
     'going-off-idle': '<span class="badge warn" title="Switched off: it stops claiming at its next tick">turning off…</span>',
   };
-  return '<button type="button" class="secondary worker-switch-btn" data-instance-id="' + workerSwitchEsc(inst.instanceId)
+  const id = workerSwitchEsc(inst.instanceId);
+  const untilPassed = inst.disabled === true && !!inst.onUntil && new Date(inst.onUntil).getTime() <= Date.now();
+  const until = untilPassed ? 'switched off: on-until time passed' : onUntilText(inst.onUntil, new Date());
+  const options = WORKER_ON_FOR_CHOICES.map((c, i) => '<option value="' + c.value + '"' + (i === 0 ? ' selected' : '') + '>' + c.label + '</option>').join(' ');
+  const control = '<span class="worker-switch-limit-wrap" style="margin-left:6px">on for '
+    + '<select class="worker-switch-limit" data-instance-id="' + id + '" title="How long the lane stays on before it switches itself off"> ' + options + ' </select> '
+    + '<input type="number" class="worker-switch-other" min="0" step="any" placeholder="hours" style="display:none;width:5em"> '
+    + (state === 'on' ? '<button type="button" class="secondary worker-switch-btn" data-instance-id="' + id + '" data-next-enabled="true" data-set-limit="true" title="Give this lane the chosen limit">Set</button> ' : '')
+    + '<span class="worker-switch-msg" style="color:#c0392b"> </span></span>';
+  return '<span class="worker-switch-box" data-instance-id="' + id + '"> '
+    + '<button type="button" class="secondary worker-switch-btn" data-instance-id="' + id
     + '" data-next-enabled="' + (turningOn ? 'true' : 'false') + '" title="' + workerSwitchEsc(title) + '" style="margin-top:4px">'
-    + (turningOn ? '⏻ Turn on' : '⏻ Turn off') + '</button>' + (notes[state] ? ' ' + notes[state] : '');
+    + (turningOn ? '⏻ Turn on' : '⏻ Turn off') + '</button>' + (notes[state] ? ' ' + notes[state] : '')
+    + (until ? ' <span class="worker-switch-until">' + workerSwitchEsc(until) + '</span>' : '')
+    + control + '</span>';
+}
+
+const WORKER_ON_FOR_CHOICES = [
+  { value: 'none', label: 'no limit' },
+  { value: '1', label: '1 hour' },
+  { value: '4', label: '4 hours' },
+  { value: '8', label: '8 hours' },
+  { value: '12', label: '12 hours' },
+  { value: '24', label: '24 hours' },
+  { value: 'other', label: 'other' },
+];
+const WORKER_OTHER_HOURS_MSG = 'Enter a number of hours above 0';
+
+// Request body for switching a lane on: no limit -> exactly {enabled:true}; a preset or a valid 'other' adds hours. null when 'other' is not a positive number.
+function enableBody(choice, otherHours) {
+  if (choice === undefined || choice === null || choice === 'none' || choice === '') return { enabled: true };
+  let hours;
+  if (choice === 'other') {
+    if (typeof otherHours === 'string' && otherHours.trim() === '') return null;
+    if (typeof otherHours !== 'number' && typeof otherHours !== 'string') return null;
+    hours = Number(otherHours);
+  } else {
+    hours = Number(choice);
+  }
+  if (!Number.isFinite(hours) || hours <= 0) return null;
+  return { enabled: true, hours };
+}
+
+function workerPad2(n) {
+  return (n < 10 ? '0' : '') + n;
+}
+
+// 'on until HH:MM (in 11 h 20 min)' in local time, with the date when not today; '' when there is no limit.
+function onUntilText(iso, now) {
+  if (iso === undefined || iso === null || iso === '') return '';
+  const end = new Date(iso);
+  const endMs = end.getTime();
+  if (Number.isNaN(endMs)) return '';
+  const start = now ? new Date(now) : new Date();
+  const hm = workerPad2(end.getHours()) + ':' + workerPad2(end.getMinutes());
+  const sameDay = end.getFullYear() === start.getFullYear() && end.getMonth() === start.getMonth() && end.getDate() === start.getDate();
+  const date = end.getFullYear() + '-' + workerPad2(end.getMonth() + 1) + '-' + workerPad2(end.getDate());
+  const mins = Math.max(0, Math.round((endMs - start.getTime()) / 60000));
+  const left = mins >= 60 ? Math.floor(mins / 60) + ' h ' + (mins % 60) + ' min' : mins + ' min';
+  return 'on until ' + (sameDay ? '' : date + ' ') + hm + ' (in ' + left + ')';
 }
 
 function workerCardOffClass(inst) {
   return inst && inst.switchable === true && inst.disabled ? ' worker-off' : '';
 }
 
-async function setWorkerEnabled(instanceId, enabled) {
+async function setWorkerEnabled(instanceId, enabled, body) {
   const verb = enabled ? 'on' : 'off';
   let res;
   try {
     res = await fetch('/api/instances/' + encodeURIComponent(instanceId) + '/enabled', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify(body || { enabled }),
     });
   } catch (e) {
     showToast('Could not switch ' + instanceId + ' ' + verb + ': ' + e.message);
@@ -89,9 +146,35 @@ function wireWorkerSwitchButtons(root) {
   root.querySelectorAll('.worker-switch-btn').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation(); // the card itself expands on click
+      const enabling = btn.dataset.nextEnabled === 'true';
+      let body = null;
+      if (enabling) {
+        const box = btn.closest ? btn.closest('.worker-switch-box') : null;
+        const sel = box ? box.querySelector('.worker-switch-limit') : null;
+        const inp = box ? box.querySelector('.worker-switch-other') : null;
+        const msg = box ? box.querySelector('.worker-switch-msg') : null;
+        body = enableBody(sel ? sel.value : 'none', inp ? inp.value : '');
+        if (!body) {
+          if (msg) msg.textContent = WORKER_OTHER_HOURS_MSG;
+          else showToast(WORKER_OTHER_HOURS_MSG);
+          return;
+        }
+        if (msg) msg.textContent = '';
+      }
       btn.disabled = true;
-      setWorkerEnabled(btn.dataset.instanceId, btn.dataset.nextEnabled === 'true');
+      setWorkerEnabled(btn.dataset.instanceId, enabling, body);
     };
+  });
+  root.querySelectorAll('.worker-switch-limit').forEach((sel) => {
+    sel.onclick = (e) => e.stopPropagation();
+    sel.onchange = () => {
+      const box = sel.closest ? sel.closest('.worker-switch-box') : null;
+      const inp = box ? box.querySelector('.worker-switch-other') : null;
+      if (inp) inp.style.display = sel.value === 'other' ? '' : 'none';
+    };
+  });
+  root.querySelectorAll('.worker-switch-other').forEach((inp) => {
+    inp.onclick = (e) => e.stopPropagation();
   });
   if (typeof renderMachinePauseBar === 'function') renderMachinePauseBar(root); // machine-pause-bar.js, when loaded
 }

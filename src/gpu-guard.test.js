@@ -453,6 +453,52 @@ test('yieldForgeToPipeline: with no promptforgeUrl given it POSTs to the resolve
   }
 });
 
+// ---- gpuBrokerUrl delegates to the shared brokerUrlFromEnv helper (src/lib/gpu-broker-url.js) ----
+
+const { describe, it } = require('node:test');
+const { brokerUrlFromEnv } = require('./lib/gpu-broker-url.js');
+
+describe('gpuBrokerUrl uses the shared brokerUrlFromEnv helper', () => {
+  const DEFAULT = 'http://localhost:7430';
+  const chain = (env) => env.AGENT_MANAGER_GPU_BROKER_URL || env.AGENT_MANAGER_PROMPTFORGE_URL || env.PROMPTFORGE_URL;
+
+  it('env wins over the default, and the first set variable in the chain wins', () => {
+    assert.equal(gpuBrokerUrl({ AGENT_MANAGER_GPU_BROKER_URL: 'http://a:1' }), 'http://a:1');
+    assert.equal(gpuBrokerUrl({ AGENT_MANAGER_PROMPTFORGE_URL: 'http://b:2' }), 'http://b:2');
+    assert.equal(gpuBrokerUrl({ PROMPTFORGE_URL: 'http://c:3' }), 'http://c:3');
+    assert.equal(gpuBrokerUrl({ AGENT_MANAGER_PROMPTFORGE_URL: 'http://b:2', PROMPTFORGE_URL: 'http://c:3' }), 'http://b:2');
+  });
+
+  it('a trailing slash is stripped (one slash only)', () => {
+    assert.equal(gpuBrokerUrl({ AGENT_MANAGER_GPU_BROKER_URL: 'http://h:1/' }), 'http://h:1');
+    assert.equal(gpuBrokerUrl({ PROMPTFORGE_URL: 'http://h:1//' }), 'http://h:1/');
+  });
+
+  it('falls back to the default when nothing is set or every variable is empty', () => {
+    assert.equal(gpuBrokerUrl({}), DEFAULT);
+    assert.equal(gpuBrokerUrl({ AGENT_MANAGER_GPU_BROKER_URL: '', AGENT_MANAGER_PROMPTFORGE_URL: '', PROMPTFORGE_URL: '' }), DEFAULT);
+  });
+
+  it('a bare GPU_BROKER_URL is not read by gpuBrokerUrl', () => {
+    assert.equal(gpuBrokerUrl({ GPU_BROKER_URL: 'http://ignored:9' }), DEFAULT);
+  });
+
+  it('parity: gpuBrokerUrl(env) equals brokerUrlFromEnv({ GPU_BROKER_URL: chained }, default) for shared cases', () => {
+    const envs = [
+      {},
+      { AGENT_MANAGER_GPU_BROKER_URL: '' },
+      { AGENT_MANAGER_GPU_BROKER_URL: 'http://h:1' },
+      { AGENT_MANAGER_GPU_BROKER_URL: 'http://h:1/' },
+      { AGENT_MANAGER_PROMPTFORGE_URL: 'http://b:2/' },
+      { PROMPTFORGE_URL: 'http://c:3' },
+      { AGENT_MANAGER_GPU_BROKER_URL: 'http://a:1', AGENT_MANAGER_PROMPTFORGE_URL: 'http://b:2', PROMPTFORGE_URL: 'http://c:3' },
+    ];
+    for (const env of envs) {
+      assert.equal(gpuBrokerUrl(env), brokerUrlFromEnv({ GPU_BROKER_URL: chain(env) }, DEFAULT), JSON.stringify(env));
+    }
+  });
+});
+
 // ---- cloud endpoints: there is no GPU behind a cloud lane's gateway ----
 function cloudRegistryEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpu-guard-lanes-'));

@@ -301,3 +301,106 @@ test('the gates module does not require review-task.js (no import cycle)', () =>
   const graph = buildGraph(path.join(__dirname, '..'));
   assert.equal(graph.all['src/review-deterministic-gates.js'].includes('src/review-task.js'), false);
 });
+
+test('testCoverageGate FF-3: enforce honours the override line and a diff that brings a test, and report never rejects', () => {
+  const savedEnv = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  try {
+    const f = Fx.fixture();
+    const srcDir = path.join(f.repoRoot, 'src');
+    fs.mkdirSync(srcDir);
+    fs.writeFileSync(path.join(srcDir, 'x.js'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(srcDir, 'x.test.js'), 'test("x", () => {});\n');
+    const diffV = 'diff --git a/src/v.js b/src/v.js\n--- a/src/v.js\n+++ b/src/v.js\n@@ -1 +1 @@\n-a\n+b\n';
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'enforce';
+    const override = Fx.task({ rawDiff: diffV, rawText: 'Rename a variable.\nTests: none needed because it is a pure rename' });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: override, repoRootForCheck: f.repoRoot })), null, 'the override line is not rejected');
+    assert.equal(override.testCoverageGate.rejected, false);
+    assert.match(override.testCoverageGate.reason, /pure rename/, 'the reason is on the record');
+    const brings = Fx.task({ rawDiff: 'diff --git a/src/z.test.js b/src/z.test.js\n--- /dev/null\n+++ b/src/z.test.js\n@@ -0,0 +1 @@\n+test("z", () => {});\n' });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: brings, repoRootForCheck: f.repoRoot })), null, 'a diff that brings a test is not rejected');
+    assert.equal(brings.testCoverageGate.rejected, false);
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'report';
+    const rep = Fx.task({ rawDiff: diffV });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: rep, repoRootForCheck: f.repoRoot })), null, 'report mode never rejects');
+    assert.equal(rep.testCoverageGate.wouldReject, true);
+    assert.equal(rep.testCoverageGate.rejected, false);
+  } finally {
+    if (savedEnv === undefined) delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+    else process.env.AGENT_MANAGER_REVIEW_TEST_GATE = savedEnv;
+    delete process.env.AGENT_MANAGER_REPO_ROOT;
+  }
+});
+
+test('testCoverageGate: off does nothing, report writes field without rejecting, unknown env behaves as report, no-diff skipped', () => {
+  const savedEnv = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  try {
+    // Setup: repo with a src/ folder containing a .test.js file next to x.js
+    const f = Fx.fixture();
+    const srcDir = path.join(f.repoRoot, 'src');
+    fs.mkdirSync(srcDir);
+    fs.writeFileSync(path.join(srcDir, 'x.js'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(srcDir, 'x.test.js'), 'test("x", () => {});\n');
+    process.env.AGENT_MANAGER_REPO_ROOT = f.repoRoot;
+
+    // Test 1: off mode - gate returns null, no field written
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'off';
+    const task1 = Fx.task({ rawDiff: 'diff --git a/src/x.js b/src/x.js\n--- a/src/x.js\n+++ b/src/x.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx1 = Fx.ctx({ task: task1, repoRootForCheck: f.repoRoot });
+    const r1 = gates.testCoverageGate(ctx1);
+    assert.equal(r1, null, 'off mode returns null');
+    assert.equal(task1.testCoverageGate, undefined, 'off mode writes no field');
+
+    // Test 2: report mode with diff that needs a test (no test file in repo for y.js)
+    delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE; // default is 'report'
+    const task2 = Fx.task({ rawDiff: 'diff --git a/src/y.js b/src/y.js\n--- a/src/y.js\n+++ b/src/y.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx2 = Fx.ctx({ task: task2, repoRootForCheck: f.repoRoot });
+    const r2 = gates.testCoverageGate(ctx2);
+    assert.equal(r2, null, 'report mode returns null (does not reject)');
+    assert.ok(task2.testCoverageGate, 'report mode writes testCoverageGate field');
+    assert.equal(task2.testCoverageGate.mode, 'report');
+    assert.equal(task2.testCoverageGate.wouldReject, true, 'wouldReject is true when test needed');
+    assert.ok(task2.testCoverageGate.files.length > 0, 'files list is populated');
+    assert.ok(task2.testCoverageGate.reason, 'reason is populated');
+
+    // Test 3: report mode with diff that brings a test (z.test.js)
+    const task3 = Fx.task({ rawDiff: 'diff --git a/src/z.test.js b/src/z.test.js\n--- /dev/null\n+++ b/src/z.test.js\n@@ -0,0 +1 @@\n+test("z", () => {});\n' });
+    const ctx3 = Fx.ctx({ task: task3, repoRootForCheck: f.repoRoot });
+    const r3 = gates.testCoverageGate(ctx3);
+    assert.equal(r3, null);
+    assert.ok(task3.testCoverageGate);
+    assert.equal(task3.testCoverageGate.wouldReject, false, 'wouldReject is false when diff brings a test');
+
+    // Test 4: no diff (decompose plan) - skipped
+    const task4 = Fx.task({ rawDiff: '' });
+    const ctx4 = Fx.ctx({ task: task4, repoRootForCheck: f.repoRoot });
+    const r4 = gates.testCoverageGate(ctx4);
+    assert.equal(r4, null, 'no diff returns null');
+    assert.equal(task4.testCoverageGate, undefined, 'no diff writes no field');
+
+    // Test 5: unknown env value behaves as report
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'garbage';
+    const task5 = Fx.task({ rawDiff: 'diff --git a/src/w.js b/src/w.js\n--- a/src/w.js\n+++ b/src/w.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx5 = Fx.ctx({ task: task5, repoRootForCheck: f.repoRoot });
+    const r5 = gates.testCoverageGate(ctx5);
+    assert.equal(r5, null);
+    assert.ok(task5.testCoverageGate);
+    assert.equal(task5.testCoverageGate.mode, 'report', 'unknown env value treated as report');
+
+    // Test 6: enforce mode with a needed test rejects, and the note names the file and the example test
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'enforce';
+    const task6 = Fx.task({ rawDiff: 'diff --git a/src/v.js b/src/v.js\n--- a/src/v.js\n+++ b/src/v.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx6 = Fx.ctx({ task: task6, repoRootForCheck: f.repoRoot });
+    const r6 = gates.testCoverageGate(ctx6);
+    Fx.blockedBy(r6, 'deterministic-test-coverage', ctx6);
+    assert.match(r6.blockedReason, /^Deterministic gate: /);
+    assert.match(r6.blockedReason, /src\/v\.js/);
+    assert.match(r6.blockedReason, /src\/x\.test\.js/);
+    assert.equal(task6.testCoverageGate.mode, 'enforce');
+    assert.equal(task6.testCoverageGate.rejected, true);
+    assert.equal(task6.testCoverageGate.reason, r6.blockedReason);
+  } finally {
+    if (savedEnv === undefined) delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+    else process.env.AGENT_MANAGER_REVIEW_TEST_GATE = savedEnv;
+    delete process.env.AGENT_MANAGER_REPO_ROOT;
+  }
+});

@@ -121,7 +121,10 @@ test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
     id: 'apply-test-decompose-empty',
     rawDiff: '',
     adhocResolution: 'decompose',
-    subTaskProposals: [{ title: 'Piece one', rawText: 'First.' }],
+    subTaskProposals: [
+      { title: 'Piece one', rawText: 'First.' },
+      { title: 'Piece two', rawText: 'Second.' },
+    ],
   };
 
   const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
@@ -300,7 +303,10 @@ test('applyAdhocDiff does not add premiumPriority to sub-tasks when the parent w
     id: 'apply-test-decompose-not-premium',
     rawDiff: '',
     adhocResolution: 'decompose',
-    subTaskProposals: [{ title: 'Piece one', rawText: 'First piece.' }],
+    subTaskProposals: [
+      { title: 'Piece one', rawText: 'First piece.' },
+      { title: 'Piece two', rawText: 'Second piece.' },
+    ],
   };
 
   applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
@@ -837,4 +843,73 @@ test('applyAdhocDiff: a rename whose apply FAILS leaves the old file in place (t
   assert.throws(() => applyAdhocDiff({ task: { id: 'rename-4', rawDiff, adhocResolution: 'implemented' }, repoRoot: repoDir }), /git apply failed/);
   assert.equal(fs.readFileSync(path.join(repoDir, 'tests', 'moved.test.js'), 'utf8'), 'something else entirely\nthat shares no context\n', 'the old file is still there, unchanged');
   assert.equal(fs.existsSync(path.join(repoDir, 'src', 'moved.test.js')), false, 'no stray new file is left');
+});
+
+// ---- a tests-only piece is folded into the code piece it tests (src/lib/tests-only-fold.js) ----
+test('queueSubTasks: a tests piece planned FIRST is folded into the code piece after it: one task, no chain, the tests text and files in it (HUB0981, 2026-11-29)', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks([
+    { title: 'Add launch plugin trigger pass test', rawText: 'Write scripts/launch-plugin-trigger-pass.test.js: it runs the marked block of launch.sh.', files: ['scripts/launch-plugin-trigger-pass.test.js'] },
+    { title: 'Start plugin trigger pass from launch.sh', rawText: 'Add the marked block to scripts/launch.sh.', files: ['scripts/launch.sh'] },
+  ], pipelineDir, 'parent-fold-1', { premiumPriority: true });
+  assert.equal(queued.length, 1);
+  const [record] = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(plain(record.title), 'Start plugin trigger pass from launch.sh');
+  assert.match(record.promptContext.rawText, /^Add the marked block to scripts\/launch\.sh\.\n\nTESTS FOR THIS PIECE \(planned as a separate tests-only piece, "Add launch plugin trigger pass test", and folded in here: write these tests in THIS piece, with the code they test\):\nWrite scripts\/launch-plugin-trigger-pass\.test\.js/);
+  assert.match(record.promptContext.rawText, /\nFiles: scripts\/launch\.sh, scripts\/launch-plugin-trigger-pass\.test\.js$/);
+  assert.deepEqual(record.foldedTestsPieces, ['Add launch plugin trigger pass test']);
+  assert.equal('stacked' in record, false, 'one surviving piece is not a chain');
+  assert.equal('dependsOn' in record, false);
+  assert.equal(record.premiumPriority, true);
+  assert.equal('acceptanceCriteria' in record, false, 'the tests text is task text, not a folded criterion');
+});
+
+test('queueSubTasks: a tests piece after two code pieces folds into the nearest one; the chain is the code pieces only and nothing depends on the folded piece', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks([
+    { title: 'Create the predicates module', rawText: 'Create src/pred.js.' },
+    { title: 'Wire the predicates into the emitter', rawText: 'Edit src/emit.js to call src/pred.js.' },
+    { title: 'Add tests for the wired emitter', rawText: 'Tests in src/emit.test.js.' },
+    { title: 'Run the emitter tests to confirm', rawText: 'Run node --test src/emit.test.js.', after: 2 },
+  ], pipelineDir, 'parent-fold-2', {});
+  assert.equal(queued.length, 2);
+  const records = readQueuedAdhocTasks(pipelineDir).sort((a, b) => a.stacked.seq - b.stacked.seq);
+  assert.deepEqual(records.map((r) => [plain(r.title), r.stacked.seq, r.stacked.total]), [['Create the predicates module', 1, 2], ['Wire the predicates into the emitter', 2, 2]]);
+  assert.deepEqual(records[1].dependsOn, [records[0].id]);
+  assert.match(records[1].promptContext.rawText, /TESTS FOR THIS PIECE .*"Add tests for the wired emitter".*\nTests in src\/emit\.test\.js\./);
+  assert.doesNotMatch(records[0].promptContext.rawText, /TESTS FOR THIS PIECE/);
+  assert.deepEqual(records[1].acceptanceCriteria, ['Run node --test src/emit.test.js.'], 'the verification-only piece that pointed at the tests piece follows it to the code piece');
+  assert.equal('foldedTestsPieces' in records[0], false);
+});
+
+test('queueSubTasks: code pieces that carry their own tests, and a hub of tests pieces only, are left exactly as planned', () => {
+  const a = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const own = queueSubTasks([
+    { title: 'Add the lease command with its tests', rawText: 'Code and tests.', files: ['scripts/cli.js', 'scripts/cli.test.js'] },
+    { title: 'Add validation and tests for the plan', rawText: 'Code and tests.' },
+  ], a, 'parent-fold-3', {});
+  assert.equal(own.length, 2);
+  for (const r of readQueuedAdhocTasks(a)) { assert.doesNotMatch(r.promptContext.rawText, /TESTS FOR THIS PIECE/); assert.equal('foldedTestsPieces' in r, false); }
+  const b = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const onlyTests = queueSubTasks([{ title: 'Add tests for A', rawText: 'a' }, { title: 'Add tests for B', rawText: 'b' }], b, 'parent-fold-4', {});
+  assert.equal(onlyTests.length, 2, 'with no code piece there is nothing to fold into');
+  const noFiles = readQueuedAdhocTasks(b);
+  for (const r of noFiles) assert.doesNotMatch(r.promptContext.rawText, /\nFiles:/);
+});
+
+// FF-1/1e part B: a decomposed task's pieces carry its Feature Forge feature from creation.
+test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimmed, and adds none when the parent has none or an empty one', () => {
+  const run = (over) => {
+    const repoDir = makeRepo();
+    const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+    applyAdhocDiff({ task: { id: 'apply-test-decompose-slug', rawDiff: '', adhocResolution: 'decompose',
+      subTaskProposals: [{ title: 'Piece one', rawText: 'First piece.' }, { title: 'Piece two', rawText: 'Second piece.' }], ...over }, repoRoot: repoDir, pipelineDir });
+    return readQueuedAdhocTasks(pipelineDir);
+  };
+  const withSlug = run({ featureSlug: ' sortable-feature-list ' });
+  assert.equal(withSlug.length, 2);
+  assert.ok(withSlug.every((q) => q.featureSlug === 'sortable-feature-list'));
+  assert.ok(run({}).every((q) => !('featureSlug' in q)));
+  assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
+  assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
 });

@@ -51,10 +51,31 @@ const MAX_VOTES_PER_SWEEP = Number(process.env.AGENT_MANAGER_ADHOC_STALENESS_MAX
 
 // --- classification -----------------------------------------------------------------
 
+// True when the task text signals an intent to CREATE a new file rather than operate on
+// an existing one. Used to suppress `invalid-premise` (which presumes the file should
+// already exist) for tasks whose own words say they are creating something new.
+function isNewFileIntent(taskText) {
+  if (typeof taskText !== 'string') return false;
+  const t = taskText.toLowerCase();
+  // "(new)" anywhere in the text is a strong signal (common in task titles like
+  // "add foo (new)").
+  if (/\(new\)/i.test(t)) return true;
+  // "create <path>", "add a new <path>", "new <path>" patterns.
+  if (/\b(create|add\s+(?:a\s+)?new|new\s+)\S/i.test(t)) return true;
+  return false;
+}
+
 // candidate: { task, reasons[], evidence[], duplicateOf, touchedFiles[] } from
 // findStalenessCandidates. Returns { reason, disposition, confidence, evidence[] } or null
 // (nothing this module acts on -- e.g. stale-age only).
-function classifyStaleTask(candidate) {
+//
+// `taskText` is the raw prompt text of the task (from candidate.task.promptContext.rawText
+// or candidate.task.title), passed in by the caller so this pure function can decide whether
+// the task's own words indicate it intends to CREATE a new file rather than reference an
+// existing one. When the text says "new", "create", "add a new file", or contains "(new)",
+// the invalid-premise classification is suppressed -- the task is asking to create something
+// that does not yet exist, so the premise is not invalid.
+function classifyStaleTask(candidate, taskText) {
   const r = new Set(candidate.reasons || []);
   const dup = candidate.duplicateOf || null;
   const ev = Array.isArray(candidate.evidence) ? candidate.evidence.slice() : [];
@@ -65,7 +86,12 @@ function classifyStaleTask(candidate) {
 
   // High-confidence deterministic -- nothing left to build.
   if (r.has('already-implemented-strong')) return mk('already-implemented', 'retire', 'high', [], 'deterministic-rule');
+  // If the task text itself says it creates a new file, the invalid-premise claim
+  // (which presumes the file should already exist) has a false premise.
+  if (r.has('invalid-premise') && isNewFileIntent(taskText)) return null;
   if (r.has('invalid-premise')) return mk('invalid-premise', 'retire', 'high', [], 'deterministic-rule');
+  // The overlap is high but the titles name different work (steps of a series, studies of different parts): a person looks, nothing is stamped 'high, retire'.
+  if (dup && dup.titlesDiffer) return mk('duplicate-of', 'review', 'medium', [`the matched task ${dup.id} has a different title: likely a sibling step, not the same work`]);
   if (dup && !dup.hubCapped && DONE_STATES.has(String(dup.state))) {
     return mk('duplicate-of', 'retire', 'high', [`the matched task ${dup.id} is already ${dup.state}`], 'deterministic-rule');
   }
@@ -122,14 +148,47 @@ function writeFlag(taskFilePath, task, flag, now) {
   };
   appendHistoryEvent(task, 'advisory',
     `staleness flag: ${flag.reason} (${flag.confidence}, ${flag.disposition}) -- ${flag.evidence[0] || ''}`.slice(0, 400));
+  // NOTE: Between the re-check in the sweep (verifySameQueueState) and this write, the
+  // file could be deleted or moved by another process. Opening with 'r+' (read-write,
+  // file must exist) ensures a missing file fails with ENOENT instead of silently creating
+  // a ghost record at the stale path. The residual race window is the brief interval
+  // between the existence check and this open() -- acceptably small for a local filesystem
+  // operation but not zero.
+  let fd;
+  try {
+    fd = fs.openSync(taskFilePath, 'r+');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      console.error(`[adhoc-staleness-flag] ${task.id}: skipping write, file no longer at captured path ${taskFilePath}`);
+      return false;
+    }
+    throw e;
+  }
+  fs.closeSync(fd);
   fs.writeFileSync(taskFilePath, JSON.stringify(task, null, 2));
+  return true;
 }
 
 function writeKeep(taskFilePath, task, reason, now) {
   delete task.stalenessFlag;
   task.stalenessKeep = { until: new Date(now + KEEP_COOLDOWN_MS).toISOString(), by: 'staleness-vote', reason };
   appendHistoryEvent(task, 'advisory', `staleness flag dropped by CONFIRM/DENY vote -- ${reason}`.slice(0, 300));
+  // NOTE: Same residual race window as writeFlag -- file could be deleted between
+  // re-check and this open(). 'r+' fails with ENOENT if the file is gone, preventing
+  // a ghost Keep record at a stale path.
+  let fd;
+  try {
+    fd = fs.openSync(taskFilePath, 'r+');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      console.error(`[adhoc-staleness-flag] ${task.id}: skipping keep write, file no longer at captured path ${taskFilePath}`);
+      return false;
+    }
+    throw e;
+  }
+  fs.closeSync(fd);
   fs.writeFileSync(taskFilePath, JSON.stringify(task, null, 2));
+  return true;
 }
 
 // --- vote (medium confidence only) ------------------------------------------------
@@ -218,6 +277,27 @@ function recentDoneTasks(pipelineDir, limit) {
 }
 
 function safeMtime(p) { try { return fs.statSync(p).mtimeMs; } catch { return 0; } }
+
+// Re-check that the task file still exists at its captured path. Called immediately before
+// each write (writeFlag, writeKeep, advisory write) to detect the race where another
+// process moved or deleted the task between our initial read and the write. If the file
+// is gone, we skip the write and log -- never recreate a ghost record at a stale path.
+//
+// NOTE: There is a residual race window between this check and the actual file open() in
+// writeFlag/writeKeep (both use 'r+' to fail fast if the file disappears in that gap). This
+// is acceptable for local filesystem operations but not zero.
+function verifySameQueueState(filePath, taskId) {
+  try {
+    if (!fs.existsSync(filePath)) {
+      console.error(`[adhoc-staleness-flag] ${taskId}: file no longer at captured path ${filePath}, skipping write`);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error(`[adhoc-staleness-flag] ${taskId}: error checking file existence at ${filePath}: ${e && e.message}`);
+    return false;
+  }
+}
 
 // --- same-hub sibling guard -----------------------------------------------------------
 // Pieces of one decomposed hub repeat the same contract text, so they overlap heavily without
@@ -334,8 +414,29 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
     if (!parts) continue;
     const text = [...new Set(parts)].sort().join('; ').slice(0, 400);
     if (dryRun || lastAdvisoryDetail(entry.task) === text) continue;
+    // Re-check: has the task file moved or been deleted since we captured state?
+    // If the file at the captured path no longer exists, another process moved or
+    // removed it -- writing to the stale path would recreate a ghost record.
+    if (!verifySameQueueState(entry.filePath, entry.task.id)) {
+      summary.skipped += 1;
+      continue;
+    }
     try {
       appendHistoryEvent(entry.task, 'advisory', text);
+      // NOTE: Same residual race window as writeFlag -- file could be deleted between
+      // the verifySameQueueState check and this open(). 'r+' fails with ENOENT if the
+      // file is gone, preventing a ghost record at a stale path.
+      let fd;
+      try {
+        fd = fs.openSync(entry.filePath, 'r+');
+      } catch (openErr) {
+        if (openErr && openErr.code === 'ENOENT') {
+          console.error(`[adhoc-staleness-flag] ${entry.task.id}: skipping advisory write, file no longer at captured path ${entry.filePath}`);
+          continue;
+        }
+        throw openErr;
+      }
+      fs.closeSync(fd);
       fs.writeFileSync(entry.filePath, JSON.stringify(entry.task, null, 2));
     } catch (e) {
       console.error(`[adhoc-staleness-flag] ${entry.task.id}: ${e && e.message}`);
@@ -375,7 +476,16 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
 
     if (keepCooldownActive(task, now)) { summary.skipped += 1; continue; }
 
-    const flag = classifyStaleTask(candidate);
+    // Re-check: has the task file moved or been deleted since we captured state?
+    // If the file at the captured path no longer exists, another process moved or
+    // removed it -- writing to the stale path would recreate a ghost record.
+    if (!verifySameQueueState(filePath, task.id)) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const taskText = (candidate.task.promptContext && candidate.task.promptContext.rawText) || candidate.task.title || '';
+    const flag = classifyStaleTask(candidate, taskText);
     if (!flag) { summary.skipped += 1; continue; }
     if (existingFlagIsFresh(task, flag.reason, now)) { summary.skipped += 1; continue; }
 
@@ -387,13 +497,14 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
 
     try {
       if (flag.confidence === 'high') {
-        writeFlag(filePath, task, flag, now);
+        if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.highConfidence += 1;
         continue;
       }
       // medium -> optionally a capped CONFIRM/DENY vote; otherwise stamp directly.
       if (!VOTE_ENABLED || !majorityVote || summary.voted >= MAX_VOTES_PER_SWEEP) {
-        writeFlag(filePath, task, flag, now); summary.flagged += 1; continue;
+        if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
+        summary.flagged += 1; continue;
       }
       summary.voted += 1;
       let vote;
@@ -402,19 +513,19 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
       } catch (e) {
         if (isForgePause(e)) { summary.paused = true; break; }   // the Forge family holds the GPU: stop this sweep quietly -- no history note, no stamp
         // all votes hard-failed (infra) -- stamp the medium flag anyway so the human sees it
-        writeFlag(filePath, task, { ...flag, voteResult: 'vote-error' }, now);
+        if (writeFlag(filePath, task, { ...flag, voteResult: 'vote-error' }, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.errors += 1;
         continue;
       }
       const votedAt = new Date(now).toISOString();
       if (vote.confident && vote.verdict === 'CONFIRM') {
-        writeFlag(filePath, task, { ...flag, confidence: 'high', confidenceSource: 'model-vote', votedAt, voteResult: `CONFIRM ${vote.realVoteCount}/${vote.requestedVotes}` }, now);
+        if (writeFlag(filePath, task, { ...flag, confidence: 'high', confidenceSource: 'model-vote', votedAt, voteResult: `CONFIRM ${vote.realVoteCount}/${vote.requestedVotes}` }, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.confirmed += 1;
       } else if (vote.confident && vote.verdict === 'DENY') {
-        writeKeep(filePath, task, `vote DENY ${vote.realVoteCount}/${vote.requestedVotes}`, now);
+        if (writeKeep(filePath, task, `vote DENY ${vote.realVoteCount}/${vote.requestedVotes}`, now) === false) { summary.skipped += 1; continue; }
         summary.dropped += 1;
       } else {
-        writeFlag(filePath, task, { ...flag, votedAt, voteResult: 'inconclusive' }, now);
+        if (writeFlag(filePath, task, { ...flag, votedAt, voteResult: 'inconclusive' }, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1;
       }
     } catch (e) {

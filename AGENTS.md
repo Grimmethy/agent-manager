@@ -350,6 +350,33 @@ self-contained, tested unit of work as a race against the next `resetToMain()` -
   function name) to check before spending time on recovery that isn't needed. If it comes
   back empty, *then* treat it as a real wipe and check `git stash list`.
 
+### The apply clone must stay clean (any repo, not just this one)
+
+Apply refuses to run on a repo with modified tracked files ("apply clone is dirty"). Keep every checkout clean.
+
+1. Before finishing, run `git status --untracked-files=no` in every repo you touched. Commit your own work locally. Never push unless asked.
+2. When apply is blocked as dirty, name the dirty files first with `git status`. Clean up with a labelled stash or a commit. Never discard or reset.
+3. A dirty `Docs/*_CANDIDATES.md` is generated pipeline output. Stash it with a label, and leave it alone while `apply-task.js --batch` is running.
+4. Requeue only records whose `blockedReason` is the dirty clone, and only for repos that are clean now: `POST /api/task/blocked/<id>/requeue?project=<repoRoot>`. Never requeue a pile into a still-dirty repo.
+5. A bulk requeue adds load to the pipeline. Say so in your report.
+
+The code fix is tracked as the Feature Forge entry "Dirty apply clones stop piling up" (HUB0349, HUB0350). It is not merged; do not describe it as done.
+
+Trim this subsection when the dirty-apply-clone feature entry has merged.
+
+## Local model and GPU: never call Ollama directly; go through the arbiter
+
+- A session or agent never calls Ollama (`localhost:11434`, `/api/chat`, `/api/generate`) directly, not even to "just test". A direct call bypasses the arbiter and overlaps pipeline calls on the one shared model. On 2026-11-25 a session's hand-run grill rounds held `ornith:35b` for up to ~7.7 minutes beside live pipeline calls.
+- Sanctioned paths:
+  - Queue a pipeline task. It runs in the `draft` class through `src/local-client.js` and the arbiter.
+  - For interactive work, use the chat plugin's local provider (the `interactive` class through the arbiter).
+  - For Forge, ComfyUI or ollama-vision jobs, use the GPU broker (`agent-manager-gpu-broker`, `127.0.0.1:7449`): `POST /api/gpu/acquire`, `/api/gpu/heartbeat`, `/api/gpu/release`.
+- If none of these fits, ask the owner before touching the model.
+- Hand-run only with the owner's explicit approval. Then set `"think": false` and set `num_ctx` equal to the loaded context (`PINNED_NUM_CTX` in `src/gpu-capacity.js`, 49152). Report what was run and for how long.
+- See [`src/gpu-arbiter.js`](src/gpu-arbiter.js) (the single owner of local-model access: priority classes interactive > review > draft > audit, ticket files, `cancelBelow`, `status`). See also the [GPU broker README](../agent-manager-gpu-broker/README.md) in the `agent-manager-gpu-broker` repo.
+
+Trim or update this section when direct Ollama access is blocked by the proxy, if that is built.
+
 ## queue/ is live pipeline state, not a source tree -- never hand-edit it
 
 `queue/*/*.json` (gitignored) is mutated continuously by the worker lanes (`worker-3090`, `worker-p40`), `reviewer`, and
@@ -438,3 +465,28 @@ points it at `/media/model-cache/github/agent-manager-hygiene/register.js`.
   "never edit the live checkout" rule as this repo — `apply-task.js`'s `resetToMain()` and
   the plugin's own `node_modules/agent-manager` symlink both point at the live tree). Its
   `npm test` runs against that symlink.
+
+## Critical state: one task or one feature at a time
+
+The critical state is one slot holding one task or one feature. Every lane offers it first, before premium and before feature rank. It is a claim-order rule only: it does not switch a lane on, change a model, or bypass a lane's allowlist, the cloud pass cap, review, apply, or the merge checks. See `CONTEXT.md` ("critical state") and `docs/design-notes/critical-state.md`.
+
+CLI (from the repo root; each command prints one JSON object, and `set-*` exits 3 when refused):
+
+- `node src/critical-state.js status`
+- `node src/critical-state.js set-task <task id> [--by who]`
+- `node src/critical-state.js set-feature <slug> [--by who]`
+- `node src/critical-state.js clear [--by who]`
+
+Dashboard routes:
+
+- `GET /api/critical` returns the current slot, or `null`.
+- `POST /api/critical` with `{type, id, by}` sets the slot. It answers 409 with the reason when the slot is taken.
+- `POST /api/critical/clear` empties the slot.
+
+Rules:
+
+- Setting a second task or feature while the slot is taken is refused, and the refusal names the current holder. Clear first, then set. Setting the same thing again is fine and changes nothing.
+- A critical task clears itself when its record reaches `queue/done`. The claim tick that reads the slot does this check.
+- A critical feature is not timed out. Clear it by hand (or let Feature Forge clear it when the feature is Done).
+- Slot location: if `AGENT_MANAGER_CRITICAL_STATE_DIR` is set (in `agent-manager.env`), there is one slot for the whole machine. If it is unset, each project keeps its old per-project slot under its shared instances dir.
+- Each claim of critical work is logged as one line in `instances/critical-claim-audit.log`. A repeat of the same task and lane as the last line is not written again.

@@ -3333,3 +3333,39 @@ test('reviewTask lets a function_length_review draft that names its extracted pi
   assert.notEqual(task.reviewProvider, 'deterministic-missing-code-diff');
   assert.equal(captured.length, 1, 'reaches a real vote');
 });
+
+// --- text-contradiction label (HUB1091-04): the REAL case, HUB1086-01-create-pure-pin-state-helper-module, 2026-12-01 ---
+// The review reason below is the real text of that block. The plan sentence is the one the reason itself quotes (the record kept no plan text for that first attempt).
+const { detectTextContradiction } = require('./review-task.js');
+const HUB1086_PIECE_SENTENCE = 'Read worker-status-helpers.js to find the lane field that marks a cloud lane and use it.';
+const HUB1086_REASON = 'The draft violates the "no cloud check" instruction from the task — the task explicitly says "Read worker-status-helpers.js to find the lane field that marks a cloud lane and use it," but the plan and implementation both refuse to do this, with the plan stating "The contract\'s three signatures do not take a provider argument, so the helper should not need a cloud check" and the implementation saying "Do not add a provider or cloud check, since the contract signatures take no provider argument." This is a direct contradiction of the task\'s explicit requirement.';
+const HUB1086_PLAN = 'PLAN\n1. Create the helper module.\nThe contract\'s three signatures do not take a provider argument, so the helper should not need a cloud check.\n2. Add tests.';
+const taskWith = (over = {}) => ({ promptContext: { rawText: `SHARED CONTRACT (use exactly these names):\nindexPins(pinsResponse) -> Map\n\nCreate the file. ${HUB1086_PIECE_SENTENCE} Map position left to off.` }, planResponse: HUB1086_PLAN, ...over });
+
+test('text contradiction: the real HUB1086-01 block is labelled, with the task sentence and the plan refusal as quotes', () => {
+  const r = detectTextContradiction(taskWith(), HUB1086_REASON);
+  assert.equal(r.blockedLabel, 'text-contradiction');
+  assert.equal(r.quotes.taskSentence, HUB1086_PIECE_SENTENCE.replace(/\.$/, ''));
+  assert.match(r.quotes.planRefusal, /should not need a cloud check/);
+});
+
+test('text contradiction: no label when the quoted sentence is not in the piece text', () => {
+  const t = taskWith({ promptContext: { rawText: 'A completely different piece text.' } });
+  assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});
+
+test('text contradiction: no label when the plan does not refuse anything', () => {
+  const t = taskWith({ planResponse: 'PLAN\n1. Create the helper module and read the lane field as the task says.\n2. Add tests.' });
+  assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});
+
+test('text contradiction: no label without a plan on the record, without a reason, or when the reason quotes nothing', () => {
+  assert.equal(detectTextContradiction(taskWith({ planResponse: '' }), HUB1086_REASON), null);
+  assert.equal(detectTextContradiction(taskWith(), ''), null);
+  assert.equal(detectTextContradiction(taskWith(), 'The draft has no tests and does not run the full file.'), null);
+});
+
+test('text contradiction: a refusal in the plan that shares no distinctive word with any quoted phrase does not label', () => {
+  const t = taskWith({ planResponse: 'PLAN\n1. Create the helper module.\nThe tests do not need fixtures.\n2. Add tests.' });
+  assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});

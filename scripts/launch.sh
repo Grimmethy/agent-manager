@@ -278,6 +278,23 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   start_bg "queue-watchdog" "${PID_DIR}/queue-watchdog.pid" "${LOG_DIR}/queue-watchdog.log" \
     bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog
 
+  # --- plugin trigger pass (begin) ---
+  # A start is the event that brings the plugin drains back (the verifier, Needs-Work worker, checker, merger, hub worker and the rest). A stop ends them, and each one is
+  # started again only by its plugin trigger script, which until 2026-11-29 only the watchdog tick ran, far down the tick after its slow sweeps: after a start or a project
+  # switch nothing was verified, judged or merged for 40 minutes or more (2026-11-29: stopped 05:35 UTC, no drain at 06:13; again at 22:18, none at 22:27). So the launch runs
+  # the same helper the watchdog runs (scripts/run-plugin-watchdog-scripts.sh) ONCE, here, after the pipeline-stopped marker is gone. Detached with its own log: the launch does
+  # not wait for it and a slow or failing trigger cannot fail the launch. No lock on purpose: the drains the triggers start are detached children that would inherit a lock's
+  # file descriptor and keep it held for as long as they live, and a second pass is harmless (every trigger takes its own lock). The watchdog still runs the helper every
+  # tick. AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off skips this as it skips the watchdog's call.
+  if [[ "${AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS:-on}" == "off" ]]; then
+    printf '[launch] plugin trigger pass skipped (AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off)\n'
+  else
+    ( HOME_LOGS="${HOME_LOGS:-$LOG_DIR}" PACKAGE_SRC_DIR="${SCRIPT_DIR}/../src" bash "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" \
+        >>"${LOG_DIR}/launch-plugin-trigger-pass.log" 2>&1 </dev/null & ) >/dev/null 2>&1
+    printf '[launch] plugin trigger pass started (log: %s)\n' "${LOG_DIR}/launch-plugin-trigger-pass.log"
+  fi
+  # --- plugin trigger pass (end) ---
+
   if [[ "${AGENT_MANAGER_INCLUDE_APPLY:-false}" == "true" ]]; then
     # apply-task.sh is a deliberate single-shot pass (see its own header comment) -- not a
     # port of apply-runner.ps1's continuous daemon (no heartbeats/arch-discovery id

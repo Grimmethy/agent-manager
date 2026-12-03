@@ -131,12 +131,15 @@ def api_instances():
             r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], index=hub_indexes[key], qdir=task_qdir)
     # Operator on/off switch (src/worker-switch.js): worker lanes carry `switchable` and `disabled` so the Workers tab can draw the toggle. A switched-off worker
     # that is still finishing a task shows status working with disabled true ("turning off after this task"); once idle its heartbeat status is disabled.
-    from worker_switch import disabled_workers, is_switchable
+    from worker_switch import disabled_workers, is_switchable, enabled_until, until_passed
     off = disabled_workers()
     for r in results:
         if is_switchable(r.get("instanceId")):
             r["switchable"] = True
-            r["disabled"] = r["instanceId"] in off
+            on_until = enabled_until(r["instanceId"])
+            # A passed on-until time is off now, even before the lane's own tick writes the disabled marker (the node rule: worker-switch.js isSwitchedOff).
+            r["disabled"] = r["instanceId"] in off or until_passed(on_until)
+            r["onUntil"] = on_until
     # Lane metadata (HUB0325 · 1/6): one call per request, cached for a few seconds
     # by worker_lane_defs() -- no new subprocess per poll.
     try:
@@ -151,10 +154,14 @@ def api_instances():
 
 @instances_bp.route("/api/instances/<instance_id>/enabled", methods=["POST"])
 def api_instance_set_enabled(instance_id):
-    """Operator switch for one worker lane (Workers tab toggle): body {"enabled": true|false}. Off means the worker keeps running but claims, resumes and
+    """Operator switch for one worker lane (Workers tab toggle): body {"enabled": true|false, "hours": N}. Off means the worker keeps running but claims, resumes and
     borrows nothing from its next tick (a task already in flight finishes first); on undoes it. Only worker lanes have a switch. Switching a worker OFF requires it
     to be a defined lane (src/lanes.js), so a typo cannot leave a stray marker; switching ON is always allowed, which also clears a stale marker. This route never
-    touches the pipeline: it only writes or removes a marker file (src/worker-switch.js)."""
+    touches the pipeline: it only writes or removes a marker file (src/worker-switch.js).
+    
+    When enabled=True and hours is provided, the lane switches itself off after N hours (now + hours). hours must be a number > 0.
+    When enabled=False, hours is ignored (returns 400 if provided).
+    Response includes onUntil: ISO string when hours was provided and enabled=True, else null."""
     from app import worker_lane_ids
     from worker_switch import disabled_workers, is_switchable, set_worker_enabled
     body = request.get_json(silent=True) or {}
@@ -167,10 +174,86 @@ def api_instance_set_enabled(instance_id):
         lanes = worker_lane_ids()
         if lanes and instance_id not in lanes:
             abort(404, description=f"'{instance_id}' is not a defined worker lane")
-    ok, error = set_worker_enabled(instance_id, enabled)
+    # Validate hours
+    hours = body.get("hours")
+    if hours is not None:
+        if not isinstance(hours, (int, float)) or isinstance(hours, bool):
+            abort(400, description="hours must be a number")
+        if enabled:
+            if hours <= 0:
+                abort(400, description="hours must be greater than 0")
+        else:
+            abort(400, description="hours cannot be set when disabling")
+    ok, error = set_worker_enabled(instance_id, enabled, hours=hours if enabled else None)
     if not ok:
         abort(500, description=error)
-    return jsonify({"instanceId": instance_id, "enabled": enabled, "disabled": instance_id in disabled_workers()})
+    # Determine onUntil
+    from worker_switch import enabled_until
+    on_until = enabled_until(instance_id) if enabled and hours is not None else None
+    return jsonify({
+        "instanceId": instance_id,
+        "enabled": enabled,
+        "disabled": instance_id in disabled_workers(),
+        "onUntil": on_until,
+    })
+
+
+def _run_pinned_lane_cli(args):
+    """Run src/pinned-lane-cli.js (the one place that switches a cloud lane on for a pin and off again) and return (http status, parsed json).
+    The CLI prints exactly one JSON line; exit 1 with {"error": ...} means it refused (nothing was changed). Pin and unpin are rare operator
+    actions, so one node start per call is fine here (the dashboard's polling routes never call it)."""
+    from app import get_pipeline_dir
+    pipeline_dir = get_pipeline_dir()
+    if not pipeline_dir:
+        return 404, {"error": "no active pipeline"}
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_PIPELINE_DIR": str(pipeline_dir)}
+    try:
+        res = subprocess.run(["node", os.path.join(repo_root, "src", "pinned-lane-cli.js"), *args], capture_output=True, text=True, cwd=repo_root, env=env)
+    except OSError as e:
+        return 500, {"error": f"could not run node: {e}"}
+    try:
+        body = json.loads((res.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return 500, {"error": (res.stderr or res.stdout or "pinned-lane-cli printed nothing").strip()[:300]}
+    return (200 if res.returncode == 0 else 409), body
+
+
+@instances_bp.route("/api/pin-task", methods=["POST"])
+def api_pin_task():
+    """Pin a PENDING task to an otherwise-OFF cloud lane (src/pinned-lane.js): the lane's gateway and switch go on for that one task and off again
+    when the task has left the lane (the watchdog's settle, `pinned-lane-cli.js settle`). Body {"taskId", "laneId"}. 409 with {"error"} when refused
+    (lane already on, not a cloud lane, task not pending, second pin on the lane, no gateway unit): nothing was changed."""
+    body = request.get_json(silent=True) or {}
+    task_id, lane_id = body.get("taskId"), body.get("laneId")
+    if not isinstance(task_id, str) or not isinstance(lane_id, str) or not task_id or not lane_id:
+        abort(400, description="body must include taskId and laneId as strings")
+    project = body.get("project")
+    if project is not None and (not isinstance(project, str) or not project.strip()):
+        abort(400, description="project must be a non-empty string when given")
+    args = ["pin", task_id, lane_id]
+    if project:
+        args += ["--project", project]
+    status, out = _run_pinned_lane_cli(args)
+    return jsonify(out), status
+
+
+@instances_bp.route("/api/unpin-task", methods=["POST"])
+def api_unpin_task():
+    """Take a cloud-lane pin back: clears the stamp while the task still waits and switches the lane off at once. Body {"laneId"}."""
+    body = request.get_json(silent=True) or {}
+    lane_id = body.get("laneId")
+    if not isinstance(lane_id, str) or not lane_id:
+        abort(400, description="body must include laneId as a string")
+    status, out = _run_pinned_lane_cli(["unpin", lane_id])
+    return jsonify(out), status
+
+
+@instances_bp.route("/api/pinned-lanes")
+def api_pinned_lanes():
+    """The pin records and where each pinned task is now (waiting / working / left)."""
+    status, out = _run_pinned_lane_cli(["status"])
+    return jsonify(out), status
 
 
 @instances_bp.route("/api/instances/<instance_id>/recent-tasks")
@@ -379,11 +462,12 @@ def api_instance_assignable_tasks(instance_id):
     to scripts/gpu-arbiter-cli.js: source resolution depends on the real registered
     task sources + config overrides and must never be re-derived in Python, where it could silently drift from the Node source of truth that
     local-worker.sh's actual claim loop uses."""
-    from app import ENV_FILE_PATH, PACKAGE_ROOT, _worker_lane_refusal, queue_dir, read_env_file
+    from app import ENV_FILE_PATH, PACKAGE_ROOT, _queue_dir_for_project_label, _worker_lane_refusal, queue_dir, read_env_file
     refusal = _worker_lane_refusal(instance_id)
     if refusal:
         abort(404, description=refusal)
-    qdir = queue_dir()
+    project = request.args.get("project")
+    qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         return jsonify({"items": []})
     script = PACKAGE_ROOT / "src" / "next-claimable-task.js"
@@ -431,7 +515,7 @@ def api_instance_assign_task(instance_id):
     or just relocating it if it's merely sitting in that lane's own drafting/ backlog)
     and moves it into pending/ first, so everything below operates on it the same way
     either way."""
-    from app import _kill_and_requeue_instance, _relocate_task_to_pending, _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
+    from app import _kill_and_requeue_instance, _queue_dir_for_project_label, _relocate_task_to_pending, _worker_lane_refusal, instances_dir, queue_dir, read_json_safe
     # Checked before any relocate/kill: an opted-out heartbeat (assignable: false) is refused here, so its process is never killed.
     refusal = _worker_lane_refusal(instance_id)
     if refusal:
@@ -442,7 +526,8 @@ def api_instance_assign_task(instance_id):
     if not task_id:
         abort(400, description="taskId is required")
 
-    qdir = queue_dir()
+    project = body.get("project")
+    qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         abort(404)
 

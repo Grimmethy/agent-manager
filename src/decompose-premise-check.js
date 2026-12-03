@@ -32,6 +32,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { citedFileOnHub } = require('./cited-file-on-hub.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
@@ -407,6 +408,13 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         });
         continue;
       }
+      // Stacked hub branch: a sibling piece's branch may already hold this file while the
+      // shared working tree does not. The working tree cannot supply a line count for a
+      // hub-only file, so skip the line-range check entirely and do not flag it as missing.
+      if (citedFileOnHub(task, repoRoot, relPath)) {
+        checkedFiles.set(relPath, { lines: null, resolvedPath: null, hubOnly: true });
+        continue;
+      }
       findings.push({ kind: 'missing-file', relPath, detail: `cites \`${relPath}\`, but that file does not exist in the repo` });
       continue;
     }
@@ -465,4 +473,4 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   };
 }
 
-module.exports = { detectStaleDecomposePremise, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };
+module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };

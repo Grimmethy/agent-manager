@@ -134,10 +134,3 @@ def api_claude_usage():
     return jsonify({"available": True, **data})
 
 
-@claude_settings_bp.route("/api/claude-pause", methods=["POST"])
-def api_set_claude_paused():
-    from app import write_dashboard_settings
-    body = request.get_json(silent=True) or {}
-    paused = body.get("paused") is True
-    write_dashboard_settings({"claudePaused": paused})
-    return jsonify({"claudePaused": paused})

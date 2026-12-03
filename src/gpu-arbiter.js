@@ -79,7 +79,7 @@ function interactiveCompatMarker(instancesDir, cls) {
   };
 }
 
-const CLASS_RANK = Object.freeze({ interactive: 0, review: 1, draft: 2, audit: 3 });
+const CLASS_RANK = Object.freeze({ interactive: 0, review: 1, draft: 2, audit: 3, direct: 4 });
 const DEFAULT_CLASS = 'draft';
 
 const TICKETS_DIRNAME = '.gpu-tickets';
@@ -233,7 +233,7 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
 // whole module blocks the calling process by design) until this ticket may proceed:
 // no higher-priority-class ticket exists, and this is the earliest ticket of its own
 // class. Then acquire the underlying flock. Returns a handle:
-//   { release(), cancelled: () => boolean }
+//   { release(), cancelled: () => boolean, ticketPath }
 // The caller MUST call handle.release() (use withGpu() to make that automatic). While
 // holding, a background interval re-touches the ticket and, if cancelRequested lands,
 // invokes onCancel() exactly once -- the caller wires that to abort its model call.
@@ -326,6 +326,7 @@ function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = n
       safeUnlink(fp);
     },
     cancelled: () => cancelled,
+    ticketPath: fp,   // for a caller that wants to WATCH its ticket for cancelRequested (scripts/gpu-arbiter-cli.js lease) and not wait for the refresh above
   };
 }
 

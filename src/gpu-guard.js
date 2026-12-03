@@ -38,6 +38,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { isCloudEndpoint, isScriptEndpoint } = require('./lanes.js');
+const { brokerUrlFromEnv } = require('./lib/gpu-broker-url.js');
 
 // ComfyUI GPU lease (2026-08-30). PromptForge writes this file only when starting
 // ComfyUI would collide with the resident local model on a single GPU. While it's held
@@ -143,7 +144,11 @@ function forgePauseEnabled() { return process.env.AGENT_MANAGER_FORGE_PAUSE !== 
 // gpu_broker_url in scripts/agent-manager-common.sh, which scripts/launch.sh uses; scripts/gpu-broker-url.test.js pins that they agree).
 // Read per call so a test (or a restarted daemon) sees the current environment.
 function gpuBrokerUrl(env = process.env) {
-  return (env.AGENT_MANAGER_GPU_BROKER_URL || env.AGENT_MANAGER_PROMPTFORGE_URL || env.PROMPTFORGE_URL || 'http://localhost:7430').replace(/\/$/, '');
+  // Precedence: AGENT_MANAGER_GPU_BROKER_URL → AGENT_MANAGER_PROMPTFORGE_URL → PROMPTFORGE_URL → default.
+  // The shared helper strips the trailing slash and falls back only when the resolved value is falsy,
+  // so we feed it the chained env lookup as the "GPU_BROKER_URL" value and the hard-coded default as fallback.
+  const chained = env.AGENT_MANAGER_GPU_BROKER_URL || env.AGENT_MANAGER_PROMPTFORGE_URL || env.PROMPTFORGE_URL;
+  return brokerUrlFromEnv({ GPU_BROKER_URL: chained }, 'http://localhost:7430');
 }
 
 // Returns { acted, note }. Never throws.

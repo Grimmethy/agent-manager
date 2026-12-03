@@ -371,7 +371,6 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
           const reason = String(task.blockedReason || '').slice(0, 200);
           task.applyNetworkReleases = (Number(task.applyNetworkReleases) || 0) + 1;
           delete task.blockedReason;
-          delete task.blockedStage;
           task.status = 'approved';
           appendHistoryEvent(task, 'approved', `apply retried after ${reason}`);
           fs.mkdirSync(approvedDirResolved, { recursive: true });
@@ -394,7 +393,7 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
         // this existed) are exactly the ones stuck right now.
         if (needsClarificationDir && !alreadyEscalatedSinceLastReadmission(task)) {
           step = 'record';
-          task.needsClarification = { reason: 'design-decision', openQuestions: buildExhaustedApplyQuestion(task) };
+          task.needsClarification = { reason: 'apply-failed', openQuestions: buildExhaustedApplyQuestion(task) };
           if (!alreadyStamped) appendHistoryEvent(task, 'exhausted', `${retryCount}/${MAX_APPLY_RETRIES} apply retries used`);
           appendHistoryEvent(task, 'needs-clarification', 'escalated to a human after exhausting apply retries');
           if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:retry-cap-exhausted', pipelineDir });

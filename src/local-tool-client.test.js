@@ -6,7 +6,10 @@
 // runPlanWithTools()'s own multi-turn loop already has its network call mocked out
 // wherever it's exercised elsewhere in this package's callers.
 
-const test = require('node:test');
+const { after, test } = require('node:test');
+
+// Scratch dirs created by the fixture helpers below; removed once when this file finishes.
+const scratchDirs = new Set();
 const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
@@ -24,8 +27,14 @@ function execSyncGitInit(dir) {
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
 }
 
+after(() => {
+  for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true });
+  scratchDirs.clear();
+});
+
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-test-'));
+  scratchDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   delete require.cache[require.resolve('./local-tool-client.js')];
@@ -525,6 +534,20 @@ test('runBashTool still runs read-only git investigation commands normally', () 
   });
 });
 
+test('grep_codebase without root finds worktree-only symbols', () => {
+  withFixtureRepo((mod, repoDir) => {
+    // The worktree is the primary root; repoDir (the fixture from withFixtureRepo) is a different configured repoRoot.
+    const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hub1147-worktree-')));
+    scratchDirs.add(worktree);
+    fs.mkdirSync(path.join(worktree, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'src', 'worktree-only.js'), 'const HUB1147_WORKTREE_ONLY_SYMBOL = 1;\n');
+    const handlers = mod.buildToolHandlers([worktree], repoDir);
+    const hits = handlers.grep_codebase({ query: 'HUB1147_WORKTREE_ONLY_SYMBOL', dir: '.' });
+    assert.ok(Array.isArray(hits), `expected hits array, got ${JSON.stringify(hits)}`);
+    assert.ok(hits.some((h) => h.file === 'src/worktree-only.js'), `expected a worktree hit, got ${JSON.stringify(hits)}`);
+  });
+});
+
 // --- queue_reviewed_task tool (2026-09-06) --------------------------------------------
 
 test('buildWriteToolHandlers.queue_reviewed_task writes a real adhoc task and returns its id', () => {
@@ -920,6 +943,7 @@ test('withApplyLock genuinely blocks a concurrent real bash flock attempt on the
 // stubbed at the ollama-http.js boundary; the single-flight lock is a no-op here.
 function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallResponse = 'fallback reply' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-loop-test-'));
+  scratchDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   if (killSwitch) {
@@ -1764,6 +1788,18 @@ test('runPlanWithTools sums Ollama token counts across turns onto the result', a
     assert.equal(result.eval_count, 130);
     assert.equal(result.eval_duration, 16);
   });
+});
+
+test('runPlanWithTools writes its running token sums and call count into the usageSink the caller passes', async () => {
+  const explore = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }], _usage: { prompt_eval_count: 1000, eval_count: 50, eval_duration: 7 } };
+  const finish = { role: 'assistant', content: 'RESOLUTION: implemented\ndid it', _usage: { prompt_eval_count: 1500, eval_count: 80, eval_duration: 9 } };
+  await withMockedChat([explore, finish], async (mod) => {
+    const usageSink = {};
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 5, usageSink });
+    assert.deepEqual(usageSink, { prompt_eval_count: 2500, eval_count: 130, eval_duration: 16, calls: 2 });
+    assert.equal(result.prompt_eval_count, 2500, 'the result is unchanged');
+  });
+  await withMockedChat([finish], async (mod) => { await mod.runPlanWithTools({ prompt: 'go' }); });   // no sink: nothing to write, no error
 });
 
 test('runPlanWithTools token counts default to 0 when the provider reports none', async () => {

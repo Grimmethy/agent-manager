@@ -70,6 +70,15 @@ test('a lane that is not a known cloud lane is never off', () => {
   assert.equal(dial.isLaneOff(undefined, env, LANES), false);
 });
 
+test('pinned exemption: a pinned lane at or above the count is not off; without opts the rank rule still applies', () => {
+  const { env } = sandbox();
+  dial.setCount(1, 't', env);
+  assert.equal(dial.isLaneOff('worker-cloud2', env, LANES), true, 'no opts: rank 1 >= count 1 is off');
+  assert.equal(dial.isLaneOff('worker-cloud2', env, LANES, { pinned: true }), false, 'pinned: exempt');
+  assert.equal(dial.isLaneOff('worker-cloud3', env, LANES, { pinned: true }), false, 'pinned: exempt at a higher rank');
+  assert.equal(dial.isLaneOff('worker-cloud2', env, LANES, {}), true, 'empty opts: not pinned, still off');
+});
+
 test('fail open: missing, unreadable, malformed and wrong-typed state all mean not off', () => {
   const { env, file, dir } = sandbox();
   assert.equal(dial.isLaneOff('worker-cloud3', env, LANES), false, 'no file');

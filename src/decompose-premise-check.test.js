@@ -6,6 +6,7 @@ const { detectStaleDecomposePremise, resolveCitedFile, SUFFIX_MATCH_CAP } = requ
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 // TODO(HUB0160 2/4): the HUB0135-01 rawText was NOT retrievable (read_task: "not found";
 // search_tasks returns only the title). Paste the verbatim rawText here; until then the
@@ -170,6 +171,75 @@ test('kill switch: AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK=false disables the chec
   } finally {
     if (prev === undefined) delete process.env.AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK;
     else process.env.AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK = prev;
+  }
+});
+
+// --- stacked hub-only cited files (2026-12): the file is committed on a stacked hub branch
+// (refs/remotes/origin/<branch>) and absent from the working tree. ---
+
+function hubOnlyFixture(branch, relPath) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'premise-hub-'));
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'pipe' }).toString().trim();
+  git('init', '-q');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'user.name', 'test');
+  git('config', 'commit.gpgsign', 'false');
+  fs.mkdirSync(path.join(root, path.dirname(relPath)), { recursive: true });
+  fs.writeFileSync(path.join(root, relPath), Array.from({ length: 40 }, (_, i) => `// line ${i + 1}`).join('\n'));
+  git('add', '-A');
+  git('commit', '-q', '-m', 'add hub file');
+  git('update-ref', `refs/remotes/origin/${branch}`, git('rev-parse', 'HEAD'));
+  git('rm', '-q', relPath);
+  git('commit', '-q', '-m', 'remove from working tree');
+  return root;
+}
+
+test('stacked task citing a hub-only file (on its stacked branch) is not flagged missing', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/hub-only.js line 20, fix it.' }, stacked: { branch: 'feat/hub' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(!(result && result.stale), 'a file present on the stacked hub branch must not be reported stale');
+    assert.ok(!(result && (result.findings || []).some((f) => f.kind === 'missing-file')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('non-stacked task citing the same hub-only file still yields missing-file', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/hub-only.js line 20, fix it.' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(result);
+    assert.equal(result.findings[0].kind, 'missing-file');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('stacked task with a bad branch name gives the same result as before the change (missing-file)', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/hub-only.js line 20, fix it.' }, stacked: { branch: 'no-such-branch' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(result);
+    assert.equal(result.findings[0].kind, 'missing-file');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('protected case: stacked task citing a file absent from both the working tree and the branch still yields missing-file', () => {
+  const root = hubOnlyFixture('feat/hub', 'src/hub-only.js');
+  try {
+    const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/never-existed.js line 20, fix it.' }, stacked: { branch: 'feat/hub' } };
+    const result = detectStaleDecomposePremise(task, { repoRoot: root });
+    assert.ok(result);
+    assert.equal(result.findings[0].kind, 'missing-file');
+    assert.equal(result.findings[0].relPath, 'src/never-existed.js');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -20,6 +20,7 @@
 const {
   hasZeroHitHarnessSearch, categorizeBlockedReason, signatureForTask,
 } = require('./blocked-task-classifiers.js');
+const { isDesignDecisionReason } = require('./nc-reasons.js');
 
 // A needs-clarification cluster is small (a handful of tasks that each already burned the
 // full retry budget), so the "confident it's systemic" bar is lower than
@@ -40,6 +41,7 @@ const VALUE_COOLDOWN_DAYS = 21;         // a source flagged once is re-eligible 
 // the signal: the zero-hit-harness history marker, then the same keyword buckets applied to
 // needsClarification.reason AND the detail of the terminal exhausted/needs-clarification
 // history entry, then the botched-decompose / turn-budget markers this pipeline stamps.
+// Reasons in DESIGN_DECISION_REASONS (e.g. 'design-decision') are excluded from the signature; see ./nc-reasons.js.
 function signatureForClarificationTask(task) {
   const source = task.source || 'unknown';
   if (hasZeroHitHarnessSearch(task)) return `${source}::harness-search-zero-results`;
@@ -49,7 +51,7 @@ function signatureForClarificationTask(task) {
   const terminal = [...hist].reverse().find((h) => h.stage === 'needs-clarification' || h.stage === 'exhausted');
   const haystacks = [
     task.blockedReason,
-    nc.reason && nc.reason !== 'design-decision' ? nc.reason : null,
+    nc.reason && !isDesignDecisionReason(nc.reason) ? nc.reason : null,
     nc.openQuestions,
     terminal && terminal.detail,
   ].filter(Boolean);

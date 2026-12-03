@@ -82,3 +82,27 @@ describe('capFailureMessages', () => {
     assert.equal(result[1].message, '');
   });
 });
+
+describe('capFailureMessages with test names (plain strings)', () => {
+  it('passes every name through as the same string, in order', () => {
+    const names = ['first red test', 'end to end with real git: stale checkout', 'x'.repeat(5000)];
+    const result = capFailureMessages(names, 10);
+    assert.deepEqual(result, names);
+    for (const n of result) assert.equal(typeof n, 'string');
+  });
+
+  it('keeps the differential check working: a name that also fails on the base is not new', () => {
+    const { parseNodeTestFailures } = require('./scoped-test-runner.js');
+    const withDiff = capFailureMessages(parseNodeTestFailures('not ok 1 - already red on the base\nok 2 - fine\nnot ok 3 - broken by the diff\n'), 4000);
+    const onBase = parseNodeTestFailures('not ok 1 - already red on the base\nok 2 - fine\nok 3 - broken by the diff\n');
+    assert.deepEqual(withDiff.filter((n) => !onBase.includes(n)), ['broken by the diff']);
+    assert.deepEqual(withDiff.filter((n) => onBase.includes(n)), ['already red on the base']);
+  });
+
+  it('caps objects and leaves names alone in a mixed list', () => {
+    const result = capFailureMessages(['a name', { name: 't', message: 'y'.repeat(30) }], 10);
+    assert.equal(result[0], 'a name');
+    assert.equal(result[1].name, 't');
+    assert.match(result[1].message, /^y{10}\n\[Gate output truncated: 20 characters dropped\]$/);
+  });
+});

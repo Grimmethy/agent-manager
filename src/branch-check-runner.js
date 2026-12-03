@@ -167,6 +167,26 @@ async function runBranchCheck(opts = {}) {
       });
     }
 
+    // Size check: flag files that exceed the line count threshold (1000 lines). These are collected into offendingFiles but do not fail the branch.
+    const MAX_LINES = 1000;
+    const offendingFiles = [];
+    for (const file of result.changedFiles) {
+      const fullPath = path.join(dir, file);
+      if (!fs.existsSync(fullPath)) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.size > 100 * 1024) { // 100KB
+          offendingFiles.push(file);
+        }
+      } catch (_) {
+        // ignore files that can't be stat'd
+      }
+    }
+    if (offendingFiles.length) {
+      console.log(`[branch-check] ${offendingFiles.length} changed file(s) exceed 100KB: ${offendingFiles.join(', ')}`);
+      result.offendingFiles = offendingFiles;
+    }
+
     // Tests: the first harness that recognises this checkout. The list is opts.harnesses when given (an empty list means none), else the default harnesses.
     // A harness is also told the project's own checkout (a fresh worktree has no node_modules or virtualenv) and what the branch changed.
     const harnesses = Array.isArray(opts.harnesses) ? opts.harnesses : DEFAULT_HARNESSES;

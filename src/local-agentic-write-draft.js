@@ -31,6 +31,7 @@ const { runPlanWithTools, ORIENT_TURN_LIMIT, REQUEST_TIMEOUT_MS } = require('./l
 const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
+const { recordIfThrows } = require('./partial-usage.js');
 const { runAgenticDraftInWorktree, priorRejectionBlock, formatSubTaskProposalsForReview } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
@@ -85,6 +86,15 @@ const MAX_AUTO_DECOMPOSE = Number(process.env.AGENT_MANAGER_MAX_AUTO_DECOMPOSE) 
 // comfortably inside dead-process-check.js's 1680s (28 min) zombie threshold. Env
 // override still wins.
 const LOCAL_AGENTIC_WRITE_MAX_TURNS = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+
+// Threshold for "premature" budget exhaustion: a pass that burns its budget but used
+// fewer than this fraction of its turns is considered to have ended early enough that a
+// single in-pass resume (with the remaining turns) is worth attempting. 80% of 35 is 28
+// turns -- enough that the model did real orientation work but not enough that we should
+// assume it was stuck. The prior pass's decompose backstop already handles the case where
+// the model used the full budget without producing a diff; this gate is for the case
+// where it was genuinely on-track but ran out of turns mid-edit.
+const PREMATURE_BUDGET_EXHAUSTED_FRACTION = 0.8;
 
 // Time-budget line for the prompt (2026-10-19, brain-dump 1895, harness-derived: the competition harness lists every active limit
 // up front). The prompt already states the turn budget; it did not state that ONE TURN is a model call with a hard ceiling
@@ -423,10 +433,7 @@ function hubStatusGroundingBlock(task) {
 // sub-task the model proposed. Either way it is a confirmed-atomic leaf -- offering it the
 // "decompose / too large" escape hatch (which it then over-picks and dead-ends on) is
 // exactly wrong.
-function isLeafTask(task) {
-  const ctx = (task && task.promptContext) || {};
-  return !!(ctx.decomposedFrom || (task && task.rescopedFromDecompose));
-}
+const { isLeafTask } = require('./lib/task-leaf.js');
 
 // A leaf is normally forbidden RESOLUTION: decompose (a prior split supposedly made it
 // atomic). But that assumption is disproven the moment the leaf blows a full 35-turn pass
@@ -837,13 +844,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // A continuation's prior edits are normally APPLIED to this worktree (agentic-draft-common.js applyPartialDiff) and the requeue note says
     // so. When that failed, the note is wrong for this run: hand the model the diff as text and say the edits are NOT on disk.
     const runPrompt = partialDiffFallbackPrompt(prompt, task, info);
-    const result = await runPlan({
+    const usageSink = {};   // filled by the tool loop as it goes: see the catch below
+    let resumedThisPass = false;
+    // A loop that throws (timeout, connection error, a lane switched off) used to leave NO model_calls row, although the turns before the failure were
+    // paid for: recordIfThrows records those turns and lets the error go on exactly as before.
+    const firstResult = await recordIfThrows(runPlan({
       prompt: runPrompt,
       maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       source: task.source,
       taskId: task.id,
       stage: 'agentic-write',
       allowWrite: true,
+      usageSink,
       primaryRoot: worktreeDir,
       // Registered plugin/project repos, READ-ONLY (2026-10-16): cross-repo verification tasks need real path:line evidence from them; writes stay in worktreeDir.
       readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
@@ -860,18 +872,64 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       // edited a few turns after the soft nudge gets one firmer push: edit now or conclude
       // needs-human-decision -- decompose is off the table for a leaf.
       leafMustEdit: leafDecomposeLocked(task),
-    });
+    }), usageSink, (partial) => modelStatsSafe(recordModelCall, {
+      taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+      startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+    }));
     modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
-      result, source: task.source,
+      result: firstResult, source: task.source,
     });
+    // In-pass resume: if the model tagged budget-exhausted prematurely (under 80% of
+    // its turns used) and we haven't already resumed this pass, give it one more shot
+    // with the remaining turns and a nudge to continue. At most one resume per pass;
+    // if the model tags it again, the pass ends normally.
+    let result = firstResult;
+    if (!resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
+      resumedThisPass = true;
+      const turnsUsed = Number(firstResult.turnsUsed) || 0;
+      const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
+      const resumePrompt = buildResumePrompt(runPrompt, firstResult.response, turnsLeft);
+      const resumeUsageSink = {};
+      const resumed = await recordIfThrows(runPlan({
+        prompt: resumePrompt,
+        maxTurns: turnsLeft,
+        source: task.source,
+        taskId: task.id,
+        stage: 'agentic-write',
+        allowWrite: true,
+        usageSink: resumeUsageSink,
+        primaryRoot: worktreeDir,
+        readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
+        forceSummaryOnCap: true,
+        nudgeToEditEarly: true,
+        orientTurnLimit,
+        leafMustEdit: leafDecomposeLocked(task),
+      }), resumeUsageSink, (partial) => modelStatsSafe(recordModelCall, {
+        taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+        startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+      }));
+      modelStatsSafe(recordModelCall, {
+        taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+        startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
+        result: resumed, source: task.source,
+      });
+      // Merge: total turns used across both calls, combined tool call log.
+      const resumedTurnsUsed = Number(resumed.turnsUsed) || 0;
+      result = {
+        ...resumed,
+        turnsUsed: turnsUsed + resumedTurnsUsed,
+        toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
+      };
+    }
     return result;
   });
 
   try {
     const verdict = await runAgenticDraftInWorktree(task, {
       runInWorktree: doRun,
+      maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
     const giveUp = await runGiveUpSplit(task, verdict);
@@ -887,10 +945,35 @@ function modelStatsSafe(fn, args) {
   try { fn(args); } catch { /* telemetry must never break a draft */ }
 }
 
+// Check whether a runPlan result indicates a premature budget-exhausted tag: the model
+// wrote BLOCKER-TYPE: budget-exhausted but used fewer than PREMATURE_BUDGET_EXHAUSTED_FRACTION
+// of its maxTurns. The tag is read from the result's response text (the field runPlanWithTools
+// returns), falling back to text or summary if response isn't present.
+function isPrematureBudgetExhausted(result, maxTurns) {
+  if (!result || typeof maxTurns !== 'number' || maxTurns <= 0) return false;
+  const text = String(result.response || result.text || result.summary || '');
+  if (!/BLOCKER-TYPE:\s*budget-exhausted/.test(text)) return false;
+  const turnsUsed = Number(result.turnsUsed) || 0;
+  return turnsUsed < PREMATURE_BUDGET_EXHAUSTED_FRACTION * maxTurns;
+}
+
+// Build the prompt for a resume call: original prompt plus a short nudge telling the
+// model how many turns remain and asking it to continue. The turnsLeft count is the
+// integer number of turns the model gets to finish (maxTurns - turnsUsed from the prior
+// call).
+function buildResumePrompt(prompt, priorOutput, turnsLeft) {
+  const nudge = `You have ${turnsLeft} turns left; continue with your next steps and finish the task`;
+  if (priorOutput && String(priorOutput).trim()) {
+    return `${prompt}\n\n--- Prior output (do not repeat) ---\n${String(priorOutput).slice(0, 4000)}\n\n${nudge}`;
+  }
+  return `${prompt}\n\n${nudge}`;
+}
+
 module.exports = {
   priorOrientationBlock,
-  draftAdhocViaLocalAgenticWrite, isEnabled, buildWriteAgenticPrompt, LOCAL_AGENTIC_WRITE_MAX_TURNS, budgetBlockEnabled, buildTimeBudgetLine,
+  draftAdhocViaLocalAgenticWrite, isEnabled, buildWriteAgenticPrompt, LOCAL_AGENTIC_WRITE_MAX_TURNS, PREMATURE_BUDGET_EXHAUSTED_FRACTION, budgetBlockEnabled, buildTimeBudgetLine,
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
+  isPrematureBudgetExhausted, buildResumePrompt,
 };

@@ -1,5 +1,8 @@
 'use strict';
 
+// The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
+delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+
 // Unit tests for task-sources.js. The arch_import machinery moved to the
 // agent-manager-hygiene plugin (2026-08-27) -- see agent-manager-hygiene/src/arch.test.js.
 //
@@ -3829,4 +3832,312 @@ test('nextAdhocTask is unchanged for a task with no prerequisiteHubs even while 
   writeAdhocFile(dir, 'plain.json', { id: 'adhoc-plain-1', title: 'Ordinary task' });
   const task = freshTaskSources(dir).nextAdhocTask();
   assert.equal(task && task.id, 'adhoc-plain-1');
+});
+
+// --- feature rank in the second claim path (FF-1/1d): nextAdhocTask must agree with pickClaimableTasks ---
+function withRankMap(ranks, fn) {
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-rank-'));
+  if (ranks) fs.writeFileSync(path.join(instancesDir, 'feature-rank.json'), JSON.stringify({ ranks, receivedAt: new Date().toISOString(), count: Object.keys(ranks).length }));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = instancesDir;
+  const featureRank = require('./feature-rank.js');
+  featureRank._resetCache();
+  try { return fn(); } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev;
+    featureRank._resetCache();
+  }
+}
+// Files are written oldest first, so "today's order" (mtime) is the order of the list.
+function adhocRepoWith(tasks) {
+  const dir = makeAdhocFixtureRepo();
+  let t = Date.now() / 1000 - 1000;
+  for (const task of tasks) {
+    writeAdhocFile(dir, `${task.id}.json`, { title: task.id, promptContext: { rawText: 'x' }, createdAt: '2026-11-30T00:00:00.000Z', ...task });
+    t += 10;
+    fs.utimesSync(path.join(dir, 'queue', 'adhoc', `${task.id}.json`), t, t);
+  }
+  return dir;
+}
+const firstAdhoc = (dir) => { const task = freshTaskSources(dir).nextAdhocTask(); return task && task.id; };
+
+test('nextAdhocTask: lower rank first, and a ranked task beats an older unranked one', () => {
+  withRankMap({ 'feature-a': 10, 'feature-b': 1 }, () => {
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'old-unranked' }, { id: 'rank-10', featureSlug: 'feature-a' }, { id: 'rank-1', featureSlug: 'feature-b' }])), 'rank-1');
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'old-unranked' }, { id: 'rank-10', featureSlug: 'feature-a' }])), 'rank-10');
+  });
+});
+
+test('nextAdhocTask: premium still beats rank 1, ranked or not', () => {
+  withRankMap({ 'feature-b': 1 }, () => {
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'rank-1', featureSlug: 'feature-b' }, { id: 'premium-unranked', premiumPriority: true }])), 'premium-unranked');
+  });
+});
+
+test('nextAdhocTask: a ranked adhoc file beats an unranked decompose child', () => {
+  withRankMap({ 'feature-b': 1 }, () => {
+    const tasks = [{ id: 'child-unranked', atomic: true }, { id: 'rank-1', featureSlug: 'feature-b' }];
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'rank-1');
+  });
+  withRankMap(null, () => {
+    assert.equal(firstAdhoc(adhocRepoWith([{ id: 'plain-older' }, { id: 'child-unranked', atomic: true }])), 'child-unranked', 'without a map the decompose child keeps its bump');
+  });
+});
+
+test('nextAdhocTask: a missing map, or slugs the map does not list, give today\'s order', () => {
+  const tasks = [{ id: 'older', featureSlug: 'feature-a' }, { id: 'newer', featureSlug: 'feature-b' }];
+  withRankMap(null, () => { assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'older'); });
+  withRankMap({ 'something-else': 1 }, () => { assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'older'); });
+});
+
+test('both claim paths pick the same first task for the same fixture', () => {
+  const { pickClaimableTasks } = require('./next-claimable-task.js');
+  const fixtures = [
+    [{ id: 'old-unranked' }, { id: 'rank-10', featureSlug: 'feature-a' }, { id: 'rank-1', featureSlug: 'feature-b' }],
+    [{ id: 'rank-1', featureSlug: 'feature-b' }, { id: 'premium-unranked', premiumPriority: true }],
+    [{ id: 'older' }, { id: 'newer' }],
+  ];
+  withRankMap({ 'feature-a': 10, 'feature-b': 1 }, () => {
+    for (const tasks of fixtures) {
+      const viaAdhoc = firstAdhoc(adhocRepoWith(tasks));
+      // The same records as pending files, with the same ages, for the other path.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-both-'));
+      const pendingDir = path.join(dir, 'queue', 'pending');
+      fs.mkdirSync(pendingDir, { recursive: true });
+      let t = Date.now() / 1000 - 1000;
+      for (const task of tasks) {
+        const file = path.join(pendingDir, `${task.id}.json`);
+        fs.writeFileSync(file, JSON.stringify({ title: task.id, source: 'manual', domain: 'default', ...task }));
+        t += 10; fs.utimesSync(file, t, t);
+      }
+      const viaPending = pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0];
+      assert.equal(viaPending, `${viaAdhoc}.json`, JSON.stringify(tasks.map((x) => x.id)));
+    }
+  });
+});
+
+test('both claim paths rank a hub piece by its hub\'s featureSlug (FF-1/1e): a piece of a ranked hub goes before an older ranked task of a lower feature', () => {
+  const { pickClaimableTasks } = require('./next-claimable-task.js');
+  withRankMap({ 'feature-top': 1, 'feature-low': 7 }, () => {
+    const tasks = [{ id: 'older-low', featureSlug: 'feature-low' }, { id: 'piece-of-top', promptContext: { rawText: 'x', decomposedFrom: 'hub-top' } }];
+    const hub = { id: 'hub-top', featureSlug: 'feature-top', subTasks: [{ id: 'piece-of-top', status: 'pending' }] };
+    const adhocDir = adhocRepoWith(tasks);
+    fs.mkdirSync(path.join(adhocDir, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(adhocDir, 'queue', 'coordinating', 'hub-top.json'), JSON.stringify(hub));
+    assert.equal(firstAdhoc(adhocDir), 'piece-of-top');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-hubslug-'));
+    const pendingDir = path.join(dir, 'queue', 'pending');
+    fs.mkdirSync(pendingDir, { recursive: true });
+    fs.mkdirSync(path.join(dir, 'queue', 'coordinating'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'queue', 'coordinating', 'hub-top.json'), JSON.stringify(hub));
+    let t = Date.now() / 1000 - 1000;
+    for (const task of tasks) { const file = path.join(pendingDir, `${task.id}.json`); fs.writeFileSync(file, JSON.stringify({ title: task.id, source: 'manual', domain: 'default', ...task })); t += 10; fs.utimesSync(file, t, t); }
+    assert.equal(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0], 'piece-of-top.json');
+    // the same fixture with the hub record gone: the piece is unranked and the ranked task goes first, in both paths
+    fs.rmSync(path.join(dir, 'queue', 'coordinating', 'hub-top.json'));
+    fs.rmSync(path.join(adhocDir, 'queue', 'coordinating', 'hub-top.json'));
+    assert.equal(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 })[0], 'older-low.json');
+    assert.equal(firstAdhoc(adhocDir), 'older-low');
+  });
+});
+
+// --- critical state in the second claim path: the same rule as pickClaimableTasks ---
+test('nextAdhocTask: the critical task or feature goes before premium; with nothing critical premium is first as before', () => {
+  withRankMap(null, () => {
+    const dir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    const critical = require('./critical-state.js');
+    const tasks = [{ id: 'premium-old', premiumPriority: true }, { id: 'plain-critical' }, { id: 'feature-piece', featureSlug: 'feature-a' }];
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
+    critical.setCritical({ type: 'task', id: 'plain-critical' }, dir);
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
+    critical.clearCritical(dir);
+    critical.setCritical({ type: 'feature', id: 'feature-a' }, dir);
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
+    critical.clearCritical(dir);
+    assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
+  });
+});
+
+// --- findMergedReplacement and replacement-based dependency release -----------------------
+// A merged adhoc-redo-* task whose raisedFrom or replaces field names a dependency releases
+// that dependency for downstream tasks (2026-12-01, HUB1145: a redo task replacing a never-
+// merged dependency must let dependents proceed).
+
+test('findMergedReplacement: a merged adhoc-redo- with raisedFrom matching depId returns {replacementId, matchedBy: "raisedFrom"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-x.json'), JSON.stringify({
+    id: 'adhoc-redo-x',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-x');
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: a merged adhoc-redo- with depId in replaces array returns {replacementId, matchedBy: "replaces"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-y.json'), JSON.stringify({
+    id: 'adhoc-redo-y',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    replaces: ['other-dep', 'dep-to-release', 'another'],
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-y');
+  assert.equal(result.matchedBy, 'replaces');
+});
+
+test('findMergedReplacement: an unmerged adhoc-redo- does not release (no mergedAt)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-z.json'), JSON.stringify({
+    id: 'adhoc-redo-z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: a no-code-disposition adhoc-redo- without mergedAt does not release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-w.json'), JSON.stringify({
+    id: 'adhoc-redo-w',
+    terminalDisposition: 'noop',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: a replacement of adhoc-ff-30 does not release adhoc-ff-3 (whole-element match)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-v.json'), JSON.stringify({
+    id: 'adhoc-redo-v',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    replaces: ['adhoc-ff-30'],
+  }));
+  assert.equal(findMergedReplacement(dir, 'adhoc-ff-3'), null);
+});
+
+test('findMergedReplacement: a merged adhoc-redo- with real-world raisedFrom form (replacement for agent/<depId>) returns {replacementId, matchedBy: "raisedFrom"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-real.json'), JSON.stringify({
+    id: 'adhoc-redo-real',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'needs-work-worker (replacement for agent/dep-to-release)' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-real');
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: raisedFrom with a longer depId suffix (dep-to-release-2) does not release dep-to-release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-prefix.json'), JSON.stringify({
+    id: 'adhoc-redo-prefix',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'needs-work-worker (replacement for agent/dep-to-release-2)' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: raisedFrom with two markers, second one matches dep-to-release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-multi.json'), JSON.stringify({
+    id: 'adhoc-redo-multi',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'worker (replacement for agent/dep-to-release-2, replacement for agent/dep-to-release)' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: a merged replacement in a different pipeline dir does not release', () => {
+  const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-'));
+  const { findMergedReplacement } = freshTaskSources(srcDir);
+  const srcDone = path.join(srcDir, 'queue', 'done');
+  fs.mkdirSync(srcDone, { recursive: true });
+  fs.writeFileSync(path.join(srcDone, 'adhoc-redo-u.json'), JSON.stringify({
+    id: 'adhoc-redo-u',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  const tgtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-'));
+  assert.equal(findMergedReplacement(tgtDir, 'dep-to-release'), null);
+});
+
+test('isDependencySatisfied: a dependency with its own discarded record and no replacement stays blocked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  // discarded record: no mergedAt, terminalDisposition 'dismissed' is in NO_CODE_COMING_DISPOSITIONS
+  // but the task says "discarded" which is NOT in the set -- so it stays blocked
+  fs.writeFileSync(path.join(doneDir, 'dep-discarded.json'), JSON.stringify({
+    id: 'dep-discarded',
+    terminalDisposition: 'discarded',
+  }));
+  assert.equal(isDependencySatisfied(dir, 'dep-discarded'), false);
+});
+
+test('isDependencySatisfied: an own merged record is still satisfied (regression guard)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'dep-merged.json'), JSON.stringify({
+    id: 'dep-merged',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+  }));
+  assert.equal(isDependencySatisfied(dir, 'dep-merged'), true);
+});
+
+test('isDependencySatisfied: replacement-based release lets a dependent proceed when own record has no mergedAt', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  // The dependency itself has no mergedAt (unmerged), but a replacement exists
+  fs.writeFileSync(path.join(doneDir, 'dep-no-merge.json'), JSON.stringify({
+    id: 'dep-no-merge',
+  }));
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-rel.json'), JSON.stringify({
+    id: 'adhoc-redo-rel',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-no-merge' },
+  }));
+  assert.equal(isDependencySatisfied(dir, 'dep-no-merge'), true);
+});
+
+test('isDependencySatisfied: return value is always a boolean', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  assert.equal(typeof isDependencySatisfied(dir, 'any'), 'boolean');
+  assert.equal(typeof isDependencySatisfied(dir, ''), 'boolean');
+  assert.equal(typeof isDependencySatisfied(dir, null), 'boolean');
+  assert.equal(typeof isDependencySatisfied(dir, undefined), 'boolean');
 });

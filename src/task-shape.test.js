@@ -49,6 +49,22 @@ for (const [name, task, expected] of TABLE) {
   });
 }
 
+test('a cited queue record is evidence, not a second source file: src/a.js + src/a.test.js + queue/done/x.json is one-file-fix', () => {
+  const out = classifyTaskShape(t('In src/a.js fix clamp, add a case to src/a.test.js, and see queue/done/x.json for the failing run.'), { roots: ROOTS });
+  assert.equal(out.class, 'one-file-fix', JSON.stringify(out));
+});
+
+test('two real source files stay multi-file', () => {
+  const out = classifyTaskShape(t('Update src/a.js and src/b.js so both read the new flag.'), { roots: ROOTS });
+  assert.equal(out.class, 'multi-file', JSON.stringify(out));
+});
+
+test('package.json is still a source file: package.json + src/a.js is multi-file with a two-source reason', () => {
+  const out = classifyTaskShape(t('Update package.json and src/a.js so the version bump ships with the fix.'), { roots: ROOTS });
+  assert.equal(out.class, 'multi-file', JSON.stringify(out));
+  assert.ok(out.reasons.includes('2 source files named'), JSON.stringify(out.reasons));
+});
+
 test('stampTaskShape sets task.shape; AGENT_MANAGER_TASK_SHAPE=off leaves it unset and disables every suppression', () => {
   const task = t('In src/foo.js fix clamp and add a case to src/foo.test.js.');
   assert.equal(shapeEnabled(), true);

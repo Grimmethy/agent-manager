@@ -26,6 +26,8 @@ const { findExistingWorkForEntry, linkEntryToExistingWork } = require('./brain-d
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { writeJsonAtomicSync: writeBrainDumpAtomic } = require('./atomic-write.js');
 const { rotationDemoted } = require('./premium-rotation.js');
+const { readCritical, isCritical, compareCritical } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
+const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the claim order's band rule, shared with next-claimable-task.js (FF-1/1d)
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
@@ -195,6 +197,63 @@ function nestedHubBuilt(pipelineDir, depId) {
   } catch { return false; }
 }
 
+// Helper: does raisedFrom contain an exact "(replacement for agent/<depId>)" marker?
+// Checks every occurrence with indexOf (no regex). The depId boundary is ')' or end of string.
+function raisedFromNamesDep(raisedFrom, depId) {
+  if (typeof raisedFrom !== 'string') return false;
+  const needle = 'replacement for agent/' + depId
+  let start = 0
+  while (true) {
+    const idx = raisedFrom.indexOf(needle, start)
+    if (idx === -1) return false
+    const afterIdx = idx + needle.length
+    if (afterIdx === raisedFrom.length || raisedFrom[afterIdx] === ')') return true
+    start = afterIdx
+  }
+}
+
+// Scan queue/done (incl. _archived, _archived_no_action) for a merged adhoc-redo-* task that
+// replaces the given dependency. Returns {replacementId, matchedBy} or null. Built once per
+// isDependencySatisfied call -- the scan is cheap and only runs when the own-record loop fails.
+// Only files whose names start with 'adhoc-redo-' are matched; a replaces-only record with a
+// different filename is not found (no replaces index exists in the repo).
+function findMergedReplacement(pipelineDir, depId) {
+  const candidates = [
+    path.join(pipelineDir, 'queue', 'done'),
+    path.join(pipelineDir, 'queue', 'done', '_archived_no_action'),
+  ];
+  const archivedDir = path.join(pipelineDir, 'queue', 'done', '_archived');
+  try {
+    const months = fs.readdirSync(archivedDir).filter((entry) => {
+      try { return fs.statSync(path.join(archivedDir, entry)).isDirectory(); } catch { return false; }
+    });
+    for (const month of months) {
+      candidates.push(path.join(archivedDir, month));
+    }
+  } catch { /* no _archived directory -- adds nothing */ }
+
+  for (const dir of candidates) {
+    let files;
+    try { files = fs.readdirSync(dir); } catch { continue; }
+    for (const file of files) {
+      if (!file.startsWith('adhoc-redo-')) continue;
+      const filePath = path.join(dir, file);
+      let data;
+      try { data = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { continue; }
+      if (!data || typeof data !== 'object') continue;
+      if (!data.mergedAt) continue; // must be merged to release a dependency
+      const raisedFrom = data.promptContext && data.promptContext.raisedFrom;
+      if (raisedFromNamesDep(raisedFrom, depId)) {
+        return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'raisedFrom' };
+      }
+      if (Array.isArray(data.replaces) && data.replaces.includes(depId)) {
+        return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'replaces' };
+      }
+    }
+  }
+  return null;
+}
+
 function isDependencySatisfied(pipelineDir, depId) {
   const trimmed = (depId || '').trim();
   if (!trimmed) return true; // a blank/malformed entry blocks nothing -- not this function's job to validate authoring mistakes
@@ -226,6 +285,16 @@ function isDependencySatisfied(pipelineDir, depId) {
       // not found here, or unparseable -- try the next candidate location / fall through
     }
   }
+
+  // Replacement-based release: a merged adhoc-redo-* task may have replaced the dependency
+  // without ever being its own done record. Scan queue/done, _archived, and _archived_no_action
+  // for files whose names start with 'adhoc-redo-'; a match requires mergedAt to be non-empty
+  // AND either promptContext.raisedFrom === 'replacement for agent/<depId>' exactly, or
+  // replaces to contain depId as a whole element. Built once per call -- cheap, on-demand code.
+  // Note: only adhoc-redo-* files are scanned; a replaces-only record with another filename
+  // is not matched (no replaces index exists in the repo).
+  const replacement = findMergedReplacement(pipelineDir, trimmed);
+  if (replacement) return true;
 
   // `mergedAt` isn't stamped -- but the dependency's task record IS in done/, and the work
   // may still be on origin/<mainBranch> from a hand-merge that bypassed the dashboard's
@@ -457,6 +526,8 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
   // the next hub on its own. `hubKeyCache` shares one read of each coordinating file
   // across the whole scan.
   const hubKeyCache = new Map();
+  const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
+  const criticalState = readCritical(pipelineDir);   // the critical slot, read once per pick (src/critical-state.js)
   const files = entries
     .filter((e) => e.isFile() && e.name.endsWith('.json'))
     .map((e) => {
@@ -472,9 +543,16 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
         : { isHubWork: false, hubKey: { isHubChild: false } };
       const isPremium = !!(parsed && parsed.premiumPriority);
       // A premium task that keeps getting blocked rotates behind fresh premium work (premium-rotation.js).
-      return { full, mtime, parsed, isPremium, demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey };
+      // Feature rank (FF-1/1d): looked up live, null when the task has no featureSlug or there is no usable map.
+      return { full, mtime, parsed, isPremium, critical: isCritical(parsed, criticalState, { pipelineDir, cache: featureSlugCache }), demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
     })
     .sort((a, b) => {
+      const byCritical = compareCritical(a.critical, b.critical);   // critical before premium, the same rule as pickClaimableTasks
+      if (byCritical !== 0) return byCritical;
+      // The same band rule as pickClaimableTasks (src/feature-rank.js compareFeatureBand): premium, then ranked by rank, then unranked. A ranked
+      // task therefore goes before an unranked hub child. Inside a band the order below is the one of before.
+      const byBand = compareFeatureBand({ premium: a.isPremium, rank: a.featureRank }, { premium: b.isPremium, rank: b.featureRank });
+      if (byBand !== 0) return byBand;
       if (a.isPremium !== b.isPremium) return a.isPremium ? -1 : 1;
       if (a.demoted !== b.demoted) return a.demoted ? 1 : -1;
       if (a.isHubWork !== b.isHubWork) return a.isHubWork ? -1 : 1;
@@ -1573,7 +1651,7 @@ function nextPathPrefetchResolveTask() {
 const ADHOC_BLIND_PLAN_GUIDANCE = 'The PLAN section above was drafted BLIND, by an earlier and separate pass, before any real investigation happened -- true for EVERY adhoc task here, regardless of how it ultimately resolved (implemented, decomposed, or otherwise). It is exploratory scratch work, not the deliverable, and may itself be rough, incomplete, wrong, or even contain broken/truncated example code. NEVER reject over a problem in the PLAN itself (a syntax error in an illustrative snippet there, a design the real work ends up doing differently, a file or approach it guessed at that turned out wrong) -- judge ONLY the actual IMPLEMENT draft below, produced after real investigation.';
 const ADHOC_GROUNDED_PLAN_GUIDANCE = 'The PLAN section above was drafted with PARTIAL file access -- a deterministic grep plus the specific files the task names -- before the full agentic implementation. You MAY weigh whether the PLAN tracked the task\'s stated requirements, but still judge PRIMARILY the IMPLEMENT draft below (produced after real investigation), and NEVER reject solely over rough or broken illustrative code in the PLAN.';
 const ADHOC_DIFF_GROUNDED_GUIDANCE = "This is an adhoc task: the IMPLEMENT draft comes from a real agentic pass that ran Read/Grep/Glob/Bash against the actual repo and produced the real `git diff` shown (see the DIFF section of the implement draft). Grounded investigation is frequently more accurate than the blind plan that preceded it -- do NOT reject the implement draft merely because it touches different files, a different number of files, or a narrower/broader scope than the plan named; that is the expected, normal outcome of the plan being wrong about something the real investigation then corrected, not a sign of an over-broad or off-task draft. Judge the diff against the TASK's actual request and the real repo state (fact-check/grounding above), not against the plan's stated scope. Reject only if the diff itself is wrong given the real repo state, contradicts the task's actual ask, or the draft's own RESOLUTION/summary text is inconsistent with what the diff actually does.";
-const ADHOC_DECOMPOSE_GUIDANCE = 'This is an adhoc task the drafter chose to DECOMPOSE rather than implement directly: it judged the task too large/broad to implement confidently in one pass and produced a JSON array of smaller sub-tasks instead of a diff -- there is deliberately no code or diff here, and that is NOT a reason to reject. Judge ONLY the actual DECOMPOSITION in the IMPLEMENT draft below. COVERAGE IS THE MAIN TEST: take the ORIGINAL REQUEST shown above and enumerate every concrete deliverable it names -- each endpoint, function, config knob, file, UI element, behavior. For EACH one, point at the specific sub-task that delivers it. If even one named deliverable is not covered by any sub-task, REJECT -- a decompose that keeps the peripheral pieces (a data file, a test) but drops the core change (the endpoint/function the task is actually about) is the single most common failure of this path and must not be approved. Then: is each sub-task concrete and independently implementable on its own (not still vague, not itself obviously too large)? Is the JSON well-formed with a real title and a self-contained rawText for each entry? Reject if a deliverable was dropped, a sub-task is too vague/large to actually help, or the JSON itself is malformed -- never because of something in the PLAN, and never merely because no code was written. NOTE: if the draft summary says an earlier pass already implemented part of the work, that partial work is NOT carried forward -- the sub-tasks must still cover it.';
+const ADHOC_DECOMPOSE_GUIDANCE = 'This is an adhoc task the drafter chose to DECOMPOSE rather than implement directly: it judged the task too large/broad to implement confidently in one pass and produced a structured array of smaller sub-tasks instead of a diff -- there is deliberately no code or diff here, and that is NOT a reason to reject. The IMPLEMENT draft below shows those sub-tasks as a NUMBERED LIST (each piece: its title, then its text) rendered by the pipeline from the structured array that will be filed; the line STRUCTURED SUB-TASKS ON THE RECORD after it says whether that array is valid and how many pieces it holds. A numbered list is the EXPECTED shape here: never reject because the draft is a list or prose rather than JSON. Judge ONLY the actual DECOMPOSITION in the IMPLEMENT draft below. COVERAGE IS THE MAIN TEST: take the ORIGINAL REQUEST shown above and enumerate every concrete deliverable it names -- each endpoint, function, config knob, file, UI element, behavior. For EACH one, point at the specific sub-task that delivers it. If even one named deliverable is not covered by any sub-task, REJECT -- a decompose that keeps the peripheral pieces (a data file, a test) but drops the core change (the endpoint/function the task is actually about) is the single most common failure of this path and must not be approved. Then: is each sub-task concrete and independently implementable on its own (not still vague, not itself obviously too large)? Does each numbered piece have a real title and self-contained text? Reject if a deliverable was dropped, a sub-task is too vague/large to actually help, or the STRUCTURED SUB-TASKS line says the record holds no valid array -- never because of something in the PLAN, never because the pieces are shown as a numbered list, and never merely because no code was written. NOTE: if the draft summary says an earlier pass already implemented part of the work, that partial work is NOT carried forward -- the sub-tasks must still cover it.';
 const ADHOC_DECOMPOSE_COMPLETENESS_QUESTION = 'Enumerate every concrete deliverable in the ORIGINAL REQUEST -- for each, which sub-task delivers it? Is any named deliverable (especially the core change the task is about, not just peripheral files/tests) left uncovered?';
 const ADHOC_NO_CHANGES_GUIDANCE = "This is an adhoc task the drafter resolved as no-changes-needed: it claims the request is ALREADY implemented and proposes no diff. Your job is a COVERAGE check, not a code review. Take the TASK's actual request and list every concrete thing it names -- each UI element, endpoint, data field, file, and observable behavior (e.g. \"tag images NSFW\", \"the NSFW checkbox\", \"hide tagged images\"). For EACH one, confirm it is actually present in the CURRENT code shown above -- \"LIVE current repo content\", the \"REQUEST OBJECTS -- current repo state\" grep block, and the draft's own \"Already covered:\" citations. REJECT if: the draft has no \"Already covered:\" block, or it is missing a line for something the request names, or a cited file:symbol does not actually do what the request asks, or the citation only covers a SUBSET / an EARLIER version / a RELATED-BUT-DIFFERENT surface (a same-named feature acting on a different object -- e.g. an \"NSFW toggle\" that gates prompt DATA when the request is about gallery IMAGES). A base feature existing is NOT the same as the requested EXTENSION existing. Approve only if every named object is genuinely, currently covered.";
 const ADHOC_NO_CHANGES_COMPLETENESS_QUESTION = 'Does the current code (LIVE content + the REQUEST OBJECTS grep block + the draft’s "Already covered:" citations) actually implement EVERY concrete object/endpoint/field/behavior the task names -- or does it only cover a subset, an earlier version, or a related-but-different surface?';
@@ -3049,6 +3127,7 @@ module.exports = {
   nextPathPrefetchResolveTask, nextResearchTask,
   parseStrongLeadsFromIndex,
   isTaskReady, pendingReadinessMap, isDependencySatisfied, isSoftDependencySatisfied, isEmptyImplementedNoop,
+  findMergedReplacement,
   listSecondBrainTopLevel,
   nextPipelineSelfAuditTask, markPipelineSelfAuditReported,
   nextPipelineForensicsTask, markPipelineForensicsReported,
@@ -3216,7 +3295,24 @@ if (require.main === module) {
       }
     }
   }
-  if (fs.existsSync(pendingDir)) inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(fs.readdirSync(pendingDir).filter((f) => f.endsWith('.json')).map((f) => path.join(pendingDir, f))));
+  if (fs.existsSync(pendingDir)) {
+    const pendingFiles = fs.readdirSync(pendingDir).filter((f) => f.endsWith('.json')).map((f) => path.join(pendingDir, f));
+    const nodeId = process.env.AGENT_MANAGER_NODE_ID;
+    if (nodeId) {
+      const { claimableOnNode } = require('./node-affinity.js');
+      const { laneAllowsSource, getLanes } = require('./lanes.js');
+      const localLanes = getLanes().filter((lane) => lane.local);
+      inFlightFiles.push(...pendingFiles.filter((file) => {
+        let task;
+        try { task = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return true; }
+        if (task === null || typeof task !== 'object') return true;
+        if (!claimableOnNode(task, nodeId)) return false;
+        return Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+      }));
+    } else {
+      inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(pendingFiles));
+    }
+  }
   const instancesDir = sharedInstancesDir(pipelineDir);
   const alreadyPending = generationThrottled(inFlightFiles.length, instancesDir);
 

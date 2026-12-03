@@ -334,6 +334,7 @@
   .stat-row { display: flex; gap: 24px; margin: 16px 0; }
   .stat { color: var(--muted); font-size: 12px; }
   .stat strong { color: var(--text); font-size: 16px; display: block; }
+  .stat.stat-note { margin-top: 16px; }
   .build-log { background: var(--bg); border: 2px solid var(--border); border-radius: 6px; padding: 10px 12px; font-family: monospace; font-size: 12px; max-height: 180px; overflow-y: auto; margin-top: 10px; }
   .build-log div { color: var(--muted); }
   iframe.viz { width: 100%; flex: 1; min-height: 0; border: 2px solid var(--border); border-radius: 8px; margin-top: 16px; }
@@ -456,6 +457,7 @@
 <script src="/static/js/nav-sections.js"></script>
 <script src="/static/js/queue-filter.js"></script>
 <script src="{{ url_for('static', filename='js/queue-slow-fetch.js') }}"></script>
+<script src="/static/js/nc-reasons.js"></script>
 <script src="/static/js/queue-tab.js"></script>
 <script src="/static/js/queue-view.js"></script>
 <script src="/static/js/plugins-tab.js"></script>
@@ -464,6 +466,7 @@
 <script src="/static/js/worker-status-helpers.js"></script>
 <script src="/static/js/worker-machine-badge.js"></script>
 <script src="/static/js/workers-tab.js"></script>
+<script src="/static/js/owner-holds-strip.js"></script>
 <script src="/static/js/workers-render-signature.js"></script>
 <script src="/static/js/workers-offline-cloud.js"></script>
 <script src="/static/js/worker-switch-ui.js"></script>
@@ -486,10 +489,12 @@
 <script src="/static/js/pipeline-ops-workers-panel.js"></script>
 <script src="/static/js/sidebar-and-claude-panels.js"></script>
 <script src="{{ url_for('static', filename='js/reports-paging.js') }}"></script>
+<script src="{{ url_for('static', filename='js/lib/deep-dive.js') }}"></script>
 <script src="{{ url_for('static', filename='js/analytics-and-discovery.js') }}"></script>
 <script src="/static/js/models-tab.js"></script>
 <script src="/static/js/concepts-and-adhoc-tab.js"></script>
 <script src="/static/js/premium-provenance.js"></script>
+<script src="/static/js/critical-control.js"></script>
 <script src="/static/js/hub-retire.js"></script>
 <script src="/static/js/task-detail-modal.js"></script>
 <script src="/static/js/branch-verdicts.js"></script>
@@ -688,7 +693,7 @@ const TAB_COUNT_SEVERITY_THRESHOLDS = {
 // all -- it never calls a model (queue-watcher.sh always heartbeats model="").
 // Manual "pause Claude" kill switch (Grimmethy, 2026-08-25: "I need a way to pause the
 // claude use... preserve the tokens since I know I'm very likely to hit my weekly
-// limit"). Global, not per-instance -- see src/claude-pause.js's own header for why
+// limit"). Global, not per-instance -- see the Node pause reader's own header for why
 // (adhoc's real Claude spend happens on whichever lane's task escalates there, not
 // exclusively worker-reasoning). Every Claude-lane gate this pipeline already has
 // (the plan-call budget-aware override, worker-reasoning's own whole-tick gate,

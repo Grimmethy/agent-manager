@@ -329,3 +329,52 @@ test('protected: unrelated tasks with no shared parent and the same overlap are 
     assert.equal(f.reason, 'duplicate-of');
   }
 });
+
+// --- staleness sweep write-path fixes ---------------------------------------------------
+// These tests cover the three behaviors called out in HUB1107:
+//   1. A task moved/deleted between the sweep's read and its write is NOT recreated at
+//      the stale (captured) path.
+//   2. classifyStaleTask does NOT return invalid-premise when the task text signals it
+//      creates a new file (e.g. "create src/x.js (new)").
+//   3. A missing-file reference that is NOT marked as new still IS flagged invalid-premise.
+
+test('sweep skips write when task file is gone between capture and write (no ghost recreation)', async () => {
+  const dir = tmpPipeline();
+  const origExistsSync = fs.existsSync;
+  let callCount = 0;
+  fs.existsSync = (p) => {
+    // First call (verifySameQueueState pre-write) sees the file; subsequent calls
+    // (including the fs.openSync r+ probe inside writeFlag) see a missing file, simulating
+    // the file being deleted between capture and write.
+    callCount += 1;
+    if (callCount === 1) return origExistsSync.call(fs, p);
+    return false;
+  };
+  try {
+    writeTask(dir, 'blocked', exhaustedTask('move-1'));
+    const filePath = path.join(dir, 'queue', 'blocked', 'move-1.json');
+    assert.ok(fs.existsSync(filePath), 'file exists before sweep');
+    await sweep({ pipelineDir: dir, repoRoot: null, majorityVote: async () => ({}), now: Date.now() });
+    assert.ok(!fs.existsSync(filePath), 'file at captured path was NOT recreated (ghost prevented)');
+  } finally {
+    fs.existsSync = origExistsSync;
+  }
+});
+
+test('classifyStaleTask returns null for invalid-premise when task text says "create src/x.js (new)"', () => {
+  const result = classifyStaleTask(
+    { task: { id: 't' }, reasons: ['invalid-premise'], evidence: ['every file this task names is absent'] },
+    'create src/x.js (new)',
+  );
+  assert.equal(result, null, 'new-file intent suppresses invalid-premise');
+});
+
+test('classifyStaleTask still returns invalid-premise for missing-file reference not marked as new', () => {
+  const result = classifyStaleTask(
+    { task: { id: 't' }, reasons: ['invalid-premise'], evidence: ['every file this task names is absent'] },
+    'patch src/y.js to wire the exporter barrel',
+  );
+  assert.ok(result, 'result is non-null');
+  assert.equal(result.reason, 'invalid-premise');
+  assert.equal(result.confidence, 'high');
+});

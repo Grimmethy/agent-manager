@@ -253,6 +253,7 @@ Adapt the prepare-then-apply pattern by having `prepareApplyBranch()` capture a 
 Benefits:
 Prevents silent clobbering of newer changes by stale drafts, especially in stacked-branch workflows where seq 2+ depends on seq 1's commits. Makes the prepare-apply boundary explicit and self-healing: if the target moves, the apply fails fast with a clear reason rather than producing a corrupted or inconsistent state. Aligns with the existing quarantine and clean-tree guards by adding a version-level check.
 
+NOTE: The CRITIQUE section concluded "NO ISSUES FOUND" — no flagged problems were present, so the draft was reproduced unchanged.
 
 ### AC-19 · Stage name allowlist predicate
 Strength: Worth exploring
@@ -267,3 +268,354 @@ Derive a `Set` from `STAGE_NAMES` and export a single `isKnownStage(name)` predi
 
 Benefits:
 One source of truth for valid stage names, consistent validation across all consumers, and clear failure modes when unknown stage names are encountered. This makes the system more robust against configuration errors, CLI typos, and LLM hallucinations.
+
+### AC-20 · Prepare-then-apply version handshake for branch preparation
+Strength: Strong
+Source: builderio-agent-native — "Prepare-then-apply handshake with a returned version token"
+Files: src/agentic-draft-common.js, src/apply-branch-prep-route.js
+
+Problem:
+In agent-manager, `src/apply-branch-prep-route.js`'s `prepareApplyBranch()` performs git branch preparation (resetToMain, deleteBranch, createBranch, or prepareStackedBranch) but does not capture a version token of the target state before the apply step runs. Between the prepare step and when `applyPartialDiff` in `src/agentic-draft-common.js` actually writes the diff, the underlying branch or worktree could change — especially in stacked-branch scenarios where seq 2+ rides on top of seq 1's commits. The existing code already handles dirty-tree cases (quarantineDirtyTree, assertCleanTree) and checks for unmerged remote work (remoteHasUnmergedWork), but there is no explicit version handshake: the prepare step snapshots the state, returns a hash or mtime, and the apply step rejects if the target has moved on. Without this, a late local-model draft or a concurrent apply could clobber a newer accepted change.
+
+Solution:
+Adapt the prepare-then-apply pattern by having `prepareApplyBranch()` capture a version token (the HEAD SHA of the target branch) and return it alongside the branch metadata. The apply step (in `applyPartialDiff` or the caller) then verifies the token matches before applying. If the token has changed, the apply is rejected with a clear message indicating the target moved. This mirrors builderio-agent-native's pattern where `prepareRestore` flushes and returns an `updatedAt` stamp, and `applyRestore` uses that stamp as the expected version. In agent-manager, the token would be the HEAD SHA of the target branch (or main, for non-stacked applies), captured at prepare time and verified at apply time.
+
+Benefits:
+Prevents silent clobbering of newer changes by stale drafts, especially in stacked-branch workflows where seq 2+ depends on seq 1's commits. Makes the prepare-apply boundary explicit and self-healing: if the target moves, the apply fails fast with a clear reason rather than producing a corrupted or inconsistent state. Aligns with the existing quarantine and clean-tree guards by adding a version-level check.
+
+### AC-21 · Slice-scoped apply with harness-side splice
+Strength: Strong
+Source: aider-ai-aider — "Scoped editable slice with deterministic splice-back"
+Files: src/apply-adhoc-diff.test.js, src/apply-retry-lock.test.js
+
+Problem:
+The agent-manager's apply surface currently treats the diff as a whole and lets the worker write into the working tree directly. Two real code paths show the risk: `apply-adhoc-diff.test.js` exercises a "real diff whose hunk header line-count is wrong" case that had to be hard-coded as a regression test for a 2026-08-18 "corrupt patch" incident, meaning the production apply path has already been burned by a malformed diff reaching `git apply`; and `apply-retry-lock.test.js` distinguishes lock failures (re-apply the approved draft, keep `rawDiff`/`implementResponse`/`planResponse`, do not burn `applyRetryCount`) from content failures like "patch does not apply: hunk #1 failed at 12" (redraft, burn `applyRetryCount`). That split is exactly the kind of boundary the aider finding protects: the harness decides what counts as a safe re-apply vs. a redraft, and the worker itself is never trusted to make that call. Today the worker is the one producing the diff the harness later judges, so a weak or adversarial model can smuggle in edits outside the intended region, and the harness only notices after damage is done.
+
+Solution:
+Adapt the aider pattern at the harness level in the apply flow that already owns `rawDiff`/`implementResponse`/`planResponse` (the same fields `apply-retry-lock.test.js` preserves across re-apply). Before handing the diff to `git apply`, the harness extracts only the relevant slice of the target file into a temp file, gives the task log plus the diff to the model as read-only inputs, and splices the edited slice back between the untouched head and tail. Concretely: (1) parse the diff to identify the editable region; (2) write the head, slice, and tail to a temp file where only the slice is exposed to the worker; (3) after the worker returns, validate the splice by re-reading the head and tail and confirming the old lines are byte-identical; (4) if validation fails or the worker exits abnormally, fail the apply step immediately rather than silently splicing back whatever the worker produced. This adapts the aider finding's key insight — limit what a weak local model can damage by giving it a small window — to agent-manager's existing approved-draft pipeline, where `rawDiff` is already the source of truth and the retry classification in `apply-retry-lock.test.js` already treats the approved draft as immutable for infra failures.
+
+Benefits:
+- Cuts the blast radius of a malformed or adversarial diff: the worker can only touch the slice, so a "corrupt patch" incident like the one already in `apply-adhoc-diff.test.js` cannot rewrite unrelated content.
+- Makes the harness the authority on what counts as a safe re-apply vs. redraft, matching the classification already encoded in `apply-retry-lock.test.js` but removing the worker's ability to subvert it.
+- Validates the splice before it lands, so a worker exit that the current code would silently splice back is now caught and fails the step.
+- Keeps context short for the model, which reduces the chance of the kind of hunk-header/body mismatch that triggered the 2026-08-18 incident in the first place.
+
+### AC-22 · Word-boundary truncation for brain-dump task titles
+Strength: Strong
+Source: builderio-agent-native — "buildPlanMetaDescription word-boundary truncation helper"
+Files: python/dashboard/routes/brain_dump.py
+
+Problem:
+In `python/dashboard/routes/brain_dump.py`, the `api_brain_dump_prioritize` endpoint mints a task title with `"title": entry["rawText"][:120]` — a hard 120-character slice with no word-boundary protection, no ellipsis, and no whitespace normalization. LLM-written or copy-pasted brain-dump entries routinely contain trailing spaces, internal newlines, or mid-word breaks at the 120th character, so the resulting title lands as a garbled fragment (e.g. `"edit src/main.py and the thing abou"` or `"fix the\nbug in x"`). The same file also concatenates human-readable descriptions in abort calls like `abort(409, description="Process now was not run: " + "; ".join(reasons) + ' -- send {"force": true} to queue it anyway')` where a long `reasons` list can exceed display widths, but the title truncation is the canonical case the original finding was built to solve.
+
+Solution:
+Extract a small `truncateForLabel(text, limit, opts)` helper (modeled on `buildPlanMetaDescription` but adapted for Python): it first collapses internal whitespace (newlines, tabs, multiple spaces) into single spaces via a regex, then if the result exceeds `limit`, walks backward from `limit` to the last space and slices there, appending `…`. The 120-character constant in `brain_dump.py` becomes a named limit (e.g. `TITLE_CHAR_LIMIT = 120`) pulled from a config or env var so the dashboard display width drives it, not an SEO heuristic. Replace `entry["rawText"][:120]` with `truncateForLabel(entry["rawText"], TITLE_CHAR_LIMIT)`. The abort-description concatenation in the same file can also route through the helper with a wider limit, so multi-reason abort messages don't silently overflow the dashboard error toast.
+
+Benefits:
+Titles in the queue no longer break mid-word, so the Brain Dump tab and downstream task lists render cleanly without truncation artifacts. The whitespace collapse handles LLM-written entries that include stray newlines or indentation. The named limit makes it trivial to retune per-display without hunting for magic numbers, and the shared helper eliminates any future ad-hoc `[:N]` slices that would reintroduce the same problem in other routes.
+
+### AC-23 · Pre-queue source eligibility gate
+Strength: Strong
+Source: builderio-agent-native — "Pre-process gate that fails closed before work is queued"
+Files: src/lib/task-state.js, src/node-claim.js
+
+Problem:
+In `src/node-claim.js`, the `claimNext` function filters tasks by `allowedSources` (via `filterSources(env)`) only when iterating through already-queued tasks to find claimable ones. Tasks are written to `queue/pending` or `queue/adhoc` subdirectories without first validating whether their source is in the allowed list. This means ineligible tasks can be queued, consume disk space, and only get filtered out later during claiming with a `not-eligible-for-node` skip reason. The gate runs too late: after queuing, not before.
+
+Solution:
+Add a pre-queue validation step (adapted from the original finding's `beforeMailIntegrationProcess` pattern) that checks `allowedSources` before a task is written to the queue. This gate should return a handled/not-handled result with a specific reason (e.g., `source-not-allowed`) and enrich the request with the verified identity. Tasks that fail this gate are rejected immediately, before any local-model worker or queue processing is involved. The gate should be placed at the front of the queuing path, not inside `claimNext`.
+
+Benefits:
+Ineligible tasks are rejected immediately with a clear reason, saving disk I/O, queue space, and downstream filtering work. The gate also enriches the request with verified identity, making it easier to debug source-related rejections. This matches the original finding's pattern of failing closed before work proceeds.
+
+### AC-24 · Queue-state restore with position-preserving rollback
+Strength: Strong
+Source: builderio-agent-native — "Optimistic remove with index-preserving rollback"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js, src/task-sources.js
+
+Problem:
+When a task record is moved out of an open queue state (e.g., `queue/review/` to `queue/done/`) during a slow local-model call or a dashboard action, the system currently has no guarantee that a failed action can restore the task to its original position. The abandoned-recheck loop in `src/abandoned-recheck.js` handles the "branch gone, work lost" case with `restoreRecord` and `shared-branch-restore.js`, but that is a git-branch recovery path, not a queue-state rollback path. When `queue/review/` holds a task and the reviewer's apply action fails mid-flight, the task record may already be written to `queue/done/` or `queue/blocked/`, leaving the queue in an inconsistent state where the task is "lost" between states. The `taskIdExistsInQueue` primitive in `.vendor-core/agent-manager/src/task-sources.js` can detect the absence, but there is no mechanism to reinsert the task at its original index or to snapshot the pre-action state for rollback. This causes flicker in the dashboard's Job List and requires manual intervention to recover tasks that should be restored to their previous queue position.
+
+Solution:
+Adapt the optimistic-remove pattern by having the queue-move operation (e.g., `queueAdhocTask` or the dashboard's apply route) snapshot the task's current state and position before the move, then on error reinsert the task at its original index clamped to the current queue length. The snapshot should record `{queueState, index, taskId}` for each affected queue, similar to the `{queryKey, form, index}` shape from the original finding. On error, the rollback logic checks if the task is already present in the target state (a background refetch may have landed between mutate and error), and if not, reinserts it at the original index. The `restoreRecord` function in `src/abandoned-recheck.js` already handles the "restore to approved/" pattern for shared-branch cases; this can be generalized to queue-state restoration by treating the queue state as the "branch" to restore. The test in `src/abandoned-recheck.test.js` for `HUB0018-01` (restoring a stacked task to `queue/approved/`) demonstrates the rollback shape with a deferred promise; this test pattern should be extended to cover queue-state rollback with a similar assertion that the task is back in its original queue state after a failed action.
+
+Benefits:
+The queue no longer flickers during slow local-model calls or dashboard actions, and failed actions automatically restore tasks to their original position without manual intervention. This eliminates the "lost task" state where a task is neither in an open queue nor properly completed, reducing the need for operator recovery. The index-preserving rollback ensures that task ordering is maintained across failures, which is critical for priority-based scheduling in the queue. The pattern is testable with the same deferred-promise shape used in `src/abandoned-recheck.test.js`, making it easy to verify rollback behavior without spinning up a full pipeline.
+
+### AC-25 · Distinguish failure modes in _all_lots with distinct error payloads
+Strength: Strong
+Source: anomalyco-opencode — "Narrow structural client interface with distinct, ID-bearing errors"
+Files: Docs/OBSERVABILITY_FIX_CANDIDATES.md
+
+Problem:
+The `_all_lots` call in `purchases_overview` wraps its database fetch and date-filter in a bare `try/except Exception` that discards the exception entirely and returns an identical `{"available": false, "lots": []}` payload for every failure mode. An operator cannot distinguish a missing `ebay_lot` table (expected during a partial migration) from a `TypeError` on a malformed date field (a real data bug) or a `KeyError` on a bad lot dict. All distinct failure modes collapse into one indistinguishable signal, forcing ad-hoc instrumentation in production.
+
+Solution:
+Adapt the pattern from the original finding—where `fetchSessionExport` throws separate errors with IDs for "Session not found" and "Failed to load messages"—by returning the exception class and message alongside the degraded payload. In the `except Exception as e` branch, keep `lots, available = [], False` and also record `books_error = f"{type(e).__name__}: {e}"`; return it in the payload as `books_error` next to `books_available`, and surface it in the UI message at `ui/index.html` ("The Books data could not be read"). The graceful-degradation contract (`available=False`, empty list) is preserved so no caller changes are needed, but every distinct failure mode now produces a distinguishable response.
+
+Benefits:
+Once deployed, any failure in the lots-fetching path returns the exception class and message. An operator or the owner looking at a `{"available": false}` response can immediately see whether it was `sqlite3.OperationalError: no such table: ebay_lot` (expected during a partial migration) or `TypeError: '>=' not supported between instances of str and datetime.date` (a real data bug). Every distinct failure mode is no longer indistinguishable, eliminating the need for ad-hoc debugging sessions.
+
+### AC-26 · Adversarial input tables for every validator
+Strength: Strong
+Source: builderio-agent-native — "Table of adversarial inputs run through every validator"
+Files: src/lib/task-images.test.js, src/model-size.test.js, src/node-code-gate.test.js
+
+Problem:
+Each validator in agent-manager already has its own narrow bad-input test, but the tests are isolated to the function they cover. src/lib/task-images.test.js has one test that exercises malformed imagePaths; src/model-size.test.js has one test for smallestModelSize with empty/bad input; src/node-code-gate.test.js has one test for bad bundle paths, branch-like args, and short SHAs. There is no shared fixture of adversarial inputs that every validator must reject. When a new validator is added, the convention of "write a bad-input test" is easy to skip, and the original finding shows that even established codebases miss edge cases like embedded newlines, trailing whitespace, and `..` escapes until they are explicitly enumerated.
+
+Solution:
+Create a single shared file (e.g. src/lib/adversarial-inputs.test.js) that exports a table of known-bad model outputs: paths with embedded newlines, trailing whitespace, `..` escapes, null bytes, and other injection vectors. Every validator in agent-manager imports this table and runs its predicate over each entry, asserting rejection. This mirrors the original finding's approach of a table of near-miss inputs that the resolver and boolean predicate must both reject. The table is the single source of truth for what constitutes bad input across all validators.
+
+Benefits:
+New validators inherit the adversarial test table automatically, reducing the chance that a validator is added without bad-input coverage. The table surfaces edge cases that individual tests might miss (e.g. a path validator that handles `..` but not embedded newlines). Maintenance is centralized: adding a new adversarial input requires updating one file, and all validators immediately benefit.
+
+### AC-27 · Content hash verification before adhoc diff commit
+Strength: Strong
+Source: builderio-agent-native — "Verify content hashes before committing"
+Files: src/apply-adhoc-diff.js, src/apply-adhoc-diff.test.js
+
+Problem:
+The `applyAdhocDiff` function applies a unified diff to the repository and stages the resulting files, but there is no verification that the bytes actually written to the working tree match the bytes that were reviewed and approved during the majority-vote step. Between approval and apply time, a worker, a concurrent user, or a race condition could modify the file on disk, meaning the commit could contain content that was never voted on. The test file shows the function handles renames and content changes correctly in happy paths, but the absence of a hash check means there is no fail-closed guarantee that the applied bytes equal the approved bytes.
+
+Solution:
+After `applyAdhocDiff` computes the staged files and before the final commit, compute the sha256 of each staged file's current content and compare it against the hashes recorded at approval time. If any file's hash mismatches or is missing from the approval record, abort the commit and return an error indicating which files failed verification. This mirrors the `createCheckpoint` pattern from the source finding but adapted for the adhoc diff workflow: record hashes when the review approves, then verify at apply time. The verification should be integrated into the commit flow within `apply-adhoc-diff.js`, likely near where `git add` and `git commit` are invoked.
+
+Benefits:
+Ensures the applied bytes are exactly the bytes reviewers voted on, preventing silent content substitution between approval and commit. Provides a fail-closed safety guarantee without requiring changes to the review system or the diff application logic. Independent of other project components, so it can be added incrementally with tests in the existing test file.
+
+### AC-28 · Assert the repeatedBlocker rejection path in requeue_blocked_task tests
+Strength: Strong
+Source: builderio-agent-native — "Assert the rejection path, not only the happy path"
+Files: src/local-tool-client.js, src/reject-retry-check.test.js, scripts/local-worker-borrow.test.js
+
+Problem:
+The `requeue_blocked_task` function in `src/local-tool-client.js` documents a critical safety guard: when a `repeatedBlocker` match is detected (the same rejection reason recurring), the system must tell the human plainly and ask before retrying with `force:true`, never silently forcing it. However, `src/reject-retry-check.test.js` and `scripts/local-worker-borrow.test.js` only test the happy-path requeue scenario (clearing stale state, incrementing `localRejectCount`, moving from blocked/ to pending/). There is no test asserting that a repeated rejection reason triggers the `repeatedBlocker` detection and that the function refuses to silently force a retry without explicit `force:true`. This leaves a gap where a gate could silently accept a forced retry even when the blocker is recurring, contradicting the documented safety contract.
+
+Solution:
+Add a test case to `src/reject-retry-check.test.js` that simulates a task with a `repeatedBlocker` match (same `blockedReason` as a prior attempt) and asserts that `requeue_blocked_task` reports the repeated blocker and requires `force:true` to proceed. The test should verify that calling without `force:true` returns a rejection status or error indicating the repeated blocker, while calling with `force:true` after the human confirms proceeds with the retry. This mirrors the original finding's approach of asserting the rejection path with a specific asserted reason, catching a gate that silently accepts everything.
+
+Benefits:
+Validates the documented safety contract for `requeue_blocked_task`, ensuring that recurring blockers are properly detected and that silent forced retries cannot occur without explicit human confirmation. This catches a gate that silently accepts a repeated rejection, preventing tasks from being retried indefinitely against the same blocker and ensuring the human is informed of the pattern before any force action.
+
+### AC-29 · Adversarial input handling in repo registration and command allowlist validation
+Strength: Strong
+Source: builderio-agent-native — "Adversarial lookalike and bypass tables for allowlist checks"
+Files: python/dashboard/routes/internal_chat.py
+
+Problem:
+The repo registration route constructs `pipeline_dir = repo_root + "-pipeline"` using simple string concatenation after `os.path.normpath(os.path.abspath(raw_path))`, and the command runner delegates to `chat_command_runner.run_approved` which "re-validates the allowlist, the kill switch and the confirmation's age itself". Neither location exercises adversarial near-miss inputs: sibling-prefix paths (`/repo-evil` vs `/repo`), `..` segments that slip through normpath edge cases, symlinks that escape the repo boundary, or non-string/empty inputs that could bypass fail-closed logic. The allowlist validation in `chat_command_runner` is a critical security boundary but has no visible test coverage for lookalike command names or scheme-based bypasses.
+
+Solution:
+Write node:test tables (or Python equivalent) that exercise the allowlist and path containment with adversarial inputs: for repo registration, test `/repo-evil` vs `/repo`, absolute vs relative paths, `..` segments, symlinks pointing outside the repo, and empty/non-string `path` values. For the command allowlist, test near-miss command names (`git-evil` vs `git`), embedded credentials in URLs, `javascript:`/`file:` schemes in arguments, and non-string argv inputs. Ensure both checks fail closed on unexpected input types or edge cases from local model output.
+
+Benefits:
+Closes a security gap in the operator-facing chat plugin by ensuring adversarial inputs cannot bypass repo containment or command allowlists. The fail-closed behavior protects against malformed or malicious local model output that could otherwise exploit string concatenation or allowlist matching edge cases.
+
+NOTE: The independent review found no issues with the original draft, so no corrections were applied.
+
+### AC-30 · Strict review-vote extraction in task-record summary
+Strength: Strong
+
+**Strength:** Strong  
+**Source:** builderio-agent-native — "Tolerant row extractor for parsing model output"  
+**Files:** `python/dashboard/app_branch_helpers.py`, `python/dashboard/test_unmerged_branch_task_log.py`
+
+**Problem:**  
+`_summarize_task_record` in `app_branch_helpers.py` extracts the review-vote line by iterating history in reverse and requiring BOTH an "approved" stage AND a non-empty `detail` field. Any approved-stage entry whose `detail` is missing, or whose stage key is spelled differently (e.g. "reviewed"), is silently dropped. The Unmerged Branches modal then shows no review-vote line at all, and operators have no signal that a vote was malformed rather than absent -- the same silent-drop hazard the original finding flags for row extractors, where fallback defaults suit UI display but must not be used for decisions about applying changes.
+
+**Solution:**  
+Replace the two-condition filter with a single-stage filter that accepts any approved-stage entry, then log and surface malformed rows explicitly. Add a `_extract_review_votes(history)` helper that returns a list of `(stage, detail_or_none, malformed)` tuples, where `malformed` is `True` when `detail` is missing or the stage key is unrecognized. This preserves malformed entries as abstentions/failures rather than dropping them. `_summarize_task_record` uses the helper to:
+
+1. Set `reviewVotes` to the first non-malformed vote's `detail`, or `None` if all votes are malformed.
+2. Set `reviewVoteCount` to the total number of votes (valid + malformed).
+3. Set `reviewVoteAbstentions` to the count of malformed votes (treated as abstentions/failures per the source finding).
+4. Set `reviewVoteIssues` to a list of issue strings (e.g. `["approved entry at history[3] missing detail"]`) when any malformed entries exist.
+
+The helper signature is `(stage, detail_or_none, malformed)` — the `source` parameter from the original draft was removed as unexplained and unnecessary. The `malformed` boolean is explicit in the tuple, resolving the inconsistency between the signature and the description.
+
+**Backward compatibility:**  
+- `reviewVotes` retains its `None`-for-no-vote semantics, but now `None` unambiguously means "all votes malformed or absent" rather than "no vote recorded."
+- `reviewVoteCount` and `reviewVoteAbstentions` are new fields, always present (even when zero), so callers can detect malformed votes without checking `reviewVoteIssues`.
+- `reviewVoteIssues` is only populated when issues exist, matching the original draft's approach.
+
+**Test coverage in `test_unmerged_branch_task_log.py`:**  
+1. **Missing detail:** Approved entry with no `detail` field → `malformed=True`, counted as abstention, `reviewVoteIssues` populated.
+2. **Alternate stage spelling:** Entry with `stage="reviewed"` instead of `"approved"` → `malformed=True`, counted as abstention.
+3. **Mixed valid/malformed:** One valid vote and one malformed vote → `reviewVotes` set to valid vote, `reviewVoteCount=2`, `reviewVoteAbstentions=1`, `reviewVoteIssues` populated.
+4. **All malformed:** All approved entries missing `detail` → `reviewVotes=None`, `reviewVoteCount=N`, `reviewVoteAbstentions=N`, `reviewVoteIssues` populated.
+5. **Multiple valid votes:** Multiple approved entries with `detail` → `reviewVotes` set to first non-malformed vote, `reviewVoteCount` reflects total, `reviewVoteAbstentions=0`.
+
+**Benefits:**  
+Operators see exactly which review votes were received, which are malformed, and how many total votes were cast — instead of a blank line that could mean either outcome. Downstream code that acts on `reviewVotes` can no longer misread "no vote recorded" for "vote recorded but malformed," closing the silent-drop path the original finding identifies. Malformed votes are explicitly counted as abstentions/failures, preventing "majorities computed over fewer votes unnoticed" as the source finding requires. The helper is pure and independently testable.
+
+NOTE: The reviewer's final "NO ISSUES FOUND" conclusion contradicts their own detailed critique and appears to be an error; all seven flagged problems were addressed in this corrected draft.
+
+### AC-31 · Add reversible history record to task file moves
+Strength: Strong
+Source: bytedance-deer-flow — "Locked validate-scan-write-audit sequence with reversible history record"
+Files: scripts/apply-task.sh
+
+Problem:
+When `scripts/apply-task.sh` moves a task record between directories (queue → done, queue → blocked, queue → awaiting-confirm, queue → coordinating) via `move_task_file_locked()`, it does so without recording the previous state or the reason for the move in a way that enables reversal. The `report_id_mismatch()` function only logs a warning when the file name and task id disagree -- it doesn't create a reversible record. This means the system has no audit trail for task lifecycle transitions, making debugging failed applies or recovering from incorrect routing difficult without external logs.
+
+Solution:
+Extend `move_task_file_locked()` in `scripts/apply-task.sh` to append a history entry to the task record AFTER the move, capturing the previous directory, the new directory, timestamp, and the task's state at the time of the move. This mirrors the original finding's "validate-scan-write-audit" sequence: validate the move is legal, scan the current state, perform the write/move, then append a history record with the prev/new content -- all under the existing per-task lock. The history entry should include enough context (prev directory, new directory, reason from the calling code, task id) to enable reversal: a future `undo_task_move()` function could read the last history entry and move the file back to its previous directory. This adds reversibility without git, similar to the original finding's approach.
+
+Benefits:
+Every task lifecycle transition becomes auditable and reversible. Operators can trace why a task was moved to `BLOCKED_DIR` vs `DONE_DIR`, recover from incorrect routing by reading the history entry, and debug race conditions more easily. The per-task lock already exists, so the addition is minimal -- just appending a JSON history entry after the `mv`. This aligns with the original finding's pattern of making local-model worker outputs traceable and recoverable.
+
+NOTE: The critique identified a real structural mismatch (history should be appended after the move, not before, to capture prev/new content) but concluded "NO ISSUES FOUND" -- I applied the fix rather than leaving the draft unchanged.
+
+### AC-36 · Queue restart-recovery and idempotency regression tests
+Strength: Strong
+Source: bytedance-deer-flow — "Restart and recreation regression tests for persisted queue state"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js, src/task-disposition.js, src/task-history.js, src/shared-branch-restore.js, src/branch-removal-ledger.js
+
+Problem:
+Agent Manager's queue is filesystem-persistent (queue/pending/, queue/done/, queue/drafting/, etc.) with state files like `abandoned-recheck-state.json` tracking abandoned IDs, last-checked timestamps, and scan watermarks. The abandoned-recheck loop in `src/abandoned-recheck.js` loads state, scans done/, and persists updates -- but there are no regression tests proving that (a) a worker restart against the same persisted queue preserves terminal dispositions (applied, rejected, evicted) and does not reprocess them, and (b) completion marks keyed on task IDs do not accidentally settle a later occurrence when local models or retries repeat IDs. The existing test suite (`src/abandoned-recheck.test.js`) covers the abandoned-recheck logic itself but does not exercise the broader queue-state survival guarantee that the bytedance-deer-flow finding targets.
+
+Solution:
+Add two regression tests to `src/abandoned-recheck.test.js` (or a new test file for queue-state integrity):
+
+1. `test_queue_state_survives_worker_restart`: Write records to queue/pending/, move some to queue/done/ with terminal dispositions (applied, rejected, evicted), create an `abandoned-recheck-state.json` with abandoned IDs and a scan watermark, then simulate a "restart" by re-running `recheckAbandoned` against the same pipeline directory. Assert that: (a) records in queue/done/ retain their terminal dispositions unchanged, (b) abandoned IDs in the state file are not re-checked within the TTL window, (c) the scan watermark advances only for newly-touched files, and (d) no record is revived from a terminal state.
+
+2. `test_completion_mark_idempotency_on_repeated_id`: Simulate a scenario where a task ID is reused (e.g., a local model retry generates the same ID). File two records with the same `id` but different `rawText` and timestamps, one in queue/drafting/ and one in queue/done/. Run the abandoned-recheck and any relevant completion-mark logic. Assert that the completion mark (or any deduplication key) is tied to the occurrence (e.g., `id + mtime` or `id + rawDiffHash`) rather than the bare ID, so the second record does not incorrectly settle or overwrite the first.
+
+Both tests should use the existing `pipeline()` helper to create isolated temp directories and the `put`/`read` helpers for queue manipulation. The abandoned-recheck state file should be verified to persist correctly across the simulated restart.
+
+Benefits:
+- Prevents silent reprocessing of terminal tasks after worker crashes or restarts, which could cause duplicate work, corrupted state, or lost progress.
+- Guards against ID-reuse hazards in local-model workflows where retries or parallel calls generate the same task ID, ensuring completion marks are occurrence-aware.
+- Provides a regression baseline for future queue-state changes (e.g., new terminal dispositions, state file format migrations) so operators can verify survival guarantees hold.
+- Aligns agent-manager's queue integrity with the bytedance-deer-flow pattern of explicit restart-recovery testing, which caught real bugs in persisted queue systems.
+
+### AC-20 · Prepare-then-apply version handshake for branch preparation
+Strength: Strong
+Source: git-version-handshake-pattern — "Verify target state hasn't changed between preparation and application"
+Files: src/apply-branch-prep-route.js, src/agentic-draft-common.js, src/apply-task.js
+
+Problem:
+`prepareApplyBranch()` in `src/apply-branch-prep-route.js` prepares a git branch (resetToMain, deleteBranch, createBranch, or prepareStackedBranch) and returns branch metadata, but does not capture a version token. `applyPartialDiff()` in `src/agentic-draft-common.js` applies a diff to a worktree without verifying the target branch state hasn't changed between preparation and application. This creates a race condition window where the branch could be modified (e.g., by another apply, a push, or a manual edit) between preparation and application, leading to incorrect or lost changes.
+
+Solution:
+1. Modify `prepareApplyBranch()` to capture the HEAD SHA of the prepared branch using `gitRunner.revParseHead(branchName)` and return it as a `targetVersion` field in the result object.
+2. Modify `applyPartialDiff()` to accept an optional `options` parameter with `versionToken` and `branchName`. Before applying the diff, verify the current HEAD SHA of the branch matches the provided token. If mismatched, return `{ applied: false, reason: 'version mismatch: ...' }` with a clear error message.
+3. Update `apply-task.js` to destructure `targetVersion` from `prepareApplyBranch()` and store it on the task object as `task.applyBranchVersion`.
+4. Update the call to `applyPartialDiff()` in `runAgenticDraftInWorktree()` to pass the version token from the task.
+
+Benefits:
+- Prevents silent data loss or incorrect changes when the branch state changes between preparation and application.
+- Provides clear error messages when version mismatch is detected, making debugging easier.
+- Aligns with git best practices for optimistic locking and version control hygiene.
+- Adds a defensive layer against race conditions in multi-apply scenarios.
+
+### AC-39 · Acceptance-command output is cut silently, with no typed reason for a failed or missing result
+Strength: Worth exploring
+Source: bytedance-deer-flow — "Bounded-diff limits with typed "diff unavailable" reasons"
+Files: src/acceptance-command-gate.js
+
+Problem:
+`runAcceptanceCommand` in `src/acceptance-command-gate.js` is the apply-time evidence gate for adhoc tasks. It bounds what it keeps in two ways, and neither is reported. First, it keeps only the last 1500 characters of the command's output (`slice(-1500)`) on both the pass and fail paths, so a reader cannot tell a complete log from a cut one. Second, `execFileSync` runs with `maxBuffer` set to 4 MB. If the command exceeds that, or hits the 120 s timeout, the call throws and the catch block files the result as a generic `{ name: 'acceptance', status: 'fail' }`. The detail is just whatever `e.stdout`, `e.stderr` or `e.message` holds. An output overflow, a timeout and a real assertion failure all look the same. The 1500-character tail may also hold only the tail of a flood, not the failing line, and nothing signals that. Whoever consumes the check, whether a human or a small-context local reviewer, cannot tell that the evidence is incomplete.
+
+Solution:
+Add a typed reason to each check entry, in the spirit of the deer-flow "diff unavailable" reasons, but for command output instead of diffs. Candidate values are `truncated` (output exceeded the kept tail), `output-limit` (buffer overflow), `timeout`, and `exit-nonzero` (a genuine failure). Add a boolean `truncated` plus the original byte count whenever the tail cut drops data. Detect the overflow and timeout cases from the error's `code` and `signal` instead of treating every throw alike. Keep the existing `{ ok, checks }` shape and the pass/fail semantics, so current callers are unaffected. The new fields are purely additive. Keep the tail limit and make it a named constant, so the cap is explicit and tunable. The change needs no new files.
+
+Benefits:
+A failed acceptance check says why it failed. A timeout or output flood is no longer mistaken for a code defect, and a gate or reviewer that sees `truncated: true` knows it is judging incomplete evidence and can abstain or escalate instead of trusting a cut-off tail. Small-context local models still get a bounded detail string, but with an honest marker instead of silent cutting.
+
+### AC-40 · Deterministic artifact check before the review vote in auto-confirm-review
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Post-hoc deterministic verification of tool output"
+Files: src/auto-confirm-review.js, src/auto-confirm-review.test.js
+
+Problem:
+`src/auto-confirm-review.js` decides whether a held forensics or debrief report is filed or archived using only a small majority vote of model CONFIRM or DENY answers. The forensics prompt asks the model whether the report's RECOMMENDED FOLLOW-UP FIX should become an AC-NNN candidate, and the model reads the report text itself. Nothing mechanical checks that the report contains the sections the downstream step needs, such as a well-formed candidate block. A model can vote CONFIRM on a report whose structure is broken, and the gate has no structured evidence to weigh against that vote. The test file `src/auto-confirm-review.test.js` covers vote counts and stamps, but it has no case for a report whose structure is wrong.
+
+Solution:
+Add a deterministic check that runs on the held artifact before any votes are requested. It re-reads the report, looks for the required sections by pattern, and returns a small structured verdict: `status` (pass or fail), a total count of problems, a per-type summary, and at most 20 locations. The gate then passes that verdict into the vote prompt as evidence. A failing structural check holds the task for a human and does not reach a CONFIRM. The check is pure code with no model call, so it is cheap and runs on every held task. The shape (deterministic check, structured verdict, capped detail) is taken from the finding. The check itself is specific to this pipeline's report formats, not copied from the original.
+
+Benefits:
+A CONFIRM can no longer come from a model vote alone when the artifact is structurally broken. Humans get a short, capped list of concrete problems instead of a vote outcome with no reason. The new tests in `src/auto-confirm-review.test.js` can pin the verdict shape for both the forensics and debrief report types.
+
+### AC-42 · Whitelist proposal-shape check with specific retry reasons in the decompose draft gate
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Strict whitelist validation gate returning (ok, message)"
+Files: src/lib/decompose-draft-gate.js
+
+Problem:
+`validateDecomposeDraft` in src/lib/decompose-draft-gate.js answers only whether the draft contains a parseable JSON array of sub-task proposals. Once `parseSubTaskProposals` returns a non-empty array, the gate returns `{ ok: true, subTasks, reformatted }` without looking at the keys or types inside each proposal. The file's own header describes each proposal as `{title, rawText[, after]}`, but nothing in the gate enforces that. A local-model draft that invents a key, or sends `title` as a number, passes the gate and reaches the review/apply queue. The only failure reason the gate can produce is the generic `'No valid JSON array of sub-task proposals found in draft'`, which says nothing about what is wrong, so a retry prompt built from it gives the local worker nothing to correct.
+
+Solution:
+Keep the existing two-step flow, then add a third step in `validateDecomposeDraft` that runs over `subTasks` before the `ok: true` return. Use a fixed allowed-key set of `title`, `rawText` and `after`. For each proposal, reject any key outside that set and name the key and the array index in the reason, for example `"proposal 2 has unknown key 'priority'; allowed: title, rawText, after"`. Check types before values, so `title` and `rawText` must be non-empty strings and `after` may be absent or a string. Each failure returns `{ ok: false, reason }` as a single line, using the same return shape callers already receive. Leave the existing error class `DecomposeDraftSchemaError` in the same file unchanged. Its message is the place a caller would pass the new reason, but nothing in this file needs to change for it. Only the design is taken from the original finding: unknown-key rejection, type checks before value checks, and one actionable line per error. The skill-specific rules (name format, length limits, banned characters) are not used.
+
+Benefits:
+Structurally broken drafts fail deterministically before they enter the review queue, which is cheaper than spending a majority-vote review round on them. The reason string names the exact key or index to fix, so it can be sent back to the local worker as retry feedback. The gate's output contract does not change, so existing callers of `validateDecomposeDraft` are unaffected.
+
+### AC-43 · Count and log the votes majorityVote silently drops
+Strength: Worth exploring
+Source: bytedance-deer-flow, "Tolerant, deduplicating reader for loosely structured entries"
+Files: src/claude-client.js, src/local-client.js, src/claude-client.test.js
+
+Problem:
+In `majorityVote()` in src/claude-client.js, two paths discard a vote with no trace: a result flagged `degenerate` hits `continue`, and a response whose `classify()` returns null is never pushed into `votes`. The only accounting is the `voteErrors` array for calls that threw. A local model that emits malformed or empty verdicts therefore shrinks the effective sample, and the returned tally looks like a clean n-vote result. Nothing records that a vote was lost, so a run that reached quorum on 2 of 5 usable votes is indistinguishable from one that had 5. The same silent-drop pattern appears in the mirrored `majorityVote()` in src/local-client.js, which the harness documents as an exact twin of the Claude version.
+
+Solution:
+Make the same change in both copies so they stay identical. Keep the current behavior: malformed or degenerate votes still don't count toward the tally. Add a `dropped` array alongside `votes` and `voteErrors`, where each entry records a short reason (`'degenerate'` with the degenerate kind, or `'unclassified'`) and the vote index. Return it with the existing result object so callers can see how many votes were discarded and why. The per-call loop can't produce duplicate votes, so no dedupe step is needed.
+
+Apply the change to `majorityVote()` in src/local-client.js in the same commit, keeping the two bodies textually identical. If src/local-client.js has its own test file, add the same test there; that file was not visible when this draft was written.
+
+Test scope: the header of src/claude-client.test.js, as visible to me, says that `call()`'s retry-on-degenerate loop and `majorityVote()`'s tally logic are "intentionally" excluded, but the sentence is truncated in my copy. Before landing the change, read the full sentence. If it excludes tally logic outright, the test below cannot live in this file as written. In that case, either move the test to a file whose scope covers `majorityVote()`, or get the header scope amended first. The test itself stubs `classify` to return null for one vote and a degenerate response for another, then asserts that the tally excludes both and that `dropped` reports both with their reasons. It does not exercise the retry loop.
+
+Benefits:
+Callers and the dashboard can distinguish "the model agreed" from "most of the model's answers were unusable," which is the difference that matters when a local model is unreliable. The change is additive: the tally logic and early-exit are untouched, and the returned shape gains a field instead of changing one. Because both copies change together, the mirror invariant holds. The cost of keeping them in sync, and of any future port, should be stated when the change lands.
+
+### AC-44 · Collect every substance problem in one pre-apply pass, not just the first
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Validate-then-apply gate with exhaustive error collection"
+Files: src/adhoc-diff-sanity.js, src/adhoc-diff-sanity.test.js
+
+Problem:
+The adhoc diff gate in `src/adhoc-diff-sanity.js` reports one problem per check. `adhocDiffSubstanceProblem` and `adhocNoChangesClaimProblem` each return a single `{ code, reason, retryFeedback }` object, so a draft with several structural faults (for example a false file-creation claim, a forbidden path, and a missing citation block) surfaces only the first one. The drafting model then gets one error, retries, and may hit the next fault on the following attempt. Each of those retries costs a draft cycle, and the cost falls hardest on weaker local models, which tend to repeat the same class of error when they are told only one thing is wrong. The existing tests in `src/adhoc-diff-sanity.test.js` assert on the singular `p.code` and `p.reason`, which confirms the one-error contract.
+
+Solution:
+Keep the existing checks and their codes, but have the gate run every check and collect all failures into a list before returning. Each entry keeps its `code`, `reason`, and `retryFeedback`. The retry prompt is built from the full list, and each entry names the valid alternative where one exists, such as the paths the task is allowed to touch or the citation format that is expected. The gate still returns a single verdict: if any check failed, nothing is applied and the draft goes back for another attempt. Existing single-problem callers keep working by reading the first entry of the list, and the new tests in `src/adhoc-diff-sanity.test.js` should cover a draft that fails two checks at once. The review majority vote stays where it is, behind this pre-apply gate.
+
+Benefits:
+Drafts that are structurally wrong are rejected before any vote is spent on them. A retry receives the complete set of faults and their valid alternatives in one message, so fewer retry cycles are needed, and that matters most for weaker local models.
+
+### AC-45 · Record a reason string beside the complexity tier
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Ordered first-match rule table with a reason string"
+Files: src/task-complexity-score.js
+
+Problem:
+`scoreTaskComplexity` in `src/task-complexity-score.js` returns a `suggestedTier` of `'low'` or `'high'` from a single threshold (`score <= 1`), but returns no reason for it. The result carries the factor breakdown, so a reader can rebuild the score, yet the tier itself is unexplained. A later routing pass that consumes this tier would have no record of why a task was sent to the cheap or the reasoning model. The file says the score is informational only and is not yet wired into `providerFor()` or `reasoningTierFor()`. Nothing is recorded about a tier decision today, so none can be audited later. By contrast, `policyChangeCheck` in `src/review-advisory-checks.js` already stores `route` and `reason` on `task.policyChange` and writes them to history. That is the pattern the tier lacks.
+
+Solution:
+Add a `tierReason` string to the object `scoreTaskComplexity` returns, in the same first-match style as the policy decision. For example: `score 0-1: 'low: at most one complexity factor fired'`, or `score 2-5: 'high: N factors fired (list)'`. Keep the existing `suggestedTier` value unchanged so no caller changes behaviour. This is a pure, additive change inside the inert function and does not touch routing. When the wiring is approved, the routing site should copy `tierReason` onto the task record the same way `policyChangeCheck` copies its reason, so each per-task tier decision can be read from the record and the review output. The wiring itself stays a separate sign-off, as the file already states. This change does not modify `src/review-advisory-checks.js`.
+
+Benefits:
+Any future per-task tier decision will carry its own explanation from the start, which makes routing decisions auditable without a second pass over the factors. The change costs one string per call, adds no I/O, and leaves current behaviour intact. It also brings the complexity scorer in line with the reason-recording already used in the review advisory checks.
+
+### AC-46 · Pull the requeue gate out of the sweep's git and queue I/O
+Strength: Worth exploring
+Source: davila7-claude-code-templates — "Separate pure decision logic from host wiring"
+Files: src/branch-conflict-readmit-sweep.js
+
+Problem:
+The header of `src/branch-conflict-readmit-sweep.js` states a set of gating rules: a task must be in done/ with terminalDisposition 'pending-merge', its branch must still exist on origin and be ahead of main, the conflict must be seen on two runs at least SETTLE_MS apart for the same head sha, there is at most one redraft per task, and a second conflict is reported as `exhausted`. In the visible code, the decision to requeue is interleaved with git fetches, the queue listing, and the state file. The `getSnapshot` closure lazily builds `buildQueueSnapshot(pipelineDir)`, and `liveSiblingsOnBranch` is handed that snapshot. The decision therefore cannot be exercised without a repository, a remote, and a queue directory, and the SETTLE_MS timing rule is only testable by controlling real time.
+
+The file also has an early exit that happens before any per-task work. With the journal enabled, a run that drained no `branch_merged` event and has no first sighting awaiting its second look returns before any queue listing, snapshot build, or per-branch git call. Any extracted gate has to reproduce that exit, or it will do git and queue work on runs that currently do none.
+
+Solution:
+Adapt the pattern the sweep already half-uses. Split the work into two pure functions, both taking plain objects with `now` and other nondeterminism passed in as parameters:
+
+1. A run-level gate, `shouldScanThisRun(runInput)`. Its input includes the drained `branch_merged` events, the journal-enabled flag, and the pending first-sighting records. It returns `false` in the case where the current code returns early, so the host skips listing, snapshot, and git calls. Otherwise it returns `true`.
+
+2. A per-candidate decision, `decideReadmit(candidateContext)`. Its context holds the task's disposition, the latest applied branch, whether the branch is ahead of main, whether a live sibling exists, the prior sighting (head sha and timestamp), the attempt count, and the current time. It returns one of `requeue`, `wait`, `exhausted`, or `skip`. The early-return case from step 1 is expressed as `skip` for any candidate the run-level gate has already excluded.
+
+The host code in this file builds these inputs from the git, queue, and journal reads, calls the pure functions, and performs the side effects. The existing scope rules stay the same, and the behaviour of the AGENT_MANAGER_CONFLICT_READMIT modes is unchanged. I have only seen the header and the visible `getSnapshot` code, so the exact function boundaries and the journal-state field names still need to be confirmed against the full file before any edit.
+
+Benefits:
+The two-sightings settle rule, the one-redraft limit, the exhausted path, and the no-work early exit could each be unit-tested with node:test using fixed timestamps and hand-built context objects, with no live queue, remote, or git repository. A regression in the gate would be caught by a test rather than by a stuck or wrongly requeued branch in production. The side-effecting code would shrink to a thin wrapper around the two decisions.

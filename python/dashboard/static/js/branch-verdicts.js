@@ -210,18 +210,25 @@ function heldHubRowHtml(g) {
     + (names ? `<div class="meta" style="margin:0 0 8px 16px">${names}</div>` : '');
 }
 
-// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
-function heldHubsHtml(groups, open = true) {
+// Group hubs by project label and sort the groups by label. Pure helper: no DOM, no HTML, no side effects. Returns an array of `{label, hubs}` objects sorted by label.
+function formatHeldHubs(groups) {
   const list = Array.isArray(groups) ? groups : [];
-  if (!list.length || !open) return '<div data-held-hubs></div>';
   const byProject = new Map();
   for (const g of list) {
     const label = (g.project && g.project.label) || '';
     if (!byProject.has(label)) byProject.set(label, []);
     byProject.get(label).push(g);
   }
-  const rows = [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, gs]) => (label
-    ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${gs.length})</div>` : '') + gs.map(heldHubRowHtml).join('')).join('');
+  return [...byProject.entries()].sort((x, y) => x[0].localeCompare(y[0])).map(([label, hubs]) => ({ label, hubs }));
+}
+
+// open=false renders the empty placeholder (so the poll can still find and swap the element); the default is open so a caller that only passes the groups sees them.
+function heldHubsHtml(groups, open = true) {
+  const list = Array.isArray(groups) ? groups : [];
+  if (!list.length || !open) return '<div data-held-hubs></div>';
+  const grouped = formatHeldHubs(list);
+  const rows = grouped.map(({label, hubs}) => (label
+    ? `<div class="meta" style="margin:8px 0 4px"><b>${_bvEscape(label)}</b> (${hubs.length})</div>` : '') + hubs.map(heldHubRowHtml).join('')).join('');
   return '<div data-held-hubs style="margin-top:16px;padding:8px 12px;border:1px dashed #888;border-radius:6px">'
     + `<div class="meta"><b>Hubs (${list.length})</b> -- pushed, but not listed (and not verified) until every piece of the hub is built</div>${rows}</div>`;
 }
@@ -239,18 +246,32 @@ function renderBranchListInto(main, branches) {
 }
 
 function wireBranchVerdictFilterBar(main) {
-  const all = main.querySelector('[data-discard-all]');
-  if (all) all.onclick = () => runDiscardAll(main);
-  const toggle = main.querySelector('[data-held-hubs-toggle]');
-  if (toggle) toggle.onclick = () => {
-    heldHubsOpen = !heldHubsOpen;
-    try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
-    refreshBranchVerdictFilterBar(main, currentBranches);
-    refreshHeldHubsPanel(main);
+  const bar = main.querySelector('[data-verdict-filter-bar]');
+  if (!bar) return;
+  // Remove any previous delegated listener to avoid duplicates after repeated refreshes.
+  bar.onmousedown = null;
+  bar.onmousedown = (event) => {
+    const target = event.target;
+    if (!target) return;
+    const btn = target.closest('[data-verdict-filter]');
+    if (btn) {
+      branchVerdictFilter = btn.dataset.verdictFilter;
+      renderBranchListInto(main, currentBranches);
+      return;
+    }
+    if (target.matches('[data-discard-all]') || target.closest('[data-discard-all]')) {
+      const all = main.querySelector('[data-discard-all]');
+      if (all && !all.disabled) runDiscardAll(main);
+      return;
+    }
+    if (target.matches('[data-held-hubs-toggle]') || target.closest('[data-held-hubs-toggle]')) {
+      heldHubsOpen = !heldHubsOpen;
+      try { localStorage.setItem(HELD_HUBS_OPEN_KEY, heldHubsOpen ? '1' : '0'); } catch (e) { /* private mode: the choice lasts until reload */ }
+      refreshBranchVerdictFilterBar(main, currentBranches);
+      refreshHeldHubsPanel(main);
+      return;
+    }
   };
-  main.querySelectorAll('[data-verdict-filter]').forEach((btn) => {
-    btn.onclick = () => { branchVerdictFilter = btn.dataset.verdictFilter; renderBranchListInto(main, currentBranches); };
-  });
 }
 
 // Background poll: only the counts on the bar change -- swap the bar, leave the cards alone.
@@ -269,4 +290,4 @@ function refreshHeldHubsPanel(main) {
   else main.insertAdjacentHTML('beforeend', html);
 }
 
-if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };
+if (typeof module !== 'undefined') module.exports = { branchVerdictKey, branchVerdictAgeText, branchDuplicateText, branchVerdictBorderStyle, branchVerdictBadgeHtml, branchVerdictDetailHtml, filterBranchesByVerdict, branchVerdictFilterBarHtml, BRANCH_VERDICT_FILTERS, formatHeldHubs, heldHubsHtml, heldHubsToggleHtml, discardAllCandidates, discardAllButtonHtml, DISCARD_ALL_INSET_PX, discardAllDialogText, discardAllConfirmOk, discardAllPayload, discardAllResultText, discardOpenHubBranches };

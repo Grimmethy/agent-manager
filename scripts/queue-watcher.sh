@@ -39,6 +39,9 @@ PID_DIR="${HOME}/.local/state/agent-manager/pids"
 mkdir -p "$PID_DIR" 2>/dev/null
 # Shared with python/dashboard/app.py (proactive_sweep_lock_path): whoever starts the proactive decompose sweep takes this lock first.
 PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
+BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
+STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
+FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
 
 # HOME_LOGS: temp dir for watchdog status logs (same shape PS pipeline-doctor.ps1 uses).
 HOME_LOGS="$(mktemp -d)"
@@ -235,8 +238,8 @@ while :; do
     # fixed by hand-merged PRs): src/known-fixed-failures.js lists failure classes whose fix has landed; this requeues, once, each
     # blocked / needs-clarification task that failed on one BEFORE the fix went live. Cheap (two small readdirs). Kill switch
     # AGENT_MANAGER_FIX_SIGNATURE_SWEEP=false.
-    fix_signature_result="$(node "${PACKAGE_SRC_DIR}/fix-signature-sweep.js" 2>>"${HOME_LOGS}/fix-signature-sweep.log")"
-    printf '[watchdog] fix-signature-sweep: %s\n' "$fix_signature_result" >&2
+    # Run DETACHED and single-instance (2026-12-02, measured: 18.5 s per run inside the tick, where all 14 triggers wait): start_singleton_bg, its summary goes to its log.
+    start_singleton_bg "$FIX_SIGNATURE_LOCK" "${HOME_LOGS}/fix-signature-sweep.log" node "${PACKAGE_SRC_DIR}/fix-signature-sweep.js"
 
     # Derived-finding premise sweep (2026-09-21, PF: 33 of 35 abandoned tasks died within 12 h, median 1.3 h -- findings about a fast-moving project go
     # stale before they are worked). Deterministic, no model: retires a derived_task whose raising task was abandoned, or whose cited files are ALL
@@ -287,12 +290,19 @@ while :; do
     else redo_supersede_result="$(node "${PACKAGE_SRC_DIR}/redo-supersede-sweep.js" 2>>"${HOME_LOGS}/redo-supersede-sweep.log")"; fi
     printf '[watchdog] redo-supersede-sweep: %s\n' "$redo_supersede_result" >&2
 
+    # Pinned cloud lanes (2026-12-01): a lane pinned to one task (POST /api/pin-task) is on only until that task has left it. This settles every pin whose task
+    # has left: the lane's switch goes off, then its gateway stops. With no pin record it is one directory listing; it never waits on a model.
+    pinned_lane_settle_result="$(node "${PACKAGE_SRC_DIR}/pinned-lane-cli.js" settle 2>>"${HOME_LOGS}/pinned-lane-settle.log")"
+    printf '[watchdog] pinned-lane-settle: %s\n' "$pinned_lane_settle_result" >&2
+
     # Brain-dump reconcile (HUB0226): closes a brain-dump entry when a task that names it has merged or been superseded. Why a poll and not an event: tasks reach
     # done/ from the dashboard merge route (python), apply-task (node) and sweeps, so there is no single writer to announce; the one signal all of them leave is the
     # mtime of queue/done (plus the brain dump file's own mtime). Idle cost: two stat calls and this node start; reconcile only runs when one moved, and a 6 hour
     # full run counts what the mtimes missed. AGENT_MANAGER_BRAIN_DUMP_RECONCILE=off|dry-run|on (default dry-run). See brain-dump-reconcile-sweep.js.
-    brain_dump_reconcile_result="$(node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js" 2>>"${HOME_LOGS}/brain-dump-reconcile-sweep.log")"
-    printf '[watchdog] brain-dump-reconcile-sweep: %s\n' "$brain_dump_reconcile_result" >&2
+    # Run DETACHED and single-instance (2026-12-02, measured: a run took 20 to 28 minutes at 100% CPU, three times in one day, and ran INLINE in this tick, so all 14
+    # triggers (merger, manager, drains) and the restart of dead lanes waited behind it). start_singleton_bg takes a kernel lock (a second tick never starts a second copy)
+    # and the sweep's one JSON summary line goes to its log, like the proactive sweep below.
+    start_singleton_bg "$BRAIN_DUMP_RECONCILE_LOCK" "${HOME_LOGS}/brain-dump-reconcile-sweep.log" node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js"
 
     # Expiry sweep (2026-09-24, change_review flood): retires a QUEUED task whose subject went stale while it waited, for any source that
     # declares an `expiry` hook on its registration (change_review: a review of a commit older than its recency window). Source-agnostic --
@@ -374,8 +384,11 @@ while :; do
     # directly; medium ones get a local CONFIRM/DENY vote. A human retires or keeps it from
     # the dashboard. Cheap unless something actually trips a criterion. Disable with
     # AGENT_MANAGER_ADHOC_STALENESS_FLAG=false.
-    adhoc_stale_result="$(node "${PACKAGE_SRC_DIR}/adhoc-staleness-flag.js" 2>>"${HOME_LOGS}/adhoc-staleness-flag.log")"
-    printf '[watchdog] adhoc-staleness-flag: %s\n' "$adhoc_stale_result" >&2
+    # DETACHED (2026-12-02, measured inside the tick: adhoc-staleness-flag 253 s, needs-clarification-triage 70 s and once a 15 minute hang, while all 14 triggers
+    # and the dead-lane respawn waited): the flag and then the triage run as ONE chain under one lock (the triage needs the flag fresh, see below), started through
+    # start_singleton_bg; a second tick finds the lock held and starts nothing, and a hung triage can block only this chain, never the tick. Each script's output goes
+    # to its own log as before.
+    start_singleton_bg "$STALENESS_TRIAGE_LOCK" "${HOME_LOGS}/staleness-triage-chain.log" bash -c 'node "$1/adhoc-staleness-flag.js" >>"$2/adhoc-staleness-flag.log" 2>&1; node "$1/needs-clarification-triage.js" >>"$2/needs-clarification-triage.log" 2>&1' _ "$PACKAGE_SRC_DIR" "$HOME_LOGS"
 
     # Context-trim sweep: queue/blocked/ candidate-fulfillment tasks (observability_fix,
     # arch_review, performance_fix, ...) ground on a file snapshot taken once at
@@ -417,8 +430,7 @@ while :; do
     # Runs AFTER adhoc-staleness-flag (so the flag is fresh) and skips the decompose-loop
     # subset (autoroute below owns it) + the exhausted subset (blocked-drain owns it).
     # Disable with AGENT_MANAGER_NC_TRIAGE=false.
-    nc_triage_result="$(node "${PACKAGE_SRC_DIR}/needs-clarification-triage.js" 2>>"${HOME_LOGS}/needs-clarification-triage.log")"
-    printf '[watchdog] needs-clarification-triage: %s\n' "$nc_triage_result" >&2
+    # (started above, in the same detached chain as adhoc-staleness-flag, right after it)
 
     # product_spec -> coordinator-hub bridge: brownfield product_spec only writes spec DOCS
     # (Docs/PRODUCT_SPEC.md sections). For a request that sets `buildHub: true`, once every

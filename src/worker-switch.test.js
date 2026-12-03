@@ -241,3 +241,116 @@ test('a clock that is not a number falls back to the real time, and a Date works
   assert.notEqual(readPause('global', env, new Date(T0 + 1000)), null);
   assert.equal(readPause('global', env, new Date(T0 + 6 * 60 * 1000)), null);
 });
+
+// --- 'on until': a lane switched on for a set time, with no maximum and no default (owner 2026-11-30) ---
+const { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue } = require('./worker-switch.js');
+const U0 = Date.parse('2026-11-30T12:00:00.000Z');
+const HOUR = 3600 * 1000;
+const iso = (ms) => new Date(ms).toISOString();
+
+test('a lane with no on-until file has no limit: it is on, now and a year from now', () => {
+  const env = tmpEnv();
+  assert.equal(readEnabledUntil('worker-cloud2', env), null);
+  assert.equal(isDisabled('worker-cloud2', env, U0), false);
+  assert.equal(isDisabled('worker-cloud2', env, U0 + 365 * 24 * HOUR), false);
+  assert.equal(expireIfDue('worker-cloud2', env, U0 + 365 * 24 * HOUR), false);
+  assert.deepEqual(fs.readdirSync(switchDir(env)), []);
+});
+
+test('setEnabledUntil writes <id>.until with until, setAt and source; any length of time is accepted; a bad id or time throws', () => {
+  const env = tmpEnv();
+  const m = setEnabledUntil('worker-cloud2', iso(U0 + 12 * HOUR), 'dashboard', env, U0);
+  assert.deepEqual(m, { until: '2026-12-01T00:00:00.000Z', setAt: '2026-11-30T12:00:00.000Z', source: 'dashboard' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(switchDir(env), 'worker-cloud2.until'), 'utf8')), m);
+  assert.deepEqual(readEnabledUntil('worker-cloud2', env), m);
+  assert.equal(setEnabledUntil('worker-cloud2', iso(U0 + 5000 * HOUR), undefined, env, U0).source, 'operator');          // far beyond a week: no maximum
+  assert.equal(readEnabledUntil('worker-cloud2', env).until, iso(U0 + 5000 * HOUR));
+  assert.throws(() => setEnabledUntil('../evil', iso(U0), 'x', env), /invalid worker id/);
+  assert.throws(() => setEnabledUntil('worker-cloud2', 'tomorrow-ish', 'x', env), /until must be a date/);
+  assert.throws(() => setEnabledUntil('worker-cloud2', 12, 'x', env), /until must be a date/);
+});
+
+test('before the time the lane is on; after it the lane is off, and expireIfDue turns the time into the normal marker once', () => {
+  const env = tmpEnv();
+  setEnabledUntil('worker-cloud2', iso(U0 + 12 * HOUR), 'dashboard', env, U0);
+  assert.equal(isDisabled('worker-cloud2', env, U0 + 11 * HOUR), false);
+  assert.equal(expireIfDue('worker-cloud2', env, U0 + 11 * HOUR), false);
+  assert.deepEqual(listDisabled(env), [], 'the .until file is not a disabled worker');
+  assert.equal(isDisabled('worker-cloud2', env, U0 + 12 * HOUR), true, 'off from the very time, even before a tick wrote the marker');
+  assert.equal(expireIfDue('worker-cloud2', env, U0 + 12 * HOUR + 1), true);
+  assert.deepEqual(listDisabled(env), ['worker-cloud2']);
+  const marker = JSON.parse(fs.readFileSync(path.join(switchDir(env), 'worker-cloud2'), 'utf8'));
+  assert.deepEqual([marker.reason, marker.until], ['on-until-passed', '2026-12-01T00:00:00.000Z']);
+  assert.equal(fs.existsSync(path.join(switchDir(env), 'worker-cloud2.until')), false);
+  assert.equal(expireIfDue('worker-cloud2', env, U0 + 13 * HOUR), false, 'nothing left to expire');
+  // switched on again by hand: no stale time undoes it
+  setDisabled('worker-cloud2', false, env);
+  assert.equal(isDisabled('worker-cloud2', env, U0 + 100 * HOUR), false);
+});
+
+test('switching a lane off clears its limit, and clearEnabledUntil gives it no limit; other lanes are untouched', () => {
+  const env = tmpEnv();
+  setEnabledUntil('worker-cloud2', iso(U0 + HOUR), 'dashboard', env, U0);
+  setEnabledUntil('worker-cloud3', iso(U0 + HOUR), 'dashboard', env, U0);
+  setDisabled('worker-cloud2', true, env);
+  assert.equal(readEnabledUntil('worker-cloud2', env), null);
+  setDisabled('worker-cloud2', false, env);
+  assert.equal(isDisabled('worker-cloud2', env, U0 + 2 * HOUR), false, 'on again with no limit');
+  assert.equal(isDisabled('worker-cloud3', env, U0 + 2 * HOUR), true);
+  clearEnabledUntil('worker-cloud3', env);
+  clearEnabledUntil('worker-cloud3', env);                                      // twice: no error
+  assert.equal(isDisabled('worker-cloud3', env, U0 + 2 * HOUR), false);
+});
+
+test('a broken on-until file is no limit: it neither switches the lane off nor is it expired', () => {
+  const env = tmpEnv();
+  fs.mkdirSync(switchDir(env), { recursive: true });
+  for (const text of ['{not json', JSON.stringify({ until: 'soon' }), JSON.stringify({ setAt: iso(U0) }), JSON.stringify([iso(U0)]), '']) {
+    fs.writeFileSync(path.join(switchDir(env), 'worker-cloud2.until'), text);
+    assert.equal(readEnabledUntil('worker-cloud2', env), null, text);
+    assert.equal(isDisabled('worker-cloud2', env, U0 + 9999 * HOUR), false, text);
+    assert.equal(expireIfDue('worker-cloud2', env, U0 + 9999 * HOUR), false, text);
+  }
+  assert.deepEqual(listDisabled(env), []);
+});
+
+test('CLI: until, until-show, until-clear and expire; is-disabled is what the tick asks and it writes the marker when the time has passed', () => {
+  const env = tmpEnv();
+  const run = (...args) => spawnSync('node', [CLI, ...args], { env: { ...process.env, ...env }, encoding: 'utf8' });
+  const past = iso(Date.now() - 60 * 1000); const future = iso(Date.now() + 3600 * 1000);
+  assert.equal(run('until', 'worker-cloud2', future, '--source', 'test').status, 0);
+  assert.equal(JSON.parse(run('until-show', 'worker-cloud2').stdout).source, 'test');
+  assert.equal(run('is-disabled', 'worker-cloud2').status, 1, 'on: the time is ahead');
+  assert.equal(run('expire', 'worker-cloud2').stdout.trim(), 'false');
+  assert.equal(run('until', 'worker-cloud2', past).status, 0);
+  assert.equal(run('is-disabled', 'worker-cloud2').status, 0, 'off: the time has passed');
+  assert.deepEqual(listDisabled(env), ['worker-cloud2'], 'the tick\'s own question wrote the normal marker');
+  assert.equal(run('until-show', 'worker-cloud2').stdout.trim(), 'null');
+  assert.equal(run('until', 'worker-cloud2', 'not-a-time').status, 1);
+  run('enable', 'worker-cloud2'); run('until', 'worker-cloud2', future);
+  assert.equal(run('until-clear', 'worker-cloud2').status, 0);
+  assert.equal(run('until-show', 'worker-cloud2').stdout.trim(), 'null');
+  assert.equal(run('is-disabled', 'worker-cloud2').status, 1);
+});
+
+// --- isSwitchedOff: the lane's own switch only (used to stop a switched-off cloud lane's calls) ---
+test('isSwitchedOff is true for the lane marker or a passed on-until time, and false under a node or global pause alone', () => {
+  const sw = require('./worker-switch.js');
+  const env = tmpEnv();
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), false);
+  sw.setDisabled('worker-cloud2', true, env);
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), true);
+  assert.equal(sw.isSwitchedOff('worker-3090', env), false);
+  sw.setDisabled('worker-cloud2', false, env);
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), false);
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  sw.setEnabledUntil('worker-cloud2', '2026-12-01T11:00:00Z', 'test', env);
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env, now), true, 'the on-until time has passed');
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env, Date.parse('2026-12-01T10:00:00Z')), false);
+  sw.clearEnabledUntil('worker-cloud2', env);
+  sw.setPause('global', { reason: 'test', source: 'test' }, env);
+  assert.notEqual(sw.readPause('global', env), null);
+  assert.equal(sw.isDisabled('worker-cloud2', env), true, 'a pause still disables the lane for claiming');
+  assert.equal(sw.isSwitchedOff('worker-cloud2', env), false, 'but it is not the lane switch: running tasks finish');
+  assert.equal(sw.isSwitchedOff('../etc', env), false);
+});

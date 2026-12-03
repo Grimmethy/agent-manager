@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
+const { hubIdForTask } = require('./hub-priority.js');
 
 const FILE_NAME = 'feature-rank.json';
 const AUDIT_FILE = 'feature-rank-audit.log';
@@ -121,6 +122,8 @@ function writeRankMap(map, now, pipelineDir) {
     receivedAt: date.toISOString(),
     count: Object.keys(map).length,
   };
+  // The instances folder may not exist yet (a fresh pipeline dir; the first push on 2026-11-18 failed with ENOENT on the temp file).
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   writeJsonAtomicSync(file, payload);
   // Invalidate cache on successful write
   cachedMtimeMs = 0;
@@ -217,7 +220,83 @@ function syncStatus(pipelineDir) {
   };
 }
 
+// ---- Command line (used by the dashboard route python/dashboard/routes/feature_rank.py, so the rules live in this file only) ----
+//   node src/feature-rank.js write    the whole map {slug: rank} as JSON on stdin -> {ok:true, count, receivedAt}; exit 1 and {ok:false, error} for a map that is refused
+//   node src/feature-rank.js status   -> {ranks, receivedAt, count, synced, reason}; always exit 0
+// The pipeline dir is AGENT_MANAGER_PIPELINE_DIR (else the working directory); AGENT_MANAGER_INSTANCES_DIR pins the folder as everywhere else.
+function cli(argv, { stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => process.stdout.write(s), env = process.env, now = () => new Date() } = {}) {
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim() || undefined;
+  const print = (o) => out(`${JSON.stringify(o)}\n`);
+  if (argv[0] === 'status') {
+    const s = readRankMap(pipelineDir);
+    print({ ranks: s.ok ? s.ranks : {}, receivedAt: s.ok ? s.receivedAt : null, count: s.ok ? s.count : 0, synced: s.ok === true, reason: s.ok ? null : s.reason });
+    return 0;
+  }
+  if (argv[0] === 'write') {
+    let map;
+    try { map = JSON.parse(stdin()); } catch { print({ ok: false, error: 'feature-rank: the body is not JSON' }); return 1; }
+    try {
+      const done = writeRankMap(map, now(), pipelineDir);
+      print({ ok: true, count: done.count, receivedAt: done.receivedAt });
+      return 0;
+    } catch (e) { print({ ok: false, error: String((e && e.message) || e) }); return 1; }
+  }
+  out('Usage: node src/feature-rank.js write|status\n');
+  return 2;
+}
+
+if (require.main === module) process.exitCode = cli(process.argv.slice(2));
+
+// ---- The claim order's band rule, in ONE place (FF-1/1d). Both claim paths use it: pickClaimableTasks (src/next-claimable-task.js) and
+// nextAdhocLikeTask (src/task-sources.js), so they cannot drift apart.
+//   band 0 = premium (rotation-demoted premium included), band 1 = ranked (an integer rank), band 2 = unranked.
+// compareFeatureBand(a, b) takes {premium: boolean, rank: integer|null} and returns a sort number: bands in order, then lower rank first inside
+// band 1; 0 means "same band and same rank": the caller falls through to its own existing order. With no usable rank map every rank is null,
+// so every row is band 0 or 2 and the result is the caller's order of before.
+function featureBand(premium, rank) {
+  if (premium) return 0;
+  return typeof rank === 'number' && Number.isInteger(rank) ? 1 : 2;
+}
+function compareFeatureBand(a, b) {
+  const bandA = featureBand(a.premium, a.rank);
+  const bandB = featureBand(b.premium, b.rank);
+  if (bandA !== bandB) return bandA - bandB;
+  if (bandA === 1 && a.rank !== b.rank) return a.rank - b.rank;
+  return 0;
+}
+// The feature a task belongs to (FF-1/1e, claim time): its own featureSlug, else the featureSlug of the hub that owns it
+// (queue/coordinating/<hub id>.json, the hub id from hubIdForTask: parentHub, else promptContext.decomposedFrom), else null. So a piece of a
+// decomposed task is ranked with its feature without anything being copied onto it, and a rank change needs no propagation. `cache` (a Map,
+// hub id -> slug or null) makes a claim tick read each hub record once; a hub record that is missing or unreadable gives null.
+function resolveFeatureSlug(pipelineDir, task, cache) {
+  if (!task || typeof task !== 'object') return null;
+  if (typeof task.featureSlug === 'string' && task.featureSlug.trim()) return task.featureSlug.trim();
+  const hubId = hubIdForTask(task);
+  if (!hubId || !pipelineDir) return null;
+  if (cache && cache.has(hubId)) return cache.get(hubId);
+  let slug = null;
+  try {
+    const hub = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'coordinating', `${hubId}.json`), 'utf8'));
+    if (hub && typeof hub.featureSlug === 'string' && hub.featureSlug.trim()) slug = hub.featureSlug.trim();
+  } catch { slug = null; }
+  if (cache) cache.set(hubId, slug);
+  return slug;
+}
+
+// The rank of a task record, looked up live: null when neither it nor its hub has a featureSlug, or the map does not list the slug.
+// `pipelineDir` is where the rank map lives (as for rankForSlug). `hub` = { pipelineDir, cache } is the queue the task sits in: with it a hub
+// piece takes its hub's slug (resolveFeatureSlug); without it only the task's own featureSlug is read, as before.
+function rankForTask(task, pipelineDir, hub) {
+  const slug = hub && hub.pipelineDir ? resolveFeatureSlug(hub.pipelineDir, task, hub.cache) : (task && task.featureSlug);
+  return typeof slug === 'string' && slug ? rankForSlug(slug, pipelineDir) : null;
+}
+
 module.exports = {
+  featureBand,
+  compareFeatureBand,
+  rankForTask,
+  resolveFeatureSlug,
+  cli,
   writeRankMap,
   readRankMap,
   rankForSlug,

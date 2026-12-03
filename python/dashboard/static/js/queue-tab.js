@@ -7,6 +7,9 @@
 // URL ?project=, then selected, then 'active'.
 var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', all: 'all' };
 
+// The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
+var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
+
 async function postTaskAction(state, id, action, confirmMessage, body) {
   if (confirmMessage && !confirm(confirmMessage)) return;
   try {
@@ -128,14 +131,39 @@ function hubProgressChip(t) {
   return `<span style="color:var(--warn)">☑ ${built} / ${p.total} built${built > (p.done || 0) ? ` · ${p.done || 0} merged` : ''}</span>`;
 }
 
+// "Waits on..." control: prompt for a task id and POST it to /api/task-anywhere/<id>/depends-on.
+// Used on adhoc, pending, and needs-clarification rows to declare a dependency.
+// Uses window.prompt (not confirm) so the user never has to dismiss a misleading dialog
+// when they just want to add a dependency. Cancel or empty input sends nothing.
+async function setWaitsOn(id) {
+  const raw = window.prompt(`Enter task ID to wait on:`, '');
+  if (raw === null) return; // cancelled
+  const taskId = raw.trim();
+  if (taskId === '') return;
+  try {
+    const res = await fetch(`/api/task-anywhere/${encodeURIComponent(id)}/depends-on`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: taskId }),
+    });
+    if (!res.ok) {
+      const respBody = await res.json().catch(() => ({}));
+      throw new Error(respBody.description || `HTTP ${res.status}`);
+    }
+    alert(`Now waiting on '${taskId}'.`);
+    renderQueueTab(window.location.hash.replace('#', '') || 'pending');
+  } catch (e) {
+    alert(`Could not set dependency: ` + e.message);
+  }
+}
+
 async function renderQueueTab(state) {
   const isStale = renderStaleCheck();
   if (!queueLoadedCount[state]) queueLoadedCount[state] = QUEUE_PAGE_SIZE;
   queueLoadInFlight = true;
   const sourceFilter = queueSourceFilter[state] || '';
   const projectValue = queueProjectFilter[state] || 'active';
-  const filterQS = sourceFilter ? `&source=${encodeURIComponent(sourceFilter)}` : '' +
-    (projectValue && projectValue !== 'all' ? `&project=${encodeURIComponent(projectValue)}` : '');
+  const filterQS = queueFilterQuery(sourceFilter, projectValue);   // python/dashboard/static/js/queue-filter.js (pure, tested)
   // Hub Tasks tab sort (2026-09-09, Grimmethy: "I'd like the hubs to be sortable either
   // alphabetically by name or by priority"). Only the coordinating state honours it;
   // 'priority' (the default) = explicit hubPriority asc, then unranked hubs oldest-first.
@@ -231,7 +259,7 @@ async function renderQueueTab(state) {
     // filed as an AC-NNN pipeline-fix candidate (applyForensicsReport pass 1 -> pass 2).
     const isForensicsConfirm = state === 'awaiting-confirm' && t.source === 'pipeline_forensics';
     const detailCell = t.needsClarification
-      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : t.needsClarification.reason === 'design-decision' ? 'needs a human decision' : 'no anchor match'}</span>`
+      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>`
       : isAdhocConfirm
         ? '<span style="color:var(--warn)">⚠ real code diff ready to apply</span>'
         : isResearchConfirm
@@ -310,6 +338,7 @@ async function renderQueueTab(state) {
       ${showArchiveRequeue ? `<td>
         <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}">Archive</button>
         <button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}">Requeue</button>
+        ${state === 'adhoc' || state === 'pending' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
         ${keepBtn}
         ${trimKeepBtn}
@@ -319,6 +348,7 @@ async function renderQueueTab(state) {
         <button type="button" class="secondary task-done-btn" data-id="${escapeAttr(t.id)}">Mark Done</button>
         <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}">Reject</button>
         <button type="button" class="secondary task-discuss-btn" data-id="${escapeAttr(t.id)}">Discuss</button>
+        ${state === 'needs-clarification' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
         ${keepBtn}
       </td>` : ''}
@@ -413,5 +443,11 @@ async function renderQueueTab(state) {
   });
   main.querySelectorAll('.task-apply-btn').forEach((btn) => {
     btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'apply', `Apply '${btn.dataset.id}' now? This runs the real git branch/commit/push (or vault-note write) for this one task.`); };
+  });
+  main.querySelectorAll('.task-waits-on-btn').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      setWaitsOn(btn.dataset.id);
+    };
   });
 }

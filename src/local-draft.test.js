@@ -14,6 +14,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
+
+// Every scratch dir withFixtureRepo() creates is recorded here so one file-level hook
+// removes them all after the run (test hygiene: no leftover local-draft-lock-test-* dirs).
+const leakedDirs = new Set();
+test.after(() => {
+  for (const dir of leakedDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  leakedDirs.clear();
+});
 const path = require('path');
 const { EventEmitter } = require('events');
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
@@ -144,6 +154,7 @@ function registerHygieneStubs() {
 
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-lock-test-'));
+  leakedDirs.add(dir);
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
   process.env.LOCAL_MODEL = 'test-local-model';
@@ -323,6 +334,72 @@ test('adhoc: the preliminary check splits a fresh task straight to decompose, no
   });
 });
 
+test('adhoc: a coordinator piece (promptContext.decomposedFrom) is NOT split again by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-piece-noresplit', domain: 'adhoc', source: 'manual', title: 'one piece', promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-1' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: markTier,
+    });
+
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a leaf piece');
+    assert.equal(tierRan, true, 'the piece proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+    assert.equal((task.history || []).some((e) => /preliminary size check -> decompose/.test(e.detail || '')), false);
+  });
+});
+
+// 2026-12-03: the shape is stamped at the preliminary gate itself, so the one-file rule (task-shape.js one-file-fix) applies to a FRESH
+// task there. Before, task.shape was written only later inside the agentic pass and six one-file cloud tasks were split in one night.
+test('adhoc: a fresh one-file task (one source file plus its test) is NOT split by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-onefile-noprelim', domain: 'adhoc', source: 'manual', title: 'fix the dependency check',
+      promptContext: { rawText: 'In src/task-sources.js make isDependencySatisfied honour a merged replacement. Add the cases to src/task-sources.test.js.' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, { localCall, withLockFn: async (d, fn) => fn(), draftAdhocViaLocalAgenticWriteFn: markTier });
+
+    assert.equal(task.shape && task.shape.class, 'one-file-fix', 'the shape is stamped before the preliminary gate decides');
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a one-file task');
+    assert.equal(tierRan, true, 'the task proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+  });
+});
+
+test('adhoc: a fresh task naming three source files is still offered to the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-threefile-prelim', domain: 'adhoc', source: 'manual', title: 'three modules',
+      promptContext: { rawText: 'Change src/alpha.js, src/beta.js and src/gamma.js to share one helper.' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    const markTier = async () => ({ applied: false, succeeded: true, reason: 'stub tier' });
+
+    await draftTask(task, { localCall, withLockFn: async (d, fn) => fn(), draftAdhocViaLocalAgenticWriteFn: markTier });
+
+    assert.equal(task.shape && task.shape.class, 'multi-file');
+    assert.equal(decomposeCheckCalls, 1, 'a multi-file task still gets the preliminary size check');
+    assert.equal(task.adhocResolution, 'decompose');
+  });
+});
+
 test('adhoc: the preliminary check is a no-op when no decompose-pass runner is registered (plugin not loaded) -- falls through to the normal tier, does not block', async () => {
   setDecomposePassRunner(null); // this file's test.before default -- restored below, not left null for later tests
   try {
@@ -445,6 +522,51 @@ test('adhoc: the orient pass runs, stamps orientNotes + oriented + orient-done h
     assert.ok((task.history || []).some((h) => h.stage === 'orient-done'));
     assert.match(seenAtWriteTier, /Pre-plan orientation report/);
     assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
+  });
+});
+
+test('adhoc: orient notes that still hold are reused: the orient pass is not run, the history says so, and the notes still feed the write pass', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    seedWidget(dir);
+    const { withLockFn } = spyLock();
+    const task = { id: 'adhoc-orient-reuse', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' },
+      orientNotes: 'CURRENT STATE: widget.js has a cache\nEDIT LOCATION: src/widget.js:40', orientBaseSha: 'a'.repeat(40), orientTextHash: 'h' };
+    let ran = 0; let asked = null; let seenAtWriteTier;
+    await draftTask(task, {
+      localCall: fakeLocalCall(PLAN_STUB),
+      withLockFn,
+      orientReuseFn: (t, opts) => { asked = { id: t.id, repoRoot: opts.repoRoot }; return { reuse: true, why: 'reused notes from aaaaaaa', baseSha: 'b'.repeat(40), textHash: 'h' }; },
+      runOrientPassFn: async () => { ran += 1; return { notes: 'NEW NOTES', turnsUsed: 4, skipped: false }; },
+      draftAdhocViaLocalAgenticWriteFn: async (t) => { seenAtWriteTier = t._priorInvestigation; t.adhocResolution = 'implemented'; t.implementResponse = 'RESOLUTION: implemented\ndone'; return { succeeded: true }; },
+    });
+    assert.equal(ran, 0, 'the orient pass must not run');
+    assert.equal(asked.id, 'adhoc-orient-reuse');
+    assert.ok(asked.repoRoot);
+    assert.match(task.orientNotes, /CURRENT STATE: widget\.js has a cache/);
+    assert.equal(task.orientBaseSha, 'a'.repeat(40), 'reused notes keep the commit they were written against');
+    assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === 'reused notes from aaaaaaa'));
+    assert.match(seenAtWriteTier, /EDIT LOCATION: src\/widget\.js:40/);
+  });
+});
+
+test('adhoc: when reuse is refused the orient pass runs and the new notes are stamped with the commit and text hash they were written against', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    seedWidget(dir);
+    const { withLockFn } = spyLock();
+    const task = { id: 'adhoc-orient-again', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'change updateWidgetCache in src/widget.js' },
+      orientNotes: 'OLD NOTES about src/widget.js', orientBaseSha: 'a'.repeat(40), orientTextHash: 'old' };
+    let ran = 0;
+    await draftTask(task, {
+      localCall: fakeLocalCall(PLAN_STUB),
+      withLockFn,
+      orientReuseFn: () => ({ reuse: false, why: '1 cited file(s) changed on the base (src/widget.js)', baseSha: 'c'.repeat(40), textHash: 'new' }),
+      runOrientPassFn: async () => { ran += 1; return { notes: 'NEW NOTES: src/widget.js:41', turnsUsed: 3, skipped: false }; },
+      draftAdhocViaLocalAgenticWriteFn: async (t) => { t.adhocResolution = 'implemented'; t.implementResponse = 'RESOLUTION: implemented\ndone'; return { succeeded: true }; },
+    });
+    assert.equal(ran, 1);
+    assert.match(task.orientNotes, /^NEW NOTES/);
+    assert.deepEqual([task.orientBaseSha, task.orientTextHash], ['c'.repeat(40), 'new']);
+    assert.ok((task.history || []).some((h) => h.stage === 'orient-done' && h.detail === '3 turn(s)'));
   });
 });
 
@@ -933,7 +1055,7 @@ test('a research task runs its Claude implement pass when research_task IS in AG
     try {
       await draftTask(task, {
         localCall: async () => ({ response: 'plan', degenerate: null, attempts: 1 }),
-        withLockFn: async (dir2, fn) => fn(), draftResearchImplementFn, isClaudePausedFn: () => false,
+        withLockFn: async (dir2, fn) => fn(), draftResearchImplementFn,
       });
       assert.equal(claudeCalled, true);
     } finally {
@@ -990,7 +1112,6 @@ test('routing: "Research: current state of X" routes to draftResearchImplementFn
         localCall: c.localCall,
         withLockFn: async (dir2, fn) => fn(),
         draftResearchImplementFn: c.draftResearchImplementFn,
-        isClaudePausedFn: () => false,
       });
       assert.equal(c.researchCalls, 1, 'draftResearchImplementFn should be called exactly once');
       assert.equal(c.localCallCount, 0, 'the plan-stage localCall must NOT be called for a research-routed task');
@@ -1039,7 +1160,6 @@ test('routing: "  research: something  " (padded, lowercase) still routes to dra
         localCall: c.localCall,
         withLockFn: async (dir2, fn) => fn(),
         draftResearchImplementFn: c.draftResearchImplementFn,
-        isClaudePausedFn: () => false,
       });
       assert.equal(c.researchCalls, 1, 'trimmed + lowercased "research:" title should still match');
       assert.equal(c.localCallCount, 0, 'the plan-stage localCall must NOT be called');
@@ -3487,7 +3607,7 @@ test('draftTask grants the plan call real WebSearch/WebFetch tool access for a r
     };
 
     try {
-      await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn(), draftResearchImplementFn, isClaudePausedFn: () => false });
+      await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn(), draftResearchImplementFn });
       assert.equal(capturedOpts.allowedTools, 'WebSearch,WebFetch');
       assert.equal(capturedOpts.maxTurns, 8);
     } finally {

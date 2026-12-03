@@ -361,7 +361,7 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose']) {
     if (key in data) fresh[key] = data[key];
   }
-  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt']) {
+  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt', 'featureSlug']) {
     if (key in data) fresh[key] = data[key];
   }
 

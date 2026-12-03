@@ -43,12 +43,14 @@ const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
 const { runOrientPass } = require('./orient-pass.js');
+const { decideOrientReuse } = require('./orient-reuse.js'); // a retry reuses orient notes that still hold
 const { runPlanCritique } = require('./plan-critique.js');
 const { runSearches } = require('./project-search-fetch.js');
 const { fetchForQueries: archImportFetch } = require('./arch-import-fetch.js');
 const { resolveAccessibleRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('./task-history.js');
+const { checkTask: checkAlreadyExists } = require('./already-exists-check.js'); // a piece that only creates files already on the base is not drafted (dry-run by default)
 const { detectSerialIntent } = require('./serial-intent.js');
 const {
   beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordTier, finalizeDraftAttempt,
@@ -75,9 +77,9 @@ const { buildGateFalsePositiveDraft } = require('./lib/gate-verdict.js');
 const { selectAbModel } = require('./ab-model-select.js');
 const { resolveStrategy } = require('./model-strategies.js');
 const { parseJsonMaybeFenced } = require('./json-fence.js');
-const { isClaudePaused } = require('./claude-pause.js');
 const { writeHeartbeatFile } = require('./heartbeat.js');
 const { PINNED_NUM_CTX } = require('./gpu-capacity.js');
+const { fromLocalModelFailure, retryDecision } = require('./pipeline-errors.js');
 const { postJson } = require('./ollama-http.js');
 const { checkOllamaReachable } = require('./ollama-health.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
@@ -1022,7 +1024,7 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
 
 async function runPlanPass(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt,
-  runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn,
+  runOrientPassFn = runOrientPass, recordModelCall, fileExistsFn, orientReuseFn = decideOrientReuse,
 }) {
   if (reusePriorPlanForContinuation(task, attempt)) return { blocked: false };
   if (skipPlanForDeterministicChecklist(task, attempt)) return { blocked: false };
@@ -1093,14 +1095,28 @@ async function runPlanPass(task, {
   let orientResult = null;
   if (substanceGated && grounding && process.env.AGENT_MANAGER_ADHOC_ORIENT !== 'false') {
     try {
-      const orient = await runOrientPassFn(task, { grounding, maybeLocked });
-      orientResult = orient;
-      recordOrient(attempt, { turnsUsed: orient.turnsUsed, skipped: orient.skipped });
-      appendHistoryEvent(task, 'orient-done', orient.skipped ? 'skipped (grep-covered)' : `${orient.turnsUsed} turn(s)`);
-      if (!orient.skipped && orient.notes) {
-        task._planGrounding = orient.notes;   // richer than the deterministic text
-        task.orientNotes = orient.notes;      // persisted -- fed to the write-agentic pass, visible for debugging
+      // Orient notes of an earlier attempt are reused when neither the task text nor a file they cite changed on the base (src/orient-reuse.js): a retry
+      // does not read the same code again. The check never throws; anything it cannot establish means orient again.
+      const reuse = orientReuseFn(task, { repoRoot: getConfig().repoRoot });
+      if (reuse && reuse.reuse) {
+        orientResult = { skipped: false, notes: task.orientNotes, turnsUsed: 0, reused: true };
+        task._planGrounding = task.orientNotes;
         task.oriented = true;
+        recordOrient(attempt, { turnsUsed: 0, skipped: false });
+        appendHistoryEvent(task, 'orient-done', reuse.why);
+      } else {
+        const orient = await runOrientPassFn(task, { grounding, maybeLocked });
+        orientResult = orient;
+        recordOrient(attempt, { turnsUsed: orient.turnsUsed, skipped: orient.skipped });
+        appendHistoryEvent(task, 'orient-done', orient.skipped ? 'skipped (grep-covered)' : `${orient.turnsUsed} turn(s)`);
+        if (!orient.skipped && orient.notes) {
+          task._planGrounding = orient.notes;   // richer than the deterministic text
+          task.orientNotes = orient.notes;      // persisted -- fed to the write-agentic pass, visible for debugging
+          task.oriented = true;
+          // What the notes were written against, so a later attempt can tell whether they still hold (null when the repo is not a git checkout: then never reused).
+          task.orientBaseSha = reuse && reuse.baseSha ? reuse.baseSha : null;
+          task.orientTextHash = reuse && reuse.textHash ? reuse.textHash : null;
+        }
       }
     } catch (e) {
       if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (it resumes later) -- never degrade to 'skipped'
@@ -1652,6 +1668,9 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   } catch (e) {
     decomposeGate = null;
   }
+  if (decomposeGate && Array.isArray(decomposeGate.advisories)) {
+    for (const note of decomposeGate.advisories) appendHistoryEvent(task, 'advisory', String(note).slice(0, 500));   // report mode of the piece contract check: noted, never blocking
+  }
   if (decomposeGate && decomposeGate.verdict === 'blocked') {
     const blockedReason = String(decomposeGate.reason || '(no detail)').slice(0, 500);
     recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
@@ -1849,7 +1868,6 @@ function selectDraftStrategy(task, injectedFns = {}) {
     recordModelCall = defaultRecordModelCall,
     draftResearchImplementFn = draftResearchImplement,
     draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
-    isClaudePausedFn = isClaudePaused,
     attempt,
     maybeLocked = null,
     resolvedLocalCall = null,
@@ -1865,7 +1883,7 @@ function selectDraftStrategy(task, injectedFns = {}) {
   if (task.domain === 'research' || isResearchDomainTask(task)) {
     return {
       draftFn: draftResearchBranch,
-      passParams: { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt },
+      passParams: { recordModelCall, draftResearchImplementFn, attempt },
     };
   }
 
@@ -1888,6 +1906,14 @@ function selectDraftStrategy(task, injectedFns = {}) {
 }
 
 async function draftTask(task, deps = {}) {
+  // Already on the base? (src/already-exists-check.js; AGENT_MANAGER_CLOSE_EXISTING = off | dry-run | on, default dry-run). Before any pass or model call.
+  let existingRepoRoot = null;
+  try { existingRepoRoot = getConfig().repoRoot; } catch (_) { /* no repo configured: the check simply does not run */ }
+  const existing = existingRepoRoot ? checkAlreadyExists(task, { repoRoot: existingRepoRoot, ...(deps.alreadyExists || {}) }) : null;
+  if (existing) {
+    appendHistoryEvent(task, 'already-exists', `${existing.mode === 'on' ? 'not drafted' : 'dry-run: would not draft'}: ${existing.reason}`);
+    if (existing.mode === 'on') return { succeeded: true, blocked: true, blockedReason: existing.reason, blockedStage: 'plan' };
+  }
   // Pre-dispatch gate: a deterministic 'archive' verdict ends the drafting here, before
   // beginDraftAttempt/resolveDraftContext ever touch the task-source registry. It is expressed as a model-free
   // FALSE POSITIVE draft (lib/gate-verdict.js) and concluded like any other draft, so the task goes to review and
@@ -1967,7 +1993,7 @@ async function runDraftPasses(task, attempt, {
   localCall = null, projectSearchFetch = runSearches, recordModelCall = defaultRecordModelCall,
   draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
   draftResearchImplementFn = draftResearchImplement, withLockFn = defaultWithLock,
-  isClaudePausedFn = isClaudePaused, runOrientPassFn = runOrientPass, runPlanCritiqueFn = runPlanCritique,
+  runOrientPassFn = runOrientPass, orientReuseFn, runPlanCritiqueFn = runPlanCritique,
 } = {}) {
   const { resolvedLocalCall, profileSupportsThink, resolvedCallIsLocal, maybeLocked, maybeLockedOn } =
     resolveDraftContext(task, { localCall, withLockFn });
@@ -2074,7 +2100,7 @@ async function runDraftPasses(task, attempt, {
       // can't run on Claude (not opted in / no token / paused) block BEFORE the plan
       // pass rather than run a webless plan that produces nothing usable.
       if (task.domain === 'research' || isResearchDomainTask(task)) {
-        const claudeStatus = researchClaudeStatus(task, isClaudePausedFn);
+        const claudeStatus = researchClaudeStatus(task);
         if (!claudeStatus.ok) {
           appendHistoryEvent(task, 'blocked', claudeStatus.reason);
           return { succeeded: true, blocked: true, blockedReason: claudeStatus.reason };
@@ -2088,11 +2114,11 @@ async function runDraftPasses(task, attempt, {
       // the same researchClaudeStatus gate, so an unopted/paused Claude still blocks
       // cleanly instead of wedging).
       if (isResearchDomainTask(task)) {
-        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
+        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt });
       }
 
       const planOutcome = await runPlanPass(task, {
-        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, recordModelCall,
+        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
       });
       if (planOutcome.blocked) {
         // blockedStage must propagate here -- dropping it (the previous behavior) is
@@ -2163,7 +2189,7 @@ async function runDraftPasses(task, attempt, {
               task._decomposeHint = critique.gaps.find((g) => g.startsWith('SCOPE_TOO_BIG'));
             }
             const rePlan = await runPlanPass(task, {
-              maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn,
+              maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn,
             });
             delete task._planCritiqueFeedback;
             if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
@@ -2188,7 +2214,7 @@ async function runDraftPasses(task, attempt, {
       // draftResearchBranch(). Same "the agentic pass already produced the final artifact,
       // skip the local plan/critique/revision loop" reasoning as the adhoc branch.
       if (task.domain === 'research' || isResearchDomainTask(task)) {
-        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
+        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt });
       }
 
       // BOUNDARY: This is the plan→implement seam. DSPy's ChainOfThought achieves
@@ -2430,7 +2456,17 @@ async function main() {
   try {
     result = await draftTask(task);
   } catch (e) {
-    result = { succeeded: false, reason: `draftTask threw: ${e && e.message ? e.message : e}` };
+    // Classify the throw into the closed pipeline-error taxonomy (src/pipeline-errors.js)
+    // so a transient local-model outage / rate limit (service-unavailable -> requeue) is
+    // distinguishable from a permanent invalid-request/conflict/not-found (fail). Additive
+    // fields only: local-worker.sh's existing succeeded/reason handling is unchanged.
+    const classified = fromLocalModelFailure(e, { service: 'local-model' });
+    result = {
+      succeeded: false,
+      reason: `draftTask threw: ${e && e.message ? e.message : e}`,
+      errorKind: classified.kind,
+      retryDecision: retryDecision(classified),
+    };
     process.stdout.write(JSON.stringify(result));
     return;
   }

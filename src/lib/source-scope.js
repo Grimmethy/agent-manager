@@ -14,6 +14,7 @@
 // AGENT_MANAGER_CORE_SOURCES_ANYWHERE=true disables the gate (run them on any project, as before).
 
 const { isCoreRepo } = require('../accessible-roots.js');
+const { ConfigReadError, readRepoRoot } = require('./read-config.js');
 
 const CORE_SCOPE = 'core';
 
@@ -21,14 +22,22 @@ function gateDisabled() {
   return String(process.env.AGENT_MANAGER_CORE_SOURCES_ANYWHERE || '').trim().toLowerCase() === 'true';
 }
 
-// True when the pipeline's active repo is agent-manager itself. Fails OPEN (true) if the active repo cannot
-// be read, so a config problem degrades to the old behavior instead of silencing the sources.
+// True when the pipeline's active repo is agent-manager itself. If the active repo cannot be read
+// (readRepoRoot throws ConfigReadError), this is an explicit, logged fail-OPEN: a line is written to stderr
+// and true is returned, so a config problem degrades to the old behavior instead of silencing the sources.
+// Any other error (e.g. a bug in isCoreRepo) is NOT swallowed and propagates to the caller.
 function activeRepoIsCore() {
+  let repoRoot;
   try {
-    return isCoreRepo(require('../config.js').getConfig().repoRoot);
-  } catch {
-    return true;
+    repoRoot = readRepoRoot('activeRepoIsCore');
+  } catch (err) {
+    if (err instanceof ConfigReadError) {
+      process.stderr.write(`[source-scope] ${err.message}; treating active repo as core (core-scoped sources stay enabled)\n`);
+      return true;
+    }
+    throw err;
   }
+  return isCoreRepo(repoRoot);
 }
 
 // entry: a registry entry ({ name, scope, ... }) or undefined. `coreActive` may be passed to avoid

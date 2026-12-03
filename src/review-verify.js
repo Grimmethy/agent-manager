@@ -244,9 +244,9 @@ function capFailureMessages(failures, maxChars) {
   const result = [];
   for (let i = 0; i < failures.length; i += 1) {
     const f = failures[i];
-    if (i === 0) {
-      // First failure: keep message intact (may be needed for context).
-      result.push({ ...f, message: f.message });
+    if (typeof f === 'string') result.push(f);   // a test NAME from a suite parser stays the same string: verifyDiff compares names with the base run's names
+    else if (i === 0) {
+      result.push({ ...f, message: f.message });   // first failure: message kept intact
     } else {
       const msg = f.message || '';
       if (msg.length > maxChars) {
@@ -722,6 +722,13 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     prepared = true;
     if (!prep || !prep.ok) return inconclusive(`could not create a scratch worktree: ${(prep && prep.reason) || 'unknown'}`);
     d.relink(repoRoot, worktreeDir);
+    // HUB1124 2/5: dry-run the patch before any apply or test. An empty or non-applying diff returns here with a kind verdict, and no test is run.
+    const pre = require('./lib/verification-patch-precheck.js').precheckPatch({ diff: rawDiff, worktree: worktreeDir, deps: d.precheck || {} });
+    if (pre.kind !== 'ok') {
+      result.kind = pre.kind;
+      result.apply = { applied: false, reason: pre.detail };
+      return inconclusive(`${pre.kind}: ${pre.detail}`);
+    }
     const applied = d.applyDiff(worktreeDir, rawDiff);
     result.apply = { applied: !!applied.applied, reason: applied.reason || null };
     if (!applied.applied) return inconclusive(`the diff does not apply to ${mainBranch} (often a slice that depends on an unmerged earlier one): ${applied.reason || 'unknown'}`);
@@ -950,13 +957,10 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       }
     }
     if (failures.length) {
-      result.status = 'failed';
-      result.reasons.push(...failures);
       // Explicit classification: this is a verification failure (deterministic gate failed after apply),
       // NOT a plan-degenerate or other upstream issue. Downstream consumers (context-outcomes.js) use
       // this to avoid misclassifying a real regression as a degenerate plan.
-      result.classification = 'verification-failure';
-      return result;
+      return { outcome: 'tests-failed', failingOutput: failures.join('\n'), evidence: null };
     }
     if (unattributable.length) return inconclusive(unattributable.join('; '));
     if (sandboxMissing && !anyExecuted) {
@@ -972,7 +976,6 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     }
     const confirmed = (result.tests && result.tests.passed === true) || result.commands.some((c) => c.outcome === 'confirmed');
     if (!confirmed) return inconclusive('no covering tests and no runnable acceptance commands were found');
-    result.status = 'passed';
     // Advisory, after the verdict is settled: never changes the status.
     // Test pinning check runs before unpinned hunk check -- it reverts production changes
     // and verifies tests fail on base, providing evidence the diff is needed.
@@ -998,9 +1001,9 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (repro) result.repro = repro;
       } catch { /* advisory */ }
     }
-    return result;
+    return { outcome: 'pass', failingOutput: null, evidence: null };
   } catch (e) {
-    return inconclusive(`verification errored (${String((e && e.message) || e).slice(0, 200)})`);
+    return { outcome: 'tool-error', failingOutput: null, evidence: String((e && e.message) || e).slice(0, 200) };
   } finally {
     if (prepared) { try { d.cleanup(repoRoot, worktreeDir, branchName); } catch { /* best-effort */ } }
   }

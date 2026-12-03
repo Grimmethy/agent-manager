@@ -1,5 +1,8 @@
 'use strict';
 
+// The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
+delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+
 // Unit tests for next-claimable-task.js -- extracted from local-worker.sh's inline
 // claim-ranking `node -e` script (2026-08-22 priority+mtime fix), with the operator
 // "assign this task to this worker" pinnedWorker override added on top (2026-09-06,
@@ -62,6 +65,72 @@ function writeTask(pendingDir, id, extra = {}) {
   fs.utimesSync(p, t, t);
   return task;
 }
+
+const { describe, beforeEach, afterEach } = require('node:test');
+
+// Self-review exclusion (queue/review/ items drafted by this instance are not offered back to it when laneCount >= 2).
+describe('self-review exclusion', () => {
+  let savedReview;
+  beforeEach(() => { savedReview = process.env.AGENT_MANAGER_LANE_DOES_REVIEW; process.env.AGENT_MANAGER_LANE_DOES_REVIEW = 'true'; });
+  afterEach(() => {
+    if (savedReview === undefined) delete process.env.AGENT_MANAGER_LANE_DOES_REVIEW;
+    else process.env.AGENT_MANAGER_LANE_DOES_REVIEW = savedReview;
+  });
+
+  function setupReviewRoot() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'next-claimable-task-review-'));
+    const pendingDir = path.join(root, 'queue', 'pending');
+    const reviewDir = path.join(root, 'queue', 'review');
+    fs.mkdirSync(pendingDir, { recursive: true });
+    fs.mkdirSync(reviewDir, { recursive: true });
+    return { pendingDir, reviewDir };
+  }
+
+  function writeReviewTask(dir, name, fields) {
+    const task = { id: name, source: 'trouble_log', promptContext: {}, ...fields };
+    fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(task, null, 2));
+    return task;
+  }
+
+  test('laneCount 2 excludes the drafter\'s own review item and reports it to onSkip', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'mine', { draftedBy: 'worker-A' });
+    writeReviewTask(reviewDir, 'theirs', { draftedBy: 'worker-B' });
+    const skips = [];
+    const items = pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2, onSkip: (s) => skips.push(s) });
+    assert.deepEqual(items, ['theirs.json']);
+    assert.deepEqual(skips.map((s) => ({ name: s.name, reason: s.reason })), [{ name: 'mine.json', reason: 'self-review-excluded' }]);
+  });
+
+  test('laneCount 1 does not apply the filter: the drafter\'s own review item is returned', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'mine', { draftedBy: 'worker-A' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 1 }), ['mine.json']);
+  });
+
+  test('laneCount 2 still returns an unstamped review item and a review item pinned to this instance', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'plain', {});
+    writeReviewTask(reviewDir, 'pinned-mine', { draftedBy: 'worker-A', pinnedWorker: 'worker-A' });
+    writeReviewTask(reviewDir, 'other', { draftedBy: 'worker-B' });
+    const items = pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2 });
+    assert.deepEqual([...items].sort(), ['other.json', 'pinned-mine.json', 'plain.json']);
+  });
+
+  test('a pending item with the same name as the drafter\'s own review item is still returned', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeReviewTask(reviewDir, 'shared', { draftedBy: 'worker-A' });
+    writeTask(pendingDir, 'shared', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2 }), ['shared.json']);
+  });
+
+  test('a review item sorts before a pending item', () => {
+    const { pendingDir, reviewDir } = setupReviewRoot();
+    writeTask(pendingDir, 'pending-item', { source: 'trouble_log' });
+    writeReviewTask(reviewDir, 'review-item', {});
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2 }), ['review-item.json', 'pending-item.json']);
+  });
+});
 
 test('with no pins, ranks by resolved source priority ascending, then mtime ascending', () => {
   const pendingDir = setupPending();
@@ -1306,4 +1375,435 @@ test('group mode: pickClaimableTasks claims in the group order, flat mode in the
 
 test('group mode: the variables the helper sets are restored after each test', () => {
   assert.equal(process.env.AGENT_MANAGER_PRIORITY_MODE, undefined);
+});
+
+
+// --- feature-rank ordering (FF-1) ---
+
+// Helper to set up a rank map file in a temp instances dir, returning {instancesDir, cleanup}.
+function setupRankMap(entries, pipelineDir) {
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feature-rank-test-'));
+  const file = path.join(instancesDir, 'feature-rank.json');
+  const ranks = {};
+  for (const [slug, rank] of Object.entries(entries)) ranks[slug] = rank;
+  fs.writeFileSync(file, JSON.stringify({ ranks, receivedAt: new Date().toISOString(), count: Object.keys(entries).length }));
+  // Point the rank map reader at this dir via AGENT_MANAGER_INSTANCES_DIR (sharedInstancesDir reads it).
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = instancesDir;
+  // Also clear the cache so the next read picks up the fresh file.
+  const featureRank = require('./feature-rank.js');
+  featureRank._resetCache();
+  featureRank._resetAudit();
+  return { instancesDir, cleanup: () => { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; featureRank._resetCache(); featureRank._resetAudit(); fs.rmSync(instancesDir, { recursive: true, force: true }); } };
+}
+
+test('ranked beats unranked: a task with a featureSlug present in the rank map sorts ahead of one without', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({ 'feature-a': 5 });
+  try {
+    writeTask(pendingDir, 'ranked-task', { source: 'trouble_log', featureSlug: 'feature-a' });
+    writeTask(pendingDir, 'unranked-task', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1'), ['ranked-task.json', 'unranked-task.json']);
+  } finally { cleanup(); }
+});
+
+test('lower rank first: within the ranked band, lower rank value comes first', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({ 'feature-a': 10, 'feature-b': 1 });
+  try {
+    writeTask(pendingDir, 'rank-10', { source: 'trouble_log', featureSlug: 'feature-a' });
+    writeTask(pendingDir, 'rank-1', { source: 'trouble_log', featureSlug: 'feature-b' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1'), ['rank-1.json', 'rank-10.json']);
+  } finally { cleanup(); }
+});
+
+test('premium beats rank-1: a premium task still goes before a rank-1 task', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({ 'feature-a': 1 });
+  try {
+    writeTask(pendingDir, 'premium-task', { source: 'trouble_log', premiumPriority: true });
+    writeTask(pendingDir, 'rank-1-task', { source: 'trouble_log', featureSlug: 'feature-a' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1'), ['premium-task.json', 'rank-1-task.json']);
+  } finally { cleanup(); }
+});
+
+test('rotation-demoted premium beats rank: a rotation-demoted premium task still goes before a rank-1 task', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({ 'feature-a': 1 });
+  try {
+    // Construct a premium task with enough recent blocked attempts to trigger rotation demotion.
+    const now = Date.now();
+    writeTask(pendingDir, 'demoted-premium', {
+      source: 'trouble_log',
+      premiumPriority: true,
+      draftAttempts: [
+        { outcome: 'blocked', finishedAt: new Date(now - 60_000).toISOString() },
+        { outcome: 'blocked', finishedAt: new Date(now - 30_000).toISOString() },
+      ],
+    });
+    writeTask(pendingDir, 'rank-1-task', { source: 'trouble_log', featureSlug: 'feature-a' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { now }), ['demoted-premium.json', 'rank-1-task.json']);
+  } finally { cleanup(); }
+});
+
+test('hub-tier unranked loses to an ordinary ranked task: a hub-tier task with no rank sorts after a ranked task', () => {
+  const pendingDir = setupPending();
+  const coordDir = path.join(pendingDir, '..', 'coordinating');
+  fs.mkdirSync(coordDir, { recursive: true });
+  fs.writeFileSync(path.join(coordDir, 'hub-x.json'),
+    JSON.stringify({ id: 'hub-x', status: 'coordinating', createdAt: '2026-09-01T00:00:00Z' }));
+  const { cleanup } = setupRankMap({ 'feature-a': 5 });
+  try {
+    writeTask(pendingDir, 'hub-child', { source: 'adhoc', parentHub: 'hub-x' });
+    writeTask(pendingDir, 'ranked-task', { source: 'trouble_log', featureSlug: 'feature-a' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-reasoning'), ['ranked-task.json', 'hub-child.json']);
+  } finally { cleanup(); }
+});
+
+test('equal rank falls back to hub tier then source priority then mtime: two tasks with the same rank sort by the existing tie-breakers', () => {
+  const pendingDir = setupPending();
+  const coordDir = path.join(pendingDir, '..', 'coordinating');
+  fs.mkdirSync(coordDir, { recursive: true });
+  fs.writeFileSync(path.join(coordDir, 'hub-y.json'),
+    JSON.stringify({ id: 'hub-y', status: 'coordinating', createdAt: '2026-09-01T00:00:00Z' }));
+  const { cleanup } = setupRankMap({ 'feature-a': 5, 'feature-b': 5 });
+  try {
+    writeTask(pendingDir, 'ranked-no-hub', { source: 'trouble_log', featureSlug: 'feature-a' });
+    writeTask(pendingDir, 'ranked-hub-child', { source: 'adhoc', parentHub: 'hub-y', featureSlug: 'feature-b' });
+    // Hub child has same rank but is adhoc (priority 10) vs trouble_log (priority 20); hub child should come first via source priority.
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-reasoning'), ['ranked-hub-child.json', 'ranked-no-hub.json']);
+  } finally { cleanup(); }
+});
+
+test('missing rank map gives today\'s order: when the map is missing, every row is unranked and the order is exactly today\'s', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({}, null);
+  try {
+    // Write an empty ranks object (ok:false from readRankMap's perspective since count=0 means empty).
+    const instancesDir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    fs.writeFileSync(path.join(instancesDir, 'feature-rank.json'), JSON.stringify({ ranks: {}, receivedAt: new Date().toISOString(), count: 0 }));
+    writeTask(pendingDir, 'task-a', { source: 'trouble_log', featureSlug: 'feature-a' });
+    writeTask(pendingDir, 'task-b', { source: 'adhoc', humanQueued: true });
+    const items = pickClaimableTasks(pendingDir, 'worker-1');
+    // Both are unranked (map is empty/unreadable), so they fall back to today's order: task-b (priority 10) before task-a (priority 20).
+    assert.deepEqual(items, ['task-b.json', 'task-a.json']);
+  } finally { cleanup(); }
+});
+
+test('corrupt rank map gives today\'s order: invalid JSON in the map file does not throw and falls back to today\'s order', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({}, null);
+  try {
+    const instancesDir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    fs.writeFileSync(path.join(instancesDir, 'feature-rank.json'), 'not json at all{{{');
+    writeTask(pendingDir, 'task-a', { source: 'trouble_log', featureSlug: 'feature-a' });
+    writeTask(pendingDir, 'task-b', { source: 'adhoc', humanQueued: true });
+    const items = pickClaimableTasks(pendingDir, 'worker-1');
+    assert.deepEqual(items, ['task-b.json', 'task-a.json']);
+  } finally { cleanup(); }
+});
+
+test('pinned still first: a pinned task goes before everything, regardless of rank or premium', () => {
+  const pendingDir = setupPending();
+  const { cleanup } = setupRankMap({ 'feature-a': 1 });
+  try {
+    writeTask(pendingDir, 'pinned-task', { source: 'trouble_log', featureSlug: 'feature-a', pinnedWorker: 'worker-1' });
+    writeTask(pendingDir, 'rank-1-task', { source: 'trouble_log', featureSlug: 'feature-a' });
+    writeTask(pendingDir, 'unranked-task', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1'), ['pinned-task.json', 'rank-1-task.json', 'unranked-task.json']);
+  } finally { cleanup(); }
+});
+
+// --- claim-order audit and rank reason (FF-1/1f) ---
+const { rankReason, listRankReasons } = require('./next-claimable-task.js');
+const claimAudit = (instancesDir) => { try { return fs.readFileSync(path.join(instancesDir, 'feature-rank-claim-audit.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+// Two files with set ages: `older` is first under the order without rank.
+function agedPending(tasks) {
+  const pendingDir = setupPending();
+  let t = Date.now() / 1000 - 1000;
+  for (const [id, fields] of tasks) { writeTask(pendingDir, id, { source: 'trouble_log', ...fields }); t += 10; fs.utimesSync(path.join(pendingDir, `${id}.json`), t, t); }
+  return pendingDir;
+}
+
+test('claim audit: one line when rank puts a task ahead of the one that would be first without rank; no second line for the same pair', () => {
+  const pendingDir = agedPending([['older-unranked', {}], ['newer-ranked', { featureSlug: 'feature-a' }]]);
+  const { instancesDir, cleanup } = setupRankMap({ 'feature-a': 2 });
+  try {
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 }), ['newer-ranked.json', 'older-unranked.json']);
+    const rows = claimAudit(instancesDir);
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].taskId, rows[0].featureSlug, rows[0].rank, rows[0].displacedTaskId, rows[0].displacedRank], ['newer-ranked', 'feature-a', 2, 'older-unranked', null]);
+    assert.equal(typeof rows[0].displacedPriority, 'number');
+    assert.ok(!Number.isNaN(Date.parse(rows[0].ts)));
+    pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 });
+    pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 });
+    assert.equal(claimAudit(instancesDir).length, 1, 'idle ticks do not grow the log');
+    writeTask(pendingDir, 'oldest-unranked', { source: 'trouble_log' });
+    const old = Date.now() / 1000 - 5000; fs.utimesSync(path.join(pendingDir, 'oldest-unranked.json'), old, old);
+    pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 });
+    assert.deepEqual(claimAudit(instancesDir).map((r) => r.displacedTaskId), ['older-unranked', 'oldest-unranked'], 'another displaced task is a new line');
+  } finally { cleanup(); }
+});
+
+test('claim audit: nothing is written when rank changes nothing, when the head is premium, or when there is no map', () => {
+  const a = setupRankMap({ 'feature-a': 2 });
+  try {
+    pickClaimableTasks(agedPending([['older-ranked', { featureSlug: 'feature-a' }], ['newer-unranked', {}]]), 'worker-1', { graceMs: 0 });   // first either way
+    pickClaimableTasks(agedPending([['older-unranked', {}], ['newer-premium', { premiumPriority: true, featureSlug: 'feature-a' }]]), 'worker-1', { graceMs: 0 });
+    pickClaimableTasks(agedPending([['only-unranked', {}]]), 'worker-1', { graceMs: 0 });
+    assert.deepEqual(claimAudit(a.instancesDir), []);
+  } finally { a.cleanup(); }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-rank-map-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR; process.env.AGENT_MANAGER_INSTANCES_DIR = dir; require('./feature-rank.js')._resetCache();
+  try {
+    const pendingDir = agedPending([['older-unranked', {}], ['newer-with-slug', { featureSlug: 'feature-a' }]]);
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { graceMs: 0 }), ['older-unranked.json', 'newer-with-slug.json']);
+    assert.deepEqual(claimAudit(dir), []);
+  } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; require('./feature-rank.js')._resetCache(); }
+});
+
+test('rankReason: premium, ranked, not synced, a slug the map does not list, and no feature', () => {
+  assert.equal(rankReason({ premium: true, featureSlug: 'a', featureRank: 1, mapOk: true }), 'premium');
+  assert.equal(rankReason({ premium: false, featureSlug: 'feature-a', featureRank: 2, mapOk: true }), 'rank 2 (feature-a)');
+  assert.equal(rankReason({ premium: false, featureSlug: 'feature-a', featureRank: null, mapOk: false }), 'rank not synced');
+  assert.equal(rankReason({ premium: false, featureSlug: 'feature-z', featureRank: null, mapOk: true }), 'unranked (feature-z not ranked)');
+  assert.equal(rankReason({ premium: false, featureSlug: null, featureRank: null, mapOk: true }), 'unranked');
+  assert.equal(rankReason({ premium: false, featureSlug: null, featureRank: null, mapOk: false }), 'unranked');
+});
+
+test('listRankReasons gives the rank facts per task id for pending and adhoc, a hub piece by its hub, and leaves listAssignableTasks rows unchanged', () => {
+  const pendingDir = setupPending();
+  const queueDir = path.join(pendingDir, '..');
+  fs.mkdirSync(path.join(queueDir, 'adhoc'), { recursive: true });
+  fs.mkdirSync(path.join(queueDir, 'coordinating'), { recursive: true });
+  fs.writeFileSync(path.join(queueDir, 'coordinating', 'hub-top.json'), JSON.stringify({ id: 'hub-top', featureSlug: 'feature-a' }));
+  writeTask(pendingDir, 'ranked', { source: 'trouble_log', featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'plain', { source: 'trouble_log' });
+  writeTask(pendingDir, 'prem', { source: 'trouble_log', premiumPriority: true, featureSlug: 'feature-a' });
+  fs.writeFileSync(path.join(queueDir, 'adhoc', 'piece.json'), JSON.stringify({ id: 'piece', title: 'p', promptContext: { rawText: 'x', decomposedFrom: 'hub-top' } }));
+  fs.writeFileSync(path.join(queueDir, 'adhoc', 'other.json'), JSON.stringify({ id: 'other', title: 'o', featureSlug: 'feature-z', promptContext: { rawText: 'x' } }));
+  const { cleanup } = setupRankMap({ 'feature-a': 3 });
+  try {
+    assert.deepEqual(listRankReasons(queueDir), {
+      ranked: { featureSlug: 'feature-a', featureRank: 3, rankReason: 'rank 3 (feature-a)' },
+      plain: { featureSlug: null, featureRank: null, rankReason: 'unranked' },
+      prem: { featureSlug: 'feature-a', featureRank: 3, rankReason: 'premium' },
+      piece: { featureSlug: 'feature-a', featureRank: 3, rankReason: 'rank 3 (feature-a)' },
+      other: { featureSlug: 'feature-z', featureRank: null, rankReason: 'unranked (feature-z not ranked)' },
+    });
+    assert.ok(listAssignableTasks(queueDir, 'worker-1').every((r) => !('rankReason' in r) && !('featureSlug' in r) && !('featureRank' in r)));
+  } finally { cleanup(); }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'no-rank-map-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR; process.env.AGENT_MANAGER_INSTANCES_DIR = dir; require('./feature-rank.js')._resetCache();
+  try { assert.equal(listRankReasons(queueDir).ranked.rankReason, 'rank not synced'); assert.deepEqual(listRankReasons(path.join(dir, 'nowhere')), {}); }
+  finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; require('./feature-rank.js')._resetCache(); }
+});
+
+// --- cloud pass cap at claim time (token efficiency FF-2) ---
+const capAttempts = (n) => Array.from({ length: n }, (_, i) => ({ attemptNo: i + 1, tiers: [{ tier: 'local-agentic-write', blocked: true }], outcome: 'blocked' }));
+const capAudit = (dir) => { try { return fs.readFileSync(path.join(dir, 'cloud-pass-cap-audit.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+
+test('cloud pass cap: a cloud lane leaves a task that had three implement passes; the local lane still takes it; one audit line, not one per tick', () => {
+  const pendingDir = setupPending();
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-instances-'));
+  writeTask(pendingDir, 'a-thrice', { source: 'adhoc', humanQueued: true, premiumPriority: true, draftAttempts: capAttempts(3) });
+  writeTask(pendingDir, 'b-twice', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(2) });
+  writeTask(pendingDir, 'c-fresh', { source: 'adhoc', humanQueued: true });
+  const lanes = [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }];
+  const opts = { lanes, graceMs: 0, instancesDir };
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud2', opts), ['b-twice.json', 'c-fresh.json']);
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', opts), ['a-thrice.json', 'b-twice.json', 'c-fresh.json']);
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  const audit = capAudit(instancesDir);
+  assert.equal(audit.length, 1);
+  assert.deepEqual([audit[0].taskId, audit[0].lane, audit[0].passes, audit[0].cap], ['a-thrice', 'worker-cloud2', 3, 3]);
+  assert.ok(fs.existsSync(path.join(pendingDir, 'a-thrice.json')), 'the task is not moved or changed');
+});
+
+test('cloud pass cap: not applied when no local lane exists, when the task is pinned to the cloud lane, or when the setting is off', () => {
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-instances-'));
+  const onlyCloud = setupPending();
+  writeTask(onlyCloud, 'a-thrice', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(5) });
+  assert.deepEqual(pickClaimableTasks(onlyCloud, 'worker-cloud2', { lanes: [{ id: 'worker-cloud2', cloud: true }, { id: 'worker-cloud3', cloud: true }], graceMs: 0, instancesDir }), ['a-thrice.json'], 'nobody else could take it');
+  const pinnedDir = setupPending();
+  writeTask(pinnedDir, 'a-pinned', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(5), pinnedWorker: 'worker-cloud2' });
+  const lanes = [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }];
+  assert.deepEqual(pickClaimableTasks(pinnedDir, 'worker-cloud2', { lanes, graceMs: 0, instancesDir }), ['a-pinned.json'], 'an explicit pin wins');
+  const offDir = setupPending();
+  writeTask(offDir, 'a-thrice', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(5) });
+  const prev = process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES;
+  process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = 'off';
+  try { assert.deepEqual(pickClaimableTasks(offDir, 'worker-cloud2', { lanes, graceMs: 0, instancesDir }), ['a-thrice.json']); }
+  finally { if (prev === undefined) delete process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES; else process.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = prev; }
+  assert.deepEqual(capAudit(instancesDir), []);
+});
+
+// --- critical state: claimed before premium and before feature rank (owner 2026-12-01) ---
+test('critical: a critical task is offered first, ahead of premium; with nothing critical the order is unchanged', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-plain', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'c-critical', { source: 'adhoc', humanQueued: true });
+  const lanes = [{ id: 'worker-3090' }];
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const base = { lanes, graceMs: 0, instancesDir };
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: null }), ['a-premium.json', 'b-plain.json', 'c-critical.json']);
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: { type: 'task', id: 'c-critical' } }), ['c-critical.json', 'a-premium.json', 'b-plain.json']);
+  const audit = fs.readFileSync(path.join(instancesDir, 'critical-claim-audit.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(audit.length, 1);
+  assert.deepEqual([audit[0].taskId, audit[0].lane, audit[0].critical], ['c-critical', 'worker-3090', 'task c-critical']);
+});
+
+test('critical: a critical feature puts every task of that feature first, in their usual order among themselves; safety rules still apply', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-feature-old', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'c-feature-premium', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a', premiumPriority: true });
+  writeTask(pendingDir, 'd-other', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-b' });
+  writeTask(pendingDir, 'e-feature-capped', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a', draftAttempts: capAttempts(3) });
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const criticalState = { type: 'feature', id: 'feature-a' };
+  const local = pickClaimableTasks(pendingDir, 'worker-3090', { lanes: [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }], graceMs: 0, instancesDir, criticalState });
+  assert.deepEqual(local.slice(0, 3).sort(), ['b-feature-old.json', 'c-feature-premium.json', 'e-feature-capped.json']);
+  assert.equal(local[0], 'c-feature-premium.json', 'among the critical rows premium still goes first');
+  assert.deepEqual(local.slice(3), ['a-premium.json', 'd-other.json']);
+  const cloud = pickClaimableTasks(pendingDir, 'worker-cloud2', { lanes: [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }], graceMs: 0, instancesDir, criticalState });
+  assert.equal(cloud.includes('e-feature-capped.json'), false, 'critical does not override the cloud pass cap');
+});
+
+// --- review queue claimability (merge reviewers into workers, HUB1090-01): AGENT_MANAGER_LANE_DOES_REVIEW === 'true' lets queue/review/ items join the claim candidates ---
+const writeRank = require('./feature-rank.js').writeRankMap;
+
+function withReviewSwitch(value, fn) {
+  const prev = process.env.AGENT_MANAGER_LANE_DOES_REVIEW;
+  if (value === undefined) delete process.env.AGENT_MANAGER_LANE_DOES_REVIEW; else process.env.AGENT_MANAGER_LANE_DOES_REVIEW = value;
+  try { return fn(); } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_LANE_DOES_REVIEW; else process.env.AGENT_MANAGER_LANE_DOES_REVIEW = prev; }
+}
+
+function writeReviewTask(pendingDir, id, extra = {}) {
+  const reviewDir = path.join(pendingDir, '..', 'review');
+  fs.mkdirSync(reviewDir, { recursive: true });
+  fs.writeFileSync(path.join(reviewDir, `${id}.json`), JSON.stringify({ id, source: 'trouble_log', promptContext: {}, ...extra }, null, 2));
+}
+
+test('review queue claimability: switch off (unset, or any value but exactly "true") never returns a queue/review/ item', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'p1');
+  writeReviewTask(pendingDir, 'r1');
+  for (const v of [undefined, 'false', 'TRUE', '1', '']) {
+    assert.deepEqual(withReviewSwitch(v, () => pickClaimableTasks(pendingDir, 'worker-3090')), ['p1.json'], `value ${JSON.stringify(v)}`);
+  }
+  const only = setupPending();
+  writeReviewTask(only, 'r-only');
+  assert.deepEqual(withReviewSwitch(undefined, () => pickClaimableTasks(only, 'worker-3090')), [], 'with the switch off an empty pending/ returns nothing even though review/ has an item');
+});
+
+test('review queue claimability: switch on returns the review item, also when pending/ is empty, and pending wins a name clash', () => {
+  const pendingDir = setupPending();
+  writeReviewTask(pendingDir, 'r1');
+  assert.deepEqual(withReviewSwitch('true', () => pickClaimableTasks(pendingDir, 'worker-3090')), ['r1.json']);
+  writeTask(pendingDir, 'r1', { title: 'the pending copy' });
+  const got = withReviewSwitch('true', () => pickClaimableTasks(pendingDir, 'worker-3090'));
+  assert.deepEqual(got, ['r1.json'], 'one entry, not two');
+  const missing = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'next-claimable-task-test-')), 'queue', 'pending');
+  fs.mkdirSync(missing, { recursive: true });
+  assert.deepEqual(withReviewSwitch('true', () => pickClaimableTasks(missing, 'worker-3090')), [], 'a missing review directory lists as empty');
+});
+
+test('review queue claimability: a review item ranks against feature rank exactly as an identical pending item would', () => {
+  const pendingDir = setupPending();
+  // The claim path looks the rank map up in the shared instances folder (AGENT_MANAGER_INSTANCES_DIR), so point that at a temp folder for this test.
+  const prevInst = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'next-claimable-task-instances-'));
+  require('./feature-rank.js')._resetCache();
+  try {
+  writeRank({ 'feat-low': 1, 'feat-high': 2 }, new Date());
+  writeTask(pendingDir, 'p-rank2', { source: 'adhoc', featureSlug: 'feat-high' });
+  writeReviewTask(pendingDir, 'r-rank1', { source: 'adhoc', featureSlug: 'feat-low' });
+  assert.deepEqual(withReviewSwitch('true', () => pickClaimableTasks(pendingDir, 'worker-3090')), ['r-rank1.json', 'p-rank2.json'], 'review item with rank 1 goes before pending rank 2');
+  fs.rmSync(path.join(pendingDir, '..', 'review', 'r-rank1.json'));
+  writeReviewTask(pendingDir, 'r-rank2', { source: 'adhoc', featureSlug: 'feat-high' });
+  writeTask(pendingDir, 'p-rank1', { source: 'adhoc', featureSlug: 'feat-low' });
+  const got = withReviewSwitch('true', () => pickClaimableTasks(pendingDir, 'worker-3090'));
+  assert.equal(got.indexOf('p-rank1.json') < got.indexOf('r-rank2.json'), true, 'pending rank 1 goes before review rank 2');
+  } finally {
+    if (prevInst === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prevInst;
+    require('./feature-rank.js')._resetCache();
+  }
+});
+
+test('review queue claimability: a premium review item ranks above a non-premium pending item', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'p-old', { source: 'adhoc' });
+  writeReviewTask(pendingDir, 'r-premium', { source: 'trouble_log', premiumPriority: true });
+  const got = withReviewSwitch('true', () => pickClaimableTasks(pendingDir, 'worker-3090'));
+  assert.equal(got[0], 'r-premium.json');
+  assert.equal(got.includes('p-old.json'), true);
+});
+
+test('review queue claimability: with the switch off nothing lists, stats or reads queue/review/ at all', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'p1');
+  writeReviewTask(pendingDir, 'r1');
+  const reviewDir = path.join(pendingDir, '..', 'review');
+  const touched = [];
+  const real = { readdirSync: fs.readdirSync, statSync: fs.statSync, readFileSync: fs.readFileSync, existsSync: fs.existsSync };
+  for (const fn of Object.keys(real)) fs[fn] = function (p, ...rest) { if (String(p).startsWith(reviewDir)) touched.push(`${fn} ${p}`); return real[fn].call(this, p, ...rest); };
+  try {
+    assert.deepEqual(withReviewSwitch(undefined, () => pickClaimableTasks(pendingDir, 'worker-3090')), ['p1.json']);
+  } finally {
+    Object.assign(fs, real);
+  }
+  assert.deepEqual(touched, [], 'queue/review/ was not touched while the switch is off');
+});
+
+// Pin-only mode: LOCAL_WORKER_PIN_ONLY=1 restricts claims to the lane's waiting pin.
+test('LOCAL_WORKER_PIN_ONLY=1 with no waiting pin returns []', () => {
+  const pendingDir = setupPending();
+  const prevPin = process.env.LOCAL_WORKER_PIN_ONLY;
+  process.env.LOCAL_WORKER_PIN_ONLY = '1';
+  try {
+    // No pin exists for this lane, so nothing should be returned.
+    const got = pickClaimableTasks(pendingDir, 'worker-3090');
+    assert.deepEqual(got, [], 'no pin -> empty list');
+  } finally {
+    if (prevPin === undefined) delete process.env.LOCAL_WORKER_PIN_ONLY;
+    else process.env.LOCAL_WORKER_PIN_ONLY = prevPin;
+  }
+});
+
+test('LOCAL_WORKER_PIN_ONLY=1 with a waiting pin returns only that task', () => {
+  const pendingDir = setupPending();
+  const pinnedId = 'pinned-task-xyz';
+  // Write a pinned task to pending.
+  writeTask(pendingDir, pinnedId, { pinnedWorker: 'worker-3090' });
+  // Write an unpinned task that would normally be claimable.
+  writeTask(pendingDir, 'unpinned-task', { source: 'trouble_log' });
+  const prevPin = process.env.LOCAL_WORKER_PIN_ONLY;
+  process.env.LOCAL_WORKER_PIN_ONLY = '1';
+  // Create a fake pinned-lanes record for this lane.
+  const pinnedLanesDir = path.join(os.tmpdir(), 'next-claimable-task-pinned-lanes-');
+  fs.mkdirSync(pinnedLanesDir, { recursive: true });
+  const prevPinnedLanes = process.env.AGENT_MANAGER_PINNED_LANES_DIR;
+  process.env.AGENT_MANAGER_PINNED_LANES_DIR = pinnedLanesDir;
+  try {
+    const pin = {
+      taskId: pinnedId,
+      laneId: 'worker-3090',
+      unit: 'test-unit',
+      queueDir: path.join(pendingDir, '..'),
+      pipelineDir: path.join(pendingDir, '..'),
+      gatewayStartedByPin: false,
+      pinnedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(path.join(pinnedLanesDir, 'worker-3090.json'), JSON.stringify(pin));
+    const got = pickClaimableTasks(pendingDir, 'worker-3090');
+    assert.deepEqual(got, [`${pinnedId}.json`], 'only the pinned task is returned');
+  } finally {
+    if (prevPin === undefined) delete process.env.LOCAL_WORKER_PIN_ONLY;
+    else process.env.LOCAL_WORKER_PIN_ONLY = prevPin;
+    if (prevPinnedLanes === undefined) delete process.env.AGENT_MANAGER_PINNED_LANES_DIR;
+    else process.env.AGENT_MANAGER_PINNED_LANES_DIR = prevPinnedLanes;
+    fs.rmSync(pinnedLanesDir, { recursive: true, force: true });
+  }
 });

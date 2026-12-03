@@ -48,7 +48,7 @@ function sandbox() {
     try { hb = JSON.parse(fs.readFileSync(path.join(A, 'instances', `${id}.json`), 'utf8')); } catch (e) { /* none written */ }
     return { off: OFF_LINE.test(r.stderr + r.stdout), status: hb.status, pass: hb.currentPass, stderr: r.stderr };
   };
-  return { root, env, setDial, tick, dialPath };
+  return { root, env, setDial, tick, dialPath, A };
 }
 
 test('no dial file: every cloud worker ticks normally and is never turned off', () => {
@@ -131,4 +131,18 @@ test('cloud_dial_off spawns no node for a non-cloud worker, nor for a cloud work
   r = run('for id in worker-3090 worker-p40 worker-cloudy worker-x; do cloud_dial_off $id && echo off || echo on; done');
   assert.deepEqual(r.stdout.trim().split('\n'), ['on', 'on', 'on', 'on']);
   assert.equal(asks(), 0, 'non-cloud workers: no spawn even with a dial file');
+});
+
+// 2026-12-02 (carried by hand): a cloud worker the dial turns off releases its own drafting leftovers to pending/.
+test('count 0: a dial-off cloud worker releases its drafting leftovers to pending/ with a history line', () => {
+  const s = sandbox();
+  s.setDial(0);
+  const own = path.join(s.A, 'queue', 'drafting', 'worker-cloud3');
+  fs.mkdirSync(own, { recursive: true });
+  fs.writeFileSync(path.join(own, 'stuck.json'), JSON.stringify({ id: 'stuck', domain: 'default', source: 'trouble_log', title: 's' }));
+  const t = s.tick('worker-cloud3');
+  assert.equal(t.off, true);
+  const released = JSON.parse(fs.readFileSync(path.join(s.A, 'queue', 'pending', 'stuck.json'), 'utf8'));
+  assert.equal(fs.existsSync(path.join(own, 'stuck.json')), false);
+  assert.match(released.history[released.history.length - 1].detail, /^released: lane turned off by the cloud-agent dial with this item left in its drafting folder/);
 });

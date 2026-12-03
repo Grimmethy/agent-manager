@@ -42,6 +42,7 @@ from werkzeug.exceptions import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import event_stream  # noqa: E402
 import branch_git_memo  # noqa: E402
+import branch_conflict_carry  # noqa: E402
 import hub_index  # noqa: E402
 import graph_build  # noqa: E402
 from app_proactive_sweep import proactive_sweep_argv, proactive_sweep_lock_path  # noqa: E402
@@ -2128,6 +2129,17 @@ def _find_task_log_anywhere(repo_root, task_id):
     return read_json_safe(Path(repo_root) / "task-logs" / f"{task_id}.json")
 
 
+# Hub record schema / loader / writer (HUB0931 subtask 1/3). Extracted to hub_record.py
+# so the schema and its I/O have no external dependencies -- the dashboard's other
+# imports (Flask, networkx, etc.) are unavailable in test sandboxes.
+from hub_record import (  # noqa: E402
+    _HUB_RECORD_SCHEMA_FIELDS,
+    _HubRecordSchema,
+    load_hub_record,
+    write_hub_record,
+)
+
+
 def _hub_label_index(qdir):
     """{hub id or any of its formerIds: hub record} for every live coordinating hub that has a HUB#### label."""
     index = {}
@@ -2264,15 +2276,15 @@ def _find_task_record_anywhere(qdir, task_id):
     return None, None
 
 
-def _hub_for_branch(qdir, branch, commit_task_ids):
-    """The coordinator hub that owns this branch, if any -- matched by its own `branch`
-    field (stacked file-decompose hub) or by containing one of the branch's commit tasks
-    in its subTasks. Returns a _summarize_hub dict or None."""
+def _hub_and_piece_for_branch(qdir, branch, commit_task_ids):
+    """(summary, piece_id) for the coordinator hub that owns this branch, or (None, None).
+    Matched by the hub's own `branch`, by one of its `pieceBranches` (piece_id is then that
+    piece's id), or by one of the branch's commit tasks among its subTasks."""
     if not qdir:
-        return None
+        return None, None
     if hub_index.enabled():
-        hit = hub_index.lookup(qdir, branch, list(commit_task_ids or []), read_json_safe)
-        return _summarize_hub(hit[0], hit[1]) if hit else None
+        hit = hub_index.lookup_with_piece(qdir, branch, list(commit_task_ids or []), read_json_safe)
+        return (_summarize_hub(hit[0], hit[1]), hit[2]) if hit else (None, None)
     task_set = set(commit_task_ids or [])
     seen = []
     coord = qdir / "coordinating"
@@ -2288,12 +2300,26 @@ def _hub_for_branch(qdir, branch, commit_task_ids):
         d = read_json_safe(path)
         if not d:
             continue
-        if d.get("branch") == branch:
-            return _summarize_hub(d, hstate)
+        piece_id = None
+        pb = d.get("pieceBranches")
+        if isinstance(pb, dict):
+            for pid, br in pb.items():
+                if br == branch:
+                    piece_id = pid
+                    break
+        if d.get("branch") == branch or piece_id is not None:
+            return _summarize_hub(d, hstate), piece_id
         sub_ids = {st.get("id") for st in (d.get("subTasks") or []) if isinstance(st, dict)}
         if task_set & sub_ids:
-            return _summarize_hub(d, hstate)
-    return None
+            return _summarize_hub(d, hstate), None
+    return None, None
+
+
+def _hub_for_branch(qdir, branch, commit_task_ids):
+    """The coordinator hub that owns this branch, if any -- matched by its own `branch`
+    field (stacked file-decompose hub), a piece branch, or by containing one of the
+    branch's commit tasks in its subTasks. Returns a _summarize_hub dict or None."""
+    return _hub_and_piece_for_branch(qdir, branch, commit_task_ids)[0]
 
 
 class _DefaultHubDataProvider:
@@ -2425,6 +2451,17 @@ def _branch_content_state(repo_root, main_branch, full_ref):
 
 
 def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
+    """One build of a project's list at a time (branch_build_gate): a request that arrives while one runs waits and shares its result instead of starting a second
+    pass of one git checkout per branch. force_fetch=True is the caller that just changed something (a verdict, a merge, a discard, an action on another project): it
+    only takes a build that started after it arrived. The work itself is _build_unmerged_branch_list."""
+    import branch_build_gate
+    return branch_build_gate.run(
+        str(repo_root) if repo_root else "",
+        lambda: _build_unmerged_branch_list(force_fetch=force_fetch, repo_root=repo_root, pipeline_dir=pipeline_dir, fetch_timeout=fetch_timeout),
+        must_start_after_arrival=bool(force_fetch))
+
+
+def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """The ACTIVE project's list by default. repo_root/pipeline_dir name another registered project (branch_projects.py): it always fetches (the caller owns that
     project's timer) and leaves the active project's held-hub cache and fetch timer alone."""
     other = repo_root is not None
@@ -2489,7 +2526,10 @@ def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_
         except (RuntimeError, ValueError):
             behind = None
 
-        conflict = memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True)
+        # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
+        conflict = branch_conflict_carry.conflict_answer(
+            repo_root, branch, base_sha, head_sha, run_git=_run_git,
+            check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
 
         try:
             label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
@@ -3464,6 +3504,9 @@ from routes.task_amend import task_amend_bp  # noqa: E402
 from routes.shared_misc import shared_misc_bp  # noqa: E402
 from routes.cloud_meter import cloud_meter_bp  # noqa: E402
 from routes.cloud_dial import cloud_dial_bp  # noqa: E402
+from routes.feature_rank import feature_rank_bp  # noqa: E402
+from routes.critical_state import critical_state_bp  # noqa: E402
+from routes.token_efficiency import token_efficiency_bp  # noqa: E402
 from routes.stalled_worker import stalled_worker_bp  # noqa: E402
 from routes.verifier_worker import verifier_worker_bp  # noqa: E402
 from routes.needswork_worker import needswork_worker_bp  # noqa: E402
@@ -3503,6 +3546,9 @@ app.register_blueprint(plugins_bp)
 app.register_blueprint(new_task_bp)
 app.register_blueprint(cloud_meter_bp)
 app.register_blueprint(cloud_dial_bp)
+app.register_blueprint(feature_rank_bp)
+app.register_blueprint(critical_state_bp)
+app.register_blueprint(token_efficiency_bp)
 app.register_blueprint(stalled_worker_bp)
 app.register_blueprint(verifier_worker_bp)
 app.register_blueprint(needswork_worker_bp)
@@ -3537,6 +3583,10 @@ if __name__ == "__main__":
     if _filled:
         print(f"[dashboard] backfilled {len(_filled)} env var(s) from agent-manager.env "
               f"(not started via launch.sh): {', '.join(sorted(_filled))}", file=sys.stderr)
+
+    # The carried conflict answers survive a reload of this process (branch_conflict_carry.Store): without them every reload re-checks every unmerged branch.
+    _carry_file = Path(os.environ.get("HOME") or "~").expanduser() / ".local/state/agent-manager/branch-conflict-carry.json"
+    print(f"[dashboard] conflict answers loaded from {_carry_file}: {branch_conflict_carry.Store.enable(_carry_file)}", file=sys.stderr)
 
     port = int(os.environ.get("AGENT_MANAGER_DASHBOARD_PORT", "7420"))
     # Default stays loopback-only; AGENT_MANAGER_DASHBOARD_HOST=0.0.0.0 (or a specific LAN

@@ -83,7 +83,7 @@
 //      reason:'invalid-premise' when its blockedReason matched /^invalid premise:/i --
 //      candidate-premise-check.js's own deterministic/model-vetted gate output, already
 //      confirmed before the task ever reached blocked/. This used to hit the
-//      `nc.reason !== 'design-decision'` gate below and be skipped entirely ("not ours"),
+//      design-decision-reason gate below and be skipped entirely ("not ours"),
 //      so it sat in needs-clarification/ forever with no triage at all -- confirmed live
 //      2026-09-11: 9 pipeline_forensics_fix / arch_import_review tasks, all untouched
 //      since creation. Unlike bucket B (which infers "premise looks invalid" from a
@@ -101,7 +101,7 @@
 //      candidate: refreshCandidateFetchedFiles() re-derives the SAME deterministic anchor
 //      search against the SAME unchanged file on every retry, so a blind requeue can only
 //      ever reproduce the identical failure -- genuinely harness-side, not stochastic.
-//      Also hit the `nc.reason !== 'design-decision'` gate and sat untouched forever (11
+//      Also hit the design-decision-reason gate and sat untouched forever (11
 //      tasks, confirmed live 2026-09-11). Treated like bucket C's retry-exhausted shape:
 //      file ghost debt (no automated recovery exists), stamp it reviewed, leave it
 //      visible for a human to fix the grounding source or archive -- instead of the old
@@ -145,7 +145,7 @@
 //      fix 1 landed): also moved to run BEFORE the `nc.reason` allowlist -- 2 more real
 //      targets carry reason:'infra-error' (a later, unrelated attempt's failure mode
 //      masking an earlier attempt's still-valid decomposition), which that allowlist
-//      excludes since it only lets 'design-decision'/'invalid-premise'/'unreliable-
+//      excludes since it only lets design-decision reasons/'invalid-premise'/'unreliable-
 //      grounding' through. See its own inline comment for both incidents.
 //
 //   L. FABRICATED-FILE-PATH NEAR-MISS AUTO-REPAIR (2026-09-16) -- candidate-path-
@@ -189,6 +189,7 @@ const { REASON_CATEGORIES } = require('./blocked-task-classifiers.js');
 const { fileGhostDebt } = require('./ghost-debt.js');
 const { surfaceDecomposeDesignQuestion } = require('./decompose-question-surface.js');
 const { detectTruncatedImplementResponse, TRUNCATION_GATE_VERSION } = require('./validate-implement-truncation.js');
+const { isDesignDecisionReason } = require('./nc-reasons');
 
 // Read env inside the sweep, not at module load -- keeps tests able to toggle it and
 // matches auto-confirm-review.js's discipline.
@@ -304,7 +305,7 @@ const COMPLETABLE_NOT_DESIGN_RE = /no further code changes? or decisions? (?:are
 // exhausted candidate-fulfillment/review-verdict/adhoc task with classifyBlockedTask's
 // own precise, retryable category (fabricated-ungrounded-claim, refusal-no-changes-needed,
 // empty-degenerate-draft, truncated-draft, inconclusive-review, json-parse-failure,
-// harness-search-zero-results) instead of a blanket 'design-decision' -- these are the
+// harness-search-zero-results) instead of a blanket design-decision reason -- these are the
 // SAME exhausted tasks the buckets below were always meant to triage (a resolution-signal
 // check, a majority vote, a stale-citation flag -- none of it keys on the literal reason
 // string past this gate; only buckets H/invalid-premise and I/unreliable-grounding branch
@@ -506,8 +507,8 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
     // including the decompose-loop/oversized-file deferral) -- SECOND positioning fix,
     // same day as the first: root-caused live 2026-09-16 running the sweep for real
     // after the first fix landed -- 2 of the remaining un-recovered targets carry
-    // needsClarification.reason === 'infra-error', not 'design-decision', so the
-    // allowlist below (`if (reason !== 'design-decision' && ...) continue`) excluded
+    // needsClarification.reason === 'infra-error', not a design-decision reason, so the
+    // allowlist below (`if (!isDesignDecisionReason(reason) && ...) continue`) excluded
     // them before Bucket K ever got a look, identical in shape to the oversized-file
     // dead zone the first fix closed. Real incident: a task's SECOND draft attempt
     // produced a genuine decompose (real subTaskProposals) that review correctly
@@ -603,7 +604,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
     }
 
     // --- Bucket O: valid short change sets blocked by the deterministic non-implementation gate -> file to review ---
-    // Checked BEFORE the nc.reason allowlist, like K and N: these tasks escalate as 'design-decision' (deadcode_fix) but the
+    // Checked BEFORE the nc.reason allowlist, like K and N: these tasks escalate as a design-decision reason (deadcode_fix) but the
     // signal here is the persisted reviewProvider stamp plus the response itself. review-task.js rejected any fence-free
     // response under 80 characters as "a bare tool-call request or meta-commentary", which blocked the model's CORRECT
     // `{"mode": "delete", "file": "<path>"}` (71-79 characters) three times with no model vote (9 TaxHarvest deadcode_fix
@@ -848,7 +849,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
 
     const nc = task.needsClarification || {};
     const reason = nc.reason;
-    if (reason !== 'design-decision' && reason !== 'invalid-premise' && reason !== 'unreliable-grounding' && !RETRYABLE_CLASSIFIER_CATEGORIES.has(reason)) {
+    if (!isDesignDecisionReason(reason) && reason !== 'invalid-premise' && reason !== 'unreliable-grounding' && !RETRYABLE_CLASSIFIER_CATEGORIES.has(reason)) {
       continue;                                                          // not ours
     }
 
