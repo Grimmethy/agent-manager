@@ -441,6 +441,15 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
           status: 'needs-clarification',
         };
       }
+      // 2026-12-03 (this task): an adhoc draft that named files to change but produced
+      // nothing is a failed draft, not a legitimate noop. Block it for human review.
+      if (artifact.reason === 'empty draft: no diff for a task that names files to change') {
+        return {
+          succeeded: false,
+          reason: artifact.reason,
+          status: 'blocked',
+        };
+      }
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
       return { succeeded: true, doneMarker: artifact.reason };

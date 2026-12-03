@@ -111,7 +111,7 @@ test('applyAdhocDiff does NOT set emptyDiff for adhocResolution === no-changes-n
   const result = applyAdhocDiff({ task, repoRoot: repoDir });
 
   assert.equal(result.skipped, true);
-  assert.equal(result.emptyDiff, undefined, 'emptyDiff must be absent for an explicit no-changes-needed model call');
+  assert.equal(result.emptyDiff, false, 'no-changes-needed is a legitimate noop, emptyDiff is false');
 });
 
 test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
@@ -912,4 +912,69 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   assert.ok(run({}).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: '   ' }).every((q) => !('featureSlug' in q)));
   assert.ok(run({ featureSlug: 7 }).every((q) => !('featureSlug' in q)));
+});
+
+// 2026-12-03 (this task): empty-diff classification -- a draft that produced no diff
+// must be blocked when the task itself names files to change, but kept as noop when the
+// task text signals no code is expected.
+test('applyAdhocDiff: empty diff + task names files to change → skipped with classified reason', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-code-expect',
+    rawDiff: '',
+    rawText: 'Add a health-check endpoint to python/dashboard/app.py',
+    implementResponse: '',
+    adhocResolution: 'implemented',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
+  assert.equal(result.emptyDiff, true);
+});
+
+test('applyAdhocDiff: empty diff + task says no code expected → skipped as noop (legacy path)', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-no-code',
+    rawDiff: '',
+    rawText: 'Summarize the changes in the last commit',
+    implementResponse: 'The last commit added X.',
+    adhocResolution: 'no-changes-needed',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /no code change needed/);
+  assert.equal(result.emptyDiff, false, 'no-changes-needed is a legitimate noop, not an empty-diff flag');
+});
+
+test('applyAdhocDiff: empty diff + task mentions file in Files: line → classified as expects code', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-files-line',
+    rawDiff: '',
+    rawText: 'Fix the bug\nFiles: src/apply-task.js',
+    implementResponse: '',
+    adhocResolution: 'implemented',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  assert.match(result.reason, /empty draft: no diff for a task that names files to change/);
+  assert.equal(result.emptyDiff, true);
+});
+
+test('applyAdhocDiff: empty diff + task says "write a doc" without naming files → legacy emptyDiff path (ambiguous intent)', () => {
+  const repoDir = makeRepo();
+  const task = {
+    id: 'apply-test-empty-write-doc',
+    rawDiff: '',
+    rawText: 'Write a doc explaining the new feature',
+    implementResponse: '',
+    adhocResolution: 'implemented',
+  };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  assert.equal(result.skipped, true);
+  // Ambiguous intent (no files named, no explicit no-changes-needed claim)
+  // falls through to the legacy empty-diff path for human review.
+  assert.match(result.reason, /adhoc agentic draft produced no diff/);
+  assert.equal(result.emptyDiff, true);
 });

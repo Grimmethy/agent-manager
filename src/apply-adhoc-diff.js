@@ -38,6 +38,37 @@ function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
 }
 
+// 2026-12-03 (this task): detects whether a task's own text signals that code changes
+// are expected. Used when the agentic draft produced no diff, to distinguish "the model
+// correctly decided nothing needed to change" (noop) from "the model was supposed to
+// edit files but produced nothing" (empty draft, should be blocked).
+//
+// Heuristic: look for file paths (with known code extensions) in the task text, OR
+// imperative verbs like "add", "create", "edit", "fix", "implement" followed by file
+// references. A task that says "write a doc" or "summarize X" without naming files is
+// NOT expected to produce code.
+const CODE_TASK_RE = /\b(?:add|create|edit|fix|implement|write|change|modify|update|replace|remove|delete|introduce|insert|extract|rename)\b[^.]{0,80}?\b([\w./-]+\.(?:js|ts|py|ps1|sh|rs|go|java|c|cpp|h|hpp|css|json|yaml|yml|toml))\b/i;
+const FILES_LINE_RE = /^\s*(?:files?|targets?|scope)\s*[:=]\s*(.+)/im;
+
+function taskExpectsCodeChanges(task) {
+  if (!task) return false;
+  const rawText = (task.rawText || task.title || task.implementResponse || '').toString();
+  if (!rawText.trim()) return false;
+  
+  // Check for explicit "Files:" or similar line naming code files
+  const filesMatch = FILES_LINE_RE.exec(rawText);
+  if (filesMatch) {
+    const fileList = filesMatch[1].split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+    const codeFileRe = /\.(?:js|ts|py|ps1|sh|rs|go|java|c|cpp|h|hpp|css|json|yaml|yml|toml)$/i;
+    if (fileList.some((f) => codeFileRe.test(f))) return true;
+  }
+  
+  // Check for imperative code-change verbs followed by file paths
+  if (CODE_TASK_RE.test(rawText)) return true;
+  
+  return false;
+}
+
 // 2026-09-11 (brain-dump #886): a deterministic backstop for a missed `after` link. The
 // decompose prompt already tells the model to set "after": N "when the piece genuinely
 // cannot start until that earlier one is merged -- e.g. it edits a file the earlier one
@@ -476,15 +507,28 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
 
   const rawDiff = (task && task.rawDiff) || '';
   if (!rawDiff.trim()) {
-    const reason = task && task.adhocResolution === 'no-changes-needed'
-      ? `no code change needed: ${(task.implementResponse || '').slice(0, 300)}`
-      : 'adhoc agentic draft produced no diff';
+    // Check if the task itself expects code changes (names files to create/edit).
+    // If so, an empty diff is a failed draft, not a legitimate noop.
+    const taskExpectsCode = taskExpectsCodeChanges(task);
+    
+    let reason;
+    if (taskExpectsCode) {
+      reason = 'empty draft: no diff for a task that names files to change';
+    } else if (task && task.adhocResolution === 'no-changes-needed') {
+      reason = `no code change needed: ${(task.implementResponse || '').slice(0, 300)}`;
+    } else {
+      reason = 'adhoc agentic draft produced no diff';
+    }
+    
     // HUB0306 1/2: flag the caller (applyTask) so a stacked hub child with no diff
     // can be blocked from succeeding instead of silently marked done. NOT set for
     // `no-changes-needed` (that is an explicit model call, not a no-diff artifact) and
     // NOT set for decompose parents (handled earlier, returns a coordinator plan).
-    const artifact = { skipped: true, reason };
-    if (task && task.adhocResolution !== 'no-changes-needed') {
+    // 2026-12-03 (this task): set emptyDiff when the task expects code (new path)
+    // OR when the model did not claim no-changes-needed (legacy path) -- the legacy
+    // path keeps existing behavior for tasks with no rawText or ambiguous intent.
+    const artifact = { skipped: true, reason, emptyDiff: false };
+    if (taskExpectsCode || (task && task.adhocResolution !== 'no-changes-needed')) {
       artifact.emptyDiff = true;
     }
     return artifact;
