@@ -534,6 +534,20 @@ test('runBashTool still runs read-only git investigation commands normally', () 
   });
 });
 
+test('grep_codebase without root finds worktree-only symbols', () => {
+  withFixtureRepo((mod, repoDir) => {
+    // The worktree is the primary root; repoDir (the fixture from withFixtureRepo) is a different configured repoRoot.
+    const worktree = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hub1147-worktree-')));
+    scratchDirs.add(worktree);
+    fs.mkdirSync(path.join(worktree, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'src', 'worktree-only.js'), 'const HUB1147_WORKTREE_ONLY_SYMBOL = 1;\n');
+    const handlers = mod.buildToolHandlers([worktree], repoDir);
+    const hits = handlers.grep_codebase({ query: 'HUB1147_WORKTREE_ONLY_SYMBOL', dir: '.' });
+    assert.ok(Array.isArray(hits), `expected hits array, got ${JSON.stringify(hits)}`);
+    assert.ok(hits.some((h) => h.file === 'src/worktree-only.js'), `expected a worktree hit, got ${JSON.stringify(hits)}`);
+  });
+});
+
 // --- queue_reviewed_task tool (2026-09-06) --------------------------------------------
 
 test('buildWriteToolHandlers.queue_reviewed_task writes a real adhoc task and returns its id', () => {
