@@ -784,28 +784,23 @@ function adhocNoChangesClaimProblem(task, summary) {
   const tokens = extractRequestObjectTokens(rawText).filter((tok) => !tokenMentioned(tok, text));
   if (tokens.length === 0) return null;
 
-  let fetchForQueries;
+  // Use tokenExistsInTaskContext helper which handles stacked vs non-stacked logic
+  let tokenExistsInTaskContext;
   try {
-    ({ fetchForQueries } = require('./arch-import-fetch.js'));
+    ({ tokenExistsInTaskContext } = require('./task-tree-grep.js'));
   } catch {
     return null; // can't verify -- don't block on this check
   }
-  const variantToTok = new Map();
-  const queries = [];
+  const ungrounded = [];
   for (const tok of tokens) {
-    for (const v of new Set([tok, tok.toLowerCase(), tok.toUpperCase()])) {
-      if (!variantToTok.has(v)) { variantToTok.set(v, tok); queries.push(v); }
+    try {
+      const exists = tokenExistsInTaskContext(tok, task);
+      if (!exists) ungrounded.push(tok);
+    } catch {
+      // grep failed -- don't block on this check
+      ungrounded.push(tok);
     }
   }
-  let hits = [];
-  try {
-    hits = fetchForQueries(queries).hits || [];
-  } catch {
-    return null; // grep failed -- don't block on this check
-  }
-  const hasHit = new Set();
-  for (const h of hits) { const tok = variantToTok.get(h.query); if (tok) hasHit.add(tok); }
-  const ungrounded = tokens.filter((tok) => !hasHit.has(tok));
   if (ungrounded.length === 0) return null;
 
   const list = ungrounded.map((t) => `"${t}"`).join(', ');

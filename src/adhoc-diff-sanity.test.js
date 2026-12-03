@@ -1178,3 +1178,148 @@ test('gate-override: a docs-only override does not suppress a forbidden-path fin
   const p = adhocDiffSubstanceProblem(t, editDiff('src/protected.js'));
   assert.equal(p.code, 'forbidden-path');
 });
+
+// --- Check B: tokenExistsInTaskContext helper tests ---
+
+// Helper to create a fixture repo with a token on master
+function createFixtureRepo(token, repoName) {
+  const fs = require('fs');
+  const path = require('path');
+  const os = require('os');
+  const { execFileSync } = require('child_process');
+
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), `${repoName}-`));
+  
+  // Initialize git repo
+  execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+  
+  // Create a file with the token
+  fs.writeFileSync(path.join(repoDir, 'test.js'), `// ${token}\nconst x = 1;\n`);
+  
+  // Commit to master
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'ignore' });
+  
+  return repoDir;
+}
+
+// Helper to create a fixture repo with a stacked branch
+function createStackedFixtureRepo(token, repoName) {
+  const fs = require('fs');
+  const path = require('path');
+  const os = require('os');
+  const { execFileSync } = require('child_process');
+
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), `${repoName}-`));
+  
+  // Initialize git repo
+  execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+  
+  // Create a file with the token on master
+  fs.writeFileSync(path.join(repoDir, 'master-file.js'), `// token on master\nconst y = 2;\n`);
+  
+  // Commit to master
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'ignore' });
+  
+  // Create hub branch with the token
+  execFileSync('git', ['checkout', '-b', 'hub-branch'], { cwd: repoDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repoDir, 'hub-file.js'), `// ${token}\nconst z = 3;\n`);
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'Add hub branch content'], { cwd: repoDir, stdio: 'ignore' });
+  
+  // Switch back to master (so the token is NOT on master)
+  execFileSync('git', ['checkout', 'master'], { cwd: repoDir, stdio: 'ignore' });
+  
+  return repoDir;
+}
+
+test('Check B: non-stacked task - token exists on master is NOT flagged', () => {
+  const token = 'uniqueFunctionNameXYZ';
+  const repoDir = createFixtureRepo(token, 'check-b-nonstacked');
+  
+  const t = {
+    ...adhoc(`Implement uniqueFunctionNameXYZ in the codebase.`),
+    repoRoot: repoDir,
+    stacked: null,
+  };
+  
+  const summary = `Already covered:\n- uniqueFunctionNameXYZ -- src/uniqueFunctionNameXYZ.js:get_unique_function`;
+  const p = adhocNoChangesClaimProblem(t, summary);
+  
+  // Should NOT flag because the token exists on master
+  assert.equal(p, null, `Expected no problem, got: ${JSON.stringify(p)}`);
+  
+  // Cleanup
+  const fs = require('fs');
+  fs.rmSync(repoDir, { recursive: true, force: true });
+});
+
+test('Check B: non-stacked task - token does NOT exist on master IS flagged', () => {
+  const token = 'totallyUniqueNonExistentToken123';
+  const repoDir = createFixtureRepo('someOtherToken', 'check-b-nonstacked-missing');
+  
+  const t = {
+    ...adhoc(`Implement ${token} in the codebase.`),
+    repoRoot: repoDir,
+    stacked: null,
+  };
+  
+  const summary = `Already covered:\n- ${token} -- src/${token}.js:get_${token}`;
+  const p = adhocNoChangesClaimProblem(t, summary);
+  
+  // Should flag because the token doesn't exist on master
+  assert.notEqual(p, null, 'Expected a problem to be returned');
+  assert.equal(p.code, 'ungrounded-named-object');
+  
+  // Cleanup
+  const fs = require('fs');
+  fs.rmSync(repoDir, { recursive: true, force: true });
+});
+
+test('Check B: stacked task - token exists only on hub branch is NOT flagged', () => {
+  const token = 'stackedHubBranchToken';
+  const repoDir = createStackedFixtureRepo(token, 'check-b-stacked');
+  
+  const t = {
+    ...adhoc(`Implement ${token} in the codebase.`),
+    repoRoot: repoDir,
+    stacked: { branch: 'hub-branch' },
+  };
+  
+  const summary = `Already covered:\n- ${token} -- src/${token}.js:get_${token}`;
+  const p = adhocNoChangesClaimProblem(t, summary);
+  
+  // Should NOT flag because the token exists on the hub branch
+  assert.equal(p, null, `Expected no problem, got: ${JSON.stringify(p)}`);
+  
+  // Cleanup
+  const fs = require('fs');
+  fs.rmSync(repoDir, { recursive: true, force: true });
+});
+
+test('Check B: stacked task - token does NOT exist on hub branch or master IS flagged', () => {
+  const token = 'totallyUniqueNonExistentStackedToken';
+  const repoDir = createStackedFixtureRepo('someOtherToken', 'check-b-stacked-missing');
+  
+  const t = {
+    ...adhoc(`Implement ${token} in the codebase.`),
+    repoRoot: repoDir,
+    stacked: { branch: 'hub-branch' },
+  };
+  
+  const summary = `Already covered:\n- ${token} -- src/${token}.js:get_${token}`;
+  const p = adhocNoChangesClaimProblem(t, summary);
+  
+  // Should flag because the token doesn't exist on either hub branch or master
+  assert.notEqual(p, null, 'Expected a problem to be returned');
+  assert.equal(p.code, 'ungrounded-named-object');
+  
+  // Cleanup
+  const fs = require('fs');
+  fs.rmSync(repoDir, { recursive: true, force: true });
+});
