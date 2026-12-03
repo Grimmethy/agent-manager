@@ -155,4 +155,4 @@ async function decideSync(deps = {}) {
   }
 }
 
-module.exports = { decideSync, pickEntry, STATE_FILE, LOG_FILE, NETWORK_COOLDOWN_MS };
+module.exports = { decideSync, pickEntry, readState, writeState, auditLine, STATE_FILE, LOG_FILE, NETWORK_COOLDOWN_MS };
