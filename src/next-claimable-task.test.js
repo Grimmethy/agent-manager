@@ -1756,3 +1756,54 @@ test('review queue claimability: with the switch off nothing lists, stats or rea
   }
   assert.deepEqual(touched, [], 'queue/review/ was not touched while the switch is off');
 });
+
+// Pin-only mode: LOCAL_WORKER_PIN_ONLY=1 restricts claims to the lane's waiting pin.
+test('LOCAL_WORKER_PIN_ONLY=1 with no waiting pin returns []', () => {
+  const pendingDir = setupPending();
+  const prevPin = process.env.LOCAL_WORKER_PIN_ONLY;
+  process.env.LOCAL_WORKER_PIN_ONLY = '1';
+  try {
+    // No pin exists for this lane, so nothing should be returned.
+    const got = pickClaimableTasks(pendingDir, 'worker-3090');
+    assert.deepEqual(got, [], 'no pin -> empty list');
+  } finally {
+    if (prevPin === undefined) delete process.env.LOCAL_WORKER_PIN_ONLY;
+    else process.env.LOCAL_WORKER_PIN_ONLY = prevPin;
+  }
+});
+
+test('LOCAL_WORKER_PIN_ONLY=1 with a waiting pin returns only that task', () => {
+  const pendingDir = setupPending();
+  const pinnedId = 'pinned-task-xyz';
+  // Write a pinned task to pending.
+  writeTask(pendingDir, pinnedId, { pinnedWorker: 'worker-3090' });
+  // Write an unpinned task that would normally be claimable.
+  writeTask(pendingDir, 'unpinned-task', { source: 'trouble_log' });
+  const prevPin = process.env.LOCAL_WORKER_PIN_ONLY;
+  process.env.LOCAL_WORKER_PIN_ONLY = '1';
+  // Create a fake pinned-lanes record for this lane.
+  const pinnedLanesDir = path.join(os.tmpdir(), 'next-claimable-task-pinned-lanes-');
+  fs.mkdirSync(pinnedLanesDir, { recursive: true });
+  const prevPinnedLanes = process.env.AGENT_MANAGER_PINNED_LANES_DIR;
+  process.env.AGENT_MANAGER_PINNED_LANES_DIR = pinnedLanesDir;
+  try {
+    const pin = {
+      taskId: pinnedId,
+      laneId: 'worker-3090',
+      unit: 'test-unit',
+      queueDir: path.join(pendingDir, '..'),
+      pipelineDir: path.join(pendingDir, '..'),
+      gatewayStartedByPin: false,
+      pinnedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(path.join(pinnedLanesDir, 'worker-3090.json'), JSON.stringify(pin));
+    const got = pickClaimableTasks(pendingDir, 'worker-3090');
+    assert.deepEqual(got, [`${pinnedId}.json`], 'only the pinned task is returned');
+  } finally {
+    if (prevPin === undefined) delete process.env.LOCAL_WORKER_PIN_ONLY;
+    else process.env.LOCAL_WORKER_PIN_ONLY = prevPin;
+    if (prevPinnedLanes === undefined) delete process.env.AGENT_MANAGER_PINNED_LANES_DIR;
+    else process.env.AGENT_MANAGER_PINNED_LANES_DIR = prevPinnedLanes;
+    fs.rmSync(pinnedLanesDir, { recursive: true, force: true });
+  }
+});

@@ -77,7 +77,6 @@ const { buildGateFalsePositiveDraft } = require('./lib/gate-verdict.js');
 const { selectAbModel } = require('./ab-model-select.js');
 const { resolveStrategy } = require('./model-strategies.js');
 const { parseJsonMaybeFenced } = require('./json-fence.js');
-const { isClaudePaused } = require('./claude-pause.js');
 const { writeHeartbeatFile } = require('./heartbeat.js');
 const { PINNED_NUM_CTX } = require('./gpu-capacity.js');
 const { fromLocalModelFailure, retryDecision } = require('./pipeline-errors.js');
@@ -1869,7 +1868,6 @@ function selectDraftStrategy(task, injectedFns = {}) {
     recordModelCall = defaultRecordModelCall,
     draftResearchImplementFn = draftResearchImplement,
     draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
-    isClaudePausedFn = isClaudePaused,
     attempt,
     maybeLocked = null,
     resolvedLocalCall = null,
@@ -1885,7 +1883,7 @@ function selectDraftStrategy(task, injectedFns = {}) {
   if (task.domain === 'research' || isResearchDomainTask(task)) {
     return {
       draftFn: draftResearchBranch,
-      passParams: { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt },
+      passParams: { recordModelCall, draftResearchImplementFn, attempt },
     };
   }
 
@@ -1995,7 +1993,7 @@ async function runDraftPasses(task, attempt, {
   localCall = null, projectSearchFetch = runSearches, recordModelCall = defaultRecordModelCall,
   draftAdhocViaLocalAgenticWriteFn = draftAdhocViaLocalAgenticWrite,
   draftResearchImplementFn = draftResearchImplement, withLockFn = defaultWithLock,
-  isClaudePausedFn = isClaudePaused, runOrientPassFn = runOrientPass, orientReuseFn, runPlanCritiqueFn = runPlanCritique,
+  runOrientPassFn = runOrientPass, orientReuseFn, runPlanCritiqueFn = runPlanCritique,
 } = {}) {
   const { resolvedLocalCall, profileSupportsThink, resolvedCallIsLocal, maybeLocked, maybeLockedOn } =
     resolveDraftContext(task, { localCall, withLockFn });
@@ -2102,7 +2100,7 @@ async function runDraftPasses(task, attempt, {
       // can't run on Claude (not opted in / no token / paused) block BEFORE the plan
       // pass rather than run a webless plan that produces nothing usable.
       if (task.domain === 'research' || isResearchDomainTask(task)) {
-        const claudeStatus = researchClaudeStatus(task, isClaudePausedFn);
+        const claudeStatus = researchClaudeStatus(task);
         if (!claudeStatus.ok) {
           appendHistoryEvent(task, 'blocked', claudeStatus.reason);
           return { succeeded: true, blocked: true, blockedReason: claudeStatus.reason };
@@ -2116,7 +2114,7 @@ async function runDraftPasses(task, attempt, {
       // the same researchClaudeStatus gate, so an unopted/paused Claude still blocks
       // cleanly instead of wedging).
       if (isResearchDomainTask(task)) {
-        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
+        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt });
       }
 
       const planOutcome = await runPlanPass(task, {
@@ -2216,7 +2214,7 @@ async function runDraftPasses(task, attempt, {
       // draftResearchBranch(). Same "the agentic pass already produced the final artifact,
       // skip the local plan/critique/revision loop" reasoning as the adhoc branch.
       if (task.domain === 'research' || isResearchDomainTask(task)) {
-        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
+        return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt });
       }
 
       // BOUNDARY: This is the plan→implement seam. DSPy's ChainOfThought achieves

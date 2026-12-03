@@ -4032,6 +4032,50 @@ test('findMergedReplacement: a replacement of adhoc-ff-30 does not release adhoc
   assert.equal(findMergedReplacement(dir, 'adhoc-ff-3'), null);
 });
 
+test('findMergedReplacement: a merged adhoc-redo- with real-world raisedFrom form (replacement for agent/<depId>) returns {replacementId, matchedBy: "raisedFrom"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-real.json'), JSON.stringify({
+    id: 'adhoc-redo-real',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'needs-work-worker (replacement for agent/dep-to-release)' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-real');
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: raisedFrom with a longer depId suffix (dep-to-release-2) does not release dep-to-release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-prefix.json'), JSON.stringify({
+    id: 'adhoc-redo-prefix',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'needs-work-worker (replacement for agent/dep-to-release-2)' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: raisedFrom with two markers, second one matches dep-to-release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-multi.json'), JSON.stringify({
+    id: 'adhoc-redo-multi',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'worker (replacement for agent/dep-to-release-2, replacement for agent/dep-to-release)' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
 test('findMergedReplacement: a merged replacement in a different pipeline dir does not release', () => {
   const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-'));
   const { findMergedReplacement } = freshTaskSources(srcDir);

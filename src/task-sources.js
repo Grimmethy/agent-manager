@@ -197,6 +197,21 @@ function nestedHubBuilt(pipelineDir, depId) {
   } catch { return false; }
 }
 
+// Helper: does raisedFrom contain an exact "(replacement for agent/<depId>)" marker?
+// Checks every occurrence with indexOf (no regex). The depId boundary is ')' or end of string.
+function raisedFromNamesDep(raisedFrom, depId) {
+  if (typeof raisedFrom !== 'string') return false;
+  const needle = 'replacement for agent/' + depId
+  let start = 0
+  while (true) {
+    const idx = raisedFrom.indexOf(needle, start)
+    if (idx === -1) return false
+    const afterIdx = idx + needle.length
+    if (afterIdx === raisedFrom.length || raisedFrom[afterIdx] === ')') return true
+    start = afterIdx
+  }
+}
+
 // Scan queue/done (incl. _archived, _archived_no_action) for a merged adhoc-redo-* task that
 // replaces the given dependency. Returns {replacementId, matchedBy} or null. Built once per
 // isDependencySatisfied call -- the scan is cheap and only runs when the own-record loop fails.
@@ -228,7 +243,7 @@ function findMergedReplacement(pipelineDir, depId) {
       if (!data || typeof data !== 'object') continue;
       if (!data.mergedAt) continue; // must be merged to release a dependency
       const raisedFrom = data.promptContext && data.promptContext.raisedFrom;
-      if (raisedFrom === `replacement for agent/${depId}`) {
+      if (raisedFromNamesDep(raisedFrom, depId)) {
         return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'raisedFrom' };
       }
       if (Array.isArray(data.replaces) && data.replaces.includes(depId)) {
