@@ -147,19 +147,17 @@ test('wiring: index.html loads the module right after workers-tab.js and renderW
   assert.match(src, /expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog\.length/);
 });
 
-test('buildWorkersFilterBarHtml (moved out of renderWorkers to keep it under its size cap): the bar markup, the view toggle and the checked state of the Pause Claude box', () => {
+test('buildWorkersFilterBarHtml (moved out of renderWorkers to keep it under its size cap): the bar markup and the view toggle, with no Pause Claude box', () => {
   const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
   const start = src.indexOf('function buildWorkersFilterBarHtml(');
   assert.ok(start > 0);
   const end = src.indexOf('\n}\n', start) + 3;
   const ctx = vm.createContext({ workersViewToggleHtml: (mode) => `<TOGGLE ${mode}>` });
   vm.runInContext(src.slice(start, end), ctx);
-  const on = vm.runInContext('buildWorkersFilterBarHtml({ claudePaused: true })', ctx);
-  const off = vm.runInContext('buildWorkersFilterBarHtml({ claudePaused: false })', ctx);
-  assert.match(on, /class="worker-filter-bar"/);
-  assert.match(on, /<TOGGLE cards>/);
-  assert.match(on, /id="claude-pause-toggle"[^>]*checked/);
-  assert.doesNotMatch(off, /id="claude-pause-toggle"[^>]*checked/);
+  const bar = vm.runInContext('buildWorkersFilterBarHtml({})', ctx);
+  assert.match(bar, /class="worker-filter-bar"/);
+  assert.match(bar, /<TOGGLE cards>/);
+  assert.doesNotMatch(bar, /Pause Claude/);
   assert.match(src, /const filterBar = buildWorkersFilterBarHtml\(workerModels\);/);
   const noToggle = vm.createContext({});
   vm.runInContext(src.slice(start, end), noToggle);
