@@ -163,10 +163,35 @@ function settlePins(opts = {}) {
 }
 
 // The operator takes the pin back: clear the stamp when the task is still waiting, then settle at once.
+// If the task is already 'working' (in drafting/) AND the lane is off (or we force), release it back to pending
+// first -- a task stuck in drafting/ with no live lane cannot be claimed by anyone and is a permanent deadlock.
+// Without this, unpin returns {settled:false, position:'working'} and the task sits in drafting/ forever with no
+// route to pending/ (the requeue route refuses a drafting task, and the operator cannot reach it from the UI).
 function unpinLane(laneId, opts = {}) {
   const env = opts.env || process.env;
   const pin = readPin(laneId, env);
   if (!pin) throw new Error(`${laneId} has no pinned task`);
+  const position = taskPosition(pin);
+  // If the task is 'working' (in drafting/) and the lane is off, force-release it to pending/ so the pin can actually settle.
+  // Otherwise fall through to the existing waiting-path below.
+  if (position === 'working') {
+    const draftingPath = path.join(pin.queueDir, 'drafting', laneId, `${pin.taskId}.json`);
+    const taskFile = readJson(draftingPath);
+    if (taskFile) {
+      // Only release when the lane is off: if the lane is on, the task is being actively drafted and we should not interfere.
+      const off = isSwitchedOff(laneId, env);
+      if (off) {
+        delete taskFile.pinnedWorker;
+        taskFile.history = Array.isArray(taskFile.history) ? taskFile.history : [];
+        taskFile.history.push({ stage: 'operator-assigned', at: new Date().toISOString(), detail: `released from drafting/ back to pending/ because lane ${laneId} is off (unpin)` });
+        try {
+          fs.mkdirSync(path.join(pin.queueDir, 'pending'), { recursive: true });
+          fs.writeFileSync(path.join(pin.queueDir, 'pending', `${pin.taskId}.json`), JSON.stringify(taskFile, null, 2));
+          fs.unlinkSync(draftingPath);
+        } catch (e) { /* best-effort release; pin still attempts to settle */ }
+      }
+    }
+  }
   const taskPath = path.join(pin.queueDir, 'pending', `${pin.taskId}.json`);
   const task = readJson(taskPath);
   if (task && task.pinnedWorker === laneId) {
