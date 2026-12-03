@@ -21,6 +21,15 @@ const fs = require('fs');
 const path = require('path');
 const { writeAtomicSync } = require('./atomic-write.js');
 
+// Approved currentPass values (SHARED CONTRACT, HUB1142). Covers the spec set plus every
+// value the live call sites write today, so nothing that runs now changes behaviour.
+const APPROVED_PASS_SET = new Set([
+  'plan', 'implement', 'critique', 'review', 'apply',
+  'revise', 'harness-search', 'local-agentic', 'ram', 'gpu-session',
+  'model-warmup', 'endpoint-unreachable',
+  'draft', 'dial', 'planlimit',
+]);
+
 function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pass, startedAt) {
   const hbPath = path.join(instancesDir, `${instanceId}.json`);
   fs.mkdirSync(instancesDir, { recursive: true });
@@ -55,6 +64,9 @@ function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pas
   } catch (e) {
     // missing/corrupt heartbeat file -- fresh state, nothing to preserve.
   }
+  if (pass && !APPROVED_PASS_SET.has(pass)) {
+    throw new Error(`writeHeartbeatFile: unapproved currentPass "${pass}"`);
+  }
   const hb = {
     instanceId, pid: process.pid, model: model || null, status,
     currentTaskId: taskId || null, currentPass: pass || null,
@@ -80,4 +92,4 @@ function isNonAssignableHeartbeat(hb) {
   return !!hb && typeof hb === 'object' && hb.assignable === false;
 }
 
-module.exports = { writeHeartbeatFile, isNonAssignableHeartbeat };
+module.exports = { writeHeartbeatFile, isNonAssignableHeartbeat, APPROVED_PASS_SET };

@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { writeHeartbeatFile } = require('./heartbeat.js');
+const { writeHeartbeatFile, APPROVED_PASS_SET } = require('./heartbeat.js');
 
 function withTempInstancesDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heartbeat-test-'));
@@ -121,6 +121,22 @@ test('writeHeartbeatFile carries the borrowed-project label only while AGENT_MAN
   assert.equal(JSON.parse(fs2.readFileSync(path2.join(dir, 'worker-x.json'), 'utf8')).project, 'agent-manager-hygiene');
   writeHeartbeatFile(dir, 'worker-x', 'idle', 'm', '', '', null);
   assert.equal(JSON.parse(fs2.readFileSync(path2.join(dir, 'worker-x.json'), 'utf8')).project, undefined);
+});
+
+test('writeHeartbeatFile writes an approved currentPass value', () => {
+  withTempInstancesDir((dir) => {
+    writeHeartbeatFile(dir, 'worker-pass', 'working', 'm', 'task-1', 'plan');
+    const hb = readHb(dir, 'worker-pass');
+    assert.ok('currentPass' in hb, 'currentPass must be present');
+    assert.ok(APPROVED_PASS_SET.has(hb.currentPass), `currentPass ${hb.currentPass} must be approved`);
+  });
+});
+
+test('writeHeartbeatFile rejects an unapproved currentPass and writes no heartbeat file', () => {
+  withTempInstancesDir((dir) => {
+    assert.throws(() => writeHeartbeatFile(dir, 'worker-pass', 'working', 'm', 'task-1', 'not-a-real-pass'), /not-a-real-pass/);
+    assert.equal(fs.existsSync(path.join(dir, 'worker-pass.json')), false);
+  });
 });
 
 test('writeHeartbeatFile leaves no temp file behind after a successful write', () => {
