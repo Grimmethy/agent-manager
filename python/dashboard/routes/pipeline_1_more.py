@@ -606,22 +606,10 @@ class MergeLockBusy(Exception):
 # import; by the time a helper runs, app.py is fully initialised and the import is a dict
 # lookup (and tests patch these names on `app`). ---
 
-def _piece_for_branch(hub, branch):
-    """The hub's piece (its `subTasks` entry) whose branch is `branch`, or None.
-
-    `hub["pieceBranches"]` maps piece_id -> branch name. A single-branch hub has no
-    pieceBranches entry for the branch, so this returns None and the caller keeps the
-    whole-hub readiness gate."""
-    piece_branches = hub.get("pieceBranches") or {}
-    if not isinstance(piece_branches, dict):
-        return None
-    piece_id = next((pid for pid, b in piece_branches.items() if b == branch), None)
-    if piece_id is None:
-        return None
-    for st in hub.get("subTasks") or []:
-        if str(st.get("id") or st.get("pieceId") or "") == str(piece_id):
-            return st
-    return None
+# `_piece_for_branch` moved to `hub_pieces.py` (2026-10-XX, HUB1159) so read paths that
+# must not pull in flask (which this file imports at the top level) can use it without
+# side effects. Re-exported here for callers that already import from this module.
+from hub_pieces import _piece_for_branch  # noqa: F401  # re-exported for backward compat
 
 
 def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
