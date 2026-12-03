@@ -128,7 +128,10 @@ test('settle keeps the lane on while the task waits or works, and turns it OFF (
   assert.equal(isSwitchedOff(LANE, w.env), false);
   assert.equal(w.active(), true);
   fs.mkdirSync(w.d('queue', 'review'));
-  fs.renameSync(w.d('queue', 'drafting', LANE, 't8.json'), w.d('queue', 'review', 't8.json')); // it left
+  const t8InReview = JSON.parse(fs.readFileSync(w.d('queue', 'drafting', LANE, 't8.json'), 'utf8'));
+  delete t8InReview.pinnedWorker;
+  fs.writeFileSync(w.d('queue', 'review', 't8.json'), JSON.stringify(t8InReview));
+  fs.unlinkSync(w.d('queue', 'drafting', LANE, 't8.json')); // it left
   const out = pl.settlePins({ env: w.env });
   assert.deepEqual(out.map((o) => [o.settled, o.laneOff, o.gatewayStopped]), [[true, true, true]]);
   assert.equal(isSwitchedOff(LANE, w.env), true, 'the lane is off again');
@@ -307,14 +310,18 @@ function worldNode({ unit = true } = {}) {
   return { root, d, env, queueDir: d('queue'), task };
 }
 
-test('taskPosition returns "left" for a task in queue/review/', () => {
+test('taskPosition returns "waiting" for a task in queue/review/ with pinnedWorker matching the lane, "left" otherwise', () => {
   const w = worldNode();
   const p = w.task('t-r');
   pl.pinTaskToLane('t-r', LANE, { env: w.env, queueDir: w.queueDir });
   const pin = pl.readPin(LANE, w.env);
   assert.equal(pl.taskPosition(pin), 'waiting');
   fs.renameSync(p, w.d('queue', 'review', 't-r.json'));
-  assert.equal(pl.taskPosition(pin), 'left');
+  assert.equal(pl.taskPosition(pin), 'waiting', 'review with pinnedWorker matching the lane is still waiting');
+  const t = JSON.parse(fs.readFileSync(w.d('queue', 'review', 't-r.json'), 'utf8'));
+  delete t.pinnedWorker;
+  fs.writeFileSync(w.d('queue', 'review', 't-r.json'), JSON.stringify(t));
+  assert.equal(pl.taskPosition(pin), 'left', 'review without pinnedWorker is left');
 });
 
 test('taskPosition returns "left" for a task in queue/blocked/', () => {
@@ -377,4 +384,50 @@ test('a stamp for another node or another lane is still refused with the existin
   assert.equal(dirState(w), before, 'no systemctl call, no pin file');
   assert.deepEqual([fs.readFileSync(stampedElsewhere, 'utf8'), fs.readFileSync(stampedLane, 'utf8')], texts);
   assert.equal(isSwitchedOff(LANE, w.env), true);
+});
+
+// ---- review-queue pin (HUB1164 · 1/3) ----
+
+test('a task in queue/review/ pins with kind review and stamps pinnedWorker', () => {
+  const w = world();
+  fs.mkdirSync(w.d('queue', 'review'));
+  fs.writeFileSync(w.d('queue', 'review', 'tr1.json'), JSON.stringify({ id: 'tr1', title: 'tr1', history: [], pinnedWorker: 'worker-3090', draftedBy: 'worker-other' }));
+  const r = pl.pinTaskToLane('tr1', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(r.kind, 'review');
+  assert.equal(r.state, 'waiting');
+  assert.equal(w.active(), true);
+  assert.equal(isSwitchedOff(LANE, w.env), false);
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pin.kind, 'review');
+  const t = JSON.parse(fs.readFileSync(w.d('queue', 'review', 'tr1.json'), 'utf8'));
+  assert.equal(t.pinnedWorker, LANE);
+});
+
+test('a review pin is refused when the lane drafted the task', () => {
+  const w = world();
+  fs.mkdirSync(w.d('queue', 'review'));
+  fs.writeFileSync(w.d('queue', 'review', 'tr2.json'), JSON.stringify({ id: 'tr2', title: 'tr2', history: [], draftedBy: LANE }));
+  let msg = '';
+  try { pl.pinTaskToLane('tr2', LANE, { env: w.env, queueDir: w.queueDir }); } catch (e) { msg = e.message; }
+  assert.match(msg, /drafted by/);
+  assert.equal(isSwitchedOff(LANE, w.env), true);
+  assert.equal(pl.readPin(LANE, w.env), null);
+  assert.equal(fs.existsSync(w.d('queue', 'review', 'tr2.json')), true, 'the review file is unchanged');
+});
+
+test('a review pin reads waiting then left after the item leaves queue/review/', () => {
+  const w = world();
+  fs.mkdirSync(w.d('queue', 'review'));
+  fs.writeFileSync(w.d('queue', 'review', 'tr3.json'), JSON.stringify({ id: 'tr3', title: 'tr3', history: [], pinnedWorker: 'worker-3090', draftedBy: 'worker-other' }));
+  pl.pinTaskToLane('tr3', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  const t = JSON.parse(fs.readFileSync(w.d('queue', 'review', 'tr3.json'), 'utf8'));
+  delete t.pinnedWorker;
+  fs.writeFileSync(w.d('queue', 'review', 'tr3.json'), JSON.stringify(t));
+  assert.equal(pl.taskPosition(pin), 'left');
+  const settled = pl.settlePins({ env: w.env })[0];
+  assert.equal(settled.settled, true);
+  assert.equal(isSwitchedOff(LANE, w.env), true);
+  assert.equal(pl.readPin(LANE, w.env), null);
 });

@@ -56,6 +56,8 @@ function taskPosition(pin) {
   const q = pin.queueDir;
   const pending = readJson(path.join(q, 'pending', `${pin.taskId}.json`));
   if (pending && pending.pinnedWorker === pin.laneId) return 'waiting';
+  const review = readJson(path.join(q, 'review', `${pin.taskId}.json`));
+  if (review && review.pinnedWorker === pin.laneId) return 'waiting';
   if (fs.existsSync(path.join(q, 'drafting', pin.laneId, `${pin.taskId}.json`))) return 'working';
   return 'left';
 }
@@ -93,17 +95,24 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 
   const pendingPath = path.join(queueDir, 'pending', `${taskId}.json`);
   const adhocPath = path.join(queueDir, 'adhoc', `${taskId}.json`);
+  const reviewPath = path.join(queueDir, 'review', `${taskId}.json`);
   let task = readJson(pendingPath);
   let fromAdhoc = false;
+  let fromReview = false;
   if (!task) {
     task = readJson(adhocPath);
     fromAdhoc = !!task;
   }
+  if (!task) {
+    task = readJson(reviewPath);
+    fromReview = !!task;
+  }
   if (!task) throw new Error(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
+  // A review task's pinnedWorker is a node stamp, not a lane pin: the lane is allowed to claim it.
   // A task stamped for THIS node (pinnedWorker equals AGENT_MANAGER_NODE_ID, set when wok hands a chosen task to the node, src/node-claim.js) is the node's own to pin: the stamp is replaced by the lane.
   const nodeId = String((env && env.AGENT_MANAGER_NODE_ID) || '').trim();
   const stampedForThisNode = nodeId !== '' && task.pinnedWorker === nodeId;
-  if (task.pinnedWorker && task.pinnedWorker !== laneId && !stampedForThisNode) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
+  if (!fromReview && task.pinnedWorker && task.pinnedWorker !== laneId && !stampedForThisNode) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
   // The picker (src/next-claimable-task.js) skips, BEFORE it looks at a pin, every task that is not claimable on the worker's node (a task leased to another node, or an
   // unleased task on a node that is not the ledger owner): a pin on such a task would wait for ever while the lane claims other work. Refuse it here, with the reason,
   // before anything is written. Same rule, same function (src/node-affinity.js).
@@ -118,6 +127,9 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
     const unmet = deps.find((dep) => !isDependencySatisfied(depsBase, dep));
     if (unmet !== undefined) throw new Error(`'${taskId}' is in queue/adhoc/ and dependsOn ${unmet} is not merged yet; the pin is refused and the task stays in adhoc`);
   }
+  if (fromReview && task.draftedBy === laneId) {
+    throw new Error(`'${taskId}' was drafted by ${laneId}; a pin to that same lane is refused`);
+  }
 
   const unit = g.gatewayUnitFor(lane, env);
   if (!unit) throw new Error(`no cloud-providers gateway unit serves ${laneId} (port of ${lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL)})`);
@@ -125,6 +137,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
   const wasActive = g.isGatewayActive(unit, { env });
   const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  if (fromReview) pin.kind = 'review';
   writeJsonAtomic(pinFile(laneId, env), pin);
 
   const started = wasActive ? { ok: true } : g.startGateway(unit, { env });
@@ -138,7 +151,9 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only${stampedForThisNode ? `; replaced the stamp for node ${nodeId}` : ''}` });
   try {
     // An adhoc task is moved: the stamped record is written to queue/pending/ and only then is the adhoc file removed.
-    writeJsonAtomic(pendingPath, task);
+    // A review task stays in queue/review/: only the stamp is updated.
+    const writePath = fromAdhoc ? pendingPath : (fromReview ? reviewPath : pendingPath);
+    writeJsonAtomic(writePath, task);
     if (fromAdhoc) fs.unlinkSync(adhocPath);
   } catch (e) {
     settlePin(pin, { env, gateway: g, force: true });
