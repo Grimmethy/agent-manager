@@ -46,7 +46,7 @@ async function start(opts = {}) {
     req.on('error', reject);
     req.end(method === 'GET' ? undefined : data);
   });
-  return { env, pipelineDir, nodesDir, token, sweeps, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
+  return { env, pipelineDir, nodesDir, token, sweeps, post, server, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
 }
 
 function writeTask(pipelineDir, id) {
@@ -171,4 +171,58 @@ test('every claim heals a record whose ledger row is no longer lent but still ca
     assert.equal(r.body.task, null, 'the class filter keeps this claim from taking T6, so only the healing can have touched the record');
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).leasedTo, undefined);
   } finally { await s.close(); }
+});
+
+function captureConsole() {
+  const out = { log: [], error: [] };
+  const origLog = console.log;
+  const origError = console.error;
+  console.log = (...a) => { out.log.push(a.map(String).join(' ')); };
+  console.error = (...a) => { out.error.push(a.map(String).join(' ')); };
+  return { out, restore: () => { console.log = origLog; console.error = origError; } };
+}
+
+async function waitFor(check, ms = 2000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return check();
+}
+
+const SUMMARY = /^settle: settled=\d+ reclaimed=\d+ renewed=\d+ failed=\d+ via=(timer|claim)$/;
+
+test('a timer-driven settle of an expired lent lease clears leasedTo with no /claim request, and writes a via=timer summary', async () => {
+  const s = await start({ server: { settleAskNode: async () => 'merged' } });
+  const cap = captureConsole();
+  try {
+    lendLease('T8', 'grimm', { now: T0 - 2 * HOUR, env: s.env });
+    const file = path.join(s.pipelineDir, 'queue', 'adhoc', 'T8.json');
+    fs.writeFileSync(file, JSON.stringify({ id: 'T8', leasedTo: 'grimm' }));
+    s.server.armExistingLeases();
+    const ran = await waitFor(() => cap.out.log.some((l) => /via=timer$/.test(l)));
+    assert.ok(ran, 'the timer ran a settle pass');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).leasedTo, undefined);
+    assert.equal(leaseFor('T8', s.env).state, 'merged');
+    const line = cap.out.log.find((l) => /via=timer$/.test(l));
+    assert.match(line, SUMMARY);
+  } finally { cap.restore(); await s.close(); }
+});
+
+test('a failed settle is logged with node, task and message, counted as failed=1, and the claim summary uses via=claim', async () => {
+  const s = await start({ server: { settleAskNode: async () => { throw new Error('node unreachable'); } } });
+  const cap = captureConsole();
+  try {
+    lendLease('T1', 'grimm', { now: T0 - 2 * HOUR, env: s.env });
+    writeTask(s.pipelineDir, 'T1');
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+    const errs = cap.out.error.filter((l) => /settle: askNode failed/.test(l));
+    assert.equal(errs.length, 1, 'the failure is logged, not swallowed');
+    assert.match(errs[0], /nodeId=grimm taskId=T1: node unreachable/);
+    const line = cap.out.log.find((l) => /via=claim$/.test(l));
+    assert.match(line, SUMMARY);
+    assert.match(line, / failed=1 /);
+  } finally { cap.restore(); await s.close(); }
 });

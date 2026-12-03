@@ -115,9 +115,14 @@ async function settleExpired({ askNode, pipelineDirs = [], now = Date.now(), env
   const due = listLeases(env).filter((l) => l && l.state === 'lent' && !(Date.parse(l.expiresAt) > now));
   const answers = new Map();
   const reasons = new Map();
+  const failures = new Map();
   for (const lease of due) {
     let answer = 'unknown';
-    try { answer = await askNode(lease.nodeId, lease.taskId); } catch (e) { answer = 'unknown'; }
+    try { answer = await askNode(lease.nodeId, lease.taskId); } catch (e) {
+      const message = e && e.message ? e.message : String(e);
+      failures.set(lease.taskId, message);
+      console.error(`settle: askNode failed nodeId=${lease.nodeId} taskId=${lease.taskId}: ${message}`);
+    }
     if (answer && typeof answer === 'object' && answer.answer === 'blocked') {
       reasons.set(lease.taskId, typeof answer.reason === 'string' ? answer.reason : '');
       answer = 'blocked';
@@ -165,6 +170,7 @@ async function settleExpired({ askNode, pipelineDirs = [], now = Date.now(), env
       result.released = rows.filter((r, i) => rows.findIndex((x) => x.taskId === r.taskId) === i);
     }
   }
+  if (failures.size) result.failed = due.filter((l) => failures.has(l.taskId)).map((l) => l.taskId);
   return result;
 }
 

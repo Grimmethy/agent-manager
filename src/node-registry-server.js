@@ -170,7 +170,9 @@ function createServer({
       const blocked = settled.blocked || [];
       counts.renewed = settled.renewed.length;
       counts.reclaimed = released.length;
-      counts.settled = settled.merged.length + settled.renewed.length + released.length + blocked.length;
+      const failedIds = new Set(settled.failed || []);
+      counts.failed += failedIds.size;
+      counts.settled = settled.merged.length + settled.renewed.length + released.filter((r) => !failedIds.has(r.taskId)).length + blocked.length;
       for (const row of [...settled.merged, ...blocked, ...released]) disarmSettle(row.taskId);
       for (const row of settled.renewed) armSettle(row.taskId, Date.parse(row.expiresAt), onDue);
     } catch (e) {
