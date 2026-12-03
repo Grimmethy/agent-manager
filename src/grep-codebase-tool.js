@@ -49,6 +49,17 @@ function resolvePrimaryDirs(repoRoot, allowedDirs, dir) {
   if (norm === '' || norm === '.') {
     return { roots: allowedDirs.map((d) => path.join(repoRoot, d)) };
   }
+  // grepAllowedDirs === ['.'] means the whole repo is searchable, so any relative subfolder
+  // (e.g. "web") resolves under the repo root. The absolute and '..' checks above still
+  // apply; this containment check is a second guard against escaping the root.
+  if (allowedDirs.length === 1 && allowedDirs[0] === '.') {
+    const candidate = path.resolve(repoRoot, norm);
+    const rel = path.relative(path.resolve(repoRoot), candidate);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      return { error: `dir '${dir}' resolves outside the repo.` };
+    }
+    return { roots: [candidate] };
+  }
   if (allowedDirs.includes(norm)) return { roots: [path.join(repoRoot, norm)] };
   // requested dir is inside an allowed dir, e.g. "python/dashboard" under "python"
   const matchDir = allowedDirs.find((d) => norm === d || norm.startsWith(`${d}/`));

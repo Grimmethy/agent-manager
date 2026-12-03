@@ -444,7 +444,7 @@ process_drafting_file() {
         // came back" -- bounded by the same infraRequeueLimit either way.
         const INFRA_FAILURE_PATTERN = /timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
         // 2026-08-25, Grimmethy: found live -- a real overnight adhoc/research backlog
-        // (draft calls hitting claude-pause.js manual pause, worded to match
+        // (draft calls hitting manual pause, worded to match
         // INFRA_FAILURE_PATTERN "service unavailable" on purpose -- see that module own
         // header) burned all 3 infraRequeueLimit rounds in a few hours and landed
         // permanently in blocked/, even though a manual pause is a deliberate, open-ended
