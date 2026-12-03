@@ -54,15 +54,6 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   await renderWorkers();
 }
 
-async function setClaudePaused(paused) {
-  await fetch('/api/claude-pause', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paused }),
-  });
-  await renderWorkers();
-}
-
 async function toggleWorkerExpand(instanceId) {
   expandedWorkerId = expandedWorkerId === instanceId ? null : instanceId;
   await renderWorkers();
@@ -191,15 +182,11 @@ async function refreshNewestCompletedTasks() {
   }
 }
 
-// The Workers tab's top bar: the view toggle and the Pause Claude checkbox (moved out of renderWorkers to keep it under its size-ratchet cap).
+// The Workers tab's top bar: the view toggle (moved out of renderWorkers to keep it under its size-ratchet cap).
 function buildWorkersFilterBarHtml(workerModels) {
   return `
     <div class="worker-filter-bar" style="margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px">
       ${typeof workersViewToggleHtml === 'function' ? workersViewToggleHtml('cards') : '<div></div>'}
-      <label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer" title="Stops every automated Claude call pipeline-wide (worker-reasoning's plan pass, adhoc/research's implement calls, review votes) until unchecked -- preserves your subscription's token budget.">
-        <input type="checkbox" id="claude-pause-toggle" style="margin:0" ${workerModels.claudePaused ? 'checked' : ''}>
-        Pause Claude (preserve subscription tokens)
-      </label>
     </div>
   `;
 }
@@ -380,10 +367,6 @@ async function renderWorkers(isPoll) {
   if (typeof wireContextWorkerExpand === 'function') wireContextWorkerExpand(main, renderWorkers);
   if (typeof wirePipelineOpsWorkerSwitch === 'function') wirePipelineOpsWorkerSwitch(main);
   if (typeof wirePipelineOpsWorkerExpand === 'function') wirePipelineOpsWorkerExpand(main, renderWorkers);
-  const claudePauseToggle = main.querySelector('#claude-pause-toggle');
-  if (claudePauseToggle) {
-    claudePauseToggle.onchange = (e) => setClaudePaused(e.target.checked);
-  }
   main.querySelectorAll('.worker-model-select').forEach((sel) => {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => { e.stopPropagation(); setWorkerModel(sel.dataset.instanceId, sel.value); };

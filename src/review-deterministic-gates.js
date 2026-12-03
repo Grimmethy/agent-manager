@@ -340,13 +340,33 @@ function missingAcceptanceGate(ctx) {
   return null;
 }
 
+// The example test file already in a file's folder (the one the redraft note points at), or null.
+// Uses the same listing as review-test-coverage.js: .py -> tests/ or test/ test_*.py; .js/.ts -> same folder, same extension, *.test.*.
+function exampleTestFor(filePath, repoRoot) {
+  const path = require('node:path');
+  const { defaultListFiles } = require('./review-test-coverage.js');
+  const list = defaultListFiles(repoRoot);
+  if (path.posix.extname(filePath) === '.py') {
+    for (const sub of ['tests', 'test']) {
+      const hit = list(sub).find((n) => /^test_.*\.py$/.test(n));
+      if (hit) return `${sub}/${hit}`;
+    }
+    return null;
+  }
+  const dir = path.posix.dirname(filePath);
+  const ext = path.posix.extname(filePath);
+  const hit = list(dir === '.' ? '' : dir).find((n) => /\.test\./.test(n) && path.posix.extname(n) === ext);
+  return hit ? (dir === '.' ? hit : `${dir}/${hit}`) : null;
+}
+
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
 function testCoverageGate(ctx) {
-  const { task, repoRootForCheck } = ctx;
+  const { task, repoRootForCheck, factCheckVerdict, recordModelOutcome } = ctx;
   // AGENT_MANAGER_REVIEW_TEST_GATE: off | report | enforce, default report (unknown value counts as report).
   // off: gate does nothing.
   // report: gate NEVER rejects. Writes on the task record the field testCoverageGate = { mode: 'report', wouldReject, files, reason } and lets review go on.
-  // enforce: this piece treats it like report (FF-3 adds the rejection).
+  // enforce: rejects (verdict 'blocked', same shape as the other deterministic gates) when the diff needs a test and the task text
+  //   has no 'Tests: none needed because' line. The reason is the redraft note, which names the file and an example test file.
   // A draft with no diff (a decompose plan, a noop) is not looked at.
   const envVal = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
   const mode = envVal === 'off' ? 'off' : envVal === 'enforce' ? 'enforce' : 'report';
@@ -355,13 +375,27 @@ function testCoverageGate(ctx) {
   const changedFiles = changedFilesOfDiff(task.rawDiff || '');
   if (changedFiles.length === 0) return null;
   const { testCoverageVerdict } = require('./review-test-coverage.js');
+  // The override line ('Tests: none needed because ...') is read from the whole task text, not just the title.
+  const taskText = [task.title, task.rawText, task.promptContext && task.promptContext.rawText].filter(Boolean).join('\n');
   const verdict = testCoverageVerdict({
     changedFiles: changedFiles.map((f) => ({ path: f, status: 'modified' })),
-    taskText: task.title || '',
+    taskText,
     repoRoot: repoRootForCheck,
   });
   const wouldReject = verdict.needsTest;
-  task.testCoverageGate = { mode: 'report', wouldReject, files: verdict.files, reason: verdict.reason };
+  if (mode === 'enforce' && wouldReject) {
+    const file = verdict.files[0];
+    const example = exampleTestFor(file, repoRootForCheck);
+    const folder = require('node:path').posix.dirname(file);
+    const folderName = folder === '.' ? 'the repo root' : folder;
+    const note = `Deterministic gate: this change edits ${file} and brings no test, and ${folderName} has tests for this kind of file${example ? ` (for example ${example})` : ''}. Add or update a test in the same change, following that file. If no test is possible, the task text must say so on a line starting Tests: none needed because`;
+    task.testCoverageGate = { mode: 'enforce', wouldReject: true, rejected: true, files: verdict.files, reason: note };
+    task.reviewProvider = 'deterministic-test-coverage';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: note });
+    appendHistoryEvent(task, 'blocked', note);
+    return { succeeded: true, verdict: 'blocked', blockedReason: note, blockedStage: 'review', factCheckVerdict };
+  }
+  task.testCoverageGate = { mode, wouldReject, rejected: false, files: verdict.files, reason: verdict.reason };
   return null;
 }
 
