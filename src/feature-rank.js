@@ -38,6 +38,10 @@ let cachedData = null;
 // States are: 'ok' | 'missing' | 'unreadable' | 'empty'
 let lastAuditState = null;
 
+// Focus audit state: the last focus written to the audit log, keyed by the instances dir, repo and slug.
+// Kept separate from lastAuditState so focus lines never affect the read-state dedup.
+let lastFocusState = null;
+
 function getInstancesDir(pipelineDir) {
   return sharedInstancesDir(pipelineDir || process.cwd());
 }
@@ -325,7 +329,63 @@ function rankForTask(task, pipelineDir, hub) {
   return typeof slug === 'string' && slug ? rankForSlug(slug, pipelineDir) : null;
 }
 
+// ---- Focus: the repo the pipeline should be working on (lowest-rank slug that is not Done) ----
+// Writes one audit line {ts, focusRepo, slug, reason} only when the focus differs from lastFocusState.
+// A null focus is recorded too (slug and focusRepo null, reason 'none-eligible'), so a transition to
+// "nothing eligible" logs once and repeated nulls log nothing.
+function emitFocusAudit(pipelineDir, repo, slug, reason) {
+  const instancesDir = getInstancesDir(pipelineDir);
+  if (
+    lastFocusState &&
+    lastFocusState.dir === instancesDir &&
+    lastFocusState.repo === repo &&
+    lastFocusState.slug === slug
+  ) return;
+  try {
+    const auditPath = getAuditLogPath(pipelineDir);
+    fs.mkdirSync(path.dirname(auditPath), { recursive: true });
+    fs.appendFileSync(auditPath, JSON.stringify({ ts: new Date().toISOString(), focusRepo: repo, slug, reason }) + '\n');
+    lastFocusState = { dir: instancesDir, repo, slug };
+  } catch {
+    // best-effort audit trail -- must never break the real call
+  }
+}
+
+/**
+ * The repo of the lowest-rank slug whose meta.done !== true. Entries without a repo are skipped.
+ * Ties on rank are broken by slug sort order so the answer is deterministic.
+ * @param {string} [pipelineDir]
+ * @returns {string|null} the repo, or null when the map is not ok, has no meta, is empty, or has no eligible repo. Never throws.
+ */
+function focusRepo(pipelineDir) {
+  try {
+    const state = readRankMap(pipelineDir);
+    if (!state || !state.ok || !state.meta || typeof state.meta !== 'object' || !state.ranks) {
+      emitFocusAudit(pipelineDir, null, null, 'none-eligible');
+      return null;
+    }
+    let best = null;
+    for (const slug of Object.keys(state.ranks).sort()) {
+      const m = state.meta[slug];
+      if (!m || typeof m.repo !== 'string' || m.repo.length === 0) continue;
+      if (m.done === true) continue;
+      const rank = state.ranks[slug];
+      if (typeof rank !== 'number') continue;
+      if (best === null || rank < best.rank) best = { slug, rank, repo: m.repo };
+    }
+    if (best === null) {
+      emitFocusAudit(pipelineDir, null, null, 'none-eligible');
+      return null;
+    }
+    emitFocusAudit(pipelineDir, best.repo, best.slug, 'top-ranked');
+    return best.repo;
+  } catch {
+    return null;
+  }
+}
+
 module.exports = {
+  focusRepo,
   featureBand,
   compareFeatureBand,
   rankForTask,
