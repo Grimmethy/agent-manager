@@ -286,6 +286,15 @@ async function renderWorkers(isPoll) {
   const costByInstance = Object.fromEntries((costSummary.byInstance || []).map((i) => [i.instanceId, i.totalCost]));
   const main = document.getElementById('main');
   const fetchedAt = Date.now();
+  // Rank-sync indicator (HUB1168 4/4): exactly one /api/feature-rank fetch per render, fail soft.
+  let rankSyncText = '';
+  try {
+    const rankMap = await fetchJson('/api/feature-rank');
+    if (rankMap && rankMap.synced === false) rankSyncText = `rank not synced (${rankMap.reason})`;
+  } catch (e) {
+    rankSyncText = 'rank not synced (unavailable)';
+  }
+  const rankSyncHtml = rankSyncText ? '<div class="meta">' + escapeHtml(rankSyncText) + '</div>' : '';
   instances.forEach(i => { i._fetchedAtMs = fetchedAt; });
   instancesForTimers = instances;
   // Clear the optimistic pending-assign marker the moment real data confirms it --
@@ -302,7 +311,7 @@ async function renderWorkers(isPoll) {
   });
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
   const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
-    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
+    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
     { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
@@ -315,7 +324,7 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = ownerHoldsStrip + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
