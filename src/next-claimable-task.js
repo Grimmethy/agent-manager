@@ -585,6 +585,11 @@ module.exports = { rankReason, listRankReasons, pickClaimableTasks, pickNextPend
 //     shells out to this exactly the way it already shells out to
 //     scripts/gpu-arbiter-cli.js for gpu-arbiter.js logic, so the ranking can never
 //     drift between the two languages.
+//
+//   node next-claimable-task.js --list-rank-reasons <queueDir>
+//     Prints a JSON object mapping each task id in queue/pending and queue/adhoc to
+//     { featureSlug, featureRank, rankReason } -- the dashboard reads this to render
+//     rank badges and rankReason tooltips beside each task.
 if (require.main === module) {
   if (process.argv[2] === '--list-assignable') {
     const [queueDir, instanceId] = process.argv.slice(3);
@@ -594,6 +599,15 @@ if (require.main === module) {
     } catch (e) {
       process.stderr.write(`next-claimable-task --list-assignable: ${e.message}\n`);
       process.stdout.write('[]');
+    }
+  } else if (process.argv[2] === '--list-rank-reasons') {
+    const [queueDir] = process.argv.slice(3);
+    try {
+      const reasons = listRankReasons(queueDir);
+      process.stdout.write(JSON.stringify(reasons, null, 2));
+    } catch (e) {
+      process.stderr.write(`next-claimable-task --list-rank-reasons: ${e.message}\n`);
+      process.exit(1);
     }
   } else {
     // --with-premium prints `name<TAB>1|0` per line (1 = premiumPriority), in the same order; without it the output is the plain names, as always.
