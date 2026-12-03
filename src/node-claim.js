@@ -128,6 +128,9 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   if (!claimant) return null;
   // Same owner id claimableOnNode uses: AGENT_MANAGER_NODE_ID, or 'wok' when unset.
   const ownerId = workerNode(env.AGENT_MANAGER_NODE_ID);
+  // AGENT_MANAGER_NODE_STAMPED_ONLY (comma separated node ids, read from the registry's env): a claimant listed there is offered only the tasks stamped for it (pinnedWorker equals the
+  // claimant, src/node-stamp-task.js), never the next ranked task. Unset or empty changes nothing.
+  const stampedOnly = String(env.AGENT_MANAGER_NODE_STAMPED_ONLY || '').split(',').map((entry) => entry.trim()).filter(Boolean).includes(claimant);
 
   // Overdue leases go back to the pool through settle (expireLeases marks them expired and returns them).
   const expired = expireLeases({ now, env });
@@ -197,6 +200,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
           continue;
         }
         if (task.pinnedWorker && task.pinnedWorker !== claimant) continue; // pinned to another worker
+        if (stampedOnly && task.pinnedWorker !== claimant) continue; // this claimant takes stamped tasks only
         if (Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) continue;
         if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) continue;
         const sticky = Boolean(task.stacked && task.stacked.branch && stickyBranches.has(task.stacked.branch));
