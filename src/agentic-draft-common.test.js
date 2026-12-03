@@ -1555,3 +1555,23 @@ test('resolveAgenticDraft: budget-exhausted tag at 30 of 35 turns is NOT prematu
     assert.doesNotMatch(out.blockedReason, /premature budget tag/);
   });
 });
+
+test('resolveAgenticDraft: premature budget-exhausted tag with unset agenticContinuationCount renders 0/2, not undefined/2', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    // NOTE: agenticContinuationCount is intentionally OMITTED -- the bug only surfaces when
+    // the field is absent from the input task, so setting it to 0 above (in other tests)
+    // would mask the defect.
+    const task = { id: 'prem-undef' };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nout of budget', forcedSummary: false, turnsUsed: 9, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+      maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.agenticContinuationCount, undefined, 'the premature path must not write the counter');
+    assert.doesNotMatch(out.blockedReason, /undefined/);
+    assert.match(out.blockedReason, /continuation 0\/2/);
+    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+  });
+});
