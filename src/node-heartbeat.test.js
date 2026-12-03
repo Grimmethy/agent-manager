@@ -44,11 +44,23 @@ test('freeRamGb uses MemAvailable, falls back to os.freemem, and rounds to two p
 test('the payload has the id, state up, load, free RAM, the paused flag and the time; address only when configured', () => {
   const t = setup();
   const p = buildPayload(config(t.env), t.env, T0, t.deps);
-  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40) });
+  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), held_total: null, held_counted: null, duplicates_ignored: null });
   setPause('node', { ttlMin: 5 }, t.env, T0);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 1000, t.deps).paused, true);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 10 * 60 * 1000, t.deps).paused, false, 'an expired node pause is not reported');
   assert.equal(buildPayload(config({ ...t.env, AGENT_MANAGER_NODE_ADDRESS: '192.168.40.83' }), t.env, T0, t.deps).address, '192.168.40.83');
+});
+
+test('with a pipeline dir the payload reports held_total, held_counted and duplicates_ignored from the real queue: a stale copy is ignored, a live draft counts', () => {
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  for (const d of ['adhoc', 'blocked', path.join('drafting', 'worker-cloud')]) fs.mkdirSync(path.join(pipe, 'queue', d), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'adhoc', 'stale.json'), JSON.stringify({ leasedTo: 'grimm' }));
+  fs.writeFileSync(path.join(pipe, 'queue', 'blocked', 'stale.json'), JSON.stringify({}));
+  fs.writeFileSync(path.join(pipe, 'queue', 'drafting', 'worker-cloud', 'live.json'), JSON.stringify({ leasedTo: 'grimm' }));
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  const p = buildPayload(config(env), env, T0, t.deps);
+  assert.deepEqual([p.held_total, p.held_counted, p.duplicates_ignored], [2, 1, 1]);
 });
 
 test('readCodeSha returns the sha for a 40-hex answer and passes git -C <dir> rev-parse HEAD', () => {
