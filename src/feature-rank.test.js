@@ -575,3 +575,125 @@ test('rankForTask with the queue given ranks a hub piece by its hub\'s slug; wit
     assert.equal(featureRank.rankForTask({ parentHub: 'hub-gone' }, undefined, { pipelineDir: dir }), null);
   });
 });
+
+// --- focusRepo(): the repo the pipeline works on, plus one audit line per focus change (HUB1170 1/2) ---
+function focusLines(dir) {
+  return readAuditLines(dir).filter((l) => 'focusRepo' in l);
+}
+
+test('focusRepo: returns the repo of the lowest-rank non-Done slug', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        b: { rank: 2, repo: 'repo-b' },
+        a: { rank: 1, repo: 'repo-a' },
+        c: { rank: 3, repo: 'repo-c' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-a');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: done features are skipped', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        a: { rank: 1, repo: 'repo-a', done: true },
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: entries without a repo are skipped', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        a: 1,
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: missing, broken, empty and done-only maps return null and do not throw', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'missing');
+
+      fs.writeFileSync(featureRank._getRankMapPath(null), '{bad');
+      featureRank._resetCache();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'broken');
+
+      fs.writeFileSync(featureRank._getRankMapPath(null), JSON.stringify({ ranks: {}, receivedAt: '2026-07-01T00:00:00.000Z', count: 0 }));
+      featureRank._resetCache();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'empty');
+
+      featureRank.writeRankMap({ a: { rank: 1, repo: 'repo-a', done: true } }, new Date());
+      featureRank._resetCache();
+      assert.doesNotThrow(() => assert.equal(featureRank.focusRepo(), null), 'done-only');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('focusRepo: one audit line per focus change, none for identical consecutive focus', () => {
+  const dir = makeTmpDir();
+  try {
+    withInstancesDir(dir, () => {
+      featureRank._resetCache();
+      featureRank._resetAudit();
+      featureRank.writeRankMap({
+        a: { rank: 1, repo: 'repo-a' },
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+
+      assert.equal(featureRank.focusRepo(), 'repo-a');
+      let lines = focusLines(dir);
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0].focusRepo, 'repo-a');
+      assert.equal(lines[0].slug, 'a');
+      assert.equal(lines[0].reason, 'top-ranked');
+      assert.ok(lines[0].ts, 'line has ts');
+
+      assert.equal(featureRank.focusRepo(), 'repo-a');
+      assert.equal(focusLines(dir).length, 1, 'same focus again adds no line');
+
+      featureRank.writeRankMap({
+        a: { rank: 1, repo: 'repo-a', done: true },
+        b: { rank: 2, repo: 'repo-b' },
+      }, new Date());
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+      lines = focusLines(dir);
+      assert.equal(lines.length, 2);
+      assert.equal(lines[1].focusRepo, 'repo-b');
+      assert.equal(lines[1].slug, 'b');
+
+      assert.equal(featureRank.focusRepo(), 'repo-b');
+      assert.equal(focusLines(dir).length, 2, 'repeat adds no line');
+    });
+  } finally {
+    cleanupDir(dir);
+  }
+});
