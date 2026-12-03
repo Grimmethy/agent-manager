@@ -88,6 +88,23 @@ test('an overdue lent lease answered in-progress renews the lease so it is not c
   } finally { await s.close(); }
 });
 
+test('an in-progress answer reclaims a lease that has already been renewed RENEW_CAP times', async () => {
+  const s = await start({ server: { settleAskNode: async () => 'in-progress' } });
+  try {
+    lendLease('T7', 'grimm', { now: T0 - 2 * HOUR, env: s.env });
+    const file = path.join(s.nodesDir, 'leases.json');
+    const all = JSON.parse(fs.readFileSync(file, 'utf8'));
+    all.T7.renewals = 2;
+    fs.writeFileSync(file, JSON.stringify(all));
+    writeTask(s.pipelineDir, 'T7');
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+    const lease = leaseFor('T7', s.env);
+    assert.equal(lease.state, 'expired', 'the lease is reclaimed, not renewed again');
+    assert.equal(lease.renewedAt, undefined, 'no renewal was recorded');
+  } finally { await s.close(); }
+});
+
 test('an overdue lent lease answered unknown returns the task to the pool and the same claim takes it', async () => {
   const s = await start({ server: { settleAskNode: async () => 'unknown' } });
   try {
