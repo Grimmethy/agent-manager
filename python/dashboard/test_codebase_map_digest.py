@@ -144,5 +144,87 @@ class TestChatInjection(unittest.TestCase):
         self.assertNotIn("CODEBASE MAP", sent[1])
 
 
+def _run_hook(monkeypatch, capsys, cwd, argv):
+    monkeypatch.chdir(cwd)
+    rc = codebase_map_digest.main(argv)
+    return rc, capsys.readouterr().out
+
+
+def test_env_root_prints_hook_json_when_cwd_is_outside_a_repo(monkeypatch, capsys):
+    with _repo() as repo, tempfile.TemporaryDirectory() as outside:
+        monkeypatch.setenv(codebase_map_digest.ROOT_ENV, repo)
+        rc, out = _run_hook(monkeypatch, capsys, outside, [])
+    assert rc == 0
+    payload = json.loads(out)["hookSpecificOutput"]
+    assert payload["hookEventName"] == "SessionStart"
+    assert "CODEBASE MAP" in payload["additionalContext"]
+
+
+def test_root_flag_prints_hook_json_with_env_unset(monkeypatch, capsys):
+    with _repo() as repo, tempfile.TemporaryDirectory() as outside:
+        monkeypatch.delenv(codebase_map_digest.ROOT_ENV, raising=False)
+        rc, out = _run_hook(monkeypatch, capsys, outside, ["--root", repo])
+    assert rc == 0
+    assert "CODEBASE MAP" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_bad_roots_print_nothing_and_return_zero(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as empty:
+        missing = str(Path(empty) / "nope")
+        monkeypatch.delenv(codebase_map_digest.ROOT_ENV, raising=False)
+        for argv in (["--root", missing], ["--root", empty]):
+            assert _run_hook(monkeypatch, capsys, empty, argv) == (0, "")
+        monkeypatch.setenv(codebase_map_digest.ROOT_ENV, missing)
+        assert _run_hook(monkeypatch, capsys, empty, []) == (0, "")
+
+
+def test_cwd_repo_wins_over_env_root(monkeypatch, capsys):
+    with _repo() as cwd_repo, _repo("## Section 1\n\n| Zeta | x |\n") as env_repo:
+        sub = Path(cwd_repo) / "src"
+        sub.mkdir()
+        monkeypatch.setenv(codebase_map_digest.ROOT_ENV, env_repo)
+        rc, out = _run_hook(monkeypatch, capsys, sub, [])
+    assert rc == 0
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Workers" in ctx
+    assert "Zeta" not in ctx
+
+
+def test_empty_or_unset_env_var_is_silent(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as outside:
+        for value in ("", None):
+            if value is None:
+                monkeypatch.delenv(codebase_map_digest.ROOT_ENV, raising=False)
+            else:
+                monkeypatch.setenv(codebase_map_digest.ROOT_ENV, value)
+            assert _run_hook(monkeypatch, capsys, outside, []) == (0, "")
+
+
+def test_root_flag_takes_precedence_over_env(monkeypatch, capsys):
+    with _repo() as good, _repo("## Section 1\n\n| Zeta | x |\n") as other, \
+            tempfile.TemporaryDirectory() as outside:
+        monkeypatch.setenv(codebase_map_digest.ROOT_ENV, other)
+        rc, out = _run_hook(monkeypatch, capsys, outside, ["--root", good])
+    assert rc == 0
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Workers" in ctx
+    assert "Zeta" not in ctx
+
+
+def test_bare_root_flag_is_silent_and_returns_zero(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as outside:
+        monkeypatch.delenv(codebase_map_digest.ROOT_ENV, raising=False)
+        rc, out = _run_hook(monkeypatch, capsys, outside, ["--root"])
+    assert (rc, out) == (0, "")
+
+
+def test_unknown_args_are_ignored(monkeypatch, capsys):
+    with _repo() as repo, tempfile.TemporaryDirectory() as outside:
+        monkeypatch.delenv(codebase_map_digest.ROOT_ENV, raising=False)
+        rc, out = _run_hook(monkeypatch, capsys, outside, ["--bogus", "x", "--root", repo])
+    assert rc == 0
+    assert "CODEBASE MAP" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+
 if __name__ == "__main__":
     unittest.main()
