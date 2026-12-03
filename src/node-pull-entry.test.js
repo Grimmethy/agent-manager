@@ -96,8 +96,8 @@ test('FF-1: a drafting record with deferUntil in the future is not counted as he
   // No deferUntil: should be counted (unchanged behavior)
   put(pipelineDir, path.join('drafting', 'worker-x'), 'none', { leasedTo: NODE });
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'past + none still hold the node');
-  const held = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held, 2, 'past and none count, future does not');
+  const { held_counted } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 2, 'past and none count, future does not');
 });
 
 test('FF-1: adhoc/pending records are never filtered by deferUntil', (t) => {
@@ -105,8 +105,8 @@ test('FF-1: adhoc/pending records are never filtered by deferUntil', (t) => {
   // adhoc with future deferUntil still counts (deferUntil only matters for drafting)
   put(pipelineDir, 'adhoc', 'adhoc-deferred', { leasedTo: NODE, deferUntil: new Date(Date.now() + 3600000).toISOString() });
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false);
-  const held = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held, 1);
+  const { held_counted } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
 });
 
 test('an unset node id or pipeline dir, and an unreadable directory, count as not free', (t) => {
@@ -253,7 +253,10 @@ test('held records add up across adhoc, pending and a drafting worker folder', (
   const { env, pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'a1', { leasedTo: NODE });
   put(pipelineDir, path.join('drafting', 'worker-a'), 'd1', { leasedTo: NODE });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 2);
+  const { held_counted, held_total, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 2);
+  assert.equal(held_total, 2);
+  assert.equal(duplicates_ignored, 0);
   assert.equal(buildDaemonDeps({ ...env, AGENT_MANAGER_NODE_MAX_TASKS: '2' }).isWorkerFree(), false, 'two held with limit 2');
   assert.equal(buildDaemonDeps({ ...env, AGENT_MANAGER_NODE_MAX_TASKS: '8' }).isWorkerFree(), true, 'two held with limit 8');
 });
@@ -263,7 +266,10 @@ test('records leased to another node and records with no leasedTo are not counte
   put(pipelineDir, 'adhoc', 'o1', { leasedTo: 'someone-else' });
   put(pipelineDir, 'pending', 'p1', {});
   put(pipelineDir, path.join('drafting', 'worker-a'), 'o2', { leasedTo: 'wok' });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
+  const { held_counted, held_total, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 0);
+  assert.equal(held_total, 0);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('countHeldTasks skips an invalid json file and a non-json file', (t) => {
@@ -271,17 +277,29 @@ test('countHeldTasks skips an invalid json file and a non-json file', (t) => {
   put(pipelineDir, 'adhoc', 'ok', { leasedTo: NODE });
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'bad.json'), '{ not json');
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'note.txt'), JSON.stringify({ leasedTo: NODE }));
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, held_total, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(held_total, 1);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('countHeldTasks returns the exact number of held records: 0, 1 and 3', (t) => {
   const { pipelineDir } = setup(t);
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
+  const r0 = countHeldTasks(pipelineDir, NODE);
+  assert.equal(r0.held_counted, 0);
+  assert.equal(r0.held_total, 0);
+  assert.equal(r0.duplicates_ignored, 0);
   put(pipelineDir, 'pending', 'one', { leasedTo: NODE });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const r1 = countHeldTasks(pipelineDir, NODE);
+  assert.equal(r1.held_counted, 1);
+  assert.equal(r1.held_total, 1);
+  assert.equal(r1.duplicates_ignored, 0);
   put(pipelineDir, 'pending', 'two', { leasedTo: NODE });
   put(pipelineDir, path.join('drafting', 'worker-b'), 'three', { leasedTo: NODE });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 3);
+  const r3 = countHeldTasks(pipelineDir, NODE);
+  assert.equal(r3.held_counted, 3);
+  assert.equal(r3.held_total, 3);
+  assert.equal(r3.duplicates_ignored, 0);
 });
 
 test('an unset node id or pipeline dir is still not free with a high limit', (t) => {
@@ -305,8 +323,12 @@ for (const sib of ['needs-clarification', 'blocked', 'node-sent', 'node-refused'
     const { env, pipelineDir } = setup(t);
     put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
     put(pipelineDir, sib, 'dup', {});
-    assert.equal(countHeldTasks(pipelineDir, NODE), 0);
-    assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+    // Under the new timestamp rule, terminal copies without attempt/leaseAt
+    // cannot suppress live work; the adhoc record is held_counted.
+    const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+    assert.equal(held_counted, 1, 'adhoc record is live when terminal copy has no timestamp');
+    assert.equal(duplicates_ignored, 0);
+    assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'one held keeps worker busy');
   });
 }
 
@@ -314,21 +336,29 @@ test('a leased pending record also present in node-sent is not counted', (t) => 
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'pending', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'node-sent', 'dup', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
+  // Under the new timestamp rule, a terminal copy without attempt/leaseAt
+  // cannot suppress; the pending record is held_counted.
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1, 'pending record is live when terminal copy has no timestamp');
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('the same name in done (not a dead-duplicate directory) still counts', (t) => {
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'done', 'dup', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('a leased drafting record with a same-named needs-clarification file still counts', (t) => {
   const { env, pipelineDir } = setup(t);
   put(pipelineDir, path.join('drafting', 'worker-x'), 'dup', { leasedTo: NODE });
   put(pipelineDir, 'needs-clarification', 'dup', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(duplicates_ignored, 0);
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false);
 });
 
@@ -336,7 +366,9 @@ test('a different name in needs-clarification does not make a leased adhoc recor
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'a1', { leasedTo: NODE });
   put(pipelineDir, 'needs-clarification', 'b1', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('three dead duplicates do not hold slots: with limit 3 the worker is free', (t) => {
@@ -346,8 +378,13 @@ test('three dead duplicates do not hold slots: with limit 3 the worker is free',
     put(pipelineDir, 'adhoc', 'dup' + i, { leasedTo: NODE });
     put(pipelineDir, siblings[i], 'dup' + i, {});
   }
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
-  assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+  // Under the new timestamp rule, terminal copies without attempt/leaseAt
+  // cannot suppress; all three adhoc records are held_counted.
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 3, 'all three adhoc records are live');
+  assert.equal(duplicates_ignored, 0);
+  // held_counted (3) is not less than maxTasks (3), so the worker is not free.
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false);
 });
 
 test('isDeadDuplicate: exact names in a sibling are dead; drafting, prefixes, other queues and missing directories are not', (t) => {
