@@ -326,6 +326,32 @@ def api_queue_state(state):
         page = ordered[offset:offset + limit] if limit is not None else ordered[offset:]
         return jsonify({"items": page, "total": total})
 
+    # Cold call on a large state dir (e.g. done/) used to re-parse every record on
+    # each 5s poll -- same symptom the adhoc route already fixed. A short TTL cache
+    # keyed by (state, source_filter) plus a lock held across the compute means a
+    # cold call pays the parse cost once and overlapping callers share that result.
+    cache_key = (state, source_filter)
+    with _queue_lock:
+        hit = _queue_state_cache.get(cache_key)
+        if hit and time.monotonic() - hit[0] < _QUEUE_TTL_S:
+            entries, total = hit[1]
+        else:
+            entries, total = _compute_queue_page(qdir, state, source_filter, offset, limit)
+            _queue_state_cache[cache_key] = (time.monotonic(), (entries, total))
+    return jsonify({"items": entries, "total": total})
+
+
+# /api/queue/<state> walks a single state dir (often done/ with thousands of records),
+# parsing each JSON file on every poll. A short TTL cache keyed by (state, source_filter)
+# plus a lock held across the compute means a cold call pays the parse cost once and
+# overlapping callers share that result. Same pattern as the adhoc route cache below.
+_QUEUE_TTL_S = 3.0
+_queue_state_cache = {}  # (state, source_filter) -> (monotonic time, (entries, total))
+_queue_lock = threading.Lock()
+
+
+def _compute_queue_page(qdir, state, source_filter, offset, limit):
+    """Uncached body of the /api/queue/<state> state-dir branch."""
     entries = []
     total = 0
     state_dir = qdir / state
@@ -353,7 +379,7 @@ def api_queue_state(state):
                 data = read_json_safe(f)
                 if data:
                     entries.append(task_summary(data, f.stem))
-    return jsonify({"items": entries, "total": total})
+    return entries, total
 
 
 # /api/adhoc-tasks walks queue/adhoc, drafting/ and every queue state, parsing each JSON
