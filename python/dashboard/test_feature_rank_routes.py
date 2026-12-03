@@ -49,15 +49,35 @@ class PureTest(unittest.TestCase):
         self.assertEqual(seen, [("write", {"b": 2, "a": 1})])
 
     def test_status_passes_the_command_answer_through_and_counts_a_broken_command_as_unreadable(self):
-        good = {"ranks": {"a": 1}, "receivedAt": "T", "count": 1, "synced": True, "reason": None}
+        good = {"ranks": {"a": 1}, "meta": {}, "receivedAt": "T", "count": 1, "synced": True, "reason": None}
         self.assertEqual(route.status(run=fake_run(json.dumps(good))), good)
-        unreadable = {"ranks": {}, "receivedAt": None, "count": 0, "synced": False, "reason": "unreadable"}
+        unreadable = {"ranks": {}, "meta": {}, "receivedAt": None, "count": 0, "synced": False, "reason": "unreadable"}
         self.assertEqual(route.status(run=fake_run("", 1, "boom")), unreadable)
         self.assertEqual(route.status(run=fake_run("not json")), unreadable)
 
         def missing(*_a):
             raise FileNotFoundError("node")
         self.assertEqual(route.status(run=missing), unreadable)
+
+    def test_status_passes_meta_through_unchanged_and_defaults_it_to_an_empty_object(self):
+        meta = {"a": {"rank": 1, "repo": "x", "done": True}}
+        answer = {"ranks": {"a": 1}, "meta": meta, "receivedAt": "T", "count": 1, "synced": True, "reason": None}
+        self.assertEqual(route.status(run=fake_run(json.dumps(answer)))["meta"], meta)
+        without = {"ranks": {"a": 1}, "receivedAt": "T", "count": 1, "synced": True, "reason": None}
+        self.assertEqual(route.status(run=fake_run(json.dumps(without)))["meta"], {})
+
+    def test_get_route_returns_meta_from_the_status_answer(self):
+        meta = {"a": {"rank": 1, "repo": "x", "done": True}}
+        answer = {"ranks": {"a": 1}, "meta": meta, "receivedAt": "T", "count": 1, "synced": True, "reason": None}
+        with mock.patch.object(route, "_run_node", fake_run(json.dumps(answer))):
+            got = app.app.test_client().get("/api/feature-rank").get_json()
+        self.assertEqual(got["meta"], meta)
+        self.assertEqual(set(got), {"ranks", "meta", "receivedAt", "count", "synced", "reason"})
+
+    def test_push_maps_a_refused_object_value_to_400(self):
+        refused = fake_run('{"ok": false, "error": "feature-rank: done for \\"a\\" must be a boolean"}\n', 1)
+        payload, code = route.push({"a": {"rank": 1, "done": "yes"}}, run=refused)
+        self.assertEqual((code, payload["ok"]), (400, False))
 
 
 class EndToEndTest(unittest.TestCase):

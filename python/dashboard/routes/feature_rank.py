@@ -1,7 +1,7 @@
 """GET and POST /api/feature-rank: the owner's Feature Forge ranking, as the pipeline sees it (feature pipeline-claims-tasks-by-feature-rank, FF-1/1b).
 
 POST takes the WHOLE ordering as JSON {slug: integer rank, ...}; it replaces the old map. Answers {ok: true, count, receivedAt}, or 400 with {ok: false, error} when the map is
-refused (not an object, empty, a rank that is not an integer, too many entries); a refused push leaves the old file untouched. GET answers {ranks, receivedAt, count, synced, reason}:
+refused (not an object, empty, a rank that is not an integer, too many entries); a refused push leaves the old file untouched. GET answers {ranks, meta, receivedAt, count, synced, reason} (meta: slug -> {repo?, done?}, {} when absent):
 synced is false with reason missing, unreadable or empty when the map cannot be used.
 
 The rules live in src/feature-rank.js only: both routes run `node src/feature-rank.js write|status` (the map goes in on stdin), so the two languages cannot drift. The Feature Forge
@@ -59,8 +59,9 @@ def status(run=None):
     except Exception:  # noqa: BLE001
         data = None
     if not data or not isinstance(data.get("ranks"), dict):
-        return {"ranks": {}, "receivedAt": None, "count": 0, "synced": False, "reason": "unreadable"}
-    return {"ranks": data["ranks"], "receivedAt": data.get("receivedAt"), "count": data.get("count") or 0, "synced": data.get("synced") is True, "reason": data.get("reason")}
+        return {"ranks": {}, "meta": {}, "receivedAt": None, "count": 0, "synced": False, "reason": "unreadable"}
+    meta = data["meta"] if isinstance(data.get("meta"), dict) else {}
+    return {"ranks": data["ranks"], "meta": meta, "receivedAt": data.get("receivedAt"), "count": data.get("count") or 0, "synced": data.get("synced") is True, "reason": data.get("reason")}
 
 
 @feature_rank_bp.route("/api/feature-rank", methods=["GET"])
