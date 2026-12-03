@@ -1013,7 +1013,7 @@ test('a research task runs its Claude implement pass when research_task IS in AG
     try {
       await draftTask(task, {
         localCall: async () => ({ response: 'plan', degenerate: null, attempts: 1 }),
-        withLockFn: async (dir2, fn) => fn(), draftResearchImplementFn, isClaudePausedFn: () => false,
+        withLockFn: async (dir2, fn) => fn(), draftResearchImplementFn,
       });
       assert.equal(claudeCalled, true);
     } finally {
@@ -1070,7 +1070,6 @@ test('routing: "Research: current state of X" routes to draftResearchImplementFn
         localCall: c.localCall,
         withLockFn: async (dir2, fn) => fn(),
         draftResearchImplementFn: c.draftResearchImplementFn,
-        isClaudePausedFn: () => false,
       });
       assert.equal(c.researchCalls, 1, 'draftResearchImplementFn should be called exactly once');
       assert.equal(c.localCallCount, 0, 'the plan-stage localCall must NOT be called for a research-routed task');
@@ -1119,7 +1118,6 @@ test('routing: "  research: something  " (padded, lowercase) still routes to dra
         localCall: c.localCall,
         withLockFn: async (dir2, fn) => fn(),
         draftResearchImplementFn: c.draftResearchImplementFn,
-        isClaudePausedFn: () => false,
       });
       assert.equal(c.researchCalls, 1, 'trimmed + lowercased "research:" title should still match');
       assert.equal(c.localCallCount, 0, 'the plan-stage localCall must NOT be called');
@@ -3567,7 +3565,7 @@ test('draftTask grants the plan call real WebSearch/WebFetch tool access for a r
     };
 
     try {
-      await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn(), draftResearchImplementFn, isClaudePausedFn: () => false });
+      await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn(), draftResearchImplementFn });
       assert.equal(capturedOpts.allowedTools, 'WebSearch,WebFetch');
       assert.equal(capturedOpts.maxTurns, 8);
     } finally {
