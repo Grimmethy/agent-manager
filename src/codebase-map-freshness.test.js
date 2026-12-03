@@ -9,7 +9,7 @@
 // registry the way src/task-sources.js's own drift-scan.js PAIRS mechanism expects).
 //
 // Proves that each cited file exists, and that each #symbol anchor's symbol is still defined in its file (a definition-shaped
-// match, not a full parse). Line ranges are never verified -- the doc's own header states that limitation explicitly. A test that tried to verify line numbers too would need
+// match, not a full parse). Line ranges are checked by a counted, ratcheting test: every cited range whose end line runs past the end of its file is an overrun, and the test fails only when the count exceeds KNOWN_OVERRUN_CEILING (a ratchet to lower as the map worker fixes rows, never to raise). An exact line-number check would need
 // updating every time an unrelated edit shifted a few lines, which is exactly the kind
 // of maintenance burden this mechanism exists to avoid.
 
@@ -109,6 +109,86 @@ function findDriftedSymbols(anchors, { read, ignored }) {
   }
   return drifted;
 }
+
+// Ratchet: the number of cited line ranges (one per citation, so a range cited in two rows counts twice) that run past the end of their file, as measured on master by this check. Lower it as the map worker fixes rows; never raise it. Measured figure is 18 (the task's 14 was stale).
+const KNOWN_OVERRUN_CEILING = 18;
+
+// Every path:start-end span in the doc (including the multi-range form path:5, 9-12 and anchored path:start-end#symbol spans) as { path, start, end }.
+// A single-line citation path:N yields start === end.
+function extractCitedRanges(markdown) {
+  const backtickSpans = markdown.match(/`[^`]+`/g) || [];
+  const ranges = [];
+  for (const span of backtickSpans) {
+    const content = span.slice(1, -1);
+    const m = content.match(/^([A-Za-z0-9_./-]+\.(?:js|py|md|json)):([\d,\s-]+?)(?:#[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)?$/);
+    if (!m) continue;
+    for (const part of m[2].split(',')) {
+      const r = part.trim().match(/^(\d+)(?:-(\d+))?$/);
+      if (!r) continue;
+      const start = Number(r[1]);
+      const end = r[2] === undefined ? start : Number(r[2]);
+      ranges.push({ path: m[1], start, end });
+    }
+  }
+  return ranges;
+}
+
+// Reports every cited range whose end line is past the number of lines in its resolved file. Ignored (host-local) and unreadable files are skipped.
+function findOverrunRanges(ranges, { read, ignored }) {
+  const overruns = [];
+  for (const range of ranges) {
+    const resolved = resolveShorthand(range.path);
+    if (ignored(resolved)) continue;
+    const source = read(resolved);
+    if (source == null) continue;
+    const lines = source.split('\n');
+    if (lines[lines.length - 1] === '') lines.pop();
+    if (range.end > lines.length) {
+      overruns.push(`${range.path}:${range.start}-${range.end} -> ${resolved} (file has ${lines.length} lines)`);
+    }
+  }
+  return overruns;
+}
+
+// Counted, ratcheting check: fails only above KNOWN_OVERRUN_CEILING and prints every overrun.
+test('cited line ranges past the end of their file stay within KNOWN_OVERRUN_CEILING', () => {
+  const markdown = fs.readFileSync(DOC_PATH, 'utf8');
+  const ranges = extractCitedRanges(markdown);
+  assert.ok(ranges.length > 10, `expected to extract a substantial number of cited ranges, got ${ranges.length} -- extraction regex may be broken`);
+
+  const read = (rel) => { try { return fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'); } catch { return null; } };
+  const overruns = findOverrunRanges(ranges, { read, ignored: isGitIgnored });
+  const list = overruns.join('\n');
+  assert.ok(overruns.length <= KNOWN_OVERRUN_CEILING, `${overruns.length} cited line range(s) run past the end of their file, above KNOWN_OVERRUN_CEILING=${KNOWN_OVERRUN_CEILING} -- fix the rows, then lower the ceiling:\n${list}`);
+  if (overruns.length > 0) console.warn(`codebase-map.md: ${overruns.length} cited line range(s) run past the end of their file (within KNOWN_OVERRUN_CEILING=${KNOWN_OVERRUN_CEILING}):\n${list}`);
+});
+
+test('findOverrunRanges passes an in-range citation and reports an overrun with its cited and resolved paths', () => {
+  const files = { 'src/ok.js': 'a\nb\nc\n', 'src/short.js': 'x\ny\n' };
+  const read = (rel) => files[rel] ?? null;
+  const ignored = () => false;
+  assert.deepEqual(findOverrunRanges([{ path: 'src/ok.js', start: 1, end: 3 }], { read, ignored }), []);
+  assert.deepEqual(findOverrunRanges([{ path: 'src/short.js', start: 1, end: 5 }], { read, ignored }),
+    ['src/short.js:1-5 -> src/short.js (file has 2 lines)']);
+});
+
+test('extractCitedRanges keeps single, multi-range and anchored spans, and findOverrunRanges checks each range', () => {
+  assert.deepEqual(extractCitedRanges('`src/a.js:7` `src/b.js:10-20#foo`'),
+    [{ path: 'src/a.js', start: 7, end: 7 }, { path: 'src/b.js', start: 10, end: 20 }]);
+  const multi = extractCitedRanges('see `app.py:5, 9-12`');
+  assert.deepEqual(multi, [{ path: 'app.py', start: 5, end: 5 }, { path: 'app.py', start: 9, end: 12 }]);
+  const overruns = findOverrunRanges(multi, { read: () => 'l\n'.repeat(10), ignored: () => false });
+  assert.equal(overruns.length, 1);
+  assert.match(overruns[0], /^app\.py:9-12 -> python\/dashboard\/app\.py/);
+});
+
+test('findOverrunRanges skips an ignored or unreadable path even when its range would overrun', () => {
+  let readCalls = 0;
+  const read = () => { readCalls += 1; return 'a\n'; };
+  assert.deepEqual(findOverrunRanges([{ path: 'plugins.json', start: 1, end: 99 }], { read, ignored: () => true }), []);
+  assert.equal(readCalls, 0);
+  assert.deepEqual(findOverrunRanges([{ path: 'src/gone.js', start: 1, end: 99 }], { read: () => null, ignored: () => false }), []);
+});
 
 test('every file path cited in docs/agents/codebase-map.md still exists', () => {
   const markdown = fs.readFileSync(DOC_PATH, 'utf8');
