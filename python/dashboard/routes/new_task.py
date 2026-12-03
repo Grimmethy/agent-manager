@@ -36,6 +36,13 @@ def api_new_task():
     raised_from = _clean(body.get("raisedFrom"))
     repo = _clean(body.get("repo"))
     premium = body.get("premium") is True
+    replaces_in = body.get("replaces")
+    if replaces_in is None:
+        replaces = []
+    elif isinstance(replaces_in, list) and all(isinstance(x, str) for x in replaces_in):
+        replaces = [x.strip() for x in replaces_in if x.strip()]
+    else:
+        abort(400, description="replaces must be a list of task id strings")
     if not title or not text:
         abort(400, description="title and text are required")
     if not repo:
@@ -60,7 +67,8 @@ def api_new_task():
     }
     if raised_from:
         payload["raisedFrom"] = raised_from
-
+    if replaces:
+        payload["replaces"] = replaces
     try:
         cp = subprocess.run(
             ["node", str(PACKAGE_ROOT / "src" / "queue-adhoc-submit.js"), json.dumps(payload)],
@@ -69,6 +77,9 @@ def api_new_task():
     except (OSError, subprocess.TimeoutExpired):
         abort(500, description="task submit did not complete")
     if cp.returncode != 0:
+        err = (cp.stderr or "").strip()
+        if "replaces target(s) not found" in err:
+            abort(400, description=err)
         abort(500, description="task submit failed")
     try:
         result = json.loads((cp.stdout or "").strip().splitlines()[-1])
