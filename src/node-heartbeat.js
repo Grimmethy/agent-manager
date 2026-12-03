@@ -146,13 +146,28 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null };
 }
 
-async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`)) {
-  const result = await runOnce({ env });
+// Node code sync (FF-6 / 6d): after a heartbeat the registry answered (result.sent is true), AGENT_MANAGER_CODE_PULL set to dry-run or on asks src/node-code-sync-run.js syncCode
+// to look for newer code wok published (and, with on, apply it). Off, unset or anything else returns before the sync module is even loaded. It runs after the result line is
+// printed, never changes the exit code or the printed line, and a failure is one stderr line. The checkout is the one this file runs from; the pipeline dir comes from
+// AGENT_MANAGER_PIPELINE_DIR. syncCode is injectable for tests.
+async function syncAfterHeartbeat(result, env, err, syncCode) {
+  if (!result || result.sent !== true) return;
+  if (!['dry-run', 'on'].includes(env.AGENT_MANAGER_CODE_PULL)) return;
+  try {
+    const sync = syncCode || require('./node-code-sync-run.js').syncCode;
+    await sync({ env, nodeRepoDir: path.resolve(__dirname, '..'), pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+  } catch (e) {
+    err(`code sync: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
+  const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
     err(result.error);
     return 2;
   }
   out(JSON.stringify(result));
+  await syncAfterHeartbeat(result, env, err, deps.syncCode);
   return 0;
 }
 
@@ -160,4 +175,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
