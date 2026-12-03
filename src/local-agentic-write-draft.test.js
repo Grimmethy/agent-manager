@@ -948,3 +948,101 @@ test('write tier: a Forge pause thrown from the pass is rethrown, an ordinary er
     delete require.cache[require.resolve('./local-agentic-write-draft.js')];
   }
 });
+
+// --- In-pass resume on premature budget-exhausted (HUB1146) --------------------------------------------------------------------------
+// The resume logic lives in the doRun closure inside draftAdhocViaLocalAgenticWrite. We test it
+// by stubbing runPlan (the model-call boundary) and verifying the resume happens exactly once
+// and only when the model tags budget-exhausted prematurely (under 80% of maxTurns).
+
+// Holds the repo env for the WHOLE async body (withRepo restores it at the first yield, which the resume's await always is).
+async function heldRepo(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1146-resume-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1146-apply-'));
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try { return await fn(); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    for (const d of [dir, applyClone]) fs.rmSync(d, { recursive: true, force: true });
+  }
+}
+
+test('write tier: premature budget-exhausted at turn 4 triggers one resume, task completes', async () => {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    // Bypass git worktree setup: run the doRun closure directly with a fake worktree dir
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: !/RESOLUTION: implemented/.test(r.response), blockedReason: 'turn budget exhausted: budget-exhausted', response: r.response };
+  };
+  try {
+    await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite, LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+      console.log('LOCAL_AGENTIC_WRITE_MAX_TURNS:', LOCAL_AGENTIC_WRITE_MAX_TURNS);
+      const task = { id: 'resume-1', source: 'manual', promptContext: { rawText: 'do it' } };
+      let callCount = 0;
+      const runPlan = async (opts) => {
+        callCount += 1;
+        console.log('runPlan call', callCount, 'turnsUsed:', opts.maxTurns);
+        if (callCount === 1) {
+          // First call: tag budget-exhausted at turn 4 (under 80% of 35 = 28)
+          return {
+            response: 'BLOCKER-TYPE: budget-exhausted\n\nI ran out of turns',
+            turnsUsed: 4,
+          };
+        } else {
+          // Second call (resume): complete the task
+          return {
+            response: 'RESOLUTION: implemented\n\nDone',
+            turnsUsed: 2,
+          };
+        }
+      };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      console.log('Result:', res);
+      console.log('callCount:', callCount);
+      assert.equal(callCount, 2, 'exactly one resume call');
+      assert.equal(res.succeeded, true);
+      assert.equal(res.blocked, false);
+      assert.equal(task.agenticContinuationCount, undefined, 'no continuation counted for in-pass resume');
+    });
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+  }
+});
+
+test('write tier: budget-exhausted tagged twice ends the pass, no second resume', async () => {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    // Bypass git worktree setup: run the doRun closure directly with a fake worktree dir
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: !/RESOLUTION: implemented/.test(r.response), blockedReason: 'turn budget exhausted: budget-exhausted', response: r.response };
+  };
+  try {
+    await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const task = { id: 'resume-2', source: 'manual', promptContext: { rawText: 'do it' } };
+      let callCount = 0;
+      const runPlan = async (opts) => {
+        callCount += 1;
+        // Both calls tag budget-exhausted prematurely
+        return {
+          response: 'BLOCKER-TYPE: budget-exhausted\n\nI ran out of turns',
+          turnsUsed: 4,
+        };
+      };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      assert.equal(callCount, 2, 'exactly two calls: initial + one resume');
+      assert.equal(res.succeeded, true);
+      assert.equal(res.blocked, true);
+      assert.match(res.blockedReason, /budget-exhausted|turn budget/i);
+    });
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+  }
+});
