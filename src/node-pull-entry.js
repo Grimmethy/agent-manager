@@ -129,11 +129,114 @@ function countLeasedIn(dir, nodeId, pipelineDir) {
   return count;
 }
 
-// How many claimed tasks this node holds: records leased to nodeId summed over claimDirs(pipelineDir). Unreadable directories throw as before.
+// Build a map from task id to the newest readable attempt/leaseAt timestamp
+// among all copies in the terminal directories (blocked, node-sent,
+// node-refused, node-outbox). A copy whose timestamp is unreadable is
+// excluded from the map and therefore cannot suppress live work.
+function buildTerminalStamps(pipelineDir) {
+  const terminalDirs = ['blocked', 'node-sent', 'node-refused', 'node-outbox'];
+  const queue = path.join(pipelineDir, 'queue');
+  const map = new Map();
+  for (const dir of terminalDirs) {
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(queue, dir), { withFileTypes: true });
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const filePath = path.join(queue, dir, entry.name);
+      let record;
+      try {
+        record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (e) {
+        continue;
+      }
+      if (!record || !record.id) continue;
+      const ts = newestTimestamp(record);
+      if (!Number.isFinite(ts)) continue;
+      const cur = map.get(record.id);
+      if (cur === undefined || ts > cur) map.set(record.id, ts);
+    }
+  }
+  return map;
+}
+
+// Return the newest readable attempt/leaseAt timestamp in a record, or NaN
+// when neither field is present or parseable.
+function newestTimestamp(record) {
+  let best = NaN;
+  for (const field of ['attemptAt', 'leaseAt']) {
+    if (record[field] == null) continue;
+    const t = Date.parse(record[field]);
+    if (Number.isFinite(t) && t > best) best = t;
+  }
+  return best;
+}
+
+// How many claimed tasks this node holds, with duplicate-aware suppression:
+// a leased record is suppressed (duplicates_ignored) only when a terminal copy
+// (blocked/, node-sent/, node-refused/, node-outbox/) of the same id has an
+// attempt or leaseAt timestamp at least as new. Unreadable timestamps on
+// either side mean the record is live (held_counted). Returns
+// { held_total, held_counted, duplicates_ignored }.
 function countHeldTasks(pipelineDir, nodeId) {
-  let total = 0;
-  for (const dir of claimDirs(pipelineDir)) total += countLeasedIn(dir, nodeId, pipelineDir);
-  return total;
+  const terminalStamps = buildTerminalStamps(pipelineDir);
+  let held_total = 0;
+  let held_counted = 0;
+  let duplicates_ignored = 0;
+  for (const dir of claimDirs(pipelineDir)) {
+    const queueName = path.relative(path.join(pipelineDir, 'queue'), dir);
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw e;
+    }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      // FF-1: a drafting record whose deferUntil is still in the future cannot
+      // keep the node at its cap -- it is waiting for a deadline, not doing
+      // work. Skip it from all counts.
+      if (queueName.startsWith('drafting/')) {
+        const filePath = path.join(pipelineDir, 'queue', queueName, name);
+        let record;
+        try {
+          record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        } catch (e) {
+          continue;
+        }
+        if (record && record.deferUntil) {
+          const until = Date.parse(record.deferUntil);
+          if (Number.isFinite(until) && until > Date.now()) continue;
+        }
+      }
+      const filePath = path.join(pipelineDir, 'queue', queueName, name);
+      let record;
+      try {
+        record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (e) {
+        continue;
+      }
+      if (!record || record.leasedTo !== nodeId) continue;
+      held_total += 1;
+      const recordId = record.id;
+      const recordTs = newestTimestamp(record);
+      const terminalTs = recordId ? terminalStamps.get(recordId) : undefined;
+      // Suppress only when a terminal copy exists with a timestamp at least
+      // as new as this record's own. Unreadable timestamps on either side
+      // mean the record is live.
+      if (terminalTs !== undefined && Number.isFinite(recordTs) && terminalTs >= recordTs) {
+        duplicates_ignored += 1;
+      } else {
+        held_counted += 1;
+      }
+    }
+  }
+  return { held_total, held_counted, duplicates_ignored };
 }
 
 // AGENT_MANAGER_NODE_MAX_TASKS: a whole number from 1 to 8 (surrounding spaces allowed); unset, empty or anything else means 1. Never throws.
@@ -169,7 +272,8 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       const nodeId = String(env.AGENT_MANAGER_NODE_ID || '').trim();
       if (!pipelineDir || !nodeId) return false;
       try {
-        return countHeldTasks(pipelineDir, nodeId) < maxTasks(env);
+        const { held_counted } = countHeldTasks(pipelineDir, nodeId);
+        return held_counted < maxTasks(env);
       } catch (e) {
         return false;
       }
