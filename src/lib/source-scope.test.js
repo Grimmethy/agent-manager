@@ -113,3 +113,47 @@ test('claim: a pending core-scope task is not claimable on another project (even
   withRepo(PACKAGE_ROOT, () => assert.ok(pickClaimableTasks(mk(), 'worker-3090').includes('audit.json')));
   clearRegistry();
 });
+
+// --- activeRepoIsCore with pipelineDir: focusRepo fallback behavior ---
+
+test('activeRepoIsCore(pipelineDir): when focusRepo returns null, falls back to config.repoRoot', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scope-focus-null-'));
+  try {
+    // No rank map -> focusRepo returns null -> should use config.repoRoot
+    const result = require('./source-scope.js').activeRepoIsCore(dir);
+    const expected = require('./source-scope.js').activeRepoIsCore();
+    assert.equal(result, expected, 'null focus should fall back to config.repoRoot');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('activeRepoIsCore(pipelineDir): when focusRepo returns a repo, uses that repo', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scope-focus-repo-'));
+  try {
+    // Create a rank map that points to PACKAGE_ROOT (agent-manager)
+    const instancesDir = path.join(dir, 'instances');
+    fs.mkdirSync(instancesDir, { recursive: true });
+    const rankMap = {
+      ranks: { 'test-feature': 1 },
+      meta: { 'test-feature': { repo: PACKAGE_ROOT } },
+      receivedAt: new Date().toISOString(),
+      count: 1,
+    };
+    fs.writeFileSync(path.join(instancesDir, 'feature-rank.json'), JSON.stringify(rankMap));
+
+    // Set AGENT_MANAGER_REPO_ROOT to something else (so config.repoRoot would return false)
+    const saved = process.env.AGENT_MANAGER_REPO_ROOT;
+    process.env.AGENT_MANAGER_REPO_ROOT = '/some/other/repo';
+    try {
+      const result = require('./source-scope.js').activeRepoIsCore(dir);
+      // focusRepo should return PACKAGE_ROOT, isCoreRepo should return true
+      assert.equal(result, true, 'should use focus repo when available');
+    } finally {
+      if (saved === undefined) delete process.env.AGENT_MANAGER_REPO_ROOT;
+      else process.env.AGENT_MANAGER_REPO_ROOT = saved;
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
