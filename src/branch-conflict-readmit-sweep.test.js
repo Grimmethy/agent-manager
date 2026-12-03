@@ -482,3 +482,94 @@ test('journal mode: a run with no candidate still stamps the scan and consumes i
   assert.equal(third.journal.idle, true);
   assert.deepEqual(g.calls, [], 'no git call, so no fetch, in any of the three runs');
 });
+
+
+// ---- scan gate (HUB1162 2/2): skip only when journal on, nothing pending, base sha unchanged and deadline (2 reconcile periods) not reached ----
+const RECON = { AGENT_MANAGER_EVENTS_RECONCILE_SECS: '60' };   // reconcile every 60s, so the deadline is 120s
+const scanOf = (w) => JSON.parse(fs.readFileSync(path.join(w.pipelineDir, 'queue-events', 'conflict-readmit.scan.json'), 'utf8'));
+const originMainSha = (w) => git(w.repo, 'rev-parse', 'origin/main').trim();
+
+test('gate: base unchanged, nothing pending, deadline not reached -> skipped goes 0 to 1 with no listing, no fetch, at unchanged', async () => {
+  const w = quietWorld();
+  const c = countingFs();
+  const t0 = Date.now();
+  await run(w, t0, { fsImpl: c.impl, env: RECON, git: gitCounter(), requeue: async () => ({ ok: true }) });
+  assert.equal(scanOf(w).skipped, undefined);
+  const listed = c.doneListings();
+  const g = gitCounter();
+  const s = await run(w, t0 + 90 * 1000, { fsImpl: c.impl, env: RECON, git: g });
+  assert.equal(s.checked, 0);
+  assert.equal(c.doneListings(), listed, 'the skipped run made no done/ listing');
+  assert.equal(g.calls.length, 0, 'and no fetch, rev-parse or rev-list');
+  const scan = scanOf(w);
+  assert.equal(scan.skipped, 1);
+  assert.equal(scan.lastSkipAt, t0 + 90 * 1000);
+  assert.equal(scan.at, t0);
+});
+
+test('gate: base moved -> full scan runs and baseSha is rewritten', async () => {
+  const w = quietWorld();
+  const t0 = Date.now();
+  await run(w, t0, { env: RECON, requeue: async () => ({ ok: true }) });
+  const before = scanOf(w).baseSha;
+  w.commitOnMain('b.txt', 'b-moved\n');
+  const c = countingFs();
+  await run(w, t0 + 90 * 1000, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
+  assert.equal(c.doneListings(), 1, 'the full listing ran');
+  const scan = scanOf(w);
+  assert.notEqual(scan.baseSha, before);
+  assert.equal(scan.baseSha, originMainSha(w));
+  assert.equal(scan.at, t0 + 90 * 1000);
+  assert.equal(scan.skipped, undefined);
+});
+
+test('gate: no state file -> the first run is a full scan and writes baseSha', async () => {
+  const w = quietWorld();
+  const c = countingFs();
+  const t0 = Date.now();
+  assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue-events', 'conflict-readmit.scan.json')), false);
+  await run(w, t0, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
+  assert.equal(c.doneListings(), 1);
+  const scan = scanOf(w);
+  assert.equal(scan.baseSha, originMainSha(w));
+  assert.equal(scan.at, t0);
+});
+
+test('gate: deadline passed with base unchanged -> full scan runs', async () => {
+  const w = quietWorld();
+  const c = countingFs();
+  const t0 = Date.now();
+  await run(w, t0, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
+  await run(w, t0 + 130 * 1000, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
+  assert.equal(c.doneListings(), 2, 'the second run listed done/');
+  assert.equal(scanOf(w).skipped, undefined);
+  assert.equal(scanOf(w).at, t0 + 130 * 1000);
+});
+
+test('gate: one pending sighting with base unchanged -> no skip; the next run after settling requeues it', async () => {
+  const w = conflictWorld();
+  const c = countingFs();
+  const t0 = Date.now();
+  const calls = [];
+  const requeue = async (...a) => { calls.push(a); return { ok: true }; };
+  const s1 = await run(w, t0, { fsImpl: c.impl, env: RECON, requeue });
+  assert.equal(s1.observed.length, 1);
+  const s2 = await run(w, t0 + 90 * 1000, { fsImpl: c.impl, env: RECON, requeue });
+  assert.equal(s2.settling.length, 1, 'the pending sighting was revisited, not skipped');
+  assert.equal(scanOf(w).skipped, undefined);
+  assert.equal(calls.length, 0);
+  const s3 = await run(w, t0 + SETTLE_MS + 1000, { fsImpl: c.impl, env: RECON, requeue });
+  assert.equal(s3.requeued.length, 1);
+  assert.equal(calls.length, 1);
+});
+
+test('gate: a branch_merged event with base unchanged and deadline not reached is still handled, not swallowed', async () => {
+  const w = quietWorld();
+  const c = countingFs();
+  const t0 = Date.now();
+  await run(w, t0, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
+  merged(w);
+  await run(w, t0 + 90 * 1000, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
+  assert.equal(c.doneListings(), 2, 'the merge event forced a listing');
+  assert.equal(scanOf(w).skipped, undefined);
+});

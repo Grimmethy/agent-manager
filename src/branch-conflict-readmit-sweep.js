@@ -31,6 +31,10 @@
 // (default 1800), to catch main moving without an announcement (a direct push); a conflict that reconcile scan newly observes while no merge event was drained is counted with
 // recordCorrection (the first run is the catch-up and counts nothing). Position and scan time advance only after a run with no errors and no failed conflict check.
 // AGENT_MANAGER_QUEUE_EVENTS=off restores the old full listing on every run exactly. An idle run makes no git call at all, fetch included; every other run fetches once, after the cheap local filters and only when a candidate is left (the pool rescan rule).
+// Bounded delay (skip gate, 2026-12-03): with the journal on, no branch_merged event and no pending sighting, a reconcile-due run whose base ref (readBaseSha, a local
+// ref-file read, no git process) equals the baseSha stored at the last full scan is skipped until 2 * AGENT_MANAGER_EVENTS_RECONCILE_SECS after that scan. So a conflict
+// against an unchanged base is seen at most 2 reconcile periods late; a moved base, a pending sighting or a merge event forces the full scan at once. Every deferral is
+// counted in `skipped` (with `lastSkipAt`) in queue-events/conflict-readmit.scan.json. No timer is added.
 // CLI: node branch-conflict-readmit-sweep.js [--dry-run]
 
 const fs = require('fs');
@@ -39,6 +43,7 @@ const { execFileSync } = require('child_process');
 const { liveSiblingsOnBranch, buildQueueSnapshot, bare } = require('./lib/shared-branch.js');
 const queueEvents = require('./queue-events.js');
 const { requeueBlockedTask } = require('./chat-task-requeue.js');
+const { readBaseSha } = require('./base-ref-sha.js');
 
 const SETTLE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 1;
@@ -155,10 +160,16 @@ async function sweepBranchConflicts({
   const nextState = {};
   const doneDir = path.join(queueDir, 'done');
   const listDone = () => { try { return fsImpl.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return []; } };
+  const writeScan = (data) => {
+    fsImpl.mkdirSync(path.dirname(scanStatePath(pipelineDir)), { recursive: true });
+    fsImpl.writeFileSync(scanStatePath(pipelineDir), JSON.stringify(data));
+  };
 
   // ---- which done/ files to examine this run ----
   let names;
   let drained = null;
+  let scanState = null;                                    // the scan stamp as read (at, baseSha, skipped, lastSkipAt); null when absent
+  let baseNow = null;                                      // origin/<main> sha read from the local ref this run
   let fullScan = true;
   let reconcile = false;
   let mergeEvent = false;
@@ -166,11 +177,19 @@ async function sweepBranchConflicts({
     names = listDone();
   } else {
     drained = queueEvents.drain(pipelineDir, CONSUMER, { fs: fsImpl });
-    let scan = null;
-    try { scan = JSON.parse(fsImpl.readFileSync(scanStatePath(pipelineDir), 'utf8')); } catch { scan = null; }
+    try { scanState = JSON.parse(fsImpl.readFileSync(scanStatePath(pipelineDir), 'utf8')); } catch { scanState = null; }
+    const scan = scanState;
     fullScan = !scan || !Number.isFinite(scan.at) || now - scan.at >= reconcileMs(env);
     reconcile = fullScan && !!scan;
     mergeEvent = drained.events.some((e) => e.type === 'branch_merged');
+    baseNow = readBaseSha(repoRoot, mainBranch);            // a local ref-file read: no git process
+    // Skip gate: the reconcile is due, but nothing moved (no merge event, no pending sighting, base sha unchanged) and the deadline (2 periods) has not passed.
+    const pendingSighting = Object.values(state).some((x) => x && x.taskId);
+    if (reconcile && !mergeEvent && !pendingSighting && baseNow && scan.baseSha === baseNow && now - scan.at < 2 * reconcileMs(env)) {
+      try { writeScan({ ...scan, skipped: (Number(scan.skipped) || 0) + 1, lastSkipAt: now }); } catch { /* best effort */ }
+      drained.commit();                                    // deferred: no listing, no fetch, no per-branch git
+      return summary;
+    }
     if (mergeEvent) {                                      // main moved: bring the live checkout forward when it is safe (FF-2). Mode off by default; no timer.
       try {
         await require('./live-checkout-sync').syncLiveCheckout(repoRoot, { env, pipelineDir });
@@ -214,7 +233,7 @@ async function sweepBranchConflicts({
       if (summary.errors === 0 && !holdCommit) {
         drained.commit();
         if (fullScan) {
-          try { fsImpl.mkdirSync(path.dirname(scanStatePath(pipelineDir)), { recursive: true }); fsImpl.writeFileSync(scanStatePath(pipelineDir), JSON.stringify({ at: now })); } catch { /* best effort */ }
+          try { writeScan({ ...(scanState || {}), at: now, baseSha: baseNow }); } catch { /* best effort */ }
         }
       }
     }
