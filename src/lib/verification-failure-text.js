@@ -4,12 +4,23 @@
 // Objects from review-verify.js have { name, message, file } or { title, message, file }.
 // Strings are test names. Always returns a non-empty string.
 
+// Unwrap a failure's message field so an object message never renders as [object Object].
+function unwrapMessageField(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object') {
+    if (v.message != null) return typeof v.message === 'string' ? v.message : String(v.message);
+    try { return JSON.stringify(v); } catch { return '[failure]'; }
+  }
+  return String(v);
+}
+
 function renderFailureText(f) {
   if (f == null) return '';
   if (typeof f === 'string') return f.slice(0, 300);
   if (typeof f !== 'object') return String(f).slice(0, 300);
   const name = f.name || f.title || '';
-  const message = f.message || '';
+  const message = unwrapMessageField(f.message);
   const file = f.file ? ` (${f.file})` : '';
   if (message) {
     return `${name}${file}: ${message}`.slice(0, 500);
@@ -39,4 +50,4 @@ function summarizeRunnerFailures(failures) {
   return capped.join(', ');
 }
 
-module.exports = { renderFailureText, failedEntries, summarizeRunnerFailures };
+module.exports = { renderFailureText, failedEntries, summarizeRunnerFailures, unwrapMessageField };

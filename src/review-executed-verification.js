@@ -10,6 +10,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { classifyCoveringFailures, formatTestName } = require('./review-differential-tests.js');
 const { renderFailureText, summarizeRunnerFailures } = require('./lib/verification-failure-text.js');
 const { failureSignature, routeVerdict } = require('./lib/verification-failure-signature.js');
+const { precheckPatch } = require('./lib/verification-patch-precheck.js');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
@@ -261,6 +262,49 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
   // returns exactly the diff the old adhoc-only gate required, so that path behaves identically to before.
   const extractedDiff = extractTaskDiff(task);
   if (process.env.AGENT_MANAGER_REVIEW_EXECUTED_VERIFY !== 'false' && extractedDiff) {
+    // HUB1161 3/5: empty-diff detection before the scratch-worktree test run. The precheck
+    // short-circuits the verify call (and any tests / syntax checks it would spawn) when the
+    // diff is empty or cannot apply to the repo, returning a hard `failed` with a cause so the
+    // downstream voters see a deterministic disposition instead of an inconclusive run. Only
+    // runs when repoRoot is a real git worktree; otherwise falls through to the verify flow
+    // which creates its own scratch worktree.
+    let pre = null;
+    if (repoRoot && fs.existsSync(repoRoot) && fs.existsSync(path.join(repoRoot, '.git'))) {
+      try {
+        pre = precheckPatch({ diff: extractedDiff, worktree: repoRoot });
+      } catch (e) {
+        // precheck itself errored (e.g. git not installed) -- fall through to verify flow.
+        pre = null;
+      }
+    }
+    if (pre && pre.kind === 'patch-empty') {
+      // HUB1161 · 4/5: empty-diff is not a retryable failure -- the diff is genuinely empty,
+      // so requeueing would just loop. Route to needs-clarification and record the cause so
+      // the drafter sees why the task was not requeued.
+      task.status = 'needs-clarification';
+      task.verdictCause = 'empty-diff';
+      task.blockedReason = 'the diff is empty';
+      task.blockedStage = 'review';
+      appendHistoryEvent(task, 'blocked', 'the diff is empty');
+      return { succeeded: true, verdict: 'blocked', blockedReason: task.blockedReason, blockedStage: 'review', factCheckVerdict };
+    }
+    if (pre && pre.kind === 'patch-apply-failed') {
+      // Only block on a real apply failure, not on "no worktree" or "git not installed"
+      // (which happen in test environments where repoRoot is not a real git repo).
+      const detail = String(pre.detail || '');
+      if (!detail.includes('no scratch worktree') && !detail.includes('spawnSync')) {
+        // HUB1161 · 4/5: diff-not-applied is not a retryable failure -- the diff cannot be
+        // applied, so requeueing would just loop. Route to needs-clarification and record
+        // the cause so the drafter sees why the task was not requeued.
+        const reason = `the diff does not apply to the scratch worktree: ${pre.detail || 'unknown'}`;
+        task.status = 'needs-clarification';
+        task.verdictCause = 'diff-not-applied';
+        task.blockedReason = reason;
+        task.blockedStage = 'review';
+        appendHistoryEvent(task, 'blocked', reason);
+        return { succeeded: true, verdict: 'blocked', blockedReason: task.blockedReason, blockedStage: 'review', factCheckVerdict };
+      }
+    }
     let ev = null;
     try {
       const verifyBase = verifyDiffFn || require('./review-verify.js').verifyDiff;

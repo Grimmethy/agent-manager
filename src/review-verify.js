@@ -36,6 +36,7 @@ const { wrapWithSandbox } = require('./sandbox.js');
 const { externalDependencyLinks, codeBindPaths, copyPackageNodeModules } = require('./lib/draft-sandbox.js');
 const { partitionJsTests, vitestArgs, parseVitestFailures } = require('./lib/js-test-runner.js');
 const { checkerFor, isModuleFormatAmbiguity, summarizeSyntaxError, resolvePython, checkTypeScript } = require('./lib/syntax-check.js');
+const { unwrapMessageField } = require('./lib/verification-failure-text.js');
 
 const COMMAND_TIMEOUT_MS = 120000;
 // 2026-10-07: a single `node --test` call over the covering files must be able to fit the slowest
@@ -243,7 +244,9 @@ function capFailureMessages(failures, maxChars) {
   if (!Array.isArray(failures) || failures.length === 0) return failures;
   const result = [];
   for (let i = 0; i < failures.length; i += 1) {
-    const f = failures[i];
+    const raw = failures[i];
+    // An object message must reach the record as its text, never as [object Object]: unwrap it here, before capping.
+    const f = raw && typeof raw === 'object' && raw.message !== null && typeof raw.message === 'object' ? { ...raw, message: unwrapMessageField(raw.message) } : raw;
     if (typeof f === 'string') result.push(f);   // a test NAME from a suite parser stays the same string: verifyDiff compares names with the base run's names
     else if (i === 0) {
       result.push({ ...f, message: f.message });   // first failure: message kept intact

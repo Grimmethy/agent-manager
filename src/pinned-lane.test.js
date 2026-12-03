@@ -356,3 +356,25 @@ test('taskPosition returns "left" for a task in queue/done/', () => {
   fs.renameSync(p, w.d('queue', 'done', 't-d.json'));
   assert.equal(pl.taskPosition(pin), 'left');
 });
+test('a task stamped for this node is pinned to the lane and the stamp is replaced; the history says so', () => {
+  const w = world();
+  const p = w.task('t-stamped', { leasedTo: 'grimm', pinnedWorker: 'grimm' });
+  const pin = pl.pinTaskToLane('t-stamped', LANE, { env: { ...w.env, AGENT_MANAGER_NODE_ID: 'grimm' }, queueDir: w.queueDir });
+  assert.equal(pin.state, 'waiting');
+  const t = readTask(p);
+  assert.equal(t.pinnedWorker, LANE);
+  assert.match(t.history.at(-1).detail, /pinned to cloud lane worker-pintest .*; replaced the stamp for node grimm$/);
+  assert.equal(isSwitchedOff(LANE, w.env), false);
+});
+test('a stamp for another node or another lane is still refused with the existing message and nothing changes', () => {
+  const w = world();
+  const stampedElsewhere = w.task('t-other-node', { pinnedWorker: 'grimm' });
+  const stampedLane = w.task('t-other-lane', { leasedTo: 'grimm', pinnedWorker: 'worker-3090' });
+  const before = dirState(w);
+  const texts = [fs.readFileSync(stampedElsewhere, 'utf8'), fs.readFileSync(stampedLane, 'utf8')];
+  assert.throws(() => pl.pinTaskToLane('t-other-node', LANE, { env: w.env, queueDir: w.queueDir }), /already pinned to grimm/);
+  assert.throws(() => pl.pinTaskToLane('t-other-lane', LANE, { env: { ...w.env, AGENT_MANAGER_NODE_ID: 'grimm' }, queueDir: w.queueDir }), /already pinned to worker-3090/);
+  assert.equal(dirState(w), before, 'no systemctl call, no pin file');
+  assert.deepEqual([fs.readFileSync(stampedElsewhere, 'utf8'), fs.readFileSync(stampedLane, 'utf8')], texts);
+  assert.equal(isSwitchedOff(LANE, w.env), true);
+});

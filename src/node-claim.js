@@ -165,7 +165,13 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
     for (const sub of ['pending', 'adhoc']) {
       const dir = path.join(pipelineDir, 'queue', sub);
       // Ranked by pickClaimableTasks with the ledger owner as the worker (pinned first, then priority and age).
-      const names = pickClaimableTasks(dir, ownerId, { nodeId: ownerId });
+      // pickClaimableTasks skips a task whose pinnedWorker is not the worker it ranks for, so with the ledger owner as the worker a task stamped for this claimant (src/node-stamp-task.js) would
+      // never appear. Ask once more with the claimant as the worker and keep only the tasks stamped for it; they go first.
+      const stampedNames = pickClaimableTasks(dir, claimant, { nodeId: ownerId }).filter((n) => {
+        const t = readJson(path.join(dir, n));
+        return Boolean(t) && typeof t === 'object' && Boolean(t.pinnedWorker) && t.pinnedWorker === claimant;
+      });
+      const names = [...stampedNames, ...pickClaimableTasks(dir, ownerId, { nodeId: ownerId }).filter((n) => !stampedNames.includes(n))];
       const list = [];
       for (const name of names) {
         const file = path.join(dir, name);
@@ -194,16 +200,17 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         if (Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) continue;
         if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) continue;
         const sticky = Boolean(task.stacked && task.stacked.branch && stickyBranches.has(task.stacked.branch));
-        list.push({ taskId, pipelineDir, task, sticky, rank: rankPriorityResolved(task), mtimeMs: mtimeOf(file) });
+        const stamped = Boolean(task.pinnedWorker) && task.pinnedWorker === claimant; // wok stamped this task for this node (src/node-stamp-task.js): it goes first
+        list.push({ taskId, pipelineDir, task, sticky, stamped, rank: rankPriorityResolved(task), mtimeMs: mtimeOf(file) });
       }
       lists.push(list);
     }
   }
 
   // Global order across directories: sticky first, then rank priority, then mtime (see mergeCandidateLists).
-  // Stable partition: every sticky candidate moves to the front; merged order is kept within each group.
+  // Stable partition: tasks stamped for this claimant (pinnedWorker equals the claimant) come first, then every sticky candidate; merged order is kept within each group.
   const merged = mergeCandidateLists(lists);
-  const candidates = [...merged.filter((c) => c.sticky), ...merged.filter((c) => !c.sticky)];
+  const candidates = [...merged.filter((c) => c.stamped), ...merged.filter((c) => !c.stamped && c.sticky), ...merged.filter((c) => !c.stamped && !c.sticky)];
 
   const remoteCache = new Map(); // one git call per pipeline dir per claim
   const remoteFor = (dir) => {
