@@ -121,7 +121,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
   const wasActive = g.isGatewayActive(unit, { env });
-  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
   writeJsonAtomic(pinFile(laneId, env), pin);
 
   const started = wasActive ? { ok: true } : g.startGateway(unit, { env });

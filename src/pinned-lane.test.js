@@ -30,9 +30,9 @@ function world({ unit = true } = {}) {
     'echo "$@" >> "$FAKE_LOG"',
     'verb=$2; unit=$3; st="$FAKE_STATE/$unit"',
     'case $verb in',
-    '  start) if [ -f "$FAKE_FAIL_START" ]; then echo "start refused" >&2; exit 1; fi; touch "$st";;',
-    '  stop) if [ -f "$FAKE_FAIL_STOP" ]; then echo "stop refused" >&2; exit 1; fi; rm -f "$st";;',
-    '  is-active) if [ -f "$st" ]; then echo active; else echo inactive; exit 3; fi;;',
+    '  start) if [ -f "$FAKE_FAIL_START" ]; then echo "start refused" >&2; exit 1; fi; : > "$st";;',
+    '  stop) if [ -f "$FAKE_FAIL_STOP" ]; then echo "stop refused" >&2; exit 1; fi; echo inactive > "$st";;',
+    '  is-active) if [ -f "$st" ] && [ "$(< "$st")" != inactive ]; then echo active; else echo inactive; exit 3; fi;;',
     'esac', '',
   ].join('\n'), { mode: 0o755 });
   const env = {
@@ -43,7 +43,7 @@ function world({ unit = true } = {}) {
   fs.mkdirSync(d('switch')); fs.writeFileSync(path.join(d('switch'), LANE), '{}\n'); // the cloud lane starts OFF
   const task = (id, extra = {}) => { fs.writeFileSync(d('queue', 'pending', `${id}.json`), JSON.stringify({ id, title: id, history: [], ...extra })); return d('queue', 'pending', `${id}.json`); };
   const calls = () => (fs.existsSync(d('systemctl.log')) ? fs.readFileSync(d('systemctl.log'), 'utf8').trim().split('\n').filter(Boolean) : []);
-  const active = () => fs.existsSync(d('state', 'cloud-providers-gw99.service'));
+  const active = () => fs.existsSync(d('state', 'cloud-providers-gw99.service')) && fs.readFileSync(d('state', 'cloud-providers-gw99.service'), 'utf8').trim() !== 'inactive';
   return { root, d, env, queueDir: d('queue'), task, calls, active };
 }
 const readTask = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -215,6 +215,26 @@ assert.ok(msg.includes('/no/such/repo'));
   assert.equal(pl.readPin(LANE, env), null);
 });
 
+
+test('project: a pin made with opts.project records that registered repo root', () => {
+  const w = world();
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-proj-'));
+  const otherRepo = path.join(other, 'repo'); fs.mkdirSync(otherRepo);
+  const otherPipe = path.join(other, 'pipe');
+  fs.mkdirSync(path.join(otherPipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(otherPipe, 'queue', 'pending', 'pr1.json'), JSON.stringify({ id: 'pr1', history: [] }));
+  fs.writeFileSync(w.d('projects.json'), JSON.stringify([{ label: 'other', repoRoot: otherRepo, pipelineDir: otherPipe }]));
+  const env = { ...w.env, AGENT_MANAGER_PROJECTS_PATH: w.d('projects.json') };
+  pl.pinTaskToLane('pr1', LANE, { env, project: otherRepo, queueDir: w.queueDir });
+  assert.equal(pl.readPin(LANE, env).project, otherRepo);
+});
+
+test('project: a pin made by queueDir alone records project null', () => {
+  const w = world();
+  w.task('pq1');
+  pl.pinTaskToLane('pq1', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(pl.readPin(LANE, w.env).project, null);
+});
 
 // ---- a pin on a task this node can never claim is refused (multi-node leases, src/node-affinity.js) ----
 const dirState = (w) => JSON.stringify([w.calls(), fs.readdirSync(w.d('queue', 'pending')), fs.existsSync(w.d('pins')) ? fs.readdirSync(w.d('pins')) : []]);
