@@ -358,6 +358,48 @@ test('adhoc: a coordinator piece (promptContext.decomposedFrom) is NOT split aga
   });
 });
 
+// 2026-12-03: the shape is stamped at the preliminary gate itself, so the one-file rule (task-shape.js one-file-fix) applies to a FRESH
+// task there. Before, task.shape was written only later inside the agentic pass and six one-file cloud tasks were split in one night.
+test('adhoc: a fresh one-file task (one source file plus its test) is NOT split by the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-onefile-noprelim', domain: 'adhoc', source: 'manual', title: 'fix the dependency check',
+      promptContext: { rawText: 'In src/task-sources.js make isDependencySatisfied honour a merged replacement. Add the cases to src/task-sources.test.js.' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    let tierRan = false;
+    const markTier = async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; };
+
+    await draftTask(task, { localCall, withLockFn: async (d, fn) => fn(), draftAdhocViaLocalAgenticWriteFn: markTier });
+
+    assert.equal(task.shape && task.shape.class, 'one-file-fix', 'the shape is stamped before the preliminary gate decides');
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a one-file task');
+    assert.equal(tierRan, true, 'the task proceeds to the normal write tier');
+    assert.notEqual(task.adhocResolution, 'decompose');
+  });
+});
+
+test('adhoc: a fresh task naming three source files is still offered to the preliminary size check', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-threefile-prelim', domain: 'adhoc', source: 'manual', title: 'three modules',
+      promptContext: { rawText: 'Change src/alpha.js, src/beta.js and src/gamma.js to share one helper.' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    const markTier = async () => ({ applied: false, succeeded: true, reason: 'stub tier' });
+
+    await draftTask(task, { localCall, withLockFn: async (d, fn) => fn(), draftAdhocViaLocalAgenticWriteFn: markTier });
+
+    assert.equal(task.shape && task.shape.class, 'multi-file');
+    assert.equal(decomposeCheckCalls, 1, 'a multi-file task still gets the preliminary size check');
+    assert.equal(task.adhocResolution, 'decompose');
+  });
+});
+
 test('adhoc: the preliminary check is a no-op when no decompose-pass runner is registered (plugin not loaded) -- falls through to the normal tier, does not block', async () => {
   setDecomposePassRunner(null); // this file's test.before default -- restored below, not left null for later tests
   try {
