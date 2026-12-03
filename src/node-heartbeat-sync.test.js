@@ -72,3 +72,27 @@ test('off never loads the sync module: the require is lazy and inside the guarde
   assert.match(src, /syncCode \|\| require\('\.\/node-code-sync-run\.js'\)\.syncCode/);
   assert.equal(typeof syncAfterHeartbeat, 'function');
 });
+
+test('the restart step runs after the sync with heartbeatOk true, and also when the registry did not answer (heartbeatOk false, no sync)', async () => {
+  const steps = [];
+  const restartStep = async (a) => { steps.push(a); };
+  const answered = [];
+  await main({ AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_PIPELINE_DIR: '/pipe' }, () => {}, () => {}, { runOnce: async () => SENT, syncCode: async () => { answered.push('sync'); }, restartStep });
+  await main({ AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_PIPELINE_DIR: '/pipe' }, () => {}, () => {}, { runOnce: async () => ({ sent: false, applied: 'none', reason: 'x' }), syncCode: async () => { answered.push('sync'); }, restartStep });
+  assert.deepEqual(answered, ['sync']);
+  assert.deepEqual(steps.map((a) => a.heartbeatOk), [true, false]);
+  assert.equal(steps[0].pipelineDir, '/pipe');
+  assert.equal(steps[0].nodeRepoDir, path.resolve(__dirname, '..'));
+});
+
+test('the restart step is not called with the variable off, and a throwing step is one stderr line with the exit code and printed line unchanged', async () => {
+  let called = 0;
+  await main({}, () => {}, () => {}, { runOnce: async () => SENT, syncCode: async () => {}, restartStep: async () => { called += 1; } });
+  assert.equal(called, 0);
+  const lines = [];
+  const errs = [];
+  const code = await main({ AGENT_MANAGER_CODE_PULL: 'on' }, (s) => lines.push(s), (s) => errs.push(s), { runOnce: async () => SENT, syncCode: async () => {}, restartStep: async () => { throw new Error('step exploded'); } });
+  assert.equal(code, 0);
+  assert.deepEqual(lines, [JSON.stringify(SENT)]);
+  assert.deepEqual(errs, ['code restart: step exploded']);
+});
