@@ -278,14 +278,31 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       }
     }
     if (pre && pre.kind === 'patch-empty') {
-      return { status: 'failed', tests: [], commands: {}, cause: 'empty-diff', reasons: ['the diff is empty'] };
+      // HUB1161 · 4/5: empty-diff is not a retryable failure -- the diff is genuinely empty,
+      // so requeueing would just loop. Route to needs-clarification and record the cause so
+      // the drafter sees why the task was not requeued.
+      task.status = 'needs-clarification';
+      task.verdictCause = 'empty-diff';
+      task.blockedReason = 'the diff is empty';
+      task.blockedStage = 'review';
+      appendHistoryEvent(task, 'blocked', 'the diff is empty');
+      return { succeeded: true, verdict: 'blocked', blockedReason: task.blockedReason, blockedStage: 'review', factCheckVerdict };
     }
     if (pre && pre.kind === 'patch-apply-failed') {
       // Only block on a real apply failure, not on "no worktree" or "git not installed"
       // (which happen in test environments where repoRoot is not a real git repo).
       const detail = String(pre.detail || '');
       if (!detail.includes('no scratch worktree') && !detail.includes('spawnSync')) {
-        return { status: 'failed', tests: [], commands: {}, cause: 'diff-not-applied', reasons: [`the diff does not apply to the scratch worktree: ${pre.detail || 'unknown'}`] };
+        // HUB1161 · 4/5: diff-not-applied is not a retryable failure -- the diff cannot be
+        // applied, so requeueing would just loop. Route to needs-clarification and record
+        // the cause so the drafter sees why the task was not requeued.
+        const reason = `the diff does not apply to the scratch worktree: ${pre.detail || 'unknown'}`;
+        task.status = 'needs-clarification';
+        task.verdictCause = 'diff-not-applied';
+        task.blockedReason = reason;
+        task.blockedStage = 'review';
+        appendHistoryEvent(task, 'blocked', reason);
+        return { succeeded: true, verdict: 'blocked', blockedReason: task.blockedReason, blockedStage: 'review', factCheckVerdict };
       }
     }
     let ev = null;
