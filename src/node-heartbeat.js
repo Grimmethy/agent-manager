@@ -182,6 +182,18 @@ async function feedAfterHeartbeat(env, err, feed) {
     err(`lane feed: ${String((e && e.message) || e).slice(0, 200)}`);
   }
 }
+// Node lease hand-back: only when AGENT_MANAGER_LEASE_HANDBACK is exactly 'on' (default off) and the registry answered this heartbeat (result.sent is true), src/node-lease-handback.js
+// handBackStranded gives back the claimed tasks whose drafts sit in the drafting folder of a lane that is off, so they stop filling the node's cap. Anything else returns before the module is
+// loaded. Never changes the exit code or the printed line; a failure is one stderr line.
+async function handBackAfterHeartbeat(result, env, err, handBack) {
+  if (env.AGENT_MANAGER_LEASE_HANDBACK !== 'on' || !result || result.sent !== true) return;
+  try {
+    const run = handBack || require('./node-lease-handback.js').handBackStranded;
+    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+  } catch (e) {
+    err(`lease hand-back: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
   const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
@@ -191,6 +203,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   out(JSON.stringify(result));
   await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
   await feedAfterHeartbeat(env, err, deps.feedLanes);
+  await handBackAfterHeartbeat(result, env, err, deps.handBack);
   return 0;
 }
 
@@ -198,4 +211,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };

@@ -117,3 +117,27 @@ test('the lane feed runs only with AGENT_MANAGER_LANE_FEED exactly on, after the
   assert.deepEqual(lines, [JSON.stringify(SENT)]);
   assert.deepEqual(errs, ['lane feed: feed exploded']);
 });
+
+test('the lease hand-back runs only with AGENT_MANAGER_LEASE_HANDBACK exactly on and an answered heartbeat, after the feed, and a failure is one stderr line', async () => {
+  for (const value of [undefined, '', 'off', 'ON', 'true']) {
+    let called = 0;
+    await main({ AGENT_MANAGER_LEASE_HANDBACK: value }, () => {}, () => {}, { runOnce: async () => SENT, handBack: async () => { called += 1; } });
+    assert.equal(called, 0);
+  }
+  let unanswered = 0;
+  await main({ AGENT_MANAGER_LEASE_HANDBACK: 'on' }, () => {}, () => {}, { runOnce: async () => ({ sent: false, applied: 'none', reason: 'x' }), handBack: async () => { unanswered += 1; } });
+  assert.equal(unanswered, 0);
+  const order = [];
+  const args = [];
+  await main({ AGENT_MANAGER_LEASE_HANDBACK: 'on', AGENT_MANAGER_LANE_FEED: 'on', AGENT_MANAGER_PIPELINE_DIR: '/pipe' }, () => order.push('out'), () => {}, {
+    runOnce: async () => SENT, feedLanes: async () => { order.push('feed'); }, handBack: async (a) => { order.push('handback'); args.push(a); },
+  });
+  assert.deepEqual(order, ['out', 'feed', 'handback']);
+  assert.equal(args[0].pipelineDir, '/pipe');
+  const lines = [];
+  const errs = [];
+  const code = await main({ AGENT_MANAGER_LEASE_HANDBACK: 'on' }, (s) => lines.push(s), (s) => errs.push(s), { runOnce: async () => SENT, handBack: async () => { throw new Error('handback exploded'); } });
+  assert.equal(code, 0);
+  assert.deepEqual(lines, [JSON.stringify(SENT)]);
+  assert.deepEqual(errs, ['lease hand-back: handback exploded']);
+});
