@@ -96,3 +96,24 @@ test('the restart step is not called with the variable off, and a throwing step 
   assert.deepEqual(lines, [JSON.stringify(SENT)]);
   assert.deepEqual(errs, ['code restart: step exploded']);
 });
+
+test('the lane feed runs only with AGENT_MANAGER_LANE_FEED exactly on, after the sync, with the pipeline dir, and a failure is one stderr line', async () => {
+  for (const value of [undefined, '', 'off', 'ON', 'true']) {
+    let called = 0;
+    await main({ AGENT_MANAGER_LANE_FEED: value }, () => {}, () => {}, { runOnce: async () => SENT, feedLanes: async () => { called += 1; } });
+    assert.equal(called, 0);
+  }
+  const order = [];
+  const args = [];
+  await main({ AGENT_MANAGER_LANE_FEED: 'on', AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_PIPELINE_DIR: '/pipe' }, () => order.push('out'), () => {}, {
+    runOnce: async () => SENT, syncCode: async () => { order.push('sync'); }, restartStep: async () => { order.push('restart'); }, feedLanes: async (a) => { order.push('feed'); args.push(a); },
+  });
+  assert.deepEqual(order, ['out', 'sync', 'restart', 'feed']);
+  assert.equal(args[0].pipelineDir, '/pipe');
+  const lines = [];
+  const errs = [];
+  const code = await main({ AGENT_MANAGER_LANE_FEED: 'on' }, (s) => lines.push(s), (s) => errs.push(s), { runOnce: async () => SENT, feedLanes: async () => { throw new Error('feed exploded'); } });
+  assert.equal(code, 0);
+  assert.deepEqual(lines, [JSON.stringify(SENT)]);
+  assert.deepEqual(errs, ['lane feed: feed exploded']);
+});
