@@ -129,15 +129,20 @@ function countLeasedIn(dir, nodeId, pipelineDir) {
   return count;
 }
 
-// Build a map from task id to the newest readable attempt/leaseAt timestamp
-// among all copies in the terminal directories (blocked, node-sent,
-// node-refused, node-outbox). A copy whose timestamp is unreadable is
-// excluded from the map and therefore cannot suppress live work.
+// A task record carries two real timestamps (checked on grimm's queue, 2026-12-03): claimedAt (the claim) and createdAt. The earlier code of this function compared attemptAt and
+// leaseAt, which no record has (0 of 42 leased records and 0 of 63 terminal copies), so no duplicate was ever recognised and every stale copy counted as held.
+// stampOf(record, field) is that field as epoch ms, or NaN when it is missing or unreadable.
+function stampOf(record, field) {
+  if (!record || record[field] == null) return NaN;
+  const t = Date.parse(record[field]);
+  return Number.isFinite(t) ? t : NaN;
+}
+// The newest claimedAt and the newest createdAt among the copies of one file name in the terminal queues (needs-clarification, blocked, node-sent, node-refused, node-outbox, the
+// same DEAD_DUPLICATE_DIRS list). The map is keyed by FILE NAME, like isDeadDuplicate; a copy whose record is unreadable still marks the name as present.
 function buildTerminalStamps(pipelineDir) {
-  const terminalDirs = ['blocked', 'node-sent', 'node-refused', 'node-outbox'];
   const queue = path.join(pipelineDir, 'queue');
   const map = new Map();
-  for (const dir of terminalDirs) {
+  for (const dir of DEAD_DUPLICATE_DIRS) {
     let entries;
     try {
       entries = fs.readdirSync(path.join(queue, dir), { withFileTypes: true });
@@ -147,41 +152,34 @@ function buildTerminalStamps(pipelineDir) {
     }
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      const filePath = path.join(queue, dir, entry.name);
-      let record;
+      let record = null;
       try {
-        record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        record = JSON.parse(fs.readFileSync(path.join(queue, dir, entry.name), 'utf8'));
       } catch (e) {
-        continue;
+        // unreadable: the name still counts as present, with no stamps
       }
-      if (!record || !record.id) continue;
-      const ts = newestTimestamp(record);
-      if (!Number.isFinite(ts)) continue;
-      const cur = map.get(record.id);
-      if (cur === undefined || ts > cur) map.set(record.id, ts);
+      const cur = map.get(entry.name) || { claimedAt: NaN, createdAt: NaN };
+      const claimed = stampOf(record, 'claimedAt');
+      const created = stampOf(record, 'createdAt');
+      if (Number.isFinite(claimed) && !(claimed <= cur.claimedAt)) cur.claimedAt = claimed;
+      if (Number.isFinite(created) && !(created <= cur.createdAt)) cur.createdAt = created;
+      map.set(entry.name, cur);
     }
   }
   return map;
 }
-
-// Return the newest readable attempt/leaseAt timestamp in a record, or NaN
-// when neither field is present or parseable.
-function newestTimestamp(record) {
-  let best = NaN;
-  for (const field of ['attemptAt', 'leaseAt']) {
-    if (record[field] == null) continue;
-    const t = Date.parse(record[field]);
-    if (Number.isFinite(t) && t > best) best = t;
+// True when this adhoc/pending record is a NEWER attempt than every terminal copy of its name: they have the same field (claimedAt, else createdAt) readable on both sides and
+// the record's is strictly later. Anything else (equal, older, or not comparable) means the terminal copy is the same or a later attempt, so the record is a dead duplicate.
+function isNewerAttempt(record, terminal) {
+  for (const field of ['claimedAt', 'createdAt']) {
+    const mine = stampOf(record, field);
+    if (Number.isFinite(mine) && Number.isFinite(terminal[field])) return mine > terminal[field];
   }
-  return best;
+  return false;
 }
-
-// How many claimed tasks this node holds, with duplicate-aware suppression:
-// a leased record is suppressed (duplicates_ignored) only when a terminal copy
-// (blocked/, node-sent/, node-refused/, node-outbox/) of the same id has an
-// attempt or leaseAt timestamp at least as new. Unreadable timestamps on
-// either side mean the record is live (held_counted). Returns
-// { held_total, held_counted, duplicates_ignored }.
+// How many claimed tasks this node holds, with duplicate-aware suppression: a record leased to nodeId in adhoc/ or pending/ whose exact file name also sits in a terminal queue is a dead
+// duplicate (duplicates_ignored) unless it is a newer attempt than that copy (isNewerAttempt, a requeue after a block). drafting/<worker> records are never dead. A drafting record
+// whose deferUntil is still in the future is skipped from every count (FF-1). Returns { held_total, held_counted, duplicates_ignored }; held_total counts every leased record.
 function countHeldTasks(pipelineDir, nodeId) {
   const terminalStamps = buildTerminalStamps(pipelineDir);
   let held_total = 0;
@@ -198,47 +196,25 @@ function countHeldTasks(pipelineDir, nodeId) {
     }
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
-      // FF-1: a drafting record whose deferUntil is still in the future cannot
-      // keep the node at its cap -- it is waiting for a deadline, not doing
-      // work. Skip it from all counts.
-      if (queueName.startsWith('drafting/')) {
-        const filePath = path.join(pipelineDir, 'queue', queueName, name);
-        let record;
-        try {
-          record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        } catch (e) {
-          continue;
-        }
-        if (record && record.deferUntil) {
-          const until = Date.parse(record.deferUntil);
-          if (Number.isFinite(until) && until > Date.now()) continue;
-        }
-      }
-      const filePath = path.join(pipelineDir, 'queue', queueName, name);
       let record;
       try {
-        record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        record = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', queueName, name), 'utf8'));
       } catch (e) {
         continue;
       }
+      if (queueName.startsWith('drafting/') && record && record.deferUntil) {
+        const until = Date.parse(record.deferUntil);
+        if (Number.isFinite(until) && until > Date.now()) continue;
+      }
       if (!record || record.leasedTo !== nodeId) continue;
       held_total += 1;
-      const recordId = record.id;
-      const recordTs = newestTimestamp(record);
-      const terminalTs = recordId ? terminalStamps.get(recordId) : undefined;
-      // Suppress only when a terminal copy exists with a timestamp at least
-      // as new as this record's own. Unreadable timestamps on either side
-      // mean the record is live.
-      if (terminalTs !== undefined && Number.isFinite(recordTs) && terminalTs >= recordTs) {
-        duplicates_ignored += 1;
-      } else {
-        held_counted += 1;
-      }
+      const terminal = queueName === 'adhoc' || queueName === 'pending' ? terminalStamps.get(name) : undefined;
+      if (terminal !== undefined && !isNewerAttempt(record, terminal)) duplicates_ignored += 1;
+      else held_counted += 1;
     }
   }
   return { held_total, held_counted, duplicates_ignored };
 }
-
 // AGENT_MANAGER_NODE_MAX_TASKS: a whole number from 1 to 8 (surrounding spaces allowed); unset, empty or anything else means 1. Never throws.
 function maxTasks(env) {
   try {

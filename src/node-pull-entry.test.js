@@ -323,12 +323,8 @@ for (const sib of ['needs-clarification', 'blocked', 'node-sent', 'node-refused'
     const { env, pipelineDir } = setup(t);
     put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
     put(pipelineDir, sib, 'dup', {});
-    // Under the new timestamp rule, terminal copies without attempt/leaseAt
-    // cannot suppress live work; the adhoc record is held_counted.
-    const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
-    assert.equal(held_counted, 1, 'adhoc record is live when terminal copy has no timestamp');
-    assert.equal(duplicates_ignored, 0);
-    assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'one held keeps worker busy');
+    assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 });
+    assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'a dead duplicate holds no slot');
   });
 }
 
@@ -336,11 +332,54 @@ test('a leased pending record also present in node-sent is not counted', (t) => 
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'pending', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'node-sent', 'dup', {});
-  // Under the new timestamp rule, a terminal copy without attempt/leaseAt
-  // cannot suppress; the pending record is held_counted.
-  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held_counted, 1, 'pending record is live when terminal copy has no timestamp');
-  assert.equal(duplicates_ignored, 0);
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 });
+});
+
+test('the real timestamp fields decide a requeue: a later claimedAt than the terminal copy is a NEWER attempt and counts; equal or earlier is a dead duplicate', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'a', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'adhoc', 'a', { leasedTo: NODE, claimedAt: '2026-12-01T11:00:00.000Z' });
+  put(pipelineDir, 'blocked', 'b', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'adhoc', 'b', { leasedTo: NODE, claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'blocked', 'c', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'pending', 'c', { leasedTo: NODE, claimedAt: '2026-12-01T09:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 3, held_counted: 1, duplicates_ignored: 2 });
+});
+
+test('without claimedAt on both sides createdAt decides, and fields that cannot be compared leave the record a dead duplicate', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'same', { createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'adhoc', 'same', { leasedTo: NODE, createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'blocked', 'later', { createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'adhoc', 'later', { leasedTo: NODE, createdAt: '2026-11-26T04:09:36.121Z' });
+  put(pipelineDir, 'blocked', 'mixed', { createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'adhoc', 'mixed', { leasedTo: NODE, claimedAt: '2026-12-02T04:09:36.121Z' });
+  put(pipelineDir, 'blocked', 'bare', {});
+  put(pipelineDir, 'adhoc', 'bare', { leasedTo: NODE });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 4, held_counted: 1, duplicates_ignored: 3 });
+});
+
+test('a drafting record is never a dead duplicate, even with the same name in a terminal queue; the newest terminal copy among several is the one compared', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'd', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'drafting/worker-cloud', 'd', { leasedTo: NODE, claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'blocked', 'm', { claimedAt: '2026-12-01T12:00:00.000Z' }); // blocked is read before node-sent, so the newest copy must win over a later-read older one
+  put(pipelineDir, 'node-sent', 'm', { claimedAt: '2026-12-01T08:00:00.000Z' });
+  put(pipelineDir, 'adhoc', 'm', { leasedTo: NODE, claimedAt: '2026-12-01T11:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 2, held_counted: 1, duplicates_ignored: 1 });
+});
+
+test('grimm-shaped queue: many stale copies and a few live drafts leave the worker free below the limit', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '8' });
+  for (let i = 0; i < 30; i += 1) {
+    put(pipelineDir, 'blocked', `stale${i}`, { claimedAt: '2026-11-25T04:11:52.217Z', createdAt: '2026-11-25T04:09:36.121Z' });
+    put(pipelineDir, 'adhoc', `stale${i}`, { leasedTo: NODE, createdAt: '2026-11-25T04:09:36.121Z' });
+  }
+  for (let i = 0; i < 7; i += 1) put(pipelineDir, 'drafting/worker-cloud', `live${i}`, { leasedTo: NODE, claimedAt: '2026-12-02T14:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 37, held_counted: 7, duplicates_ignored: 30 });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+  put(pipelineDir, 'drafting/worker-cloud', 'live7', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the eighth live record fills the limit');
 });
 
 test('the same name in done (not a dead-duplicate directory) still counts', (t) => {
@@ -378,13 +417,8 @@ test('three dead duplicates do not hold slots: with limit 3 the worker is free',
     put(pipelineDir, 'adhoc', 'dup' + i, { leasedTo: NODE });
     put(pipelineDir, siblings[i], 'dup' + i, {});
   }
-  // Under the new timestamp rule, terminal copies without attempt/leaseAt
-  // cannot suppress; all three adhoc records are held_counted.
-  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held_counted, 3, 'all three adhoc records are live');
-  assert.equal(duplicates_ignored, 0);
-  // held_counted (3) is not less than maxTasks (3), so the worker is not free.
-  assert.equal(buildDaemonDeps(env).isWorkerFree(), false);
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 3, held_counted: 0, duplicates_ignored: 3 });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'three dead duplicates hold no slot, so a limit of 3 leaves the worker free');
 });
 
 test('isDeadDuplicate: exact names in a sibling are dead; drafting, prefixes, other queues and missing directories are not', (t) => {
