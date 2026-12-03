@@ -202,7 +202,23 @@ cloud_take_review() {
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   [[ "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]] || return 1
   # A lane switched on for ONE pinned task (src/pinned-lane.js, pin record in the pinned-lanes dir) does that task only: it must not spend the lane on reviews first.
-  [[ ! -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 1
+  # Exception: a pin whose kind is 'review' (src/pinned-lane.js writes kind='review' when pinning from queue/review/) IS a review pin: the lane claims and reviews exactly that item before any other review, even when AGENT_MANAGER_LANE_DOES_REVIEW is unset. Drafting pins (kind unset or 'drafting') still skip.
+  local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
+  if [[ -f "$pin_file" ]]; then
+    local pin_kind pinned_task_id
+    pin_kind="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.kind||'');" "$pin_file" 2>/dev/null)" || pin_kind=""
+    if [[ "$pin_kind" == "review" ]]; then
+      pinned_task_id="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.taskId||'');" "$pin_file" 2>/dev/null)" || pinned_task_id=""
+      if [[ -n "$pinned_task_id" && -f "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/${pinned_task_id}.json" ]]; then
+        # Make the pinned item the oldest so the runner picks it first: "claim and review exactly that item before any other review".
+        touch -t "$(date -r "$pin_file" +%Y%m%d%H%M.%S 2>/dev/null || date +%Y%m%d%H%M.%S)" "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/${pinned_task_id}.json" 2>/dev/null || true
+      else
+        return 1
+      fi
+    else
+      return 1
+    fi
+  fi
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
   local here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
