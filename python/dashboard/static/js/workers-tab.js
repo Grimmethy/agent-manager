@@ -288,11 +288,16 @@ async function renderWorkers(isPoll) {
   const fetchedAt = Date.now();
   // Rank-sync indicator (HUB1168 4/4): exactly one /api/feature-rank fetch per render, fail soft.
   let rankSyncText = '';
+  let rankSynced = true;
   try {
     const rankMap = await fetchJson('/api/feature-rank');
-    if (rankMap && rankMap.synced === false) rankSyncText = `rank not synced (${rankMap.reason})`;
+    if (rankMap && rankMap.synced === false) {
+      rankSyncText = `rank not synced (${rankMap.reason})`;
+      rankSynced = false;
+    }
   } catch (e) {
     rankSyncText = 'rank not synced (unavailable)';
+    rankSynced = false;
   }
   const rankSyncHtml = rankSyncText ? '<div class="meta">' + escapeHtml(rankSyncText) + '</div>' : '';
   instances.forEach(i => { i._fetchedAtMs = fetchedAt; });
@@ -332,7 +337,10 @@ async function renderWorkers(isPoll) {
         <span class="id">${inst.instanceId}</span>
         ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
-        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '') : ''}
+        ${canAssignTask(inst) ? (() => {
+          const tasks = (assignableByInstance[inst.instanceId] || []).map(t => ({ ...t, synced: rankSynced }));
+          return buildTaskPickerHtml(inst, tasks, selectedWorkerTaskType[inst.instanceId] || '');
+        })() : ''}
         <div class="badge-col">
           <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
           ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}

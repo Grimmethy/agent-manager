@@ -16,7 +16,7 @@ const ESC_ATTR = "function escapeAttr(s) { return String(s).replace(/\"/g, '&quo
 
 const ctx = vm.createContext({ console });
 // hubTag is the real one in queue-tab.js; here a small stand-in with a recognisable output, checked against its use below.
-vm.runInContext(ESC_HTML + '\n' + ESC_ATTR + "\nfunction hubTag(hub) { return 'H:' + hub.label; }\n" + read('rank-badge.js'), ctx);
+vm.runInContext(ESC_HTML + '\n' + ESC_ATTR + "\nfunction hubTag(hub) { return 'H:' + hub.label; }\n" + read('rank-badge-helper.js'), ctx);
 vm.runInContext(read('worker-task-picker.js'), ctx, { filename: 'worker-task-picker.js' });
 const v = ctx;
 
@@ -24,7 +24,7 @@ const INST = { instanceId: 'worker-3090' };
 const TYPE_TITLE = 'Assign a specific task to this worker, overriding the automated priority/tier claim order -- includes tasks already claimed by other workers, tier-filtered for this worker type';
 const typeSelect = (options) => `<select class="worker-type-select" data-instance-id="worker-3090" onclick="event.stopPropagation()" title="${TYPE_TITLE}">\n            <option value="">(assign a task…)</option>\n            ${options}\n          </select>`;
 const taskSelect = (type, first, options) => `<select class="worker-task-select" data-instance-id="worker-3090" onclick="event.stopPropagation()" title="Pick a specific ${type} task to assign to this worker">\n            <option value="">${first}</option>\n            ${options}\n          </select>`;
-const taskOption = (id, title, lane, label, badgeHtml = '<span class="rank-badge" title="">rank not synced</span>') => `<option value="${id}" data-title="${title}" data-source-lane="${lane}" title="${title}">${label}${badgeHtml}</option>`;
+const taskOption = (id, title, lane, label, badgeHtml = '<span class="rank-badge" title="">unranked</span>') => `<option value="${id}" data-title="${title}" data-source-lane="${lane}" title="${title}">${label}${badgeHtml}</option>`;
 
 test('no items and no selected type: the type select alone, with no type options', () => {
   assert.equal(v.buildTaskPickerHtml(INST, [], ''), typeSelect(''));
@@ -39,7 +39,7 @@ test('items of two sources are grouped by source, sorted, with their counts', ()
 
 test('a selected type is marked selected and its tasks follow in a second select', () => {
   const items = [{ id: 't1', title: 'First task', source: 'adhoc' }, { id: 't2', title: 'Second task', source: 'adhoc' }, { id: 't3', title: 'Other', source: 'research' }];
-  const badge = '<span class="rank-badge" title="">rank not synced</span>';
+  const badge = '<span class="rank-badge" title="">unranked</span>';
   assert.equal(v.buildTaskPickerHtml(INST, items, 'adhoc'),
     typeSelect('<option value="adhoc" selected>adhoc (2)</option><option value="research" >research (1)</option>')
     + taskSelect('adhoc', '(choose a adhoc task…)', taskOption('t1', 'First task', '', 'First task', badge) + taskOption('t2', 'Second task', '', 'Second task', badge)));
@@ -93,19 +93,25 @@ test('escaping: the type, the id, the title and the label', () => {
 test('rank badge: shows rank N when featureRank is a number', () => {
   const run = (t) => v.buildTaskPickerHtml(INST, [{ source: 'adhoc', id: 't1', title: 'Do it', ...t }], 'adhoc');
   const out = run({ featureRank: 5, rankReason: 'rank 5 (feat-a)' });
-  assert.ok(out.includes('<span class="rank-badge" title="rank 5 (feat-a)">rank 5</span>'));
+  assert.ok(out.includes('<span class="rank-badge" title="Rank: rank 5 (feat-a)">rank 5</span>'));
 });
 
 test('rank badge: shows unranked with rankReason as tooltip when featureRank is null', () => {
   const run = (t) => v.buildTaskPickerHtml(INST, [{ source: 'adhoc', id: 't1', title: 'Do it', ...t }], 'adhoc');
   const out = run({ featureRank: null, rankReason: 'slug not ranked' });
-  assert.ok(out.includes('<span class="rank-badge" title="slug not ranked">unranked</span>'));
+  assert.ok(out.includes('<span class="rank-badge" title="Rank: slug not ranked">unranked</span>'));
 });
 
-test('rank badge: shows rank not synced when featureRank is undefined', () => {
+test('rank badge: shows unranked when featureRank is undefined (no rank set)', () => {
   const run = (t) => v.buildTaskPickerHtml(INST, [{ source: 'adhoc', id: 't1', title: 'Do it', ...t }], 'adhoc');
   const out = run({});
-  assert.ok(out.includes('<span class="rank-badge" title="">rank not synced</span>'));
+  assert.ok(out.includes('<span class="rank-badge" title="">unranked</span>'));
+});
+
+test('rank badge: shows rank not synced when synced flag is false', () => {
+  const run = (t) => v.buildTaskPickerHtml(INST, [{ source: 'adhoc', id: 't1', title: 'Do it', featureRank: 5, rankReason: 'stale', synced: false }], 'adhoc');
+  const out = run();
+  assert.ok(out.includes('<span class="rank-badge" title="Rank: stale">rank not synced (stale)</span>'));
 });
 
 test('no other script defines buildTaskPickerHtml, the tab loads the new file before the status helpers, and workers-tab.js got shorter', () => {
