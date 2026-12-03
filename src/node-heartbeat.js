@@ -171,6 +171,17 @@ async function syncAfterHeartbeat(result, env, err, syncCode, restartStep) {
     err(`code restart: ${String((e && e.message) || e).slice(0, 200)}`);
   }
 }
+// Node lane feed (node lane feeder 3/3): only when AGENT_MANAGER_LANE_FEED is exactly 'on' (default off), after the sync step and the result line, src/node-lane-feed.js feedLanes pins each task
+// stamped for this node to a free cloud lane. Anything else returns before the module is loaded. Never changes the exit code or the printed line; a failure is one stderr line.
+async function feedAfterHeartbeat(env, err, feed) {
+  if (env.AGENT_MANAGER_LANE_FEED !== 'on') return;
+  try {
+    const run = feed || require('./node-lane-feed.js').feedLanes;
+    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+  } catch (e) {
+    err(`lane feed: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
   const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
@@ -179,6 +190,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   }
   out(JSON.stringify(result));
   await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
+  await feedAfterHeartbeat(env, err, deps.feedLanes);
   return 0;
 }
 
@@ -186,4 +198,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
