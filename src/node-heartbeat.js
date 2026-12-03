@@ -28,6 +28,7 @@ const childProcess = require('child_process');
 const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
+const { countHeldTasks } = require('./node-pull-entry.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
 
@@ -73,6 +74,19 @@ function readCodeSha(dir, deps = {}) {
 function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   let codeSha = null;
   try { codeSha = readCodeSha(deps.codeDir, deps); } catch (e) { codeSha = null; }
+  // Per-tick scan cost: countHeldTasks walks the pipeline queue directories.
+  // A failure here is report-only and must not break the heartbeat post.
+  let held_total = null, held_counted = null, duplicates_ignored = null;
+  try {
+    const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+    const nodeId = String(cfg.id || '').trim();
+    if (pipelineDir && nodeId) {
+      const result = countHeldTasks(pipelineDir, nodeId);
+      held_total = result.held_total;
+      held_counted = result.held_counted;
+      duplicates_ignored = result.duplicates_ignored;
+    }
+  } catch (e) { /* report-only: keep counts null */ }
   const payload = {
     id: cfg.id,
     state: 'up',
@@ -81,6 +95,9 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     paused: readPause('node', env, now) !== null,
     at: new Date(now).toISOString(),
     codeSha,
+    held_total,
+    held_counted,
+    duplicates_ignored,
   };
   if (cfg.address) payload.address = cfg.address;
   return payload;
