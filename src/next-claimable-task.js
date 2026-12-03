@@ -14,6 +14,7 @@ const { readCritical, isCritical, compareCritical, clearIfTaskFinished, recordCr
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 const { lanePreferenceGraceMs } = require('./lib/lane-preference.js');
 const { recordHubTierAudit, recordFeatureRankAudit, recordCloudCapAudit } = require('./lib/claim-audit.js');
+const { taskMatchesScope, scopeSkipReason } = require('./lane-scope-filter.js'); // lane scope (FF-1/1b): predicate for projects + raisedFromPrefix
 
 // Extracted from scripts/local-worker.sh's inline claim-ranking script (the 2026-08-22
 // priority+mtime fix) -- now one tested module instead of an untested `node -e` block in the
@@ -232,6 +233,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const nodeId = opts.nodeId !== undefined ? opts.nodeId : process.env.AGENT_MANAGER_NODE_ID;
   const pinned = [];
   const rankable = [];
+  // Lane scope (FF-1/1b): how many tasks were skipped by the scope filter this tick.
+  let scopeSkipCount = 0;
   // Self-review exclusion (opts.laneCount >= 2 only): a review item drafted by this instance is not offered back to it.
   const selfReviewLaneCount = typeof opts.laneCount === 'number' ? opts.laneCount : 0;
   for (const { name, dir, src } of candidates) {
@@ -248,6 +251,23 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     if (pinnedWorker === instanceId) {
       pinned.push({ name, mtimeMs, premium, review: dir === reviewDir });
       continue;
+    }
+
+    // Lane scope (FF-1/1b): when opts.scopeLanes is set, only tasks matching the lane's
+    // projects / raisedFromPrefix criteria are claimable. Scope applies to both pending and
+    // review candidates. Pinned tasks (handled above) are exempt. A mismatch increments
+    // scopeSkipCount and fires onSkip once per skipped task.
+    const scopeLanes = opts.scopeLanes;
+    const scopeRaisedFromPrefix = opts.raisedFromPrefix;
+    if (scopeLanes && scopeLanes.length > 0 && (task && typeof task === 'object')) {
+      const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
+      if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
+        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) {
+          if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: scopeSkipReason({ scopeLane: thisScopeLane, task, raisedFromPrefix: scopeRaisedFromPrefix }) });
+          scopeSkipCount += 1;
+          continue;
+        }
+      }
     }
 
     // Core gate runs before lane avoidance / reservation (auditReservation writes), so a blocked core task causes no state write.
@@ -399,6 +419,10 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   if (reviewCache) reviewCache.save();
   const ordered = [...pinned, ...rankable];
   // opts.withPremium: rows { name, premium } instead of names, so a caller that wants only the premium tasks (a premium-only borrowed tick) needs no second read of every file.
+  // opts.withScopeSkipCount: when true, also returns { scopeSkipCount } alongside the list, so a caller can log how many tasks the scope filter dropped this tick.
+  if (opts.withScopeSkipCount) {
+    return { items: opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name), scopeSkipCount };
+  }
   return opts.withPremium ? ordered.map((r) => ({ name: r.name, premium: r.premium })) : ordered.map((r) => r.name);
 }
 
@@ -423,8 +447,10 @@ function pickNextPendingTask(pendingDir, instanceId) {
 // the assign route already short-circuits, no point cluttering the list with it), each
 // tagged with `location` so the dashboard can label a stolen in-flight task distinctly
 // from idle pending work.
-function listAssignableTasks(queueDir, instanceId) {
+function listAssignableTasks(queueDir, instanceId, opts = {}) {
   const out = [];
+  const scopeLanes = opts.scopeLanes;
+  const scopeRaisedFromPrefix = opts.raisedFromPrefix;
 
   const pendingDir = path.join(queueDir, 'pending');
   let pendingNames = [];
@@ -434,6 +460,15 @@ function listAssignableTasks(queueDir, instanceId) {
   for (const name of pendingNames) {
     const { task } = readTaskSafe(path.join(pendingDir, name));
     if (!task) continue;
+    // Lane scope (FF-1/1b): when opts.scopeLanes is set, only tasks matching the lane's
+    // projects / raisedFromPrefix criteria are assignable. Pinned-to-this-instance tasks
+    // are exempt (same rule as pickClaimableTasks).
+    if (scopeLanes && scopeLanes.length > 0) {
+      const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
+      if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
+        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) continue;
+      }
+    }
     // 2026-09-07, Grimmethy after finding the SAME task in worker-reasoning's list but
     // not worker-reasoning-p40's: "why do the 2 reasoning workers have different lists?
     // they really should share the same task list." A pin to one lane used to EXCLUDE a
@@ -472,6 +507,12 @@ function listAssignableTasks(queueDir, instanceId) {
     for (const name of names) {
       const { task } = readTaskSafe(path.join(laneDir, name));
       if (!task) continue;
+      if (scopeLanes && scopeLanes.length > 0) {
+        const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
+        if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
+          if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) continue;
+        }
+      }
       out.push({
         id: task.id || name.replace(/\.json$/, ''),
         title: task.title || null,
@@ -504,6 +545,12 @@ function listAssignableTasks(queueDir, instanceId) {
   for (const name of adhocNames) {
     const { task } = readTaskSafe(path.join(adhocDir, name));
     if (!task) continue;
+    if (scopeLanes && scopeLanes.length > 0) {
+      const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
+      if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
+        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) continue;
+      }
+    }
     if (isHubTierTask(pipelineDir, task, hubKeyCache)) hubTierIds.add(task.id || name.replace(/\.json$/, ''));
     adhocRows.push({
       id: task.id || name.replace(/\.json$/, ''),
