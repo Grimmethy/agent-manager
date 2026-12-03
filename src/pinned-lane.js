@@ -178,4 +178,14 @@ function unpinLane(laneId, opts = {}) {
   return settlePin(pin, { env, gateway: opts.gateway || gw, force: false });
 }
 
-module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane };
+// Read-only, on-demand lookup of ONE lane's pin. It reads only <state>/pinned-lanes/<lane>.json (no directory scan, no timer, no process spawn).
+// Returns the pin when its task is 'waiting' or 'working', and null otherwise (no pin, unreadable pin, or a finished pin).
+function waitingOrWorkingPin(laneId, env = process.env) {
+  const pin = readPin(laneId, env);
+  if (!pin) return null;
+  let position;
+  try { position = taskPosition(pin); } catch (e) { return null; }
+  return position === 'waiting' || position === 'working' ? pin : null;
+}
+
+module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane, waitingOrWorkingPin };

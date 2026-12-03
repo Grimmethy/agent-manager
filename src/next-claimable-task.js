@@ -140,6 +140,13 @@ function listRankReasons(queueDir) {
 // (local-worker.sh) iterates this list attempting an atomic claim (mv -n) on each in
 // turn, same as it did with the old inline script's output.
 function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
+  // Pin-only mode (LOCAL_WORKER_PIN_ONLY=1): only return the lane's waiting pin, nothing else. Unpinned tasks are excluded in this mode.
+  if (process.env.LOCAL_WORKER_PIN_ONLY === '1') {
+    const { waitingOrWorkingPin } = require('./pinned-lane.js');
+    const pin = waitingOrWorkingPin(instanceId, process.env);
+    if (!pin) return [];
+    return [`${pin.taskId}.json`];
+  }
   // The task files come through the RAM cache (queue-cache.js): a tick that finds the directory unchanged reads no task file. names() is [] for an
   // unreadable directory, like the readdir it replaces; with nothing listed nothing below could be returned or recorded, so stop here (this early return is an optimisation: the result is [] either way).
   const cache = openQueueCache(pendingDir);
