@@ -20,15 +20,17 @@ function recordTestGate(
   { countsPath, now }
 ) {
   try {
+    const resolvedPath = countsPath || defaultCountsPath();
+    if (!resolvedPath) return;
     const dateKey = formatDateKey(now || new Date());
-    const data = readCountsFile(countsPath);
+    const data = readCountsFile(resolvedPath);
     if (!data[dateKey]) {
       data[dateKey] = { evaluated: 0, wouldReject: 0, rejected: 0 };
     }
     data[dateKey].evaluated += 1;
     if (wouldReject) data[dateKey].wouldReject += 1;
     if (rejected) data[dateKey].rejected += 1;
-    writeCountsFile(countsPath, data);
+    writeCountsFile(resolvedPath, data);
   } catch (_e) {
     // Swallow -- a recording failure must never break the review pipeline.
   }
@@ -51,11 +53,14 @@ function readCountsFile(countsPath) {
   }
 }
 
-function writeCountsFile(countsPath, data) {
-  // Resolve default path from AGENT_MANAGER_INSTANCES_DIR if not provided.
-  const resolvedPath = countsPath ||
-    path.join(String(process.env.AGENT_MANAGER_INSTANCES_DIR || '').trim(),
-             'review-test-gate-counts.json');
+// Default counter path: <AGENT_MANAGER_INSTANCES_DIR>/review-test-gate-counts.json.
+// Returns null when the env var is unset, so we never write a relative file into the cwd.
+function defaultCountsPath() {
+  const dir = String(process.env.AGENT_MANAGER_INSTANCES_DIR || '').trim();
+  return dir ? path.join(dir, 'review-test-gate-counts.json') : null;
+}
+
+function writeCountsFile(resolvedPath, data) {
   const tmpPath = `${resolvedPath}.tmp.${process.pid}`;
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2));
