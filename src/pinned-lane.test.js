@@ -251,3 +251,88 @@ test('the refusal agrees with the real picker: the picker offers a task leased t
   const picked = nct.pickClaimableTasks(path.dirname(p), LANE);
   assert.deepEqual(picked.map((x) => (typeof x === 'string' ? x : x.name)), ['t-plain.json']);
 });
+
+// ---- taskPosition: every state outside pending/drafting counts as 'left' ----
+// Uses a Node-based fake systemctl (like test/pinned-lane-adhoc.test.js) to avoid
+// the "touch: command not found" issue with the bash-based one in this file's world().
+function worldNode({ unit = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-lane-node-'));
+  const d = (...p) => path.join(root, ...p);
+  fs.mkdirSync(d('bin')); fs.mkdirSync(d('units')); fs.mkdirSync(d('state')); fs.mkdirSync(d('switch'));
+  for (const sub of ['pending', 'adhoc', 'drafting', 'review', 'blocked', 'needs-clarification', 'done']) fs.mkdirSync(d('queue', sub), { recursive: true });
+  fs.mkdirSync(d('queue', 'drafting', LANE), { recursive: true });
+  fs.writeFileSync(d('lanes.json'), JSON.stringify([
+    { gpu: 'pintest', ollamaUrl: 'http://127.0.0.1:7999', model: 'claude-haiku-5-5', provider: 'cloud' },
+  ]));
+  if (unit) fs.writeFileSync(d('units', 'cloud-providers-gw99.service'), '[Service]\nEnvironment=CLOUD_PROVIDERS_PORT=7999\n');
+  fs.writeFileSync(d('bin', 'systemctl'), [
+    `#!${process.execPath}`,
+    "const fs = require('fs');",
+    'const args = process.argv.slice(2);',
+    "fs.appendFileSync(process.env.FAKE_LOG, args.join(' ') + '\\n');",
+    'const verb = args[1]; const unit = args[2];',
+    "const st = process.env.FAKE_STATE + '/' + unit;",
+    "if (verb === 'start') fs.writeFileSync(st, '');",
+    "else if (verb === 'stop') { try { fs.unlinkSync(st); } catch {} }",
+    "else if (verb === 'is-active') { if (fs.existsSync(st)) console.log('active'); else { console.log('inactive'); process.exit(3); } }",
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const env = {
+    HOME: '/nonexistent-home', PATH: `${d('bin')}:${process.env.PATH}`, AGENT_MANAGER_LANES_PATH: d('lanes.json'), AGENT_MANAGER_LOCAL_GPU: '3090',
+    AGENT_MANAGER_SYSTEMD_USER_DIR: d('units'), AGENT_MANAGER_DISABLED_WORKERS_DIR: d('switch'), AGENT_MANAGER_PINNED_LANES_DIR: d('pins'),
+    FAKE_LOG: d('systemctl.log'), FAKE_STATE: d('state'),
+  };
+  fs.writeFileSync(path.join(d('switch'), LANE), '{}\n');
+  const task = (id, extra = {}) => { fs.writeFileSync(d('queue', 'pending', `${id}.json`), JSON.stringify({ id, title: id, history: [], ...extra })); return d('queue', 'pending', `${id}.json`); };
+  return { root, d, env, queueDir: d('queue'), task };
+}
+
+test('taskPosition returns "left" for a task in queue/review/', () => {
+  const w = worldNode();
+  const p = w.task('t-r');
+  pl.pinTaskToLane('t-r', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'review', 't-r.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/blocked/', () => {
+  const w = worldNode();
+  const p = w.task('t-b');
+  pl.pinTaskToLane('t-b', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'blocked', 't-b.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/needs-clarification/', () => {
+  const w = worldNode();
+  const p = w.task('t-n');
+  pl.pinTaskToLane('t-n', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'needs-clarification', 't-n.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/adhoc/', () => {
+  const w = worldNode();
+  const p = w.task('t-a');
+  pl.pinTaskToLane('t-a', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'adhoc', 't-a.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/done/', () => {
+  const w = worldNode();
+  const p = w.task('t-d');
+  pl.pinTaskToLane('t-d', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'done', 't-d.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
