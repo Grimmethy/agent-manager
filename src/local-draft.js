@@ -1131,7 +1131,7 @@ async function runPlanPass(task, {
     try {
       const { buildContextProvenance } = require('./lib/context-provenance.js');
       // `grounding` is the OBJECT from buildPlanGrounding ({ text, anchorPaths, grepHits }); task._planGrounding is only its text (a string) and is deleted below.
-      task.contextProvenance = buildContextProvenance({ grounding, orient: orientResult, task });
+      task.contextProvenance = buildContextProvenance({ grounding, orient: orientResult, task, substanceGated });
     } catch (e) {
       console.warn(`[local-draft] context-provenance failed for ${task.id}: ${e.message}`);
     }
