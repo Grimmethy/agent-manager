@@ -18,7 +18,6 @@ const { parseClarificationOptions, formatSubTaskProposalsForReview } = require('
 const { runDecomposePassIfAvailable } = require('../decompose-pass-route.js');
 const { checkDraft } = require('../fact-checker.js');
 const { resolveSourceName, getRegisteredSource } = require('../task-source-registry.js');
-const { isClaudePaused } = require('../claude-pause.js');
 const { writeHeartbeatFile } = require('../heartbeat.js');
 const { loadTaskImages } = require('./task-images.js');
 const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomainTask, draftDoneDetail, concludeDraft } = require('./draft-lifecycle.js');
@@ -463,12 +462,12 @@ async function draftAdhocBranch(task, {
   return { succeeded: true, blocked: false };
 }
 
-async function draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn = isClaudePaused, attempt }) {
+async function draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt }) {
   // research_task has no local implementation -- WebSearch/WebFetch are Claude-only. It
   // runs only when explicitly opted onto Claude AND a token is set AND Claude isn't
   // paused; otherwise it blocks cleanly for a human (draftTask hoists the same check
   // ahead of the plan pass, this is defence-in-depth).
-  const claudeStatus = researchClaudeStatus(task, isClaudePausedFn);
+  const claudeStatus = researchClaudeStatus(task);
   if (!claudeStatus.ok) {
     appendHistoryEvent(task, 'blocked', claudeStatus.reason);
     return { succeeded: true, blocked: true, blockedReason: claudeStatus.reason };
