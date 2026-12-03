@@ -474,6 +474,8 @@ function runBashTool(a, b) {
       ? ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...realRoots]
       : ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...siblingRoots],
     writableBinds: readOnly ? [] : realRoots,
+    // Explicit PATH and LANG only: --clearenv wipes the sandbox env, and bash does not export its default PATH, so without this every child (node, touch, ...) saw no PATH.
+    env: { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' },
   });
   if (!wrapped.available) {
     // Fails CLOSED here, not open -- unlike the Claude adhoc path (a hardening layer on
