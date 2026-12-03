@@ -62,7 +62,11 @@ function buildTaskPickerHtml(inst, items, selectedType) {
           };
           const taskSelect = `<select class="worker-task-select" data-instance-id="${escapeAttr(inst.instanceId)}" onclick="event.stopPropagation()" title="Pick a specific ${escapeAttr(selectedType)} task to assign to this worker">
             <option value="">${tasksOfSelectedType.length ? `(choose a ${escapeHtml(selectedType)} task…)` : `(no ${escapeHtml(selectedType)} tasks right now)`}</option>
-            ${tasksOfSelectedType.map(t => `<option value="${escapeAttr(t.id)}" data-title="${escapeAttr(t.title || t.id)}" data-source-lane="${escapeAttr(t.location && t.location !== 'pending' ? t.location.replace(/^drafting:/, '') : '')}" title="${escapeAttr(t.title || t.id)}">${escapeHtml(optionLabel(t))}</option>`).join('')}
+            ${tasksOfSelectedType.map(t => {
+              const badge = rankBadge(t);
+              const badgeHtml = badge.text ? `<span class="rank-badge" title="${escapeAttr(t.rankReason || '')}">${escapeHtml(badge.text)}</span>` : '';
+              return `<option value="${escapeAttr(t.id)}" data-title="${escapeAttr(t.title || t.id)}" data-source-lane="${escapeAttr(t.location && t.location !== 'pending' ? t.location.replace(/^drafting:/, '') : '')}" title="${escapeAttr(t.title || t.id)}">${escapeHtml(optionLabel(t))}${badgeHtml}</option>`;
+            }).join('')}
           </select>`;
           return typeSelect + taskSelect;
 
