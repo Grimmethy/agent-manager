@@ -693,7 +693,7 @@ const TAB_COUNT_SEVERITY_THRESHOLDS = {
 // all -- it never calls a model (queue-watcher.sh always heartbeats model="").
 // Manual "pause Claude" kill switch (Grimmethy, 2026-08-25: "I need a way to pause the
 // claude use... preserve the tokens since I know I'm very likely to hit my weekly
-// limit"). Global, not per-instance -- see src/claude-pause.js's own header for why
+// limit"). Global, not per-instance -- see the Node pause reader's own header for why
 // (adhoc's real Claude spend happens on whichever lane's task escalates there, not
 // exclusively worker-reasoning). Every Claude-lane gate this pipeline already has
 // (the plan-call budget-aware override, worker-reasoning's own whole-tick gate,

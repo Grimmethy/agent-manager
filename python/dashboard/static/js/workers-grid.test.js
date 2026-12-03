@@ -38,10 +38,9 @@ test('worker model select, recent-tasks list and task-history rules sit on the g
   assert.equal(declaration(rule('.task-history-row'), 'padding'), '4px 0');
 });
 
-test('the Workers filter bar and the Pause Claude label', () => {
+test('the Workers filter bar', () => {
   assert.match(workers, /<div class="worker-filter-bar" style="margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px">/);
-  assert.match(workers, /<label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer"/);
-  assert.match(workers, /<input type="checkbox" id="claude-pause-toggle" style="margin:0" /);
+  assert.doesNotMatch(workers, /Pause Claude/);
   assert.doesNotMatch(workers, /margin-bottom:10px|gap:10px|gap:6px|font-size:0\.9em/);
 });
 
