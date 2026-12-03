@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
-const { createServer, normalizeIp, bearer, sameToken, writeAdhoc, promoteLeasedAdhoc } = require('./node-intake-server.js');
+const { createServer, normalizeIp, bearer, sameToken, writeAdhoc, promoteLeasedAdhoc, detectTaskState } = require('./node-intake-server.js');
 
 const TOKEN = 'lender-secret-' + 'x'.repeat(24);
 
@@ -266,4 +266,22 @@ test('promoteLeasedAdhoc: unleased record cannot be claimed', () => {
   assert.equal(promoted, 0);
   assert.equal(fs.existsSync(path.join(pendingDir, 'task-5.json')), false);
   assert.equal(fs.existsSync(path.join(adhocDir, 'task-5.json')), true);
+});
+
+test('detectTaskState: a copy only in queue/adhoc or queue/pending is unknown, never in-progress', () => {
+  const s = setup();
+  const queue = path.join(s.pipeline, 'queue');
+  for (const state of ['adhoc', 'pending']) {
+    fs.mkdirSync(path.join(queue, state), { recursive: true });
+    fs.writeFileSync(path.join(queue, state, `only-${state}.json`), JSON.stringify({ id: `only-${state}` }));
+    assert.equal(detectTaskState(`only-${state}`, s.pipeline, null, s.dir, { env: s.env }), 'unknown', `queue/${state} copy`);
+  }
+});
+
+test('detectTaskState: a copy in queue/drafting is still in-progress', () => {
+  const s = setup();
+  const drafting = path.join(s.pipeline, 'queue', 'drafting');
+  fs.mkdirSync(drafting, { recursive: true });
+  fs.writeFileSync(path.join(drafting, 'drafting-one.json'), JSON.stringify({ id: 'drafting-one' }));
+  assert.equal(detectTaskState('drafting-one', s.pipeline, null, s.dir, { env: s.env }), 'in-progress');
 });

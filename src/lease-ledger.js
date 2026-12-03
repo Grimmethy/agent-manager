@@ -13,6 +13,8 @@ const { writeJsonAtomicSync } = require('./atomic-write.js');
 const DEFAULT_TTL_MS = 60 * 60 * 1000;
 // The events a node posts about a task it pulled (POST /event); anything else is refused.
 const EVENTS = ['drafted', 'reviewed', 'applied', 'merged', 'blocked', 'failed'];
+// An in-progress answer renews a lease at most this many times; after that the lease is reclaimed.
+const RENEW_CAP = 2;
 
 function leasesFile(env = process.env) {
   return path.join(nodesDir(env), 'leases.json');
@@ -113,9 +115,14 @@ async function settleExpired({ askNode, pipelineDirs = [], now = Date.now(), env
   const due = listLeases(env).filter((l) => l && l.state === 'lent' && !(Date.parse(l.expiresAt) > now));
   const answers = new Map();
   const reasons = new Map();
+  const failures = new Map();
   for (const lease of due) {
     let answer = 'unknown';
-    try { answer = await askNode(lease.nodeId, lease.taskId); } catch (e) { answer = 'unknown'; }
+    try { answer = await askNode(lease.nodeId, lease.taskId); } catch (e) {
+      const message = e && e.message ? e.message : String(e);
+      failures.set(lease.taskId, message);
+      console.error(`settle: askNode failed nodeId=${lease.nodeId} taskId=${lease.taskId}: ${message}`);
+    }
     if (answer && typeof answer === 'object' && answer.answer === 'blocked') {
       reasons.set(lease.taskId, typeof answer.reason === 'string' ? answer.reason : '');
       answer = 'blocked';
@@ -133,7 +140,10 @@ async function settleExpired({ askNode, pipelineDirs = [], now = Date.now(), env
       row.state = 'merged';
       row.mergedAt = new Date(now).toISOString();
       result.merged.push(row);
+    } else if (answer === 'in-progress' && (row.renewals || 0) >= RENEW_CAP) {
+      answers.set(lease.taskId, 'unknown'); // renewed RENEW_CAP times already: reclaim it below
     } else if (answer === 'in-progress') {
+      row.renewals = (row.renewals || 0) + 1;
       row.expiresAt = new Date(now + defaultTtlMs(env)).toISOString();
       row.renewedAt = new Date(now).toISOString();
       result.renewed.push(row);
@@ -147,6 +157,10 @@ async function settleExpired({ askNode, pipelineDirs = [], now = Date.now(), env
     }
   }
   if (result.merged.length || result.renewed.length || blocked.length) save(leases, env);
+  if (result.merged.length && pipelineDirs.length) {
+    const { clearLeasedToInDirs } = require('./lend-task.js'); // lazy: lend-task requires this file
+    for (const row of result.merged) clearLeasedToInDirs(pipelineDirs, row.taskId, row.nodeId);
+  }
   if (blocked.length) result.blocked = blocked;
   if (blocked.length || due.some((l) => answers.get(l.taskId) === 'unknown')) {
     const { reclaimExpired, applyNodeBlock } = require('./lend-task.js'); // lazy: lend-task requires this file
@@ -156,7 +170,21 @@ async function settleExpired({ askNode, pipelineDirs = [], now = Date.now(), env
       result.released = rows.filter((r, i) => rows.findIndex((x) => x.taskId === r.taskId) === i);
     }
   }
+  if (failures.size) result.failed = due.filter((l) => failures.has(l.taskId)).map((l) => l.taskId);
   return result;
+}
+
+// Pure: the tasks whose leasedTo names a node that has no matching 'lent' lease row. Returns [{taskId, node}].
+function findOrphanedLeasedTo(tasks, leases) {
+  const rows = Array.isArray(leases) ? leases : Object.values(leases || {});
+  const lent = new Set(rows.filter((r) => r && r.state === 'lent').map((r) => `${r.taskId}\u0000${r.nodeId}`));
+  const orphans = [];
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (!t || !t.leasedTo) continue;
+    const taskId = t.id || t.taskId;
+    if (!lent.has(`${taskId}\u0000${t.leasedTo}`)) orphans.push({ taskId, node: t.leasedTo });
+  }
+  return orphans;
 }
 
 function leaseFor(taskId, env = process.env) {
@@ -187,4 +215,4 @@ function main(argv, env = process.env, out = (s) => process.stdout.write(`${s}\n
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { leasesFile, defaultTtlMs, lendLease, returnLease, cancelLease, expireLeases, recordEvent, settleExpired, leaseFor, listLeases, main, DEFAULT_TTL_MS, EVENTS };
+module.exports = { leasesFile, defaultTtlMs, lendLease, returnLease, cancelLease, expireLeases, recordEvent, settleExpired, findOrphanedLeasedTo, leaseFor, listLeases, main, DEFAULT_TTL_MS, EVENTS, RENEW_CAP };
