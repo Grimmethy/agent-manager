@@ -1,0 +1,7 @@
+{
+  "worker-cloud": {
+    "gatewayUnit": "cloud-providers-gw1.service",
+    "gatewayUrl": "http://127.0.0.1:7450",
+    "available": true
+  }
+}

@@ -30,6 +30,10 @@ function portOfUrl(url) {
 
 // The unit that serves this lane, by port, or null.
 function gatewayUnitFor(lane, env = process.env) {
+  // Check the lane-to-gateway mapping first (e.g. for lanes without a URL yet, or when port discovery fails).
+  const { LANE_GATEWAY_MAP } = require('./lane-gateway-map.js');
+  const laneId = typeof lane === 'string' ? lane : (lane && lane.id);
+  if (laneId && LANE_GATEWAY_MAP[laneId]) return LANE_GATEWAY_MAP[laneId];
   const url = lane && (lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL));
   const port = portOfUrl(url);
   if (!port) return null;
