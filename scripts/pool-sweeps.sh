@@ -9,6 +9,7 @@
 # file-decompose sweep (it MANUFACTURES work for a project -- not something to do to a project the operator is not looking at).
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+. "${SCRIPT_DIR}/lib/bg-priority.sh"
 PACKAGE_SRC_DIR="${SCRIPT_DIR}/../src"
 HOME_LOGS="${HOME_LOGS:-${HOME}/.local/state/agent-manager/logs}"
 mkdir -p "$HOME_LOGS" 2>/dev/null || true
@@ -95,7 +96,7 @@ for s in "${SWEEPS[@]}"; do
     base="${_hub_tasks_root}/src"
   fi
   [[ -f "${base}/${s}.js" ]] || continue
-  out="$(node "${base}/${s}.js" 2>>"${HOME_LOGS}/pool-${s}.log")"
+  out="$($(bg_priority_prefix) node "${base}/${s}.js" 2>>"${HOME_LOGS}/pool-${s}.log")"
   printf '[pool-sweeps:%s] %s: %s\n' "$LABEL" "$s" "$out"
 done
 node "${PACKAGE_SRC_DIR}/done-archive.js" --check-due >>"${HOME_LOGS}/pool-done-archive.log" 2>&1 || true
