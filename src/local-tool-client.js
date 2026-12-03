@@ -644,7 +644,10 @@ function buildToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
   // repo is fine (grepCodebase ignores it via its own primary-root check) -- only a path
   // OUTSIDE every allowed root is rejected.
   const grepRoot = (raw) => {
-    if (!raw) return { ok: true, root: undefined };
+    // No model-supplied root: default to this call's primary root (the agentic worktree) so
+    // grep_codebase searches the tree the pass is actually editing. Falls back to undefined
+    // (grepCodebase's own repoRoot) only when there is no allowed root at all.
+    if (!raw) return { ok: true, root: allowedRoots[0] || undefined };
     let real;
     try { real = fs.realpathSync(raw); } catch { real = null; }
     if (!real || !allowedRoots.includes(real)) return { ok: false };
