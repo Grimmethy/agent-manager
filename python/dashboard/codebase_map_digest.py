@@ -16,7 +16,9 @@ every table (so the agent can tell at a glance whether its feature is covered), 
 the digest names its path and says to read it. A repo without a map yields "" and never an
 error (best-effort, same contract as chat_sessions._read_agents_md).
 """
+import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -25,6 +27,8 @@ MAP_RELPATH = Path("docs") / "agents" / "codebase-map.md"
 # The real digest is ~2KB. Generous cap, only guards a pathological map.
 DIGEST_MAX_CHARS = 6000
 _RECURRING_HEADING = "## Recurring work processes"
+# Env var naming an optional fallback repo root (empty means unset).
+ROOT_ENV = "AGENT_MANAGER_CODEBASE_MAP_ROOT"
 
 
 def _sections(text: str) -> list:
@@ -90,9 +94,32 @@ def _find_repo_root(start: Path):
     return None
 
 
+def _fallback_root(argv):
+    """First of --root, then AGENT_MANAGER_CODEBASE_MAP_ROOT (empty = unset), that holds the
+    map as a file; None when neither does."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--root")
+    try:
+        args, _ = parser.parse_known_args(argv or [])
+    except SystemExit:  # a bare `--root` must not break the always-0 contract
+        args = None
+    candidates = [args.root if args else None, os.environ.get(ROOT_ENV, "")]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            if (Path(candidate) / MAP_RELPATH).is_file():
+                return Path(candidate)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def main(argv=None) -> int:
     """Claude Code SessionStart hook entry: prints hookSpecificOutput JSON, or nothing."""
     root = _find_repo_root(Path.cwd())
+    if root is None:
+        root = _fallback_root(argv)
     digest = build_digest(root) if root else ""
     if digest:
         print(json.dumps({"hookSpecificOutput": {
@@ -101,4 +128,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
