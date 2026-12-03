@@ -1189,7 +1189,7 @@ while :; do                                                                     
         fi
 
         printf '[worker-%s] claiming %s\n' "$INSTANCE_ID" "$name"               # log that we're about to attempt claim — same kind of status emit as PowerShell's `$null = Write-Host "Processing $draftName"` block which prints progress to operator console so they know daemon IS doing something (otherwise they'd wonder if it hung silently).
-        write_heartbeat_file "$INSTANCE_ID" "working" "$HEARTBEAT_MODEL" "$task_id" "claim" "$STARTED_AT"
+        write_heartbeat_file "$INSTANCE_ID" "working" "$HEARTBEAT_MODEL" "$task_id" "draft" "$STARTED_AT"
         # Stamp claimedAt (ISO) so the dashboard's chat-preempt age gate knows when THIS
         # lane actually started working the task (heartbeat startedAt is daemon uptime;
         # .model-locks startedAt is per model sub-call). Set-once: a resume keeps the
