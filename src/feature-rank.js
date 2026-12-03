@@ -68,8 +68,23 @@ function validateMap(map) {
       throw new Error(`feature-rank: slug must be a non-empty string (got ${JSON.stringify(key)})`);
     }
     const val = map[key];
-    if (typeof val !== 'number' || !Number.isInteger(val)) {
-      throw new Error(`feature-rank: rank for "${key}" must be an integer (got ${JSON.stringify(val)})`);
+    if (typeof val === 'number') {
+      if (!Number.isInteger(val)) {
+        throw new Error(`feature-rank: rank for "${key}" must be an integer (got ${JSON.stringify(val)})`);
+      }
+      continue;
+    }
+    if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+      throw new Error(`feature-rank: rank for "${key}" must be an integer or {rank, repo?, done?} (got ${JSON.stringify(val)})`);
+    }
+    if (typeof val.rank !== 'number' || !Number.isInteger(val.rank)) {
+      throw new Error(`feature-rank: rank for "${key}" must be an integer (got ${JSON.stringify(val.rank)})`);
+    }
+    if (val.repo !== undefined && (typeof val.repo !== 'string' || val.repo.length === 0)) {
+      throw new Error(`feature-rank: repo for "${key}" must be a non-empty string (got ${JSON.stringify(val.repo)})`);
+    }
+    if (val.done !== undefined && typeof val.done !== 'boolean') {
+      throw new Error(`feature-rank: done for "${key}" must be a boolean (got ${JSON.stringify(val.done)})`);
     }
   }
 }
@@ -117,8 +132,23 @@ function writeRankMap(map, now, pipelineDir) {
   validateMap(map);
   const date = validateNow(now);
   const file = getRankMapPath(pipelineDir);
+  const ranks = {};
+  const meta = {};
+  for (const slug of Object.keys(map)) {
+    const val = map[slug];
+    if (typeof val === 'number') {
+      ranks[slug] = val;
+    } else {
+      ranks[slug] = val.rank;
+      const m = {};
+      if (val.repo !== undefined) m.repo = val.repo;
+      if (val.done !== undefined) m.done = val.done;
+      meta[slug] = m;
+    }
+  }
   const payload = {
-    ranks: map,
+    ranks,
+    meta,
     receivedAt: date.toISOString(),
     count: Object.keys(map).length,
   };
@@ -151,6 +181,7 @@ function readRankMap(pipelineDir) {
     return {
       ok: true,
       ranks: cachedData.ranks,
+      meta: cachedData.meta,
       receivedAt: cachedData.receivedAt,
       count: cachedData.count,
       reason: 'cached',
@@ -178,13 +209,15 @@ function readRankMap(pipelineDir) {
     emitAudit(pipelineDir, 'empty', 'malformed metadata');
     return { ok: false, reason: 'empty' };
   }
+  const meta = (data.meta && typeof data.meta === 'object' && !Array.isArray(data.meta)) ? data.meta : {};
   // Update cache
   cachedMtimeMs = mtimeMs;
-  cachedData = { ranks: data.ranks, receivedAt: data.receivedAt, count: data.count };
+  cachedData = { ranks: data.ranks, meta, receivedAt: data.receivedAt, count: data.count };
   emitAudit(pipelineDir, 'ok', 'read');
   return {
     ok: true,
     ranks: data.ranks,
+    meta,
     receivedAt: data.receivedAt,
     count: data.count,
     reason: 'read',
@@ -215,6 +248,7 @@ function syncStatus(pipelineDir) {
   return {
     synced: state.ok,
     reason: state.reason,
+    meta: state.meta,
     receivedAt: state.receivedAt,
     count: state.count,
   };
@@ -229,7 +263,7 @@ function cli(argv, { stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => proc
   const print = (o) => out(`${JSON.stringify(o)}\n`);
   if (argv[0] === 'status') {
     const s = readRankMap(pipelineDir);
-    print({ ranks: s.ok ? s.ranks : {}, receivedAt: s.ok ? s.receivedAt : null, count: s.ok ? s.count : 0, synced: s.ok === true, reason: s.ok ? null : s.reason });
+    print({ ranks: s.ok ? s.ranks : {}, meta: s.ok ? s.meta : {}, receivedAt: s.ok ? s.receivedAt : null, count: s.ok ? s.count : 0, synced: s.ok === true, reason: s.ok ? null : s.reason });
     return 0;
   }
   if (argv[0] === 'write') {
