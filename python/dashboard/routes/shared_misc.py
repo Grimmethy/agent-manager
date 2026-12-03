@@ -326,6 +326,32 @@ def api_queue_state(state):
         page = ordered[offset:offset + limit] if limit is not None else ordered[offset:]
         return jsonify({"items": page, "total": total})
 
+    # Cold call on a large state dir (e.g. done/) used to re-parse every record on
+    # each 5s poll -- same symptom the adhoc route already fixed. A short TTL cache
+    # keyed by (state, source_filter) plus a lock held across the compute means a
+    # cold call pays the parse cost once and overlapping callers share that result.
+    cache_key = (state, source_filter)
+    with _queue_lock:
+        hit = _queue_state_cache.get(cache_key)
+        if hit and time.monotonic() - hit[0] < _QUEUE_TTL_S:
+            entries, total = hit[1]
+        else:
+            entries, total = _compute_queue_page(qdir, state, source_filter, offset, limit)
+            _queue_state_cache[cache_key] = (time.monotonic(), (entries, total))
+    return jsonify({"items": entries, "total": total})
+
+
+# /api/queue/<state> walks a single state dir (often done/ with thousands of records),
+# parsing each JSON file on every poll. A short TTL cache keyed by (state, source_filter)
+# plus a lock held across the compute means a cold call pays the parse cost once and
+# overlapping callers share that result. Same pattern as the adhoc route cache below.
+_QUEUE_TTL_S = 3.0
+_queue_state_cache = {}  # (state, source_filter) -> (monotonic time, (entries, total))
+_queue_lock = threading.Lock()
+
+
+def _compute_queue_page(qdir, state, source_filter, offset, limit):
+    """Uncached body of the /api/queue/<state> state-dir branch."""
     entries = []
     total = 0
     state_dir = qdir / state
@@ -353,11 +379,38 @@ def api_queue_state(state):
                 data = read_json_safe(f)
                 if data:
                     entries.append(task_summary(data, f.stem))
-    return jsonify({"items": entries, "total": total})
+    return entries, total
+
+
+# /api/adhoc-tasks walks queue/adhoc, drafting/ and every queue state, parsing each JSON
+# file, so a cold call took ~21s. A short TTL cache keyed by (includeDone, queue root) plus a
+# lock (held across the compute) means a cold call computes once and overlapping callers
+# share that result. Separate from _summary_lock so a slow adhoc compute never blocks /api/summary.
+_ADHOC_TTL_S = 3.0
+_adhoc_state = {}  # (include_done, str(qdir)) -> (monotonic time, tasks list)
+_adhoc_lock = threading.Lock()
 
 
 @shared_misc_bp.route("/api/adhoc-tasks")
 def api_adhoc_tasks():
+    from app import queue_dir
+    qdir = queue_dir()
+    if not qdir:
+        return jsonify({"tasks": []})
+    include_done = request.args.get("includeDone") == "1"
+    key = (include_done, str(qdir))
+    with _adhoc_lock:
+        hit = _adhoc_state.get(key)
+        if hit and time.monotonic() - hit[0] < _ADHOC_TTL_S:
+            tasks = hit[1]
+        else:
+            tasks = _compute_adhoc_tasks(qdir, include_done)
+            _adhoc_state[key] = (time.monotonic(), tasks)
+    return jsonify({"tasks": tasks})
+
+
+def _compute_adhoc_tasks(qdir, include_done):
+    """Uncached traversal behind api_adhoc_tasks; returns the sorted list of adhoc task rows."""
     """Every domain:'adhoc' task across the whole pipeline, in one flat list, with
     whichever queue state it's currently sitting in -- the cross-cutting view
     api_task_anywhere already has the right traversal shape for (drafting/ first,
@@ -382,11 +435,7 @@ def api_adhoc_tasks():
     how fast any one request actually was in isolation. done/ tasks aren't what this
     view exists to track anyway -- the whole point is active (in-progress) and stuck
     (blocked) work, both already excluded from that giant folder."""
-    from app import QUEUE_STATES, _adhoc_task_excerpt, logger, queue_dir, read_json_safe
-    qdir = queue_dir()
-    if not qdir:
-        return jsonify({"tasks": []})
-    include_done = request.args.get("includeDone") == "1"
+    from app import QUEUE_STATES, _adhoc_task_excerpt, logger, read_json_safe
 
     def is_adhoc(data, task_id):
         return data.get("domain") == "adhoc" or task_id.startswith("adhoc-")
@@ -458,7 +507,7 @@ def api_adhoc_tasks():
             tasks.append(task_row(data, task_id, state))
 
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
-    return jsonify({"tasks": tasks})
+    return tasks
 
 
 # /api/summary is polled every 5s per open browser tab and used to json-parse every record in

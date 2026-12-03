@@ -18,12 +18,11 @@ const { parseClarificationOptions, formatSubTaskProposalsForReview } = require('
 const { runDecomposePassIfAvailable } = require('../decompose-pass-route.js');
 const { checkDraft } = require('../fact-checker.js');
 const { resolveSourceName, getRegisteredSource } = require('../task-source-registry.js');
-const { isClaudePaused } = require('../claude-pause.js');
 const { writeHeartbeatFile } = require('../heartbeat.js');
 const { loadTaskImages } = require('./task-images.js');
 const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomainTask, draftDoneDetail, concludeDraft } = require('./draft-lifecycle.js');
 const { isLeafTask } = require('./task-leaf.js');
-const { shapeBlocksDecompose } = require('../task-shape.js');
+const { shapeBlocksDecompose, stampTaskShape } = require('../task-shape.js');
 
 function resolveDraftContext(task, { localCall, withLockFn }) {
   // Resolved here rather than as a static default param: the right backend depends on the
@@ -282,6 +281,9 @@ function filedUiVisibilityCandidatePaths(evidenceText) {
 // review -> coordinator exactly like a RESOLUTION: decompose from the agentic pass.
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
+  // Stamp the shape HERE (2026-12-03): shapeBlocksDecompose below reads task.shape, which used to be written only later inside the agentic pass
+  // (local-agentic-write-draft.js), so on a fresh task the one-file rule never reached this gate and one-file tasks were split.
+  stampTaskShape(task);
   const isFreshAdhoc = !task.localRejectCount
     && !(Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length)
     && !task.rescopedFromDecompose
@@ -460,12 +462,12 @@ async function draftAdhocBranch(task, {
   return { succeeded: true, blocked: false };
 }
 
-async function draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn = isClaudePaused, attempt }) {
+async function draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, attempt }) {
   // research_task has no local implementation -- WebSearch/WebFetch are Claude-only. It
   // runs only when explicitly opted onto Claude AND a token is set AND Claude isn't
   // paused; otherwise it blocks cleanly for a human (draftTask hoists the same check
   // ahead of the plan pass, this is defence-in-depth).
-  const claudeStatus = researchClaudeStatus(task, isClaudePausedFn);
+  const claudeStatus = researchClaudeStatus(task);
   if (!claudeStatus.ok) {
     appendHistoryEvent(task, 'blocked', claudeStatus.reason);
     return { succeeded: true, blocked: true, blockedReason: claudeStatus.reason };

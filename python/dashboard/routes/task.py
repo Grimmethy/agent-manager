@@ -236,6 +236,7 @@ def _carry_premium_fields(src_path, data):
 @task_bp.route("/api/task/<state>/<task_id>")
 def api_task_detail(state, task_id):
     from app import QUEUE_STATES, _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_json_safe
+    from task_replaced_by import replaced_by_for
     qdir, _scope = _qdir_for_request()   # ?project=<repoRoot> reads that registered project's queue; absent = the active project (same as before)
     if not qdir:
         abort(404)
@@ -246,7 +247,7 @@ def api_task_detail(state, task_id):
             for candidate in drafting_root.rglob(f"{task_id}.json"):
                 data = read_json_safe(candidate)
                 if data:
-                    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+                    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id), "_replacedBy": replaced_by_for(qdir, task_id)})
         abort(404)
 
     if state not in QUEUE_STATES:
@@ -255,7 +256,7 @@ def api_task_detail(state, task_id):
     data = read_json_safe(f)
     if not data:
         abort(404)
-    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+    return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id), "_replacedBy": replaced_by_for(qdir, task_id)})
 
 
 @task_bp.route("/api/task/<state>/<task_id>/archive", methods=["POST"])
@@ -802,8 +803,8 @@ def api_task_requeue(state, task_id):
         if not isinstance(_requeue_body["feedback"], str):
             abort(400, description="feedback must be a string")
         requeue_feedback = _clean_requeue_feedback(_requeue_body["feedback"])
-    if state not in ("blocked", "needs-clarification", "done", "archived"):
-        abort(400, description="only a blocked, needs-clarification, done, or archived task can be requeued")
+    if state not in ("blocked", "needs-clarification", "done", "archived", "adhoc", "pending"):
+        abort(400, description="only a blocked, needs-clarification, done, archived, adhoc, or pending task can be requeued")
     qdir, scope = _qdir_for_request(request.get_json(silent=True) or {})   # ?project=<repoRoot>: that registered project's queue, repo and pipeline
     if not qdir:
         abort(404)
@@ -951,6 +952,82 @@ def api_task_requeue(state, task_id):
             # scope: it marks the queue/ record, it does not retroactively rescue a
             # never-merged branch's task-log onto main.
 
+    if state == "pending" and data.get("pinnedWorker"):
+        abort(409, description=f"'{task_id}' is pinned to {data.get('pinnedWorker')}; unpin it before requeueing")
+    if state == "adhoc":
+        # An adhoc piece moves to pending/ only when every dependsOn is merged (in done/, found anywhere under it). Otherwise the feedback is stored
+        # in place and the task stays in adhoc/ with a requeue-held history event naming the unmet dependencies.
+        # Mirrors src/task-sources.js:isDependencySatisfied -- the JS function checks mergedAt, applied-direct, a set of
+        # NO_CODE_COMING_DISPOSITIONS (noop/dismissed/filed/abandoned/superseded/aged-out/recorded), stacked.branch, and the archived-as-replaced
+        # case (dep record archived with replacedBy pointing at a task that itself has mergedAt or an applied-direct disposition). A bare file-existence
+        # check is too weak: an archived-but-not-merged dependency would otherwise count as resolved.
+        NO_CODE_COMING_DISPOSITIONS = {"noop", "dismissed", "filed", "abandoned", "superseded", "aged-out", "recorded"}
+        NESTED_HUB_PIECE_DONE = {"pending-merge", "done", "merged", "applied-direct", "gone", *NO_CODE_COMING_DISPOSITIONS}
+
+        def _read_dep_record(dep_id):
+            """Read a dependency's record from done/, done/_archived/, or done/_archived/<YYYY-MM>/."""
+            done_root = qdir / "done"
+            direct = done_root / f"{dep_id}.json"
+            if direct.is_file():
+                return json.loads(direct.read_text("utf-8"))
+            if done_root.is_dir():
+                for candidate in done_root.rglob(f"{dep_id}.json"):
+                    rec = json.loads(candidate.read_text("utf-8"))
+                    if rec:
+                        return rec
+            return None
+
+        def _dep_merged(dep):
+            rec = _read_dep_record(dep)
+            if rec is None:
+                return False
+            # mergedAt stamp or applied-direct disposition means the code is on main.
+            if rec.get("mergedAt") or rec.get("terminalDisposition") == "applied-direct":
+                return True
+            # A terminal disposition that signals "no code is ever coming" (noop, dismissed, filed, abandoned, superseded, aged-out, recorded).
+            if rec.get("terminalDisposition") in NO_CODE_COMING_DISPOSITIONS:
+                return True
+            # Stacked file-decompose child: the shared branch is the release signal.
+            stacked = rec.get("stacked")
+            if isinstance(stacked, dict) and stacked.get("branch"):
+                return True
+            # Archived-as-replaced: the dep was archived, but replacedBy points at a task that IS resolved.
+            replaced_by = rec.get("replacedBy")
+            if isinstance(replaced_by, str) and replaced_by:
+                replacement_rec = _read_dep_record(replaced_by)
+                if replacement_rec is not None:
+                    if replacement_rec.get("mergedAt") or replacement_rec.get("terminalDisposition") == "applied-direct":
+                        return True
+                    if replacement_rec.get("terminalDisposition") in NO_CODE_COMING_DISPOSITIONS:
+                        return True
+                    rep_stacked = replacement_rec.get("stacked")
+                    if isinstance(rep_stacked, dict) and rep_stacked.get("branch"):
+                        return True
+            # Nested hub (coordinating/): all subTasks must have a done-ish status.
+            if (qdir / "coordinating" / f"{dep}.json").is_file():
+                try:
+                    hub_rec = json.loads((qdir / "coordinating" / f"{dep}.json").read_text("utf-8"))
+                    subs = hub_rec.get("subTasks") if isinstance(hub_rec, dict) else None
+                    if isinstance(subs, list) and subs:
+                        return all(
+                            isinstance(s, dict) and isinstance(s.get("status"), str) and s["status"] in NESTED_HUB_PIECE_DONE
+                            for s in subs
+                        )
+                except Exception:
+                    pass
+            return False
+
+        unmet = [d for d in (data.get("dependsOn") or []) if not _dep_merged(d)]
+        if unmet:
+            if requeue_feedback is not None:
+                prior = data.get("priorRejectionFeedback")
+                prior_list = list(prior) if isinstance(prior, list) else ([prior] if isinstance(prior, str) and prior else [])
+                data["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+            hist = list(data.get("history") or [])
+            hist.append({"stage": "requeue-held", "at": datetime.now(timezone.utc).isoformat(), "detail": "dependsOn not merged yet: " + ", ".join(str(d) for d in unmet)})
+            data["history"] = hist
+            src.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return jsonify({"id": task_id, "requeued": False, "status": "held-in-adhoc", "unmet": unmet})
     pending_dir = qdir / "pending"
     pending_dir.mkdir(parents=True, exist_ok=True)
     dest = pending_dir / f"{task_id}.json"

@@ -1045,7 +1045,9 @@ async function renderHardwareTab() {
 
 async function renderMain() {
   bumpRenderGeneration(); // supersedes any older in-flight render; renderers check renderStaleCheck() before writing
-  try {
+  // Wrap the tab render in first-fetch retry logic: on timeout with no cached data,
+  // show a loading placeholder and retry once (HUB1140 4/4).
+  await withFirstFetchRetry(async () => {
     // Plugin-owned tab dispatch runs FIRST, ahead of every hardcoded branch below --
     // including the 'promptforge' one. Without this, a plugin's `tab.replaces` never
     // actually takes effect at render time: activeTab === 'promptforge' would always hit
@@ -1080,9 +1082,7 @@ async function renderMain() {
     // -- the plugin check for this same activeTab already ran once, at the top of this
     // function, before any hardcoded branch got a chance to run.
     else await renderQueueTab(activeTab);
-  } catch (e) {
-    document.getElementById('main').innerHTML = `<div class="empty">Error loading data: ${e.message}</div>`;
-  }
+  });
 }
 
 // 5s poll entry point: skipped while the previous cycle is still running (see

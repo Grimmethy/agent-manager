@@ -121,6 +121,13 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
   function isAncestor(a, b) {
     try { run(['merge-base', '--is-ancestor', a, b]); return true; } catch { return false; }
   }
+  // Lines of `git diff --name-only --diff-filter=U` (unmerged paths during a merge/rebase/cherry-pick conflict).
+  function unmergedPaths(run) {
+    try {
+      const out = String(run(['diff', '--name-only', '--diff-filter=U'])).trim();
+      return out ? out.split('\n').map((l) => l.trim()).filter(Boolean) : [];
+    } catch { return []; }
+  }
   // Pre-flight (2026-09-23/24 incident): .gitattributes names a merge driver but its COMMAND lives only in each clone's local .git/config.
   // A clone without it silently falls back to a plain text merge and the candidate-doc rebase conflicts. Log a clear warning; never throws.
   function warnIfMergeDriverMissing(probePath = 'Docs/CHANGE_REVIEW_CANDIDATES.md') {
@@ -556,10 +563,13 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
           // branch: the push is a fast-forward, no SHA is rewritten, and main is an ancestor of origin after the first tick. Local ends strictly ahead of origin by one
           // merge commit, which the 'trust local' path above already handles on the next call.
           run(['checkout', '-B', name, remote]);
+          let failureStep = null;
+          let failurePaths = [];
           try {
             run(['merge', '--no-edit', `origin/${mainBranch}`]);
             return;
           } catch (mergeErr) {
+            try { failureStep = 'merge'; failurePaths = unmergedPaths(run); } catch { /* best-effort */ }
             try { run(['merge', '--abort']); } catch { /* best-effort */ }
             // A single three-way merge can conflict where the commit-by-commit rebase would not: the rolling branch may already carry changes that main later received
             // under other SHAs (the rebase drops those as already applied; replayed on real TaxHarvest refs the merge conflicted on adjacent removals in
@@ -570,6 +580,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
               console.error(`[git-runner] prepareStackedBranch: merging ${mainBranch} into ${name} conflicted; rebased onto ${mainBranch} instead (the rebase drops commits main already carries): ${String(mergeErr && mergeErr.message).split('\n')[0].slice(0, 160)}`);
               return;
             } catch (e) {
+              try { failureStep = 'rebase'; failurePaths = unmergedPaths(run); } catch { /* best-effort */ }
               try { run(['rebase', '--abort']); } catch { /* best-effort */ }
               // Both merge and rebase failed -- try to rebuild the stacked branch
               // from current main, replaying only the commits that are still unique.
@@ -577,7 +588,19 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
               // 'stale point' error with the conflicting paths appended, so the task
               // is never left in a bare 'needs a human' block.
               const { rebuildStaleStackedBranch } = require('./lib/rebuildStaleStackedBranch.js');
-              rebuildStaleStackedBranch({ run, name, remote, mainBranch });
+              try {
+                rebuildStaleStackedBranch({ run, name, remote, mainBranch });
+              } catch (rebuildErr) {
+                // Prepend the original failing step and paths so the error names the
+                // exact step that failed (merge | rebase | cherry-pick) and the
+                // conflicting paths, not just the generic 'stale point' wording.
+                const step = failureStep || 'cherry-pick';
+                const reason = failurePaths.length
+                  ? `conflicting paths: ${failurePaths.join(', ')}`
+                  : 'no conflicting paths reported';
+                rebuildErr.message = `prepareStackedBranch: ${step} failed: ${reason} -- ${rebuildErr.message}`;
+                throw rebuildErr;
+              }
               return;
             }
           }

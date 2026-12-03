@@ -30,9 +30,9 @@ function world({ unit = true } = {}) {
     'echo "$@" >> "$FAKE_LOG"',
     'verb=$2; unit=$3; st="$FAKE_STATE/$unit"',
     'case $verb in',
-    '  start) if [ -f "$FAKE_FAIL_START" ]; then echo "start refused" >&2; exit 1; fi; touch "$st";;',
-    '  stop) if [ -f "$FAKE_FAIL_STOP" ]; then echo "stop refused" >&2; exit 1; fi; rm -f "$st";;',
-    '  is-active) if [ -f "$st" ]; then echo active; else echo inactive; exit 3; fi;;',
+    '  start) if [ -f "$FAKE_FAIL_START" ]; then echo "start refused" >&2; exit 1; fi; : > "$st";;',
+    '  stop) if [ -f "$FAKE_FAIL_STOP" ]; then echo "stop refused" >&2; exit 1; fi; echo inactive > "$st";;',
+    '  is-active) if [ -f "$st" ] && [ "$(< "$st")" != inactive ]; then echo active; else echo inactive; exit 3; fi;;',
     'esac', '',
   ].join('\n'), { mode: 0o755 });
   const env = {
@@ -43,7 +43,7 @@ function world({ unit = true } = {}) {
   fs.mkdirSync(d('switch')); fs.writeFileSync(path.join(d('switch'), LANE), '{}\n'); // the cloud lane starts OFF
   const task = (id, extra = {}) => { fs.writeFileSync(d('queue', 'pending', `${id}.json`), JSON.stringify({ id, title: id, history: [], ...extra })); return d('queue', 'pending', `${id}.json`); };
   const calls = () => (fs.existsSync(d('systemctl.log')) ? fs.readFileSync(d('systemctl.log'), 'utf8').trim().split('\n').filter(Boolean) : []);
-  const active = () => fs.existsSync(d('state', 'cloud-providers-gw99.service'));
+  const active = () => fs.existsSync(d('state', 'cloud-providers-gw99.service')) && fs.readFileSync(d('state', 'cloud-providers-gw99.service'), 'utf8').trim() !== 'inactive';
   return { root, d, env, queueDir: d('queue'), task, calls, active };
 }
 const readTask = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -216,6 +216,26 @@ assert.ok(msg.includes('/no/such/repo'));
 });
 
 
+test('project: a pin made with opts.project records that registered repo root', () => {
+  const w = world();
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-proj-'));
+  const otherRepo = path.join(other, 'repo'); fs.mkdirSync(otherRepo);
+  const otherPipe = path.join(other, 'pipe');
+  fs.mkdirSync(path.join(otherPipe, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(otherPipe, 'queue', 'pending', 'pr1.json'), JSON.stringify({ id: 'pr1', history: [] }));
+  fs.writeFileSync(w.d('projects.json'), JSON.stringify([{ label: 'other', repoRoot: otherRepo, pipelineDir: otherPipe }]));
+  const env = { ...w.env, AGENT_MANAGER_PROJECTS_PATH: w.d('projects.json') };
+  pl.pinTaskToLane('pr1', LANE, { env, project: otherRepo, queueDir: w.queueDir });
+  assert.equal(pl.readPin(LANE, env).project, otherRepo);
+});
+
+test('project: a pin made by queueDir alone records project null', () => {
+  const w = world();
+  w.task('pq1');
+  pl.pinTaskToLane('pq1', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(pl.readPin(LANE, w.env).project, null);
+});
+
 // ---- a pin on a task this node can never claim is refused (multi-node leases, src/node-affinity.js) ----
 const dirState = (w) => JSON.stringify([w.calls(), fs.readdirSync(w.d('queue', 'pending')), fs.existsSync(w.d('pins')) ? fs.readdirSync(w.d('pins')) : []]);
 
@@ -250,4 +270,111 @@ test('the refusal agrees with the real picker: the picker offers a task leased t
   w.task('t-plain');
   const picked = nct.pickClaimableTasks(path.dirname(p), LANE);
   assert.deepEqual(picked.map((x) => (typeof x === 'string' ? x : x.name)), ['t-plain.json']);
+});
+
+// ---- taskPosition: every state outside pending/drafting counts as 'left' ----
+// Uses a Node-based fake systemctl (like test/pinned-lane-adhoc.test.js) to avoid
+// the "touch: command not found" issue with the bash-based one in this file's world().
+function worldNode({ unit = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pinned-lane-node-'));
+  const d = (...p) => path.join(root, ...p);
+  fs.mkdirSync(d('bin')); fs.mkdirSync(d('units')); fs.mkdirSync(d('state')); fs.mkdirSync(d('switch'));
+  for (const sub of ['pending', 'adhoc', 'drafting', 'review', 'blocked', 'needs-clarification', 'done']) fs.mkdirSync(d('queue', sub), { recursive: true });
+  fs.mkdirSync(d('queue', 'drafting', LANE), { recursive: true });
+  fs.writeFileSync(d('lanes.json'), JSON.stringify([
+    { gpu: 'pintest', ollamaUrl: 'http://127.0.0.1:7999', model: 'claude-haiku-5-5', provider: 'cloud' },
+  ]));
+  if (unit) fs.writeFileSync(d('units', 'cloud-providers-gw99.service'), '[Service]\nEnvironment=CLOUD_PROVIDERS_PORT=7999\n');
+  fs.writeFileSync(d('bin', 'systemctl'), [
+    `#!${process.execPath}`,
+    "const fs = require('fs');",
+    'const args = process.argv.slice(2);',
+    "fs.appendFileSync(process.env.FAKE_LOG, args.join(' ') + '\\n');",
+    'const verb = args[1]; const unit = args[2];',
+    "const st = process.env.FAKE_STATE + '/' + unit;",
+    "if (verb === 'start') fs.writeFileSync(st, '');",
+    "else if (verb === 'stop') { try { fs.unlinkSync(st); } catch {} }",
+    "else if (verb === 'is-active') { if (fs.existsSync(st)) console.log('active'); else { console.log('inactive'); process.exit(3); } }",
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const env = {
+    HOME: '/nonexistent-home', PATH: `${d('bin')}:${process.env.PATH}`, AGENT_MANAGER_LANES_PATH: d('lanes.json'), AGENT_MANAGER_LOCAL_GPU: '3090',
+    AGENT_MANAGER_SYSTEMD_USER_DIR: d('units'), AGENT_MANAGER_DISABLED_WORKERS_DIR: d('switch'), AGENT_MANAGER_PINNED_LANES_DIR: d('pins'),
+    FAKE_LOG: d('systemctl.log'), FAKE_STATE: d('state'),
+  };
+  fs.writeFileSync(path.join(d('switch'), LANE), '{}\n');
+  const task = (id, extra = {}) => { fs.writeFileSync(d('queue', 'pending', `${id}.json`), JSON.stringify({ id, title: id, history: [], ...extra })); return d('queue', 'pending', `${id}.json`); };
+  return { root, d, env, queueDir: d('queue'), task };
+}
+
+test('taskPosition returns "left" for a task in queue/review/', () => {
+  const w = worldNode();
+  const p = w.task('t-r');
+  pl.pinTaskToLane('t-r', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'review', 't-r.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/blocked/', () => {
+  const w = worldNode();
+  const p = w.task('t-b');
+  pl.pinTaskToLane('t-b', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'blocked', 't-b.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/needs-clarification/', () => {
+  const w = worldNode();
+  const p = w.task('t-n');
+  pl.pinTaskToLane('t-n', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'needs-clarification', 't-n.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/adhoc/', () => {
+  const w = worldNode();
+  const p = w.task('t-a');
+  pl.pinTaskToLane('t-a', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'adhoc', 't-a.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+
+test('taskPosition returns "left" for a task in queue/done/', () => {
+  const w = worldNode();
+  const p = w.task('t-d');
+  pl.pinTaskToLane('t-d', LANE, { env: w.env, queueDir: w.queueDir });
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pl.taskPosition(pin), 'waiting');
+  fs.renameSync(p, w.d('queue', 'done', 't-d.json'));
+  assert.equal(pl.taskPosition(pin), 'left');
+});
+test('a task stamped for this node is pinned to the lane and the stamp is replaced; the history says so', () => {
+  const w = world();
+  const p = w.task('t-stamped', { leasedTo: 'grimm', pinnedWorker: 'grimm' });
+  const pin = pl.pinTaskToLane('t-stamped', LANE, { env: { ...w.env, AGENT_MANAGER_NODE_ID: 'grimm' }, queueDir: w.queueDir });
+  assert.equal(pin.state, 'waiting');
+  const t = readTask(p);
+  assert.equal(t.pinnedWorker, LANE);
+  assert.match(t.history.at(-1).detail, /pinned to cloud lane worker-pintest .*; replaced the stamp for node grimm$/);
+  assert.equal(isSwitchedOff(LANE, w.env), false);
+});
+test('a stamp for another node or another lane is still refused with the existing message and nothing changes', () => {
+  const w = world();
+  const stampedElsewhere = w.task('t-other-node', { pinnedWorker: 'grimm' });
+  const stampedLane = w.task('t-other-lane', { leasedTo: 'grimm', pinnedWorker: 'worker-3090' });
+  const before = dirState(w);
+  const texts = [fs.readFileSync(stampedElsewhere, 'utf8'), fs.readFileSync(stampedLane, 'utf8')];
+  assert.throws(() => pl.pinTaskToLane('t-other-node', LANE, { env: w.env, queueDir: w.queueDir }), /already pinned to grimm/);
+  assert.throws(() => pl.pinTaskToLane('t-other-lane', LANE, { env: { ...w.env, AGENT_MANAGER_NODE_ID: 'grimm' }, queueDir: w.queueDir }), /already pinned to worker-3090/);
+  assert.equal(dirState(w), before, 'no systemctl call, no pin file');
+  assert.deepEqual([fs.readFileSync(stampedElsewhere, 'utf8'), fs.readFileSync(stampedLane, 'utf8')], texts);
+  assert.equal(isSwitchedOff(LANE, w.env), true);
 });

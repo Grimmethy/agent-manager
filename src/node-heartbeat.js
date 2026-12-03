@@ -146,13 +146,64 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null };
 }
 
-async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`)) {
-  const result = await runOnce({ env });
+// Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
+// module is loaded). After a heartbeat the registry answered (result.sent is true) src/node-code-sync-run.js syncCode looks for newer code wok published (and, with on, applies it);
+// then, answered or not, src/node-code-restart-step.js codeRestartStep drains and restarts what an applied update needs and judges the rollback marker. Both run after the result line
+// is printed, never change the exit code or the printed line, and a failure is one stderr line. The checkout is the one this file runs from; the pipeline dir comes from
+// AGENT_MANAGER_PIPELINE_DIR. syncCode and restartStep are injectable for tests.
+async function syncAfterHeartbeat(result, env, err, syncCode, restartStep) {
+  if (!['dry-run', 'on'].includes(env.AGENT_MANAGER_CODE_PULL)) return;
+  const nodeRepoDir = path.resolve(__dirname, '..');
+  const pipelineDir = env.AGENT_MANAGER_PIPELINE_DIR;
+  const answered = !!result && result.sent === true;
+  if (answered) {
+    try {
+      const sync = syncCode || require('./node-code-sync-run.js').syncCode;
+      await sync({ env, nodeRepoDir, pipelineDir });
+    } catch (e) {
+      err(`code sync: ${String((e && e.message) || e).slice(0, 200)}`);
+    }
+  }
+  try {
+    const step = restartStep || require('./node-code-restart-step.js').codeRestartStep;
+    await step({ env, nodeRepoDir, pipelineDir, heartbeatOk: answered });
+  } catch (e) {
+    err(`code restart: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+// Node lane feed (node lane feeder 3/3): only when AGENT_MANAGER_LANE_FEED is exactly 'on' (default off), after the sync step and the result line, src/node-lane-feed.js feedLanes pins each task
+// stamped for this node to a free cloud lane. Anything else returns before the module is loaded. Never changes the exit code or the printed line; a failure is one stderr line.
+async function feedAfterHeartbeat(env, err, feed) {
+  if (env.AGENT_MANAGER_LANE_FEED !== 'on') return;
+  try {
+    const run = feed || require('./node-lane-feed.js').feedLanes;
+    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+  } catch (e) {
+    err(`lane feed: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+// Node lease hand-back: only when AGENT_MANAGER_LEASE_HANDBACK is exactly 'on' (default off) and the registry answered this heartbeat (result.sent is true), src/node-lease-handback.js
+// handBackStranded gives back the claimed tasks whose drafts sit in the drafting folder of a lane that is off, so they stop filling the node's cap. Anything else returns before the module is
+// loaded. Never changes the exit code or the printed line; a failure is one stderr line.
+async function handBackAfterHeartbeat(result, env, err, handBack) {
+  if (env.AGENT_MANAGER_LEASE_HANDBACK !== 'on' || !result || result.sent !== true) return;
+  try {
+    const run = handBack || require('./node-lease-handback.js').handBackStranded;
+    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+  } catch (e) {
+    err(`lease hand-back: ${String((e && e.message) || e).slice(0, 200)}`);
+  }
+}
+async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
+  const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
     err(result.error);
     return 2;
   }
   out(JSON.stringify(result));
+  await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
+  await feedAfterHeartbeat(env, err, deps.feedLanes);
+  await handBackAfterHeartbeat(result, env, err, deps.handBack);
   return 0;
 }
 
@@ -160,4 +211,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };

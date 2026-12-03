@@ -799,10 +799,15 @@ function resolveNeedsHuman(ctx) {
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
+      // Defensive: the premature path never increments the counter (see the !premature guard above),
+      // so an unset field would otherwise render as 'continuation undefined/2'. Default to 0 for the
+      // display string only -- do NOT write it back onto the task (the premature path must stay
+      // increment-free so the tag keeps its 'not counted as a continuation' semantics).
+      const displayContinuations = Number(task.agenticContinuationCount) || 0;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}`,
+        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${displayContinuations}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}`,
         ...meta,
         capturedDiff,
       };

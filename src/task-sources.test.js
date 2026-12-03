@@ -3956,3 +3956,188 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
   });
 });
+
+// --- findMergedReplacement and replacement-based dependency release -----------------------
+// A merged adhoc-redo-* task whose raisedFrom or replaces field names a dependency releases
+// that dependency for downstream tasks (2026-12-01, HUB1145: a redo task replacing a never-
+// merged dependency must let dependents proceed).
+
+test('findMergedReplacement: a merged adhoc-redo- with raisedFrom matching depId returns {replacementId, matchedBy: "raisedFrom"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-x.json'), JSON.stringify({
+    id: 'adhoc-redo-x',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-x');
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: a merged adhoc-redo- with depId in replaces array returns {replacementId, matchedBy: "replaces"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-y.json'), JSON.stringify({
+    id: 'adhoc-redo-y',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    replaces: ['other-dep', 'dep-to-release', 'another'],
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-y');
+  assert.equal(result.matchedBy, 'replaces');
+});
+
+test('findMergedReplacement: an unmerged adhoc-redo- does not release (no mergedAt)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-z.json'), JSON.stringify({
+    id: 'adhoc-redo-z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: a no-code-disposition adhoc-redo- without mergedAt does not release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-w.json'), JSON.stringify({
+    id: 'adhoc-redo-w',
+    terminalDisposition: 'noop',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: a replacement of adhoc-ff-30 does not release adhoc-ff-3 (whole-element match)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-v.json'), JSON.stringify({
+    id: 'adhoc-redo-v',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    replaces: ['adhoc-ff-30'],
+  }));
+  assert.equal(findMergedReplacement(dir, 'adhoc-ff-3'), null);
+});
+
+test('findMergedReplacement: a merged adhoc-redo- with real-world raisedFrom form (replacement for agent/<depId>) returns {replacementId, matchedBy: "raisedFrom"}', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-real.json'), JSON.stringify({
+    id: 'adhoc-redo-real',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'needs-work-worker (replacement for agent/dep-to-release)' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.replacementId, 'adhoc-redo-real');
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: raisedFrom with a longer depId suffix (dep-to-release-2) does not release dep-to-release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-prefix.json'), JSON.stringify({
+    id: 'adhoc-redo-prefix',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'needs-work-worker (replacement for agent/dep-to-release-2)' },
+  }));
+  assert.equal(findMergedReplacement(dir, 'dep-to-release'), null);
+});
+
+test('findMergedReplacement: raisedFrom with two markers, second one matches dep-to-release', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { findMergedReplacement } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-multi.json'), JSON.stringify({
+    id: 'adhoc-redo-multi',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'worker (replacement for agent/dep-to-release-2, replacement for agent/dep-to-release)' },
+  }));
+  const result = findMergedReplacement(dir, 'dep-to-release');
+  assert.ok(result);
+  assert.equal(result.matchedBy, 'raisedFrom');
+});
+
+test('findMergedReplacement: a merged replacement in a different pipeline dir does not release', () => {
+  const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-'));
+  const { findMergedReplacement } = freshTaskSources(srcDir);
+  const srcDone = path.join(srcDir, 'queue', 'done');
+  fs.mkdirSync(srcDone, { recursive: true });
+  fs.writeFileSync(path.join(srcDone, 'adhoc-redo-u.json'), JSON.stringify({
+    id: 'adhoc-redo-u',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-to-release' },
+  }));
+  const tgtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-'));
+  assert.equal(findMergedReplacement(tgtDir, 'dep-to-release'), null);
+});
+
+test('isDependencySatisfied: a dependency with its own discarded record and no replacement stays blocked', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  // discarded record: no mergedAt, terminalDisposition 'dismissed' is in NO_CODE_COMING_DISPOSITIONS
+  // but the task says "discarded" which is NOT in the set -- so it stays blocked
+  fs.writeFileSync(path.join(doneDir, 'dep-discarded.json'), JSON.stringify({
+    id: 'dep-discarded',
+    terminalDisposition: 'discarded',
+  }));
+  assert.equal(isDependencySatisfied(dir, 'dep-discarded'), false);
+});
+
+test('isDependencySatisfied: an own merged record is still satisfied (regression guard)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'dep-merged.json'), JSON.stringify({
+    id: 'dep-merged',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+  }));
+  assert.equal(isDependencySatisfied(dir, 'dep-merged'), true);
+});
+
+test('isDependencySatisfied: replacement-based release lets a dependent proceed when own record has no mergedAt', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  const doneDir = path.join(dir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  // The dependency itself has no mergedAt (unmerged), but a replacement exists
+  fs.writeFileSync(path.join(doneDir, 'dep-no-merge.json'), JSON.stringify({
+    id: 'dep-no-merge',
+  }));
+  fs.writeFileSync(path.join(doneDir, 'adhoc-redo-rel.json'), JSON.stringify({
+    id: 'adhoc-redo-rel',
+    mergedAt: '2026-12-01T00:00:00.000Z',
+    promptContext: { raisedFrom: 'replacement for agent/dep-no-merge' },
+  }));
+  assert.equal(isDependencySatisfied(dir, 'dep-no-merge'), true);
+});
+
+test('isDependencySatisfied: return value is always a boolean', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-sources-replacement-')) + '/';
+  const { isDependencySatisfied } = freshTaskSources(dir);
+  assert.equal(typeof isDependencySatisfied(dir, 'any'), 'boolean');
+  assert.equal(typeof isDependencySatisfied(dir, ''), 'boolean');
+  assert.equal(typeof isDependencySatisfied(dir, null), 'boolean');
+  assert.equal(typeof isDependencySatisfied(dir, undefined), 'boolean');
+});
