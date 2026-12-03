@@ -199,7 +199,15 @@ function renderSubTaskChecklist(task) {
 function renderRelatedTasks(task) {
   const outgoing = Array.isArray(task._outgoingLinks) ? task._outgoingLinks : [];
   const incoming = Array.isArray(task._incomingLinks) ? task._incomingLinks : [];
-  if (!outgoing.length && !incoming.length) return '';
+  const replaces = Array.isArray(task.replaces) ? task.replaces : [];
+  const replacesHtml = replaces.length
+    ? `<div class="field-label">Replaces</div><div class="task-history">${replaces.map((id) => `<div class="task-history-row">${taskLink(id)}</div>`).join('')}</div>`
+    : '';
+  const replacedBy = Array.isArray(task._replacedBy) ? task._replacedBy : [];
+  const replacedByHtml = replacedBy.length
+    ? `<div class="field-label">Replaced by</div><div class="task-history">${replacedBy.map((r) => `<div class="task-history-row">${taskLink(r.id)} <span class="meta">${escapeHtml(r.merged ? 'merged' : 'not merged')}</span></div>`).join('')}</div>`
+    : '';
+  if (!outgoing.length && !incoming.length) return replacesHtml + replacedByHtml;
   const row = (id, type, label) =>
     `<div class="task-history-row">${taskLink(id)} <span class="meta">${escapeHtml(type)}${label ? ` — ${escapeHtmlBright(label)}` : ''}</span></div>`;
   let html = `<div class="field-label">Related Tasks</div><div class="task-history">`;
@@ -212,7 +220,7 @@ function renderRelatedTasks(task) {
       + incoming.map((l) => row(l.sourceId, l.type, l.label)).join('');
   }
   html += `</div>`;
-  return html;
+  return replacesHtml + html + replacedByHtml;
 }
 
 function renderTaskDetailModal(task) {
