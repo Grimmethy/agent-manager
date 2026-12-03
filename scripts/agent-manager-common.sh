@@ -674,6 +674,13 @@ test_review_rejection() {
 # tracker (Workers tab).
 write_heartbeat_file() {
   local instance_id="$1" status="$2" model="${3:-}" task_id="${4:-}" pass="${5:-}" started_at="${6:-}"
+  # Approved currentPass values -- must match APPROVED_PASS_SET in src/heartbeat.js (HUB1142).
+  if [[ -n "$pass" ]]; then
+    case "$pass" in
+      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|planlimit) ;;
+      *) echo "write_heartbeat_file: unapproved currentPass \"$pass\"" >&2; return 1 ;;
+    esac
+  fi
   local hb_path="${INSTANCES_DIR}/${instance_id}.json"
   mkdir -p "$INSTANCES_DIR"
   node -e '
