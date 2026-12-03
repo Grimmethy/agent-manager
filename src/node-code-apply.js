@@ -96,7 +96,7 @@ function applyCode(inDir, nodeRepoDir, deps = {}) {
   }
   const { sha, bundle, branch } = readLatest(inDir, repo);
   const headSha = headOf(run, nodeRepoDir);
-  const audit = typeof deps.audit === 'function' ? deps.audit : () => {};
+  const refreshAudit = typeof deps.audit === 'function' ? deps.audit : () => {};
   const notify = typeof deps.notify === 'function' ? deps.notify : () => {};
   const refreshResult = refresh({
     headSha,
@@ -107,11 +107,11 @@ function applyCode(inDir, nodeRepoDir, deps = {}) {
     clean: deps.clean === true,
     onMaster: deps.onMaster === true,
     runner: runStatus,
-    audit,
+    audit: refreshAudit,
     notify,
   });
   if (refreshResult === 'refused' || refreshResult === 'failed') {
-    audit(`refresh ${refreshResult}: proceeding with applyCode`);
+    refreshAudit(`refresh ${refreshResult}: proceeding with applyCode`);
   }
   if (headSha === sha) return { applied: false, reason: 'current', sha };
   const result = runStatus(IMPORT_SCRIPT, [path.join(inDir, bundle), nodeRepoDir, branch]);
