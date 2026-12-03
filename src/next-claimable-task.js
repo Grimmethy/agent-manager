@@ -162,6 +162,9 @@ function recordFeatureRankAudit(rankable, instancesDir, withoutRank) {
 //   rank not synced              it has a feature but there is no usable rank map (Feature Forge has not pushed one)
 //   unranked (slug not ranked)   it has a feature the map does not list (a Done feature, or one below the pushed order)
 //   unranked                     it belongs to no feature
+// Full set of strings: 'premium', 'unranked', 'rank not synced', 'rank N (slug)', 'unranked (slug not ranked)'. 'rank not synced' means the rank map is
+// unreadable (readRankMap().ok is false); there is NO recency check by design (owner decision 2026-12-03), so a readable map counts as synced, the same
+// definition GET /api/feature-rank uses, and the CLI rows, --list-rank-reasons and that endpoint keep agreeing.
 function rankReason({ premium, featureSlug, featureRank, mapOk }) {
   if (premium) return 'premium';
   if (!featureSlug) return 'unranked';
@@ -171,8 +174,8 @@ function rankReason({ premium, featureSlug, featureRank, mapOk }) {
 }
 
 // { <task id>: { featureSlug, featureRank, rankReason } } for every task in queue/pending and queue/adhoc: what the dashboard shows beside a task.
-// A function of its own, NOT fields on listAssignableTasks rows: that row shape is the assign-task dropdown's API and its tests forbid added fields
-// (the piece as filed asked for fields on the rows; this keeps the contract and gives the same facts by task id). Read-only; an unreadable folder is skipped.
+// A function of its own as well as fields on listAssignableTasks rows: the rows now carry featureSlug, featureRank and rankReason (null when missing), and
+// this map gives the same facts by task id for the CLI (--list-rank-reasons) and the dashboard. Read-only; an unreadable folder is skipped.
 function listRankReasons(queueDir) {
   const pipelineDir = path.join(queueDir, '..');
   const cache = new Map();
