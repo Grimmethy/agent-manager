@@ -197,6 +197,48 @@ function nestedHubBuilt(pipelineDir, depId) {
   } catch { return false; }
 }
 
+// Scan queue/done (incl. _archived, _archived_no_action) for a merged adhoc-redo-* task that
+// replaces the given dependency. Returns {replacementId, matchedBy} or null. Built once per
+// isDependencySatisfied call -- the scan is cheap and only runs when the own-record loop fails.
+// Only files whose names start with 'adhoc-redo-' are matched; a replaces-only record with a
+// different filename is not found (no replaces index exists in the repo).
+function findMergedReplacement(pipelineDir, depId) {
+  const candidates = [
+    path.join(pipelineDir, 'queue', 'done'),
+    path.join(pipelineDir, 'queue', 'done', '_archived_no_action'),
+  ];
+  const archivedDir = path.join(pipelineDir, 'queue', 'done', '_archived');
+  try {
+    const months = fs.readdirSync(archivedDir).filter((entry) => {
+      try { return fs.statSync(path.join(archivedDir, entry)).isDirectory(); } catch { return false; }
+    });
+    for (const month of months) {
+      candidates.push(path.join(archivedDir, month));
+    }
+  } catch { /* no _archived directory -- adds nothing */ }
+
+  for (const dir of candidates) {
+    let files;
+    try { files = fs.readdirSync(dir); } catch { continue; }
+    for (const file of files) {
+      if (!file.startsWith('adhoc-redo-')) continue;
+      const filePath = path.join(dir, file);
+      let data;
+      try { data = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { continue; }
+      if (!data || typeof data !== 'object') continue;
+      if (!data.mergedAt) continue; // must be merged to release a dependency
+      const raisedFrom = data.promptContext && data.promptContext.raisedFrom;
+      if (raisedFrom === `replacement for agent/${depId}`) {
+        return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'raisedFrom' };
+      }
+      if (Array.isArray(data.replaces) && data.replaces.includes(depId)) {
+        return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'replaces' };
+      }
+    }
+  }
+  return null;
+}
+
 function isDependencySatisfied(pipelineDir, depId) {
   const trimmed = (depId || '').trim();
   if (!trimmed) return true; // a blank/malformed entry blocks nothing -- not this function's job to validate authoring mistakes
@@ -228,6 +270,16 @@ function isDependencySatisfied(pipelineDir, depId) {
       // not found here, or unparseable -- try the next candidate location / fall through
     }
   }
+
+  // Replacement-based release: a merged adhoc-redo-* task may have replaced the dependency
+  // without ever being its own done record. Scan queue/done, _archived, and _archived_no_action
+  // for files whose names start with 'adhoc-redo-'; a match requires mergedAt to be non-empty
+  // AND either promptContext.raisedFrom === 'replacement for agent/<depId>' exactly, or
+  // replaces to contain depId as a whole element. Built once per call -- cheap, on-demand code.
+  // Note: only adhoc-redo-* files are scanned; a replaces-only record with another filename
+  // is not matched (no replaces index exists in the repo).
+  const replacement = findMergedReplacement(pipelineDir, trimmed);
+  if (replacement) return true;
 
   // `mergedAt` isn't stamped -- but the dependency's task record IS in done/, and the work
   // may still be on origin/<mainBranch> from a hand-merge that bypassed the dashboard's
@@ -3060,6 +3112,7 @@ module.exports = {
   nextPathPrefetchResolveTask, nextResearchTask,
   parseStrongLeadsFromIndex,
   isTaskReady, pendingReadinessMap, isDependencySatisfied, isSoftDependencySatisfied, isEmptyImplementedNoop,
+  findMergedReplacement,
   listSecondBrainTopLevel,
   nextPipelineSelfAuditTask, markPipelineSelfAuditReported,
   nextPipelineForensicsTask, markPipelineForensicsReported,
