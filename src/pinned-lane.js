@@ -100,7 +100,10 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
     fromAdhoc = !!task;
   }
   if (!task) throw new Error(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
-  if (task.pinnedWorker && task.pinnedWorker !== laneId) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
+  // A task stamped for THIS node (pinnedWorker equals AGENT_MANAGER_NODE_ID, set when wok hands a chosen task to the node, src/node-claim.js) is the node's own to pin: the stamp is replaced by the lane.
+  const nodeId = String((env && env.AGENT_MANAGER_NODE_ID) || '').trim();
+  const stampedForThisNode = nodeId !== '' && task.pinnedWorker === nodeId;
+  if (task.pinnedWorker && task.pinnedWorker !== laneId && !stampedForThisNode) throw new Error(`'${taskId}' is already pinned to ${task.pinnedWorker}`);
   // The picker (src/next-claimable-task.js) skips, BEFORE it looks at a pin, every task that is not claimable on the worker's node (a task leased to another node, or an
   // unleased task on a node that is not the ledger owner): a pin on such a task would wait for ever while the lane claims other work. Refuse it here, with the reason,
   // before anything is written. Same rule, same function (src/node-affinity.js).
@@ -132,7 +135,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 
   task.pinnedWorker = laneId;
   task.history = Array.isArray(task.history) ? task.history : [];
-  task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only` });
+  task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only${stampedForThisNode ? `; replaced the stamp for node ${nodeId}` : ''}` });
   try {
     // An adhoc task is moved: the stamped record is written to queue/pending/ and only then is the adhoc file removed.
     writeJsonAtomic(pendingPath, task);
