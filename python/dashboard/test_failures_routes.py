@@ -25,6 +25,8 @@ ROW = {
     "perDay": {},
 }
 
+CACHE_BODY = {"rows": [ROW], "resolved": {}, "computedAt": "2025-01-01T00:00:00Z"}
+
 
 def _proc(returncode, stdout="", stderr=""):
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
@@ -37,19 +39,90 @@ class FailuresRoutesTest(unittest.TestCase):
         app.config["TESTING"] = True
         self.client = app.test_client()
 
-    def test_get_renders_rows_from_cli(self):
-        out = json.dumps({"rows": [ROW], "resolved": {}})
-        with mock.patch.object(failures_mod, "_run_cli", return_value=_proc(0, out)):
+    # ---- GET /failures: cache-first (NEW) ----
+
+    def test_get_with_fresh_cache_returns_200_with_rows(self):
+        """Cache present and fresh → 200 with cached rows, no CLI call."""
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 2)),
+            mock.patch.object(failures_mod, "_run_cli") as run,
+        ):
             resp = self.client.get("/failures")
         self.assertEqual(resp.status_code, 200)
-        body = resp.get_data(as_text=True)
-        self.assertIn(CAUSE, body)
-        self.assertIn("T-1", body)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["rows"], [ROW])
+        self.assertEqual(body["ageMinutes"], 2)
+        self.assertEqual(body["message"], None)
+        run.assert_not_called()
 
-    def test_get_with_cli_failure_is_502(self):
-        with mock.patch.object(failures_mod, "_run_cli", return_value=_proc(1, "", "boom")):
+    def test_get_no_cache_returns_200_refreshing_with_one_popen(self):
+        """No cache → 200 'refreshing', exactly one Popen spawn."""
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(None, None)),
+            mock.patch.object(failures_mod, "_acquire_lock", return_value=True),
+            mock.patch.object(failures_mod, "Popen") as mock_popen,
+        ):
             resp = self.client.get("/failures")
-        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "refreshing")
+        self.assertEqual(body["rows"], [])
+        self.assertEqual(body["resolved"], None)
+        self.assertEqual(body["computedAt"], None)
+        self.assertEqual(body["ageMinutes"], None)
+        self.assertEqual(body["message"], "Refreshing in background")
+        self.assertEqual(mock_popen.call_count, 1)
+        call_args = mock_popen.call_args[0][0]
+        self.assertEqual(call_args[0], "node")
+        self.assertIn("--refresh", call_args)
+        self.assertIn("--days", call_args)
+        self.assertIn("--lock", call_args)
+
+    def test_get_with_lock_present_returns_200_refreshing_no_popen(self):
+        """Lock already held (fresh) → 200 'refreshing', no Popen spawn."""
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(None, None)),
+            mock.patch.object(failures_mod, "_acquire_lock", return_value=False),
+            mock.patch.object(failures_mod, "Popen") as mock_popen,
+        ):
+            resp = self.client.get("/failures")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "refreshing")
+        self.assertEqual(body["rows"], [])
+        self.assertEqual(body["message"], "Refresh in progress")
+        mock_popen.assert_not_called()
+
+    def test_get_stale_cache_triggers_one_popen(self):
+        """Cache older than 600 s → one Popen spawn (cache treated as missing)."""
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(None, None)),
+            mock.patch.object(failures_mod, "_acquire_lock", return_value=True),
+            mock.patch.object(failures_mod, "Popen") as mock_popen,
+        ):
+            resp = self.client.get("/failures")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "refreshing")
+        self.assertEqual(mock_popen.call_count, 1)
+
+    def test_get_popen_raises_removes_lock_and_returns_error(self):
+        """Popen OSError → lock removed, status 'error'."""
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(None, None)),
+            mock.patch.object(failures_mod, "_acquire_lock", return_value=True),
+            mock.patch.object(failures_mod, "Popen", side_effect=OSError("spawn failed")),
+            mock.patch.object(failures_mod, "_remove_lock") as rm,
+        ):
+            resp = self.client.get("/failures")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["status"], "error")
+        self.assertEqual(body["message"], "spawn failed")
+        rm.assert_called_once()
+
+    # ---- POST /failures/<cause>/resolved (existing behavior) ----
 
     def test_post_cli_exit_2_is_400(self):
         with mock.patch.object(failures_mod, "_run_cli", return_value=_proc(2, '{"error":"unknown failure cause"}')):
