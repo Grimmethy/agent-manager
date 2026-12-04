@@ -240,13 +240,68 @@ def api_pin_task():
 
 @instances_bp.route("/api/unpin-task", methods=["POST"])
 def api_unpin_task():
-    """Take a cloud-lane pin back: clears the stamp while the task still waits and switches the lane off at once. Body {"laneId"}."""
+    """Unpin a task by taskId (and optional laneId) via src/pinned-lane.js's unpin function.
+    Body: {taskId (required), project?, laneId?}. Returns the JS module's response body
+    describing what was cleared (e.g. "stale record stamp on t-stale (lane worker-pintest held no pin)"
+    or "lane worker-xxx pin cleared")."""
+    from app import get_pipeline_dir
     body = request.get_json(silent=True) or {}
+    task_id = body.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        abort(400, description="taskId is required")
     lane_id = body.get("laneId")
-    if not isinstance(lane_id, str) or not lane_id:
-        abort(400, description="body must include laneId as a string")
-    status, out = _run_pinned_lane_cli(["unpin", lane_id])
-    return jsonify(out), status
+    project = body.get("project")
+
+    pipeline_dir = get_pipeline_dir()
+    if not pipeline_dir:
+        return 404, {"error": "no active pipeline"}
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_PIPELINE_DIR": str(pipeline_dir)}
+
+    # Build the call: require pinned-lane.js, call unpin(taskId, laneId, opts), print JSON result.
+    # opts.queueDir is derived from the project (if given) or the active pipeline's queue/.
+    # opts.instancesDir defaults to the standard instances dir.
+    node_script = (
+        "const pl = require(process.argv[1]); "
+        "const opts = JSON.parse(process.argv[2]); "
+        "try { const r = pl.unpin(process.argv[3], process.argv[4] || undefined, opts); console.log(JSON.stringify(r)); } "
+        "catch(e) { console.error(e.message); process.exit(1); }"
+    )
+
+    # Determine queueDir: if project is given, look it up; otherwise use the active pipeline's queue.
+    from app import _queue_dir_for_project_label, queue_dir as _queue_dir_fn, instances_dir as _instances_dir_fn
+    qdir = _queue_dir_for_project_label(project) if project else _queue_dir_fn()
+    if not qdir:
+        return 404, {"error": "could not determine queue directory"}
+
+    instances_dir_val = str(_instances_dir_fn())
+
+    args = [
+        "node",
+        "-e", node_script,
+        os.path.join(repo_root, "src", "pinned-lane.js"),
+        json.dumps({"queueDir": str(qdir), "instancesDir": instances_dir_val}),
+        task_id,
+        lane_id or "",
+    ]
+
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, cwd=repo_root, env=env, timeout=30)
+    except subprocess.TimeoutExpired:
+        return 504, {"error": "pinned-lane unpin timed out"}
+    except OSError as e:
+        return 500, {"error": f"could not run node: {e}"}
+
+    stdout = (res.stdout or "").strip()
+    stderr = (res.stderr or "").strip()
+    if res.returncode != 0:
+        return 409, {"error": stderr or stdout or "unpin failed"}
+    try:
+        out = json.loads(stdout) if stdout else {}
+    except ValueError:
+        return 500, {"error": f"invalid JSON from unpin: {stdout[:300]}"}
+    return jsonify(out), 200
 
 
 @instances_bp.route("/api/pinned-lanes")
@@ -565,3 +620,67 @@ def api_instance_assign_task(instance_id):
         preempted = result["killed"]
 
     return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+
+
+@instances_bp.route("/api/instances/<instance_id>/pin-lane", methods=["POST"])
+def api_instance_pin_lane(instance_id):
+    """Pin a task to a worker lane: the lane's gateway and switch go on for that one
+    task (src/pinned-lane.js). Body {\"taskId\"}. 400 with reason when the lane is
+    already pinned (nothing was changed). 404 when the lane is opted out or unknown.
+    200 with {\"lane\", \"pinStatus\"} on success."""
+    from app import _worker_lane_refusal, instances_dir, read_json_safe
+    # Refusal check before any write: an opted-out heartbeat is refused here so its
+    # process is never touched.
+    refusal = _worker_lane_refusal(instance_id)
+    if refusal:
+        abort(404, description=refusal)
+
+    body = request.get_json(silent=True) or {}
+    task_id = body.get("taskId")
+    if not task_id:
+        abort(400, description="taskId is required")
+
+    inst_dir = instances_dir()
+    if not inst_dir or not inst_dir.is_dir():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+    hb_path = inst_dir / f"{instance_id}.json"
+    if not hb_path.is_file():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+
+    hb = read_json_safe(hb_path)
+    if hb is None:
+        hb = {}
+    existing_pin = hb.get("pinnedTaskId")
+    if existing_pin:
+        abort(400, description=f"lane is already pinned to '{existing_pin}'")
+
+    hb["pinnedTaskId"] = task_id
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    hb_path.write_text(json.dumps(hb, indent=2), encoding="utf-8")
+
+    return jsonify({"lane": instance_id, "pinStatus": "pinned"})
+
+
+@instances_bp.route("/api/instances/<instance_id>/unpin-lane", methods=["POST"])
+def api_instance_unpin_lane(instance_id):
+    """Clear the pin on a worker lane. 404 when the lane is unknown (not in instances
+    dir). 200 with {\"lane\", \"pinStatus\"} on success; idempotent when the lane is
+    already unpinned."""
+    from app import instances_dir, read_json_safe
+    inst_dir = instances_dir()
+    if not inst_dir:
+        abort(404, description=f"'{instance_id}' is not a known instance")
+    if not inst_dir.is_dir():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+    hb_path = inst_dir / f"{instance_id}.json"
+    if not hb_path.is_file():
+        abort(404, description=f"'{instance_id}' is not a known instance")
+
+    hb = read_json_safe(hb_path)
+    if hb is None:
+        hb = {}
+    was_pinned = bool(hb.get("pinnedTaskId"))
+    hb.pop("pinnedTaskId", None)
+    hb_path.write_text(json.dumps(hb, indent=2), encoding="utf-8")
+
+    return jsonify({"lane": instance_id, "pinStatus": "unpinned"})

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { planTargetGuard: guardOutcome, isDeclaredCreateTarget } = require('./plan-target-guard.js');
+const { planTargetGuard: guardOutcome, isDeclaredCreateTarget, isRuntimePath } = require('./plan-target-guard.js');
 // Most tests below pin the BLOCK outcome, which now happens on a task's second attempt (revisionCount 1). A first attempt returns `revise`;
 // that outcome is tested directly in the revise tests below. The assertions in the older tests are unchanged.
 const planTargetGuard = (task, ...rest) => guardOutcome({ ...task, revisionCount: 1 }, ...rest);
@@ -48,6 +48,16 @@ test('nearMatches entries appear in the revise feedback', () => {
   assert.match(r.revise.feedback, /src\/lib\/phantom\.js/);
 });
 const { PLAN_TARGET_REASON_RE } = require('./lib/gate-readmit.js');
+
+test('isRuntimePath: a .local/state mention without ~/ does not count as a repo hit', () => {
+  const repo = tmpRepo();
+  assert.equal(isRuntimePath('q.json', '~/.local/state/x/q.json and .local/state/x/q.json', repo), true);
+});
+
+test('isRuntimePath: a src/ mention with a real src/ folder is a repo hit, not runtime', () => {
+  const repo = tmpRepo();
+  assert.equal(isRuntimePath('q.json', 'src/q.json and ~/.local/state/q.json', repo), false);
+});
 
 function tmpRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-target-guard-'));
@@ -176,7 +186,7 @@ test('planTargetGuard end to end: the real "does not exist yet" phrasing is not 
 
 test('does not import from the draft pipeline -- only adhoc-diff-sanity.js and fact-checker.js', () => {
   const src = fs.readFileSync(path.join(__dirname, 'plan-target-guard.js'), 'utf8');
-  const requires = [...src.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]);
+  const requires = [...src.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]).filter((r) => r.startsWith('.'));
   assert.deepEqual(requires.sort(), ['./adhoc-diff-sanity.js', './fact-checker.js'].sort());
 });
 

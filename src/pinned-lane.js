@@ -187,6 +187,50 @@ function settlePins(opts = {}) {
   return listPins(env).map((pin) => settlePin(pin, { env, gateway: opts.gateway || gw }));
 }
 
+// Write (or clear) the pinnedWorker stamp on a task record. When `laneId` is null/undefined the stamp is removed; otherwise it is set to `laneId`.
+function writePinnedRecord(taskId, laneId, { queueDir, env = process.env } = {}) {
+  if (!queueDir) throw new Error('queueDir is required');
+  const pendingPath = path.join(queueDir, 'pending', `${taskId}.json`);
+  const adhocPath = path.join(queueDir, 'adhoc', `${taskId}.json`);
+  const reviewPath = path.join(queueDir, 'review', `${taskId}.json`);
+  let task = readJson(pendingPath);
+  let targetPath = pendingPath;
+  if (!task) {
+    task = readJson(adhocPath);
+    if (task) targetPath = adhocPath;
+  }
+  if (!task) {
+    task = readJson(reviewPath);
+    if (task) targetPath = reviewPath;
+  }
+  if (!task) throw new Error(`'${taskId}' is not in queue/pending/, queue/adhoc/ or queue/review/`);
+  if (laneId == null) {
+    delete task.pinnedWorker;
+  } else {
+    task.pinnedWorker = laneId;
+  }
+  task.history = Array.isArray(task.history) ? task.history : [];
+  writeJsonAtomic(targetPath, task);
+  return { taskId, laneId, path: targetPath };
+}
+
+// Append a history event to a lane's history file under <instancesDir>/<laneId>/history.json.
+function addHistory(laneId, event, { instancesDir, env = process.env } = {}) {
+  if (!laneId) throw new Error('laneId is required');
+  const dir = instancesDir || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'instances');
+  const laneDir = path.join(dir, laneId);
+  fs.mkdirSync(laneDir, { recursive: true });
+  const file = path.join(laneDir, 'history.json');
+  let events = [];
+  if (fs.existsSync(file)) {
+    try { events = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { events = []; }
+  }
+  if (!Array.isArray(events)) events = [];
+  events.push(event);
+  fs.writeFileSync(file, JSON.stringify(events, null, 2) + '\n');
+  return { laneId, event };
+}
+
 // The operator takes the pin back: clear the stamp when the task is still waiting, then settle at once.
 function unpinLane(laneId, opts = {}) {
   const env = opts.env || process.env;
@@ -203,6 +247,68 @@ function unpinLane(laneId, opts = {}) {
   return settlePin(pin, { env, gateway: opts.gateway || gw, force: false });
 }
 
+// Unpin a task by taskId (and optional laneId). Handles the stale-record-stamp case: when the
+// task record carries a pinnedWorker stamp but no lane holds a pin for it, the stamp is stripped
+// via writePinnedRecord and a history row is added via addHistory. When the lane does hold the
+// pin, the existing pin-clear + lane-switch-off path is preserved. When the task is unknown the
+// existing 404/409 behavior is preserved.
+function unpin(taskId, laneId, opts = {}) {
+  const env = opts.env || process.env;
+  const queueDir = opts.queueDir;
+  if (!queueDir) throw new Error('queueDir is required');
+
+  // Locate the task record (pending, adhoc, or review).
+  const pendingPath = path.join(queueDir, 'pending', `${taskId}.json`);
+  const adhocPath = path.join(queueDir, 'adhoc', `${taskId}.json`);
+  const reviewPath = path.join(queueDir, 'review', `${taskId}.json`);
+  let task = readJson(pendingPath);
+  let taskPath = pendingPath;
+  if (!task) {
+    task = readJson(adhocPath);
+    if (task) taskPath = adhocPath;
+  }
+  if (!task) {
+    task = readJson(reviewPath);
+    if (task) taskPath = reviewPath;
+  }
+  if (!task) throw new Error(`'${taskId}' is not in queue/pending/, queue/adhoc/ or queue/review/`);
+
+  // If the task has no pinnedWorker stamp, nothing to do.
+  if (!task.pinnedWorker) return { cleared: 'none' };
+
+  const stampedLane = task.pinnedWorker;
+
+  // If a specific laneId was provided, validate it matches the stamp (or is the lane that holds the pin).
+  if (laneId != null) {
+    if (laneId !== stampedLane) {
+      throw new Error(`'${taskId}' is stamped for ${stampedLane}, not ${laneId}`);
+    }
+  } else {
+    laneId = stampedLane;
+  }
+
+  // Check if the lane holds a pin for this task.
+  const pin = readPin(laneId, env);
+  if (!pin || pin.taskId !== taskId) {
+    // Stale record stamp: the task has pinnedWorker but the lane holds no pin.
+    writePinnedRecord(taskId, null, { queueDir });
+    addHistory(laneId, {
+      stage: 'unpinned',
+      at: new Date().toISOString(),
+      detail: `unpinned: stale record stamp (lane ${laneId} held no pin)`,
+    }, { instancesDir: opts.instancesDir });
+    return { cleared: `stale record stamp on ${taskId} (lane ${laneId} held no pin)` };
+  }
+
+  // Normal unpin: lane holds the pin. Clear both, switch lane off.
+  delete task.pinnedWorker;
+  task.history = Array.isArray(task.history) ? task.history : [];
+  task.history.push({ stage: 'operator-assigned', at: new Date().toISOString(), detail: `unpinned from cloud lane ${laneId}` });
+  writeJsonAtomic(taskPath, task);
+  const settled = settlePin(pin, { env, gateway: opts.gateway || gw, force: false });
+  return { cleared: `lane ${laneId} pin cleared`, settled };
+}
+
 // Read-only, on-demand lookup of ONE lane's pin. It reads only <state>/pinned-lanes/<lane>.json (no directory scan, no timer, no process spawn).
 // Returns the pin when its task is 'waiting' or 'working', and null otherwise (no pin, unreadable pin, or a finished pin).
 function waitingOrWorkingPin(laneId, env = process.env) {
@@ -213,4 +319,4 @@ function waitingOrWorkingPin(laneId, env = process.env) {
   return position === 'waiting' || position === 'working' ? pin : null;
 }
 
-module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane, waitingOrWorkingPin };
+module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane, unpin, writePinnedRecord, addHistory, waitingOrWorkingPin };

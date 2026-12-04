@@ -637,3 +637,30 @@ test('nonexistent file that is NOT being created still flags missing-file', () =
   assert.ok(r);
   assert.equal(r.findings[0].kind, 'missing-file');
 });
+
+
+// 2026-12-04 (HUB0174-02): a bin/ path is a file citation; its line reference must not be given to the src/ path named earlier.
+test('a line reference after a bin/ path belongs to that bin/ file, not to the src/ file named before it', () => {
+  const rawText = 'Do NOT use src/overseer-trigger.js. In bin/post-merge-check-drain.js, around line 162, call onFf2Merged right after handlePostMerge.';
+  const task = { promptContext: { decomposedFrom: 'p', rawText } };
+  const lines = { 'src/overseer-trigger.js': 96, 'bin/post-merge-check-drain.js': 230 };
+  const lineCountFn = (_root, rel) => (rel in lines ? lines[rel] : null);
+  assert.equal(detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn }), null);
+});
+
+test('a bin/ path whose cited line is past its end is flagged against the bin/ file', () => {
+  const rawText = 'Do NOT use src/overseer-trigger.js. In bin/post-merge-check-drain.js, around line 162, call onFf2Merged.';
+  const task = { promptContext: { decomposedFrom: 'p', rawText } };
+  const lines = { 'src/overseer-trigger.js': 96, 'bin/post-merge-check-drain.js': 50 };
+  const lineCountFn = (_root, rel) => (rel in lines ? lines[rel] : null);
+  const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn });
+  assert.ok(result);
+  assert.equal(result.findings[0].kind, 'line-overshoot');
+  assert.equal(result.findings[0].relPath, 'bin/post-merge-check-drain.js');
+});
+
+test('test/ and tools/ paths are file citations too', () => {
+  const { PATH_RE } = require('./decompose-premise-check.js');
+  const found = [...'see test/a.test.js and tools/grillbot/answer.py'.matchAll(new RegExp(PATH_RE.source, 'g'))].map((m) => m[1]);
+  assert.deepEqual(found, ['test/a.test.js', 'tools/grillbot/answer.py']);
+});
