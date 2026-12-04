@@ -111,4 +111,4 @@ function isNonAssignableHeartbeat(hb) {
   return !!hb && typeof hb === 'object' && hb.assignable === false;
 }
 
-module.exports = { writeHeartbeatFile, isNonAssignableHeartbeat, APPROVED_PASS_SET };
+module.exports = { writeHeartbeatFile, isNonAssignableHeartbeat, APPROVED_PASS_SET, appendLaneStateRow };

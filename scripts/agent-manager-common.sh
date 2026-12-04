@@ -703,14 +703,17 @@ write_heartbeat_file() {
     esac
   fi
   local hb_path="${INSTANCES_DIR}/${instance_id}.json"
+  local hb_js="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/src/heartbeat.js"
   mkdir -p "$INSTANCES_DIR"
   node -e '
     const fs = require("fs");
-    const [hbPath, instanceId, status, model, taskId, pass, startedAt, pid] = process.argv.slice(1);
+    const [hbPath, instanceId, status, model, taskId, pass, startedAt, pid, ledgerDir, hbJs] = process.argv.slice(1);
+    let prevStatus;
     const now = new Date().toISOString();
     let stateSince = now;
     try {
       const prev = JSON.parse(fs.readFileSync(hbPath, "utf8"));
+      prevStatus = prev.status;
       const prevKey = `${prev.status}|${prev.currentPass || ""}|${prev.currentTaskId || ""}`;
       const key = `${status}|${pass}|${taskId}`;
       if (prevKey === key && prev.stateSince && String(prev.pid) === pid) stateSince = prev.stateSince;
@@ -733,7 +736,14 @@ write_heartbeat_file() {
     // Borrowed-project label (docs/design-notes/idle-pool-borrowing.md): set only while this lane runs a task of another suite project.
     if (process.env.AGENT_MANAGER_BORROWING_FROM) hb.project = process.env.AGENT_MANAGER_BORROWING_FROM;
     fs.writeFileSync(hbPath, JSON.stringify(hb, null, 2));
-  ' "$hb_path" "$instance_id" "$status" "$model" "$task_id" "$pass" "$started_at" "${AGENT_MANAGER_DAEMON_PID:-$$}"
+    // Lane state ledger (FF-5): append one row on a real status change, reusing src/heartbeat.js appendLaneStateRow. A failed require or append never fails the heartbeat write.
+    if (ledgerDir && hbJs && (prevStatus === undefined || prevStatus !== status)) {
+      try {
+        const { appendLaneStateRow } = require(hbJs);
+        appendLaneStateRow(ledgerDir, { at: now, lane: instanceId, status, taskId: taskId || null, pass: pass || null });
+      } catch (e) { process.stderr.write("lane-state ledger append skipped: " + e.message + "\n"); }
+    }
+  ' "$hb_path" "$instance_id" "$status" "$model" "$task_id" "$pass" "$started_at" "${AGENT_MANAGER_DAEMON_PID:-$$}" "$INSTANCES_DIR" "$hb_js"
 }
 
 # Startup liveness check -- adapted from taskmesh's dead-worker detection

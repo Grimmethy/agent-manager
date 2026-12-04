@@ -219,3 +219,74 @@ test('cloud-dial capacity for worker-cloud is 4', () => {
   // Clean up.
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// --- a node names its gateway units am-cloud-gateway<N>.service (grimm): found by port like the cloud-providers-gw<N> units of wok (carried) ---
+
+function unitDirWith(units) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-names-'));
+  for (const [name, port] of Object.entries(units)) fs.writeFileSync(path.join(dir, name), `[Service]\nEnvironment=CLOUD_PROVIDERS_PORT=${port}\n`);
+  return dir;
+}
+
+test('gatewayUnitFor finds an am-cloud-gateway<N> unit by the lane port', () => {
+  const dir = unitDirWith({ 'am-cloud-gateway4.service': 7453, 'am-cloud-gateway5.service': 7454 });
+  const env = { ...process.env, AGENT_MANAGER_SYSTEMD_USER_DIR: dir };
+  assert.equal(gw.gatewayUnitFor({ id: 'worker-cloud4', ollamaUrl: 'http://127.0.0.1:7453' }, env), 'am-cloud-gateway4.service');
+  assert.equal(gw.gatewayUnitFor({ id: 'worker-cloud5', ollamaUrl: 'http://127.0.0.1:7454' }, env), 'am-cloud-gateway5.service');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('gatewayUnitFor finds the first lane\'s unit that has no number', () => {
+  const dir = unitDirWith({ 'am-cloud-gateway.service': 7450 });
+  const env = { ...process.env, AGENT_MANAGER_SYSTEMD_USER_DIR: dir };
+  assert.equal(gw.gatewayUnitFor({ id: 'worker-cloud-x', ollamaUrl: 'http://127.0.0.1:7450' }, env), 'am-cloud-gateway.service');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('both unit name families are found side by side, each by its own port', () => {
+  const dir = unitDirWith({ 'cloud-providers-gw1.service': 7450, 'am-cloud-gateway4.service': 7453 });
+  const env = { ...process.env, AGENT_MANAGER_SYSTEMD_USER_DIR: dir };
+  assert.equal(gw.gatewayUnitFor({ id: 'a', ollamaUrl: 'http://127.0.0.1:7450' }, env), 'cloud-providers-gw1.service');
+  assert.equal(gw.gatewayUnitFor({ id: 'b', ollamaUrl: 'http://127.0.0.1:7453' }, env), 'am-cloud-gateway4.service');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('files that are not gateway units are ignored even when they carry the port', () => {
+  const bad = ['am-cloud-gateway-extra.service', 'my-am-cloud-gateway4.service', 'am-cloud-gateway4.service.bak', 'xcloud-providers-gw1.service', 'am-cloud-gateway4.timer', 'am-cloud-gateway4a.service'];
+  const dir = unitDirWith(Object.fromEntries(bad.map((n) => [n, 7999])));
+  const env = { ...process.env, AGENT_MANAGER_SYSTEMD_USER_DIR: dir };
+  assert.equal(gw.gatewayUnitFor({ id: 'z', ollamaUrl: 'http://127.0.0.1:7999' }, env), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a lane whose port no unit serves still gets null (the pin refuses instead of starting something else)', () => {
+  const dir = unitDirWith({ 'am-cloud-gateway4.service': 7453 });
+  const env = { ...process.env, AGENT_MANAGER_SYSTEMD_USER_DIR: dir };
+  assert.equal(gw.gatewayUnitFor({ id: 'q', ollamaUrl: 'http://127.0.0.1:7777' }, env), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a pin on a node lane starts that lane\'s am-cloud-gateway<N> unit and records it', () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pin-node-'));
+  const queueDir = path.join(stateDir, 'queue');
+  fs.mkdirSync(path.join(queueDir, 'pending'), { recursive: true });
+  const taskId = 'node-lane-task-1';
+  fs.writeFileSync(path.join(queueDir, 'pending', `${taskId}.json`), JSON.stringify({ id: taskId, title: 'Test', pinnedWorker: null }));
+  const lanesPath = path.join(stateDir, 'lanes.json');
+  fs.writeFileSync(lanesPath, JSON.stringify([{ id: 'worker-cloud4', gpu: 'cloud', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7453', model: 'haiku', enabled: true }]));
+  const disabledDir = path.join(stateDir, 'disabled-workers');
+  fs.mkdirSync(disabledDir, { recursive: true });
+  fs.writeFileSync(path.join(disabledDir, 'worker-cloud4'), '{}');
+  const unitsDir = unitDirWith({ 'am-cloud-gateway4.service': 7453 });
+  const env = { ...process.env, HOME: stateDir, AGENT_MANAGER_LANES_PATH: lanesPath, AGENT_MANAGER_DISABLED_WORKERS_DIR: disabledDir, AGENT_MANAGER_SYSTEMD_USER_DIR: unitsDir };
+  const pl = require('./pinned-lane.js');
+  let startedUnit = null;
+  const fakeGateway = { ...gw, isGatewayActive: () => false, startGateway: (unit) => { startedUnit = unit; return { ok: true, active: true }; } };
+  pl.pinTaskToLane(taskId, 'worker-cloud4', { env, queueDir, gateway: fakeGateway });
+  assert.equal(startedUnit, 'am-cloud-gateway4.service');
+  const pin = JSON.parse(fs.readFileSync(path.join(stateDir, '.local', 'state', 'agent-manager', 'pinned-lanes', 'worker-cloud4.json'), 'utf8'));
+  assert.equal(pin.unit, 'am-cloud-gateway4.service');
+  assert.equal(pin.taskId, taskId);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.rmSync(unitsDir, { recursive: true, force: true });
+});

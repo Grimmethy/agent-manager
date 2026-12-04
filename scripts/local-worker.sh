@@ -86,7 +86,7 @@ STARTED_AT="$(date -u '+%FT%T.%NZ' 2>/dev/null)"
 # right after finishing whatever draft is in flight rather than mid-call -- no orphaned
 # node child, no half-written task file. stop.sh's SIGTERM-then-grace-period-then-SIGKILL
 # handles the case where a single call runs long enough that this isn't fast enough.
-trap 'printf "[worker-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT
+trap '[[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "stopped" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true; printf "[worker-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files; same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern so multiple runs don't clobber each other.
 LOG_FILE="${HOME_LOGS}/local-worker-${INSTANCE_ID}.log"          # per-instance log file for daemon status; keeps logs grouped by worker so user can grep / watch progress of specific loop instance without wading through others' output (same pattern as PowerShell's `Start-Transcript -Path $logFile` per-job pattern).

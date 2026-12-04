@@ -213,3 +213,50 @@ test('isNonAssignableHeartbeat is true only for assignable === false', () => {
   assert.equal(isNonAssignableHeartbeat(null), false);
   assert.equal(isNonAssignableHeartbeat('worker-3090'), false);
 });
+
+// FF-5: the shell writer (agent-manager-common.sh write_heartbeat_file) appends ledger rows too.
+const { execFileSync } = require('child_process');
+const COMMON_SH = path.join(__dirname, '..', 'scripts', 'agent-manager-common.sh');
+function bashWrite(dir, instanceId, status, taskId, pass) {
+  execFileSync('bash', ['-c', 'source "$1"; INSTANCES_DIR="$2"; write_heartbeat_file "$3" "$4" "m" "$5" "$6" ""', 'bash', COMMON_SH, dir, instanceId, status, taskId || '', pass || ''], { stdio: 'pipe' });
+}
+
+test('bash writer appends a ledger row on idle then working (two rows)', () => {
+  withTempInstancesDir((dir) => {
+    bashWrite(dir, 'worker-bash-a', 'idle', '', '');
+    bashWrite(dir, 'worker-bash-a', 'working', 'task-1', 'plan');
+    const rows = readLedger(dir);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1].status, 'working');
+    assert.equal(rows[1].lane, 'worker-bash-a');
+    assert.equal(rows[1].taskId, 'task-1');
+    assert.equal(rows[1].pass, 'plan');
+  });
+});
+
+test('bash writer appends nothing when the same status is written twice (one row)', () => {
+  withTempInstancesDir((dir) => {
+    bashWrite(dir, 'worker-bash-b', 'idle', '', '');
+    bashWrite(dir, 'worker-bash-b', 'idle', '', '');
+    assert.equal(readLedger(dir).length, 1);
+  });
+});
+
+test('bash writer still writes the heartbeat when the ledger is unwritable', () => {
+  withTempInstancesDir((dir) => {
+    fs.mkdirSync(path.join(dir, 'lane-state.jsonl'));
+    bashWrite(dir, 'worker-bash-c', 'working', 'task-1', 'plan');
+    assert.equal(readHb(dir, 'worker-bash-c').status, 'working');
+  });
+});
+
+test('a JS working write followed by a bash idle write appends both rows', () => {
+  withTempInstancesDir((dir) => {
+    writeHeartbeatFile(dir, 'worker-mixed', 'working', 'm', 'task-1', 'plan');
+    bashWrite(dir, 'worker-mixed', 'idle', '', '');
+    const rows = readLedger(dir);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, 'working');
+    assert.equal(rows[1].status, 'idle');
+  });
+});
