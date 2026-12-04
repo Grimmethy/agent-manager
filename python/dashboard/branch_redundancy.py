@@ -186,6 +186,7 @@ def check_inert_additions(run_git, repo_root, main_branch, branch):
         return None
     added = {}  # (name, defining path) -> line number on the branch
     path, lineno, active = "", 0, False
+    prev_added = ""  # the previous added line of this hunk (stripped): a def right under a decorator is registered, not unused
     for line in diff.splitlines():
         if line.startswith("+++ b/"):
             path = line[6:]
@@ -197,12 +198,18 @@ def check_inert_additions(run_git, repo_root, main_branch, branch):
         m = _HUNK_NEW_RE.match(line)
         if m:
             lineno = int(m.group(1))
+            prev_added = ""
             continue
         if not active or not line.startswith("+"):
             continue
-        decl = _PY_DECL_RE.match(line[1:].lstrip())
-        if decl:
+        body = line[1:].lstrip()
+        decl = _PY_DECL_RE.match(body)
+        # 2026-12-04: a function under a decorator (@bp.route(...), @app.get(...), any @...) is registered by it -- a Flask route handler
+        # is never called by name, so it was flagged as unused (failures_json, routes/failures.py). Count it as referenced.
+        if decl and not prev_added.startswith("@"):
             added.setdefault((decl.group(1), path), lineno)
+        if body:
+            prev_added = body
         lineno += 1
     if not added:
         return None
