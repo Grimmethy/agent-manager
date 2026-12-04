@@ -135,6 +135,7 @@ def _serve_from_cache():
                 "status": "ok",
                 "rows": data.get("rows", []),
                 "resolved": data.get("resolved"),
+                "grillModels": data.get("grillModels") or [],
                 "computedAt": data.get("computedAt"),
                 "ageMinutes": age_minutes,
                 "message": None,
@@ -195,7 +196,10 @@ def _serve_from_cache():
 
 @failures_bp.route("/failures")
 def failures_page():
-    """The Failures page (the dashboard's Failures tab shows it): the cached rows, each with its 7-day trend."""
+    """The Failures page (the dashboard's Failures tab shows it): the cached rows, each with its 7-day trend.
+
+    ?group=grill-model shows the Feature Forge pieces grouped by the model that grilled their feature (FF-3) instead.
+    """
     body, status = _serve_from_cache()
     rows = [dict(r, trend=_trend(r)) for r in (body.get("rows") or [])]
     return render_template(
@@ -203,6 +207,8 @@ def failures_page():
         rows=rows,
         resolved=body.get("resolved") or {},
         days=_TREND_DAYS,
+        group=request.args.get("group", ""),
+        grillModels=body.get("grillModels") or [],
         status=body.get("status"),
         ageMinutes=body.get("ageMinutes"),
         message=body.get("message"),
