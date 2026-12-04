@@ -353,6 +353,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
     const extra = extraCriteria.get(i);
     if (extra && extra.length) record.acceptanceCriteria = extra;
     if (parentTask && parentTask.premiumPriority) record.premiumPriority = true;
+    // HUB1138-02: a piece inherits its parent's split depth plus one, so a chain of splits stays bounded by
+    // src/local-agentic-write-draft.js MAX_AUTO_DECOMPOSE (runGiveUpSplit refuses at autoDecomposeCount >= MAX_AUTO_DECOMPOSE). Before this, every
+    // piece started at 0 and a leaf could be re-split into a hub of one piece again and again (nine times seen, 2026-12-02). decomposeBlockCount is
+    // NOT inherited: it counts this task's own decompose-without-usable-JSON passes, and inheriting it would trigger a give-up split on a piece's first miss.
+    record.autoDecomposeCount = (Number(parentTask && parentTask.autoDecomposeCount) || 0) + 1;
     if (parentSlug) record.featureSlug = parentSlug;   // FF-1/1e part B: a piece carries its parent's Feature Forge feature from creation
     const prereq = validPrerequisiteHubs(sub.prerequisiteHubs); // hubs whose MERGE this piece waits for (hub-prerequisites.js)
     if (prereq) record.prerequisiteHubs = prereq;
