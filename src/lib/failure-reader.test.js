@@ -105,3 +105,28 @@ test('the module sets no timer and calls no model', () => {
   const src = fs.readFileSync(path.join(__dirname, 'failure-reader.js'), 'utf8').split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
   assert.doesNotMatch(src, /setInterval|setTimeout|localhost:11434|fetch\(/);
 });
+
+
+// Failures FF-4 (2026-12-04): the most common texts that were 'unclassified', each with its real text.
+test('the common formerly unclassified failure texts get their own causes', () => {
+  const cases = [
+    ['Deterministic gate: implementResponse is empty AND the harness search that fed this task found zero hits -- nothing to review', 'empty-implement-no-hits'],
+    ["Deterministic gate: this draft's own critique pass flagged real issues, and the follow-up revision attempt failed (degenerate)", 'self-critique-flagged'],
+    ['Critique call degenerate (truncated) -- the draft never received a real critique pass', 'critique-truncated'],
+    ['writeArtifact failed: Command failed: git add /repo/Docs/DEAD_CODE_CANDIDATES.md fatal: ...', 'artifact-write-failed'],
+    ['Deterministic gate: executed verification failed -- the diff was applied in a scratch worktree and the tests covering it', 'verification-failed'],
+    ['Agentic implement pass resolved no-changes-needed but the request names "x", "y"', 'no-changes-claimed'],
+    ["applyDirectToMainBatch crashed before producing a result: Command failed: git fetch origin master fatal: unable to access", 'apply-crashed'],
+    ['review call failed 5 times in a row (most recent: {"succeeded":false,"reason":"Ollama HTTP 429: {\\"error\\":\\"plan-limit\\"', 'plan-limit-429'],
+    ['review call failed 5 times in a row (most recent: {"succeeded":false,"reason":"timeout"})', 'review-call-failed'],
+    ['Implement pass degenerate: truncated', 'implement-truncated'],
+    ['decompose parent exhausted retries -- escalated to human', 'decompose-retries-exhausted'],
+    ['prepareStackedBranch: origin/agent/decompose-adhoc-x is missing', 'stacked-branch-prep'],
+    ['escalated immediately -- fabricated-file-path (model-side), a blind retry cannot differ', 'fabricated-path-escalated'],
+    ['escalated immediately -- unreliable-grounding (harness-side), a blind retry cannot differ', 'unreliable-grounding'],
+    ['Deterministic gate: missing-code-diff -- candidate drafts from this source must show the concrete change', 'missing-code-diff'],
+    ['task requires external-state operation (a git remote operation) that the local sandbox cannot perform', 'external-state-needed'],
+  ];
+  for (const [text, cause] of cases) assert.strictEqual(classify(text), cause, text);
+  assert.strictEqual(classify('zzqx unmatched text'), 'unclassified');
+});
