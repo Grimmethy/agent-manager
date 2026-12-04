@@ -176,7 +176,8 @@ async function restorePrevious({ repoDir, pipelineDir, run = defaultRun, notify 
     fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ target, previous, at }, null, 2)}\n`);
     fs.renameSync(`${file}.tmp`, file);
   } catch (e) { /* without the record the pull may try the sha again; the restore itself stands */ }
-  const restart = planRestart({ repoDir, oldSha: target, newSha: previous, pipelineDir, mode: 'on', run, fs, now });
+  // freshWait: the restart that undoes this update must not inherit the start time of the wait this update was judged stuck in.
+  const restart = planRestart({ repoDir, oldSha: target, newSha: previous, pipelineDir, mode: 'on', run, fs, now, freshWait: true });
   try { fs.unlinkSync(markerPath(pipelineDir)); } catch (e) { /* a leftover marker is judged again */ }
   audit(fs, pipelineDir, { at, action: 'restored', target, previous, restart: restart ? { units: restart.units, pipeline: restart.pipeline } : null });
   await tell(notify, env, now, { level: 'summary', key: `code-rollback:${t8}`, title: 'node code rolled back', text: `The update to ${t8} was not confirmed in time, so the node went back to ${p8}.` });
