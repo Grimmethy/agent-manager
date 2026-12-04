@@ -235,19 +235,12 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const rankable = [];
   // Lane scope (FF-1/1b): how many tasks were skipped by the scope filter this tick.
   let scopeSkipCount = 0;
-  // Self-review exclusion (opts.laneCount >= 2 only): a review item drafted by this instance is not offered back to it.
-  const selfReviewLaneCount = typeof opts.laneCount === 'number' ? opts.laneCount : 0;
   for (const { name, dir, src } of candidates) {
     const { task, mtimeMs } = readTaskCached(src, path.join(dir, name));
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
-    // Self-review exclusion: a queue/review/ item this instance drafted is not offered back to it when there are 2+ lanes. Pinned-to-this-instance items and unstamped items are kept.
-    if (dir === reviewDir && selfReviewLaneCount >= 2 && pinnedWorker !== instanceId && task && typeof task.draftedBy === 'string' && task.draftedBy !== '' && task.draftedBy === instanceId) {
-      if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: 'self-review-excluded' });
-      continue;
-    }
     if (pinnedWorker === instanceId) {
       pinned.push({ name, mtimeMs, premium, review: dir === reviewDir });
       continue;
