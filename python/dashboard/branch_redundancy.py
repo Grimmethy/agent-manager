@@ -247,13 +247,56 @@ def check_inert_additions(run_git, repo_root, main_branch, branch):
     return ("needs-work", [f"adds {len(unreferenced)} Python function/class name(s) that nothing references: {listed}"])
 
 
+_EXPORT_LINE_RE = re.compile(r"(module\.exports\b|exports\.|__all__\b)")
+_TOKEN_RE_ALL = re.compile(r"\w+|[^\w\s]")
+
+
+def _side_ordering_only(run_git, repo_root, main_branch, branch):
+    """True when this branch's diff against main only adds code, or only edits export lists without dropping a name.
+
+    Removed blank and comment lines do not count. Any other removed code line makes it False, and so does a git failure.
+    """
+    ok, diff = _git(run_git, ["diff", "-U0", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    if not ok:
+        return False
+    hunks = []
+    for line in diff.splitlines():
+        if line.startswith("@@"):
+            hunks.append(([], []))
+        elif not hunks or line.startswith(("--- ", "+++ ")):
+            continue
+        elif line.startswith("-"):
+            hunks[-1][0].append(line[1:])
+        elif line.startswith("+"):
+            hunks[-1][1].append(line[1:])
+    for removed, added in hunks:
+        added_tokens = set(_TOKEN_RE_ALL.findall("\n".join(added)))
+        for body in removed:
+            s = body.strip()
+            if not s or s.startswith(("//", "#", "*", "/*")):
+                continue
+            if not _EXPORT_LINE_RE.match(s):
+                return False
+            if not set(_TOKEN_RE_ALL.findall(s)) <= added_tokens:
+                return False
+    return True
+
+
+def _ordering_only(run_git, repo_root, main_branch, a, b):
+    """True when the two branches merge in order: neither side removes or rewrites existing code."""
+    return _side_ordering_only(run_git, repo_root, main_branch, a) and _side_ordering_only(run_git, repo_root, main_branch, b)
+
+
+_is_ordering_only_conflict = _ordering_only  # the same check, under the name the conflict rule uses
+
+
 def _conflicts(run_git, repo_root, a, b):
     """True only when git reports a real content CONFLICT between the two branch heads (never on a git failure)."""
     ok, out = _git(run_git, ["merge-tree", "--write-tree", "--name-only", f"origin/{a}", f"origin/{b}"], repo_root)
     return (not ok) and bool(_CONFLICT_RE.search(out))
 
 
-def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None):
+def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None, stats=None):
     """{branch: (verdict, reasons)} for branches that have a rival from a different hub.
 
     `branches` are the tab's branch dicts (need 'branch' and 'subject'). See the module docstring for the rule.
@@ -305,6 +348,12 @@ def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None):
             if ia["label"] == ib["label"] or not (ia["files"] & ib["files"]):
                 continue
             if not _conflicts(run_git, repo_root, a, b):
+                continue
+            if _ordering_only(run_git, repo_root, main_branch, a, b):
+                # Both sides only add (or extend export lists): they merge in order, so this is not an alternative.
+                if stats is not None:
+                    stats["ordering_only_dismissals"] = stats.get("ordering_only_dismissals", 0) + 1
+                    stats.setdefault("ordering_only", []).append({"branches": [a, b], "reason": f"{a} and {b} merge in order; the second needs a restack onto {main_branch} after the first merges"})
                 continue
             for name in (a, b):
                 if info[name]["rewires"] is None:
