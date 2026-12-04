@@ -64,6 +64,7 @@ function recordApply({ pipelineDir, previous, target, env = process.env, now = D
     target,
     deadline: new Date(now + deadlineMinutes(env) * 60000).toISOString(),
     restartDone: false,
+    restartAttemptedAt: null,
     state: 'applying',
   };
   writeMarker(pipelineDir, marker, fs);
