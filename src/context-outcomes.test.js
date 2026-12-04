@@ -212,3 +212,23 @@ test('the default upper end allows one day of clock skew, not more: a task dated
   assert.equal(run({ done: [rec({ id: 'ahead', agoMs: -1.5 * DAY })] }).counts.shipped, 0);
   assert.equal(run({ done: [rec({ id: 'ahead', agoMs: -0.9 * DAY })] }).counts.shipped, 1);
 });
+
+test('an applicable:false arch_import stamp is counted in the stamped totals but produces no grounding cell', () => {
+  const na = stamp({ applicable: false, orientRan: false, anchorFileCount: 0, grepHitFileCount: 0 });
+  const r = run({ done: many(10, (i) => rec({ id: `ai${i}`, source: 'arch_import', stamp: na })) });
+  assert.equal(r.counts.stamped, 10);
+  assert.equal(r.strata.arch_import.stamped, 10);
+  assert.deepEqual(r.strata.arch_import.cells.orientRan, {});
+  assert.deepEqual(r.strata.arch_import.cells.anchorFileCount, {});
+  assert.deepEqual(r.strata.arch_import.cells.grepHitFileCount, {});
+  assert.deepEqual(r.strata.arch_import.cells.mapFileCount, {});
+});
+
+test('mapFileCount buckets 0 / 1-2 / 3+, and a v1 stamp with no mapFileCount is not bucketed', () => {
+  const mf = (n) => rec({ id: `mf${n}`, stamp: stamp({ mapFileCount: n }) });
+  const r = run({ done: [...many(10, () => mf(0)), ...many(5, () => mf(1)), ...many(5, () => mf(2)), ...many(5, () => mf(3)), ...many(5, () => mf(5))] });
+  const c = r.strata.manual.cells.mapFileCount;
+  assert.deepEqual([c['0'].n, c['1-2'].n, c['3+'].n], [10, 10, 10]);
+  const v1 = run({ done: many(10, (i) => rec({ id: `v${i}`, stamp: stamp() })) });
+  assert.deepEqual(v1.strata.manual.cells.mapFileCount, {});
+});
