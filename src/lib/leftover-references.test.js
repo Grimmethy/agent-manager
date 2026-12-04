@@ -30,6 +30,31 @@ function scenario(base, draft) {
 }
 const run = (base, draft, extra = {}) => { const s = scenario(base, draft); return { ...s, leftovers: findLeftoverReferences({ diff: s.diff, grepBase: s.grepBase, ...extra }) }; };
 
+// Comments, docstrings and other languages are not uses of a removed Python name.
+test('a removed Python def is not a leftover in a comment, a docstring, or a JS file calling its own fetch()', () => {
+  const { leftovers } = run(
+    {
+      'scripts/gmail_listener.py': 'def fetch(order):\n    return order\n# first fetch of an order\n',
+      'web/books.js': 'const r = await fetch(url);\n',
+    },
+    ({ write }) => write('scripts/gmail_listener.py', '"""Listener: fetch books the order."""\n# first fetch of an order\nDELAY = 90\n'),
+  );
+  assert.deepEqual(leftovers, []);
+});
+
+test('a removed Python def is a leftover in a .py file that still calls it, reported on that line', () => {
+  const { leftovers } = run(
+    {
+      'scripts/gmail_listener.py': 'def fetch(order):\n    return order\n',
+      'scripts/run.py': 'import gmail_listener\nfetch(x)\n',
+    },
+    ({ write }) => write('scripts/gmail_listener.py', 'DELAY = 90\n'),
+  );
+  assert.deepEqual(leftovers.map((l) => l.name), ['fetch']);
+  assert.equal(leftovers[0].refs[0].file, 'scripts/run.py');
+  assert.equal(leftovers[0].refs[0].line, 2);
+});
+
 // ---- the shapes that actually reached review --------------------------------------------------------------------
 
 test('ac-46/47 shape: destructured constants removed but a use left behind in the same file is flagged', () => {

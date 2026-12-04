@@ -1,0 +1,59 @@
+'use strict';
+
+// Tests for scripts/dispatch-claim.js. Each test points AGENT_MANAGER_DISPATCH_QUEUE at a temp
+// directory (never the real ~/.local/state) and runs the CLI as a child process.
+
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const CLI = path.join(__dirname, 'dispatch-claim.js');
+
+function tempQueue() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-claim-test-'));
+  return { dir, file: path.join(dir, 'dispatch-queue.json') };
+}
+
+function runCli(queueFile, args) {
+  return spawnSync(process.execPath, [CLI, ...args], {
+    encoding: 'utf8',
+    env: Object.assign({}, process.env, { AGENT_MANAGER_DISPATCH_QUEUE: queueFile }),
+  });
+}
+
+function entry(id, taskId, laneTypes) {
+  return { id: '11111111-1111-4111-8111-111111111111', taskId, project: 'p', laneTypes, size: 'tiny', reason: 'test' };
+}
+
+test('entry for the lane type is printed and claimed', () => {
+  const q = tempQueue();
+  fs.writeFileSync(q.file, JSON.stringify([entry('e1', 'T-ORN', ['ornith'])]));
+  const res = runCli(q.file, ['worker-3090', 'ornith']);
+  assert.strictEqual(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout.trim());
+  assert.strictEqual(out.taskId, 'T-ORN');
+  assert.strictEqual(out.claimedBy, 'worker-3090');
+  const onDisk = JSON.parse(fs.readFileSync(q.file, 'utf8'));
+  assert.strictEqual(onDisk[0].claimedBy, 'worker-3090');
+});
+
+test('empty queue prints nothing and exits 0', () => {
+  const q = tempQueue();
+  fs.writeFileSync(q.file, JSON.stringify([]));
+  const res = runCli(q.file, ['worker-3090', 'ornith']);
+  assert.strictEqual(res.status, 0, res.stderr);
+  assert.strictEqual(res.stdout, '');
+});
+
+test('entry for another lane type is not returned', () => {
+  const q = tempQueue();
+  fs.writeFileSync(q.file, JSON.stringify([entry('e1', 'T-HAIKU', ['haiku'])]));
+  const res = runCli(q.file, ['worker-3090', 'ornith']);
+  assert.strictEqual(res.status, 0, res.stderr);
+  assert.strictEqual(res.stdout, '');
+  const onDisk = JSON.parse(fs.readFileSync(q.file, 'utf8'));
+  assert.strictEqual(onDisk[0].claimedBy, undefined);
+});

@@ -1101,6 +1101,36 @@ while :; do                                                                     
       PINNED_TASK_ID=$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.taskId||"")}catch(e){}' "$PIN_FILE" 2>/dev/null) || PINNED_TASK_ID=""
     fi
 
+    # FF-3/3a: claim from the dispatch queue first. Only a lane with no active pin consults it; a pinned lane never does.
+    # The queue entry's taskId is used only when that task is among this tick's claimable items. Otherwise the existing order stands.
+    if [[ -z "$PINNED_TASK_ID" && ${#items[@]} -gt 0 ]]; then
+      dispatch_lane_type="$(node -e 'try{const l=require(process.argv[1]).laneById(process.argv[2]);if(!l){process.exit(0)}console.log(l.cloud===true?"haiku":"ornith")}catch(e){}' "${PACKAGE_SRC_DIR}/lanes.js" "$INSTANCE_ID" 2>/dev/null)"
+      if [[ -n "$dispatch_lane_type" ]]; then
+        dispatch_entry="$(node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$dispatch_lane_type" 2>>"$LOG_FILE")" || dispatch_entry=""
+        dispatch_task_id=""
+        if [[ -n "$dispatch_entry" ]]; then
+          dispatch_task_id="$(printf '%s' "$dispatch_entry" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.taskId||"")}catch(e){}' 2>/dev/null)"
+        fi
+        if [[ -n "$dispatch_task_id" ]]; then
+          dispatch_first=""
+          dispatch_rest=()
+          for name in "${items[@]}"; do
+            if [[ -z "$dispatch_first" ]] && [[ "$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")}catch(e){}' "${pdir}/$name" 2>/dev/null)" == "$dispatch_task_id" ]]; then
+              dispatch_first="$name"
+            else
+              dispatch_rest+=("$name")
+            fi
+          done
+          if [[ -n "$dispatch_first" ]]; then
+            items=("$dispatch_first" ${dispatch_rest[@]+"${dispatch_rest[@]}"})
+            printf '[worker-%s] dispatch queue: claiming %s first (lane type %s)\n' "$INSTANCE_ID" "$dispatch_task_id" "$dispatch_lane_type" >&2
+          else
+            printf '[worker-%s] dispatch queue: entry %s not among claimable items; using existing order\n' "$INSTANCE_ID" "$dispatch_task_id" >&2
+          fi
+        fi
+      fi
+    fi
+
     # Iterate each pending draft, process if ready:
     for name in "${items[@]}"; do                                             # loop over collected filenames one at a time — bash array iteration via `${array[@]}` syntax (each element becomes separate word when quoted). Equivalent of PowerShell's `foreach ($item in $drafts)` which we're mirroring here since both languages use the same conceptual model for "do this to every X in collection".
       wpath="${pdir:?}/$name"                                                     # full path to file being processed — ${pdir?} forces pdir to be defined (prevents silently using empty var that would otherwise expand to /filename with leading slash). We're inside process substitution so pdir is available via outer-shell variable inheritance; bash doesn't strictly enforce this for local scopes but we use ? expansion for safety since typos in $pdir could write files to unexpected locations which would be confusing debugging story.
