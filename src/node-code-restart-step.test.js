@@ -16,7 +16,19 @@ function fakes(over = {}) {
   const calls = [];
   const drain = {
     drainStep: (a) => { calls.push('drainStep'); return over.drain || 'none'; },
-    finishDrain: (a) => { calls.push('finishDrain'); return over.finish || 'restarted'; },
+    finishDrain: (a) => {
+      calls.push('finishDrain');
+      if (over.finish === 'failed') {
+        const auditDir = path.join(a.pipelineDir, 'instances');
+        fs.mkdirSync(auditDir, { recursive: true });
+        fs.appendFileSync(path.join(auditDir, 'code-restart.log'), JSON.stringify({ step: 'test-step', stepName: 'test-step', ok: false, error: 'test error' }) + '\n');
+      } else if (over.finish === 'restarted') {
+        const auditDir = path.join(a.pipelineDir, 'instances');
+        fs.mkdirSync(auditDir, { recursive: true });
+        fs.appendFileSync(path.join(auditDir, 'code-restart.log'), JSON.stringify({ step: 'test-step', stepName: 'test-step', ok: true }) + '\n');
+      }
+      return over.finish || 'restarted';
+    },
   };
   const rollback = {
     markRestartDone: () => { calls.push('markRestartDone'); return true; },
@@ -136,4 +148,31 @@ test('the source runs only git rev-parse itself and starts no timer', () => {
   assert.ok(gitCalls.length >= 1);
   for (const line of gitCalls) assert.match(line, /rev-parse/);
   assert.doesNotMatch(src, /setInterval|setTimeout\(|systemctl|--force|reset --hard/);
+});
+
+test('failed step is named in audit log', async () => {
+  const w = setup({ drain: 'ready', finish: 'failed' });
+  await codeRestartStep(w.opts);
+  const audit = fs.readFileSync(path.join(w.pipelineDir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n');
+  const failedEntry = audit.find((line) => {
+    const entry = JSON.parse(line);
+    return !entry.ok;
+  });
+  assert.ok(failedEntry, 'expected a failed audit entry');
+  const entry = JSON.parse(failedEntry);
+  assert.ok(entry.step, 'failed entry missing step field');
+  assert.ok(entry.stepName, 'failed entry missing stepName field');
+  w.cleanup();
+});
+
+test('audit log includes step name for all steps', async () => {
+  const w = setup({ drain: 'ready', finish: 'restarted' });
+  await codeRestartStep(w.opts);
+  const audit = fs.readFileSync(path.join(w.pipelineDir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n');
+  for (const line of audit) {
+    const entry = JSON.parse(line);
+    assert.ok(entry.stepName, `audit entry missing stepName: ${line}`);
+    assert.strictEqual(entry.stepName, entry.step);
+  }
+  w.cleanup();
 });

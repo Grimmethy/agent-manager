@@ -310,3 +310,149 @@ test('finishDrain with AGENT_MANAGER_REPO_ROOT unset audits launch.sh as a failu
     assert.strictEqual(f.calls.notify.length, 1);
   });
 });
+
+// --- No-pipeline detection tests ---
+
+test('checkNoPipeline returns true when AGENT_MANAGER_NODE_ID is set and AGENT_MANAGER_CODE_RESTART_PIPELINE=off', () => {
+  const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'node-1', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), true);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'node-1', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), true);
+});
+
+test('checkNoPipeline returns false when AGENT_MANAGER_NODE_ID is unset', () => {
+  const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+});
+
+test('checkNoPipeline returns false when AGENT_MANAGER_CODE_RESTART_PIPELINE is on', () => {
+  const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'node-1', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'on' } }), false);
+});
+
+test('checkNoPipeline returns false when AGENT_MANAGER_CODE_RESTART_PIPELINE is unset', () => {
+  const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'node-1' } }), false);
+});
+
+test('isPidAlive returns true for current process PID', () => {
+  const { isPidAlive } = require('./pid-check.js');
+  assert.strictEqual(isPidAlive(process.pid), true);
+});
+
+test('isPidAlive returns false for a non-existent PID', () => {
+  const { isPidAlive } = require('./pid-check.js');
+  assert.strictEqual(isPidAlive(999999), false);
+  assert.strictEqual(isPidAlive(-1), false);
+  assert.strictEqual(isPidAlive(0), false);
+  assert.strictEqual(isPidAlive(null), false);
+  assert.strictEqual(isPidAlive('abc'), false);
+});
+
+test('finishDrain with no pipeline returns restarted and audits skipped', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const env = {
+      AGENT_MANAGER_CODE_PULL: 'on',
+      AGENT_MANAGER_REPO_ROOT: '/repo',
+      AGENT_MANAGER_NODE_ID: 'node-1',
+      AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off',
+    };
+    const result = finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    assert.strictEqual(result, 'restarted');
+    assert.strictEqual(f.calls.run.length, 0);
+    assert.strictEqual(f.calls.clearPause, 1);
+    assert.strictEqual(f.calls.notify.length, 0);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'instances', PENDING_FILE)), false);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n');
+    assert.strictEqual(audit.length, 1);
+    const entry = JSON.parse(audit[0]);
+    assert.strictEqual(entry.step, 'launch.sh');
+    assert.strictEqual(entry.stepName, 'launch.sh');
+    assert.strictEqual(entry.result, 'skipped');
+    assert.strictEqual(entry.reason, 'no pipeline on this node');
+  });
+});
+
+test('readLaneStatuses treats dead PIDs as disabled', () => {
+  withDir((dir) => {
+    const instances = path.join(dir, 'instances');
+    fs.mkdirSync(instances, { recursive: true });
+    fs.writeFileSync(path.join(instances, 'worker-1.json'), JSON.stringify({ status: 'idle', pid: 999999 }));
+    fs.writeFileSync(path.join(instances, 'worker-2.json'), JSON.stringify({ status: 'busy', pid: process.pid }));
+    const statuses = readLaneStatuses(dir);
+    assert.deepStrictEqual(statuses, ['disabled', 'busy']);
+  });
+});
+
+test('readLaneStatuses treats stale heartbeats (>5min) as disabled', () => {
+  withDir((dir) => {
+    const instances = path.join(dir, 'instances');
+    fs.mkdirSync(instances, { recursive: true });
+    fs.writeFileSync(path.join(instances, 'worker-1.json'), JSON.stringify({ status: 'idle', lastHeartbeat: Date.now() - 6 * 60 * 1000 }));
+    fs.writeFileSync(path.join(instances, 'worker-2.json'), JSON.stringify({ status: 'busy', lastHeartbeat: Date.now() - 1000 }));
+    const statuses = readLaneStatuses(dir);
+    assert.deepStrictEqual(statuses, ['disabled', 'busy']);
+  });
+});
+
+test('draftingHasTask checks queue/drafting first, then pipeline/drafting', () => {
+  const { draftingHasTask } = require('./node-code-drain.js');
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-'));
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pipeline-'));
+  try {
+    // queue/drafting/<lane> has a task
+    fs.mkdirSync(path.join(queueDir, 'drafting', 'lane-1'), { recursive: true });
+    fs.writeFileSync(path.join(queueDir, 'drafting', 'lane-1', 'task.json'), '{}');
+    assert.strictEqual(draftingHasTask(pipelineDir, queueDir), true);
+
+    // pipeline/drafting has a task but queue does not
+    fs.rmSync(queueDir, { recursive: true, force: true });
+    fs.mkdirSync(queueDir, { recursive: true });
+    fs.mkdirSync(path.join(pipelineDir, 'drafting', 'lane-1'), { recursive: true });
+    fs.writeFileSync(path.join(pipelineDir, 'drafting', 'lane-1', 'task.json'), '{}');
+    assert.strictEqual(draftingHasTask(pipelineDir, queueDir), true);
+
+    // neither has a task
+    fs.rmSync(path.join(pipelineDir, 'drafting'), { recursive: true, force: true });
+    assert.strictEqual(draftingHasTask(pipelineDir, queueDir), false);
+  } finally {
+    fs.rmSync(queueDir, { recursive: true, force: true });
+    fs.rmSync(pipelineDir, { recursive: true, force: true });
+  }
+});
+
+test('audit messages include stepName parameter', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false });
+    const f = finishFakes();
+    const env = onEnv();
+    finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n');
+    for (const line of audit) {
+      const entry = JSON.parse(line);
+      assert.ok(entry.stepName, `audit entry missing stepName: ${line}`);
+      assert.strictEqual(entry.stepName, entry.step);
+    }
+  });
+});
+
+test('failed step is named in audit log', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ failUnit: 'am-node-pull.service' });
+    const env = onEnv({ AGENT_MANAGER_CODE_RESTART_UNITS: 'am-node-pull.service' });
+    finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n');
+    const failedEntry = audit.find((line) => {
+      const entry = JSON.parse(line);
+      return !entry.ok;
+    });
+    assert.ok(failedEntry, 'expected a failed audit entry');
+    const entry = JSON.parse(failedEntry);
+    assert.strictEqual(entry.step, 'restart am-node-pull.service');
+    assert.strictEqual(entry.stepName, 'restart am-node-pull.service');
+    assert.strictEqual(entry.ok, false);
+    assert.ok(entry.error);
+  });
+});

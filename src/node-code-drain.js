@@ -5,6 +5,10 @@
 // ready once every lane heartbeat is idle or disabled and no drafting folder holds a task. It never kills a lane, never
 // restarts anything, and never touches a pause owned by someone else. There is no timer: the heartbeat is the trigger and
 // the wait is bounded by AGENT_MANAGER_CODE_DRAIN_MAX_MIN (default 30) measured from the record's since.
+//
+// finishDrain also handles the no-pipeline case: when checkNoPipeline() returns true (AGENT_MANAGER_NODE_ID is set and
+// AGENT_MANAGER_CODE_RESTART_PIPELINE=off), launch.sh is skipped and the step is audited as 'skipped' with reason
+// 'no pipeline on this node'. The overall result is 'restarted' so the node is not left paused.
 
 const fs = require('fs');
 const path = require('path');
@@ -12,6 +16,8 @@ const workerSwitch = require('./worker-switch.js');
 const notifyModule = require('./notify.js');
 const childProcess = require('child_process');
 const { PENDING_FILE, AUDIT_FILE } = require('./node-code-restart.js');
+const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+const { isPidAlive } = require('./pid-check.js');
 
 const defaultNotify = notifyModule.notify || notifyModule;
 
@@ -19,6 +25,7 @@ const DRAIN_PAUSE_TTL_MIN = 5;
 const DEFAULT_MAX_MIN = 30;
 const OWN_SOURCE = 'code-sync';
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const STALE_BEAT_MS = 5 * 60 * 1000; // 5 minutes
 
 function toMs(now) {
   const value = typeof now === 'function' ? now() : now;
@@ -55,6 +62,7 @@ function writeRecord(file, record) {
 
 // Default lane reader: the status of every heartbeat JSON under instances/. Files without a status field are not heartbeats
 // and are skipped. An unreadable heartbeat reports null, which counts as not idle (conservative).
+// A heartbeat with a pid field that is not alive, or a lastHeartbeat older than 5 minutes, is treated as disabled.
 function readLaneStatuses(pipelineDir) {
   const dir = path.join(pipelineDir, 'instances');
   let names;
@@ -73,35 +81,56 @@ function readLaneStatuses(pipelineDir) {
       statuses.push(null);
       continue;
     }
-    if (heartbeat && typeof heartbeat === 'object' && typeof heartbeat.status === 'string') statuses.push(heartbeat.status);
+    if (!heartbeat || typeof heartbeat !== 'object') continue;
+    if (typeof heartbeat.status !== 'string') continue;
+    // Treat dead PIDs as disabled.
+    if (heartbeat.pid != null && !isPidAlive(heartbeat.pid)) {
+      statuses.push('disabled');
+      continue;
+    }
+    // Treat stale heartbeats (>5min) as disabled.
+    if (heartbeat.lastHeartbeat) {
+      const last = Number(heartbeat.lastHeartbeat);
+      if (Number.isFinite(last) && Date.now() - last > STALE_BEAT_MS) {
+        statuses.push('disabled');
+        continue;
+      }
+    }
+    statuses.push(heartbeat.status);
   }
   return statuses;
 }
 
-// Default drafts reader (ASSUMPTION, verify against the drafting code): true when any folder under <pipelineDir>/drafting holds a
-// non-hidden entry. A folder that cannot be read counts as busy (conservative).
-function draftingHasTask(pipelineDir) {
+// Default drafts reader: true when any folder under <pipelineDir>/drafting holds a non-hidden entry.
+// Also checks <queueDir>/drafting/<lane> for each lane reported by readLaneStatuses. A folder that cannot be read counts as busy (conservative).
+function draftingHasTask(pipelineDir, lanesDir) {
   const root = path.join(pipelineDir, 'drafting');
-  let folders;
-  try {
-    folders = fs.readdirSync(root, { withFileTypes: true });
-  } catch (e) {
-    return false;
-  }
-  return folders.some((entry) => {
-    if (!entry.isDirectory()) return false;
+  const queueDrafting = lanesDir ? path.join(lanesDir, 'drafting') : null;
+  const checkFolder = (folder) => {
+    let entries;
     try {
-      return fs.readdirSync(path.join(root, entry.name)).some((name) => !name.startsWith('.'));
+      entries = fs.readdirSync(folder, { withFileTypes: true });
     } catch (e) {
-      return true;
+      return false;
     }
-  });
+    return entries.some((entry) => {
+      if (!entry.isDirectory()) return false;
+      try {
+        return fs.readdirSync(path.join(folder, entry.name)).some((name) => !name.startsWith('.'));
+      } catch (e) {
+        return true;
+      }
+    });
+  };
+  // Check queue/drafting/<lane> first, then pipeline/drafting.
+  if (queueDrafting && checkFolder(queueDrafting)) return true;
+  return checkFolder(root);
 }
 
 // One drain step. Returns none (no pending record), blocked (a foreign node pause holds the node; nothing written to the pause),
 // stuck (past the limit; nothing cleared, no lane touched), ready (every lane idle or disabled, no draft), or waiting.
 // Notices are fire-and-forget; the once-only guarantee comes from the record flags alerted and stuckAlerted.
-function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = workerSwitch, lanes, drafts, notify = defaultNotify } = {}) {
+function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = workerSwitch, lanes, drafts, notify = defaultNotify, lanesDir } = {}) {
   if (!pipelineDir) return 'none';
   const file = path.join(pipelineDir, 'instances', PENDING_FILE);
   const record = readRecord(file);
@@ -137,7 +166,7 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
   pauses.setPause('node', { source: OWN_SOURCE, reason: `code-restart pending for ${sha8}`, ttlMin: DRAIN_PAUSE_TTL_MIN }, env, nowMs);
 
   const statuses = lanes ? lanes() : readLaneStatuses(pipelineDir);
-  const draftBusy = drafts ? drafts() : draftingHasTask(pipelineDir);
+  const draftBusy = drafts ? drafts() : draftingHasTask(pipelineDir, lanesDir);
   const allIdle = statuses.every((status) => status === 'idle' || status === 'disabled');
   return allIdle && !draftBusy ? 'ready' : 'waiting';
 }
@@ -156,6 +185,7 @@ function restartUnits(env) {
 }
 
 // Appends one JSON line to instances/code-restart.log. Best effort: an audit failure never changes the outcome.
+// line must include stepName (the step being audited) and step (kept for backwards compat).
 function auditLine(pipelineDir, line) {
   try {
     fs.appendFileSync(path.join(pipelineDir, 'instances', AUDIT_FILE), `${JSON.stringify(line)}\n`);
@@ -166,6 +196,9 @@ function auditLine(pipelineDir, line) {
 // Returns 'off' (AGENT_MANAGER_CODE_PULL is not on or dry-run), 'none' (no record, or already attempted), 'dry-run',
 // 'restarted' or 'failed'. The record is marked restartAttempted before any command, so a later heartbeat never repeats it.
 // On failure the record stays, the pause is still cleared (the node is not left paused) and ONE notice is sent.
+//
+// When checkNoPipeline() returns true, launch.sh is skipped entirely: the step is audited as 'skipped' with reason
+// 'no pipeline on this node', and the overall result is 'restarted' (the pipeline portion is considered satisfied).
 function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify = defaultNotify, now = Date.now, pauses = workerSwitch } = {}) {
   if (!pipelineDir) return 'none';
   const mode = String(env.AGENT_MANAGER_CODE_PULL == null ? 'off' : env.AGENT_MANAGER_CODE_PULL).trim();
@@ -177,6 +210,17 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   const nowMs = toMs(now);
   const at = new Date(nowMs).toISOString();
   const sha8 = record.newSha.slice(0, 8);
+
+  // No-pipeline gate: if we are on a node without a pipeline launcher, skip launch.sh and report restarted.
+  if (checkNoPipeline({ env })) {
+    auditLine(pipelineDir, { at, newSha: record.newSha, step: 'launch.sh', stepName: 'launch.sh', result: 'skipped', reason: 'no pipeline on this node', command: null, error: null });
+    const current = pauses.readPause('node', env, nowMs);
+    if (current && current.source === OWN_SOURCE) pauses.clearPause('node', env);
+    try {
+      fs.unlinkSync(file);
+    } catch (e) { /* already gone */ }
+    return 'restarted';
+  }
 
   const steps = [];
   if (record.units === true) {
@@ -192,7 +236,7 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
 
   if (mode === 'dry-run') {
     for (const step of steps) {
-      auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, result: 'dry-run', command: step.cmd ? [step.cmd, ...step.args].join(' ') : null, error: step.error || null });
+      auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, stepName: step.name, result: 'dry-run', command: step.cmd ? [step.cmd, ...step.args].join(' ') : null, error: step.error || null });
     }
     return 'dry-run';
   }
@@ -213,7 +257,7 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
       ok = false;
     }
     if (!ok) failed += 1;
-    auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, ok, error });
+    auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, stepName: step.name, ok, error });
   }
 
   const current = pauses.readPause('node', env, nowMs);
