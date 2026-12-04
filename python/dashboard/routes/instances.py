@@ -240,13 +240,68 @@ def api_pin_task():
 
 @instances_bp.route("/api/unpin-task", methods=["POST"])
 def api_unpin_task():
-    """Take a cloud-lane pin back: clears the stamp while the task still waits and switches the lane off at once. Body {"laneId"}."""
+    """Unpin a task by taskId (and optional laneId) via src/pinned-lane.js's unpin function.
+    Body: {taskId (required), project?, laneId?}. Returns the JS module's response body
+    describing what was cleared (e.g. "stale record stamp on t-stale (lane worker-pintest held no pin)"
+    or "lane worker-xxx pin cleared")."""
+    from app import get_pipeline_dir
     body = request.get_json(silent=True) or {}
+    task_id = body.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        abort(400, description="taskId is required")
     lane_id = body.get("laneId")
-    if not isinstance(lane_id, str) or not lane_id:
-        abort(400, description="body must include laneId as a string")
-    status, out = _run_pinned_lane_cli(["unpin", lane_id])
-    return jsonify(out), status
+    project = body.get("project")
+
+    pipeline_dir = get_pipeline_dir()
+    if not pipeline_dir:
+        return 404, {"error": "no active pipeline"}
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_PIPELINE_DIR": str(pipeline_dir)}
+
+    # Build the call: require pinned-lane.js, call unpin(taskId, laneId, opts), print JSON result.
+    # opts.queueDir is derived from the project (if given) or the active pipeline's queue/.
+    # opts.instancesDir defaults to the standard instances dir.
+    node_script = (
+        "const pl = require(process.argv[1]); "
+        "const opts = JSON.parse(process.argv[2]); "
+        "try { const r = pl.unpin(process.argv[3], process.argv[4] || undefined, opts); console.log(JSON.stringify(r)); } "
+        "catch(e) { console.error(e.message); process.exit(1); }"
+    )
+
+    # Determine queueDir: if project is given, look it up; otherwise use the active pipeline's queue.
+    from app import _queue_dir_for_project_label, queue_dir as _queue_dir_fn, instances_dir as _instances_dir_fn
+    qdir = _queue_dir_for_project_label(project) if project else _queue_dir_fn()
+    if not qdir:
+        return 404, {"error": "could not determine queue directory"}
+
+    instances_dir_val = str(_instances_dir_fn())
+
+    args = [
+        "node",
+        "-e", node_script,
+        os.path.join(repo_root, "src", "pinned-lane.js"),
+        json.dumps({"queueDir": str(qdir), "instancesDir": instances_dir_val}),
+        task_id,
+        lane_id or "",
+    ]
+
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, cwd=repo_root, env=env, timeout=30)
+    except subprocess.TimeoutExpired:
+        return 504, {"error": "pinned-lane unpin timed out"}
+    except OSError as e:
+        return 500, {"error": f"could not run node: {e}"}
+
+    stdout = (res.stdout or "").strip()
+    stderr = (res.stderr or "").strip()
+    if res.returncode != 0:
+        return 409, {"error": stderr or stdout or "unpin failed"}
+    try:
+        out = json.loads(stdout) if stdout else {}
+    except ValueError:
+        return 500, {"error": f"invalid JSON from unpin: {stdout[:300]}"}
+    return jsonify(out), 200
 
 
 @instances_bp.route("/api/pinned-lanes")
