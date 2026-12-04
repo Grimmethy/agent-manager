@@ -72,6 +72,21 @@ test('lane filter: non-matching laneType is never claimed; all matches', () => {
   assert.ok(got.claimedAt && got.takenAt);
 });
 
+test("laneType 'node' claims only 'node' or 'all' entries, skipping 'ornith' ahead of it", () => {
+  const x = entry(['ornith']);
+  const y = entry(['node']);
+  const z = entry(['all']);
+  writeQueue([x, y, z]);
+  writeHeartbeat('worker-1', fresh);
+  writeHeartbeat('worker-2', fresh);
+  const first = dispatchClaimNext('worker-1', 'node', opts());
+  assert.strictEqual(first.id, y.id);
+  const second = dispatchClaimNext('worker-2', 'node', opts());
+  assert.strictEqual(second.id, z.id);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', opts()), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
 test('first eligible entry in array order is taken', () => {
   const a = entry(['node']);
   const b = entry(['node']);
