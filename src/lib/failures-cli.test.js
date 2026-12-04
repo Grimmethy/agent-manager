@@ -50,3 +50,36 @@ test('write mode with bad stdin exits 2', async () => {
   const res = await run(['--write-mark', CAUSE], { readInput: async () => '{not json', marksPath: tmpMarks() });
   assert.equal(res.exitCode, 2);
 });
+
+test('--refresh is parsed and writes cache with computedAt, rows, resolved', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'failures-cache-'));
+  const cachePath = path.join(tmpDir, 'failures-cache.json');
+  const lockPath = path.join(tmpDir, 'failures-cache.lock');
+  const fakeRows = [{ cause: CAUSE, failureCount: 2 }];
+  const fixedDate = new Date('2026-12-01T00:00:00.000Z');
+  const res = await run(['--refresh', '--lock', lockPath], {
+    readFailures: async () => fakeRows,
+    marksPath: tmpMarks(),
+    cachePath,
+    clock: () => fixedDate
+  });
+  assert.equal(res.exitCode, 0);
+  const written = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  assert.equal(written.computedAt, '2026-12-01T00:00:00.000Z');
+  assert.deepEqual(written.rows, fakeRows);
+  assert.ok(written.resolved);
+  assert.equal(fs.existsSync(lockPath), false, 'lock file should be removed after refresh');
+});
+
+test('--lock file is removed even when readFailures throws', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'failures-cache-'));
+  const cachePath = path.join(tmpDir, 'failures-cache.json');
+  const lockPath = path.join(tmpDir, 'failures-cache.lock');
+  const res = await run(['--refresh', '--lock', lockPath], {
+    readFailures: async () => { throw new Error('boom'); },
+    marksPath: tmpMarks(),
+    cachePath
+  });
+  assert.equal(res.exitCode, 1);
+  assert.equal(fs.existsSync(lockPath), false, 'lock file should be removed even on error');
+});

@@ -3,14 +3,22 @@
 // Write (--write-mark <cause>): reads {note, fixTaskId} as JSON from stdin and records the mark.
 // Exit codes: 0 ok, 2 invalid input (unknown cause or bad JSON), 1 unexpected error.
 'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { readFailures } = require('./failure-reader');
 const { readMarks, writeMark, DEFAULT_MARKS_PATH } = require('./failures-resolved');
 
+const DEFAULT_CACHE_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.json');
+const DEFAULT_LOCK_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.lock');
+
 function parseArgs(argv) {
-  const args = { days: 7, writeMark: null };
+  const args = { days: 7, writeMark: null, refresh: false, lock: null };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--days') args.days = Number(argv[++i]);
     else if (argv[i] === '--write-mark') args.writeMark = argv[++i];
+    else if (argv[i] === '--refresh') args.refresh = true;
+    else if (argv[i] === '--lock') args.lock = argv[++i];
   }
   return args;
 }
@@ -25,13 +33,38 @@ function readStdin() {
   });
 }
 
-async function run(argv, { readFailures: read = readFailures, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin } = {}) {
+async function run(argv, { readFailures: read = readFailures, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock } = {}) {
   const args = parseArgs(argv);
   if (args.writeMark !== null && args.writeMark !== undefined) {
     let body;
     try { body = JSON.parse((await readInput()) || 'null') || {}; } catch { return { exitCode: 2, stdout: JSON.stringify({ error: 'stdin must be a JSON object' }) }; }
     try { writeMark(marksPath, args.writeMark, body); } catch (e) { return { exitCode: 2, stdout: JSON.stringify({ error: e.message }) }; }
     return { exitCode: 0, stdout: JSON.stringify({ ok: true }) };
+  }
+  if (args.refresh) {
+    const now = (clock || Date.now)();
+    const computedAt = new Date(now).toISOString();
+    const lockPath = args.lock || DEFAULT_LOCK_PATH;
+    const finalCachePath = cachePath || DEFAULT_CACHE_PATH;
+    fs.writeFileSync(lockPath, '');
+    let result;
+    try {
+      const days = Number.isFinite(args.days) && args.days > 0 ? args.days : 7;
+      const rows = await read({ days });
+      const resolved = readMarks(marksPath);
+      const payload = { computedAt, rows, resolved };
+      const dir = path.dirname(finalCachePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = finalCachePath + '.tmp.' + process.pid;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload));
+      fs.renameSync(tmpPath, finalCachePath);
+      result = { exitCode: 0, stdout: JSON.stringify({ status: 'ok' }) };
+    } catch (e) {
+      result = { exitCode: 1, stdout: JSON.stringify({ status: 'error', message: e.message }) };
+    } finally {
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+    return result;
   }
   const days = Number.isFinite(args.days) && args.days > 0 ? args.days : 7;
   const rows = await read({ days });
