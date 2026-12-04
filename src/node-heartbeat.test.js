@@ -44,11 +44,78 @@ test('freeRamGb uses MemAvailable, falls back to os.freemem, and rounds to two p
 test('the payload has the id, state up, load, free RAM, the paused flag and the time; address only when configured', () => {
   const t = setup();
   const p = buildPayload(config(t.env), t.env, T0, t.deps);
-  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), held_total: null, held_counted: null, duplicates_ignored: null });
+  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null });
   setPause('node', { ttlMin: 5 }, t.env, T0);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 1000, t.deps).paused, true);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 10 * 60 * 1000, t.deps).paused, false, 'an expired node pause is not reported');
   assert.equal(buildPayload(config({ ...t.env, AGENT_MANAGER_NODE_ADDRESS: '192.168.40.83' }), t.env, T0, t.deps).address, '192.168.40.83');
+});
+
+test('loadedSha is null when no instances agree, the agreed sha when they match, null when they disagree, and null when the reader throws', () => {
+  const t = setup();
+  const agreedSha = 'a'.repeat(40);
+  const disagreeSha = 'c'.repeat(40);
+  // Default setup: no instances dir -> null
+  assert.equal(buildPayload(config(t.env), t.env, T0, { ...t.deps, instancesDir: path.join(t.dir, 'no-such-instances') }).loadedSha, null);
+  // Two files that agree -> returns the sha
+  const agreeDir = path.join(t.dir, 'agree-instances');
+  fs.mkdirSync(agreeDir, { recursive: true });
+  fs.writeFileSync(path.join(agreeDir, 'loaded-sha-unit-a.json'), JSON.stringify({ sha: agreedSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  fs.writeFileSync(path.join(agreeDir, 'loaded-sha-unit-b.json'), JSON.stringify({ sha: agreedSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  const p = buildPayload(config(t.env), t.env, T0, { ...t.deps, instancesDir: agreeDir });
+  assert.equal(p.loadedSha, agreedSha);
+  // Two files that disagree -> null
+  const disagreeDir = path.join(t.dir, 'disagree-instances');
+  fs.mkdirSync(disagreeDir, { recursive: true });
+  fs.writeFileSync(path.join(disagreeDir, 'loaded-sha-unit-a.json'), JSON.stringify({ sha: agreedSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  fs.writeFileSync(path.join(disagreeDir, 'loaded-sha-unit-b.json'), JSON.stringify({ sha: disagreeSha, timestamp: '2026-01-01T00:00:00.000Z' }));
+  const p2 = buildPayload(config(t.env), t.env, T0, { ...t.deps, instancesDir: disagreeDir });
+  assert.equal(p2.loadedSha, null);
+});
+
+test('loadedSha is read from the pipeline dir the unit-start writer records into (AGENT_MANAGER_PIPELINE_DIR), the way the heartbeat really runs', () => {
+  const { writeLoadedSha } = require('./node-loaded-sha.js');
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  const sha = 'e'.repeat(40);
+  assert.equal(writeLoadedSha('am-node-pull', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${sha}\n` }), sha);
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, sha);
+});
+
+test('loadedSha is null in the payload when the units disagree or a record is corrupt, with the pipeline dir read the same way', () => {
+  const { writeLoadedSha } = require('./node-loaded-sha.js');
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  writeLoadedSha('unit-a', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'1'.repeat(40)}\n` });
+  writeLoadedSha('unit-b', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'2'.repeat(40)}\n` });
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, null, 'two units loaded different shas');
+  writeLoadedSha('unit-b', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'1'.repeat(40)}\n` });
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, '1'.repeat(40), 'they agree again');
+  fs.writeFileSync(path.join(pipe, 'instances', 'loaded-sha-unit-c.json'), '{not json');
+  assert.equal(buildPayload(config(env), env, T0, t.deps).loadedSha, null, 'a corrupt record');
+});
+
+test('a directory named in deps wins over AGENT_MANAGER_PIPELINE_DIR', () => {
+  const { writeLoadedSha } = require('./node-loaded-sha.js');
+  const t = setup();
+  const pipe = path.join(t.dir, 'pipe');
+  const other = path.join(t.dir, 'other');
+  writeLoadedSha('u', { pipelineDir: pipe, codeDir: t.dir, execGit: () => `${'3'.repeat(40)}\n` });
+  writeLoadedSha('u', { pipelineDir: other, codeDir: t.dir, execGit: () => `${'4'.repeat(40)}\n` });
+  const env = { ...t.env, AGENT_MANAGER_PIPELINE_DIR: pipe };
+  assert.equal(buildPayload(config(env), env, T0, { ...t.deps, instancesDir: path.join(other, 'instances') }).loadedSha, '4'.repeat(40));
+  assert.equal(buildPayload(config(env), env, T0, { ...t.deps, pipelineDir: other }).loadedSha, '4'.repeat(40));
+});
+
+test('a reader that throws leaves loadedSha null and the rest of the payload intact', () => {
+  const t = setup();
+  const p = buildPayload(config(t.env), t.env, T0, { ...t.deps, pipelineDir: 12345 });
+  assert.equal(p.loadedSha, null);
+  assert.equal(p.id, 'grimm');
+  assert.equal(p.state, 'up');
+  assert.equal(p.codeSha, 'b'.repeat(40));
 });
 
 test('with a pipeline dir the payload reports held_total, held_counted and duplicates_ignored from the real queue: a stale copy is ignored, a live draft counts', () => {
