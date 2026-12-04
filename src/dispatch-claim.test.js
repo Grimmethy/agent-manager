@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-claim-'));
 process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(tmp, 'dispatch-queue.json');
@@ -14,6 +15,9 @@ fs.mkdirSync(instancesDir, { recursive: true });
 
 const { dispatchClaimNext } = require('./dispatch-claim');
 const { writeQueue, readQueue } = require('./dispatch-queue-store');
+const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
+
+const NOW_MS = Date.parse('2026-12-04T12:00:00Z');
 
 function entry(laneTypes, extra = {}) {
   return Object.assign({
@@ -26,9 +30,32 @@ function writeHeartbeat(id, lastHeartbeat) {
   fs.writeFileSync(path.join(instancesDir, `${id}.json`), JSON.stringify({ instanceId: id, lastHeartbeat }));
 }
 
-const opts = () => ({ instancesDir, now: Date.parse('2026-12-04T12:00:00Z') });
-const fresh = new Date(Date.parse('2026-12-04T12:00:00Z') - 10 * 1000).toISOString();
-const stale = new Date(Date.parse('2026-12-04T12:00:00Z') - 3600 * 1000).toISOString();
+const opts = () => ({ instancesDir, now: NOW_MS });
+const fresh = new Date(NOW_MS - 10 * 1000).toISOString();
+const stale = new Date(NOW_MS - (STALE_HEARTBEAT_SECONDS + 60) * 1000).toISOString();
+
+// Child process script: one real claim attempt against the shared queue file.
+// Prints 'claimed', 'null', or 'error: <message>' to stdout.
+const CHILD_SCRIPT = [
+  "const { dispatchClaimNext } = require(process.argv[1]);",
+  "try {",
+  "  const got = dispatchClaimNext(process.argv[2], 'node', { instancesDir: process.argv[3], now: Date.parse('2026-12-04T12:00:00Z') });",
+  "  process.stdout.write(got ? 'claimed' : 'null');",
+  "} catch (err) {",
+  "  process.stdout.write('error: ' + err.message);",
+  "}",
+].join('\n');
+
+function runClaimProcess(id) {
+  return new Promise((resolve, reject) => {
+    const modPath = path.join(__dirname, 'dispatch-claim.js');
+    const child = spawn(process.execPath, ['-e', CHILD_SCRIPT, modPath, id, instancesDir], { env: process.env });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('error', reject);
+    child.on('close', () => resolve(out.trim()));
+  });
+}
 
 test('returns null when queue is empty', () => {
   writeQueue([]);
@@ -78,6 +105,22 @@ test('stale heartbeat is reclaimed and history line is written', () => {
   assert.strictEqual(got.claimedBy, 'worker-2');
   const hist = fs.readFileSync(path.join(tmp, 'dispatch-queue-history.log'), 'utf8');
   assert.match(hist, /reclaimed from worker-9 \(heartbeat stale\)/);
+});
+
+test('concurrent claims from two processes: exactly one winner', async () => {
+  writeQueue([entry(['node'])]);
+  // Fresh heartbeats for both contenders. Without them, a missing heartbeat counts as stale,
+  // so the second process could reclaim the entry the first one just claimed.
+  writeHeartbeat('worker-a', fresh);
+  writeHeartbeat('worker-b', fresh);
+  const results = await Promise.all([runClaimProcess('worker-a'), runClaimProcess('worker-b')]);
+  const winners = results.filter((r) => r === 'claimed');
+  assert.strictEqual(winners.length, 1, 'results: ' + results.join(', '));
+  const loser = results.find((r) => r !== 'claimed');
+  assert.ok(loser === 'null' || /^error: .*lock busy/.test(loser), 'unexpected loser result: ' + loser);
+  const q = readQueue();
+  assert.strictEqual(q.length, 1);
+  assert.ok(['worker-a', 'worker-b'].includes(q[0].claimedBy), 'claimedBy: ' + q[0].claimedBy);
 });
 
 test('busy lock throws instead of returning null', () => {
