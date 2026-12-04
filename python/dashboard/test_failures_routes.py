@@ -47,7 +47,7 @@ class FailuresRoutesTest(unittest.TestCase):
             mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 2)),
             mock.patch.object(failures_mod, "_run_cli") as run,
         ):
-            resp = self.client.get("/failures")
+            resp = self.client.get("/failures.json")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertEqual(body["status"], "ok")
@@ -63,7 +63,7 @@ class FailuresRoutesTest(unittest.TestCase):
             mock.patch.object(failures_mod, "_acquire_lock", return_value=True),
             mock.patch.object(failures_mod, "Popen") as mock_popen,
         ):
-            resp = self.client.get("/failures")
+            resp = self.client.get("/failures.json")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertEqual(body["status"], "refreshing")
@@ -86,7 +86,7 @@ class FailuresRoutesTest(unittest.TestCase):
             mock.patch.object(failures_mod, "_acquire_lock", return_value=False),
             mock.patch.object(failures_mod, "Popen") as mock_popen,
         ):
-            resp = self.client.get("/failures")
+            resp = self.client.get("/failures.json")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertEqual(body["status"], "refreshing")
@@ -101,7 +101,7 @@ class FailuresRoutesTest(unittest.TestCase):
             mock.patch.object(failures_mod, "_acquire_lock", return_value=True),
             mock.patch.object(failures_mod, "Popen") as mock_popen,
         ):
-            resp = self.client.get("/failures")
+            resp = self.client.get("/failures.json")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertEqual(body["status"], "refreshing")
@@ -115,12 +115,37 @@ class FailuresRoutesTest(unittest.TestCase):
             mock.patch.object(failures_mod, "Popen", side_effect=OSError("spawn failed")),
             mock.patch.object(failures_mod, "_remove_lock") as rm,
         ):
-            resp = self.client.get("/failures")
+            resp = self.client.get("/failures.json")
         self.assertEqual(resp.status_code, 200)
         body = resp.get_json()
         self.assertEqual(body["status"], "error")
         self.assertEqual(body["message"], "spawn failed")
         rm.assert_called_once()
+
+    # ---- GET /failures renders the page (the tab's iframe) ----
+
+    def test_page_with_cache_renders_html_with_the_rows_cause(self):
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 2)),
+            mock.patch.object(failures_mod, "_run_cli") as run,
+        ):
+            resp = self.client.get("/failures")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.content_type.startswith("text/html"), resp.content_type)
+        self.assertIn(ROW["cause"], resp.get_data(as_text=True))
+        run.assert_not_called()
+
+    def test_page_without_cache_renders_html_saying_it_is_refreshing(self):
+        with (
+            mock.patch.object(failures_mod, "_read_cache", return_value=(None, None)),
+            mock.patch.object(failures_mod, "_acquire_lock", return_value=False),
+            mock.patch.object(failures_mod, "Popen") as mock_popen,
+        ):
+            resp = self.client.get("/failures")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.content_type.startswith("text/html"), resp.content_type)
+        self.assertIn("efresh", resp.get_data(as_text=True))
+        mock_popen.assert_not_called()
 
     # ---- POST /failures/<cause>/resolved (existing behavior) ----
 
