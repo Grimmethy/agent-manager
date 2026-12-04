@@ -84,6 +84,12 @@ test('every function the inline script uses at load time is defined by a script 
   }
 });
 
+test('index.html loads lane-idle-panel.js before the inline script (FF-6: the Workers tab idle panel)', () => {
+  const idx = tags.findIndex((t) => t.file === 'lane-idle-panel.js');
+  assert.ok(idx >= 0, 'index.html does not load /static/js/lane-idle-panel.js (FF-6: the Workers tab idle panel)');
+  assert.ok(idx < firstInline, 'lane-idle-panel.js must be loaded before the inline script');
+});
+
 test('no browser-loaded file uses require() or an unguarded module.exports', () => {
   for (const t of tags.filter((x) => x.file)) {
     // full-line // comments are prose (the moved files' headers say "no require()"), not code
