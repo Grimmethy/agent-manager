@@ -2,7 +2,7 @@
 
 // gateway-control.js -- start and stop the cloud-providers gateway that serves ONE cloud lane.
 //
-// A cloud lane (lanes.js provider 'cloud') talks to a cloud-providers gateway: a systemd USER unit (cloud-providers-gw<N>.service) listening on the port in
+// A cloud lane (lanes.js provider 'cloud') talks to a cloud-providers gateway: a systemd USER unit (cloud-providers-gw<N>.service, or am-cloud-gateway<N>.service on a node) listening on the port in
 // the lane's OLLAMA_URL. The pin feature (src/pinned-lane.js) switches a lane's gateway on for one task and off again. This module only knows how to find
 // the unit for a lane and how to start / stop / ask it; it never touches the lane's own switch (src/worker-switch.js).
 //
@@ -17,7 +17,9 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const UNIT_RE = /^cloud-providers-gw[0-9]+\.service$/;
+// The two names a gateway unit has in this suite: cloud-providers-gw<N>.service (wok) and am-cloud-gateway<N>.service (a node such as grimm, where the number is
+// left off for the first lane). Anything else in the unit dir is not a gateway and is ignored, whatever it contains.
+const UNIT_RE = /^(?:cloud-providers-gw[0-9]+|am-cloud-gateway[0-9]*)\.service$/;
 
 function unitDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_SYSTEMD_USER_DIR || '').trim();
