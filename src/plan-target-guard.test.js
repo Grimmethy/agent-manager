@@ -479,3 +479,26 @@ test('isDeclaredCreateTarget: existing-file case is unaffected (returns false be
   // logic is correct in isolation.
   assert.equal(result, true, 'the function logic should work correctly in isolation');
 });
+
+
+// 2026-12-04: URL routes are not file targets.
+test('a plan naming GET /failures.json (a URL route) is not blocked as a missing file', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Render the page; JSON stays at GET /failures.json' }, 'Add a route so GET `/failures.json` returns the JSON body.', repo, ['src']);
+  assert.equal(r.blocked, false);
+  assert.equal(r.revise, undefined);
+});
+
+test('a plan naming POST /api/task/<id>/archive is not blocked as a missing file', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Archive through the dashboard' }, 'Call POST `/api/task/blocked/abc/archive` with the reason.', repo, ['src']);
+  assert.equal(r.blocked, false);
+});
+
+test('isUrlRoute: single-segment and method-led routes are routes; a deep absolute path without a method is not', () => {
+  const { isUrlRoute } = require('./plan-target-guard.js');
+  assert.equal(isUrlRoute('/failures.json', ''), true);
+  assert.equal(isUrlRoute('/api/x/y', 'then GET /api/x/y'), true);
+  assert.equal(isUrlRoute('/media/repo/src/a.js', 'edit /media/repo/src/a.js'), false);
+  assert.equal(isUrlRoute('src/a.js', 'GET src/a.js'), false);
+});
