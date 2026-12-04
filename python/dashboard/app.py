@@ -3514,6 +3514,7 @@ from routes.pipeline_ops_workers import pipeline_ops_workers_bp  # noqa: E402
 from routes.context_worker import context_worker_bp  # noqa: E402
 from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
+from routes.failures import failures_bp  # noqa: E402
 
 app.register_blueprint(reports_bp)
 app.register_blueprint(event_stream_bp)
@@ -3537,6 +3538,7 @@ app.register_blueprint(instances_bp)
 app.register_blueprint(chat_bp)
 app.register_blueprint(internal_chat_bp)
 app.register_blueprint(plugin_proxy_bp)
+app.register_blueprint(failures_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
 app.register_blueprint(task_anywhere_other_pipelines_bp)

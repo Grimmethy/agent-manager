@@ -606,22 +606,68 @@ class MergeLockBusy(Exception):
 # import; by the time a helper runs, app.py is fully initialised and the import is a dict
 # lookup (and tests patch these names on `app`). ---
 
-def _piece_for_branch(hub, branch):
-    """The hub's piece (its `subTasks` entry) whose branch is `branch`, or None.
+def _is_waived_abandoned(hub, piece):
+    """True when `piece` is an abandoned piece the owner has waived (the hub's `abandonedPiecesWaived`,
+    set by POST /api/hub/<id>/waive-abandoned). Such a piece is finished for the hub but its work did not
+    ship, so it must not own a branch for the merge gate."""
+    return piece.get("status") == "abandoned" and hub.get("abandonedPiecesWaived") is True
 
-    `hub["pieceBranches"]` maps piece_id -> branch name. A single-branch hub has no
-    pieceBranches entry for the branch, so this returns None and the caller keeps the
-    whole-hub readiness gate."""
+
+def _piece_for_branch(hub, branch, skipped=None):
+    """The hub's live piece (its `subTasks` entry) whose branch is `branch`, or None.
+
+    `hub["pieceBranches"]` maps piece_id -> branch name. Every entry naming `branch` is considered;
+    waived-abandoned pieces are skipped (their ids are appended to `skipped` when given), and the first
+    remaining match is returned. A single-branch hub, or a branch whose only pieces are waived-abandoned,
+    returns None so the caller keeps the whole-hub readiness gate."""
     piece_branches = hub.get("pieceBranches") or {}
     if not isinstance(piece_branches, dict):
         return None
-    piece_id = next((pid for pid, b in piece_branches.items() if b == branch), None)
-    if piece_id is None:
-        return None
+    subtasks = {}
     for st in hub.get("subTasks") or []:
-        if str(st.get("id") or st.get("pieceId") or "") == str(piece_id):
-            return st
+        if isinstance(st, dict):
+            subtasks.setdefault(str(st.get("id") or st.get("pieceId") or ""), st)
+    for pid, b in piece_branches.items():
+        if b != branch or str(pid) not in subtasks:
+            continue
+        st = subtasks[str(pid)]
+        if _is_waived_abandoned(hub, st):
+            if skipped is not None:
+                skipped.append(str(pid))
+            continue
+        return st
     return None
+
+
+def _record_waived_skips(hub, branch, skipped, scope):
+    """Append one history event to the hub record for each waived-abandoned piece the merge gate skipped
+    while picking the branch's owner (see _piece_for_branch). Persisted so a wrongly skipped piece can be
+    found from the hub's own history. A record that cannot be read or written is logged, not silently dropped."""
+    import json
+    import logging
+    from datetime import datetime, timezone
+    from app import get_pipeline_dir
+    hub_id = hub.get('id')
+    if not hub_id:
+        return
+    qdir = Path(scope['qdir']) if scope else Path(get_pipeline_dir()) / 'queue'
+    hub_file = qdir / 'coordinating' / f'{hub_id}.json'
+    try:
+        record = json.loads(hub_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        logging.getLogger(__name__).warning('could not record the waived-piece skip on %s: %s', hub_file, e)
+        return
+    if not isinstance(record, dict):
+        return
+    record.setdefault('history', []).append({
+        'stage': 'waived-abandoned-skipped-by-merge-gate',
+        'at': datetime.now(timezone.utc).isoformat(),
+        'detail': f"waived-abandoned piece(s) {', '.join(skipped)} skipped by the merge gate for branch {branch}",
+    })
+    try:
+        hub_file.write_text(json.dumps(record, indent=2), encoding='utf-8')
+    except OSError as e:
+        logging.getLogger(__name__).warning('could not record the waived-piece skip on %s: %s', hub_file, e)
 
 
 def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
@@ -673,7 +719,10 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     # branch still missing its wiring commit + integration-gate pass) is not safe to merge
     # -- doing so 404s the moved routes. Block it unless the caller explicitly forces.
     hub = match.get("hub")
-    piece = _piece_for_branch(hub, branch) if hub else None
+    skipped_waived = []
+    piece = _piece_for_branch(hub, branch, skipped_waived) if hub else None
+    if skipped_waived and hub:
+        _record_waived_skips(hub, branch, skipped_waived, scope)
     if piece is not None:
         # A piece branch of a hub is judged on ITS OWN readiness, not the whole hub's: a
         # ready piece merges while its hub is still coordinating. Never forced: an unready
@@ -698,7 +747,7 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
             '{"force": true} only if you have verified the branch is actually complete.'
         )
 
-    return {"match": match, "main_branch": match["mainBranch"], "repo_root": repo_root, "scope": scope, "fetchedAt": fetched_at}
+    return {"match": match, "main_branch": match["mainBranch"], "repo_root": repo_root, "scope": scope, "fetchedAt": fetched_at, "skippedWaivedPieces": skipped_waived}
 
 
 def _merge_conflict_error(match, main_branch, merge_err):

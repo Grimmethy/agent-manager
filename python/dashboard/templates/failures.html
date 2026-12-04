@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Failures</title>
+<style>
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #ccc; padding: 4px 8px; vertical-align: top; }
+  .bar { display: inline-block; width: 8px; margin-right: 2px; background: #4a7; vertical-align: bottom; }
+  .error { color: #b00; }
+</style>
+</head>
+<body>
+<h1>Failures, last {{ days }} days</h1>
+{% if error %}<p class="error">Could not read failures: {{ error }}</p>{% endif %}
+<table>
+  <tr>
+    <th>Cause</th><th>Failures</th><th>Tasks</th><th>First failures</th><th>Resolved</th>
+    <th>Carries (by hand / sonnet / opus)</th><th>Trend ({{ days }} days)</th><th>Task list</th><th>Resolved mark</th>
+  </tr>
+  {% for r in rows %}
+  <tr>
+    <td>{{ r.cause }}</td>
+    <td>{{ r.failureCount }}</td>
+    <td>{{ r.tasksHit }}</td>
+    <td>{{ r.firstFailures }}</td>
+    <td>{{ r.resolvedCount }}</td>
+    <td>{{ r.carries.byHand }} / {{ r.carries.sonnet }} / {{ r.carries.opus }}</td>
+    <td>{% for p in r.trend %}<span class="bar" title="{{ p.date }}: {{ p.count }}" style="height: {{ p.pct if p.pct > 4 else 4 }}px"></span>{% endfor %}</td>
+    <td>{% for t in r.taskIds %}<code>{{ t }}</code> {% endfor %}</td>
+    <td>
+      {% set mark = resolved.get(r.cause) %}
+      {% if mark %}
+        resolved {{ mark.resolvedAt }}<br>
+        {{ mark.note }}{% if mark.fixTaskId %} (fix: {{ mark.fixTaskId }}){% endif %}
+      {% else %}
+        <form method="post" action="{{ url_for('failures-bp.failures_resolve', cause=r.cause) }}">
+          <input name="note" placeholder="how it was resolved">
+          <input name="fixTaskId" placeholder="fix task id (optional)">
+          <button type="submit">Mark resolved</button>
+        </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="9">No failures in the last {{ days }} days.</td></tr>
+  {% endfor %}
+</table>
+</body>
+</html>

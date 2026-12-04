@@ -135,3 +135,76 @@ test('piece contract check: a piece without rawText or a throwing check never bl
   delete process.env[MODE_KEY];
   assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract' }])), null);
 });
+
+// --- language / cross-repo validation (HUB1174) ---
+
+const PYTHON_REPO_PROFILE = {
+  language: {
+    extensions: ['py'],
+    folders: ['tools/grillbot/', 'tests/'],
+  },
+  trackedPaths: ['tools/grillbot/answer.py', 'tests/test_answer.py'],
+};
+
+const PY_PIECE = (files) => ({
+  title: 'Implement the Python pieces',
+  rawText: `Build these files:\n- ${files.join('\n- ')}`,
+});
+
+test('language check: JS files proposed for Python repo are rejected', () => {
+  const pieces = [PY_PIECE(['src/grill-bot/answer-validate.js', 'src/grill-bot/premise-check.js'])];
+  const r = runDecomposeStructureCheck({}, withPieces(pieces), {
+    repoProfile: PYTHON_REPO_PROFILE,
+    targetRepoName: 'grillbot',
+  });
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('Piece proposes files in a language or folder the target repo does not use'));
+  assert.ok(r.reason.includes('.js'));
+});
+
+test('language check: files in non-existent top folder are rejected', () => {
+  const pieces = [PY_PIECE(['lib/grillbot/answer.py', 'lib/grillbot/process.py'])];
+  const r = runDecomposeStructureCheck({}, withPieces(pieces), {
+    repoProfile: PYTHON_REPO_PROFILE,
+    targetRepoName: 'grillbot',
+  });
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('Piece proposes files in a language or folder the target repo does not use'));
+  assert.ok(r.reason.includes('lib/'));
+});
+
+test('language check: files citing another repo are rejected', () => {
+  const pieces = [PY_PIECE(['agent-manager/src/local-client.js'])];
+  const r = runDecomposeStructureCheck({}, withPieces(pieces), {
+    repoProfile: PYTHON_REPO_PROFILE,
+    crossRepoNames: ['agent-manager'],
+    targetRepoName: 'grillbot',
+  });
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('A piece may not cite files from another repo'));
+  assert.ok(r.reason.includes('agent-manager'));
+});
+
+test('language check: valid Python decomposition passes', () => {
+  const pieces = [PY_PIECE(['tools/grillbot/answer.py', 'tests/test_answer.py'])];
+  const r = runDecomposeStructureCheck({}, withPieces(pieces), {
+    repoProfile: PYTHON_REPO_PROFILE,
+    targetRepoName: 'grillbot',
+  });
+  assert.equal(r, null, 'valid Python pieces should pass');
+});
+
+test('language check: piece with no Files: block is not flagged', () => {
+  const pieces = [{ title: 'x', rawText: 'Just do the thing, no file list' }];
+  const r = runDecomposeStructureCheck({}, withPieces(pieces), {
+    repoProfile: PYTHON_REPO_PROFILE,
+    targetRepoName: 'grillbot',
+  });
+  assert.equal(r, null, 'no Files: block means no language check');
+});
+
+test('language check: without repoProfile option, language check is skipped', () => {
+  const pieces = [PY_PIECE(['src/grill-bot/answer-validate.js'])];
+  const r = runDecomposeStructureCheck({}, withPieces(pieces));
+  assert.equal(r, null, 'no repoProfile means no language validation');
+});
