@@ -168,3 +168,26 @@ test('a real temp repo: two commits, the diff drives the record', () => {
     nodeFs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a record whose restart was already attempted does not pass its old since or alert to the next update', () => {
+  const fs = memFs();
+  plan(['src/a.js'], { fs });
+  const first = JSON.parse(fs.files[PENDING]);
+  fs.files[PENDING] = JSON.stringify({ ...first, alerted: true, restartAttempted: true, restartAt: '2026-11-16T10:05:00.000Z' });
+  const second = planRestart({ repoDir: '/repo', oldSha: NEW, newSha: NEWER, pipelineDir: PIPE, mode: 'on', run: runWith(['scripts/x.sh']), fs, now: () => T2 });
+  assert.equal(second.since, new Date(T2).toISOString(), 'a new wait starts now');
+  assert.equal(second.alerted, false);
+  assert.equal(second.restartAttempted, undefined, 'the new record is not marked attempted');
+  assert.equal(second.oldSha, OLD, 'the first oldSha and the actions are still kept');
+  assert.equal(second.newSha, NEWER);
+  assert.equal(second.units, true);
+});
+
+test('a record whose restart was not attempted still keeps its since (restartAttempted false or missing)', () => {
+  const fs = memFs();
+  plan(['src/a.js'], { fs });
+  const first = JSON.parse(fs.files[PENDING]);
+  fs.files[PENDING] = JSON.stringify({ ...first, restartAttempted: false });
+  const second = planRestart({ repoDir: '/repo', oldSha: NEW, newSha: NEWER, pipelineDir: PIPE, mode: 'on', run: runWith(['src/a.js']), fs, now: () => T2 });
+  assert.equal(second.since, '2026-11-16T10:00:00.000Z');
+});
