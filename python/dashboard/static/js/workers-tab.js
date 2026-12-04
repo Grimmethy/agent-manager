@@ -204,6 +204,60 @@ function buildWorkersFilterBarHtml(workerModels) {
 // so the UI reflects what the operator just did -- only the poll-driven call (isPoll
 // === true) is skipped, and only when focus is currently inside one of this tab's own
 // selects, i.e. the operator is actively mid-choice. The next 5s tick tries again.
+// Price refresh card (HUB1192 · 5/5): renders the refresh maintenance card
+// with last run, pages read, items changed, dead links, diff link (when
+// present), a "Run now" button, and a text-only reminder. The reminder has no
+// start handler -- the operator clicks "Run now" deliberately.
+function renderRefreshCardSection(refreshCard) {
+  if (!refreshCard || typeof refreshCard !== 'object') return '';
+  const card = refreshCard;
+  const lastRun = card.lastRun;
+  const lastRunHtml = lastRun
+    ? `<div class="meta"><strong>Last run:</strong> ${escapeHtml(lastRun.runId || 'unknown')} · ${escapeHtml(lastRun.resultsFile || '')}</div>`
+    : '<div class="meta"><strong>Last run:</strong> none</div>';
+  const statsHtml = `<div class="meta">Pages read: ${card.pagesRead ?? 0} · Items changed: ${card.itemsChanged ?? 0} · Dead links: ${card.deadLinks ?? 0}</div>`;
+  const linkHtml = card.link
+    ? `<div class="meta"><strong>Diff:</strong> <a href="${escapeAttr(card.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(card.link)}</a> · ${escapeHtml(card.linkStatus || '')}</div>`
+    : `<div class="meta"><strong>Diff:</strong> <em>${escapeHtml(card.linkStatus || 'open item')}</em> (no diff screen yet)</div>`;
+  const reminderHtml = card.reminder
+    ? `<div class="meta" style="color:var(--warn);font-weight:600">${escapeHtml(card.reminder)}</div>`
+    : '';
+  return `<div class="worker-card" data-instance-id="price-refresh-card" style="border-left:4px solid var(--ok)">
+    <div class="row">
+      <span class="id">Price refresh maintenance</span>
+      <div class="badge-col">
+        <span class="badge ok">maintenance</span>
+      </div>
+    </div>
+    ${lastRunHtml}
+    ${statsHtml}
+    ${linkHtml}
+    ${reminderHtml}
+    <div class="row" style="margin-top:8px">
+      <button class="btn btn-primary" onclick="event.stopPropagation(); runPriceRefreshNow()" title="Start one price-refresh run. Owner-only action.">Run now</button>
+    </div>
+  </div>`;
+}
+
+async function runPriceRefreshNow() {
+  try {
+    const resp = await fetch('/api/price-refresh/run-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (!resp.ok) {
+      const text = await resp.text();
+      alert(`Run failed: ${resp.status} ${resp.statusText}\n${text}`);
+      return;
+    }
+    const data = await resp.json();
+    alert(`Run started: ${data.runId || 'ok'}`);
+    await renderWorkers();
+  } catch (e) {
+    alert(`Run failed: ${e.message}`);
+  }
+}
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
@@ -229,7 +283,7 @@ async function renderWorkers(isPoll) {
   // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
   if (!isPoll) await refreshOwnerHoldsStrip();
   const ownerHoldsStrip = getOwnerHoldsStripHtml();
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle] = await Promise.all([
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -256,6 +310,8 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/pipeline/forge-mode').catch(() => null),
     // Lane idle meter (lane-idle-panel.js): fail soft, a failed fetch shows the one-line error.
     fetchJson('/api/lanes/idle?days=7').catch(() => null),
+    // Price refresh card (HUB1192 · 5/5): fail soft, a failed fetch hides the card.
+    fetchJson('/api/price-refresh/card').catch(() => null),
   ]);
   const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
@@ -313,7 +369,7 @@ async function renderWorkers(isPoll) {
   });
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
   const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
-    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
+    { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, refreshCard, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
     { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
@@ -357,7 +413,7 @@ async function renderWorkers(isPoll) {
         ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
       </div>` : ''}
     </div>
-  `).join('')) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
   window.scrollTo(0, scrollY);
   setupCompletedTasksObserver();
