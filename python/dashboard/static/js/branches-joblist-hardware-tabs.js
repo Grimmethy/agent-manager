@@ -1070,6 +1070,7 @@ async function renderMain() {
     else if (activeTab === 'discovery') await renderDiscoveryTab();
     else if (activeTab === 'branches') await renderBranchesTab();
     else if (activeTab === 'reports') await renderReportsTab();
+    else if (activeTab === 'failures') renderFailuresTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
     else if (activeTab === 'adforge') await renderAdForgeTab();
@@ -1200,3 +1201,10 @@ function startPageLiveUpdates() {
 }
 
 function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
+
+
+// Failures tab (Feature Forge 'A Failures tab on the dashboard' FF-2): the page is served by routes/failures.py at /failures
+// (one row per cause from src/lib/failure-reader.js, with the resolved marks); the tab shows it in place.
+function renderFailuresTab() {
+  document.getElementById('main').innerHTML = '<iframe class="failures-frame" src="/failures" title="Failures" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
