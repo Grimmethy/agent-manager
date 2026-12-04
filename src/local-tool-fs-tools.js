@@ -9,6 +9,7 @@ const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
+const { listProjects } = require('./chat-projects.js');
 
 const MAX_READ_FILE_CHARS = 8000;
 
@@ -186,11 +187,29 @@ function listDirectoryTool(a, b) {
 
 function listRootsTool(a, readOnlyRoots = []) {
   const roots = Array.isArray(a) ? a : [getConfig().repoRoot];
+  // Look up project labels for each root so the model can tell which repo it is --
+  // without this, a task for feature-forge would show /tmp/agent-manager-adhoc-worktree-*
+  // and misread the path as the wrong repo. Falls back to the basename when no project
+  // is registered (shouldn't happen for real roots, but defensive).
+  const projects = listProjects({});
+  const primary = roots[0];
   return {
-    primary: roots[0],
-    roots: roots.map((r, i) => (readOnlyRoots.includes(r)
-      ? { path: r, name: path.basename(r), primary: false, readOnly: true }
-      : { path: r, name: path.basename(r), primary: i === 0 })),
+    primary,
+    roots: roots.map((r, i) => {
+      const isReadOnly = readOnlyRoots.includes(r);
+      // Find the project label for this root (match by realpath to handle path aliases)
+      const rReal = require('fs').realpathSync(r);
+      const project = projects.find((p) => require('fs').realpathSync(p.repoRoot) === rReal);
+      const projectLabel = project?.label || path.basename(r);
+      return {
+        path: r,
+        name: path.basename(r),
+        primary: !isReadOnly && i === 0,
+        readOnly: isReadOnly,
+        projectLabel,
+        description: isReadOnly ? `Read-only sibling: ${projectLabel}` : (i === 0 ? `Primary root for ${projectLabel}` : `Secondary root: ${projectLabel}`),
+      };
+    }),
   };
 }
 

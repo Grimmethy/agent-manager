@@ -41,7 +41,7 @@ function drainMaxMinutes(env) {
   return Number.isFinite(minutes) && minutes > 0 ? minutes : 30;
 }
 
-function readMarker(pipelineDir, fs) {
+function readMarker(pipelineDir, fs = nodeFs) {
   try {
     const marker = JSON.parse(fs.readFileSync(markerPath(pipelineDir), 'utf8'));
     return marker && typeof marker === 'object' && !Array.isArray(marker) ? marker : null;
@@ -50,7 +50,7 @@ function readMarker(pipelineDir, fs) {
   }
 }
 
-function writeMarker(pipelineDir, marker, fs) {
+function writeMarker(pipelineDir, marker, fs = nodeFs) {
   const file = markerPath(pipelineDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(marker, null, 2)}\n`);
@@ -183,4 +183,5 @@ async function restorePrevious({ repoDir, pipelineDir, run = defaultRun, notify 
   return { action: 'restored', previous, target, restart };
 }
 
-module.exports = { recordApply, markRestartDone, judge, restorePrevious, markerPath, MARKER_FILE, BAD_SHA_FILE, AUDIT_FILE, DEFAULT_MINUTES };
+// readMarker and writeMarker are exported because src/node-code-drain.js records restartAttemptedAt through them (without an fs argument, so the real one is the default).
+module.exports = { recordApply, markRestartDone, judge, restorePrevious, readMarker, writeMarker, markerPath, MARKER_FILE, BAD_SHA_FILE, AUDIT_FILE, DEFAULT_MINUTES };

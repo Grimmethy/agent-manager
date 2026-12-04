@@ -1235,6 +1235,20 @@ test('resolveAgenticDraft: degenerate result -> blocked', () => {
   });
 });
 
+// 2026-12-04, feature-forge fix: worktreeDir must carry the project label so the model
+// can tell which repo it is working in. Without this, a feature-forge task gets an
+// `agent-manager-adhoc-worktree-*` path and misreads it as the wrong repo.
+test('agenticWorktreePaths uses projectLabel when provided, falls back to agent-manager', () => {
+  const ff = agenticWorktreePaths('ff-123', 'feature-forge');
+  assert.ok(ff.worktreeDir.includes('feature-forge-adhoc-worktree-ff-123'), `expected feature-forge in path, got: ${ff.worktreeDir}`);
+  
+  const am = agenticWorktreePaths('am-456');
+  assert.ok(am.worktreeDir.includes('agent-manager-adhoc-worktree-am-456'), `expected agent-manager fallback, got: ${am.worktreeDir}`);
+  
+  const am2 = agenticWorktreePaths('am-789', null);
+  assert.ok(am2.worktreeDir.includes('agent-manager-adhoc-worktree-am-789'), `expected agent-manager fallback for null, got: ${am2.worktreeDir}`);
+});
+
 // --- prepareAdhocWorktree: recovering from a corrupted worktree administrative entry ---
 
 function makeRepoWithOrigin() {

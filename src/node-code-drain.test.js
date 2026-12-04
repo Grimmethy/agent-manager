@@ -446,3 +446,66 @@ test('isPidAlive counts a process we may not signal (EPERM) as alive and any oth
     process.kill = real;
   }
 });
+
+// --- finishDrain records restartAttemptedAt on the rollback marker through the REAL rollback module (carried): the wiring no test covered ---
+
+test('every name node-code-drain imports from node-code-rollback is exported there', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'node-code-drain.js'), 'utf8');
+  const m = /const \{([^}]+)\} = require\('\.\/node-code-rollback\.js'\);/.exec(src);
+  assert.ok(m, 'the import line was not found');
+  const rollback = require('./node-code-rollback.js');
+  for (const name of m[1].split(',').map((x) => x.trim()).filter(Boolean)) assert.notEqual(rollback[name], undefined, `node-code-rollback does not export ${name}`);
+});
+
+test('finishDrain writes restartAttemptedAt on a real rollback marker before the first command runs, and still runs every step', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const marker = { previous: 'a'.repeat(40), target: NEW_SHA, deadline: '2026-11-16T12:10:00.000Z', restartDone: false, state: 'applying' };
+    fs.writeFileSync(path.join(dir, 'instances', 'code-rollback.json'), JSON.stringify(marker));
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const seen = [];
+    const run = (cmd, args) => {
+      seen.push(JSON.parse(fs.readFileSync(path.join(dir, 'instances', 'code-rollback.json'), 'utf8')).restartAttemptedAt || null);
+      return f.run(cmd, args);
+    };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, [['systemctl', '--user', 'restart', 'am-node-pull.service'], ['/repo/scripts/launch.sh']]);
+    const after = JSON.parse(fs.readFileSync(path.join(dir, 'instances', 'code-rollback.json'), 'utf8'));
+    assert.strictEqual(after.restartAttemptedAt, new Date(NOW).toISOString());
+    assert.deepStrictEqual(seen, [new Date(NOW).toISOString(), new Date(NOW).toISOString()], 'the time is on the marker before each command');
+    assert.strictEqual(after.target, NEW_SHA, 'the rest of the marker is untouched');
+    assert.strictEqual(after.restartDone, false);
+  });
+});
+
+test('finishDrain with no rollback marker still runs every step and returns restarted', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.strictEqual(f.calls.run.length, 2);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'instances', 'code-rollback.json')), false, 'no marker is created out of nothing');
+  });
+});
+
+test('finishDrain survives an unreadable rollback marker (best effort) and still runs the steps', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    fs.writeFileSync(path.join(dir, 'instances', 'code-rollback.json'), '{not json');
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.strictEqual(f.calls.run.length, 2);
+  });
+});
+
+test('a rollback marker that cannot be written (best effort) never stops the restart', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const marker = { previous: 'a'.repeat(40), target: NEW_SHA, deadline: '2026-11-16T12:10:00.000Z', restartDone: false, state: 'applying' };
+    fs.writeFileSync(path.join(dir, 'instances', 'code-rollback.json'), JSON.stringify(marker));
+    fs.mkdirSync(path.join(dir, 'instances', 'code-rollback.json.tmp')); // the marker write goes through this name: a directory there makes it throw
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.strictEqual(f.calls.run.length, 2);
+  });
+});

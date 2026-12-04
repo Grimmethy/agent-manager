@@ -25,6 +25,7 @@ const { checkLeftoverReferences, makeGrepBase } = require('./lib/leftover-refere
 const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
+const { listProjects } = require('./chat-projects.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -378,10 +379,14 @@ function parseClarificationOptions(text) {
 
 // Resolves the standard worktree/branch names for one agentic draft. Both are
 // deterministic, derived only from task.id, so anything found at these paths on a retry
-// can only be OUR OWN stale leftover from an interrupted prior attempt.
-function agenticWorktreePaths(taskId) {
+// can only be OUR OWN stale leftover from an interrupted prior attempt. The worktree
+// folder name carries the task's project label (e.g. `${projectLabel}-adhoc-worktree-${taskId}`)
+// so the model can tell which repo it is working in -- without this, a feature-forge task
+// would get an `agent-manager-adhoc-worktree-*` path and misread it as the wrong repo.
+function agenticWorktreePaths(taskId, projectLabel) {
+  const label = projectLabel || 'agent-manager'; // fallback for legacy callers
   return {
-    worktreeDir: path.join(os.tmpdir(), `agent-manager-adhoc-worktree-${taskId}`),
+    worktreeDir: path.join(os.tmpdir(), `${label}-adhoc-worktree-${taskId}`),
     branchName: `throwaway/adhoc-${taskId}`,
   };
 }
@@ -501,7 +506,13 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   // task (the overwhelming majority), so this falls straight through to the old behavior
   // there; it only diverges when task.stacked.branch genuinely exists on origin.
   const groundingBranch = resolveGroundingRef(task, resolvedRepoRoot) || mainBranch;
-  const { worktreeDir, branchName } = agenticWorktreePaths(task.id);
+  // Derive the project label for this repo root so the worktree name identifies the repo
+  // (otherwise a feature-forge task gets an `agent-manager-adhoc-worktree-*` path and the
+  // model thinks it's in the wrong repo). Falls back to 'agent-manager' if no project is
+  // registered for this root (shouldn't happen in practice).
+  const projects = listProjects({ activeRepoRoot: resolvedRepoRoot });
+  const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || 'agent-manager';
+  const { worktreeDir, branchName } = agenticWorktreePaths(task.id, projectLabel);
 
   const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
