@@ -60,6 +60,23 @@ const CATEGORIES = [
   ['partial-edits', /made partial edits/i],
   ['coordinator-stuck', /coordinator stuck/i],
   ['gate-script-extract', /script-extract move/i],
+  // the most common texts still 'unclassified' on 2026-12-04 (16,624 of the week's failure events; Feature Forge Failures FF-4)
+  ['empty-implement-no-hits', /implementResponse is empty AND the harness search/i],
+  ['self-critique-flagged', /own critique pass flagged real issues/i],
+  ['critique-truncated', /critique call degenerate/i],
+  ['artifact-write-failed', /writeArtifact failed/i],
+  ['verification-failed', /executed verification failed/i],
+  ['no-changes-claimed', /resolved no-changes-needed but the request names/i],
+  ['apply-crashed', /applyDirectToMainBatch crashed/i],
+  ['plan-limit-429', /review call failed \d+ times in a row[\s\S]*(plan-limit|HTTP 429)/i],
+  ['review-call-failed', /review call failed \d+ times in a row/i],
+  ['implement-truncated', /implement pass degenerate/i],
+  ['decompose-retries-exhausted', /decompose parent exhausted retries/i],
+  ['stacked-branch-prep', /^prepareStackedBranch:/i],
+  ['fabricated-path-escalated', /fabricated-file-path \(model-side\)/i],
+  ['unreliable-grounding', /unreliable-grounding \(harness-side\)/i],
+  ['missing-code-diff', /missing-code-diff/i],
+  ['external-state-needed', /requires external-state operation/i],
 ];
 // A needs-clarification event usually has no detail of its own: its reason is on the record (needsClarification.reason / openQuestions). An event with no text
 // anywhere is 'no-reason-given' (the request's 'needs-clarification events that carry no reason at all').
