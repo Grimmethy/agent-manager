@@ -563,6 +563,20 @@ def _summarize_hub(data, state):
 
     piece_verdicts = build_hub_card(data)
 
+    # Piece-based hub (FF-3): when pieceBranches is non-empty, report done using
+    # hub_all_pieces_merged from hub_pieces (a read-only predicate that checks each
+    # piece's branch is merged). This supersedes the phase-based done count for hubs
+    # that use pieceBranches, since the phase field alone does not capture whether the
+    # branch has actually been merged into base.
+    piece_branches = data.get("pieceBranches") or {}
+    if isinstance(piece_branches, dict) and piece_branches:
+        from hub_pieces import _piece_for_branch, hub_all_pieces_merged
+        # hub_all_pieces_merged expects a callable(piece_for_branch) that takes only a
+        # branch string; bind the current hub dict to the two-arg _piece_for_branch.
+        piece_for_branch = lambda branch: _piece_for_branch(data, branch)
+        if hub_all_pieces_merged(data, piece_for_branch):
+            done_n = len(subs)
+
     return {
         "id": data.get("id"),
         "title": data.get("title"),
