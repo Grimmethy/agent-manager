@@ -54,9 +54,12 @@ const NOT_LOADED_BY_DESIGN = new Set([
 test('every non-test file in static/js is loaded by index.html, and every loaded file exists', () => {
   const loaded = new Set(tags.filter((t) => t.file).map((t) => t.file));
   const onDisk = fs.readdirSync(JS_DIR).filter((f) => f.endsWith('.js') && !f.endsWith('.test.js') && !NOT_LOADED_BY_DESIGN.has(f));
-  for (const f of NOT_LOADED_BY_DESIGN) assert.ok(fs.existsSync(path.join(JS_DIR, f)), `${f} is listed in NOT_LOADED_BY_DESIGN but does not exist`);
-  for (const f of onDisk) assert.ok(loaded.has(f), `${f} is in static/js but no <script src> in index.html loads it`);
-  for (const f of loaded) assert.ok(onDisk.includes(f), `index.html loads ${f} but it does not exist in static/js`);
+  // Collect every problem before asserting, so one run names all of them (not just the first).
+  const problems = [];
+  for (const f of NOT_LOADED_BY_DESIGN) if (!fs.existsSync(path.join(JS_DIR, f))) problems.push(`${f} is listed in NOT_LOADED_BY_DESIGN but does not exist`);
+  for (const f of onDisk) if (!loaded.has(f)) problems.push(`${f} is in static/js but no <script src> in index.html loads it`);
+  for (const f of loaded) if (!fs.existsSync(path.join(JS_DIR, f))) problems.push(`index.html loads ${f} but it does not exist in static/js`);
+  assert.equal(problems.length, 0, problems.join('\n'));
 });
 
 test('every function the inline script uses at load time is defined by a script ABOVE the inline script', () => {
