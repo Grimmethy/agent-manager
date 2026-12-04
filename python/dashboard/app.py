@@ -3505,6 +3505,7 @@ from routes.shared_misc import shared_misc_bp  # noqa: E402
 from routes.cloud_meter import cloud_meter_bp  # noqa: E402
 from routes.cloud_dial import cloud_dial_bp  # noqa: E402
 from routes.price_refresh_run import price_refresh_run_bp  # noqa: E402
+from routes.price_refresh_card import price_refresh_card_bp  # noqa: E402
 from routes.feature_rank import feature_rank_bp  # noqa: E402
 from routes.critical_state import critical_state_bp  # noqa: E402
 from routes.token_efficiency import token_efficiency_bp  # noqa: E402
@@ -3552,6 +3553,7 @@ app.register_blueprint(new_task_bp)
 app.register_blueprint(cloud_meter_bp)
 app.register_blueprint(cloud_dial_bp)
 app.register_blueprint(price_refresh_run_bp)
+app.register_blueprint(price_refresh_card_bp)
 app.register_blueprint(feature_rank_bp)
 app.register_blueprint(critical_state_bp)
 app.register_blueprint(token_efficiency_bp)

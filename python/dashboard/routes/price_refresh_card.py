@@ -17,10 +17,15 @@ an open item rather than a broken URL.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 from pathlib import Path
 from typing import Any
+
+from flask import Blueprint, jsonify
+
+price_refresh_card_bp = Blueprint("price-refresh-card-bp", __name__)
 
 
 # Where writeRunResults() drops its JSON. Mirrors src/price-refresh/results.js
@@ -135,4 +140,81 @@ def build_refresh_card(last_run: dict[str, Any] | None, diff_route: str | None) 
         payload["link"] = diff_route
         payload["linkStatus"] = "available"
 
+    # Fortnightly maintenance reminder: if the last run was more than 14 days
+    # ago (or there is no last run at all), surface a text-only nudge. No
+    # start handler -- the operator clicks "Run now" deliberately.
+    last_run_at = None
+    if payload.get("lastRun") and payload["lastRun"].get("startedAt"):
+        last_run_at = payload["lastRun"]["startedAt"]
+    payload["reminder"] = _compute_reminder(last_run_at)
+
     return payload
+
+
+# 14 days in milliseconds -- mirrors src/maintenance/fortnight-reminder.js.
+_FORTNIGHT_MS = 14 * 24 * 60 * 60 * 1000
+
+
+def _compute_reminder(last_run_at: str | None) -> str:
+    """Return a reminder string, or empty string when none is needed."""
+    if not last_run_at:
+        return "Fortnightly maintenance is due -- last run unknown."
+    try:
+        last = int(float(last_run_at))
+    except (TypeError, ValueError):
+        return "Fortnightly maintenance is due -- last run timestamp unreadable."
+    now = int(float(datetime.now().timestamp() * 1000))
+    if now - last >= _FORTNIGHT_MS:
+        days = (now - last) // (24 * 60 * 60 * 1000)
+        return f"Fortnightly maintenance is due ({days} days since last run)."
+    return ""
+
+
+# The trade-calculator diff screen route: grepped from
+# /media/model-cache/github/trade-calculator for a "diff" screen. The current
+# repo has no such screen, so the default is None and the link is reported as
+# an open item.
+_DIFF_ROUTE: str | None = None
+
+
+def _find_last_run_started_at() -> str | None:
+    """Return the startedAt timestamp of the most recent run, or None."""
+    latest = _find_latest_run_file()
+    if latest is None:
+        return None
+    results = _read_run_results(latest)
+    if not results:
+        return None
+    # The most recent result's runId maps back to a run record; for simplicity
+    # we use the file's mtime as a proxy for "when the last run completed".
+    return str(int(latest.stat().st_mtime * 1000))
+
+
+@price_refresh_card_bp.route("/api/price-refresh/card", methods=["GET"])
+def api_price_refresh_card():
+    """Serve the refresh card payload for the Workers tab."""
+    # Find the latest run record. We look for a run record file (run-<id>.json)
+    # that contains a runId and startedAt, falling back to the latest results
+    # file if no explicit run record exists.
+    last_run = None
+    latest = _find_latest_run_file()
+    if latest is not None:
+        # Try to find a corresponding run record (run-<runId>.json) alongside
+        # the results file. The convention is: results file is
+        # <runId>-results.json and the run record is <runId>.json with a
+        # "startedAt" field.
+        run_record = latest.with_name(latest.stem.replace("-results", "")).with_suffix(".json")
+        if run_record.is_file():
+            try:
+                with run_record.open("r", encoding="utf-8") as fh:
+                    record = json.load(fh)
+                if isinstance(record, dict) and "startedAt" in record:
+                    last_run = {
+                        "runId": record.get("runId"),
+                        "resultsFile": str(latest),
+                        "startedAt": record["startedAt"],
+                    }
+            except (OSError, json.JSONDecodeError):
+                pass
+    payload = build_refresh_card(last_run, _DIFF_ROUTE)
+    return jsonify(payload)
