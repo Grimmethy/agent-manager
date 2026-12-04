@@ -365,3 +365,21 @@ test('unanswered heartbeat with restartAttemptedAt still triggers rollback at ef
   const result = judge({ pipelineDir: PIPE, heartbeatOk: false, reportedSha: undefined, now: R0 + 36 * MIN, fs });
   assert.equal(result.decision, 'rollback');
 });
+
+// --- the marker helpers the drain uses (carried): exported, and working with the real fs when none is passed ---
+
+test('readMarker and writeMarker are exported and round-trip on the real fs without an fs argument', () => {
+  const rb = require('./node-code-rollback.js');
+  assert.equal(typeof rb.readMarker, 'function');
+  assert.equal(typeof rb.writeMarker, 'function');
+  const dir = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'rb-marker-'));
+  try {
+    assert.equal(rb.readMarker(dir), null, 'no marker yet');
+    rb.writeMarker(dir, { previous: 'p', target: 't', restartDone: false });
+    assert.deepEqual(rb.readMarker(dir), { previous: 'p', target: 't', restartDone: false });
+    rb.writeMarker(dir, { ...rb.readMarker(dir), restartAttemptedAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(rb.readMarker(dir).restartAttemptedAt, '2026-01-01T00:00:00.000Z');
+  } finally {
+    nodeFs.rmSync(dir, { recursive: true, force: true });
+  }
+});
