@@ -12,12 +12,20 @@
 </head>
 <body>
 <h1>Failures, last {{ days }} days</h1>
-{% if error %}<p class="error">Could not read failures: {{ error }}</p>{% endif %}
+{% set rows = rows or [] %}
+{% set resolved = resolved or {} %}
+{% set status = status or ('error' if error else 'ok') %}
+{% if status == 'error' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
+{% if ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
+{% if status != 'error' %}
 <table>
   <tr>
     <th>Cause</th><th>Failures</th><th>Tasks</th><th>First failures</th><th>Resolved</th>
     <th>Carries (by hand / sonnet / opus)</th><th>Trend ({{ days }} days)</th><th>Task list</th><th>Resolved mark</th>
   </tr>
+  {% if status == 'refreshing' and not rows %}
+  <tr><td colspan="9">refreshing</td></tr>
+  {% else %}
   {% for r in rows %}
   <tr>
     <td>{{ r.cause }}</td>
@@ -45,6 +53,8 @@
   {% else %}
   <tr><td colspan="9">No failures in the last {{ days }} days.</td></tr>
   {% endfor %}
+  {% endif %}
 </table>
+{% endif %}
 </body>
 </html>
