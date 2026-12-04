@@ -68,8 +68,8 @@ function writeTask(pendingDir, id, extra = {}) {
 
 const { describe, beforeEach, afterEach } = require('node:test');
 
-// Self-review exclusion (queue/review/ items drafted by this instance are not offered back to it when laneCount >= 2).
-describe('self-review exclusion', () => {
+// Self-review is allowed (FF-7, owner 2026-12-04): any lane may claim any queue/review/ item, including one it drafted itself.
+describe('self-review allowed', () => {
   let savedReview;
   beforeEach(() => { savedReview = process.env.AGENT_MANAGER_LANE_DOES_REVIEW; process.env.AGENT_MANAGER_LANE_DOES_REVIEW = 'true'; });
   afterEach(() => {
@@ -92,14 +92,14 @@ describe('self-review exclusion', () => {
     return task;
   }
 
-  test('laneCount 2 excludes the drafter\'s own review item and reports it to onSkip', () => {
+  test('laneCount 2: a lane is offered a review item it drafted itself (no self-review exclusion)', () => {
     const { pendingDir, reviewDir } = setupReviewRoot();
     writeReviewTask(reviewDir, 'mine', { draftedBy: 'worker-A' });
     writeReviewTask(reviewDir, 'theirs', { draftedBy: 'worker-B' });
     const skips = [];
     const items = pickClaimableTasks(pendingDir, 'worker-A', { laneCount: 2, onSkip: (s) => skips.push(s) });
-    assert.deepEqual(items, ['theirs.json']);
-    assert.deepEqual(skips.map((s) => ({ name: s.name, reason: s.reason })), [{ name: 'mine.json', reason: 'self-review-excluded' }]);
+    assert.deepEqual([...items].sort(), ['mine.json', 'theirs.json']);
+    assert.deepEqual(skips, []);
   });
 
   test('laneCount 1 does not apply the filter: the drafter\'s own review item is returned', () => {
