@@ -27,6 +27,8 @@
 
 const { extractDeclaredTargets } = require('./adhoc-diff-sanity.js');
 const { checkFilePaths } = require('./fact-checker.js');
+const fs = require('fs');
+const path = require('path');
 
 // Plain-prose create-mode signal: extractDeclaredTargets has no structured mode:"create"
 // marker to read (unlike a Group-B JSON diff), so a declared target that doesn't exist
@@ -188,6 +190,15 @@ function pathTokenAt(text, i) {
   while (e < text.length && !PATH_TOKEN_BOUNDARY_RE.test(text[e])) e += 1;
   return text.slice(s, e);
 }
+// 2026-12-05: a non-runtime token counts as a repo hit only when its first path segment exists under repoRoot (src/x.js with a real src/ folder).
+// A token whose first segment is not in the repo ('.local/state/...' under a temp HOME) counts as neither. With no repoRoot, keep the old behaviour.
+function firstSegmentInRepo(token, repoRoot) {
+  const root = String(repoRoot || '').replace(/\/$/, '');
+  if (!root) return true;
+  const first = String(token).replace(/^\/+/, '').split('/')[0];
+  if (!first) return true;
+  return fs.existsSync(path.join(repoRoot, first));
+}
 function isRuntimePath(target, text, repoRoot = '') {
   const t = String(target || '');
   if (!t) return false;
@@ -201,7 +212,7 @@ function isRuntimePath(target, text, repoRoot = '') {
   for (const i of mentionIndexes(txt, t)) {
     const token = pathTokenAt(txt, i);
     if (RUNTIME_PATH_PREFIX_RE.test(token)) runtimeHits += 1;
-    else if (token.includes('/')) repoHits += 1;
+    else if (token.includes('/') && firstSegmentInRepo(token, repoRoot)) repoHits += 1;
   }
   return runtimeHits > 0 && repoHits === 0;
 }
