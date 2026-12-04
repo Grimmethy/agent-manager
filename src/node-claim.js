@@ -32,6 +32,7 @@ const { isHubBlocked } = require('./hub-stickiness.js');
 const { readRemoteUrl } = require('./remote-url.js');
 const { workerNode } = require('./node-affinity.js');
 const { rankPriorityResolved } = require('./rank-priority.js');
+const { dispatchClaimNext } = require('./dispatch-claim.js');
 
 // Node eligibility (filtered pipeline dirs only): work this node may take. By default plain manual work: not stacked hub pieces, not
 // non-manual sources, not tasks filed for another repo. Premium tasks (premiumPriority true) are refused when skipPremium is on (AGENT_MANAGER_NODE_SKIP_PREMIUM, default off). Two settings widen it (owner decision 2026-11-16, to
@@ -124,8 +125,15 @@ function mergeCandidateLists(lists) {
   return out;
 }
 
-function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [] } = {}) {
+function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], dispatchQueue = false } = {}) {
   if (!claimant) return null;
+  // Dispatch-queue mode (FF-4/4a 5a, laneType 'node'): claim the first eligible 'node' entry from the dispatch queue.
+  // Opt-in only. Takes no lease and does not run expireLeases, listLeases or the lease candidate scan.
+  if (dispatchQueue === true) {
+    const entry = dispatchClaimNext(claimant, 'node', { now });
+    if (!entry) return null;
+    return { task: entry, lease: null, repo: null, skipped, heldSkips: 0, dispatch: true };
+  }
   // Same owner id claimableOnNode uses: AGENT_MANAGER_NODE_ID, or 'wok' when unset.
   const ownerId = workerNode(env.AGENT_MANAGER_NODE_ID);
   // AGENT_MANAGER_NODE_STAMPED_ONLY (comma separated node ids, read from the registry's env): a claimant listed there is offered only the tasks stamped for it (pinnedWorker equals the
