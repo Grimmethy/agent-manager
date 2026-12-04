@@ -265,7 +265,7 @@ process_drafting_file() {
   elif grep -qE "the Forge family holds the GPU" <<< "$draft_result"; then
     # Forge GPU session (2026-10-14): local-client.js refused to START a model call because PromptForge holds the GPU (comfyui-lease)
     # -- src/gpu-guard.js ForgePauseError / FORGE_PAUSE_MESSAGE. This is NOT a failure of the task and NOT an outage: it is a deliberate,
-    # open-ended pause (a Forge session lasts 20 min idle to 4 h), the same class as the 'manually paused' case below. So: no
+    # open-ended pause (a Forge session lasts 20 min idle to 4 h), not a failure of any kind. So: no
     # draftFailureCount increment, no infra-requeue round, no block. The item stays in drafting/ and resumes through the normal
     # leftover-drafting pass once the lease clears; this tick stops claiming (TICK_HAD_INFRA_FAILURE) and the next ticks yield at the
     # top while the lease holds. Without this branch the failure counting below could permanently block a good task.
