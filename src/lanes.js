@@ -349,14 +349,15 @@ function laneAllowsSource(lane, sourceName) {
 // A reviewer (reviewer:true or role==='reviewer') always returns true. Otherwise the lane's
 // projects (if set) must contain `project` exactly, and raisedFromPrefix (if set) must have an
 // entry that `raisedFrom` starts with; both project and raisedFrom must be present. taskClasses
-// still applies (fail closed).
-function laneAllowsTask(lane, { source, project, raisedFrom }) {
+// still applies (fail closed). `project` comes from the visited pipeline directory, not the
+// task record.
+function laneAllowsTask(lane, task, project) {
   if (lane && (lane.reviewer === true || lane.role === 'reviewer')) return true;
   if (lane && lane.provider === 'cloud') return true;
-  if (!laneAllowsSource(lane, source)) return false;
-  if (!project || !raisedFrom) return false;
+  if (!laneAllowsSource(lane, task && task.source)) return false;
+  if (!project) return false;
   if (lane.projects && !lane.projects.includes(project)) return false;
-  if (lane.raisedFromPrefix && !lane.raisedFromPrefix.some((p) => raisedFrom.startsWith(p))) return false;
+  if (lane.raisedFromPrefix && !lane.raisedFromPrefix.some((p) => (task && task.raisedFrom) && task.raisedFrom.startsWith(p))) return false;
   return true;
 }
 

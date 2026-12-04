@@ -1214,10 +1214,10 @@ test('a missing or empty pending directory gives an empty list', () => {
 // A small pending directory with one premium task, no pins and no hub, so the result does not depend on the machine's lane configuration.
 function buildPremiumFixture() {
   const pendingDir = setupPending();
-  writeTask(pendingDir, 'n-trouble', { source: 'trouble_log' });
-  writeTask(pendingDir, 'p-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
-  writeTask(pendingDir, 'n-human', { source: 'adhoc', humanQueued: true });
-  writeTask(pendingDir, 'not-premium-string', { source: 'adhoc', humanQueued: true, premiumPriority: 'true' });
+  writeTask(pendingDir, 'n-trouble', { source: 'trouble_log', project: path.basename(path.dirname(path.dirname(pendingDir))) });
+  writeTask(pendingDir, 'p-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true, project: path.basename(path.dirname(path.dirname(pendingDir))) });
+  writeTask(pendingDir, 'n-human', { source: 'adhoc', humanQueued: true, project: path.basename(path.dirname(path.dirname(pendingDir))) });
+  writeTask(pendingDir, 'not-premium-string', { source: 'adhoc', humanQueued: true, premiumPriority: 'true', project: path.basename(path.dirname(path.dirname(pendingDir))) });
   fs.writeFileSync(path.join(pendingDir, 'corrupt.json'), '{ not json');
   return pendingDir;
 }

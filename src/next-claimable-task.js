@@ -252,11 +252,12 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // scopeSkipCount and fires onSkip once per skipped task.
     const scopeLanes = opts.scopeLanes;
     const scopeRaisedFromPrefix = opts.raisedFromPrefix;
+    const scopeProject = opts.project;
     if (scopeLanes && scopeLanes.length > 0 && (task && typeof task === 'object')) {
       const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
       if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
-        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) {
-          if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: scopeSkipReason({ scopeLane: thisScopeLane, task, raisedFromPrefix: scopeRaisedFromPrefix }) });
+        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix, project: scopeProject })) {
+          if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: scopeSkipReason({ scopeLane: thisScopeLane, task, raisedFromPrefix: scopeRaisedFromPrefix, project: scopeProject }) });
           scopeSkipCount += 1;
           continue;
         }
@@ -459,7 +460,7 @@ function listAssignableTasks(queueDir, instanceId, opts = {}) {
     if (scopeLanes && scopeLanes.length > 0) {
       const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
       if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
-        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) continue;
+        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix, project: opts.project })) continue;
       }
     }
     // 2026-09-07, Grimmethy after finding the SAME task in worker-reasoning's list but
@@ -503,7 +504,7 @@ function listAssignableTasks(queueDir, instanceId, opts = {}) {
       if (scopeLanes && scopeLanes.length > 0) {
         const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
         if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
-          if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) continue;
+          if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix, project: opts.project })) continue;
         }
       }
       out.push({
@@ -541,7 +542,7 @@ function listAssignableTasks(queueDir, instanceId, opts = {}) {
     if (scopeLanes && scopeLanes.length > 0) {
       const thisScopeLane = scopeLanes.find((l) => l && l.id === instanceId) || scopeLanes[0];
       if (thisScopeLane && (thisScopeLane.projects || thisScopeLane.raisedFromPrefix || scopeRaisedFromPrefix)) {
-        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix })) continue;
+        if (!taskMatchesScope({ scopeLane: thisScopeLane, task, instanceId, raisedFromPrefix: scopeRaisedFromPrefix, project: opts.project })) continue;
       }
     }
     if (isHubTierTask(pipelineDir, task, hubKeyCache)) hubTierIds.add(task.id || name.replace(/\.json$/, ''));
