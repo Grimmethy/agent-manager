@@ -12,6 +12,8 @@ const workerSwitch = require('./worker-switch.js');
 const notifyModule = require('./notify.js');
 const childProcess = require('child_process');
 const { PENDING_FILE, AUDIT_FILE } = require('./node-code-restart.js');
+const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+const { isPidAlive } = require('./pid-check.js');
 
 const defaultNotify = notifyModule.notify || notifyModule;
 
@@ -55,6 +57,8 @@ function writeRecord(file, record) {
 
 // Default lane reader: the status of every heartbeat JSON under instances/. Files without a status field are not heartbeats
 // and are skipped. An unreadable heartbeat reports null, which counts as not idle (conservative).
+// A heartbeat whose process is gone reports 'disabled': its pid is dead AND its daemonPid (the lane wrapper, when it has one) is absent or dead.
+// A live lane is never touched by this rule, however old its heartbeat is. Without it a lane that died while 'working' blocks every update forever.
 function readLaneStatuses(pipelineDir) {
   const dir = path.join(pipelineDir, 'instances');
   let names;
@@ -73,7 +77,9 @@ function readLaneStatuses(pipelineDir) {
       statuses.push(null);
       continue;
     }
-    if (heartbeat && typeof heartbeat === 'object' && typeof heartbeat.status === 'string') statuses.push(heartbeat.status);
+    if (!heartbeat || typeof heartbeat !== 'object' || typeof heartbeat.status !== 'string') continue;
+    const processGone = heartbeat.pid != null && !isPidAlive(heartbeat.pid) && (heartbeat.daemonPid == null || !isPidAlive(heartbeat.daemonPid));
+    statuses.push(processGone ? 'disabled' : heartbeat.status);
   }
   return statuses;
 }
@@ -186,20 +192,27 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   }
   if (record.pipeline === true) {
     const root = env.AGENT_MANAGER_REPO_ROOT;
-    if (root) steps.push({ name: 'launch.sh', cmd: path.join(root, 'scripts', 'launch.sh'), args: [], cwd: root });
+    // A node with no pipeline (checkNoPipeline) has no launch.sh to run: that one step is skipped and audited, the unit restarts above still run.
+    if (checkNoPipeline({ env })) steps.push({ name: 'launch.sh', cmd: null, args: [], skipped: 'no pipeline on this node' });
+    else if (root) steps.push({ name: 'launch.sh', cmd: path.join(root, 'scripts', 'launch.sh'), args: [], cwd: root });
     else steps.push({ name: 'launch.sh', cmd: null, args: [], error: 'AGENT_MANAGER_REPO_ROOT is not set' });
   }
 
   if (mode === 'dry-run') {
     for (const step of steps) {
-      auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, result: 'dry-run', command: step.cmd ? [step.cmd, ...step.args].join(' ') : null, error: step.error || null });
+      auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, result: step.skipped ? 'skipped' : 'dry-run', ...(step.skipped ? { reason: step.skipped } : {}), command: step.cmd ? [step.cmd, ...step.args].join(' ') : null, error: step.error || null });
     }
     return 'dry-run';
   }
 
   writeRecord(file, { ...record, restartAttempted: true, restartAt: at });
   let failed = 0;
+  const failedNames = [];
   for (const step of steps) {
+    if (step.skipped) {
+      auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, ok: true, result: 'skipped', reason: step.skipped, error: null });
+      continue;
+    }
     let ok = true;
     let error = step.error || null;
     if (!step.error) {
@@ -212,7 +225,10 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
     } else {
       ok = false;
     }
-    if (!ok) failed += 1;
+    if (!ok) {
+      failed += 1;
+      failedNames.push(step.name);
+    }
     auditLine(pipelineDir, { at, newSha: record.newSha, step: step.name, ok, error });
   }
 
@@ -224,7 +240,7 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
       level: 'urgent',
       key: `code-restart-failed:${sha8}`,
       title: 'Node code restart failed',
-      text: `${failed} of ${steps.length} restart step(s) for ${sha8} failed; see instances/code-restart.log. The code-sync pause was cleared so the node is not left paused.`,
+      text: `${failed} of ${steps.length} restart step(s) for ${sha8} failed (${failedNames.join(', ')}); see instances/code-restart.log. The code-sync pause was cleared so the node is not left paused.`,
     }, { env, now: () => nowMs });
     if (result && typeof result.then === 'function') result.then(null, () => {});
     return 'failed';
