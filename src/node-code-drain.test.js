@@ -310,3 +310,139 @@ test('finishDrain with AGENT_MANAGER_REPO_ROOT unset audits launch.sh as a failu
     assert.strictEqual(f.calls.notify.length, 1);
   });
 });
+
+// --- node code sync: no-pipeline node, dead-lane heartbeat, named failed step (HUB1183, carried) ---
+const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+const { isPidAlive } = require('./pid-check.js');
+
+test('checkNoPipeline needs a node id AND the explicit off switch', () => {
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), true);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'grimm' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: '', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: '0', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'on' } }), false);
+});
+
+test('isPidAlive: this process is alive, an impossible pid and junk are not', () => {
+  assert.strictEqual(isPidAlive(process.pid), true);
+  assert.strictEqual(isPidAlive(2 ** 22 + 12345), false);
+  for (const junk of [null, undefined, 0, -5, 1.5, 'abc', NaN]) assert.strictEqual(isPidAlive(junk), false);
+});
+
+test('finishDrain on a node with no pipeline still restarts the units, skips only launch.sh and audits it as skipped', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const env = onEnv({ AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' });
+    delete env.AGENT_MANAGER_REPO_ROOT;
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, [['systemctl', '--user', 'restart', 'am-node-pull.service']]);
+    assert.strictEqual(f.calls.notify.length, 0);
+    assert.strictEqual(f.calls.clearPause, 1);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'instances', PENDING_FILE)), false);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(audit.length, 2);
+    assert.strictEqual(audit[1].step, 'launch.sh');
+    assert.strictEqual(audit[1].result, 'skipped');
+    assert.strictEqual(audit[1].reason, 'no pipeline on this node');
+  });
+});
+
+test('finishDrain without the off switch still fails launch.sh when the repo root is unset, even on a node', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false });
+    const f = finishFakes();
+    const env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_NODE_ID: 'grimm' };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'failed');
+    assert.strictEqual(f.calls.notify.length, 1);
+  });
+});
+
+test('finishDrain on a no-pipeline node still reports a failed unit restart', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' }, failUnit: 'bad.service' });
+    const env = onEnv({ AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off', AGENT_MANAGER_CODE_RESTART_UNITS: 'bad.service' });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'failed');
+    assert.strictEqual(f.calls.notify.length, 1);
+  });
+});
+
+test('finishDrain dry-run on a no-pipeline node audits launch.sh as skipped and runs nothing', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes();
+    const env = onEnv({ AGENT_MANAGER_CODE_PULL: 'dry-run', AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'dry-run');
+    assert.strictEqual(f.calls.run.length, 0);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(audit.find((l) => l.step === 'launch.sh').result, 'skipped');
+  });
+});
+
+test('the failed-restart notice names the step that failed', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' }, failUnit: 'bad.service' });
+    const env = onEnv({ AGENT_MANAGER_CODE_RESTART_UNITS: 'bad.service, good.service' });
+    finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    assert.match(f.calls.notify[0].text, /restart bad\.service/);
+    assert.doesNotMatch(f.calls.notify[0].text, /restart good\.service/);
+  });
+});
+
+function writeBeat(dir, name, beat) {
+  fs.mkdirSync(path.join(dir, 'instances'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'instances', name), JSON.stringify(beat));
+}
+
+test('readLaneStatuses reports a lane whose process is gone as disabled, however it was left', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-gone.json', { status: 'working', pid: 2 ** 22 + 777, daemonPid: 2 ** 22 + 778, lastHeartbeat: '2026-12-03T01:01:26.334Z' });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['disabled']);
+  });
+});
+
+test('readLaneStatuses never touches a live lane, even with a very old heartbeat', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-live.json', { status: 'working', pid: process.pid, lastHeartbeat: '2020-01-01T00:00:00.000Z' });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+  });
+});
+
+test('readLaneStatuses keeps a lane busy while its wrapper (daemonPid) is alive even if its pid is gone', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-wrapped.json', { status: 'working', pid: 2 ** 22 + 779, daemonPid: process.pid });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+  });
+});
+
+test('readLaneStatuses leaves a heartbeat with no pid exactly as it reports', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-nopid.json', { status: 'working' });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+  });
+});
+
+test('a drain blocked only by a dead lane heartbeat becomes ready', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-gone.json', { status: 'working', pid: 2 ** 22 + 777 });
+    writeBeat(dir, 'worker-idle.json', { status: 'idle', pid: process.pid });
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify }), 'ready');
+  });
+});
+
+test('isPidAlive counts a process we may not signal (EPERM) as alive and any other error as gone', () => {
+  const real = process.kill;
+  try {
+    process.kill = () => { const e = new Error('not permitted'); e.code = 'EPERM'; throw e; };
+    assert.strictEqual(isPidAlive(4242), true);
+    process.kill = () => { const e = new Error('no such process'); e.code = 'ESRCH'; throw e; };
+    assert.strictEqual(isPidAlive(4242), false);
+  } finally {
+    process.kill = real;
+  }
+});
