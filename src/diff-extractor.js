@@ -95,7 +95,11 @@ function diffMarkerIndex(text) {
 function findUnifiedDiff(task) {
   // 1) task.rawDiff -- the canonical captured-worktree diff (adhoc tiers AND Group-B
   //    worktree capture both land here; see this file's header).
-  if (typeof task.rawDiff === 'string' && task.rawDiff.trim()) return task.rawDiff.trim();
+  // 2026-12-04, same root cause as normalizeDiffOutput (grillbot adhoc-brain-dump-storyforge):
+  // `.trim()` strips trailing spaces/tabs of the last line, which breaks a diff whose
+  // final line is whitespace-only (a blank context line). Use a newline-only trim here
+  // so the raw diff's trailing edge is preserved.
+  if (typeof task.rawDiff === 'string' && task.rawDiff.trim()) return /^GIT binary patch$/m.test(task.rawDiff) ? task.rawDiff.replace(/^\s+/, '') : task.rawDiff.replace(/^\s+/, '').replace(/[\r\n]+$/, '') + '\n';
 
   const impl = task.implementResponse;
   if (impl && typeof impl === 'object') {
@@ -210,4 +214,4 @@ function extractTaskDiff(task) {
   return { unifiedDiff, touchedFiles };
 }
 
-module.exports = { extractTaskDiff, DOCS_ONLY_SOURCES };
+module.exports = { extractTaskDiff, findUnifiedDiff, DOCS_ONLY_SOURCES };
