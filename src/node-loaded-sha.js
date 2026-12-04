@@ -57,6 +57,7 @@ function writeLoadedSha(unitName, deps) {
   const file = path.join(dir, `loaded-sha-${unitName}.json`);
   const payload = { sha, timestamp: new Date().toISOString() };
   try {
+    fs.mkdirSync(dir, { recursive: true }); // a fresh node has no instances dir at its first unit start
     writeJsonAtomicSync(file, payload);
   } catch (e) {
     return null;
@@ -107,4 +108,29 @@ function readLoadedSha(deps) {
   return agreed;
 }
 
-module.exports = { writeLoadedSha, readLoadedSha };
+// Command line, run at every unit start (the lane loop of scripts/launch.sh, the ExecStartPre of the am-node-pull unit):
+//   node src/node-loaded-sha.js write <unitName>
+// It records the HEAD of THIS checkout (the one the script lives in, never the caller's working directory) in the pipeline's shared
+// instances dir: AGENT_MANAGER_INSTANCES_DIR when set, else <AGENT_MANAGER_PIPELINE_DIR>/instances, the same place readLoadedSha looks.
+// With neither variable set it writes nothing (the file would land where nothing reads it). A unit name must be plain characters
+// (letters, digits, dot, dash, underscore). It never throws and the process always exits 0: a unit start must not fail because of this.
+// deps overrides the checkout, git runner or directories (tests).
+function runCli(argv, env = process.env, deps = {}) {
+  const [command, unitName] = argv || [];
+  if (command !== 'write' || typeof unitName !== 'string' || !/^[A-Za-z0-9._-]+$/.test(unitName)) return null;
+  const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  const instancesDir = String(env.AGENT_MANAGER_INSTANCES_DIR || '').trim();
+  if (!pipelineDir && !instancesDir) return null;
+  try {
+    return writeLoadedSha(unitName, { codeDir: path.join(__dirname, '..'), ...(pipelineDir ? { pipelineDir } : {}), ...deps });
+  } catch (e) {
+    return null;
+  }
+}
+
+module.exports = { writeLoadedSha, readLoadedSha, runCli };
+
+if (require.main === module) {
+  runCli(process.argv.slice(2));
+  process.exit(0);
+}
