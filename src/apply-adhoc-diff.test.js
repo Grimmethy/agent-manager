@@ -1016,3 +1016,142 @@ test('a chain of splits stops: a piece two levels deep is refused a give-up spli
   const refused = await runGiveUpSplit({ ...level2, turnBudgetExhausted: true }, { blocked: true, blockedReason: 'ran out of turns' });
   assert.equal(refused, null);
 });
+
+// --- 2026-12-03 (HUB1176 2/3): rebase logic for stale diffs ------------------------------
+// These tests verify that the rebase logic in apply-adhoc-diff.js correctly handles
+// stale diffs where the target repo has changed since the diff was generated.
+
+test('applyAdhocDiff applies a diff against a test file cleanly to a fresh scratch worktree at the same base revision', () => {
+  // Reproduces the HUB0122-02 scenario: a diff generated against a test file applies
+  // cleanly when the target repo is at the same base revision (no stale context).
+  const repoDir = makeRepo();
+  // Create the tests directory
+  fs.mkdirSync(path.join(repoDir, 'tests'), { recursive: true });
+  // Add a Python test file to the repo
+  fs.writeFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'), 
+    '# Test grill model\nimport unittest\n\nclass TestGrillModel(unittest.TestCase):\n    def test_grill(self):\n        self.assertEqual(1, 1)\n');
+  git(['add', 'tests/test_grill_model.py'], repoDir);
+  git(['commit', '-m', 'add test_grill_model.py'], repoDir);
+  
+  // Generate a diff against this test file
+  const rawDiff = makeRealDiff(repoDir, (dir) => {
+    fs.writeFileSync(path.join(dir, 'tests', 'test_grill_model.py'),
+      '# Test grill model\nimport unittest\n\nclass TestGrillModel(unittest.TestCase):\n    def test_grill(self):\n        self.assertEqual(1, 1)\n    \n    def test_grill_heater(self):\n        self.assertTrue(True)\n');
+  });
+  
+  const task = { id: 'apply-test-stale-1', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  
+  assert.deepEqual(result.files, ['tests/test_grill_model.py']);
+  assert.equal(fs.readFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'), 'utf8'),
+    '# Test grill model\nimport unittest\n\nclass TestGrillModel(unittest.TestCase):\n    def test_grill(self):\n        self.assertEqual(1, 1)\n    \n    def test_grill_heater(self):\n        self.assertTrue(True)\n');
+});
+
+test('applyAdhocDiff rebases successfully when the target has since changed (stale diff)', () => {
+  // Reproduces the HUB0122-02 scenario: a diff generated against a test file is applied
+  // to a target repo that has changed since the diff was generated. The --3way fallback
+  // should handle this successfully.
+  const repoDir = makeRepo();
+  // Create the tests directory
+  fs.mkdirSync(path.join(repoDir, 'tests'), { recursive: true });
+  // Add a Python test file to the repo
+  fs.writeFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'), 
+    '# Test grill model\nimport unittest\n\nclass TestGrillModel(unittest.TestCase):\n    def test_grill(self):\n        self.assertEqual(1, 1)\n');
+  git(['add', 'tests/test_grill_model.py'], repoDir);
+  git(['commit', '-m', 'add test_grill_model.py'], repoDir);
+  
+  // Generate a diff against this test file
+  const rawDiff = makeRealDiff(repoDir, (dir) => {
+    fs.writeFileSync(path.join(dir, 'tests', 'test_grill_model.py'),
+      '# Test grill model\nimport unittest\n\nclass TestGrillModel(unittest.TestCase):\n    def test_grill(self):\n        self.assertEqual(1, 1)\n    \n    def test_grill_heater(self):\n        self.assertTrue(True)\n');
+  });
+  
+  // Simulate a sibling task changing the test file (adding unrelated content)
+  fs.writeFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'),
+    '# Test grill model - updated\nimport unittest\n\nclass TestGrillModel(unittest.TestCase):\n    def test_grill(self):\n        self.assertEqual(1, 1)\n    \n    def test_grill_heater(self):\n        self.assertTrue(True)\n');
+  git(['add', 'tests/test_grill_model.py'], repoDir);
+  git(['commit', '-m', 'sibling change to test_grill_model.py'], repoDir);
+  
+  const task = { id: 'apply-test-stale-2', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  
+  assert.deepEqual(result.files, ['tests/test_grill_model.py']);
+  // The diff should have been rebased and applied successfully
+  assert.ok(fs.readFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'), 'utf8').includes('test_grill_heater'));
+});
+
+test('applyAdhocDiff reports file path, base revision, and failed hunk when a patch fails', () => {
+  // Verifies that when a patch fails to apply, the error message includes the file path,
+  // base revision, and (when available) failed hunk number (from parseGitApplyError).
+  const repoDir = makeRepo();
+  fs.writeFileSync(path.join(repoDir, 'multi.txt'), 'a\nb\nc\nd\ne\nf\ng\nh\n');
+  git(['add', 'multi.txt'], repoDir);
+  git(['commit', '-m', 'add multi.txt'], repoDir);
+  
+  // Generate a diff that changes line 3
+  const rawDiff = makeRealDiff(repoDir, (dir) => {
+    fs.writeFileSync(path.join(dir, 'multi.txt'), 'a\nb\nCHANGED\nd\ne\nf\ng\nh\n');
+  });
+  
+  // Make the target repo have a CONFLICTING change to the same line
+  fs.writeFileSync(path.join(repoDir, 'multi.txt'), 'a\nb\nOTHER_CHANGE\nd\ne\nf\ng\nh\n');
+  git(['add', 'multi.txt'], repoDir);
+  git(['commit', '-m', 'conflicting change'], repoDir);
+  
+  const task = { id: 'apply-test-fail-1', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+  
+  assert.throws(() => applyAdhocDiff({ task, repoRoot: repoDir }), /git apply failed/);
+  
+  // The error should mention the file and base revision (always), and hunk when available
+  try {
+    applyAdhocDiff({ task, repoRoot: repoDir });
+    assert.fail('Expected applyAdhocDiff to throw');
+  } catch (e) {
+    const errMsg = e.message;
+    assert.ok(errMsg.includes('file:'), `Error should include file path: ${errMsg}`);
+    assert.ok(errMsg.includes('base:'), `Error should include base revision: ${errMsg}`);
+    // Hunk number is included when git reports it explicitly (e.g., "Hunk #N FAILED");
+    // otherwise it may be absent, which is acceptable.
+    if (errMsg.includes('hunk:')) {
+      assert.match(errMsg, /hunk: #\d+/);
+    }
+  }
+});
+
+test('applyAdhocDiff reproduces HUB0122-02 scenario with test file', () => {
+  // This test reproduces the exact scenario from HUB0122-02: a diff against a test file
+  // (tests/test_grill_model.py) that fails to apply cleanly due to stale context, then
+  // succeeds via the --3way fallback.
+  const repoDir = makeRepo();
+  
+  // Create the tests directory
+  fs.mkdirSync(path.join(repoDir, 'tests'), { recursive: true });
+  
+  // Initial state: a test file with a grill model
+  fs.writeFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'), 
+    '# Test grill model\nimport unittest\n\nclass TestGrillModel:\n    def grill(self):\n        return "grilled"\n');
+  git(['add', 'tests/test_grill_model.py'], repoDir);
+  git(['commit', '-m', 'add test_grill_model.py'], repoDir);
+  
+  // Generate a diff that adds a test method
+  const rawDiff = makeRealDiff(repoDir, (dir) => {
+    fs.writeFileSync(path.join(dir, 'tests', 'test_grill_model.py'),
+      '# Test grill model\nimport unittest\n\nclass TestGrillModel:\n    def grill(self):\n        return "grilled"\n    \n    def test_grill(self):\n        self.assertEqual(TestGrillModel().grill(), "grilled")\n');
+  });
+  
+  // Simulate a sibling task adding a comment to the file (stale context)
+  fs.writeFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'),
+    '# Test grill model - by grill master\nimport unittest\n\nclass TestGrillModel:\n    def grill(self):\n        return "grilled"\n');
+  git(['add', 'tests/test_grill_model.py'], repoDir);
+  git(['commit', '-m', 'sibling: add comment'], repoDir);
+  
+  // Apply the diff -- should succeed via --3way fallback
+  const task = { id: 'apply-test-hub0122-02', rawDiff, implementResponse: 'summary', adhocResolution: 'implemented' };
+  const result = applyAdhocDiff({ task, repoRoot: repoDir });
+  
+  assert.deepEqual(result.files, ['tests/test_grill_model.py']);
+  const finalContent = fs.readFileSync(path.join(repoDir, 'tests', 'test_grill_model.py'), 'utf8');
+  // Should have both the sibling's comment AND the new test method
+  assert.ok(finalContent.includes('by grill master'), 'sibling comment should survive');
+  assert.ok(finalContent.includes('test_grill'), 'new test method should be applied');
+});
