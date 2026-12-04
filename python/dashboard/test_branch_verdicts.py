@@ -177,6 +177,17 @@ class InertAdditions(unittest.TestCase):
         self.branch_with("agent/used", {"lib.py": "def used_one():\n    return 1\n", "caller.py": "from lib import used_one\n\nprint(used_one())\n"})
         self.assertIsNone(self.inert("agent/used"))
 
+    def test_a_decorated_route_handler_is_not_flagged(self):
+        # 2026-12-04: a Flask route handler is registered by its decorator and never called by name.
+        self.branch_with("agent/route", {"routes.py": "from flask import Blueprint\nbp = Blueprint('x', __name__)\n\n\n@bp.route('/x.json')\ndef x_json():\n    return {}\n"})
+        self.assertIsNone(self.inert("agent/route"))
+
+    def test_an_undecorated_uncalled_function_next_to_a_route_is_still_inert(self):
+        self.branch_with("agent/route2", {"routes2.py": "def lonely():\n    return 1\n"})
+        result = self.inert("agent/route2")
+        self.assertIsNotNone(result)
+        self.assertIn("lonely", " ".join(result[1]))
+
     def test_helper_referenced_only_from_a_test_file_is_still_inert(self):
         self.branch_with("agent/testonly", {"lib.py": "def only_tested():\n    return 1\n", "test_lib.py": "from lib import only_tested\n\n\ndef test_it():\n    only_tested()\n"})
         result = self.inert("agent/testonly")
