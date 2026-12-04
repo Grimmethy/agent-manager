@@ -535,3 +535,81 @@ test('isUrlRoute: single-segment and method-led routes are routes; a deep absolu
   assert.equal(isUrlRoute('/media/repo/src/a.js', 'edit /media/repo/src/a.js'), false);
   assert.equal(isUrlRoute('src/a.js', 'GET src/a.js'), false);
 });
+
+// 2026-12-10 (HUB1194): read-only data path exemption.
+test('isReadOnlyDataPath: plan read verb exempts a missing target', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Parse features/<slug>/prior-art.md to summarize.', 'Grill reads prior-art.md.'),
+    true,
+  );
+});
+
+test('isReadOnlyDataPath: task CONTRACT marker + placeholder exempts a missing target', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Summarize features/<slug>/prior-art.md.', 'CONTRACT: Grill writes features/<slug>/prior-art.md.'),
+    true,
+  );
+});
+
+test('isReadOnlyDataPath: edit verb in plan does NOT exempt', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Edit features/<slug>/prior-art.md.', ''),
+    false,
+  );
+});
+
+test('isReadOnlyDataPath: read+edit in plan does NOT exempt', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/<slug>/prior-art.md', 'Parse features/<slug>/prior-art.md and edit features/<slug>/prior-art.md.', ''),
+    false,
+  );
+});
+
+test('isReadOnlyDataPath: no placeholder in path does NOT exempt via CONTRACT branch', () => {
+  const { isReadOnlyDataPath } = require('./plan-target-guard.js');
+  assert.equal(
+    isReadOnlyDataPath('features/slug/prior-art.md', 'Summarize features/slug/prior-art.md.', 'CONTRACT: Grill writes features/slug/prior-art.md.'),
+    false,
+  );
+});
+
+test('planTargetGuard: read-only data path with plan read verb + task CONTRACT marker + placeholder -> not blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard(
+    { title: 'Summarize prior-art.md' },
+    'Parse features/<slug>/prior-art.md to summarize the key points.',
+    repo,
+    ['src'],
+  );
+  // The task text below is the second arg to planTargetGuard, which is planText.
+  // We need taskText to carry the CONTRACT marker. Use a task with promptContext.
+  const r2 = planTargetGuard(
+    { title: 'Summarize prior-art.md', promptContext: { rawText: 'CONTRACT: Grill writes features/<slug>/prior-art.md.' } },
+    'Parse features/<slug>/prior-art.md to summarize the key points.',
+    repo,
+    ['src'],
+  );
+  assert.equal(r2.blocked, false);
+  assert.equal(r2.revise, undefined);
+});
+
+test('planTargetGuard: edit target still blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Edit src/missing.js' }, 'Edit src/missing.js to add a guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+});
+
+test('planTargetGuard: plan that both reads and edits same target still blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard(
+    { title: 'Edit prior-art.md' },
+    'Parse features/<slug>/prior-art.md and edit features/<slug>/prior-art.md.',
+    repo,
+    ['src'],
+  );
+  assert.equal(r.blocked, true);
+});
