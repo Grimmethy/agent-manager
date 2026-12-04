@@ -36,6 +36,11 @@ function deadlineMinutes(env) {
   return Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_MINUTES;
 }
 
+function drainMaxMinutes(env) {
+  const minutes = Number(env && env.AGENT_MANAGER_CODE_DRAIN_MAX_MIN);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : 30;
+}
+
 function readMarker(pipelineDir, fs) {
   try {
     const marker = JSON.parse(fs.readFileSync(markerPath(pipelineDir), 'utf8'));
@@ -64,6 +69,7 @@ function recordApply({ pipelineDir, previous, target, env = process.env, now = D
     target,
     deadline: new Date(now + deadlineMinutes(env) * 60000).toISOString(),
     restartDone: false,
+    restartAttemptedAt: null,
     state: 'applying',
   };
   writeMarker(pipelineDir, marker, fs);
@@ -83,14 +89,25 @@ function markRestartDone({ pipelineDir, fs = nodeFs } = {}) {
 }
 
 // Decides what the marker says now. Returns {decision: 'none' | 'good' | 'rollback' | 'waiting', previous, target, deadline} (the shas and deadline when there is a marker).
-function judge({ pipelineDir, heartbeatOk, reportedSha, now = Date.now(), fs = nodeFs } = {}) {
+// When restartAttemptedAt is set, the effective deadline is restartAttemptedAt + rollbackMinutes; the node gets up to drainMaxMinutes from
+// restartAttemptedAt before a rollback is forced (so a failed drain or a drain past its limit still rolls back). When restartAttemptedAt is
+// null the original apply-time deadline is used.
+function judge({ pipelineDir, heartbeatOk, reportedSha, now = Date.now(), fs = nodeFs, env = process.env } = {}) {
   const marker = readMarker(pipelineDir, fs);
   if (!marker) return { decision: 'none' };
-  const { previous, target, deadline } = marker;
+  const { previous, target, deadline, restartAttemptedAt } = marker;
   const info = { previous, target, deadline };
   if (marker.restartDone === true && heartbeatOk === true && reportedSha === target) {
     try { fs.unlinkSync(markerPath(pipelineDir)); } catch (e) { /* a leftover marker is judged good again next time */ }
     return { decision: 'good', ...info };
+  }
+  if (restartAttemptedAt) {
+    const restartAt = Date.parse(restartAttemptedAt);
+    if (Number.isFinite(restartAt)) {
+      const drainDeadline = restartAt + drainMaxMinutes(env) * 60000;
+      if (now < drainDeadline) return { decision: 'waiting', ...info };
+      return { decision: 'rollback', ...info };
+    }
   }
   const due = Date.parse(deadline);
   if (!Number.isFinite(due) || now > due) return { decision: 'rollback', ...info };
