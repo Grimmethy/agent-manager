@@ -48,7 +48,9 @@ function readPending(fs, file) {
 
 // Plans the restart for the applied update oldSha..newSha. Returns the pending record that was written, or null (mode off or dry-run, no action needed,
 // a git failure, a bad sha). A record that already exists keeps its since, alerted and oldSha, takes the new newSha, and gains any new action (never loses one; the rule makes src a units AND pipeline change, so a written record always has pipeline true).
-function planRestart({ repoDir, oldSha, newSha, pipelineDir, mode = 'on', run = defaultRun, fs = nodeFs, now = Date.now } = {}) {
+// freshWait: true starts a new drain wait whatever the existing record holds (the rollback uses it: the restart that undoes an update is a new wait, not the
+// tail of the one the undone update was judged stuck in).
+function planRestart({ repoDir, oldSha, newSha, pipelineDir, mode = 'on', run = defaultRun, fs = nodeFs, now = Date.now, freshWait = false } = {}) {
   if (mode === 'off') return null;
   const dir = path.join(pipelineDir || '.', 'instances');
   const at = isoNow(now);
@@ -74,7 +76,7 @@ function planRestart({ repoDir, oldSha, newSha, pipelineDir, mode = 'on', run = 
   const file = path.join(dir, PENDING_FILE);
   const existing = readPending(fs, file);
   const previous = existing && existing.matched && typeof existing.matched === 'object' ? existing.matched : {};
-  const attempted = Boolean(existing && existing.restartAttempted === true);
+  const attempted = freshWait === true || Boolean(existing && existing.restartAttempted === true);
   const record = {
     oldSha: existing && SHA_PATTERN.test(String(existing.oldSha)) ? existing.oldSha : oldSha,
     newSha,

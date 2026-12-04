@@ -383,3 +383,16 @@ test('readMarker and writeMarker are exported and round-trip on the real fs with
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the restart planned by a rollback starts a new wait: it does not inherit the since or the alert of the stuck wait', async () => {
+  const fs = armed();
+  const pending = path.join(PIPE, 'instances', 'code-restart-pending.json');
+  fs.files[pending] = JSON.stringify({ oldSha: OLD, newSha: NEW, units: true, pipeline: true, matched: { units: ['src/a.js'], pipeline: [] }, since: new Date(T0 - 60 * MIN).toISOString(), alerted: true, stuckAlerted: true });
+  const r = await restore(fs, fakeRun(), async () => {});
+  assert.equal(r.action, 'restored');
+  const after = JSON.parse(fs.files[pending]);
+  assert.equal(after.since, new Date(T0 + 12 * MIN).toISOString(), 'the restart wait starts at the restore');
+  assert.equal(after.alerted, false);
+  assert.equal(after.stuckAlerted, undefined);
+  assert.equal(after.newSha, OLD);
+});

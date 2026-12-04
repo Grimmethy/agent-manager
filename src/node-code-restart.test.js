@@ -191,3 +191,15 @@ test('a record whose restart was not attempted still keeps its since (restartAtt
   const second = planRestart({ repoDir: '/repo', oldSha: NEW, newSha: NEWER, pipelineDir: PIPE, mode: 'on', run: runWith(['src/a.js']), fs, now: () => T2 });
   assert.equal(second.since, '2026-11-16T10:00:00.000Z');
 });
+
+test('freshWait starts a new wait even when the existing record was not attempted, and keeps the first oldSha and the actions', () => {
+  const fs = memFs();
+  plan(['src/a.js'], { fs });
+  const first = JSON.parse(fs.files[PENDING]);
+  fs.files[PENDING] = JSON.stringify({ ...first, alerted: true });
+  const second = planRestart({ repoDir: '/repo', oldSha: NEW, newSha: NEWER, pipelineDir: PIPE, mode: 'on', run: runWith(['scripts/x.sh']), fs, now: () => T2, freshWait: true });
+  assert.equal(second.since, new Date(T2).toISOString());
+  assert.equal(second.alerted, false);
+  assert.equal(second.oldSha, OLD);
+  assert.equal(second.units, true);
+});
