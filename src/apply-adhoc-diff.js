@@ -38,6 +38,75 @@ function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
 }
 
+// 2026-12-03 (HUB1176 1/3): reconstructs the human-relevant context around a failed
+// `git apply` from two sources -- git's own stderr (tells us which file and which hunk
+// failed) and the patch body itself (tells us which base revision the diff was generated
+// against, and which hunk headers it contained). Without this, a human reading
+// "git apply failed: patch does not apply" has to open the patch file, find the
+// corresponding hunk by trial and error, and guess which file git was complaining about
+// (git's stderr sometimes only names the blob path, not the working-tree path).
+//
+// Git's error output follows a small number of well-known shapes:
+//   error: <file>: patch does not apply
+//   error: <file>: <description>
+//   Hunk #N FAILED at <line> (<count> lines).
+//   Hunk #N succeeded at <line>.  (in --check output, not failure)
+//   git apply: <description>
+// The patch itself carries the per-file headers (`diff --git a/x b/y`) and the per-hunk
+// header (`@@ -oldStart,oldCount +newStart,newCount @@`). Correlating the two tells us
+// which hunk of which file failed, and the diff header's `a/` side tells us the base
+// revision's path.
+function parseGitApplyError({ stderr, patch }) {
+  const result = { file: null, baseRevision: null, hunkNumber: null };
+  const stderrStr = (stderr || '').toString();
+  const patchStr = (patch || '').toString();
+
+  // 1. File: first `error: <path>: ...` line in stderr is the most informative.
+  //    Git's format is `error: <file>: <description>` where <file> is the working-tree
+  //    path (or a blob ref for renames). Use a capturing group so we extract just the
+  //    file, not everything after the colon.
+  const errorFileRe = /(?:^|\n)\s*error:\s*(?:<(?:blob|stash)>|([\w][\w./%-]*[\w])):\s*/;
+  const firstErrorFile = errorFileRe.exec(stderrStr);
+  if (firstErrorFile && firstErrorFile[1]) {
+    result.file = firstErrorFile[1].trim();
+  }
+
+  // 2. Base revision: the `diff --git a/<base> b/<new>` header. The `a/` side is the
+  //    version the patch was generated against. If the patch has multiple files, the
+  //    first one is the most relevant (git's error already named it).
+  const diffHeaderRe = /^diff --git a\/(\S+) b\/(\S+)/m;
+  const diffMatch = diffHeaderRe.exec(patchStr);
+  if (diffMatch) {
+    result.baseRevision = diffMatch[1];
+  }
+
+  // 3. Hunk number: `Hunk #<N> ` is the canonical marker. If git says "Hunk #N FAILED
+  //    at line <L> (<count> lines changed, <X> retained)", we have a precise failure.
+  //    Otherwise fall back to counting @@ headers in the patch up to the failed file
+  //    to give the user a "this was hunk N of file M" hint.
+  const hunkFailRe = /Hunk #(\d+)/;
+  const hunkMatch = hunkFailRe.exec(stderrStr);
+  if (hunkMatch) {
+    result.hunkNumber = parseInt(hunkMatch[1], 10);
+  } else if (result.file && patchStr) {
+    // No explicit hunk number in stderr -- count which hunk of the failed file the
+    // error corresponds to by finding the failed file's first diff header and then
+    // counting @@ hunks up to that point in the patch.
+    const escapedFile = result.file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const fileHeaderRe = new RegExp(`^diff --git \\S+ b/${escapedFile}\\b`, 'm');
+    const fileHeaderMatch = fileHeaderRe.exec(patchStr);
+    if (fileHeaderMatch) {
+      const patchUpToHere = patchStr.slice(0, fileHeaderMatch.index + fileHeaderMatch[0].length);
+      const hunkHeaders = patchUpToHere.match(/^@@ /gm);
+      if (hunkHeaders) {
+        result.hunkNumber = hunkHeaders.length;
+      }
+    }
+  }
+
+  return result;
+}
+
 // 2026-12-03 (this task): detects whether a task's own text signals that code changes
 // are expected. Used when the agentic draft produced no diff, to distinguish "the model
 // correctly decided nothing needed to change" (noop) from "the model was supposed to
@@ -637,6 +706,17 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
     const detail = (e.stdout || e.stderr || e.message || '').toString().slice(0, 2000) + restoreNote;
     // Only on this failure path: if the diff was written for another registered project, name it and where the record belongs (apply-target-hint.js).
     const hint = targetHintForFailure(rawDiff, repoRoot);
+    // 2026-12-03 (HUB1176 1/3): enrich the failure message with the specific file,
+    // base revision, and hunk number that git reported -- a human reading this string
+    // should not have to open the patch file to know where the conflict is.
+    const parsed = parseGitApplyError({ stderr: e.stderr, patch: rawDiff });
+    const enriched = [];
+    if (parsed.file) enriched.push(`file: ${parsed.file}`);
+    if (parsed.baseRevision) enriched.push(`base: ${parsed.baseRevision}`);
+    if (parsed.hunkNumber != null) enriched.push(`hunk: #${parsed.hunkNumber}`);
+    if (enriched.length) {
+      throw new Error(`git apply failed: ${detail}${hint ? `\n${hint}` : ''}\n[context: ${enriched.join(', ')}]`);
+    }
     throw new Error(`git apply failed: ${detail}${hint ? `\n${hint}` : ''}`);
   } finally {
     try { fs.unlinkSync(patchPath); } catch (_) { /* best-effort cleanup */ }
