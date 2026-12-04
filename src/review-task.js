@@ -649,8 +649,18 @@ async function main() {
 
   if (result.succeeded) {
     if (result.verdict === 'blocked') {
-      task.blockedReason = result.blockedReason;
-      if (result.blockedStage) task.blockedStage = result.blockedStage;
+      // Drop block claims that a named symbol does not exist when the base ref defines it.
+      const verified = require('./lib/symbol-claim-verifier.js').verifySymbolClaims([String(result.blockedReason || '')], repoRoot);
+      const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
+      if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
+      if (claimCheck.blockedReason === undefined) {
+        result.verdict = 'approved';
+        delete task.blockedReason;
+        delete task.blockedStage;
+      } else {
+        task.blockedReason = claimCheck.blockedReason;
+        if (result.blockedStage) task.blockedStage = result.blockedStage;
+      }
       const contradiction = detectTextContradiction(task, result.blockedReason);   // a label only, never a different verdict
       if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
