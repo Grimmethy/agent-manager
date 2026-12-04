@@ -176,6 +176,36 @@ function isUrlRoute(target, text) {
   return false;
 }
 
+// 2026-12-04: a runtime file (the overseer's ~/.local/state/... output, $HOME, /tmp, /home, the model cache) is not a repo file, so a target that is one is not checked.
+// A target written with a runtime prefix outside repoRoot is runtime. Otherwise the target is runtime only when every mention of it in the text sits inside a
+// runtime path token (e.g. '~/.local/state/agent-manager/dispatch-queue.json' makes 'dispatch-queue.json' runtime), and no mention sits inside a repo-style path (src/x.json).
+const RUNTIME_PATH_PREFIX_RE = /^(?:~\/|\$HOME\/|\/home\/|\/tmp\/|\/media\/model-cache\/)/;
+const PATH_TOKEN_BOUNDARY_RE = /[\s`'"()<>\[\],;]/;
+function pathTokenAt(text, i) {
+  let s = i;
+  while (s > 0 && !PATH_TOKEN_BOUNDARY_RE.test(text[s - 1])) s -= 1;
+  let e = i;
+  while (e < text.length && !PATH_TOKEN_BOUNDARY_RE.test(text[e])) e += 1;
+  return text.slice(s, e);
+}
+function isRuntimePath(target, text, repoRoot = '') {
+  const t = String(target || '');
+  if (!t) return false;
+  if (RUNTIME_PATH_PREFIX_RE.test(t)) {
+    const root = String(repoRoot || '').replace(/\/$/, '');
+    return !(root && t.startsWith(root + '/'));
+  }
+  const txt = String(text || '');
+  let runtimeHits = 0;
+  let repoHits = 0;
+  for (const i of mentionIndexes(txt, t)) {
+    const token = pathTokenAt(txt, i);
+    if (RUNTIME_PATH_PREFIX_RE.test(token)) runtimeHits += 1;
+    else if (token.includes('/')) repoHits += 1;
+  }
+  return runtimeHits > 0 && repoHits === 0;
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -191,6 +221,8 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   // 2026-12-04: a URL route is not a repo file (a task naming 'GET /failures.json' was blocked three times as a missing-file target).
   const routeText = `${planText || ''}\n${taskTextOf(task)}`;
   targets = targets.filter((t) => !isUrlRoute(t, routeText));
+  // 2026-12-04: a runtime file named by its home path (e.g. ~/.local/state/... for the overseer output) is not a repo file.
+  targets = targets.filter((t) => !isRuntimePath(t, routeText, repoRoot));
 
   if (!targets.length || !repoRoot) return { blocked: false };
 
@@ -290,4 +322,4 @@ function existsOnBranch(existsAtRef, claimedPath) {
   try { return existsAtRef(claimedPath) === true; } catch { return false; }
 }
 
-module.exports = { planTargetGuard, isDeclaredCreateTarget, isUrlRoute };
+module.exports = { planTargetGuard, isDeclaredCreateTarget, isUrlRoute, isRuntimePath };

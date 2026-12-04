@@ -247,6 +247,29 @@ test('a fabricated path with no create signal anywhere is STILL blocked, and a c
   assert.equal(isDeclaredCreateTarget('Edit `src/invented.js`.', 'src/invented.js', far.title), false, 'the create verb is about another file, > 80 chars away');
 });
 
+test('a runtime file named by its home path is not a missing repo target', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Stop the drain tests overwriting dispatch-queue.json', promptContext: { rawText: 'The overseer writes ~/.local/state/agent-manager/dispatch-queue.json at runtime.' } };
+  const r = guardOutcome(task, 'Stop the tests writing `dispatch-queue.json` on every run.', repo, ['src']);
+  assert.equal(r.blocked, false);
+  assert.equal(r.revise, undefined);
+});
+
+test('a missing target with no runtime-path mention is still blocked', () => {
+  const repo = tmpRepo();
+  const r = planTargetGuard({ title: 'Update src/missing-thing.js' }, 'Update `src/missing-thing.js` to add a guard.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.deepEqual(r.missing, ['src/missing-thing.js']);
+});
+
+test('a repo path the text also names is still checked when a runtime copy shares its basename', () => {
+  const repo = tmpRepo();
+  const task = { title: 'Update src/x.json', promptContext: { rawText: 'A runtime copy lives at ~/.local/state/agent-manager/x.json.' } };
+  const r = planTargetGuard(task, 'Update `src/x.json` to add the field.', repo, ['src']);
+  assert.equal(r.blocked, true);
+  assert.deepEqual(r.missing, ['src/x.json']);
+});
+
 test('planTargetGuard no longer blocks a title that is a call expression (res.json())', () => {
   const repo = tmpRepo();
   const task = { title: '`res.json()` on a non-JSON 200 response throws inside the try', promptContext: { rawText: 'In `real.js` line 3 the body may be HTML.' } };
