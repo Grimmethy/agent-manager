@@ -21,7 +21,7 @@ fs.mkdirSync(home);
 const run = spawnSync('bash', [SCRIPT, 'grimm', pipe, repo, units], {
   encoding: 'utf8',
   timeout: 60000,
-  env: { ...process.env, HOME: home },
+  env: { PATH: process.env.PATH, HOME: home }, // only PATH: the low-trust check at the end fails on secret environment variables of this shell
 });
 
 test.after(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -86,7 +86,7 @@ test('node.env carries the commented AGENT_MANAGER_PACKAGE_URL example the send 
 test('a second run keeps an edited unit byte for byte and says kept', () => {
   const t = fs.mkdtempSync(path.join(root, 'rerun-'));
   const args = ['grimm', path.join(t, 'pipe'), path.join(t, 'repo'), path.join(t, 'units')];
-  const opts = { encoding: 'utf8', timeout: 60000, env: { ...process.env, HOME: home } };
+  const opts = { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, HOME: home } };
   assert.equal(spawnSync('bash', [SCRIPT, ...args], opts).status, 0);
   const edited = path.join(t, 'units', 'am-node-send.service');
   fs.writeFileSync(edited, '[Service]\nExecStart=/usr/bin/node hand-written\n');
@@ -117,7 +117,7 @@ test('am-node-retry.path watches queue/blocked and names the retry service', () 
 test('a second run keeps an edited am-node-retry.service byte for byte', () => {
   const t = fs.mkdtempSync(path.join(root, 'retry-rerun-'));
   const args = ['grimm', path.join(t, 'pipe'), path.join(t, 'repo'), path.join(t, 'units')];
-  const opts = { encoding: 'utf8', timeout: 60000, env: { ...process.env, HOME: home } };
+  const opts = { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, HOME: home } };
   assert.equal(spawnSync('bash', [SCRIPT, ...args], opts).status, 0);
   const edited = path.join(t, 'units', 'am-node-retry.service');
   fs.writeFileSync(edited, '[Service]\nExecStart=/usr/bin/node mine\n');
@@ -131,7 +131,7 @@ test('a directory at a unit path is kept: exit 0, kept printed, nothing written 
   const t = fs.mkdtempSync(path.join(root, 'dir-at-unit-'));
   const unitDir = path.join(t, 'units');
   fs.mkdirSync(path.join(unitDir, 'am-node-send.service'), { recursive: true });
-  const r = spawnSync('bash', [SCRIPT, 'grimm', path.join(t, 'pipe'), path.join(t, 'repo'), unitDir], { encoding: 'utf8', timeout: 60000, env: { ...process.env, HOME: home } });
+  const r = spawnSync('bash', [SCRIPT, 'grimm', path.join(t, 'pipe'), path.join(t, 'repo'), unitDir], { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, HOME: home } });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, new RegExp(`^kept    ${path.join(unitDir, 'am-node-send.service')}$`, 'm'));
   assert.deepEqual(fs.readdirSync(path.join(unitDir, 'am-node-send.service')), []);

@@ -14,7 +14,8 @@
 #     Both services run <node-repo-dir>/src/... with the absolute node binary found by `command -v node` and read <pipeline-dir>/node.env as an EnvironmentFile. The send service passes
 #     --url ${AGENT_MANAGER_PACKAGE_URL} and --token-file ${AGENT_MANAGER_NODE_TOKEN_FILE} (systemd fills them from node.env once the operator uncomments them), --node-id <node-id> and --outbox <pipeline-dir>/queue/node-outbox.
 # Exit 1 (nothing created) when node is not on PATH as an absolute path. Exit 2 (nothing created) for a missing argument, an extra one, the id 'wok', an id that is not lowercase letters, digits and dashes (1 to 31 characters, not
-# starting with a dash, the rule of src/node-registry.js), or a directory that is not an absolute path of plain characters (node.env is sourced by shells).
+# starting with a dash, the rule of src/node-registry.js), or a directory that is not an absolute path of plain characters (node.env is sourced by shells). Exit 3 (everything already written) when the low-trust check
+# (src/node-trust-check.js, run last) finds a secret the node user can read in $HOME or the environment, other than its own node.env and AGENT_MANAGER_NODE_TOKEN_FILE; the findings are printed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -144,4 +145,14 @@ printf '# AGENT_MANAGER_CLAIM_URL=\n# AGENT_MANAGER_NODE_TOKEN_FILE=\n# AGENT_MA
 printf 'wrote   %s\n' "$PIPELINE_DIR/node.env"
 
 [[ -d "$REPO_DIR" ]] || printf 'note: %s does not exist yet (the node repo is cloned separately)\n' "$REPO_DIR"
+
+# Low-trust node (FF-8): the node user must hold no secret beyond its own node token. The check walks $HOME and judges this environment; it fails loudly.
+TRUST_ARGS=(--home "$HOME" --own "$PIPELINE_DIR/node.env")
+[[ -z "${AGENT_MANAGER_NODE_TOKEN_FILE:-}" ]] || TRUST_ARGS+=(--own "$AGENT_MANAGER_NODE_TOKEN_FILE")
+if ! TRUST_OUT="$("$NODE_BIN" "$PACKAGE_ROOT/src/node-trust-check.js" "${TRUST_ARGS[@]}")"; then
+  printf '%s\n' "$TRUST_OUT" >&2
+  printf 'provision-node: FAILED the low-trust check: the node user can read the secrets above. Run the node as its own user with no secrets beyond its node token.\n' >&2
+  exit 3
+fi
+printf '%s\n' "$TRUST_OUT"
 printf 'Nothing was started: the units were written but not enabled or started, and no worker, server or timer runs. Source node.env and start the node workers yourself.\n'

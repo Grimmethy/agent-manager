@@ -16,8 +16,11 @@ function tmp() {
   return { root, pipe: path.join(root, 'pipe'), repo: path.join(root, 'repo') };
 }
 
-function provision(args) {
-  return spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8', timeout: 60000 });
+// Every run gets an empty temp home and only PATH from this environment: the script ends with the low-trust check (src/node-trust-check.js), which fails on
+// the real home's keys and tokens and on secret environment variables, and the default unit directory ($HOME/.config/systemd/user) must not be the real one.
+const HOME_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'provision-node-home-'));
+function provision(args, env = {}) {
+  return spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, HOME: HOME_DIR, ...env } });
 }
 
 const read = (file) => fs.readFileSync(file, 'utf8');
@@ -151,4 +154,36 @@ test('a directory that is relative or holds a space, a quote, a dollar sign, a b
   }
   assert.equal(fs.existsSync(t.pipe), false);
   assert.equal(fs.existsSync(path.join(t.root, 'evil')), false);
+});
+
+test('the low-trust check runs last: a clean home passes and prints ok', () => {
+  const t = tmp();
+  const r = provision(['grimm', t.pipe, t.repo]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /trust check: ok\nNothing was started/);
+});
+
+test('a secret the node user can read fails provisioning with exit 3 after node.env is written, and the findings are printed', () => {
+  const t = tmp();
+  const home = path.join(t.root, 'home');
+  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.ssh', 'id_ed25519'), 'key');
+  const r = provision(['grimm', t.pipe, t.repo], { HOME: home, SOME_API_KEY: 'x' });
+  assert.equal(r.status, 3, r.stderr);
+  assert.match(r.stderr, /id_ed25519: a private key/);
+  assert.match(r.stderr, /env SOME_API_KEY/);
+  assert.match(r.stderr, /FAILED the low-trust check/);
+  assert.doesNotMatch(r.stdout, /Nothing was started/);
+  assert.equal(fs.existsSync(path.join(t.pipe, 'node.env')), true);
+});
+
+test('the node token file named by AGENT_MANAGER_NODE_TOKEN_FILE and the node.env in a pipeline under the home are its own, not findings', () => {
+  const t = tmp();
+  const home = path.join(t.root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'grimm.token'), 't');
+  const pipe = path.join(home, 'pipe');
+  const r = provision(['grimm', pipe, t.repo], { HOME: home, AGENT_MANAGER_NODE_TOKEN_FILE: path.join(home, 'grimm.token') });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /trust check: ok/);
 });
