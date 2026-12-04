@@ -133,7 +133,29 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
     gitRunner.quarantineDirtyTree();
     gitRunner.assertCleanTree();
     state.enteredTriageBranch = true;
-    gitRunner.prepareStackedBranch(TRIAGE_BRANCH);
+    try {
+      gitRunner.prepareStackedBranch(TRIAGE_BRANCH);
+    } catch (prepErr) {
+      // 2026-11-03: prepareStackedBranch can fail with a stale-master conflict (e.g. two tasks
+      // edit the same Docs/ARCH_IMPORT_CANDIDATES.md). The old branch tip is rescued to
+      // ${TRIAGE_BRANCH}-rescued-<ts> by git-runner.js, so nothing is lost, but the batch must
+      // not crash: mark every task as failed with the conflict info so task-disposition can
+      // report it cleanly instead of leaving them in needs-clarification with a raw crash message.
+      const conflictMatch = String(prepErr && prepErr.message).match(/conflicting paths: ([\s\S]+?)(?: \(old tip| $)/);
+      const conflictingPaths = conflictMatch ? conflictMatch[1].trim() : 'unknown';
+      const rescuedMatch = String(prepErr && prepErr.message).match(/old tip kept on ([^\s)]+)/);
+      const rescuedRef = rescuedMatch ? rescuedMatch[1] : null;
+      for (const task of eligible) {
+        results[task.id] = {
+          succeeded: false,
+          reason: `stacked branch rebuild failed: ${conflictingPaths} (rescued to ${rescuedRef || 'unknown ref'})`,
+          conflictPaths: conflictingPaths,
+          rescuedRef: rescuedRef,
+        };
+      }
+      console.error(`[apply-main-batch] prepareStackedBranch failed for ${eligible.length} task(s): ${prepErr.message}`);
+      return { results, committed: false, conflict: true };
+    }
     // Drop candidate blocks main already retracted that this branch still carries (the merge driver used to keep them; see
     // src/lib/prune-retracted-candidates.js). Best-effort and never fatal: a failure here must not block the batch.
     try {
