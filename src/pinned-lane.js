@@ -135,8 +135,10 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   if (!unit) throw new Error(`no cloud-providers gateway unit serves ${laneId} (port of ${lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL)})`);
 
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
+  // The guard above refuses a lane that is on, so the lane is off before this pin. Only a dial-set on lane (not built yet) can reach here with it on.
+  const wasOnBeforePin = !isSwitchedOff(laneId, env);
   const wasActive = g.isGatewayActive(unit, { env });
-  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  const pin = { taskId, laneId, unit, queueDir, pipelineDir: pipelineDir || path.dirname(queueDir), gatewayStartedByPin: !wasActive, wasOnBeforePin, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
   if (fromReview) pin.kind = 'review';
   writeJsonAtomic(pinFile(laneId, env), pin);
 
@@ -168,6 +170,11 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 function settlePin(pin, { env = process.env, gateway = gw, force = false } = {}) {
   const position = force ? 'left' : taskPosition(pin);
   if (position !== 'left') return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position };
+  // A lane that was already on before the pin (switched on by the dial or the burn manager, not by this one-task pin) stays on and its gateway stays up: it claims its next task.
+  if (pin.wasOnBeforePin === true) {
+    try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    return { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: false, gatewayStopped: false };
+  }
   setDisabled(pin.laneId, true, env);                       // 1. the lane stops claiming
   const stopped = pin.gatewayStartedByPin === false ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
   if (!stopped.ok) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: false, error: stopped.error };
