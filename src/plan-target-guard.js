@@ -160,6 +160,22 @@ function extractExplicitTypes(planText) {
 // Local wrapper over the existing create-intent check (the shared contract's name for it).
 const isCreateIntent = (planText, targetPath, taskText) => isDeclaredCreateTarget(planText, targetPath, taskText);
 
+// A target that is a URL route of a server, not a file in the repo: it starts with '/' and either has a single segment (/failures.json,
+// /health) or follows an HTTP method or the word route/endpoint/URL in the text ('GET /api/task/<id>/archive'). Repo-relative paths never start
+// with '/', and an absolute path to a repo file (/media/...) has several folders and no such word before it, so it is still checked.
+const HTTP_ROUTE_BEFORE_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)|\broute|\bendpoint|\bURL)[\s`'"*_(]*$/i;
+function isUrlRoute(target, text) {
+  const t = String(target || '');
+  if (!t.startsWith('/')) return false;
+  if (!t.slice(1).includes('/')) return true;
+  let i = text.indexOf(t);
+  while (i !== -1) {
+    if (HTTP_ROUTE_BEFORE_RE.test(text.slice(Math.max(0, i - 20), i))) return true;
+    i = text.indexOf(t, i + 1);
+  }
+  return false;
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -172,6 +188,10 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     }
   }
   
+  // 2026-12-04: a URL route is not a repo file (a task naming 'GET /failures.json' was blocked three times as a missing-file target).
+  const routeText = `${planText || ''}\n${taskTextOf(task)}`;
+  targets = targets.filter((t) => !isUrlRoute(t, routeText));
+
   if (!targets.length || !repoRoot) return { blocked: false };
 
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
@@ -270,4 +290,4 @@ function existsOnBranch(existsAtRef, claimedPath) {
   try { return existsAtRef(claimedPath) === true; } catch { return false; }
 }
 
-module.exports = { planTargetGuard, isDeclaredCreateTarget };
+module.exports = { planTargetGuard, isDeclaredCreateTarget, isUrlRoute };
