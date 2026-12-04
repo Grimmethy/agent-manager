@@ -195,6 +195,23 @@ def _serve_from_cache():
 
 @failures_bp.route("/failures")
 def failures_page():
+    """The Failures page (the dashboard's Failures tab shows it): the cached rows, each with its 7-day trend."""
+    body, status = _serve_from_cache()
+    rows = [dict(r, trend=_trend(r)) for r in (body.get("rows") or [])]
+    return render_template(
+        "failures.html",
+        rows=rows,
+        resolved=body.get("resolved") or {},
+        days=_TREND_DAYS,
+        status=body.get("status"),
+        ageMinutes=body.get("ageMinutes"),
+        message=body.get("message"),
+    ), status
+
+
+@failures_bp.route("/failures.json")
+def failures_json():
+    """The same cached body as JSON, for scripts."""
     body, status = _serve_from_cache()
     return jsonify(body), status
 
