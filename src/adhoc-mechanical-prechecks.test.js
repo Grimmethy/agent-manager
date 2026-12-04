@@ -159,5 +159,8 @@ test('does not make model calls -- no network/subprocess/LLM-client imports at a
   const src = fs.readFileSync(path.join(__dirname, 'adhoc-mechanical-prechecks.js'), 'utf8');
   assert.ok(!/child_process|execFile|spawn|https?\.request|\bfetch\(|local-client|model-provider|majorityVote/.test(src));
   const requires = [...src.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]);
-  assert.deepEqual(requires, ['./lib/reject-retry-check.js']);
+  // fs and path are standard library modules used by validateTargets for file existence checks;
+  // the only non-builtin require must be the local reject-retry-check module.
+  const nonBuiltin = requires.filter((r) => !['fs', 'path'].includes(r));
+  assert.deepEqual(nonBuiltin, ['./lib/reject-retry-check.js']);
 });
