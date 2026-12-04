@@ -972,7 +972,7 @@ function buildResumePrompt(prompt, priorOutput, turnsLeft) {
 module.exports = {
   priorOrientationBlock,
   draftAdhocViaLocalAgenticWrite, isEnabled, buildWriteAgenticPrompt, LOCAL_AGENTIC_WRITE_MAX_TURNS, PREMATURE_BUDGET_EXHAUSTED_FRACTION, budgetBlockEnabled, buildTimeBudgetLine,
-  isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock,
+  isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
   isPrematureBudgetExhausted, buildResumePrompt,

@@ -978,3 +978,41 @@ test('applyAdhocDiff: empty diff + task says "write a doc" without naming files 
   assert.match(result.reason, /adhoc agentic draft produced no diff/);
   assert.equal(result.emptyDiff, true);
 });
+
+
+// HUB1138-02: split depth is inherited, so a chain of splits is bounded by MAX_AUTO_DECOMPOSE.
+test('queueSubTasks gives every piece its parent\'s autoDecomposeCount plus one (0 when the parent has none)', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-depth-'));
+  const subTasks = [
+    { title: 'Edit the first module', rawText: 'Change src/a.js.' },
+    { title: 'Edit the second module', rawText: 'Change src/b.js.' },
+  ];
+  queueSubTasks(subTasks, pipelineDir, 'parent-depth-0', {});
+  assert.deepEqual(readQueuedAdhocTasks(pipelineDir).map((r) => r.autoDecomposeCount), [1, 1]);
+  const deeper = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-depth-'));
+  queueSubTasks(subTasks, deeper, 'parent-depth-1', { autoDecomposeCount: 1 });
+  assert.deepEqual(readQueuedAdhocTasks(deeper).map((r) => r.autoDecomposeCount), [2, 2]);
+});
+
+test('queueSubTasks does not copy the parent\'s decomposeBlockCount onto its pieces', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-depth-'));
+  queueSubTasks([{ title: 'Edit a', rawText: 'Change src/a.js.' }, { title: 'Edit b', rawText: 'Change src/b.js.' }], pipelineDir, 'parent-blocks', { autoDecomposeCount: 1, decomposeBlockCount: 2 });
+  assert.ok(readQueuedAdhocTasks(pipelineDir).every((r) => !('decomposeBlockCount' in r)));
+});
+
+test('a chain of splits stops: a piece two levels deep is refused a give-up split when MAX_AUTO_DECOMPOSE is 2', async () => {
+  const { runGiveUpSplit, MAX_AUTO_DECOMPOSE } = require('./local-agentic-write-draft.js');
+  assert.equal(MAX_AUTO_DECOMPOSE, 2);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-chain-'));
+  const proposals = [{ title: 'Edit a', rawText: 'Change src/a.js.' }, { title: 'Edit b', rawText: 'Change src/b.js.' }];
+  // first split of a task with no depth -> pieces at 1; second split of such a piece -> pieces at 2
+  queueSubTasks(proposals, root, 'chain-root', {});
+  const level1 = readQueuedAdhocTasks(root)[0];
+  const lvl2Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-chain-'));
+  queueSubTasks(proposals, lvl2Dir, level1.id, level1);
+  const level2 = readQueuedAdhocTasks(lvl2Dir)[0];
+  assert.equal(level2.autoDecomposeCount, 2);
+  // the third split: a level-2 piece that ran out of turns is refused before any decompose pass runs
+  const refused = await runGiveUpSplit({ ...level2, turnBudgetExhausted: true }, { blocked: true, blockedReason: 'ran out of turns' });
+  assert.equal(refused, null);
+});
