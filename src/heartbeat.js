@@ -33,14 +33,26 @@ const APPROVED_PASS_SET = new Set([
   'orient', 'plan-critique', 'implement-retry', 'decompose-check', 'candidate-premise', 'deep-dive-grounding', 'local-agentic-write',
 ]);
 
+// Lane state ledger (FF-2): one JSON line per lane status change, appended to
+// <instancesDir>/lane-state.jsonl. Best-effort: a failed append must never fail the heartbeat write.
+function appendLaneStateRow(instancesDir, row) {
+  try {
+    fs.appendFileSync(path.join(instancesDir, 'lane-state.jsonl'), JSON.stringify(row) + '\n');
+  } catch (e) {
+    // ledger unwritable -- the heartbeat file itself remains authoritative.
+  }
+}
+
 function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pass, startedAt) {
   const hbPath = path.join(instancesDir, `${instanceId}.json`);
   fs.mkdirSync(instancesDir, { recursive: true });
   const now = new Date().toISOString();
   let stateSince = now;
   let daemonPid;
+  let prevStatus;
   try {
     const prev = JSON.parse(fs.readFileSync(hbPath, 'utf8'));
+    prevStatus = prev.status;
     const prevKey = `${prev.status}|${prev.currentPass || ''}|${prev.currentTaskId || ''}`;
     const key = `${status}|${pass || ''}|${taskId || ''}`;
     if (prevKey === key && prev.stateSince && String(prev.pid) === String(process.pid)) stateSince = prev.stateSince;
@@ -83,6 +95,10 @@ function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pas
   // truth, and the liveness guard treats an unreadable heartbeat as an abandoned instance,
   // so a torn write (crash, or a reader landing mid-write) could let a duplicate start.
   writeAtomicSync(hbPath, JSON.stringify(hb, null, 2));
+  // Only after the heartbeat itself is written, and only on a real status change (or first write).
+  if (prevStatus === undefined || prevStatus !== status) {
+    appendLaneStateRow(instancesDir, { at: now, lane: instanceId, status, taskId: taskId || null, pass: pass || null });
+  }
 }
 
 // Reader-side rule (2026-10-18, brain-dump 1905; owner decision): a process that writes a
