@@ -221,3 +221,107 @@ test('readLoadedSha returns null when a file is missing the sha field', () => {
   const result = readLoadedSha(deps);
   assert.equal(result, null);
 });
+
+// --- command line: node src/node-loaded-sha.js write <unit>, run at every unit start (FF-11 / 11b, carried) ---
+const { execFileSync, spawnSync } = require('child_process');
+const { runCli } = require('./node-loaded-sha.js');
+
+const CLI = path.join(__dirname, 'node-loaded-sha.js');
+const REPO_HEAD = () => String(execFileSync('git', ['-C', path.join(__dirname, '..'), 'rev-parse', 'HEAD'], { encoding: 'utf8' })).trim();
+
+// Runs the real CLI in a child process from a working directory that is NOT the repository, with only the given environment.
+function runChild(args, env, cwd) {
+  return spawnSync(process.execPath, [CLI, ...args], { cwd, env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 20000 });
+}
+
+test('the CLI records the HEAD of its own checkout in <pipeline dir>/instances, whatever the working directory', () => {
+  const tmp = mktmp();
+  const pipe = path.join(tmp, 'pipe');
+  fs.mkdirSync(pipe);
+  const cwd = path.join(tmp, 'elsewhere');
+  fs.mkdirSync(cwd);
+  const r = runChild(['write', 'am-node-pull'], { AGENT_MANAGER_PIPELINE_DIR: pipe }, cwd);
+  assert.equal(r.status, 0, r.stderr);
+  const file = path.join(pipe, 'instances', 'loaded-sha-am-node-pull.json');
+  assert.ok(fs.existsSync(file), 'the file must be in the pipeline instances dir');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).sha, REPO_HEAD());
+  assert.equal(fs.existsSync(path.join(cwd, 'instances')), false, 'nothing may land in the working directory');
+});
+
+test('what the CLI writes is what readLoadedSha reads for the same pipeline dir', () => {
+  const tmp = mktmp();
+  const pipe = path.join(tmp, 'pipe');
+  fs.mkdirSync(pipe);
+  assert.equal(runChild(['write', 'worker-cloud'], { AGENT_MANAGER_PIPELINE_DIR: pipe }, tmp).status, 0);
+  assert.equal(readLoadedSha({ pipelineDir: pipe }), REPO_HEAD());
+});
+
+test('AGENT_MANAGER_INSTANCES_DIR wins over the pipeline dir', () => {
+  const tmp = mktmp();
+  const pipe = path.join(tmp, 'pipe');
+  const shared = path.join(tmp, 'shared');
+  fs.mkdirSync(pipe);
+  fs.mkdirSync(shared);
+  assert.equal(runChild(['write', 'u1'], { AGENT_MANAGER_PIPELINE_DIR: pipe, AGENT_MANAGER_INSTANCES_DIR: shared }, tmp).status, 0);
+  assert.ok(fs.existsSync(path.join(shared, 'loaded-sha-u1.json')));
+  assert.equal(fs.existsSync(path.join(pipe, 'instances')), false);
+});
+
+test('with neither AGENT_MANAGER_PIPELINE_DIR nor AGENT_MANAGER_INSTANCES_DIR the CLI writes nothing and exits 0', () => {
+  const tmp = mktmp();
+  const r = runChild(['write', 'u1'], {}, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.existsSync(path.join(tmp, 'instances')), false);
+  assert.deepEqual(fs.readdirSync(tmp), []);
+});
+
+test('the CLI refuses a missing, odd or path-like unit name and still exits 0', () => {
+  const tmp = mktmp();
+  const pipe = path.join(tmp, 'pipe');
+  fs.mkdirSync(pipe);
+  for (const args of [['write'], ['write', ''], ['write', '../escape'], ['write', 'a/b'], ['write', 'has space'], ['read', 'u1'], []]) {
+    const r = runChild(args, { AGENT_MANAGER_PIPELINE_DIR: pipe }, tmp);
+    assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`);
+  }
+  assert.equal(fs.existsSync(path.join(pipe, 'instances')), false);
+  assert.equal(fs.existsSync(path.join(tmp, 'escape.json')), false);
+  assert.equal(fs.existsSync(path.join(pipe, 'escape.json')), false);
+});
+
+test('the CLI exits 0 even when the instances dir cannot be written', () => {
+  const tmp = mktmp();
+  const notADir = path.join(tmp, 'file');
+  fs.writeFileSync(notADir, 'x');
+  const r = runChild(['write', 'u1'], { AGENT_MANAGER_PIPELINE_DIR: notADir }, tmp);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('runCli returns null and does not throw when git fails', () => {
+  const tmp = mktmp();
+  const out = runCli(['write', 'u1'], { AGENT_MANAGER_PIPELINE_DIR: tmp }, { execGit: () => { throw new Error('no git'); } });
+  assert.equal(out, null);
+  assert.equal(fs.existsSync(path.join(tmp, 'instances', 'loaded-sha-u1.json')), false);
+});
+
+test('runCli writes the sha the git runner reports under the given unit name', () => {
+  const tmp = mktmp();
+  const sha = 'c'.repeat(40);
+  assert.equal(runCli(['write', 'worker-3090'], { AGENT_MANAGER_PIPELINE_DIR: tmp }, { execGit: () => `${sha}\n` }), sha);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'instances', 'loaded-sha-worker-3090.json'), 'utf8')).sha, sha);
+});
+
+test('writeLoadedSha creates the instances dir when it does not exist yet (a fresh node)', () => {
+  const tmp = mktmp();
+  const instancesDir = path.join(tmp, 'not', 'yet', 'instances');
+  const sha = 'd'.repeat(40);
+  assert.equal(writeLoadedSha('am-node-pull', { instancesDir, codeDir: tmp, execGit: () => `${sha}\n` }), sha);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(instancesDir, 'loaded-sha-am-node-pull.json'), 'utf8')).sha, sha);
+});
+
+test('AGENT_MANAGER_INSTANCES_DIR alone is enough: the CLI writes there', () => {
+  const tmp = mktmp();
+  const shared = path.join(tmp, 'shared');
+  const r = runChild(['write', 'u2'], { AGENT_MANAGER_INSTANCES_DIR: shared }, tmp);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'loaded-sha-u2.json'), 'utf8')).sha, REPO_HEAD());
+});

@@ -175,3 +175,17 @@ test('the units are written only: plain files, nothing enabled, nothing under th
   assert.deepEqual(fs.readdirSync(home), []);
   assert.match(run.stdout, /Nothing was started/);
 });
+
+test('am-node-pull.service writes the loaded sha with the absolute node binary, once, before ExecStart', () => {
+  const l = lines(unit('am-node-pull.service'));
+  const pre = l.filter((x) => x.startsWith('ExecStartPre='));
+  assert.equal(pre.length, 1, l.join('\n'));
+  assert.match(pre[0], /^ExecStartPre=-\//, 'a leading dash (a failure never stops the unit) and an absolute binary');
+  assert.ok(pre[0].endsWith(`${repo}/src/node-loaded-sha.js write am-node-pull`), pre[0]);
+  assert.doesNotMatch(pre[0], /sh -c|\|\|/, 'no shell wrapper');
+  const execIdx = l.findIndex((x) => x.startsWith('ExecStart='));
+  assert.ok(execIdx >= 0);
+  assert.ok(l.indexOf(pre[0]) < execIdx, 'ExecStartPre must come before ExecStart');
+  const bin = (line) => line.replace(/^Exec\w+=-?/, '').split(' ')[0];
+  assert.equal(bin(pre[0]), bin(l[execIdx]), 'the same node binary as ExecStart');
+});
