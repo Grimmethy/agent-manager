@@ -105,6 +105,24 @@ Needs known tiers on both lanes; the biggest lane never escalates. Caveat: `avoi
 
 The P40 lane's `llama-server` runs in a libvirt VM with the card passed through, so its RAM is pinned and the virtio balloon cannot hand it back to the host. The virtio-mem design, the pre-checks, the operator runbook and the rollback are in `docs/agents/p40-vm-memory.md` (tooling in `scripts/p40-vm-memory/`).
 
+## ornith:35b memory (measured 2026-10-27)
+
+Source for constants in `scripts/provision-node.sh`.
+
+| Metric | Value |
+|---|---|
+| Weights (on disk) | 21.2 GB |
+| Loaded VRAM (num_ctx 49152) | 22.1 GB |
+| Total system RAM (RTX 3090, 24 GB card) | 24.6 GB |
+| Total system RAM (Tesla P40, 24 GB card) | 23.0 GB (21.3 GB used) |
+| Per-context cost | ~0.9 GB |
+| Two-context estimate | ~23.0 GB |
+
+Notes:
+- On the RTX 3090 the model uses 22.1 GB of VRAM at `num_ctx=49152`, leaving 2.5 GB headroom before the 24.6 GB total system footprint.
+- On the Tesla P40 the same model uses 21.3 GB of VRAM (23.0 GB total system), with ~0.9 GB per additional context.
+- `scripts/provision-node.sh` derives `ORNITH_35B_HEADROOM_MIB=1024` from this measured per-context cost.
+
 ## Review daemons (2026-10-18)
 
 Reviews (the three-vote gate in `src/review-task.js`) used to run on ONE daemon on the host GPU, queueing behind the host lane's drafts; the 3090 is the busiest card, and

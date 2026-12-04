@@ -36,6 +36,74 @@ NODE_BIN="$(command -v node || true)"
 [[ -n "$NODE_BIN" ]] || { printf 'provision-node: node is not on PATH; install node first\n' >&2; exit 1; }
 case "$NODE_BIN" in /*) ;; *) printf 'provision-node: node path is not absolute: %s\n' "$NODE_BIN" >&2; exit 1 ;; esac
 
+# ---------------------------------------------------------------------------
+# ornith:35b memory constants (measured 2026-10-27, see docs/agents/lanes.md)
+# Weights (on disk): 21.2 GB, Loaded VRAM (num_ctx 49152): 22.1 GB
+# Per-context cost: ~0.9 GB, Two-context estimate: ~23.0 GB
+# ---------------------------------------------------------------------------
+ORNITH_35B_WEIGHTS_MIB=21708
+ORNITH_35B_CTX_MIB=922
+ORNITH_35B_HEADROOM_MIB=1024
+
+# Detect total GPU VRAM in MiB from nvidia-smi or rocm-smi.
+# nvidia-smi --query-gpu=memory.total returns MiB directly.
+# rocm-smi --showmeminfo vram returns bytes; we convert to MiB (divide by 1024).
+gpu_total_mib() {
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local total
+    total="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' || true)"
+    if [[ -n "$total" && "$total" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$total"
+      return 0
+    fi
+  fi
+  if command -v rocm-smi >/dev/null 2>&1; then
+    local bytes total_mib
+    bytes="$(rocm-smi --showmeminfo vram 2>/dev/null | grep 'vram total' | awk '{print $4}' || true)"
+    if [[ -n "$bytes" && "$bytes" =~ ^[0-9]+$ ]]; then
+      total_mib=$(( bytes / 1024 / 1024 ))
+      if [[ "$total_mib" -gt 0 ]]; then
+        printf '%s\n' "$total_mib"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+# Choose lanes based on total GPU VRAM in MiB.
+# Returns a JSON array of lane identifiers:
+#   - Two ornith:35b lanes (drafter + reviewer) when total >= weights + 2*ctx + headroom (~24 GB)
+#   - One ornith drafter when total >= weights + ctx + headroom (~23 GB)
+#   - One Haiku cloud lane otherwise
+choose_lanes_json() {
+  local total="$1"
+  local two_context_threshold=$(( ORNITH_35B_WEIGHTS_MIB + 2 * ORNITH_35B_CTX_MIB + ORNITH_35B_HEADROOM_MIB ))
+  local one_context_threshold=$(( ORNITH_35B_WEIGHTS_MIB + ORNITH_35B_CTX_MIB + ORNITH_35B_HEADROOM_MIB ))
+  if [[ "$total" -ge "$two_context_threshold" ]]; then
+    printf '[\n  "ornith:35b-drafter",\n  "ornith:35b-reviewer"\n]\n'
+  elif [[ "$total" -ge "$one_context_threshold" ]]; then
+    printf '[\n  "ornith:35b-drafter"\n]\n'
+  else
+    printf '[\n  "haiku-cloud"\n]\n'
+  fi
+}
+
+# Wait for the first heartbeat from the node, with a timeout.
+# Uses a single timeout command (no sleep loops, no repeating timers).
+wait_for_heartbeat() {
+  local node_id="$1"
+  local timeout_sec="$2"
+  local heartbeat_script="$3"
+  
+  if timeout "$timeout_sec" bash -c "$heartbeat_script" 2>/dev/null; then
+    return 0
+  else
+    printf 'provision-node: node %s did not send a heartbeat within %d seconds\n' "$node_id" "$timeout_sec" >&2
+    return 1
+  fi
+}
+
 NODE_QUEUES=(pending adhoc drafting review blocked needs-clarification done node-outbox node-sent)
 for q in "${NODE_QUEUES[@]}"; do
   if [[ -d "$PIPELINE_DIR/queue/$q" ]]; then printf 'kept    %s\n' "$PIPELINE_DIR/queue/$q"; else mkdir -p "$PIPELINE_DIR/queue/$q"; printf 'created %s\n' "$PIPELINE_DIR/queue/$q"; fi
@@ -156,4 +224,69 @@ if ! TRUST_OUT="$("$NODE_BIN" "$PACKAGE_ROOT/src/node-trust-check.js" "${TRUST_A
   exit 3
 fi
 printf '%s\n' "$TRUST_OUT"
+
+# Register the node with the chosen lanes, then wait for the first heartbeat.
+# The heartbeat wait uses a single timeout command (no sleep loops).
+register_node() {
+  local lanes_json
+  lanes_json="$(choose_lanes_json "$(gpu_total_mib || echo 0)")"
+  
+  local hourly_price="${AGENT_MANAGER_NODE_HOURLY_PRICE:-}"
+  if [[ -z "$hourly_price" ]]; then
+    hourly_price="null"
+  fi
+  
+  local start_timeout="${AGENT_MANAGER_NODE_START_TIMEOUT_SEC:-300}"
+  
+  # Write lanes JSON to a temp file to avoid quoting issues
+  local lanes_file
+  lanes_file="$(mktemp)"
+  printf '%s\n' "$lanes_json" > "$lanes_file"
+  
+  # Use Node.js directly to call registerNode (CLI may not support --lanes flag)
+  local register_out
+  register_out="$(node -e "
+    const fs = require('fs');
+    const { registerNode } = require('$PACKAGE_ROOT/src/node-registry.js');
+    const lanes = JSON.parse(fs.readFileSync('$lanes_file', 'utf8'));
+    const hourlyPrice = $hourly_price;
+    const startTimeout = $start_timeout;
+    const { record, token } = registerNode({
+      id: '$NODE_ID',
+      lanes: lanes,
+      hourlyPrice: hourlyPrice,
+      startTimeout: startTimeout
+    }, process.env);
+    console.log(JSON.stringify({ record, token }));
+  " 2>&1)" || {
+    printf 'provision-node: failed to register node: %s\n' "$register_out" >&2
+    rm -f "$lanes_file"
+    return 1
+  }
+  
+  rm -f "$lanes_file"
+  
+  printf 'registered %s\n' "$NODE_ID"
+  
+  # Extract token from the JSON output (only print if new)
+  local token
+  token="$(echo "$register_out" | node -e 'let d=""; process.stdin.on("data",(c)=>d+=c); process.stdin.on("end",()=>{const j=JSON.parse(d); if(j.token) console.log(j.token)})')"
+  
+  if [[ -n "$token" ]]; then
+    printf 'token %s\n' "$token"
+    printf 'AGENT_MANAGER_NODE_TOKEN_FILE=%s/%s.token\n' "$PIPELINE_DIR" "$NODE_ID" >> "$PIPELINE_DIR/node.env"
+  fi
+  
+  # Wait for first heartbeat (skip if SKIP_HEARTBEAT_WAIT is set, e.g. for testing)
+  if [[ "${SKIP_HEARTBEAT_WAIT:-}" != "1" ]]; then
+    local heartbeat_script="${NODE_HEARTBEAT_SCRIPT:-node $REPO_DIR/src/node-heartbeat.js --node-id $NODE_ID --pipeline-dir $PIPELINE_DIR}"
+    if ! wait_for_heartbeat "$NODE_ID" "$start_timeout" "$heartbeat_script"; then
+      return 1
+    fi
+    printf 'heartbeat received from %s\n' "$NODE_ID"
+  fi
+}
+
+register_node || exit 1
+
 printf 'Nothing was started: the units were written but not enabled or started, and no worker, server or timer runs. Source node.env and start the node workers yourself.\n'

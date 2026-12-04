@@ -105,6 +105,9 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
     concurrencyCap: positiveNumber(spec.concurrencyCap, 'concurrencyCap'),
     pauseRules: spec.pauseRules && typeof spec.pauseRules === 'object' ? spec.pauseRules : (previous.pauseRules || {}),
     lastSeen: previous.lastSeen || null,
+    lanes: Array.isArray(spec.lanes) ? spec.lanes : (previous.lanes || []),
+    hourlyPrice: numberOrNull(spec.hourlyPrice),
+    startTimeout: positiveNumber(spec.startTimeout, 'startTimeout'),
   };
   nodes[spec.id] = record;
   let token = null;
