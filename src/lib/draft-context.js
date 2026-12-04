@@ -279,6 +279,18 @@ function filedUiVisibilityCandidatePaths(evidenceText) {
 // instead. Only on a FRESH task -- a retry / re-scoped / already-decomposed task has
 // specific feedback to act on and skips this. The decompose verdict flows straight to
 // review -> coordinator exactly like a RESOLUTION: decompose from the agentic pass.
+// Feature Forge's File button writes `promptContext.raisedFrom` as
+// `feature-forge:<file-path>/<item-label>` (e.g. 'feature-forge:src/foo.js/FF-1'). A
+// Feature Forge piece is already the output of a decomposition -- re-splitting it costs
+// a cloud call plus a review round and lands nothing (the parent Grill pass already did
+// the work). Skip the preliminary size check for these; the full agentic pass can still
+// answer RESOLUTION: decompose if the work really is too big, only the preliminary cheap
+// split is bypassed.
+function isFeatureForgeTask(task) {
+  const raisedFrom = task?.promptContext?.raisedFrom;
+  return typeof raisedFrom === 'string' && raisedFrom.startsWith('feature-forge:');
+}
+
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
   // Stamp the shape HERE (2026-12-03): shapeBlocksDecompose below reads task.shape, which used to be written only later inside the agentic pass
@@ -290,6 +302,7 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     && !task.autoDecomposeCount
     && !task.atomic // a file-decompose child IS the output of a decomposition -- re-splitting it loops
     && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
+    && !isFeatureForgeTask(task) // a Feature Forge piece (promptContext.raisedFrom) is already a decomposition leaf -- never split it again here
     && !shapeBlocksDecompose(task) // a one-file-fix (task-shape.js) is off the table for the preliminary split
     && task.adhocResolution !== 'decompose';
   if (preliminaryDecomposeEnabled && isFreshAdhoc) {
@@ -488,4 +501,11 @@ async function draftResearchBranch(task, { recordModelCall, draftResearchImpleme
   return { succeeded: true, blocked: false };
 }
 
-module.exports = { resolveDraftContext, runStalenessFastpath, draftAdhocBranch, draftResearchBranch, runUiVisibilityFastpath };
+module.exports = {
+  resolveDraftContext,
+  runStalenessFastpath,
+  runPreliminaryDecomposeGate,
+  draftAdhocBranch,
+  draftResearchBranch,
+  runUiVisibilityFastpath,
+};
