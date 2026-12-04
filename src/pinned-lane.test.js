@@ -403,6 +403,23 @@ test('a task in queue/review/ pins with kind review and stamps pinnedWorker', ()
   assert.equal(t.pinnedWorker, LANE);
 });
 
+test('a pin whose lane was already on before the pin leaves the lane on and the gateway up after the task', () => {
+  const w = world();
+  const p = w.task('tw1');
+  pl.pinTaskToLane('tw1', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(pl.readPin(LANE, w.env).wasOnBeforePin, false, 'a pin from an off lane records it was off');
+  const pin = { ...pl.readPin(LANE, w.env), wasOnBeforePin: true };
+  fs.writeFileSync(path.join(w.d('pins'), `${LANE}.json`), JSON.stringify(pin));
+  fs.unlinkSync(p); // the task left the lane
+  const out = pl.settlePins({ env: w.env })[0];
+  assert.equal(out.settled, true);
+  assert.equal(out.laneOff, false);
+  assert.equal(isSwitchedOff(LANE, w.env), false, 'the lane stays on');
+  assert.equal(w.active(), true, 'the gateway stays up');
+  assert.equal(w.calls().some((c) => / stop /.test(c)), false, 'no stop call for a lane that stays on');
+  assert.equal(pl.readPin(LANE, w.env), null);
+});
+
 test('a review pin is refused when the lane drafted the task', () => {
   const w = world();
   fs.mkdirSync(w.d('queue', 'review'));
