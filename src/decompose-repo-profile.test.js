@@ -54,4 +54,50 @@ describe('buildRepoProfile', () => {
       name: 'TypeError',
     });
   });
+
+  // --- language profile tests ---
+
+  it('Python-only fixture: language.extensions and language.folders', () => {
+    const paths = [
+      'tools/grillbot/answer.py',
+      'tools/grillbot/process_nc_tick.py',
+      'tests/test_answer.py',
+      'tests/test_process.py',
+    ];
+    const { language } = buildRepoProfile(paths);
+    assert.deepEqual(language.extensions, ['py']);
+    // Only top-level folders containing .py files are source folders.
+    assert.deepEqual(language.folders.sort(), ['tests/', 'tools/grillbot/'].sort());
+  });
+
+  it('language.folders excludes non-source folders (docs/ with only .md)', () => {
+    const paths = [
+      'tools/grillbot/answer.py',
+      'docs/guide.md',
+      'docs/README.md',
+    ];
+    const { language } = buildRepoProfile(paths);
+    assert.deepEqual(language.extensions, ['md', 'py']);
+    // md is dominant (2 files) vs py (1 file), so docs/ is the source folder.
+    assert.deepEqual(language.folders, ['docs/']);
+  });
+
+  it('language.folders is empty when all files are in root', () => {
+    const paths = ['setup.py', 'README.md', 'LICENSE'];
+    const { language } = buildRepoProfile(paths);
+    assert.deepEqual(language.folders, []);
+  });
+
+  it('language.extensions is sorted and unique', () => {
+    const paths = ['a/x.py', 'b/y.js', 'c/z.py', 'd/w.js'];
+    const { language } = buildRepoProfile(paths);
+    assert.deepEqual(language.extensions, ['js', 'py']);
+  });
+
+  it('parentNamedFiles is passed through', () => {
+    const paths = ['a/x.py'];
+    const named = ['tools/grillbot/answer.py', 'tests/test_answer.py'];
+    const { parentNamedFiles } = buildRepoProfile(paths, { parentNamedFiles: named });
+    assert.deepEqual(parentNamedFiles, named);
+  });
 });

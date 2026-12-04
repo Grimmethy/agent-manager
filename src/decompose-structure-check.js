@@ -24,6 +24,173 @@ const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText
 const DECOMPOSE_RE = /RESOLUTION:\s*decompose\b/i;
 const MAX_PARSE_ATTEMPTS = 400;
 
+// Language / cross-repo validation for decompose pieces.
+//
+// A proposed piece's Files: must use an extension the target repo actually
+// has (language.extensions), must live under a top-level folder the target
+// repo uses for source (language.folders), and must not cite paths that
+// belong to another repo (cross-repo references). Rejection happens before
+// the hub is created so a wrong-language split never lands in the queue.
+const CROSS_REPO_PREFIX = 'A piece may not cite files from another repo as its own targets.';
+const WRONG_LANGUAGE_PREFIX = 'Piece proposes files in a language or folder the target repo does not use.';
+
+// Pull file paths out of a piece's rawText. Looks for:
+//  - "Files:" / "Files:" block (markdown list or inline comma-separated)
+//  - "Files:" followed by a fenced ``` block with paths
+//  - Common patterns like "create:", "build:", "implement:" followed by file paths
+// Returns an array of path strings (may be empty).
+function extractPieceFiles(rawText) {
+  if (typeof rawText !== 'string') return [];
+  const lines = rawText.split('\n');
+  const files = [];
+  let inFence = false;
+  let expectFiles = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    // Inside a fenced block that follows a header.
+    if (inFence) {
+      if (trimmed.startsWith('```')) {
+        inFence = false;
+        continue;
+      }
+      const p = trimmed.replace(/^[-*]\s+/, '').replace(/^\d+\.\s+/, '').trim();
+      if (p && !p.startsWith('```')) files.push(p);
+      continue;
+    }
+
+    // Detect a header that introduces file paths (e.g. "Files:", "Build these files:", "Create:").
+    const fileHeaderMatch = trimmed.match(/^(files?|create|build|implement|add|write)\b.*[:\-]?\s*$/i);
+    if (fileHeaderMatch) {
+      expectFiles = true;
+      inFence = true;
+      continue;
+    }
+
+    // Inline "Files: path1, path2" or similar.
+    const inlineMatch = trimmed.match(/^(files?|create|build|implement|add|write)\b.*[:\-]\s*(.+)$/i);
+    if (inlineMatch) {
+      const rest = inlineMatch[2].trim();
+      // Split on commas or whitespace, filter empty.
+      for (const token of rest.split(/[\s,]+/)) {
+        const t = token.trim();
+        if (t && !t.startsWith('```') && t.includes('.')) files.push(t);
+      }
+      expectFiles = false;
+      continue;
+    }
+
+    // If we're expecting files (after a header), look for paths in the line.
+    if (expectFiles) {
+      // Match lines that look like file paths (contain a dot and/or slash).
+      const pathMatch = trimmed.match(/^[-*]?\s*(.+?\.[a-zA-Z0-9]+(?:\/[^\s,]+)*)/);
+      if (pathMatch) {
+        const p = pathMatch[1].trim();
+        if (p && !p.startsWith('```')) files.push(p);
+      }
+    }
+  }
+  return files;
+}
+
+// Does a proposed file path reference another repo?
+// Heuristic: a path that starts with a known repo name followed by `/` and
+// the repo name is not the target repo's name. We compare against
+// `crossRepoNames` (a list of repo names this decompose should NOT touch).
+function isCrossRepoFile(filePath, crossRepoNames, targetRepoName) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  const parts = filePath.split('/');
+  if (parts.length < 2) return false;
+  const top = parts[0];
+  // If the top-level dir is a known cross-repo name and not the target repo, flag it.
+  if (crossRepoNames.includes(top) && top !== targetRepoName) return true;
+  // Also flag absolute-style references (e.g. `/src/local-client.js`).
+  if (filePath.startsWith('/') && crossRepoNames.some((n) => filePath.includes(`/${n}/`) || filePath.endsWith(`/${n}`))) return true;
+  return false;
+}
+
+// Validate a single piece's files against the repo profile.
+// Returns null if valid, or a { verdict, reason } object describing the failure.
+function validatePieceFiles(piece, repoProfile, { crossRepoNames = [], targetRepoName = '' } = {}) {
+  const files = extractPieceFiles(piece && piece.rawText);
+  if (!files.length) return null; // no Files: block → not actionable
+
+  const exts = repoProfile && repoProfile.language ? repoProfile.language.extensions : [];
+  const folders = repoProfile && repoProfile.language ? repoProfile.language.folders : [];
+
+  for (const f of files) {
+    // 1. Cross-repo check first (most specific failure).
+    if (isCrossRepoFile(f, crossRepoNames, targetRepoName)) {
+      return {
+        verdict: 'blocked',
+        reason: `${CROSS_REPO_PREFIX} "${f}" references another repo.`,
+      };
+    }
+
+    // 2. Extension check.
+    const dotIdx = f.lastIndexOf('.');
+    const ext = dotIdx === -1 ? '' : f.slice(dotIdx + 1).toLowerCase();
+    if (ext && !exts.includes(ext)) {
+      return {
+        verdict: 'blocked',
+        reason: `${WRONG_LANGUAGE_PREFIX} Extension ".${ext}" is not used by the target repo (known: ${exts.join(', ') || '(none)'}).`,
+      };
+    }
+
+    // 3. Folder check: file path must live under one of the repo's source folders.
+    // language.folders contains the actual subdirectories with source files (e.g.
+    // "tools/grillbot/" not just "tools/"), so we check if the file's directory
+    // prefix starts with any of them.
+    const fileDir = f.includes('/') ? f.slice(0, f.lastIndexOf('/') + 1) : '';
+    if (fileDir && !folders.some((sf) => fileDir.startsWith(sf))) {
+      return {
+        verdict: 'blocked',
+        reason: `${WRONG_LANGUAGE_PREFIX} File "${f}" is not under any source folder of the target repo (known: ${folders.length ? folders.join(', ') : '(none)'}).`,
+      };
+    }
+  }
+  return null;
+}
+
+// Run language/repo validation on every piece in a decompose draft.
+// Returns null if all pieces pass, or the first failure found.
+function runLanguageCheck(task, implementResponse, repoProfile, { crossRepoNames = [], targetRepoName = '' } = {}) {
+  if (!repoProfile || !repoProfile.language) return null;
+  const text = String(implementResponse || '');
+  if (!/RESOLUTION:\s*decompose\b/i.test(text)) return null;
+
+  const arr = parseSubTaskArray(text);
+  if (!Array.isArray(arr) || !arr.length) return null;
+
+  for (let i = 0; i < arr.length; i++) {
+    const piece = arr[i];
+    const result = validatePieceFiles(piece, repoProfile, { crossRepoNames, targetRepoName });
+    if (result) {
+      return {
+        ...result,
+        pieceIndex: i,
+        excerpt: String((piece && piece.title) || '').slice(0, 80),
+      };
+    }
+  }
+  return null;
+}
+
+module.exports = {
+  runDecomposeStructureCheck,
+  parseSubTaskArray,
+  invalidElementProblem,
+  REQUIRED_PREFIX,
+  HUB_PIECE_PREFIX,
+  CROSS_REPO_PREFIX,
+  WRONG_LANGUAGE_PREFIX,
+  extractPieceFiles,
+  isCrossRepoFile,
+  validatePieceFiles,
+  runLanguageCheck,
+};
+
 function isEnabled() {
   return process.env.AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK !== 'false';
 }
@@ -107,7 +274,14 @@ function invalidElementProblem(arr) {
 }
 
 // null = pass (or not applicable). { verdict:'blocked', reason, excerpt } = structural defect.
-function runDecomposeStructureCheck(task, implementResponse) {
+//
+// Options (third param): { repoProfile, crossRepoNames, targetRepoName } for
+// language / cross-repo validation. repoProfile is the output of
+// buildRepoProfile() from the target repo's git ls-files. crossRepoNames is
+// a list of repo names this decompose must NOT touch (e.g. ['agent-manager']
+// when the target is 'grillbot'). targetRepoName is the name of the repo
+// being decomposed (used for cross-repo heuristic).
+function runDecomposeStructureCheck(task, implementResponse, options = {}) {
   if (!isEnabled()) return null;
   const text = String(implementResponse || '');
   if (!isDecompose(task, text)) return null;
@@ -139,6 +313,18 @@ function runDecomposeStructureCheck(task, implementResponse) {
       }
       return { verdict: 'pass', advisories: [`piece-contract check (report mode, nothing refused): ${detail}${findings.length > 1 ? `; ${findings.length - 1} more piece(s) flagged` : ''}`], excerpt };
     }
+  }
+  // Language / cross-repo validation (only when a repo profile is supplied).
+  const langResult = runLanguageCheck(task, text, options.repoProfile, {
+    crossRepoNames: options.crossRepoNames || [],
+    targetRepoName: options.targetRepoName || '',
+  });
+  if (langResult) {
+    return {
+      verdict: 'blocked',
+      reason: langResult.reason,
+      excerpt,
+    };
   }
   return null;
 }
