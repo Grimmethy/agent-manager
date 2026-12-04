@@ -83,3 +83,19 @@ test('--lock file is removed even when readFailures throws', async () => {
   assert.equal(res.exitCode, 1);
   assert.equal(fs.existsSync(lockPath), false, 'lock file should be removed even on error');
 });
+
+test('read mode prints grillModels when the reader returns a report (FF-3)', async () => {
+  const report = { rows: [{ cause: CAUSE, failureCount: 1, grillModels: { 'local/ornith:35b': 1 } }], grillModels: [{ model: 'local/ornith:35b', pieces: 1 }] };
+  const res = await run([], { readFailures: async () => report, marksPath: tmpMarks() });
+  assert.equal(res.exitCode, 0);
+  assert.deepEqual(JSON.parse(res.stdout), { rows: report.rows, resolved: {}, grillModels: report.grillModels });
+});
+
+test('--refresh writes grillModels into the cache when the reader returns a report (FF-3)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'failures-cli-'));
+  const cachePath = path.join(dir, 'cache.json');
+  const report = { rows: [], grillModels: [{ model: 'none', pieces: 2 }] };
+  const res = await run(['--refresh', '--lock', path.join(dir, 'lock')], { readFailures: async () => report, marksPath: tmpMarks(), cachePath, clock: () => 0 });
+  assert.equal(res.exitCode, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(cachePath, 'utf8')).grillModels, report.grillModels);
+});

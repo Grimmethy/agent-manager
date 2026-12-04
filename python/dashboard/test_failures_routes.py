@@ -147,6 +147,53 @@ class FailuresRoutesTest(unittest.TestCase):
         self.assertIn("efresh", resp.get_data(as_text=True))
         mock_popen.assert_not_called()
 
+    # ---- FF-3: the Grill model column and the grouping by Grill model ----
+
+    GRILL = {
+        "model": "local/ornith:35b-test",
+        "pieces": 4,
+        "cleanFirstPass": 1,
+        "failedThenPassed": 1,
+        "carriedByHand": 1,
+        "carriedBySonnet": 0,
+        "carriedByOpus": 0,
+        "notYetBuilt": 1,
+        "firstFailureCauses": {"plan-missing-file": 2},
+        "taskIds": ["a", "b", "c", "d"],
+    }
+
+    def _grill_cache(self):
+        row = dict(ROW, grillModels={"claude/unknown": 2})
+        return dict(CACHE_BODY, rows=[row], grillModels=[self.GRILL])
+
+    def test_json_carries_the_grouped_grill_models_from_the_cache(self):
+        with mock.patch.object(failures_mod, "_read_cache", return_value=(self._grill_cache(), 1)):
+            body = self.client.get("/failures.json").get_json()
+        self.assertEqual(body["grillModels"], [self.GRILL])
+        self.assertEqual(body["rows"][0]["grillModels"], {"claude/unknown": 2})
+
+    def test_json_without_grill_models_in_the_cache_gives_an_empty_list(self):
+        with mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 1)):
+            body = self.client.get("/failures.json").get_json()
+        self.assertEqual(body["grillModels"], [])
+
+    def test_page_shows_the_grill_model_column_and_a_link_to_the_grouping(self):
+        with mock.patch.object(failures_mod, "_read_cache", return_value=(self._grill_cache(), 1)):
+            html = self.client.get("/failures").get_data(as_text=True)
+        self.assertIn("<th>Grill model</th>", html)
+        self.assertIn("claude/unknown: 2", html)
+        self.assertIn("group=grill-model", html)
+        self.assertNotIn('id="grill-model-table"', html)
+
+    def test_page_grouped_by_grill_model_shows_one_row_per_model(self):
+        with mock.patch.object(failures_mod, "_read_cache", return_value=(self._grill_cache(), 1)):
+            html = self.client.get("/failures?group=grill-model").get_data(as_text=True)
+        self.assertIn('id="grill-model-table"', html)
+        self.assertIn("<td>local/ornith:35b-test</td>", html)
+        self.assertIn("<td>4</td>", html)
+        self.assertIn("plan-missing-file: 2", html)
+        self.assertNotIn(ROW["cause"], html)
+
     # ---- POST /failures/<cause>/resolved (existing behavior) ----
 
     def test_post_cli_exit_2_is_400(self):

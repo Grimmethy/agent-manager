@@ -17,11 +17,13 @@
 //
 //   readFailures({ days = 7, projectsPath, frictionLedgerPath, now }) -> Promise of [{ cause, failureCount, tasksHit, firstFailures, firstFailureAt, resolvedCount,
 //                   carries: { byHand, sonnet, opus }, taskIds, examples, perDay: { 'YYYY-MM-DD': { events, carries } } }], most failures first
+//   readFailureReport(same options, featuresDir) -> Promise of { rows: the rows above, each with grillModels, grillModels: pieces per Grill model } (FF-3)
 //   classify(detail, rec) -> cause name (rec: the record, read only when the event has no detail); CATEGORIES is the ordered rule list (first match wins); anything else is 'unclassified' (with up to 5 example task ids).
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { grillModelLookup, groupByGrillModel } = require('./grill-model');
 
 const FAIL_STAGES = new Set(['blocked', 'needs-clarification', 'apply-failed', 'plan-rejected']);
 const DONE_SUBDIRS = ['_archived_no_action', '_superseded'];
@@ -151,19 +153,33 @@ function carryRows(ledgerPath) {
 
 const dayOf = (t) => new Date(t).toISOString().slice(0, 10);
 
-async function readFailures({ days = 7, projectsPath, frictionLedgerPath, now } = {}) {
+function windowOf({ days = 7, projectsPath, frictionLedgerPath, now } = {}) {
   const nowMs = typeof now === 'number' ? now : (now instanceof Date ? now.getTime() : Date.now());
-  const since = nowMs - days * DAY_MS;
-  const pPath = projectsPath || process.env.AGENT_MANAGER_PROJECTS_PATH || path.join(coreRoot(), 'projects.json');
-  const lPath = frictionLedgerPath || path.join(os.homedir(), '.local', 'state', 'agent-manager', 'friction-ledger.jsonl');
-  const records = loadRecords(pPath);
+  return {
+    nowMs,
+    since: nowMs - days * DAY_MS,
+    pPath: projectsPath || process.env.AGENT_MANAGER_PROJECTS_PATH || path.join(coreRoot(), 'projects.json'),
+    lPath: frictionLedgerPath || path.join(os.homedir(), '.local', 'state', 'agent-manager', 'friction-ledger.jsonl'),
+  };
+}
 
-  // tasks carried by hand: a CARRIED BY HAND record naming the task id
+// tasks carried by hand: a CARRIED BY HAND record naming the task id
+function handCarryTexts(records) {
   const carryTexts = [];
   for (const rec of records.values()) {
     const raw = rec.promptContext && typeof rec.promptContext.rawText === 'string' ? rec.promptContext.rawText : '';
     if (raw.startsWith('CARRIED BY HAND')) carryTexts.push(raw);
   }
+  return carryTexts;
+}
+
+async function readFailures(opts = {}) {
+  const { nowMs, since, pPath, lPath } = windowOf(opts);
+  return failureRows(loadRecords(pPath), { nowMs, since, lPath });
+}
+
+function failureRows(records, { nowMs, since, lPath }) {
+  const carryTexts = handCarryTexts(records);
 
   const causes = new Map();
   const row = (cause) => {
@@ -220,4 +236,41 @@ async function readFailures({ days = 7, projectsPath, frictionLedgerPath, now } 
   })).sort((a, b) => b.failureCount - a.failureCount || a.cause.localeCompare(b.cause));
 }
 
-module.exports = { readFailures, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
+// The Feature Forge folder: the registered feature-forge project's features/, else the sibling checkout's.
+function defaultFeaturesDir(pPath) {
+  const projects = readJson(pPath);
+  const ff = (Array.isArray(projects) ? projects : []).find((p) => p && p.repoRoot && path.basename(p.repoRoot) === 'feature-forge');
+  return path.join(ff ? ff.repoRoot : path.join(coreRoot(), '..', 'feature-forge'), 'features');
+}
+
+// FF-3: the cause rows of readFailures, each with grillModels { '<Grill model>': tasks hit }, plus grillModels: the Feature Forge pieces grouped by the
+// model that grilled their feature (src/lib/grill-model.js). One read of the queues serves both.
+async function readFailureReport(opts = {}) {
+  const { nowMs, since, pPath, lPath } = windowOf(opts);
+  const records = loadRecords(pPath);
+  const modelOf = grillModelLookup(records, opts.featuresDir || defaultFeaturesDir(pPath));
+  const rows = failureRows(records, { nowMs, since, lPath }).map((r) => {
+    const counts = {};
+    for (const id of r.taskIds) { const m = modelOf(id); counts[m] = (counts[m] || 0) + 1; }
+    return { ...r, grillModels: counts };
+  });
+  const carryTexts = handCarryTexts(records);
+  const ledger = new Map();
+  for (const c of carryRows(lPath)) {
+    const t = ms(c.at);
+    const id = String(c.task || c.taskId || '');
+    if (!id || t === null || t < since || t > nowMs) continue;
+    const model = String(c.carryModel || '').toLowerCase();
+    const which = model.includes('opus') ? 'opus' : model.includes('sonnet') ? 'sonnet' : null;
+    if (which && ledger.get(id) !== 'opus') ledger.set(id, which);
+  }
+  const grillModels = groupByGrillModel({
+    records, modelOf, since, nowMs, failStages: FAIL_STAGES,
+    isCarriedByHand: (id) => carryTexts.some((t) => t.includes(id)),
+    ledgerModel: (id) => ledger.get(id) || null,
+    classifyFirst: (rec, event) => classify(event.detail, rec),
+  });
+  return { rows, grillModels };
+}
+
+module.exports = { readFailures, readFailureReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
