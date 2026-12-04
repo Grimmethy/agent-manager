@@ -22,7 +22,7 @@
 //     must have an entry the task's raisedFrom starts with.
 //
 // Pure function, no I/O. Returns true/false.
-function taskMatchesScope({ scopeLane, task, instanceId, raisedFromPrefix }) {
+function taskMatchesScope({ scopeLane, task, instanceId, raisedFromPrefix, project }) {
   if (!scopeLane || !task || typeof task !== 'object') return true;
   // Pinned to this instance: exempt from scope filtering entirely.
   if (task.pinnedWorker === instanceId) return true;
@@ -32,7 +32,7 @@ function taskMatchesScope({ scopeLane, task, instanceId, raisedFromPrefix }) {
                          !!(raisedFromPrefix && raisedFromPrefix.length > 0);
   if (!hasConstraints) return true;
 
-  const taskProject = task.project;
+  const taskProject = project;
   const taskRaisedFrom = task.raisedFrom;
 
   // Both fields must be present when constraints exist.
@@ -55,9 +55,9 @@ function taskMatchesScope({ scopeLane, task, instanceId, raisedFromPrefix }) {
 }
 
 // Determine the reason a task was skipped by the scope filter. Pure, for onSkip callbacks.
-function scopeSkipReason({ scopeLane, task, raisedFromPrefix }) {
+function scopeSkipReason({ scopeLane, task, raisedFromPrefix, project }) {
   if (!scopeLane || !task || typeof task !== 'object') return 'scope-match';
-  const taskProject = task && task.project;
+  const taskProject = project;
   const taskRaisedFrom = task && task.raisedFrom;
   if (!taskProject || !taskRaisedFrom) return 'scope-raisedfrom-missing';
   if (scopeLane.projects && scopeLane.projects.length > 0 && !scopeLane.projects.includes(taskProject)) {
