@@ -29,6 +29,7 @@ const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { countHeldTasks } = require('./node-pull-entry.js');
+const { readLoadedSha } = require('./node-loaded-sha.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
 
@@ -74,6 +75,13 @@ function readCodeSha(dir, deps = {}) {
 function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   let codeSha = null;
   try { codeSha = readCodeSha(deps.codeDir, deps); } catch (e) { codeSha = null; }
+  // What the running units loaded (src/node-loaded-sha.js). The unit-start writer records it under <AGENT_MANAGER_PIPELINE_DIR>/instances, so read the same
+  // place; a directory the caller names (deps.instancesDir or deps.pipelineDir, tests) wins. Report-only: any failure leaves it null.
+  let loadedSha = null;
+  try {
+    const loadedPipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+    loadedSha = readLoadedSha(loadedPipelineDir && !deps.instancesDir && !deps.pipelineDir ? { ...deps, pipelineDir: loadedPipelineDir } : deps);
+  } catch (e) { loadedSha = null; }
   // Per-tick scan cost: countHeldTasks walks the pipeline queue directories.
   // A failure here is report-only and must not break the heartbeat post.
   let held_total = null, held_counted = null, duplicates_ignored = null;
@@ -95,6 +103,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     paused: readPause('node', env, now) !== null,
     at: new Date(now).toISOString(),
     codeSha,
+    loadedSha,
     held_total,
     held_counted,
     duplicates_ignored,
