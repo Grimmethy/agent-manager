@@ -357,12 +357,46 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
             task.applyRetryNote = `stale context: ${classification.detail} -- redraft against current code`;
           } else if (classification.classification === 'malformed_hunk') {
             task.applyRetryNote = `malformed hunk: ${classification.detail} -- regenerate the edit`;
+          } else if (classification.classification === 'missing_file') {
+            // Missing file: do NOT retry (a deleted file won't reappear), escalate with
+            // the missing path named clearly so a human can decide whether to archive or
+            // re-draft with a different target. This prevents the stalled-task worker's
+            // "patch does not apply" bucket from catching tasks that are genuinely
+            // editing a file that no longer exists.
+            if (needsClarificationDir && !alreadyEscalatedSinceLastReadmission(task)) {
+              step = 'record';
+              task.needsClarification = {
+                reason: 'missing-file',
+                openQuestions: [
+                  `Apply failed because the patch references a file that does not exist in the repo: ${classification.detail}`,
+                  `The file "${classification.detail.match(/does not exist in the repo: (.+)$/)?.[1] || 'unknown'}" is missing. Confirm whether it was deleted (archive this task) or whether the task should target a different file (requeue with corrected scope).`,
+                ],
+              };
+              appendHistoryEvent(task, 'needs-clarification', `escalated: missing file (${classification.detail})`);
+              if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:missing-file', pipelineDir });
+              step = 'write';
+              fs.mkdirSync(needsClarificationDir, { recursive: true });
+              fs.writeFileSync(path.join(needsClarificationDir, name), JSON.stringify(task, null, 2));
+              step = 'unlink';
+              fs.unlinkSync(filePath);
+              summary.exhausted++;
+              continue;
+            }
           }
         } catch (classifyErr) {
           // Classification is best-effort; a failure here should not block the retry.
           console.warn('[apply-retry-check] patch classification failed:', classifyErr.message);
         }
       }
+
+      // Skip retry for missing_file -- a deleted file won't reappear, and retrying
+      // only burns a redraft cycle on a task that structurally cannot apply. The
+      // classification block above already escalated missing_file to needs-clarification
+      // if it was detected; if we reach here, the classifier didn't detect it (e.g.
+      // the file exists in the repo but not in the apply clone), so fall through to
+      // the normal retry logic.
+      // (No-op guard: the missing_file branch above uses `continue`, so we only reach
+      // here if classification was not missing_file or the escalation was skipped.)
 
       // Approved record hit a transient network error at apply: re-apply the approved result (never redraft it). Bounded by its own counter,
       // which never touches applyRetryCount, so a long outage cannot burn the redraft budget.
