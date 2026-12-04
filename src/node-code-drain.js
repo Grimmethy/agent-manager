@@ -14,6 +14,7 @@ const childProcess = require('child_process');
 const { PENDING_FILE, AUDIT_FILE } = require('./node-code-restart.js');
 const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
 const { isPidAlive } = require('./pid-check.js');
+const { readMarker, writeMarker, MARKER_FILE } = require('./node-code-rollback.js');
 
 const defaultNotify = notifyModule.notify || notifyModule;
 
@@ -206,6 +207,12 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   }
 
   writeRecord(file, { ...record, restartAttempted: true, restartAt: at });
+  const marker = readMarker(pipelineDir);
+  if (marker) {
+    try {
+      writeMarker(pipelineDir, { ...marker, restartAttemptedAt: at });
+    } catch (e) { /* the marker write is best effort */ }
+  }
   let failed = 0;
   const failedNames = [];
   for (const step of steps) {
