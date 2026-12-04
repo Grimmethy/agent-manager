@@ -697,16 +697,6 @@ const TAB_COUNT_SEVERITY_THRESHOLDS = {
 // tick). Every other model-calling lane (worker-* / reviewer) only ever calls Ornith, so
 // its dropdown stays a plain Ollama-only list with no prefix. watchdog gets no dropdown at
 // all -- it never calls a model (queue-watcher.sh always heartbeats model="").
-// Manual "pause Claude" kill switch (Grimmethy, 2026-08-25: "I need a way to pause the
-// claude use... preserve the tokens since I know I'm very likely to hit my weekly
-// limit"). Global, not per-instance -- see the Node pause reader's own header for why
-// (adhoc's real Claude spend happens on whichever lane's task escalates there, not
-// exclusively worker-reasoning). Every Claude-lane gate this pipeline already has
-// (the plan-call budget-aware override, worker-reasoning's own whole-tick gate,
-// review-runner.sh's per-item gate, and adhoc/research's own unconditional implement
-// calls) checks this same dashboard-settings.json field -- flipping it here takes effect
-// on those daemons' very next tick, no restart needed, same as the per-instance model
-// override above.
 // Which worker card is expanded to show its last-10-completed-tasks list (2026-08-23,
 // "When I click on a worker to expand it's information I'd like to see a list of the
 // last 10 tasks it completed."). At most one at a time, like a details/summary accordion;

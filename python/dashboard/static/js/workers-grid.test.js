@@ -1,7 +1,7 @@
 'use strict';
 // Run: node --test python/dashboard/static/js/workers-grid.test.js
 // Third restyle slice (2026-11-02): the Workers tab's remaining off-grid values after the shared component rules moved onto the 4px grid: the filter bar and
-// Claude-pause label, the model select margin, the recent-tasks list, the state timers (11px), the cloud-spend box, and the task-history rules the detail modals share.
+// the model select margin, the recent-tasks list, the state timers (11px), the cloud-spend box, and the task-history rules the detail modals share.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
