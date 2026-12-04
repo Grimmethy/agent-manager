@@ -34,7 +34,7 @@ test('recordApply writes the marker with the default 10 minute deadline, restart
   const fs = memFs();
   const marker = apply(fs);
   assert.equal(DEFAULT_MINUTES, 10);
-  assert.deepEqual(marker, { previous: OLD, target: NEW, deadline: new Date(T0 + 10 * MIN).toISOString(), restartDone: false, state: 'applying' });
+  assert.deepEqual(marker, { previous: OLD, target: NEW, deadline: new Date(T0 + 10 * MIN).toISOString(), restartDone: false, restartAttemptedAt: null, state: 'applying' });
   assert.deepEqual(JSON.parse(fs.files[MARKER]), marker);
   assert.equal(Object.keys(fs.files).length, 1);
 });
@@ -306,4 +306,62 @@ test('with a real git repo the checkout goes back to the previous sha and the ba
   assert.equal(nodeFs.existsSync(path.join(pipe, 'instances', 'code-rollback.json')), false);
   assert.equal(notify.calls.length, 1);
   nodeFs.rmSync(dir, { recursive: true, force: true });
+});
+
+// FF-10/10b: judge with restartAttemptedAt (drain-limit aware).
+const R0 = Date.UTC(2026, 11, 1, 8, 0, 0);
+const ROLLBACK_MIN = 10;
+const DRAIN_MAX_MIN = 30;
+
+function applyWithRestart(fs, extra = {}) {
+  const marker = recordApply({ pipelineDir: PIPE, previous: OLD, target: NEW, env: {}, now: R0, fs });
+  const restartAt = new Date(R0 + 5 * MIN).toISOString();
+  const updated = { ...marker, restartAttemptedAt: restartAt };
+  fs.writeFileSync(MARKER, `${JSON.stringify(updated, null, 2)}\n`);
+  return { marker, restartAt };
+}
+
+function askWithRestart(fs, extra = {}) {
+  return judge({ pipelineDir: PIPE, heartbeatOk: true, reportedSha: NEW, now: R0 + 11 * MIN, fs, ...extra });
+}
+
+test('busy lane at 11 minutes with restartAttemptedAt returns waiting (within drain limit)', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = askWithRestart(fs);
+  assert.equal(result.decision, 'waiting');
+  assert.equal(result.previous, OLD);
+  assert.equal(result.target, NEW);
+});
+
+test('busy lane past drain limit (30+ min) with restartAttemptedAt returns rollback', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: true, reportedSha: NEW, now: R0 + 36 * MIN, fs });
+  assert.equal(result.decision, 'rollback');
+  assert.equal(result.previous, OLD);
+  assert.equal(result.target, NEW);
+});
+
+test('failed restart returns rollback at effective deadline (restartAttemptedAt + 10 min)', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: false, now: R0 + 36 * MIN, fs });
+  assert.equal(result.decision, 'rollback');
+});
+
+test('idle node with restartAttemptedAt still judged good when restartDone and heartbeat ok', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  markRestartDone({ pipelineDir: PIPE, fs });
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: true, reportedSha: NEW, now: R0 + 20 * MIN, fs });
+  assert.equal(result.decision, 'good');
+  assert.equal(MARKER in fs.files, false);
+});
+
+test('unanswered heartbeat with restartAttemptedAt still triggers rollback at effective deadline', () => {
+  const fs = memFs();
+  applyWithRestart(fs);
+  const result = judge({ pipelineDir: PIPE, heartbeatOk: false, reportedSha: undefined, now: R0 + 36 * MIN, fs });
+  assert.equal(result.decision, 'rollback');
 });
