@@ -84,10 +84,10 @@ function readLaneStatuses(pipelineDir) {
   return statuses;
 }
 
-// Default drafts reader (ASSUMPTION, verify against the drafting code): true when any folder under <pipelineDir>/drafting holds a
+// Default drafts reader: true when any folder under <pipelineDir>/queue/drafting holds a
 // non-hidden entry. A folder that cannot be read counts as busy (conservative).
 function draftingHasTask(pipelineDir) {
-  const root = path.join(pipelineDir, 'drafting');
+  const root = path.join(pipelineDir, 'queue', 'drafting');
   let folders;
   try {
     folders = fs.readdirSync(root, { withFileTypes: true });
