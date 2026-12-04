@@ -16,11 +16,74 @@ function tmp() {
   return { root, pipe: path.join(root, 'pipe'), repo: path.join(root, 'repo') };
 }
 
-function provision(args) {
-  return spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8', timeout: 60000 });
+const NODES = fs.mkdtempSync(path.join(os.tmpdir(), 'provision-node-registry-'));
+
+// A fake nvidia-smi that prints the given MiB, or fails (no GPU). It is placed first on PATH for one run.
+function fakeNvidiaSmi(mib) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-smi-'));
+  const body = mib === null ? 'exit 1\n' : `echo ${mib}\n`;
+  fs.writeFileSync(path.join(dir, 'nvidia-smi'), `#!/usr/bin/env bash\n${body}`, { mode: 0o755 });
+  return dir;
+}
+
+// The node's first heartbeat is seeded as a lastSeen in the future. registerNode keeps lastSeen, so the wait sees it at once.
+function seedHeartbeat(id) {
+  fs.writeFileSync(path.join(NODES, 'nodes.json'), JSON.stringify({ [id]: { id, lastSeen: '2999-01-01T00:00:00.000Z' } }));
+}
+
+// opts: gpuMib (null = no GPU), heartbeat (false = the node never beats), timeout (AGENT_MANAGER_NODE_START_TIMEOUT_SEC), env (extra variables).
+function provision(args, opts = {}) {
+  const { gpuMib = null, heartbeat = true, timeout = '2', env = {} } = opts;
+  if (heartbeat && args[0]) seedHeartbeat(args[0]);
+  else fs.rmSync(path.join(NODES, 'nodes.json'), { force: true });
+  const PATH = `${fakeNvidiaSmi(gpuMib)}:${process.env.PATH}`;
+  return spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8', timeout: 60000, env: { ...process.env, AGENT_MANAGER_NODES_DIR: NODES, AGENT_MANAGER_NODE_START_TIMEOUT_SEC: timeout, PATH, ...env } });
 }
 
 const read = (file) => fs.readFileSync(file, 'utf8');
+
+test('a 24 GB card gets an ornith:35b drafter and reviewer, both on the registry entry', () => {
+  const t = tmp();
+  const r = provision(['grimm', t.pipe, t.repo], { gpuMib: 24576 });
+  assert.equal(r.status, 0, r.stderr);
+  const lanes = JSON.parse(read(path.join(NODES, 'nodes.json'))).grimm.lanes;
+  assert.deepEqual(lanes.map((l) => l.role), ['drafter', 'reviewer']);
+  assert.ok(lanes.every((l) => l.provider === 'ollama' && l.model === 'ornith:35b'));
+});
+
+test('a card that fits one ornith:35b context gets one drafter lane', () => {
+  const t = tmp();
+  const r = provision(['grimm', t.pipe, t.repo], { gpuMib: 23700 });
+  assert.equal(r.status, 0, r.stderr);
+  const lanes = JSON.parse(read(path.join(NODES, 'nodes.json'))).grimm.lanes;
+  assert.deepEqual(lanes.map((l) => l.role), ['drafter']);
+});
+
+test('a card too small for one context, and a machine with no GPU, get the Haiku cloud lane only', () => {
+  for (const gpuMib of [21000, null]) {
+    const t = tmp();
+    const r = provision(['grimm', t.pipe, t.repo], { gpuMib });
+    assert.equal(r.status, 0, r.stderr);
+    const lanes = JSON.parse(read(path.join(NODES, 'nodes.json'))).grimm.lanes;
+    assert.deepEqual(lanes, [{ role: 'cloud', provider: 'cloud', model: 'haiku' }], String(gpuMib));
+  }
+});
+
+test('the hourly price and the start timeout are stored on the registry entry', () => {
+  const t = tmp();
+  const r = provision(['grimm', t.pipe, t.repo], { env: { AGENT_MANAGER_NODE_HOURLY_PRICE: '0.5' }, timeout: '7' });
+  assert.equal(r.status, 0, r.stderr);
+  const entry = JSON.parse(read(path.join(NODES, 'nodes.json'))).grimm;
+  assert.equal(entry.hourlyPrice, 0.5);
+  assert.equal(entry.startTimeoutSec, 7);
+});
+
+test('a node that sends no first heartbeat fails with a message naming the node and the timeout', () => {
+  const t = tmp();
+  const r = provision(['grimm', t.pipe, t.repo], { heartbeat: false, timeout: '1' });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /node grimm sent no first heartbeat within 1 s/);
+});
 
 test('the script is valid bash', () => {
   assert.equal(spawnSync('bash', ['-n', SCRIPT], { encoding: 'utf8' }).status, 0);

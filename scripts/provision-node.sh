@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provisions the pipeline directory of a NODE (multi-node plan, piece 7d): the machine that drafts tasks for wok. Run it on the node. It starts NOTHING (no worker,
-# server or timer) and never writes a token (tokens live in files the owner creates, mode 600, see docs/agents/nodes.md).
+# server or timer) and chooses the node's lanes from its GPU memory (docs/agents/lanes.md, ornith:35b), registers the node and issues its token (printed once) through src/node-registry.js, and waits for the node's first heartbeat (AGENT_MANAGER_NODE_START_TIMEOUT_SEC, default 300). Token files are the owner's, mode 600, see docs/agents/nodes.md.
 #
 # Usage: scripts/provision-node.sh <node-id> <pipeline-dir> <node-repo-dir> [unit-dir]
 #   [unit-dir] is optional and defaults to $HOME/.config/systemd/user (the systemd user unit directory).
@@ -34,6 +34,39 @@ done
 NODE_BIN="$(command -v node || true)"
 [[ -n "$NODE_BIN" ]] || { printf 'provision-node: node is not on PATH; install node first\n' >&2; exit 1; }
 case "$NODE_BIN" in /*) ;; *) printf 'provision-node: node path is not absolute: %s\n' "$NODE_BIN" >&2; exit 1 ;; esac
+
+# ornith:35b memory, measured 2026-10-27 (docs/agents/lanes.md, section "ornith:35b memory (measured 2026-10-27)"). MiB, rounded to the nearest MiB from GiB:
+# the 21.2 GiB weights and the 0.9 GiB per-context cost are measured on one context; the two-context figure (weights + 2 x per-context) is an ESTIMATE.
+ORNITH_35B_WEIGHTS_MIB=21708
+ORNITH_35B_CTX_MIB=922
+ORNITH_35B_HEADROOM_MIB=1024
+
+# Total VRAM in MiB of the first GPU: nvidia-smi, else rocm-smi, else nothing (exit 1, no output).
+gpu_total_mib() {
+  local out bytes
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    out="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)"
+    if [[ "$out" =~ ^[0-9]+$ ]]; then printf '%s\n' "$out"; return 0; fi
+  fi
+  if command -v rocm-smi >/dev/null 2>&1; then
+    bytes="$(rocm-smi --showmeminfo vram 2>/dev/null | grep -o 'Total Memory (B): [0-9]*' | awk '{print $NF}' | head -n 1 || true)"
+    if [[ "$bytes" =~ ^[0-9]+$ ]]; then printf '%s\n' "$(( bytes / 1048576 ))"; return 0; fi
+  fi
+  return 1
+}
+
+# The lanes a node gets from its GPU memory: two ornith:35b lanes (drafter + reviewer) when the card holds weights + 2 contexts + headroom; one when it
+# holds weights + 1 context + headroom; otherwise (or with no GPU) one cloud (Haiku) lane.
+choose_lanes_json() {
+  local total="$1"
+  local cloud='[{"role":"cloud","provider":"cloud","model":"haiku"}]'
+  local drafter='{"role":"drafter","provider":"ollama","model":"ornith:35b"}'
+  local reviewer='{"role":"reviewer","provider":"ollama","model":"ornith:35b"}'
+  if [[ -z "$total" ]]; then printf '%s' "$cloud"
+  elif (( total >= ORNITH_35B_WEIGHTS_MIB + 2 * ORNITH_35B_CTX_MIB + ORNITH_35B_HEADROOM_MIB )); then printf '[%s,%s]' "$drafter" "$reviewer"
+  elif (( total >= ORNITH_35B_WEIGHTS_MIB + ORNITH_35B_CTX_MIB + ORNITH_35B_HEADROOM_MIB )); then printf '[%s]' "$drafter"
+  else printf '%s' "$cloud"; fi
+}
 
 NODE_QUEUES=(pending adhoc drafting review blocked needs-clarification done node-outbox node-sent)
 for q in "${NODE_QUEUES[@]}"; do
@@ -144,4 +177,21 @@ printf '# AGENT_MANAGER_CLAIM_URL=\n# AGENT_MANAGER_NODE_TOKEN_FILE=\n# AGENT_MA
 printf 'wrote   %s\n' "$PIPELINE_DIR/node.env"
 
 [[ -d "$REPO_DIR" ]] || printf 'note: %s does not exist yet (the node repo is cloned separately)\n' "$REPO_DIR"
+# Registers the node (lanes, optional hourly price, start timeout) and issues its token (printed once, only when new). Then waits for the node's first
+# heartbeat: a missing heartbeat within AGENT_MANAGER_NODE_START_TIMEOUT_SEC (default 300) exits non-zero with a message naming the node and the timeout.
+START_TIMEOUT="${AGENT_MANAGER_NODE_START_TIMEOUT_SEC:-300}"
+[[ "$START_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || refuse "AGENT_MANAGER_NODE_START_TIMEOUT_SEC must be a positive whole number of seconds"
+GPU_MIB="$(gpu_total_mib || true)"
+GPU_LABEL="${GPU_MIB:+${GPU_MIB} MiB}"
+LANES_JSON="$(choose_lanes_json "$GPU_MIB")"
+SINCE="$(node -e 'process.stdout.write(new Date().toISOString())')"
+node -e '
+  const reg = require(process.argv[1]);
+  const [id, lanes, price, timeout, gpu] = process.argv.slice(2);
+  const { token } = reg.registerNode({ id, gpu, lanes: JSON.parse(lanes), hourlyPrice: price || undefined, startTimeoutSec: Number(timeout) }, process.env);
+  process.stdout.write(token ? "node token (shown once; store it in a mode 600 token file): " + token + "\n" : "node token kept (already issued)\n");
+' "$PACKAGE_ROOT/src/node-registry.js" "$NODE_ID" "$LANES_JSON" "${AGENT_MANAGER_NODE_HOURLY_PRICE:-}" "$START_TIMEOUT" "$GPU_LABEL"
+printf 'lanes   %s\n' "$LANES_JSON"
+node "$PACKAGE_ROOT/src/node-registry.js" await-heartbeat "$NODE_ID" --since "$SINCE" --timeout "$START_TIMEOUT"
+printf 'first heartbeat received from %s\n' "$NODE_ID"
 printf 'Nothing was started: the units were written but not enabled or started, and no worker, server or timer runs. Source node.env and start the node workers yourself.\n'

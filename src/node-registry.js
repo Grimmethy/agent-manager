@@ -103,6 +103,9 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
     gpu: String(spec.gpu || ''),
     allowedProviders: providers,
     concurrencyCap: positiveNumber(spec.concurrencyCap, 'concurrencyCap'),
+    lanes: Array.isArray(spec.lanes) ? spec.lanes : (Array.isArray(previous.lanes) ? previous.lanes : []),
+    hourlyPrice: spec.hourlyPrice === undefined || spec.hourlyPrice === null || spec.hourlyPrice === '' ? (previous.hourlyPrice ?? null) : positiveNumber(spec.hourlyPrice, 'hourlyPrice'),
+    startTimeoutSec: spec.startTimeoutSec === undefined || spec.startTimeoutSec === null || spec.startTimeoutSec === '' ? (previous.startTimeoutSec ?? null) : positiveNumber(spec.startTimeoutSec, 'startTimeoutSec'),
     pauseRules: spec.pauseRules && typeof spec.pauseRules === 'object' ? spec.pauseRules : (previous.pauseRules || {}),
     lastSeen: previous.lastSeen || null,
   };
@@ -219,6 +222,43 @@ async function sweepStale(env = process.env, now = Date.now(), send = notify) {
   return raised;
 }
 
+// Resolves with the node's record once its lastSeen is at or after sinceIso; rejects after timeoutSec. Event-driven: fs.watch on the nodes directory (the
+// heartbeat rewrites nodes.json) plus ONE setTimeout deadline. No polling and no interval.
+function awaitFirstHeartbeat(id, sinceIso, timeoutSec, env = process.env) {
+  const since = Date.parse(sinceIso);
+  const timeoutMs = Number(timeoutSec) > 0 ? Number(timeoutSec) * 1000 : 0;
+  if (!Number.isFinite(since) || !timeoutMs) return Promise.reject(new Error('await-heartbeat needs --since <ISO time> and a positive --timeout <seconds>'));
+  return new Promise((resolve, reject) => {
+    let watcher = null;
+    let timer = null;
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (watcher) watcher.close();
+      clearTimeout(timer);
+      fn(value);
+    };
+    const check = () => {
+      const rec = loadNodes(env)[id];
+      if (rec && Date.parse(rec.lastSeen) >= since) settle(resolve, rec);
+    };
+    timer = setTimeout(() => settle(reject, new Error(`node ${id} sent no first heartbeat within ${timeoutSec} s (its start timeout); check that the node is running and can reach wok`)), timeoutMs);
+    try {
+      watcher = fs.watch(nodesDir(env), check);
+    } catch (e) {
+      settle(reject, e);
+      return;
+    }
+    check();
+  });
+}
+
+function awaitHeartbeatCli(argv, env = process.env) {
+  const f = flags(argv.slice(1));
+  return awaitFirstHeartbeat(argv[0], String(f.since || ''), Number(f.timeout), env).then(() => 0);
+}
+
 function flags(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -245,11 +285,16 @@ function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n
 
 if (require.main === module) {
   try {
-    process.exitCode = main(process.argv.slice(2));
+    const argv = process.argv.slice(2);
+    if (argv[0] === 'await-heartbeat') {
+      awaitHeartbeatCli(argv.slice(1)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 1; });
+    } else {
+      process.exitCode = main(argv);
+    }
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     process.exitCode = 1;
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, main };
+module.exports = { awaitFirstHeartbeat, awaitHeartbeatCli, publishedSha, behindTooLong, markBehindNotified, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, main };
