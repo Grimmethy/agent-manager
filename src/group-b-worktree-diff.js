@@ -65,7 +65,14 @@ function normalizeDiffOutput(rawDiff) {
   // leading whitespace for that case; git's own trailing structure is already correct
   // and must be left untouched.
   if (/^GIT binary patch$/m.test(rawDiff)) return rawDiff.replace(/^\s+/, '');
-  return `${rawDiff.replace(/^\s+/, '').replace(/\s+$/, '')}\n`;
+  // 2026-12-04, root-caused live (grillbot adhoc-brain-dump-storyforge, two model
+  // attempts blocked in review by "corrupt patch at line N" against origin/master):
+  // `.replace(/\\s+$/, '')` strips ALL trailing whitespace -- including the trailing
+  // spaces of a whitespace-only context line that IS the last line of the final hunk.
+  // That makes the hunk body one line short of its `@@` counts and `git apply` refuses
+  // it as corrupt. Only strip `\r` and `\n` from the trailing edge, never spaces or
+  // tabs, so a trailing `" \n"` blank context line stays intact.
+  return `${rawDiff.replace(/^\s+/, '').replace(/[\r\n]+$/, '')}\n`;
 }
 
 /**
