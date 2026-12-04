@@ -74,6 +74,7 @@ function planRestart({ repoDir, oldSha, newSha, pipelineDir, mode = 'on', run = 
   const file = path.join(dir, PENDING_FILE);
   const existing = readPending(fs, file);
   const previous = existing && existing.matched && typeof existing.matched === 'object' ? existing.matched : {};
+  const attempted = Boolean(existing && existing.restartAttempted === true);
   const record = {
     oldSha: existing && SHA_PATTERN.test(String(existing.oldSha)) ? existing.oldSha : oldSha,
     newSha,
@@ -83,8 +84,10 @@ function planRestart({ repoDir, oldSha, newSha, pipelineDir, mode = 'on', run = 
       units: unique([...(Array.isArray(previous.units) ? previous.units : []), ...actions.matched.units]),
       pipeline: unique([...(Array.isArray(previous.pipeline) ? previous.pipeline : []), ...actions.matched.pipeline]),
     },
-    since: existing && typeof existing.since === 'string' ? existing.since : at,
-    alerted: Boolean(existing && existing.alerted),
+    // A record whose restart was already attempted is a finished wait: the next update starts a new one (its own clock and its own alert),
+    // otherwise the drain limit, measured from that old since, judges the new update stuck before it has waited at all.
+    since: existing && !attempted && typeof existing.since === 'string' ? existing.since : at,
+    alerted: Boolean(existing && !attempted && existing.alerted),
   };
   try {
     fs.mkdirSync(dir, { recursive: true });
