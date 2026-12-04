@@ -154,10 +154,8 @@ class Alternatives(unittest.TestCase):
         self._branch("agent/a", {"mod.js": self.ADD_ONLY_SAME_SPOT})
         self._branch("agent/b", {"mod.js": self.ADD_ONLY_SAME_SPOT.replace("newHelperCall", "otherHelperCall")})
         res = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
-        self.assertEqual(res["agent/a"][0], "needs-work")
-        self.assertEqual(res["agent/b"][0], "needs-work")
-        self.assertIn("alternative to agent/b (HUB0002)", res["agent/a"][1][0])
-        self.assertIn("both only add helpers", res["agent/a"][1][0])
+        self.assertNotIn("agent/a", res, "two add-only branches at the same spot merge in order: an ordering conflict, not alternatives")
+        self.assertNotIn("agent/b", res)
 
     def test_two_rewiring_rivals_are_needs_work_not_discard(self):
         self._branch("agent/a", {"mod.js": self.REWIRE})
@@ -231,13 +229,11 @@ class AlternativesDiscardFilter(unittest.TestCase):
         )
         # B is discarded: A must NOT mention B as an alternative.
         self.assertNotIn("agent/B", res, "a discarded branch must not be named in another branch's alternative reason")
-        # C is undecided and conflicts with A (both add-only): the existing needs-work reason still appears.
-        self.assertIn("agent/C", res)
-        self.assertEqual(res["agent/C"][0], "needs-work")
-        self.assertIn("alternative to agent/A (HUB0001)", res["agent/C"][1][0])
+        # C is undecided and add-only at the same spot as A: an ordering conflict, so no alternative verdict.
+        self.assertNotIn("agent/C", res)
 
     def test_without_discard_verdict_the_existing_alternative_reason_reappears(self):
-        """With B undecided, A and B are alternatives exactly as the original code produced (regression guard)."""
+        """With B undecided, A and B are add-only at the same spot: an ordering conflict, so no verdict."""
         add_a = "function big() {\n  step1();\n  newHelperCall();\n  step2();\n  step3();\n}\n"
         add_b = "function big() {\n  step1();\n  otherHelperCall();\n  step2();\n  step3();\n}\n"
         self._branch("agent/A", {"mod.js": add_a})
@@ -247,9 +243,7 @@ class AlternativesDiscardFilter(unittest.TestCase):
              {"branch": "agent/B", "subject": "HUB0002 · 1/2 · add helpers"}],
             self.fx.work, "master", run_git, verdicts={},
         )
-        self.assertIn("agent/B", res)
-        self.assertEqual(res["agent/B"][0], "needs-work")
-        self.assertIn("alternative to agent/A (HUB0001)", res["agent/B"][1][0])
+        self.assertNotIn("agent/B", res)
 
     def test_a_discarded_branch_is_not_itself_presented_as_an_alternative(self):
         """A discarded branch must not show up as a key in the result at all (it is never judged)."""
@@ -264,6 +258,77 @@ class AlternativesDiscardFilter(unittest.TestCase):
             self.fx.work, "master", run_git, verdicts=verdicts,
         )
         self.assertNotIn("agent/B", res)
+
+
+class OrderingOnlyConflicts(unittest.TestCase):
+    """Conflicts where both sides only add, or only extend the same export line, are ordering conflicts, not alternatives."""
+    BASE = "function big() {\n  return 1;\n}\nmodule.exports = { big };\n"
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.write("mod.js", self.BASE)
+        self.fx.commit("mod")
+        git(["push", "origin", "master"], self.fx.work)
+
+    def _branch(self, name, text):
+        self.fx.branch_from_master(name)
+        self.fx.write("mod.js", text)
+        self.fx.commit(name)
+        self.fx.push(name)
+
+    def _run(self, subjects):
+        git(["fetch", "origin", "--prune"], self.fx.work)
+        stats = {"ordering_only_dismissals": 0, "ordering_only": []}
+        branches = [{"branch": b, "subject": s} for b, s in subjects.items()]
+        res = br.find_alternatives(branches, self.fx.work, "master", run_git, stats=stats)
+        return res, stats
+
+    def test_a_different_function_each_and_one_export_line_extended_each_merge_in_order(self):
+        self._branch("agent/a", "function big() {\n  return 1;\n}\nfunction alpha() {}\nmodule.exports = { big, alpha };\n")
+        self._branch("agent/b", "function big() {\n  return 1;\n}\nfunction beta() {}\nmodule.exports = { big, beta };\n")
+        res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
+        self.assertNotIn("agent/a", res)
+        self.assertNotIn("agent/b", res)
+        self.assertEqual(stats["ordering_only_dismissals"], 1)
+        self.assertIn("restack", stats["ordering_only"][0]["reason"])
+
+    def test_different_lines_appended_at_the_end_of_one_file_merge_in_order(self):
+        self._branch("agent/a", self.BASE + "function alpha() {}\n")
+        self._branch("agent/b", self.BASE + "function beta() {}\n")
+        res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
+        self.assertEqual(res, {})
+        self.assertEqual(stats["ordering_only_dismissals"], 1)
+
+    def test_the_same_function_body_rewritten_on_both_sides_stays_an_alternative(self):
+        self._branch("agent/a", "function big() {\n  return 2;\n}\nmodule.exports = { big };\n")
+        self._branch("agent/b", "function big() {\n  return 3;\n}\nmodule.exports = { big };\n")
+        res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
+        self.assertEqual(res["agent/a"][0], "needs-work")
+        self.assertIn("both rewire the same code", res["agent/a"][1][0])
+        self.assertEqual(stats["ordering_only_dismissals"], 0)
+
+    def test_a_side_that_removes_an_export_still_conflicts_as_alternatives(self):
+        self._branch("agent/a", "function big() {\n  return 1;\n}\nfunction alpha() {}\nmodule.exports = { big, alpha };\n")
+        self._branch("agent/b", "function big() {\n  return 1;\n}\nfunction gamma() {}\nmodule.exports = { gamma };\n")
+        res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
+        self.assertEqual(res["agent/a"][0], "needs-work")
+        self.assertIn("both only add helpers", res["agent/a"][1][0])
+        self.assertEqual(stats["ordering_only_dismissals"], 0)
+
+    def test_one_ordering_file_and_one_rewritten_file_in_the_same_pair_stays_alternatives(self):
+        self.fx.write("other.js", "old line\n")
+        self.fx.commit("other")
+        git(["push", "origin", "master"], self.fx.work)
+        for name, helper, line in (("agent/a", "alpha", "new a\n"), ("agent/b", "beta", "new b\n")):
+            self.fx.branch_from_master(name)
+            self.fx.write("mod.js", self.BASE + "function " + helper + "() {}\n")
+            self.fx.write("other.js", line)
+            self.fx.commit(name)
+            self.fx.push(name)
+        res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
+        self.assertEqual(res["agent/a"][0], "needs-work")
+        self.assertEqual(stats["ordering_only_dismissals"], 0)
 
 
 class MergeResults(unittest.TestCase):
