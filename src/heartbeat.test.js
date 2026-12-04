@@ -143,7 +143,7 @@ test('writeHeartbeatFile leaves no temp file behind after a successful write', (
   withTempInstancesDir((dir) => {
     writeHeartbeatFile(dir, 'worker-atomic', 'working', 'm', 't1', 'plan');
     writeHeartbeatFile(dir, 'worker-atomic', 'idle', 'm', '', '');
-    assert.deepEqual(fs.readdirSync(dir), ['worker-atomic.json']);
+    assert.deepEqual(fs.readdirSync(dir).filter((f) => f !== 'lane-state.jsonl'), ['worker-atomic.json']);
   });
 });
 
@@ -161,6 +161,44 @@ test('writeHeartbeatFile never leaves a partial heartbeat when the write dies be
     // The visible heartbeat is still the previous, fully-valid one -- never truncated or half-written.
     assert.equal(fs.readFileSync(path.join(dir, 'worker-atomic.json'), 'utf8'), before);
     assert.equal(JSON.parse(before).status, 'working');
+  });
+});
+
+// FF-2: lane state ledger -- one row per status change in lane-state.jsonl.
+function readLedger(dir) {
+  const p = path.join(dir, 'lane-state.jsonl');
+  if (!fs.existsSync(p)) return [];
+  return fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+test('writeHeartbeatFile appends exactly one ledger row when the status changes', () => {
+  withTempInstancesDir((dir) => {
+    writeHeartbeatFile(dir, 'worker-ledger', 'idle', 'm', '', '');
+    writeHeartbeatFile(dir, 'worker-ledger', 'working', 'm', 'task-1', 'plan');
+    const rows = readLedger(dir);
+    assert.equal(rows.length, 2, 'first write plus one status change = two rows');
+    const last = rows[1];
+    assert.deepEqual(Object.keys(last).sort(), ['at', 'lane', 'pass', 'status', 'taskId']);
+    assert.equal(last.lane, 'worker-ledger');
+    assert.equal(last.status, 'working');
+    assert.equal(last.taskId, 'task-1');
+    assert.equal(last.pass, 'plan');
+  });
+});
+
+test('writeHeartbeatFile appends nothing when the same status is written again', () => {
+  withTempInstancesDir((dir) => {
+    writeHeartbeatFile(dir, 'worker-ledger', 'working', 'm', 'task-1', 'plan');
+    writeHeartbeatFile(dir, 'worker-ledger', 'working', 'm', 'task-1', 'plan');
+    assert.equal(readLedger(dir).length, 1);
+  });
+});
+
+test('an unwritable ledger does not stop the heartbeat file being written', () => {
+  withTempInstancesDir((dir) => {
+    fs.mkdirSync(path.join(dir, 'lane-state.jsonl'));
+    assert.doesNotThrow(() => writeHeartbeatFile(dir, 'worker-ledger', 'working', 'm', 'task-1', 'plan'));
+    assert.equal(readHb(dir, 'worker-ledger').status, 'working');
   });
 });
 
