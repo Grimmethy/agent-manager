@@ -449,6 +449,46 @@ test('adhoc: the preliminary check writes the real sub-task titles/rawText into 
   });
 });
 
+test('adhoc: a leaf (promptContext.decomposedFrom) is not split and records exactly one leaf-lock skip event carrying its task id', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-leaf-skip-event', domain: 'adhoc', source: 'manual', title: 'one piece', promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-x' } };
+    let decomposeCheckCalls = 0;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: async () => ({ applied: false, succeeded: true, reason: 'stub tier' }),
+    });
+    assert.equal(decomposeCheckCalls, 0, 'the decompose pass is never called for a leaf');
+    assert.notEqual(task.adhocResolution, 'decompose');
+    const skips = (task.history || []).filter((e) => /leaf-lock/.test(e.detail || '') && (e.detail || '').includes('adhoc-leaf-skip-event'));
+    assert.equal(skips.length, 1, 'exactly one leaf-lock skip event carrying the task id');
+  });
+});
+
+test('adhoc: a leaf on a turn-budget-exhausted run still completes its drafting path (not dropped)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = { id: 'adhoc-leaf-budget', domain: 'adhoc', source: 'manual', title: 'one piece', turnBudgetExhaustedBefore: true, promptContext: { rawText: 'build the plugin catalog, endpoints and UI', decomposedFrom: 'adhoc-parent-y' } };
+    let decomposeCheckCalls = 0;
+    let tierRan = false;
+    const localCall = async ({ prompt }) => {
+      if (/ONLY a JSON object/.test(prompt || '')) { decomposeCheckCalls += 1; return { response: DECOMPOSE_JSON, degenerate: null, attempts: 1 }; }
+      return { response: PLAN_STUB, degenerate: null, attempts: 1 };
+    };
+    await draftTask(task, {
+      localCall,
+      withLockFn: async (d, fn) => fn(),
+      draftAdhocViaLocalAgenticWriteFn: async () => { tierRan = true; return { applied: false, succeeded: true, reason: 'stub tier' }; },
+    });
+    assert.equal(decomposeCheckCalls, 0, 'a leaf is never preliminarily split, even on a budget-exhausted run');
+    assert.equal(tierRan, true, 'the leaf proceeds to the normal write tier and is not dropped');
+    assert.notEqual(task.adhocResolution, 'decompose');
+  });
+});
+
 test('adhoc: the preliminary check is skipped on a retry (localRejectCount set)', async () => {
   await withFixtureRepo(async (draftTask) => {
     const task = { id: 'adhoc-predecomp-retry', domain: 'adhoc', source: 'manual', title: 'big thing', localRejectCount: 1, promptContext: { rawText: 'build the plugin catalog, endpoints and UI' } };

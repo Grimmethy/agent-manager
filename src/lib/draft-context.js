@@ -296,6 +296,11 @@ async function runPreliminaryDecomposeGate(task, ctx) {
   // Stamp the shape HERE (2026-12-03): shapeBlocksDecompose below reads task.shape, which used to be written only later inside the agentic pass
   // (local-agentic-write-draft.js), so on a fresh task the one-file rule never reached this gate and one-file tasks were split.
   stampTaskShape(task);
+  // HUB1138-01: a confirmed-atomic leaf is skipped FIRST, before any other decision, and the skip is recorded on the task history so a wrong skip can be found later.
+  if (isLeafTask(task)) {
+    appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- leaf-lock (${task.id})`);
+    return false;
+  }
   const isFreshAdhoc = !task.localRejectCount
     && !(Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length)
     && !task.rescopedFromDecompose
