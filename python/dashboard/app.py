@@ -2368,6 +2368,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
             if data:
                 return {
                     "title": data.get("title") or subject or task_id,
+                    "titleIsFallback": not data.get("title"),
                     "domain": data.get("domain"),
                     "source": data.get("source"),
                     "matchedTaskState": state,
@@ -2377,6 +2378,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
         if log_data:
             return {
                 "title": log_data.get("title") or subject or task_id,
+                "titleIsFallback": not log_data.get("title"),
                 "domain": log_data.get("domain"),
                 "source": log_data.get("source"),
                 "matchedTaskState": "task-log",
@@ -2391,6 +2393,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
             gate = hub["integrationGate"]["status"]
             return {
                 "title": hub["title"] or subject or task_id,
+                "titleIsFallback": not hub["title"],
                 "domain": "adhoc",
                 "source": "decompose-hub",
                 "matchedTaskState": hub["state"],
@@ -2401,7 +2404,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
                     + (" -- ready to merge" if hub["readyToMerge"] and hub["state"] != "done" else "" if hub["readyToMerge"] else " -- not ready to merge")
                 ),
             }
-    return {"title": subject or task_id, "domain": None, "source": None, "matchedTaskState": None, "description": None}
+    return {"title": subject or task_id, "titleIsFallback": not subject, "domain": None, "source": None, "matchedTaskState": None, "description": None}
 
 
 # The rolling triage branch has no task record, so its card/detail title falls back to the TIP commit's subject, and every commit says "Triage batch: 1
