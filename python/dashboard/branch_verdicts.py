@@ -242,14 +242,28 @@ def _added_lines(run_git, repo_root, base, branch):
     return {ln[1:] for ln in out.splitlines() if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip()}
 
 
+def _changed_lines(run_git, repo_root, base, branch):
+    """Added AND removed lines of base...branch, tagged as ("+", text) / ("-", text). None if git fails."""
+    ok, out = _git_out(run_git, ["diff", "--unified=0", f"{base}...{branch}"], repo_root)
+    if not ok:
+        return None
+    changed = set()
+    for ln in out.splitlines():
+        if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip():
+            changed.add(("+", ln[1:]))
+        elif ln.startswith("-") and not ln.startswith("---") and ln[1:].strip():
+            changed.add(("-", ln[1:]))
+    return changed
+
+
 def _check_redundant_snapshot(run_git, repo_root, main_branch, branch):
     if "-rescued-" not in branch or branch == ROLLING_BRANCH:
         return None
     ok, _ = _git_out(run_git, ["rev-parse", "--verify", "--quiet", f"origin/{ROLLING_BRANCH}"], repo_root)
     if not ok:
         return None
-    mine = _added_lines(run_git, repo_root, f"origin/{main_branch}", f"origin/{branch}")
-    theirs = _added_lines(run_git, repo_root, f"origin/{main_branch}", f"origin/{ROLLING_BRANCH}")
+    mine = _changed_lines(run_git, repo_root, f"origin/{main_branch}", f"origin/{branch}")
+    theirs = _changed_lines(run_git, repo_root, f"origin/{main_branch}", f"origin/{ROLLING_BRANCH}")
     if mine is None or theirs is None or not mine <= theirs:
         return None
     return ("discard", [f"snapshot of {ROLLING_BRANCH}, zero unique lines"])
