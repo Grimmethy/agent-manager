@@ -115,7 +115,10 @@ function scrubPreview(text) {
   s = s.replace(/(bearer\s+)[^\s'"]+/gi, `$1${REDACTED}`);
   s = s.replace(/((?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*)[^\s'"&]+/gi, `$1${REDACTED}`);
   s = s.replace(/(--(?:password|token)(?:\s+|=))[^\s'"]+/gi, `$1${REDACTED}`);
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED);
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED);
+  s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, REDACTED);
+  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED);
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, REDACTED);
   return s.replace(/[A-Za-z0-9_-]{40,}/g, REDACTED);
 }
 
