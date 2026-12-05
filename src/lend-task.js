@@ -17,6 +17,7 @@ const { lendLease, cancelLease, expireLeases, listLeases } = require('./lease-le
 const { appendHistoryEvent } = require('./task-history.js');
 const { httpPost } = require('./review-package.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
 
 const POST_TIMEOUT_MS = 15000;
 const QUEUES = ['pending', 'adhoc'];
@@ -140,6 +141,8 @@ function releaseStaleLeasedTo({ pipelineDirs = [], env = process.env } = {}) {
         const record = readJson(path.join(queueDir, file));
         if (!record || typeof record !== 'object' || !record.leasedTo) continue;
         if (taskIdsWithRows.has(taskId)) continue;
+        // A task a node holds through a LIVE dispatch-queue claim has no lease row by design: its stamp stays while the claim is live (src/dispatch-hold.js).
+        if (hasLiveDispatchClaim(taskId, record.leasedTo, { env })) continue;
         const nodeId = record.leasedTo;
         delete record.leasedTo;
         appendHistoryEvent(record, 'lease-healed-no-row', JSON.stringify({ type: 'lease-healed-no-row', node: nodeId, recordId: taskId }));
