@@ -325,6 +325,8 @@ async function renderWorkers(isPoll) {
   // those. Fetched only for worker-* instances (canAssignTask), in parallel.
   const assignableByInstance = {};
   let assignableFetchFailed = false;
+  // Per-instance record of which assignable-tasks fetches failed this cycle, so the picker can say "couldn't load" instead of the same text as an empty queue.
+  const assignableFetchFailedIds = new Set();
   await Promise.all(instances.filter(canAssignTask).map(async (inst) => {
     try {
       const r = await fetchJson(`/api/instances/${encodeURIComponent(inst.instanceId)}/assignable-tasks`);
@@ -332,6 +334,7 @@ async function renderWorkers(isPoll) {
     } catch (e) {
       console.warn(`[core-ui] Failed to fetch assignable-tasks for instance ${inst.instanceId}`, e);
       assignableFetchFailed = true;
+      assignableFetchFailedIds.add(inst.instanceId);
       assignableByInstance[inst.instanceId] = [];
     }
   }));
@@ -390,7 +393,7 @@ async function renderWorkers(isPoll) {
         <span class="id">${inst.instanceId}</span>
         ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
-        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '') : ''}
+        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId)) : ''}
         <div class="badge-col">
           <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
           ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
