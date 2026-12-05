@@ -21,6 +21,7 @@ function settingsPath() {
 function readWorkerModelOverrides(file = settingsPath()) {
   let raw;
   try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return {}; }
+  warnUnknownTopLevelKeys(raw, file);
   const map = raw && raw.workerModelOverrides;
   const out = {};
   if (!map || typeof map !== 'object') return out;
@@ -37,6 +38,20 @@ function readWorkerModelOverrides(file = settingsPath()) {
 function effectiveLaneModel(lane, overrides = readWorkerModelOverrides()) {
   if (!lane) return null;
   return (overrides && overrides[lane.id]) || lane.model || (lane.env && lane.env.LOCAL_MODEL) || null;
+}
+
+// Top-level keys this module understands. Anything else in dashboard-settings.json is ignored at runtime, so a typo would fail silently; warn instead.
+const KNOWN_TOP_LEVEL_KEYS = new Set(['workerModelOverrides']);
+const warnedUnknownKeys = new Set();
+
+// Warns once per unknown key per process (readers run every tick, so no repeat spam). Never throws: the read result is unchanged.
+function warnUnknownTopLevelKeys(raw, file) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  for (const key of Object.keys(raw)) {
+    if (KNOWN_TOP_LEVEL_KEYS.has(key) || warnedUnknownKeys.has(key)) continue;
+    warnedUnknownKeys.add(key);
+    console.warn(`dashboard-settings: unknown top-level key "${key}" in ${file} (ignored; check for a typo)`);
+  }
 }
 
 module.exports = { readWorkerModelOverrides, effectiveLaneModel, settingsPath };
