@@ -2145,17 +2145,21 @@ async function runDraftPasses(task, attempt, {
         const guardRef = resolveGroundingRef(task, repoRoot);
         const existsAtRef = guardRef ? (p) => !!resolveAtRef(repoRoot, guardRef, p, grepAllowedDirs) : null;
         const revisionCount = typeof task.revisionCount === 'number' ? task.revisionCount : 0;
-        const preImplementGuard = planTargetGuard({ ...task, revisionCount }, task.planResponse, repoRoot, grepAllowedDirs, existsAtRef);
+        let preImplementGuard = planTargetGuard({ ...task, revisionCount }, task.planResponse, repoRoot, grepAllowedDirs, existsAtRef);
         if (preImplementGuard.revise) {
+          // A revise is NOT a finished draft (it used to return succeeded:true with no implementResponse, which reached review empty).
+          // Re-plan in the same attempt with the guard's feedback, then re-check the new plan before implement runs.
           task.revisionCount = preImplementGuard.revise.revisionCount;
           appendHistoryEvent(task, 'revise', preImplementGuard.revise.feedback);
-          return {
-            succeeded: true,
-            blocked: false,
-            revise: true,
-            reviseFeedback: preImplementGuard.revise.feedback,
-            blockedStage: 'pre-implement',
-          };
+          task._planCritiqueFeedback = [preImplementGuard.revise.feedback];
+          const rePlan = await runPlanPass(task, {
+            maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
+          });
+          delete task._planCritiqueFeedback;
+          if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
+          // revisionCount is now 1, so the guard blocks on a still-missing target instead of revising again.
+          preImplementGuard = planTargetGuard({ ...task, revisionCount: task.revisionCount }, task.planResponse, repoRoot, grepAllowedDirs, existsAtRef);
+          if (preImplementGuard.revise) preImplementGuard = { blocked: true, reason: preImplementGuard.revise.feedback };
         }
         if (preImplementGuard.blocked) {
           appendHistoryEvent(task, 'blocked', preImplementGuard.reason);
