@@ -891,7 +891,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       resumedThisPass = true;
       const turnsUsed = Number(firstResult.turnsUsed) || 0;
       const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
-      const resumePrompt = buildResumePrompt(runPrompt, firstResult.response, turnsLeft);
+      const resumePrompt = buildResumePrompt(runPrompt, turnsLeft);
       const resumeUsageSink = {};
       const resumed = await recordIfThrows(runPlan({
         prompt: resumePrompt,
@@ -962,11 +962,16 @@ function isPrematureBudgetExhausted(result, maxTurns) {
 // model how many turns remain and asking it to continue. The turnsLeft count is the
 // integer number of turns the model gets to finish (maxTurns - turnsUsed from the prior
 // call).
-function buildResumePrompt(prompt, priorOutput, turnsLeft) {
+//
+// 2026-10-14 (bd-1795877877060 prompt drift): small local models drift when the resume
+// prompt includes the model's own prior output as the base -- the model re-paraphrases
+// its own words, compounding errors each pass. Reconstruct from the stored original
+// task (`prompt`) plus the turn-budget nudge only; drop the `priorOutput` parameter and
+// stop appending the prior output block. The model already has that context in its
+// conversation history from the prior call, so re-sending it adds drift risk with no
+// informational gain.
+function buildResumePrompt(prompt, turnsLeft) {
   const nudge = `You have ${turnsLeft} turns left; continue with your next steps and finish the task`;
-  if (priorOutput && String(priorOutput).trim()) {
-    return `${prompt}\n\n--- Prior output (do not repeat) ---\n${String(priorOutput).slice(0, 4000)}\n\n${nudge}`;
-  }
   return `${prompt}\n\n${nudge}`;
 }
 

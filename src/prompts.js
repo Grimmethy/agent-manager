@@ -1787,17 +1787,31 @@ function buildCritiquePrompt(task, planText, implementText) {
 }
 
 // Targeted-correction pattern: fed back only when buildCritiquePrompt flagged real issues.
-function buildRevisionPrompt(task, planText, implementText, critiqueText) {
+//
+// 2026-10-14 (bd-1795877877060 prompt drift): small local models drift when the revision
+// prompt includes the model's own prior output as the base -- the model re-paraphrases
+// its own words, compounding errors each pass. Reconstruct from the stored original task
+// (`task.prompt`) plus harness-written feedback (`task.priorRejectionFeedback`) and the
+// critique's flagged problems. Drop the `planText`, `implementText`, `critiqueText`
+// parameters; the function now reads `task.critiqueText` and `task.priorRejectionFeedback`
+// directly. The model already has its own prior output in conversation history, so
+// re-sending it adds drift risk with no informational gain.
+function buildRevisionPrompt(task) {
+  const critiqueText = task.critiqueText || '';
+  const feedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+  const feedbackBlock = feedback.length > 0
+    ? ['\n=== PRIOR REJECTION FEEDBACK (harness-written) ===', ...feedback.map((f, i) => `${i + 1}. ${f}`), '=== END FEEDBACK ===\n'].join('\n')
+    : '';
   return [
-    'Your earlier draft (below) was independently reviewed by a second call. Specific problems were flagged in the CRITIQUE section below.',
+    'Your earlier draft was independently reviewed by a second call. Specific problems were flagged in the CRITIQUE section below.',
     '',
     'Produce ONE corrected version that addresses every flagged problem. If you believe a specific flag is itself mistaken or inapplicable, leave that part of the draft unchanged — but add exactly one short line at the very end starting with `NOTE:` explaining briefly why that particular flag was not applied.',
     '',
-    '=== ORIGINAL IMPLEMENT DRAFT ===',
-    implementText,
+    '=== ORIGINAL TASK ===',
+    task.prompt,
     '',
-    '=== CRITIQUE (flagged problems) ===',
-    critiqueText,
+    critiqueText ? `=== CRITIQUE (flagged problems) ===\n${critiqueText}\n=== END CRITIQUE ===\n` : '',
+    feedbackBlock,
   ].join('\n');
 }
 
@@ -1848,10 +1862,11 @@ if (require.main === module) {
     const implementText = fs.readFileSync(implementTextPath, 'utf8');
     process.stdout.write(buildCritiquePrompt(task, planText, implementText));
   } else if (pass === 'revise') {
-    const planText = fs.readFileSync(planTextPath, 'utf8');
-    const implementText = fs.readFileSync(implementTextPath, 'utf8');
+    // buildRevisionPrompt now reads task.critiqueText and task.priorRejectionFeedback
+    // directly; the CLI wires them in from the file arguments for ad-hoc testing.
     const critiqueText = fs.readFileSync(critiqueTextPath, 'utf8');
-    process.stdout.write(buildRevisionPrompt(task, planText, implementText, critiqueText));
+    task.critiqueText = critiqueText;
+    process.stdout.write(buildRevisionPrompt(task));
   } else {
     console.error('usage: node prompts.js <task.json> [plan|implement|critique|revise] [<planText>|<implementText>|<critiqueText>]...');
     process.exit(1);
