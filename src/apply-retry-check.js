@@ -110,7 +110,10 @@ const APPLY_NETWORK_MAX_RELEASES = 4;
 // path-config mismatch that had nothing to do with the draft's content -- the exact same
 // "treating infrastructure like a draft failure" mistake this whole check exists to
 // prevent for the three shapes above. Same fix shape, one more real shape covered.
-const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following files would be overwritten|cannot rebase: you have unstaged changes|is outside repository at/i;
+// 2026-12-05: also matches git's "error: pathspec '...' did not match any file(s) known to git" -- a candidate-doc
+// path resolved against the wrong root, so git cannot find the path it was given. Like the "is outside repository" shape above,
+// this is a path-config mismatch, not a draft-content problem, so it is held for an infra fix instead of burning a redraft retry.
+const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following files would be overwritten|cannot rebase: you have unstaged changes|is outside repository at|did not match any file/i;
 // 2026-09-26: a git subprocess hitting git-runner.js's 60s cap ("spawnSync git ETIMEDOUT", or its annotated form "git <cmd> timed out
 // after <n>ms") is also infrastructure -- the apply clone sits on the same rotational disk as the model files (IO pressure avg300 ~13%),
 // and 23 such timeouts across 3 days hit already-approved drafts (arch_discovery community-12 burned all 2 apply retries on it and was
