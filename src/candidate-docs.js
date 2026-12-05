@@ -176,6 +176,14 @@ function dedupeDocViews(candidatesPath, workingTreeText) {
   return views;
 }
 
+// Fence for a Snippet: block: one backtick longer than the longest backtick run in the snippet (CommonMark fenced-block
+// rule), and never shorter than three. Pure.
+function snippetFence(snippet) {
+  let longest = 0;
+  for (const m of String(snippet || '').matchAll(/`+/g)) longest = Math.max(longest, m[0].length);
+  return '`'.repeat(Math.max(3, longest + 1));
+}
+
 // The text one candidate occupies in a Docs/*_CANDIDATES.md doc, minus the leading blank-line separator. Pure: the
 // caller allocates `id` and resolves `dependsOnId` (the id of an EARLIER candidate in the same batch, or null).
 // Shared by applyArchDiscoveryCandidates and candidate-size-gate.js so the gate measures exactly what gets written.
@@ -194,9 +202,13 @@ function renderCandidateSection(c, id, { snippet = null, dependsOnId = null } = 
   // refers to an EARLIER candidate in THIS SAME call.
   if (dependsOnId) lines.push(`Depends-On: ${dependsOnId}`);
   // Fenced, not backtick-inline -- the real snippet is often multi-line and may itself
-  // contain backticks (template literals are common in this codebase), so a fence is
-  // the only delimiter that can't collide with the content it's wrapping.
-  if (snippet) lines.push('Snippet:', '```', snippet, '```');
+  // contain backticks (template literals are common in this codebase). The fence is sized by
+  // snippetFence to be longer than the longest backtick run in the snippet, so a backtick run
+  // inside the code can never close it early.
+  if (snippet) {
+    const fence = snippetFence(snippet);
+    lines.push('Snippet:', fence, snippet, fence);
+  }
   lines.push('', c.body);
   return lines.join('\n') + '\n';
 }
@@ -300,8 +312,8 @@ function applyArchDiscoveryCandidates({ implementResponse, candidatesPath, docTi
 function snippetMismatch(candidate, draftText) {
   let snippet = candidate && typeof candidate.snippet === 'string' ? candidate.snippet : '';
   if (!snippet.trim() && candidate && typeof candidate.body === 'string') {
-    const m = candidate.body.match(/^Snippet:\s*\n```[^\n]*\n([\s\S]*?)\n```/m);
-    if (m) snippet = m[1];
+    const m = candidate.body.match(/^Snippet:\s*\n(`{3,})[^\n]*\n([\s\S]*?)\n\1(?!`)/m);
+    if (m) snippet = m[2];
   }
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const want = norm(snippet);
