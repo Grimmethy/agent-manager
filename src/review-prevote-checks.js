@@ -8,6 +8,7 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { runExecutedVerificationStage } = require('./review-executed-verification.js');
 const { runAdvisoryChecks } = require('./review-advisory-checks.js');
+const { applyUnknownHunkGate } = require('./plan-truncation-gate.js');
 
 // ctx: { task, repoRoot, factCheckVerdict, recordModelOutcome, trimmedImplResponse }
 function editSetSyntaxGate(ctx) {
@@ -79,6 +80,18 @@ function hitCountGate(ctx) {
 // findUndefinedFn, findSkipPathsFn } -> a final review result, or null when the draft goes on to the vote.
 function runPreVoteChecks(base) {
   const { task, repoRoot, pipelineDir, factCheckVerdict, recordModelOutcome, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn } = base;
+  
+  // Plan truncation gate (2026-11-XX, brain-dump): short-circuit drafts that claim "NO CORRECTNESS ISSUES"
+  // but contain UNKNOWN hunk verdicts -- a deterministic signal that the reviewer missed truncated hunks.
+  // Prevents the 3× burn (plan+implement+review all failing on the same UNKNOWN hunk).
+  const truncationGate = applyUnknownHunkGate({ draftText: task.implementResponse || task.planResponse || '', taskId: task.id, pipelineDir });
+  if (truncationGate) {
+    task.reviewProvider = 'deterministic-truncation-gate';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: truncationGate.blockedReason });
+    appendHistoryEvent(task, 'blocked', truncationGate.blockedReason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, blockedStage: 'review', factCheckVerdict };
+  }
+  
   const editSetBlock = editSetSyntaxGate(base);
   if (editSetBlock) return editSetBlock;
 
