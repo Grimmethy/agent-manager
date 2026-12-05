@@ -112,7 +112,7 @@ def api_instances():
                 "staleThresholdSeconds": None,
             })
     # HUB#### of whatever each worker is on, so a hub in progress is recognisable on the card (Workers tab).
-    from app import _active_project_label, _hub_label_index, _worker_project_info, get_hub_data_provider, queue_dir
+    from app import _active_project_label, _find_task_record_anywhere, _hub_label_index, _worker_project_info, get_hub_data_provider, queue_dir
     qdir = queue_dir()
     active_label = _active_project_label()
     hub_indexes = {}
@@ -128,7 +128,12 @@ def api_instances():
             key = str(task_qdir)
             if key not in hub_indexes:
                 hub_indexes[key] = _hub_label_index(task_qdir)
-            r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], index=hub_indexes[key], qdir=task_qdir)
+            # A task that has left this queue must not keep a hub label from a stale subTasks or id-prefix match: report no hub for it.
+            task_rec, _ = _find_task_record_anywhere(task_qdir, r["currentTaskId"])
+            if task_rec is None:
+                r["hub"] = None
+            else:
+                r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], task=task_rec, index=hub_indexes[key], qdir=task_qdir)
     # Operator on/off switch (src/worker-switch.js): worker lanes carry `switchable` and `disabled` so the Workers tab can draw the toggle. A switched-off worker
     # that is still finishing a task shows status working with disabled true ("turning off after this task"); once idle its heartbeat status is disabled.
     from worker_switch import disabled_workers, is_switchable, enabled_until, until_passed
