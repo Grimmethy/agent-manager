@@ -38,6 +38,8 @@ const { verifyToken, loadNodes } = require('./node-registry.js');
 const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord } = require('./review-package.js');
 const { findRecordFile } = require('./lend-task.js');
 const { leaseFor, returnLease, recordEvent } = require('./lease-ledger.js');
+const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
+const { removeTaskFromQueue } = require('../scripts/dispatch-cleanup.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
@@ -199,12 +201,18 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       const why = refusal(pkg);
       if (why) return send(res, 400, { ok: false, error: why });
       const lease = leaseFor(pkg.taskId, env);
-      if (!lease || lease.nodeId !== nodeId) return send(res, 409, { ok: false, error: 'no lease for this task on this node' });
+      // A node holds its task through a lent lease, or through a LIVE dispatch-queue claim (no lease row by design, src/dispatch-hold.js); anything else is refused.
+      const holdsLease = Boolean(lease) && lease.nodeId === nodeId;
+      if (!holdsLease && !hasLiveDispatchClaim(pkg.taskId, nodeId, { env, now: now() })) return send(res, 409, { ok: false, error: 'no lease for this task on this node' });
 
       const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, nodePipelineDirs(env)) : null;
       if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task' });
       storePackage(pipelineDir, pkg);
-      if (original) replaceWithDraft(pipelineDir, original, pkg, now());
+      if (original) {
+        replaceWithDraft(pipelineDir, original, pkg, now());
+        // The task has left the draft lane: its dispatch-queue entry goes, as it does when a wok lane finishes (scripts/local-worker.sh). Never fails the intake.
+        try { removeTaskFromQueue(pkg.taskId); } catch (e) { console.error(`package-intake: dispatch-queue cleanup failed for ${pkg.taskId}: ${e.message}`); }
+      }
       returnLease(pkg.taskId, { now: now(), env });
       const stopped = pkg.version === RECORD_PACKAGE_VERSION && isStopRecord(pkg.record);
       if (stopped) recordEvent(pkg.taskId, 'blocked', { now: now(), env });
