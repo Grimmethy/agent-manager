@@ -270,7 +270,32 @@ function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns 
       const turnLimitErr = new Error(`Draft turn limit exceeded (claude -p non-zero exit): ${detail}`);
       turnLimitErr.code = 'DRAFT_TURN_LIMIT_EXCEEDED';
       turnLimitErr.maxTurns = effectiveMaxTurns;
+      turnLimitErr.kind = 'turn_limit';
       throw turnLimitErr;
+    }
+    // Token-budget exhaustion: the CLI's own "maximum output tokens" failure
+    // (confirmed by CLI docs and live 2026-09-15 adhoc runs). Surface it as a
+    // distinct, catchable error so a caller can retry with a larger budget
+    // instead of treating it as a generic failure.
+    if (/(?:max(?:imum)?[ -]?output[ -]?tokens?|max_tokens|output token limit)/i.test(detail)) {
+      const tokenLimitErr = new Error(`Claude output token limit exceeded (claude -p non-zero exit): ${detail}`);
+      tokenLimitErr.kind = 'max_tokens';
+      throw tokenLimitErr;
+    }
+    // Timeout: the CLI or network timed out. Surface it so a caller can apply
+    // a different retry/backoff policy than for credential or truncation errors.
+    if (/(?:timed? ?out|ETIMEDOUT|SIGTERM|signal: SIGTERM)/i.test(detail)) {
+      const timeoutErr = new Error(`Claude call timed out (claude -p non-zero exit): ${detail}`);
+      timeoutErr.kind = 'timeout';
+      throw timeoutErr;
+    }
+    // Credential/auth failure: the CLI reported an auth error (unauthorized,
+    // invalid token, login required). Surface it so a caller can fail fast
+    // instead of retrying (which won't fix a bad token).
+    if (/(?:unauthori[sz]ed|api key|credential|login required|auth fail)/i.test(detail)) {
+      const credErr = new Error(`Claude authentication failed (claude -p non-zero exit): ${detail}`);
+      credErr.kind = 'credentials';
+      throw credErr;
     }
     throw new Error(`claude -p failed: ${detail}`);
   }
@@ -309,7 +334,23 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
     turnLimitErr.code = 'DRAFT_TURN_LIMIT_EXCEEDED';
     turnLimitErr.maxTurns = effectiveMaxTurns;
     turnLimitErr.numTurns = parsed.num_turns;
+    turnLimitErr.kind = 'turn_limit';
     throw turnLimitErr;
+  }
+
+  // Token-budget exhaustion: the CLI's own stop_reason "max_tokens" indicates
+  // the model hit its output token ceiling. Surface it as a distinct, catchable
+  // error so a caller can retry with a larger budget instead of treating it as
+  // a generic failure. This is the envelope-path counterpart to the stderr
+  // regex check in spawnAndCollect.
+  if (parsed.stop_reason === 'max_tokens') {
+    const tokenLimitErr = new Error(
+      `Claude output token limit exceeded: stop_reason=max_tokens, num_turns=${parsed.num_turns ?? 'unknown'}`
+    );
+    tokenLimitErr.kind = 'max_tokens';
+    tokenLimitErr.stopReason = 'max_tokens';
+    tokenLimitErr.numTurns = parsed.num_turns != null ? parsed.num_turns : null;
+    throw tokenLimitErr;
   }
 
   return {

@@ -17,13 +17,15 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-pause-'));
 const LEASE = path.join(tmp, 'comfyui-lease.json');
 
 let requests = 0;
+// When set, the fixture replies with this exact body instead of the default APPROVE reply (used by the empty-response test).
+let replyBody = null;
 const server = http.createServer((req, res) => {
   requests += 1;
   let body = '';
   req.on('data', (c) => { body += c; });
   req.on('end', () => {
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ response: 'APPROVE: fine', done: true, done_reason: 'stop', eval_count: 3, eval_duration: 1, load_duration: 1 }));
+    res.end(JSON.stringify(replyBody ?? { response: 'APPROVE: fine', done: true, done_reason: 'stop', eval_count: 3, eval_duration: 1, load_duration: 1 }));
   });
 });
 
@@ -153,4 +155,22 @@ test('a scoped lease also pauses majorityVote (the reviewer path) for the leased
   const before = requests;
   await client.majorityVote({ prompt: 'x', classify, n: 3 });
   assert.ok(requests > before, 'votes were cast');
+});
+
+// An empty model body ({}, no `response` field) reaches call() as '' -> detectDegenerate() 'empty' -> the vote is skipped.
+// majorityVote() must therefore tally zero votes and report no verdict, never a confident APPROVE.
+test('an empty model response ({}) is not counted as an APPROVE vote', async () => {
+  fs.rmSync(LEASE, { force: true });
+  replyBody = {};
+  try {
+    const before = requests;
+    const classify = (t) => (/APPROVE/.test(t) ? 'APPROVE' : null);
+    const r = await client.majorityVote({ prompt: 'vote', classify, n: 3 });
+    assert.notEqual(r.verdict, 'APPROVE');
+    assert.equal(r.confident, false);
+    assert.equal(r.votes.length, 0, 'no vote may be tallied from an empty body');
+    assert.ok(requests >= before + 1, 'the empty reply was actually exercised');
+  } finally {
+    replyBody = null;
+  }
 });

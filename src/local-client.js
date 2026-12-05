@@ -613,6 +613,9 @@ async function call(opts, maxRetries = 2) {
 async function callUnrecorded(opts, maxRetries = 2) {
   let lastDegenerate = null;
   let lastError = null;
+  // Every HARD failure that preceded a successful response, in order. Attached to the success result below so the caller can tell
+  // "first attempt timed out, retry worked" from "everything was fine" -- previously the first error survived only in the audit log.
+  const priorHardFailures = [];
   let gotAnyResponse = false;
   let callOpts = opts;
   let responses = 0;
@@ -626,6 +629,10 @@ async function callUnrecorded(opts, maxRetries = 2) {
       if (gpuGuard.isForgePause(e)) throw e;   // not a failure: no retry, no hard-failure audit (the lease is still held on every attempt)
       lastError = e;
       hardFailures += 1;
+      priorHardFailures.push({
+        attempt: attempt + 1, code: e.code || null, message: String(e.message || e).slice(0, 300),
+        statusCode: e.statusCode, timeoutMs: e.timeoutMs, nodeCode: e.nodeCode,
+      });
       logHardFailureAudit({
         source: opts.source, taskId: opts.taskId, stage: opts.stage, attempt: attempt + 1, maxRetries,
         model: opts.model || MODEL, code: e.code || null, message: String(e.message || e).slice(0, 300),
@@ -670,7 +677,7 @@ async function callUnrecorded(opts, maxRetries = 2) {
       }
     }
     const degenerate = detectDegenerate(result.response, { allowEmpty: opts.allowEmpty, doneReason: result.done_reason, isDraft: opts.isDraft });
-    if (!degenerate) return { ...result, degenerate: null, attempts: attempt + 1 };
+    if (!degenerate) return { ...result, degenerate: null, attempts: attempt + 1, priorHardFailures: priorHardFailures.slice() };
     lastDegenerate = degenerate;
     // Logged for THIS attempt, not just once the whole call gives up -- so a later
     // investigation can see the retry PATTERN (e.g. all 3 attempts hit numPredict

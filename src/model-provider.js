@@ -27,6 +27,11 @@ const { getRegisteredSource, resolveSourceName } = require('./task-source-regist
 const { getConfig } = require('./config.js');
 const { getModelProfile } = require('./model-profile-registry.js');
 
+// Unknown modelProfile names already warned about in this process, so a typo'd profile
+// produces one visible warning instead of one per call (resolveModelProfile() runs on every
+// providerFor()/labelFor() call).
+const warnedUnknownProfiles = new Set();
+
 const CLAUDE_SOURCES = new Set(
   (process.env.AGENT_MANAGER_CLAUDE_SOURCES || '').split(',').map((s) => s.trim()).filter(Boolean),
 );
@@ -122,7 +127,15 @@ function resolveModelProfile(sourceOrTask) {
   const entry = getRegisteredSource(resolveSourceName(t));
   const profileName = entry && entry.modelProfile;
   if (!profileName) return null;
-  return getModelProfile(profileName) || null;
+  const profile = getModelProfile(profileName);
+  if (profile) return profile;
+  // Fail-open stays (return null below), but a typo'd profile name must not be silent: warn
+  // once per name per process.
+  if (!warnedUnknownProfiles.has(profileName)) {
+    warnedUnknownProfiles.add(profileName);
+    console.warn(`[model-provider] Source '${resolveSourceName(t)}' declares unknown modelProfile '${profileName}'; falling back to tier-based routing.`);
+  }
+  return null;
 }
 
 // 2026-09-01 (Grimmethy: "Those reasoning workers are supposed to go through qwen. Claude
