@@ -118,8 +118,13 @@ async function reviewRecord(recordPath, { lane = null, reviewer } = {}) {
 
 async function cmdReview(recordPath, flags) {
   const result = await reviewRecord(recordPath, { lane: flags.lane || null });
-  console.log(JSON.stringify({ verdict: result && result.verdict, succeeded: result && result.succeeded }));
-  return 0;
+  const stageFailed = !result || result.succeeded === false;
+  console.log(JSON.stringify({
+    verdict: result && result.verdict,
+    succeeded: result && result.succeeded,
+    status: stageFailed ? 'stage_failed' : 'verdict_issued',
+  }));
+  return stageFailed ? 1 : 0;
 }
 
 // Copies an approved record into queue/approved/<id>.json and removes any live adhoc copy.

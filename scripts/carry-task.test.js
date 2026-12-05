@@ -93,6 +93,21 @@ test('review: reviewer called once with lane; fallback to unleased lane on failu
   const res = await lib.reviewRecord(rec, { lane: 'auto', reviewer });
   assert.deepEqual(calls, ['auto', null]);
   assert.equal(res.verdict, 'approved');
+  assert.equal(res.succeeded, true);
+});
+
+test('review: stage failure on both lanes yields succeeded false and no verdict', async () => {
+  const dir = tmpDir();
+  const rec = writeJson(dir, 'r.json', { id: 'X4b' });
+  const calls = [];
+  const reviewer = async (task, opts) => {
+    calls.push(opts.lane);
+    return { succeeded: false };
+  };
+  const res = await lib.reviewRecord(rec, { lane: 'auto', reviewer });
+  assert.deepEqual(calls, ['auto', null]);
+  assert.equal(res.succeeded, false);
+  assert.equal(res.verdict, undefined);
 });
 
 test('place: non-approved record refused (CLI)', () => {
