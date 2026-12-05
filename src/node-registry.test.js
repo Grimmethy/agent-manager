@@ -130,6 +130,31 @@ test('recordHeartbeat stores null for an array or String object wrapping a valid
   assert.equal(recordHeartbeat({ id: 'grimm', codeSha: new String(sha) }, env, T0).codeSha, null);
 });
 
+test('recordHeartbeat stores a valid 40-hex loadedSha and listNodes shows it', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  const sha = 'd'.repeat(40);
+  recordHeartbeat({ id: 'grimm', loadedSha: sha }, env, T0);
+  assert.equal(listNodes(env, T0).find((n) => n.id === 'grimm').loadedSha, sha);
+  assert.equal(loadNodes(env).grimm.loadedSha, sha);
+});
+
+test('recordHeartbeat stores null for an uppercase, 39-character, 41-character, numeric, array or object loadedSha', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  const sha = 'd'.repeat(40);
+  for (const bad of ['D'.repeat(40), 'd'.repeat(39), 'd'.repeat(41), 123, [sha], {}]) {
+    assert.equal(recordHeartbeat({ id: 'grimm', loadedSha: bad }, env, T0).loadedSha, null, String(bad));
+  }
+});
+
+test('a heartbeat without a loadedSha key clears a previously stored one', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  recordHeartbeat({ id: 'grimm', loadedSha: 'e'.repeat(40) }, env, T0);
+  assert.equal(recordHeartbeat({ id: 'grimm' }, env, T0 + MIN).loadedSha, null);
+});
+
 test('a heartbeat without a codeSha key clears a previously stored one', () => {
   const { env } = setup();
   registerNode(spec(), env);
