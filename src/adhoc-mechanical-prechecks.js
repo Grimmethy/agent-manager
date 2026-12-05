@@ -137,7 +137,20 @@ function recordText(task) {
   const parts = [task.modelCallStats, task.modelStats, task.stats, task.abCallId, task.history];
   const present = parts.filter((p) => p !== undefined && p !== null);
   if (present.length === 0) return null;
-  return JSON.stringify(present);
+  try {
+    // replacer throws on functions so they are never silently dropped (which would
+    // truncate the record and let a wrong cost claim slip through as a substring
+    // match). The same try/catch also catches circular-reference TypeErrors and any
+    // other non-serializable value (e.g. BigInt) -- all fail closed to null.
+    return JSON.stringify(present, (key, value) => {
+      if (typeof value === 'function') {
+        throw new TypeError(`recordText: cannot serialize function at "${key}"`);
+      }
+      return value;
+    });
+  } catch (_e) {
+    return null;
+  }
 }
 
 function computeCostMatches(task) {
