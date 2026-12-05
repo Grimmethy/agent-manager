@@ -238,7 +238,7 @@ async function runCritiqueAndRevision(task, {
     // what the critique actually found, even when a revision WAS applied and the
     // reviewer might want to verify it really addressed those specific points.
     task.critiqueText = critiqueResult.response;
-    const revisePrompt = buildRevisionPrompt(task, task.planResponse, task.implementResponse, critiqueResult.response);
+    const revisePrompt = buildRevisionPrompt(task);
     startedAt = new Date().toISOString();
     startMs = Date.now();
     const reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
