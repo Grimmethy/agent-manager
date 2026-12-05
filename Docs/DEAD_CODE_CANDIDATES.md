@@ -726,3 +726,82 @@ Eliminates dead code that could confuse future readers about the testing strateg
 
 **SIDE-FINDING**: Misleading test-instruction comment
 The comment on lines 22-23 of `src/rx580-automation.js` references "calling the internal reset exposed for testing" which no longer exists. This could cause future developers to search for a non-existent reset function or assume the module has a testing API it doesn't actually expose.
+
+### AC-48 · Remove unused `shmInodeStats` export from `shm-sweep-status.js`
+Strength: Strong
+Symbol: shmInodeStats
+
+**Strength:** Strong
+
+**Files:** `src/shm-sweep-status.js`
+
+**Problem:**
+The function `shmInodeStats` is defined at lines 58-71 of `src/shm-sweep-status.js` and exported on line 75, but no production code in the codebase imports or calls it. A static grep found zero call sites across the entire repository. The only consumer is `test/shm-sweep-status.test.js`, which only verifies the module's exports. The export appears to be a leftover from a previous version of the codebase.
+
+**Solution:**
+Remove the `shmInodeStats` function definition (lines 58-71) and its corresponding entry from the `module.exports` object (line 75) in `src/shm-sweep-status.js`. No call sites need to be updated since none exist.
+
+**Benefits:**
+Eliminates dead code that could confuse future readers about the module's purpose. Reduces the public API surface of the module to only the functions that are actually used (`readLastLedgerLine`).
+
+---
+
+**Verdict: GENUINE**
+
+The function `shmInodeStats` is genuinely dead code. The static call-site search returned zero results, the only file referencing the module is a test file, and there are no dynamic usage patterns (string-based references, eval, dynamic require) that would bypass static analysis. The export is a leftover that can be safely removed.
+
+### AC-49 · Remove unused `src/plan-loader.js` module (dead `loadPlan` and `loadPlanFromFile` exports)
+Strength: Strong
+Files: src/plan-loader.js
+Symbol: loadPlanFromFile
+
+Problem:
+Both `loadPlan` and `loadPlanFromFile` are defined in `src/plan-loader.js` and exported via `module.exports`, but the module is never imported or required anywhere in the codebase. No call sites, no barrel re-exports, no dynamic `require()` patterns, and no test files reference it. The entire file is therefore dead code.
+
+Solution:
+Delete `src/plan-loader.js` entirely. No call sites need updating because none exist. If the file is removed, also verify that `src/plan-schema.js` (its only internal dependency) is still needed on its own merits — if it too has no callers, it can be removed in the same change.
+
+Benefits:
+Eliminates an unused module, reducing surface area and removing a misleading API surface that could tempt future developers to wire it in. Also removes the confusing `fs` parameter on `loadPlanFromFile` that is accepted but never used, avoiding a subtle correctness trap.
+
+### AC-50 · Remove unused PLAN_TARGET_SCHEMA export
+Strength: Strong
+Files: src/plan-schema.js
+Symbol: PLAN_TARGET_SCHEMA
+
+Problem:
+The `PLAN_TARGET_SCHEMA` constant in `src/plan-schema.js` is defined but never referenced anywhere in the codebase. The validation functions `validateTarget` and `validateTargets` in the same file implement their checks with hardcoded logic rather than iterating over or applying this schema. A full grep confirms zero call sites for `PLAN_TARGET_SCHEMA`, and the only file that imports this module (`src/plan-loader.js`) does not reference the schema symbol. The constant is therefore functionally inert — it documents an intended structure but is never enforced by it.
+
+Solution:
+Remove the `PLAN_TARGET_SCHEMA` export from `src/plan-schema.js` (the object literal and its surrounding comments). If the entire module becomes a thin wrapper around `validateTarget` and `validateTargets` with no schema export, consider whether `plan-schema.js` should be renamed to `plan-validation.js` or its exports reorganized, but scope the immediate removal to just the dead symbol. No call-site edits are required since no file references `PLAN_TARGET_SCHEMA`.
+
+Benefits:
+Eliminates misleading documentation that implies the schema is enforced when it is not, reducing surface area and preventing future readers from assuming validation is schema-driven. It also simplifies the module so its actual purpose — runtime validation — is immediately obvious from its exports.
+
+### AC-51 · Remove unused CROSS_REPO_PREFIX constant from decompose-structure-check.js
+Strength: Strong
+Files: src/decompose-structure-check.js
+Symbol: CROSS_REPO_PREFIX
+
+Problem:
+`CROSS_REPO_PREFIX` (line 34) is defined as a placeholder string for a cross-repo validation feature that was never wired up. A grep across the entire codebase returns zero references to this symbol, and it is absent from the module's `module.exports` list at line 332. It sits alongside `WRONG_LANGUAGE_PREFIX` (also unreferenced) as an orphan from an abandoned validation block described in the docstring at lines 27-33.
+
+Solution:
+Remove line 34 (`const CROSS_REPO_PREFIX = 'A piece may not cite files from another repo as its own targets.';`) and the associated docblock at lines 27-33 that describes the unimplemented cross-repo validation. No call sites need updating because the symbol is never referenced anywhere in the codebase.
+
+Benefits:
+Eliminates a misleading constant that suggests an incomplete feature exists, reducing surface area and preventing future readers from wondering why the prefix is defined but never consumed. Also clears the way to remove `WRONG_LANGUAGE_PREFIX` if it is similarly unreferenced.
+
+### AC-52 · Remove unused `readQueue` export from dispatch-queue-store
+Strength: Strong
+Files: src/dispatch-queue-store.js
+Symbol: readQueue
+
+Problem:
+The `readQueue` function is defined and exported from `src/dispatch-queue-store.js` but never imported or called anywhere in the codebase. A grep search for `readQueue` found no consumers. The two test files that reference this module (`src/dispatch-queue-store.test.js` and `test/dispatch-queue-store.test.js`) do not import `readQueue` -- if they did, grep would have found them. The function is part of a read/write pair where only `writeQueue` is actually consumed, making `readQueue` unused dead code.
+
+Solution:
+Remove `readQueue` from the `module.exports` object in `src/dispatch-queue-store.js` (line 99). Optionally remove the `readQueue` function definition itself (lines 61-82) if it's not referenced internally within the module. The function is self-contained and not used by `writeQueue` or `validateEntry`, so removing it is safe.
+
+Benefits:
+Eliminates unused code that could mislead future readers into thinking the read path is supported. Reduces the public API surface of the module, making it clearer that only writes are intended. Removes maintenance burden for a function that no one calls.

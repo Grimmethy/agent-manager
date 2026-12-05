@@ -4509,3 +4509,59 @@ Replace the direct import from `./task-sources.js` with an import from `./task-s
 
 Benefits:
 Eliminates hardcoded scope values in the sweep by reading from the registry (the source of truth). Makes the sweep consistent with other registry-aware callers. Ensures the sweep's scope check stays in sync with the source's registered scope without manual updates. Validates that the registry is the single source of truth for source configuration.
+
+### AC-899 · `orient-pass.js` uses weaker grep-based grounding text while ignoring richer anchor extraction from the same community
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/orient-pass.js`, `src/task-anchor-files.js`
+
+**Problem:**  
+`orient-pass.js` calls `buildPlanGrounding(task)` to obtain a grounding object `g`, then reads `g.text` as the grounding text for the orient prompt. This grep-based text covers only what the task names at a surface level. Meanwhile, `task-anchor-files.js` in the same community provides `anchorFilesPromptBlock(task)`, which extracts a much richer set of file references: `promptContext.prefetchedPaths` (computed earlier by the pipeline's anchor-match pass), literal repo-relative paths in the task text, backtick-quoted filenames, ADR number references, and grep-hit line numbers. The orient pass never uses this richer source, so the orient agent receives weaker grounding and must burn turns re-discovering what the anchor pass already extracted.
+
+**Solution:**  
+In `orient-pass.js`, add an import for `anchorFilesPromptBlock` from `./task-anchor-files.js`. Keep the existing `buildPlanGrounding` import and the `g = buildPlanGrounding(task)` call unchanged — `g` continues to feed `groundingCovers(task, g)` as the skip gate, since `groundingCovers` inspects the structure of `g` (not its text). For the grounding text itself, compute `const groundingText = anchorFilesPromptBlock(task) || g.text;` — use the richer anchor block when it returns a non-empty string, falling back to `g.text` only when the anchor pass produced nothing. This is a drop-in substitution into the existing `groundingText` variable that `buildOrientPrompt` already accepts.
+
+**Benefits:**
+- The orient agent receives the pipeline's own anchor-match output (`prefetchedPaths`) plus backtick/ADR/literal-path extraction instead of raw grep, reducing the turns needed to "confirm and fill the gaps."
+- Eliminates duplicated "what files does the task touch?" logic across `plan-grounding.js` and `task-anchor-files.js` for the orient tier; the richer source wins without removing the simpler one.
+- No contract change: `buildOrientPrompt` still receives a `groundingText` string, and `groundingCovers(task, g)` still gates the skip decision using the unchanged `g` structure.
+
+NOTE: No flags were applied because the independent critique verified all claims against the actual file contents and found no issues with the proposed change.
+
+### AC-900 · `extractSideFindings` fails to bound body when no blank line precedes RESOLUTION:/OPTIONS:
+Strength: Strong
+
+**Strength:** High  
+**Files:** `src/side-finding.js`
+
+**Problem:**  
+The comment documents the intended contract: "A finding's body is ONLY the immediately-following paragraph (up to the first blank line)." The implementation uses `afterTitle.match(/\n\s*\n/)` to find that blank line and slice the body. However, when a SIDE-FINDING block is placed immediately before a `RESOLUTION:` or `OPTIONS:` line with no blank line between them, `/\n\s*\n/` returns `null` (no blank line exists), and the code falls through to treat the entire `afterTitle` as the body. This swallows the `RESOLUTION:`/`OPTIONS:` line into the finding's body, silently removing it from `cleanText` and corrupting the actual task response.
+
+The original draft incorrectly claimed `/\n\s*\n/` doesn't match `\n\n` — in JavaScript, `\s` includes `\n`, so the regex is actually permissive and works correctly for blank-line detection. The real defect is the **missing fallback** when no blank line is found.
+
+**Solution:**  
+Add a fallback boundary when `/\n\s*\n/` returns `null`. Use the first newline as the body boundary (or stop at known task-response keywords like `RESOLUTION:`/`OPTIONS:`) to ensure the body never extends past the finding's own content:
+
+```javascript
+const blankLineMatch = afterTitle.match(/\n\s*\n/);
+let bodyEndIndex;
+
+if (blankLineMatch) {
+  // Found a blank line — use it as the boundary
+  bodyEndIndex = blankLineMatch.index + blankLineMatch[0].length;
+} else {
+  // No blank line found — use first newline as fallback boundary
+  // This prevents swallowing RESOLUTION:/OPTIONS: lines that follow immediately
+  const firstNewline = afterTitle.indexOf('\n');
+  bodyEndIndex = firstNewline !== -1 ? firstNewline : afterTitle.length;
+}
+
+const body = afterTitle.substring(0, bodyEndIndex).trim();
+```
+
+**Benefits:**  
+- Fixes the documented hazard: SIDE-FINDING blocks no longer swallow immediately-following `RESOLUTION:`/`OPTIONS:` lines  
+- Preserves the lenient blank-line detection (`/\n\s*\n/`) that handles trailing whitespace  
+- Adds an explicit fallback that enforces the "only the immediately-following paragraph" contract  
+- Prevents silent corruption of task responses in the no-blank-line edge case

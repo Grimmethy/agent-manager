@@ -538,6 +538,24 @@ Add a deterministic check that runs on the held artifact before any votes are re
 Benefits:
 A CONFIRM can no longer come from a model vote alone when the artifact is structurally broken. Humans get a short, capped list of concrete problems instead of a vote outcome with no reason. The new tests in `src/auto-confirm-review.test.js` can pin the verdict shape for both the forensics and debrief report types.
 
+### AC-41 · Add oriented sanity gates to the staleness CONFIRM/DENY vote
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Pair one choice question with oriented yes/no gate questions in a single request"
+Files: src/adhoc-staleness-flag.js
+
+Problem:
+`src/adhoc-staleness-flag.js` handles medium-confidence staleness candidates with a local CONFIRM/DENY majority vote. The vote is controlled by `VOTES`, `MIN_AGREEING`, and `VOTE_ENABLED`, and it is off by default. A vote is a single bit per voter, so a shaky candidate can still reach a 2-of-3 CONFIRM. Nothing in the flag path asks a voter a second question that could expose a weak case, such as whether the cited evidence actually refers to the same task. A 2-of-3 CONFIRM on a weak candidate therefore stamps a flag with the same weight as a strong one.
+
+Solution:
+Keep the existing CONFIRM/DENY question as the one choice-style question. Add a few yes/no sanity questions in the same voter request, each phrased so that "yes" points the same way, with inverted questions flipped before averaging. Skip any question a voter does not answer instead of counting it as zero.
+
+Use the per-candidate CONFIRM count as the confidence source. For each candidate, count the CONFIRM votes actually cast out of `VOTES`, and treat the candidate as confident only if that count meets `MIN_AGREEING`. `MIN_AGREEING` is a fixed threshold, so comparing it to a constant would not separate candidates. The per-candidate count is what varies. Confirm the exact semantics of `MIN_AGREEING` in the code before implementing.
+
+If the candidate fails the confidence check, or if the mean of the sanity answers falls below a threshold, downgrade a CONFIRM to inconclusive and leave the medium flag for the human. Local voters do not return probabilities, so no model score is used. Treat the sanity threshold as a new tunable that must be set by measurement, since the original finding gives no evidence for its value. Gate the whole change behind an environment flag, like the existing vote switch, so the default behavior does not change.
+
+Benefits:
+Shaky medium-confidence flags are less likely to be stamped on a weak 2-of-3 vote. Each vote carries more information without adding model calls, because the sanity questions share the existing request. Skipping missing answers keeps a partly answered voter from distorting the result. The change is contained in one module and does not touch the queue state machine.
+
 ### AC-42 · Whitelist proposal-shape check with specific retry reasons in the decompose draft gate
 Strength: Worth exploring
 Source: davila7-claude-code-templates — "Strict whitelist validation gate returning (ok, message)"
@@ -619,3 +637,124 @@ The host code in this file builds these inputs from the git, queue, and journal 
 
 Benefits:
 The two-sightings settle rule, the one-redraft limit, the exhausted path, and the no-work early exit could each be unit-tested with node:test using fixed timestamps and hand-built context objects, with no live queue, remote, or git repository. A regression in the gate would be caught by a test rather than by a stuck or wrongly requeued branch in production. The side-effecting code would shrink to a thin wrapper around the two decisions.
+
+### AC-47 · Before/after snapshot as an apply verification record
+Strength: Worth exploring
+Source: bytedance-deer-flow, "Before/after snapshot diff as an apply verification record"
+Files: src/apply-adhoc-diff.js, src/apply-adhoc-diff.test.js, src/apply-task.js
+
+Problem:
+`applyAdhocDiff` in src/apply-adhoc-diff.js applies a patch to the repo and returns `{ files }`, the list of files the patch claims to touch. Nothing records what actually changed on disk. On failure, `restoreFilesAfterFailedApply` rolls files back to HEAD, but on success no independent before/after comparison is kept. The 3-way fallback path can also touch files beyond the patch's own list, and those changes are currently invisible. Reviewers therefore rely on the worker's account of the apply rather than an observed record of it.
+
+Solution:
+Snapshot the whole target tree, not just the patch's declared file list. Concretely, the snapshot covers every path from `git ls-files -z --cached --others --exclude-standard`, hashed by content (sha256). Take the snapshot immediately before the `git apply` call in `applyAdhocDiff`. Take the second snapshot after the apply and the acceptance gate succeed, in the success path of src/apply-task.js. Diff the two snapshots into a structured result:
+- a summary (counts of added, modified, deleted, and untouched paths);
+- per-path entries with `path`, `status` (added, modified, deleted, or untouched), and `before`/`after` content hashes.
+
+Because the scope is the full tree, any file changed during the apply window appears in the diff, whether or not the patch listed it. This includes files touched by the 3-way fallback. Paths already dirty before the apply show up only if their content changed during the apply window, so pre-existing uncommitted work is not misreported as the patch's effect.
+
+Return the record from `applyAdhocDiff` alongside `files`. In src/apply-task.js, attach it to the queue item before commit so majority-vote reviewers can use it as ground truth. Take only the snapshot-diff-result shape from the original finding, not any event-store plumbing. Cover the record shape, the out-of-list-change case, and the pre-dirty-file case in src/apply-adhoc-diff.test.js.
+
+Benefits:
+The apply step gets an independent record of what changed on disk, separate from the worker's claim. A mismatch between the patch's declared files and the observed changes becomes visible to reviewers. The 3-way fallback gets a checkable outcome, since any file it changes outside the patch's list appears in the record.
+
+### AC-48 · Give the abandoned-recheck state a small load/save interface and attribute each correction to its actor
+Strength: Worth exploring
+Source: builderio-agent-native — "PinStatus lifecycle and PinStorage interface for queue items"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js
+
+Problem:
+`src/abandoned-recheck.js` keeps its own state in a single JSON file under `queue/`. `loadState` and `saveState` read and write that file directly, and `scanForAbandoned` and `recheckAbandoned` reach into the result. There is no seam between the recheck logic and the storage, so the only way to test it is through real temp directories. Its transitions are also stamped less precisely than they could be. A correction is recorded with `appendHistoryEvent(record, outcome.stage, 'abandoned-recheck: ...')`, so the actor is only implied by a text prefix in `detail`. A later reader cannot tell which pass, or which worker, made the change without parsing that string.
+
+Solution:
+Put the state behind a small interface with `load`, `save`, and a status-filtered `list`, and have `recheckAbandoned` take it as an injected dependency. The file-backed version keeps today's behavior. The tests can then pass an in-memory backend, so the throttle and watermark cases run without touching disk. Give each correction an explicit actor field, for example `changedBy: 'abandoned-recheck'`, instead of relying on the detail prefix, so the history can be filtered by who made each change. This is adapted from the original finding's lifecycle stamping. The file-backed store and the existing `queue/<state>/` directory layout stay as they are. The original page-keyed and annotation-specific fields do not apply here.
+
+Benefits:
+The recheck logic becomes testable without a filesystem, and the test file no longer needs its own temp-directory setup for every case. Each automated correction in a record's history carries a machine-readable actor, so an audit can filter for it directly. The change is narrow: one module and its test file.
+
+### AC-49 · Per-lane turn counter loses updates under concurrent workers
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Re-read shared state before read-modify-write"
+Files: src/premium-share.js
+
+Problem:
+`takeTurn` in `src/premium-share.js` reads the whole premium-share state file, computes the next count for one lane, then writes the entire object back. The write uses `{ ...state, turns: { ...turns, [key]: result.count } }`, where `state` and `turns` were read at the start of the call. If two workers run `takeTurn` at the same moment, for the same lane or for different lanes, each write overwrites the other's counter with a stale value. The `${file}.${process.pid}.tmp` naming avoids temp-file collisions, but `renameSync` is still last-writer-wins. A lane's count can then reset or skip, so the every-Nth share cadence drifts. Because the state is advisory, the effect is unfair scheduling rather than data corruption, but it is silent.
+
+Solution:
+Serialise the read-compute-write sequence in `takeTurn` with a lock file, and make the lock safe to recover from.
+
+1. **Acquire.** Create `${file}.lock` with `fs.openSync(lockPath, 'wx')`. Write a small JSON body into it: `{ pid, token, createdAt }`, where `token` is a random string such as `crypto.randomUUID()`. If the open succeeds, the caller owns the lock.
+
+2. **Retry synchronously.** `takeTurn` is synchronous and is also invoked from the `--turn` CLI path, so the retry must block without becoming async. Use `Atomics.wait` on a scratch buffer, which Node permits on the main thread:
+   ```js
+   const sleepMs = (ms) =>
+     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+   ```
+   Retry the `'wx'` open every 10 ms until a fixed deadline of about 250 ms. The deadline must stay well above the length of the critical section, which is a single small JSON read and write.
+
+3. **Recover stale locks.** On `EEXIST`, read the lock file and treat it as stale if either:
+   - the owning pid is dead, checked with `process.kill(pid, 0)` throwing `ESRCH`, or
+   - `createdAt` is older than a threshold such as 5 seconds, which is far longer than any healthy critical section.
+
+   If the lock is stale, remove it and retry the open. Before unlinking, re-read the lock and confirm it still has the same `token`. This narrows the race where two workers both judge the same lock stale. A small residual window remains, which is acceptable for advisory state. Document it in a comment.
+
+4. **Fail safe.** If the lock cannot be acquired before the deadline, return the existing "keep turn at home" result. Do not throw. This preserves the module's never-throws contract and makes lock contention degrade to the current behaviour rather than to an error.
+
+5. **Release.** Run the read-compute-write sequence inside `try { ... } finally { release }`. Release unlinks the lock only if the file's `token` still matches the one this process wrote, so a worker never removes another worker's lock.
+
+Keep the existing `decide` function pure so the locking stays confined to `takeTurn`. Do not copy the original finding's re-read approach verbatim. Re-reading only narrows the window between read and write and does not close it.
+
+Benefits:
+Each lane's counter is updated from current state under mutual exclusion, so concurrent workers stop overwriting each other's counts and the every-Nth cadence stays predictable across lanes. A crashed worker cannot leave a permanent lock, so the starvation case the header describes (a lane going days without a turn) cannot be caused by this change. Contention or stale-lock failures fall back to the existing home-only behaviour instead of throwing. The change stays within `takeTurn` and its helpers and keeps the synchronous signature.
+
+### AC-50 · Re-ask a verdict vote once on an unparseable reply, quoting the bad reply back
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Closed candidate list + retry-with-feedback + tolerant reader for LLM verdicts"
+Files: the vote helper that `resolvedMajorityVote` calls (per the extraction map, `majorityVote` in the models plugin, src/local-client.js, step 6a). `src/review-vote-decision.js` is read-only for this item.
+
+Problem:
+The review verdict comes from a 3-vote majority over a closed set of three answers: approve, reject, and needs-changes. Votes that can't be classified are excluded from the tally and counted as vote errors. That exclusion is the intended behavior and should stay. The gap is that a vote whose reply can't be classified gets no second attempt. The model is never told what it returned or asked to answer from the closed set again. A reply that is merely malformed, such as one with a stray preamble, markdown, or a numbered list, is therefore lost as a missing vote. Repeated formatting misses can leave the review without a confident majority, even when the model's intent was clear. The current code records each failure but gives the model no feedback.
+
+Solution:
+Make two changes, both inside the vote helper and not in the review module:
+
+1. **Tolerant reader.** Before matching, normalize each reply. Trim whitespace, strip markdown emphasis and backticks, remove leading list numbering and trailing punctuation, and match case-insensitively against the three labels: `APPROVE`, `REJECT`, `NEEDS-CHANGES`. A reply that matches none of them after normalization is unparsed.
+
+2. **One re-ask on a failed parse.** Send the same prompt again with a short note. The note quotes the first 40 characters of the bad reply and restates the three allowed answers. A reply that still doesn't parse is excluded from the tally, as it is now, and is not defaulted to any side. The retry is limited to one attempt per vote.
+
+The closed set, the exclusion rule, and the decision logic in `src/review-vote-decision.js` stay the same. That module still receives only the tally and the `voteErrors` it already reads.
+
+Note: the identifiers `runVoteAndDecide`, `resolvedMajorityVote`, `classifyVote`, `realVoteCount`, and `voteErrors` come from the original draft and have not been checked against the source. Confirm them, along with the claim that the module already excludes unparsed votes and that repeated misses block the task, before accepting this item.
+
+Benefits:
+Malformed but clear replies get a normalization pass and one corrected attempt before they count as lost votes. Fewer tasks fall into the no-confident-majority block because of formatting alone. The closed set and the exclusion rule stay fixed, so a retry cannot turn an unclear reply into an approval. The quoted bad reply also makes `voteErrors` more useful for diagnosis, because each failed parse records why it failed.
+
+### AC-51 · Pure settled-transition diff for abandoned-record scans
+Strength: Worth exploring
+Source: davila7-claude-code-templates, "Settled-transition diff for queue status announcements"
+Files: src/abandoned-recheck.js, src/abandoned-recheck.test.js
+
+Problem:
+`scanForAbandoned` in src/abandoned-recheck.js detects terminal records by reading `queue/done/` and mutating a persisted `abandoned` id list in place. The decision of which ids newly settled is interleaved with filesystem reads, `statSync` calls, and the mtime watermark, so the logic cannot be tested without building a temp pipeline directory. The test file src/abandoned-recheck.test.js has to create real directories for every case. It also tracks only the one `abandoned` terminal state. There is no notion of "this id was active last scan and is terminal now," so an id that settles between two scans is caught only indirectly, through the watermark and the one-minute overlap.
+
+Solution:
+Extract a pure function, `diffSettled(state, candidates)`, with no I/O.
+
+- `state` is `{ seeded: boolean, byId: { [id]: lastSeenState } }`.
+- `candidates` is the list of `{id, state}` pairs the caller chooses to check.
+- It returns `{ settled: string[], nextState }`.
+
+Rules:
+- **First read (`seeded: false`):** record every candidate's current state, report nothing, and set `seeded: true`. This is the only case that reports nothing, so the first read is distinguished by the flag rather than by map emptiness.
+- **Later reads (`seeded: true`):** report an id when its current state is terminal and its previous state is non-terminal or absent. An id absent from `byId` counts as previously non-terminal, so an id that first appears already terminal is reported once. Every candidate's state is written to `nextState`, so it is not reported again on the next scan.
+
+Caller scope: `scanForAbandoned` passes only candidates whose ids are currently in the persisted abandoned set, mapped from `queue/done/` records to `{id, state}`. This keeps the transition being tracked (abandoned to healed/terminal) and bounds state size to the abandoned count. Entries are dropped from `byId` once they are reported as settled, so the file does not grow with every completed task.
+
+Migration: the state file currently stores a bare id list. On load, detect the old shape (a JSON array, or an object without a `version` field) and convert it to `{ seeded: true, byId: { [id]: "abandoned" } }`. Seeding as `true` keeps existing abandoned ids from being re-announced on the first run after the change. The new format is written on the next save. If the file is unreadable, fall back to `{ seeded: false, byId: {} }` and log that a reseed happened.
+
+`scanForAbandoned` becomes a thin wrapper that reads `done/`, filters to the persisted abandoned ids, calls `diffSettled`, and writes `nextState`. The state-to-stage mapping stays specific to agent-manager.
+
+Tests: add node:test cases in src/abandoned-recheck.test.js for `diffSettled` covering first read, a later terminal transition, an id first seen already terminal, no re-report on the following scan, and the migration conversion. None of these need a filesystem.
+
+Benefits:
+The settle-once logic becomes directly unit-testable with no temp directories. The first-read and new-but-already-terminal behaviors are explicit, tested rules, not side effects of the mtime watermark. The migration rule prevents both re-announcing old abandoned ids and silently dropping them. The recheck's state stays bounded to abandoned ids. The same pure function could back a future queue status announcement, but the recheck itself only uses the abandoned-scoped path. The change is confined to two files that already share a test harness. The fit is partial: the current scan only detects `abandoned`, so the state mapping needs real work before this applies to the drafting/review/apply queue.
