@@ -63,58 +63,80 @@ function sandbox({ lane = {}, runnerExit = 10 } = {}) {
     const r = spawnSync('bash', [SCRIPT, id, '--once'], { encoding: 'utf8', env: { ...env, ...extraEnv }, timeout: 120000 });
     return { status: r.status, stderr: r.stderr };
   };
-  return { root, A, env, pending, item, claim, calls, claimedBy, stillPending, tick, dialPath };
+  // Removes the whole sandbox root (every path above lives under it, TMPDIR included).
+  const cleanup = () => fs.rmSync(root, { recursive: true, force: true });
+  return { root, A, env, pending, item, claim, calls, claimedBy, stillPending, tick, dialPath, cleanup };
 }
 
 test('an unclaimed review runs first: the runner is invoked once and no pending draft is claimed', () => {
   const s = sandbox();
-  s.pending();
-  s.item();
-  const t = s.tick('worker-cloud3');
-  assert.equal(t.status, 10, t.stderr);
-  const calls = s.calls();
-  assert.equal(calls.length, 1, 'runner invocations');
-  assert.match(calls[0], /^reviewer-cloud3 --once/);
-  assert.equal(s.claimedBy('worker-cloud3'), false, 'no draft claimed while the review ran');
-  assert.equal(s.stillPending(), true, 'draft still sits in pending/');
+  try {
+    s.pending();
+    s.item();
+    const t = s.tick('worker-cloud3');
+    assert.equal(t.status, 10, t.stderr);
+    const calls = s.calls();
+    assert.equal(calls.length, 1, 'runner invocations');
+    assert.match(calls[0], /^reviewer-cloud3 --once/);
+    assert.equal(s.claimedBy('worker-cloud3'), false, 'no draft claimed while the review ran');
+    assert.equal(s.stillPending(), true, 'draft still sits in pending/');
+  } finally {
+    s.cleanup();
+  }
 });
 
 test('a review whose claim is held by a live pid is left alone, and the worker claims the draft', () => {
   const s = sandbox();
-  s.pending();
-  s.item();
-  s.claim('r1.json', `${process.pid} reviewer`);
-  s.tick('worker-cloud3');
-  assert.equal(s.calls().length, 0, 'runner not invoked');
-  assert.equal(s.claimedBy('worker-cloud3'), true, 'draft claimed into drafting/worker-cloud3/');
-  assert.equal(s.stillPending(), false, 'draft left pending/');
+  try {
+    s.pending();
+    s.item();
+    s.claim('r1.json', `${process.pid} reviewer`);
+    s.tick('worker-cloud3');
+    assert.equal(s.calls().length, 0, 'runner not invoked');
+    assert.equal(s.claimedBy('worker-cloud3'), true, 'draft claimed into drafting/worker-cloud3/');
+    assert.equal(s.stillPending(), false, 'draft left pending/');
+  } finally {
+    s.cleanup();
+  }
 });
 
 test('no reviews waiting: the runner is not invoked and the worker claims the draft', () => {
   const s = sandbox();
-  s.pending();
-  s.tick('worker-cloud3');
-  assert.equal(s.calls().length, 0, 'runner not invoked');
-  assert.equal(s.claimedBy('worker-cloud3'), true, 'draft claimed into drafting/worker-cloud3/');
-  assert.equal(s.stillPending(), false, 'draft left pending/');
+  try {
+    s.pending();
+    s.tick('worker-cloud3');
+    assert.equal(s.calls().length, 0, 'runner not invoked');
+    assert.equal(s.claimedBy('worker-cloud3'), true, 'draft claimed into drafting/worker-cloud3/');
+    assert.equal(s.stillPending(), false, 'draft left pending/');
+  } finally {
+    s.cleanup();
+  }
 });
 
 test('reviews:false on the lane never invokes the runner, and the worker claims the draft', () => {
   const s = sandbox({ lane: { reviews: false } });
-  s.pending();
-  s.item();
-  s.tick('worker-cloud3');
-  assert.equal(s.calls().length, 0, 'runner not invoked');
-  assert.equal(s.claimedBy('worker-cloud3'), true, 'draft claimed into drafting/worker-cloud3/');
-  assert.equal(s.stillPending(), false, 'draft left pending/');
+  try {
+    s.pending();
+    s.item();
+    s.tick('worker-cloud3');
+    assert.equal(s.calls().length, 0, 'runner not invoked');
+    assert.equal(s.claimedBy('worker-cloud3'), true, 'draft claimed into drafting/worker-cloud3/');
+    assert.equal(s.stillPending(), false, 'draft left pending/');
+  } finally {
+    s.cleanup();
+  }
 });
 
 test('a non-cloud worker never invokes the runner, and it claims the draft', () => {
   const s = sandbox();
-  s.pending();
-  s.item();
-  s.tick('worker-x');
-  assert.equal(s.calls().length, 0, 'runner not invoked');
-  assert.equal(s.claimedBy('worker-x'), true, 'draft claimed into drafting/worker-x/');
-  assert.equal(s.stillPending(), false, 'draft left pending/');
+  try {
+    s.pending();
+    s.item();
+    s.tick('worker-x');
+    assert.equal(s.calls().length, 0, 'runner not invoked');
+    assert.equal(s.claimedBy('worker-x'), true, 'draft claimed into drafting/worker-x/');
+    assert.equal(s.stillPending(), false, 'draft left pending/');
+  } finally {
+    s.cleanup();
+  }
 });
