@@ -1029,20 +1029,28 @@ def _scan_recently_completed_tasks(limit, before_iso=None, reviewed_only=False):
         entries = [(e.path, round(e.stat().st_mtime, 6)) for e in os.scandir(done_dir) if e.is_file() and e.name.endswith(".json")]
     except OSError:
         return [], None
-    entries.sort(key=lambda e: e[1], reverse=True)
+    entries.sort(key=lambda e: (e[1], Path(e[0]).stem), reverse=True)
 
     before_ts = None
+    before_stem = None
     if before_iso:
+        cursor_iso, _, cursor_stem = before_iso.partition("|")
         try:
-            before_ts = round(datetime.fromisoformat(before_iso.replace("Z", "+00:00")).timestamp(), 6)
+            before_ts = round(datetime.fromisoformat(cursor_iso.replace("Z", "+00:00")).timestamp(), 6)
+            before_stem = cursor_stem or None
         except ValueError:
             before_ts = None
 
     results = []
     next_cursor = None
+    last_done_cursor = None
     for path, mtime in entries:
-        if before_ts is not None and mtime >= before_ts:
-            continue
+        stem = Path(path).stem
+        if before_ts is not None:
+            if mtime > before_ts:
+                continue
+            if mtime == before_ts and (before_stem is None or stem >= before_stem):
+                continue
         rec = read_json_safe(Path(path))
         if not isinstance(rec, dict):
             continue
@@ -1061,8 +1069,10 @@ def _scan_recently_completed_tasks(limit, before_iso=None, reviewed_only=False):
             "outcome": rec.get("terminalDisposition") or rec.get("status"),
             "reviewProvider": rec.get("reviewProvider"),
         })
+        cursor = f"{mtime_iso}|{stem}"
+        last_done_cursor = cursor
         if len(results) >= limit:
-            next_cursor = mtime_iso
+            next_cursor = cursor
             break
 
     # Chat sessions (instance_id='chat') -- also folded into the completed log so the
@@ -1076,8 +1086,9 @@ def _scan_recently_completed_tasks(limit, before_iso=None, reviewed_only=False):
     _add_chat_completed_rows(results, before_ts, limit - len(results))
 
     if len(results) >= limit and not next_cursor:
-        # Chat rows pushed us past the limit; the cursor is the oldest mtime we kept.
-        next_cursor = results[-1].get("completedAt")
+        # Chat rows pushed us past the limit; the cursor is the mtime-based cursor of the last done row kept
+        # (never the history 'at' value, which is free-form and not on the same clock as the filter).
+        next_cursor = last_done_cursor
     return results, next_cursor
 
 

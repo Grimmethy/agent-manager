@@ -139,6 +139,11 @@ def api_tasks_completed():
     limit = min(max(request.args.get("limit", 25, type=int) or 25, 1), 100)
     before = request.args.get("before")
     rows, next_cursor = _scan_recently_completed_tasks(limit, before_iso=before)
+    if next_cursor and next_cursor == before:
+        # A cursor that did not move would make the client refetch the same page forever; end pagination instead.
+        import logging
+        logging.getLogger(__name__).warning("completed-tasks cursor did not advance (%s); ending pagination", before)
+        next_cursor = None
     return jsonify({"tasks": rows, "nextCursor": next_cursor})
 
 
