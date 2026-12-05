@@ -791,3 +791,17 @@ Remove line 34 (`const CROSS_REPO_PREFIX = 'A piece may not cite files from anot
 
 Benefits:
 Eliminates a misleading constant that suggests an incomplete feature exists, reducing surface area and preventing future readers from wondering why the prefix is defined but never consumed. Also clears the way to remove `WRONG_LANGUAGE_PREFIX` if it is similarly unreferenced.
+
+### AC-52 · Remove unused `readQueue` export from dispatch-queue-store
+Strength: Strong
+Files: src/dispatch-queue-store.js
+Symbol: readQueue
+
+Problem:
+The `readQueue` function is defined and exported from `src/dispatch-queue-store.js` but never imported or called anywhere in the codebase. A grep search for `readQueue` found no consumers. The two test files that reference this module (`src/dispatch-queue-store.test.js` and `test/dispatch-queue-store.test.js`) do not import `readQueue` -- if they did, grep would have found them. The function is part of a read/write pair where only `writeQueue` is actually consumed, making `readQueue` unused dead code.
+
+Solution:
+Remove `readQueue` from the `module.exports` object in `src/dispatch-queue-store.js` (line 99). Optionally remove the `readQueue` function definition itself (lines 61-82) if it's not referenced internally within the module. The function is self-contained and not used by `writeQueue` or `validateEntry`, so removing it is safe.
+
+Benefits:
+Eliminates unused code that could mislead future readers into thinking the read path is supported. Reduces the public API surface of the module, making it clearer that only writes are intended. Removes maintenance burden for a function that no one calls.
