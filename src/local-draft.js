@@ -2621,6 +2621,10 @@ function installStdoutEpipeGuard(label, stream = process.stdout) {
   // the test runner's own stdout-based TAP reporting the first time this was tried.
   stream.on('error', (err) => {
     if (err && err.code === 'EPIPE') {
+      // The result channel is broken: the reader already exited, so this run's result was
+      // lost. Surface that on stderr (the worker log) instead of exiting silently. Exit code
+      // stays 0 on purpose -- see the 2026-09-17 comment above.
+      try { process.stderr.write(`[${label}] stdout broken pipe (EPIPE): result not delivered, parent reader already exited\n`); } catch (_) { /* stderr may also be broken */ }
       process.exitCode = 0;
       return;
     }
