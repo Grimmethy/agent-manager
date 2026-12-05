@@ -2228,6 +2228,10 @@ def _worker_project_info(hb: dict, active_label, active_qdir):
 _HUB_LABEL_RE = re.compile(r"^HUB\d{4}$")
 
 
+class TaskLookupConflict(ValueError):
+    """A task id is present in more than one active queue location (queue state or drafting lane)."""
+
+
 def _find_task_record_anywhere(qdir, task_id):
     """(data, state) for a task id across every queue location a branch's task could be
     sitting in -- the QUEUE_STATES dirs, the manual + dated + superseded archives, and the
@@ -2262,28 +2266,42 @@ def _find_task_record_anywhere(qdir, task_id):
             f"Ambiguous hub label {task_id!r}: matches {len(matching)} hubs "
             f"({', '.join(str(i) for i in ids)})"
         )
+    # Active locations: queue states and drafting lanes. The same id in more than one
+    # of these is a race or corrupt state, so raise instead of guessing which copy is live.
+    active = []
     for state in QUEUE_STATES:
         d = read_json_safe(qdir / state / f"{task_id}.json")
         if d:
-            return d, state
-    for sub, label in (("_archived_no_action", "archived"), ("_superseded", "superseded")):
-        d = read_json_safe(qdir / "done" / sub / f"{task_id}.json")
-        if d:
-            return d, label
-    dated = qdir / "done" / "_archived"
-    if dated.is_dir():
-        for month_dir in dated.iterdir():
-            if month_dir.is_dir():
-                d = read_json_safe(month_dir / f"{task_id}.json")
-                if d:
-                    return d, "archived"
+            active.append((d, state))
     drafting = qdir / "drafting"
     if drafting.is_dir():
-        for sub in drafting.iterdir():
+        for sub in sorted(drafting.iterdir()):
             if sub.is_dir():
                 d = read_json_safe(sub / f"{task_id}.json")
                 if d:
-                    return d, "drafting"
+                    active.append((d, "drafting"))
+    if len(active) > 1:
+        states = [s for _, s in active]
+        logger.warning("task lookup conflict for %s: found in %s", task_id, states)
+        raise TaskLookupConflict(
+            f"Task {task_id!r} exists in more than one active location: {', '.join(states)}"
+        )
+    if active:
+        return active[0]
+    # Archive fallbacks, consulted only when no active copy exists.
+    for sub, label in (("_archived_no_action", "archived"), ("_superseded", "superseded")):
+        d = read_json_safe(qdir / "done" / sub / f"{task_id}.json")
+        if d:
+            logger.info("task lookup for %s resolved from archive fallback %s", task_id, sub)
+            return d, label
+    dated = qdir / "done" / "_archived"
+    if dated.is_dir():
+        for month_dir in sorted(dated.iterdir()):
+            if month_dir.is_dir():
+                d = read_json_safe(month_dir / f"{task_id}.json")
+                if d:
+                    logger.info("task lookup for %s resolved from archive fallback %s", task_id, month_dir.name)
+                    return d, "archived"
     return None, None
 
 

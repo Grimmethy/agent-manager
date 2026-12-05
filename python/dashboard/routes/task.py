@@ -283,7 +283,7 @@ def api_task_archive(state, task_id):
     a stale claim (older than WORKING_STALE_SECONDS / OTHER_STALE_SECONDS) is treated as dead and
     does not block the archive."""
     from app import (
-        _archive_task_file, _find_task_record_anywhere, _stamp_manual_archive,
+        _archive_task_file, _find_task_record_anywhere, _stamp_manual_archive, TaskLookupConflict,
         OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, instances_dir, parse_hb_timestamp,
         read_json_safe,
     )
@@ -293,7 +293,10 @@ def api_task_archive(state, task_id):
         abort(404)
     
     # Resolve the task's ACTUAL folder, not the one the request path claims.
-    data, resolved_state = _find_task_record_anywhere(qdir, task_id)
+    try:
+        data, resolved_state = _find_task_record_anywhere(qdir, task_id)
+    except TaskLookupConflict as exc:
+        return jsonify({"error": str(exc), "holdingLane": None}), 409
     if not data:
         abort(404)
     
