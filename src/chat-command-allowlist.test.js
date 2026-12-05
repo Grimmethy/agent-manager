@@ -3,12 +3,20 @@
 // propose_command and the allowlist reader (proposal side of the chat write-command feature, 2026-10-25). Run: node --test src/chat-command-allowlist.test.js
 // Nothing here runs a command: proposing only records a proposal.
 
-const test = require('node:test');
+const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { loadAllowlist, findEntry, proposeCommand, proposalsFromToolLog, MAX_TIMEOUT_S, DEFAULT_TIMEOUT_S } = require('./chat-command-allowlist.js');
+
+// The fixtures live under os.tmpdir(), which is outside the home directory, so that directory is approved for this file only (restored after).
+const previousRoots = process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
+process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = fs.realpathSync(os.tmpdir());
+after(() => {
+  if (previousRoots === undefined) delete process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
+  else process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = previousRoots;
+});
 
 const ARGV = ['python3', '-m', 'inventory', 'sales', 'email'];
 
@@ -30,6 +38,26 @@ test('loadAllowlist reads valid entries with the repo as a realpath, defaults an
   assert.equal(list[0].repo, fs.realpathSync(w.repo));
   assert.deepEqual([list[0].env, list[0].timeoutSeconds], [{}, DEFAULT_TIMEOUT_S]);
   assert.equal(list[1].timeoutSeconds, MAX_TIMEOUT_S);
+});
+
+test('loadAllowlist skips a repo whose realpath is outside the approved roots', () => {
+  const w = world([{ repo: '/etc', argv: ARGV }, { repo: 'REPO', argv: ARGV }]);
+  const list = loadAllowlist(w.file);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].repo, fs.realpathSync(w.repo));
+  const escape = path.join(w.root, 'escape');
+  fs.symlinkSync('/etc', escape);
+  fs.writeFileSync(w.file, JSON.stringify({ commands: [{ repo: escape, argv: ARGV }] }));
+  assert.deepEqual(loadAllowlist(w.file), [], 'a symlink under an approved root that points outside it is refused');
+  const saved = process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
+  delete process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
+  try {
+    fs.writeFileSync(w.file, JSON.stringify({ commands: [{ repo: w.repo, argv: ARGV }] }));
+    assert.deepEqual(loadAllowlist(w.file), [], 'the temp directory is not approved when the env var is unset');
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
+    else process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = saved;
+  }
 });
 
 test('a missing, unreadable or malformed allowlist file is empty, and invalid entries are skipped', () => {
