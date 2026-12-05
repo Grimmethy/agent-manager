@@ -61,10 +61,13 @@ test('writeCandidateDoc rejects when user.email is not configured', async () => 
   const outputDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'hub1204-no-email-'));
 
   try {
-    // Initialize a bare repo so git config operates on it.
+    // Initialize a repo so git config operates on it.
     await execFilePromise('git', ['init'], { cwd: outputDir });
     await execFilePromise('git', ['config', 'user.name', 'Test User'], { cwd: outputDir });
-    // user.email is intentionally NOT set.
+    // Set user.email to empty string explicitly. This ensures the test is reliable
+    // regardless of whether the host has user.email in global/system config.
+    // git config --get user.email will return empty string, which the helper catches.
+    await execFilePromise('git', ['config', 'user.email', ''], { cwd: outputDir });
 
     let rejected = false;
     try {
