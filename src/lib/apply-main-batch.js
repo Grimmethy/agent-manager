@@ -223,14 +223,19 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   if (!hasOrigin) {
     // Local-only path: commit exists, but no remote to push to. Mark as local so
     // downstream task-disposition does not treat it as shipped.
+    // Gated: the commit sits on TRIAGE_BRANCH (the wrapper returns the checkout to main), so report
+    // that branch. Reporting main here stranded unmerged work while telling the task it was applied to main.
+    const localBranch = gated ? TRIAGE_BRANCH : gitRunner.mainBranch;
     for (const s of staged) {
-      results[s.task.id] = {
-        succeeded: true,
-        doneMarker: `applied to local main (no remote) in ${projectName} -- origin not configured`,
-      };
-      recordApplyOutcome(s.task, brainDumpPath, `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
+      const marker = gated
+        ? `committed locally on ${TRIAGE_BRANCH} (no remote, gated) in ${projectName} -- awaiting a human merge; nothing pushed`
+        : `applied to local main (no remote) in ${projectName} -- origin not configured`;
+      results[s.task.id] = { succeeded: true, doneMarker: marker };
+      recordApplyOutcome(s.task, brainDumpPath, gated
+        ? `Committed locally on ${TRIAGE_BRANCH} (no origin remote), awaiting merge -- Task: ${s.task.id}`
+        : `Applied locally in ${projectName} (no origin remote) -- Task: ${s.task.id}`);
     }
-    return { results, committed: true, pushed: false, branch: gitRunner.mainBranch, localOnly: true };
+    return { results, committed: true, pushed: false, branch: localBranch, localOnly: true };
   }
 
   if (gated) {
