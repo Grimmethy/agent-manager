@@ -333,6 +333,33 @@ test('a stop record for a leased task returns 200 and routes to needs-clarificat
   } finally { await srv.close(); }
 });
 
+test('a draft for a task that sits in another project\'s pipeline lands in THAT pipeline\'s queue/review, not the intake server\'s', async () => {
+  const s = setup();
+  const other = path.join(s.dir, 'other-project-pipeline');
+  s.env.AGENT_MANAGER_NODE_PIPELINE_DIRS = other;
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  fs.mkdirSync(path.join(other, 'queue', 'adhoc'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'queue', 'adhoc', 'HUB1-05-x.json'), JSON.stringify({ id: 'HUB1-05-x', title: 'T', status: 'pending' }));
+  const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: pkg });
+    assert.equal(r.status, 200);
+    assert.equal(fs.existsSync(path.join(other, 'queue', 'adhoc', 'HUB1-05-x.json')), false, 'the original is replaced');
+    const landed = JSON.parse(fs.readFileSync(path.join(other, 'queue', 'review', 'HUB1-05-x.json'), 'utf8'));
+    assert.equal(landed.status, 'needs-review');
+    assert.equal(fs.existsSync(path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'review', 'HUB1-05-x.json')), false, 'nothing is filed in the intake server\'s own review queue');
+  } finally { await srv.close(); }
+});
+
+test('pipelineOfOriginal reads the pipeline from <pipeline>/queue/<sub>/<name>.json and falls back for any other shape', () => {
+  const { pipelineOfOriginal } = require('./package-intake-server.js');
+  assert.equal(pipelineOfOriginal('/p/proj-pipeline/queue/adhoc/t.json', '/fb'), '/p/proj-pipeline');
+  assert.equal(pipelineOfOriginal('/p/proj-pipeline/queue/pending/t.json', '/fb'), '/p/proj-pipeline');
+  assert.equal(pipelineOfOriginal('/p/proj-pipeline/other/adhoc/t.json', '/fb'), '/fb');
+  assert.equal(pipelineOfOriginal('/t.json', '/fb'), '/fb');
+});
+
 test('a normal record still lands in queue/review unchanged: no regression for the draft path', async () => {
   const s = setup();
   lendLease('HUB1-05-x', 'grimm', { env: s.env });

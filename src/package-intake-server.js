@@ -134,6 +134,13 @@ function findOriginal(pipelineDir, taskId, extraDirs = []) {
   return null;
 }
 
+// The pipeline an original record sits in: <pipeline>/queue/<sub>/<name>.json. The draft is filed in THAT pipeline, so a task of another project (grillbot, cloud-providers, pipeline-ops) is reviewed and
+// applied where it belongs, not in the intake server's own pipeline. Falls back to the given pipeline when the path does not have that shape.
+function pipelineOfOriginal(originalFile, fallback) {
+  const queueDir = path.dirname(path.dirname(originalFile));
+  return path.basename(queueDir) === 'queue' ? path.dirname(queueDir) : fallback;
+}
+
 // AGENT_MANAGER_NODE_PIPELINE_DIRS: a comma separated list of pipeline directories (blanks and empty entries dropped).
 function nodePipelineDirs(env) {
   return String(env.AGENT_MANAGER_NODE_PIPELINE_DIRS || '').split(',').map((d) => d.trim()).filter((d) => d.length > 0);
@@ -209,7 +216,7 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task' });
       storePackage(pipelineDir, pkg);
       if (original) {
-        replaceWithDraft(pipelineDir, original, pkg, now());
+        replaceWithDraft(pipelineOfOriginal(original, pipelineDir), original, pkg, now());
         // The task has left the draft lane: its dispatch-queue entry goes, as it does when a wok lane finishes (scripts/local-worker.sh). Never fails the intake.
         try { removeTaskFromQueue(pkg.taskId); } catch (e) { console.error(`package-intake: dispatch-queue cleanup failed for ${pkg.taskId}: ${e.message}`); }
       }
@@ -242,4 +249,4 @@ if (require.main === module) {
   server.listen(port, host, () => process.stdout.write(`package intake listening on ${host}:${port}\n`));
 }
 
-module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, replaceWithDraft, MAX_BODY_BYTES };
+module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, pipelineOfOriginal, replaceWithDraft, MAX_BODY_BYTES };
