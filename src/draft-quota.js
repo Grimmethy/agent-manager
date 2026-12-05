@@ -74,21 +74,48 @@ function readTask(p) {
 function recordDeferral(taskPath, result, nowMs, detailText) {
   const o = readTask(taskPath);
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
-  o.deferUntil = new Date(result.resumeAt).toISOString();
+  o.deferUntil = Number(result.resumeAt);
   o.history = o.history || [];
   o.history.push({
     stage: 'deferred',
     at: new Date(now).toISOString(),
-    detail: `draft deferred on a rate-limit/quota response (HTTP 429) until ${o.deferUntil} (reset source: ${result.source}); not counted as a failure${detailText ? ` (most recent: ${String(detailText).slice(0, 300)})` : ''}`,
+    detail: `draft deferred on a rate-limit/quota response (HTTP 429) until ${new Date(o.deferUntil).toISOString()} (reset source: ${result.source}); not counted as a failure${detailText ? ` (most recent: ${String(detailText).slice(0, 300)})` : ''}`,
   });
   fs.writeFileSync(taskPath, JSON.stringify(o, null, 2));
-  return o.deferUntil;
+  return new Date(o.deferUntil).toISOString();
+}
+
+// Normalize task.deferUntil to epoch ms. Accepts the ms-epoch contract (a finite number, or an all-digit
+// string) and the legacy ISO string written before the migration. Returns NaN for anything else.
+function deferUntilMs(task) {
+  const v = task && task.deferUntil;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+  return Date.parse(v);
 }
 
 function isDeferred(task, nowMs) {
-  const until = Date.parse(task && task.deferUntil);
+  const until = deferUntilMs(task);
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   return Number.isFinite(until) && until > now;
+}
+
+// CLI gate for the worker. A deferUntil that is present but unparseable is never treated as deferred
+// (fail open, so the task is claimed); a history event is written so the bad value can be found.
+function deferredCheck(taskPath, nowMs) {
+  const task = readTask(taskPath);
+  if (task && task.deferUntil !== undefined && task.deferUntil !== null && !Number.isFinite(deferUntilMs(task))) {
+    const o = { ...task, history: Array.isArray(task.history) ? task.history.slice() : [] };
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    o.history.push({
+      stage: 'deferred-unparseable',
+      at: new Date(now).toISOString(),
+      detail: `deferUntil ${JSON.stringify(task.deferUntil)} is neither an ms-epoch number nor an ISO date; treated as not deferred`,
+    });
+    fs.writeFileSync(taskPath, JSON.stringify(o, null, 2));
+    return false;
+  }
+  return isDeferred(task, nowMs);
 }
 
 // Determine if a task record is adhoc-shaped: domain 'adhoc', or source 'manual' / 'derived_task'.
@@ -194,7 +221,7 @@ function sweepQuotaDeferred(draftingDir, queueRoot) {
   return result;
 }
 
-module.exports = { QUOTA_BACKOFF_MS, MAX_WAIT_MS, isQuotaText, classify, recordDeferral, isDeferred, isAdhocClass, stripPlanLimitDeferral, hasQuotaDeferral, releaseToPool, sweepQuotaDeferred };
+module.exports = { QUOTA_BACKOFF_MS, MAX_WAIT_MS, isQuotaText, classify, recordDeferral, isDeferred, deferUntilMs, deferredCheck, isAdhocClass, stripPlanLimitDeferral, hasQuotaDeferral, releaseToPool, sweepQuotaDeferred };
 
 // CLI (used by scripts/local-worker.sh):
 //   <draft result on stdin> | node draft-quota.js classify-and-defer <task.json>
@@ -210,7 +237,7 @@ if (require.main === module) {
       const r = classify(text, Date.now());
       if (r.kind === 'quota') console.log(recordDeferral(arg1, r, Date.now(), text));
     } else if (cmd === 'deferred') {
-      process.exit(isDeferred(readTask(arg1), Date.now()) ? 0 : 1);
+      process.exit(deferredCheck(arg1, Date.now()) ? 0 : 1);
     } else if (cmd === 'sweep-quota') {
       const result = sweepQuotaDeferred(arg1, arg2);
       process.stdout.write(JSON.stringify(result));
