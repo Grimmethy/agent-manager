@@ -361,6 +361,20 @@ test('requireRemote: a task whose project has no origin URL is skipped before an
   assert.strictEqual(readJson(path.join(pending, 'no-remote-task.json')).leasedTo, undefined, 'the skipped record is not stamped');
 });
 
+test('requireRemote: a task that names its repo (generatedForRepoRoot) uses that repo\'s remote, not the pipeline dir\'s', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'named-repo-task', { generatedForRepoRoot: '/repos/separate-project' }, 100);
+  const asked = [];
+  const r = claimNext({
+    claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), skipped: [], requireRemote: true,
+    readRemote: (dir) => { asked.push(dir); return dir === '/repos/separate-project' ? 'git@github.com:org/separate.git' : ''; },
+  });
+  assert.ok(r, 'claimed although the pipeline dir itself has no remote');
+  assert.strictEqual(r.task.id, 'named-repo-task');
+  assert.deepStrictEqual(r.repo, { root: '/repos/separate-project', remoteUrl: 'git@github.com:org/separate.git' });
+  assert.deepStrictEqual(asked, ['/repos/separate-project']);
+});
+
 test('requireRemote off (the default) still lends a task whose project has no origin URL', () => {
   const { pipe, pending, env } = setup();
   writeTask(pending, 'plain-task', {}, 100);

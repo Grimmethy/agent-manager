@@ -96,6 +96,14 @@ function mtimeOf(file) {
 }
 
 // The class of a task record. ASSUMPTION: the record carries taskClass or class; not yet verified against existing records.
+// The repo a task is worked in. A project whose pipeline dir is not itself a git repo (grillbot-pipeline, cloud-providers-pipeline, agent-manager-pipeline-ops-pipeline) keeps its repo root on the
+// record (generatedForRepoRoot); only agent-manager's pipeline dir IS its repo. Reading the remote from the pipeline dir made every other project's task 'no-remote' for a node (2026-12-05: managed
+// pieces of grillbot and cloud-providers sat unclaimed at the head of the queue). Falls back to the pipeline dir when the record names no repo.
+function repoRootOf(task, pipelineDir) {
+  const named = task && typeof task.generatedForRepoRoot === 'string' ? task.generatedForRepoRoot.trim() : '';
+  return named ? path.resolve(named) : pipelineDir;
+}
+
 function taskClassOf(task) {
   return task.taskClass || task.class || null;
 }
@@ -171,7 +179,8 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) { giveBack('hub-blocked'); continue; }
     if (Array.isArray(held) && held.includes(entry.taskId)) { giveBack('node-holds-it'); continue; }
     if (Array.isArray(record.dependsOn) && record.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) { giveBack('dependency-not-merged'); continue; }
-    const remoteUrl = readRemote(pipelineDir);
+    const repoRoot = repoRootOf(record, pipelineDir);
+    const remoteUrl = readRemote(repoRoot);
     if (requireRemote && !remoteUrl) { giveBack('no-remote'); continue; }
     try {
       writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
@@ -183,7 +192,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
     const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
     releaseUnusable();
-    return { task: lent, lease: null, repo: { root: pipelineDir, remoteUrl }, skipped, heldSkips: 0, dispatch: true };
+    return { task: lent, lease: null, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0, dispatch: true };
   }
   releaseUnusable();
   return null;
@@ -299,7 +308,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
     }
     // requireRemote (the registry's /claim sets it): a node cannot clone a repo that has no origin URL, so such a task is skipped
     // BEFORE any lease is taken. Otherwise the claim would lease it, node-pull would refuse it, and the 1 h lease would be wasted.
-    if (requireRemote && !remoteFor(c.pipelineDir)) {
+    if (requireRemote && !remoteFor(repoRootOf(c.task, c.pipelineDir))) {
       skipped.push({ taskId: c.taskId, reason: 'no-remote' });
       continue;
     }
@@ -328,13 +337,14 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       skipped.push({ taskId: c.taskId, reason: 'stamp-failed' });
       continue;
     }
-    const remoteUrl = remoteFor(c.pipelineDir);
+    const repoRoot = repoRootOf(c.task, c.pipelineDir);
+    const remoteUrl = remoteFor(repoRoot);
     // Handed-out copy only (the wok file above keeps dependsOn). The deps were verified satisfied on wok by the filter
     // above, so their ids are passed as dependsOnResolved, stamped with the same 'now' claimNext already uses.
     const { dependsOn, ...rest } = record;
     const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
     const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
-    return { task: lent, lease, repo: { root: c.pipelineDir, remoteUrl }, skipped, heldSkips };
+    return { task: lent, lease, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips };
   }
   return null;
 }
