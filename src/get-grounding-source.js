@@ -56,6 +56,7 @@ const LIVE_FETCH_MAX_CHARS_PER_FILE = 4000;
 // tier -- can reuse it without pulling in this file's own heavy require chain
 // (task-sources.js + ensureRegistered()).
 const { extractRequestObjectTokens } = require('./request-object-tokens.js');
+const { recordedToolOutputText } = require('./recorded-tool-output.js');
 const MAX_HITS_PER_OBJECT = 4;
 
 // 2026-11-04 (HUB0XXX): adhoc draft cites a field (e.g. `TEST_EXIT`) that lives in the
@@ -510,36 +511,12 @@ function main() {
 //   task.draftAttempts[].tiers[].toolCallLog: [{ tool, args, result: { exitCode, stdout, stderr } }]
 // We extract stdout, stderr, and exit codes from each tool call, tagged with the tool name
 // and stage for traceability.
+//
+// 2026-11-04 (HUB0939-4/4): delegated to src/recorded-tool-output.js so the logic can be
+// tested independently. Kept as a thin wrapper for backward compatibility with existing
+// test files that import this name directly.
 function extractRecordedToolOutput(draftAttempts) {
-  if (!Array.isArray(draftAttempts)) return [];
-  const outputs = [];
-  for (const attempt of draftAttempts) {
-    if (!attempt || !Array.isArray(attempt.tiers)) continue;
-    for (const tier of attempt.tiers) {
-      if (!tier || !Array.isArray(tier.toolCallLog)) continue;
-      const stage = tier.stage || 'unknown';
-      for (const call of tier.toolCallLog) {
-        if (!call || typeof call !== 'object') continue;
-        const tool = call.tool || 'unknown';
-        const result = call.result;
-        if (!result || typeof result !== 'object') continue;
-        const lines = [];
-        if (result.exitCode !== undefined && result.exitCode !== null) {
-          lines.push(`  tool=${tool} exit_code=${result.exitCode}`);
-        }
-        if (result.stdout && typeof result.stdout === 'string' && result.stdout.trim()) {
-          lines.push(`  tool=${tool} stdout:\n${result.stdout}`);
-        }
-        if (result.stderr && typeof result.stderr === 'string' && result.stderr.trim()) {
-          lines.push(`  tool=${tool} stderr:\n${result.stderr}`);
-        }
-        if (lines.length > 0) {
-          outputs.push(`[stage=${stage}] ${lines.join('\n')}`);
-        }
-      }
-    }
-  }
-  return outputs;
+  return recordedToolOutputText(draftAttempts);
 }
 
 module.exports = { tiersOfCurrentAttempt, extractLiveRepoGrounding, refreshFetchedFileContent, extractRequestObjectTokens, buildRequestObjectGrounding, extractRecordedToolOutput, main };
