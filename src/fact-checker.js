@@ -789,12 +789,14 @@ function stripVendoredDiffSections(text) {
 
 const { isCodeAddressUrl, extractStdlibConstants } = require('./fact-check-exemptions.js');
 
-function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
+function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared) {
   if (!sourceText) return [];
   const flags = [];
   const scannableText = stripUnchangedDiffLines(stripVendoredDiffSections(draftText));
   const testFixtureUrls = urlsOnlyInAddedTestFiles(draftText);
-  const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
+  if (newlyDeclared === undefined) {
+    newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
+  }
   const envReads = extractEnvReadIdentifiers(draftText);
   const testFixtureFields = fieldsOnlyInAddedTestFiles(draftText);
   const echoMarkers = extractEchoMarkers(draftText);
@@ -1065,7 +1067,8 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
   const rawFileChecks = checkFilePaths(draftText, repoRoot, extraRoots, ref);
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
-  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref);
+  const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
+  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared);
   const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
@@ -1276,6 +1279,7 @@ module.exports = {
   urlsOnlyInAddedTestFiles,
   extractEnvReadIdentifiers,
   fieldsOnlyInAddedTestFiles,
+  extractNewlyDeclaredIdentifiers,
   checkDraft,
   checkFilePaths,
   checkRelationships,
