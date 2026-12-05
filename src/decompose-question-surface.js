@@ -64,12 +64,23 @@ function _dirContainsOriginalTaskId(dir, targetId) {
 //
 // Returns { record, filePath } on a fresh write, or null when an entry with the
 // same originalTaskId already exists in queue/awaiting-confirm/ or queue/approved/.
+//
+// @param {object} options
+// @param {string} options.pipelineDir  REQUIRED. The pipeline root that contains queue/.
+//   There is deliberately NO fallback to $AGENT_MANAGER_PIPELINE_DIR or the package root:
+//   a caller that omits it would silently write into the live queue/awaiting-confirm/.
+// @throws {TypeError} when options.pipelineDir is missing or not a non-empty string.
 function surfaceDecomposeDesignQuestion({ title, promptContext, originalTaskId, decomposeBlockedAt }, options) {
   if (!title) throw new Error('surfaceDecomposeDesignQuestion: title is required');
   if (promptContext === undefined || promptContext === null || promptContext === '') {
     throw new Error('surfaceDecomposeDesignQuestion: promptContext is required');
   }
   if (!originalTaskId) throw new Error('surfaceDecomposeDesignQuestion: originalTaskId is required');
+  // Fail closed: without an explicit pipelineDir this helper would fall back to the live
+  // queue. Throwing here is logged-and-skipped by the only production caller's try/catch.
+  if (!options || typeof options.pipelineDir !== 'string' || options.pipelineDir.trim() === '') {
+    throw new TypeError('surfaceDecomposeDesignQuestion: options.pipelineDir is required (must be a non-empty string); refusing to fall back to the live queue');
+  }
 
   const pipelineDir = resolvePipelineDir(options);
   const awaitingDir = path.join(pipelineDir, 'queue', 'awaiting-confirm');
