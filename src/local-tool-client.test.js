@@ -1851,7 +1851,7 @@ test('buildToolHandlers/read_file forwards offset and limit', () => {
 // downstream ever looked past done_reason==='error'. These exercise the STREAMING path
 // (onChunk present), which withMockedChat's postJsonStream stub deliberately does not
 // support -- a separate, minimal stub here scripts a sequence of NDJSON line objects.
-function withMockedStreamingChat(turnsOfLines, fn) {
+async function withMockedStreamingChat(turnsOfLines, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-stream-test-'));
   process.env.AGENT_MANAGER_REPO_ROOT = dir;
   process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
@@ -1874,8 +1874,9 @@ function withMockedStreamingChat(turnsOfLines, fn) {
   stub('./local-client.js', { call: async () => ({ response: 'fallback' }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
-    return fn(mod, dir);
+    return await fn(mod, dir);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
     for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
