@@ -218,10 +218,10 @@ function runDaemon(t, { paused }) {
   });
 }
 
-test('a started daemon makes exactly one claim with body {id} and the bearer token', async (t) => {
+test('a started daemon makes exactly one claim with body {id, inflight: []} (nothing in flight is still said) and the bearer token', async (t) => {
   const seen = await runDaemon(t, { paused: false });
   assert.equal(seen.length, 1);
-  assert.deepEqual(seen[0].body, { id: NODE });
+  assert.deepEqual(seen[0].body, { id: NODE, inflight: [] });
   assert.equal(seen[0].auth, 'Bearer tok');
 });
 
@@ -463,4 +463,38 @@ test('buildDaemonDeps wires heldIds to the node pipeline dir', () => {
   fs.mkdirSync(path.join(dir, 'queue', 'pending'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'queue', 'pending', 'x1.json'), '{}');
   assert.deepEqual(buildDaemonDeps({ AGENT_MANAGER_PIPELINE_DIR: dir }).heldIds(), ['x1']);
+});
+
+// --- FF-2 of 'Dispatch claims never leak': what the node has in flight and what it ended as blocked ---
+
+test('inFlightTaskIds lists adhoc, pending, drafting/* and node-outbox each once and leaves blocked, sent, refused and clarification out', () => {
+  const { inFlightTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inflight-ids-'));
+  const q = path.join(dir, 'queue');
+  const put = (sub, name) => { fs.mkdirSync(path.join(q, sub), { recursive: true }); fs.writeFileSync(path.join(q, sub, name), '{}'); };
+  put('adhoc', 'a1.json'); put('pending', 'p1.json'); put('adhoc', 'dup.json'); put('node-outbox', 'dup.json'); put(path.join('drafting', 'worker-cloud'), 'd1.json'); put('node-outbox', 'o1.json');
+  put('blocked', 'b1.json'); put('node-sent', 's1.json'); put('node-refused', 'r1.json'); put('needs-clarification', 'n1.json'); put('adhoc', 'notes.txt');
+  assert.deepEqual([...inFlightTaskIds(dir)].sort(), ['a1', 'd1', 'dup', 'o1', 'p1']);
+  assert.deepEqual(inFlightTaskIds(path.join(dir, 'nowhere')), []);
+  assert.equal(inFlightTaskIds(dir, 2).length, 2, 'the limit caps the list');
+});
+
+test('blockedTaskIds lists queue/blocked newest first, ignores non-json files, honours the limit and survives a missing folder', () => {
+  const { blockedTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blocked-ids-'));
+  const b = path.join(dir, 'queue', 'blocked');
+  fs.mkdirSync(b, { recursive: true });
+  const put = (name, mtimeSec) => { const p = path.join(b, name); fs.writeFileSync(p, '{}'); fs.utimesSync(p, mtimeSec, mtimeSec); };
+  put('old.json', 1000); put('new.json', 3000); put('mid.json', 2000); put('notes.txt', 4000);
+  assert.deepEqual(blockedTaskIds(dir), ['new', 'mid', 'old']);
+  assert.deepEqual(blockedTaskIds(dir, 2), ['new', 'mid']);
+  assert.deepEqual(blockedTaskIds(path.join(dir, 'nowhere')), []);
+});
+
+test('buildDaemonDeps wires inFlightIds and blockedIds to the node pipeline dir', (t) => {
+  const { env, pipelineDir } = setup(t);
+  put(pipelineDir, 'pending', 'p1', {}); put(pipelineDir, 'blocked', 'b1', {}); put(pipelineDir, 'node-outbox', 'o1', {});
+  const deps = buildDaemonDeps(env);
+  assert.deepEqual([...deps.inFlightIds()].sort(), ['o1', 'p1']);
+  assert.deepEqual(deps.blockedIds(), ['b1']);
 });

@@ -56,6 +56,8 @@ function resolveDeps(deps = {}) {
     classes: deps.classes,
     isPaused: deps.isPaused || (() => false),
     heldIds: deps.heldIds || (() => []),
+    inFlightIds: deps.inFlightIds,
+    blockedIds: deps.blockedIds,
     isWorkerFree: deps.isWorkerFree || (() => true),
     codeSha: deps.codeSha || null,
     masterSha: deps.masterSha || null,
@@ -167,7 +169,14 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     let held = [];
     try { held = d.heldIds(); } catch (e) { held = []; }
     held = Array.isArray(held) ? held.filter((x) => typeof x === 'string' && x) : [];
-    const requestBody = { id, ...(classes.length > 0 ? { classes } : {}), ...(held.length > 0 ? { held } : {}) };
+    // What the node has in flight and what it ended as blocked: the registry gives back its dispatch claims for any other task. An unreadable or absent in-flight list is not sent (the registry then releases nothing).
+    let inflight = null;
+    try { inflight = typeof d.inFlightIds === 'function' ? d.inFlightIds() : null; } catch (e) { inflight = null; }
+    inflight = Array.isArray(inflight) ? inflight.filter((x) => typeof x === 'string' && x) : null;
+    let blocked = [];
+    try { blocked = typeof d.blockedIds === 'function' ? d.blockedIds() : []; } catch (e) { blocked = []; }
+    blocked = Array.isArray(blocked) ? blocked.filter((x) => typeof x === 'string' && x) : [];
+    const requestBody = { id, ...(classes.length > 0 ? { classes } : {}), ...(held.length > 0 ? { held } : {}), ...(inflight ? { inflight } : {}), ...(inflight && blocked.length > 0 ? { blocked } : {}) };
     const res = await d.fetch(claimUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },

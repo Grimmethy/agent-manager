@@ -363,3 +363,34 @@ test('orphans: a claim exactly at the grace stays, one second older is released'
   assert.strictEqual(releaseOrphanedClaims(opts()), 1);
   assert.deepStrictEqual(readQueue().map((e) => e.claimedBy), ['lane-idle', undefined]);
 });
+
+// --- FF-2: claims of a node for tasks it does not have in flight ---
+const { releaseUnheldNodeClaims } = require('./dispatch-claim');
+
+test('unheld: an old claim of the node for a task not in flight is released, listed and logged; in-flight, young and other claimants stay', () => {
+  fs.rmSync(histPath(), { force: true });
+  writeQueue([claimedEntry('t-u1', 'grimm', longAgo), claimedEntry('t-u2', 'grimm', longAgo), claimedEntry('t-u3', 'grimm', justNow), claimedEntry('t-u4', 'other-node', longAgo)]);
+  const out = releaseUnheldNodeClaims('grimm', ['t-u2'], { now: NOW_MS });
+  assert.deepStrictEqual(out, ['t-u1']);
+  assert.deepStrictEqual(readQueue().map((e) => e.claimedBy), [undefined, 'grimm', 'grimm', 'other-node']);
+  assert.strictEqual(readQueue()[0].takenAt, undefined);
+  assert.match(fs.readFileSync(histPath(), 'utf8'), /released by grimm: not in flight on the node \(t-u1\)/);
+});
+
+test('unheld: an empty in-flight list releases every old claim of the node, a missing list is treated as empty, and nothing is written for 0 releases', () => {
+  writeQueue([claimedEntry('t-u5', 'grimm', longAgo), claimedEntry('t-u6', 'grimm', longAgo)]);
+  assert.deepStrictEqual(releaseUnheldNodeClaims('grimm', [], { now: NOW_MS }).sort(), ['t-u5', 't-u6']);
+  writeQueue([claimedEntry('t-u7', 'grimm', longAgo)]);
+  assert.deepStrictEqual(releaseUnheldNodeClaims('grimm', undefined, { now: NOW_MS }), ['t-u7']);
+  writeQueue([claimedEntry('t-u8', 'grimm', justNow)]);
+  const before = fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs;
+  assert.deepStrictEqual(releaseUnheldNodeClaims('grimm', [], { now: NOW_MS }), []);
+  assert.strictEqual(fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs, before);
+  assert.throws(() => releaseUnheldNodeClaims('', [], {}), TypeError);
+});
+
+test('unheld: a claim exactly at the grace stays, unclaimed entries are untouched', () => {
+  const exact = new Date(NOW_MS - ORPHAN_CLAIM_GRACE_SECONDS * 1000).toISOString();
+  writeQueue([claimedEntry('t-u9', 'grimm', exact), entry(['ornith'], { taskId: 't-u10' })]);
+  assert.deepStrictEqual(releaseUnheldNodeClaims('grimm', [], { now: NOW_MS }), []);
+});

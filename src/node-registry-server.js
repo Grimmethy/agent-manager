@@ -35,15 +35,17 @@ const { claimNext } = require('./node-claim.js');
 const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases } = require('./lease-ledger.js');
 const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
-const { findRecordFile, releaseStaleLeasedTo, reclaimExpired } = require('./lend-task.js');
+const { findRecordFile, releaseStaleLeasedTo, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
 const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
-const { dispatchRelease } = require('./dispatch-claim.js');
+const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
 const MAX_HELD_IDS = 1000;
 const MAX_HELD_ID_LENGTH = 300;
+const MAX_INFLIGHT_IDS = 200;   // the ids a node has in flight and the ids it ended as blocked (src/node-pull-entry.js inFlightTaskIds, blockedTaskIds)
+const MAX_BLOCKED_IDS = 200;
 const RETRY_AFTER_SEC = 60;
 const EVENTS = ['drafted', 'reviewed', 'applied', 'merged', 'blocked', 'failed'];
 
@@ -130,6 +132,8 @@ function createServer({
   leaseFor: lookupLease = leaseFor,
   hasLiveDispatchClaim: hasLiveClaim = hasLiveDispatchClaim,
   dispatchRelease: releaseEntry = dispatchRelease,
+  releaseUnheldNodeClaims: releaseUnheld = releaseUnheldNodeClaims,
+  applyNodeBlock: blockOnWok = applyNodeBlock,
   pipelineDirs = [],
   settleAskNode: settleAskNodeOpt,
   notify: sendNotice = notify,
@@ -230,6 +234,18 @@ function createServer({
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
     if (registered && registered.paused) return idle();
     await runSettlePass('claim');
+    // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
+    if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {
+      const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
+      const inflight = cleanIds(payload.inflight, MAX_INFLIGHT_IDS);
+      const blocked = cleanIds(payload.blocked, MAX_BLOCKED_IDS);
+      try {
+        for (const taskId of releaseUnheld(payload.id, inflight, { env, now: now() })) {
+          if (blocked.includes(taskId)) blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
+          else clearLeasedTo(taskId, payload.id, pipelineDirs);
+        }
+      } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
+    }
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
     const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
     if (!result || !result.task) return idle();
