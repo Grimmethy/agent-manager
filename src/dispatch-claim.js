@@ -15,6 +15,7 @@ const path = require('path');
 const { readQueue, writeQueue, queuePath } = require('./dispatch-queue-store');
 const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
 const { sharedInstancesDir } = require('./instances-dir');
+const { loadNodes } = require('./node-registry');
 
 const LOCK_STALE_MS = 60 * 1000;
 const LOCK_FILE = 'dispatch-queue.lock';
@@ -61,11 +62,32 @@ function releaseLock(fd, lockPath) {
   try { fs.unlinkSync(lockPath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
 }
 
-// A missing, unreadable, or unparseable heartbeat counts as stale.
-function heartbeatIsStale(instancesDir, claimedBy, nowMs) {
+// The registry's lastSeen for a node id (a node such as grimm has no instance heartbeat file on wok), or null when the id is not registered or the registry cannot be read.
+function registryLastSeen(id, env) {
+  try {
+    const node = loadNodes(env)[id];
+    return node && typeof node.lastSeen === 'string' ? node.lastSeen : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// An instance heartbeat file wins when it exists: unreadable or unparseable counts as stale. When there is NO file for the claimant, the node registry's lastSeen
+// for that id keeps the claim alive (opts.nodeLastSeen(id) replaces the lookup in tests); an id found in neither place is stale.
+function heartbeatIsStale(instancesDir, claimedBy, nowMs, opts = {}) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(instancesDir, `${claimedBy}.json`), 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') return true;
+    const lookup = typeof opts.nodeLastSeen === 'function' ? opts.nodeLastSeen : (id) => registryLastSeen(id, opts.env || process.env);
+    const seen = Date.parse(lookup(claimedBy));
+    if (Number.isNaN(seen)) return true;
+    return nowMs - seen > STALE_HEARTBEAT_SECONDS * 1000;
+  }
   let hb;
   try {
-    hb = JSON.parse(fs.readFileSync(path.join(instancesDir, `${claimedBy}.json`), 'utf8'));
+    hb = JSON.parse(raw);
   } catch (_) {
     return true;
   }
@@ -101,7 +123,7 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
       if (!Array.isArray(entry.laneTypes)) return false;
       if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
       if (entry.claimedBy === undefined) return true;
-      if (heartbeatIsStale(instancesDir, entry.claimedBy, nowMs)) {
+      if (heartbeatIsStale(instancesDir, entry.claimedBy, nowMs, opts)) {
         return true;
       }
       return false;
@@ -128,4 +150,30 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
   return claimed;
 }
 
-module.exports = { dispatchClaimNext };
+// Gives back every entry for taskId that `claimant` holds: clears claimedBy, claimedAt and takenAt, under the same lock as a claim. Returns the number of entries changed;
+// 0 (nothing written) when the task has no entry or the entries are held by someone else. Throws if the lock is busy.
+function dispatchRelease(taskId, claimant, opts = {}) {
+  if (!taskId || typeof taskId !== 'string') throw new TypeError('dispatchRelease: taskId required');
+  if (!claimant || typeof claimant !== 'string') throw new TypeError('dispatchRelease: claimant required');
+  const stateDir = stateDirFor(opts);
+  const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);
+  const historyPath = opts.historyPath || path.join(stateDir, HISTORY_FILE);
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const fd = acquireLock(lockPath);
+  let changed = 0;
+  try {
+    const next = readQueue().map((entry) => {
+      if (entry.taskId !== taskId || entry.claimedBy !== claimant) return entry;
+      changed += 1;
+      const { claimedBy, claimedAt, takenAt, ...rest } = entry;
+      return rest;
+    });
+    if (changed > 0) writeQueue(next);
+  } finally {
+    releaseLock(fd, lockPath);
+  }
+  if (changed > 0) appendHistory(historyPath, `released by ${claimant}`);
+  return changed;
+}
+
+module.exports = { dispatchClaimNext, dispatchRelease };

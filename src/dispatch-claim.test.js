@@ -13,7 +13,7 @@ process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(tmp, 'dispatch-queue.json')
 const instancesDir = path.join(tmp, 'instances');
 fs.mkdirSync(instancesDir, { recursive: true });
 
-const { dispatchClaimNext } = require('./dispatch-claim');
+const { dispatchClaimNext, dispatchRelease } = require('./dispatch-claim');
 const { writeQueue, readQueue } = require('./dispatch-queue-store');
 const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
 
@@ -151,4 +151,103 @@ test('persisted queue reflects the claim', () => {
   writeQueue([a]);
   dispatchClaimNext('worker-1', 'node', opts());
   assert.strictEqual(readQueue()[0].claimedBy, 'worker-1');
+});
+
+// --- FF-6: a node's registry heartbeat keeps its claim alive; dispatchRelease gives an entry back ---
+
+const nodeSeen = (map) => (id) => (id in map ? map[id] : null);
+const nodeOpts = (map) => ({ instancesDir, now: NOW_MS, nodeLastSeen: nodeSeen(map) });
+
+test('a node entry with a fresh registry lastSeen (no instance file) is not reclaimed', () => {
+  const a = entry(['node'], { claimedBy: 'grimm', claimedAt: fresh, takenAt: fresh });
+  writeQueue([a]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ grimm: fresh })), null);
+  assert.strictEqual(readQueue()[0].claimedBy, 'grimm');
+});
+
+test('a node entry whose registry lastSeen is older than the threshold is reclaimed and logged', () => {
+  const a = entry(['node'], { claimedBy: 'grimm-old', claimedAt: stale, takenAt: stale });
+  writeQueue([a]);
+  const got = dispatchClaimNext('worker-2', 'node', nodeOpts({ 'grimm-old': stale }));
+  assert.strictEqual(got.id, a.id);
+  assert.strictEqual(got.claimedBy, 'worker-2');
+  assert.match(fs.readFileSync(path.join(tmp, 'dispatch-queue-history.log'), 'utf8'), /reclaimed from grimm-old \(heartbeat stale\)/);
+});
+
+test('an id known neither as an instance nor as a registered node is reclaimed', () => {
+  const a = entry(['node'], { claimedBy: 'nobody', claimedAt: fresh, takenAt: fresh });
+  writeQueue([a]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({})).id, a.id);
+});
+
+test('an instance heartbeat file beats the registry in both directions', () => {
+  writeHeartbeat('both-a', stale);
+  const a = entry(['node'], { claimedBy: 'both-a', claimedAt: fresh, takenAt: fresh });
+  writeQueue([a]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ 'both-a': fresh })).id, a.id, 'stale file, fresh registry: reclaimed');
+  writeHeartbeat('both-b', fresh);
+  const b = entry(['node'], { claimedBy: 'both-b', claimedAt: stale, takenAt: stale });
+  writeQueue([b]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ 'both-b': stale })), null, 'fresh file, stale registry: kept');
+});
+
+test('an unparseable instance file counts as stale even when the registry knows the id', () => {
+  fs.writeFileSync(path.join(instancesDir, 'bad-file.json'), '{not json');
+  const a = entry(['node'], { claimedBy: 'bad-file', claimedAt: fresh, takenAt: fresh });
+  writeQueue([a]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ 'bad-file': fresh })).id, a.id);
+});
+
+test('without an injected lookup the real node registry (nodes.json) keeps a node claim alive', () => {
+  const nodesDir = path.join(tmp, 'nodes');
+  fs.mkdirSync(nodesDir, { recursive: true });
+  fs.writeFileSync(path.join(nodesDir, 'nodes.json'), JSON.stringify({ 'reg-node': { id: 'reg-node', lastSeen: fresh }, 'reg-old': { id: 'reg-old', lastSeen: stale } }));
+  const env = Object.assign({}, process.env, { AGENT_MANAGER_NODES_DIR: nodesDir });
+  const live = entry(['node'], { claimedBy: 'reg-node', claimedAt: fresh, takenAt: fresh });
+  writeQueue([live]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', { instancesDir, now: NOW_MS, env }), null);
+  const old = entry(['node'], { claimedBy: 'reg-old', claimedAt: stale, takenAt: stale });
+  writeQueue([old]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', { instancesDir, now: NOW_MS, env }).id, old.id);
+});
+
+test('dispatchRelease clears only the named claimant\'s entry and keeps the queue order', () => {
+  const a = entry(['node'], { taskId: 'rel-a' });
+  const b = entry(['node'], { taskId: 'rel-b', claimedBy: 'grimm', claimedAt: fresh, takenAt: fresh });
+  const c = entry(['node'], { taskId: 'rel-c' });
+  writeQueue([a, b, c]);
+  assert.strictEqual(dispatchRelease('rel-b', 'grimm', { now: NOW_MS }), 1);
+  const q = readQueue();
+  assert.deepStrictEqual(q.map((e) => e.taskId), ['rel-a', 'rel-b', 'rel-c']);
+  assert.strictEqual(q[1].claimedBy, undefined);
+  assert.strictEqual(q[1].claimedAt, undefined);
+  assert.strictEqual(q[1].takenAt, undefined);
+  assert.match(fs.readFileSync(path.join(tmp, 'dispatch-queue-history.log'), 'utf8'), /released by grimm/);
+});
+
+test('dispatchRelease by another claimant or for an unknown task changes nothing and writes nothing', () => {
+  const b = entry(['node'], { taskId: 'rel-keep', claimedBy: 'grimm', claimedAt: fresh, takenAt: fresh });
+  writeQueue([b]);
+  const past = new Date('2020-01-01T00:00:00Z');
+  fs.utimesSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE, past, past);
+  const before = fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs;
+  assert.strictEqual(dispatchRelease('rel-keep', 'someone-else', { now: NOW_MS }), 0);
+  assert.strictEqual(dispatchRelease('no-such-task', 'grimm', { now: NOW_MS }), 0);
+  assert.strictEqual(readQueue()[0].claimedBy, 'grimm');
+  assert.strictEqual(fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs, before);
+  assert.doesNotMatch(fs.readFileSync(path.join(tmp, 'dispatch-queue-history.log'), 'utf8'), /released by someone-else/);
+});
+
+test('a released entry can be claimed again at once', () => {
+  const b = entry(['node'], { taskId: 'rel-again', claimedBy: 'grimm', claimedAt: fresh, takenAt: fresh });
+  writeQueue([b]);
+  dispatchRelease('rel-again', 'grimm', { now: NOW_MS });
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ grimm: fresh })).taskId, 'rel-again');
+});
+
+test('an instance path that cannot be read (not just missing) counts as stale even when the registry knows the id', () => {
+  fs.mkdirSync(path.join(instancesDir, 'unreadable.json'), { recursive: true });
+  const a = entry(['node'], { claimedBy: 'unreadable', claimedAt: fresh, takenAt: fresh });
+  writeQueue([a]);
+  assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ unreadable: fresh })).id, a.id);
 });
