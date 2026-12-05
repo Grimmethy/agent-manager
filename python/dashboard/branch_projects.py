@@ -167,6 +167,7 @@ def _refresh_stale(projects=None):
                     "at": time.time(),
                     "branches": branches,
                     "error": err,
+                    "pipelineDir": p["pipelineDir"],
                     "startedAt": started_at,
                     "finishedAt": time.time(),
                 }
@@ -393,7 +394,7 @@ def refresh_branches(scope):
     rows = app._list_unmerged_branches_uncached(force_fetch=True, repo_root=scope["repoRoot"], pipeline_dir=scope["pipelineDir"],
                                                 fetch_timeout=app._ACTION_FETCH_TIMEOUT_SECONDS)
     with _lock:
-        _state["cache"][scope["repoRoot"]] = {"at": time.time(), "branches": rows, "error": None}
+        _state["cache"][scope["repoRoot"]] = {"at": time.time(), "branches": rows, "error": None, "pipelineDir": scope["pipelineDir"]}
     return rows
 
 
@@ -423,9 +424,15 @@ def patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record=None):
     entry = cache.get(scope["repoRoot"])
     if not entry:
         return "no cached list for project"
+    # A cached list built for a different pipeline dir must not be patched by a caller that names another one.
+    if entry.get("pipelineDir") and scope.get("pipelineDir") and os.path.realpath(str(scope["pipelineDir"])) != os.path.realpath(str(entry["pipelineDir"])):
+        return f"scope mismatch: cached list for project was built for pipeline dir '{entry['pipelineDir']}'"
     row = next((b for b in entry["branches"] if b["branch"] == branch), None)
     if not row:
         return f"branch '{branch}' not in cached list"
+    # A verdict is for one commit; a cached row for a different head must not take it.
+    if row.get("headSha") and head_sha and row["headSha"] != head_sha:
+        return f"head sha mismatch for '{branch}': cached row is for {row['headSha']}, verdict is for {head_sha}"
     row["verdict"] = verdict
     row["reasons"] = list(reasons) if reasons else []
     row["stale"] = False
