@@ -4606,3 +4606,52 @@ Benefits:
 Classification logic becomes independently testable. The zero-hit cap is applied as a distinct filtering step, making its behavior explicit and easy to modify. The action loop focuses only on requeuing, not on decision-making, improving readability and reducing the chance of accidentally requeuing suppressed tasks.
 
 NOTE: No corrections were applied because the independent review found no issues with the original draft.
+
+### AC-904 · `recordOwnerMismatch` counter only increments on successful log write
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/task-source-registry.js`
+
+**Problem:**  
+The JSDoc for `recordOwnerMismatch` documents that the per-source `ownerMismatchCounts` counter "still increments" in both the success and failure paths of `logPipelineEvent`, and that the error is never rethrown. The implementation contradicts this: the `ownerMismatchCounts[sourceName]++` statement sits inside the `if (logPipelineEvent(...))` branch, so when `logPipelineEvent` returns falsy or throws (the throw is caught by the outer try/catch), the counter is silently skipped. The result is a counter that reports zero suppressions even when the pipeline directory is misconfigured and every suppression failed to write its history event. Operators consuming this metric for dashboards or alerting get a false "all clear" signal, and the comment-code mismatch misleads future readers into trusting a metric that is not actually being updated.
+
+**Solution:**  
+Move the `ownerMismatchCounts[sourceName]++` assignment outside the `if (logPipelineEvent(...))` conditional so it executes unconditionally after the try/catch block. Then update the JSDoc to accurately describe the new behavior — that the counter always increments regardless of whether the history event was recorded — or, if the intent was to count only successful recordings, rename the metric (e.g. `ownerMismatchRecordedCounts`) and update all consumers and dashboards accordingly. Either way, the comment and code must agree.
+
+**Benefits:**  
+The counter becomes a reliable signal: operators can trust it to reflect the true number of owner mismatches, whether or not history events were successfully written. The comment-code mismatch is eliminated, removing a silent documentation drift that would otherwise mislead future maintainers. If the rename approach is chosen, the metric's semantics become explicit rather than implicit, preventing the same confusion from re-emerging.
+
+---
+
+### AC-905 · `updateTaskSource` is silently no-oped for owner-gated sources
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/task-source-registry.js`
+
+**Problem:**  
+When a source is registered with an `owners` configuration, the wrapping logic captures `config.next` into a closure (`ownedNext`) at registration time. Subsequent calls to `updateTaskSource` that replace `next` on the registry entry have no observable effect for owner-gated sources: the owner-guard wrapper still invokes the original `ownedNext` captured in the closure. The function is documented as "Merge additional fields into an ALREADY-registered source," which implies the merged fields take effect immediately. For owner-gated sources, the documented contract is silently violated — bug fixes, feature additions, or configuration changes to `next` are dropped without any warning, error, or log.
+
+**Solution:**  
+Have the owner-guard wrapper always read `next` from the current registry entry rather than from a closure-captured snapshot. Concretely, replace `ownedNext(...args)` with `registry[resolved].next(...args)` (or the equivalent accessor) inside the wrapper. If the wrapper needs to preserve the owner check, keep the guard but resolve `next` dynamically at call time. Optionally add a test that registers an owner-gated source, calls `updateTaskSource` to replace `next`, and asserts the new implementation is invoked.
+
+**Benefits:**  
+`updateTaskSource` behaves consistently for all source types — owner-gated and otherwise — honoring its documented contract. Developers can safely update a source's `next` implementation at runtime without encountering silent no-ops. The regression is also caught by tests, preventing the same pattern from re-emerging if the wrapper is refactored in the future.
+
+---
+
+### AC-906 · `resolveSourceName` mutates global drop counters on every call
+Strength: Strong
+
+**Strength:** Strong  
+**Files:** `src/task-source-registry.js`
+
+**Problem:**  
+`resolveSourceName` is documented as a resolver that determines which registry entry a task belongs to, but it also has the side effect of incrementing an `unresolvedDrops` counter whenever the resolved name is not found in a non-empty registry. Because the counter is keyed by a JSON serialization of `[task.id, task.source, task.domain]`, calling the function twice with the same task increments the counter twice. This makes the counter unreliable for monitoring: it no longer reflects "how many unique tasks are unresolved" but "how many times have we attempted resolution and failed." The side effect also violates the principle of least surprise for a function whose name and documentation imply pure lookup, and it couples a resolver to a metrics subsystem without making that coupling explicit.
+
+**Solution:**  
+Separate the resolver from the drop-recording side effect. Keep `resolveSourceName` as a pure lookup with no mutations, and introduce a distinct function (e.g. `recordUnresolvedDrop`) that the call site invokes only when resolution fails. Alternatively, if the side effect is intentional, rename `resolveSourceName` to make the mutation explicit (e.g. `resolveSourceNameWithDropTracking`) and document the side effect in the JSDoc. Whichever approach is chosen, add a test asserting that resolving the same unresolved task twice does not double-count it.
+
+**Benefits:**  
+The counter becomes a faithful metric: it reflects unique unresolved tasks rather than resolution attempts, making it useful for dashboards and alerting. The resolver's contract is clear and predictable — callers no longer need to reason about hidden mutations. Separating concerns also makes the drop-recording path independently testable and allows future callers to opt in to tracking without paying the cost of an unintended side effect.
