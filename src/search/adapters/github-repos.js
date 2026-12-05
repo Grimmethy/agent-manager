@@ -14,7 +14,9 @@
 // as ECONNRESET) throws a retryable error so the prior-art-core pacing layer can
 // back off and retry. Any other failure is surfaced directly.
 
-const GH_SEARCH_REPOS_FIELDS = 'name,url,license,stargazersCount,updatedAt';
+// fullName, description, size and pushedAt added for FF-2 (feature_search): the labelling model reads the
+// description and size, and pushedAt is the last push (the contract's "last commit"); all are in the list above.
+const GH_SEARCH_REPOS_FIELDS = 'name,fullName,url,description,license,size,stargazersCount,updatedAt,pushedAt';
 
 function parseReposOutput(stdout) {
   const parsed = JSON.parse(stdout);
@@ -29,6 +31,10 @@ function parseReposOutput(stdout) {
       license,
       stars: item.stargazersCount !== undefined ? item.stargazersCount : null,
       updatedAt: item.updatedAt || null,
+      fullName: item.fullName || null,
+      description: item.description || '',
+      size: item.size !== undefined ? item.size : null,
+      pushedAt: item.pushedAt || null,
     };
   });
 }
@@ -47,11 +53,11 @@ function wrapTransportError(err) {
   return wrapped;
 }
 
-async function search(query, { execGh } = {}) {
+async function search(query, { execGh, extraArgs = [] } = {}) {
   if (typeof execGh !== 'function') {
     throw new Error('github-repos adapter requires an execGh function to be injected');
   }
-  const args = ['search', 'repos', query, '--json', GH_SEARCH_REPOS_FIELDS];
+  const args = ['search', 'repos', query, ...extraArgs, '--json', GH_SEARCH_REPOS_FIELDS];
   let stdout;
   try {
     stdout = await execGh(args);
@@ -61,4 +67,4 @@ async function search(query, { execGh } = {}) {
   return parseReposOutput(stdout);
 }
 
-module.exports = { search, parseReposOutput, isRetryable };
+module.exports = { search, parseReposOutput, isRetryable, GH_SEARCH_REPOS_FIELDS };

@@ -1,0 +1,551 @@
+'use strict';
+
+// feature-search.js: the feature_search task kind (Feature Forge entry "prior-art search runner", FF-2).
+// One run searches for prior art for ONE Feature Forge feature (its slug) and writes the feature's
+// prior-art.md, the shared contract every reader relies on:
+//
+//   features/<slug>/prior-art.md   (feature-forge repo; per-feature DATA written at run time, not code)
+//   searched: <YYYY-MM-DD> status: done|failed|nothing-found
+//   queries:     one line per query: "- <source>: <text>" (+ " (failed: <error>)")
+//   rows:        "- <name> <url> | label: use|adapt|learn|ignore | license: <spdx or none> | stars: <n> | last commit: <date> | reason: <one line>"
+//
+// The overseer's gate (agent-manager-pipeline-ops src/prior-art-gate.js) reads ONLY the first line and needs the
+// date as YYYY-MM-DD, so the date written here is the day, not a full timestamp. failed = the search did not
+// complete and must be retried; it is never written as nothing-found.
+//
+// Steps of one run:
+//   1. A model writes the queries ({source, text}) from the feature's request.md, plan.md and checklist.md
+//      (with --items: from the named checklist items only). No fixed number of queries or results.
+//   2. Each query runs through the FF-1 adapters (src/search/adapters/*) and the FF-1 retry core (runSource),
+//      paced to GitHub's search limits (about 30 repository and 10 code searches a minute).
+//      Sources run in the owner's order: own-repos, scouted, github-repos, github-code, npm, pypi, huggingface.
+//   3. A model labels each result use / adapt / learn / ignore with one line of reason, from its description,
+//      README excerpt, size, stars, last commit and license.
+//   4. The license rule is applied IN CODE after the model: only MIT, Apache-2.0 and BSD may stay use/adapt;
+//      GPL, AGPL, any other license or none is lowered to learn.
+//   5. prior-art.md is written (full run) or a dated block is appended (--items re-search).
+//
+// Model calls: the default model function is local-client.js call() wrapped in lib/sweep-gpu-lock.js
+// lockedModelFn (the GPU arbiter lease the standalone sweeps take), never a direct Ollama request.
+// Every live dependency (model, gh, fetch) is injectable, and the defaults refuse to start under `node --test`.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { runSource } = require('./prior-art-core');
+const { writePriorArt, buildContent } = require('./prior-art-writer');
+const { writeAtomicSync } = require('../atomic-write.js');
+const githubRepos = require('./adapters/github-repos');
+const githubCode = require('./adapters/github-code');
+const npm = require('./adapters/npm');
+const pypi = require('./adapters/pypi');
+const huggingface = require('./adapters/huggingface');
+
+// The owner's source order (request.md WANTED 2): own repos first, then the Scouted Repos leads, then GitHub, npm, PyPI;
+// Hugging Face only when the model judges the feature involves models.
+const SOURCES = ['own-repos', 'scouted', 'github-repos', 'github-code', 'npm', 'pypi', 'huggingface'];
+const LABELS = ['use', 'adapt', 'learn', 'ignore'];
+
+// GitHub's own search limits for a logged-in account: about 30 repository searches and 10 code searches a minute.
+// own-repos runs `gh search repos --owner`, so it shares the repository bucket.
+const PACE = {
+  'own-repos': { bucket: 'gh-search-repos', gapMs: 2000 },
+  'github-repos': { bucket: 'gh-search-repos', gapMs: 2000 },
+  'github-code': { bucket: 'gh-search-code', gapMs: 6000 },
+};
+// A rate-limit answer is retried after a wait (runSource doubles it: 20 s, then 30 s, its cap).
+const RETRY = { maxAttempts: 4, backoffMs: 20000 };
+
+// The prompt is limited by the model's context window, not by a chosen count: feature text and result
+// details are trimmed to fit, and results are labelled in as many calls as it takes.
+const FEATURE_TEXT_BUDGET_CHARS = 12000;
+const LABEL_BATCH_BUDGET_CHARS = 10000;
+const README_EXCERPT_CHARS = 800;
+
+// ---------- license rule (applied in code, after the model) ----------
+
+function isPermissiveLicense(license) {
+  const s = String(license || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^the\s+/, '')
+    .replace(/\s+license$/, '');
+  if (!s) return false;
+  if (s === 'mit') return true;
+  if (/^apache[-\s]?(license[,\s]*)?(version\s*)?2(\.0)?$/.test(s)) return true;
+  if (/^bsd(-[234]-clause(-clear)?)?$/.test(s) || /^bsd [234]-clause$/.test(s)) return true;
+  return false;
+}
+
+function applyLicenseRule(row) {
+  if ((row.label === 'use' || row.label === 'adapt') && !isPermissiveLicense(row.license)) {
+    const lic = row.license || 'none';
+    return { ...row, label: 'learn', reason: `${row.reason} (license ${lic}: lowered from ${row.label} to learn)` };
+  }
+  return row;
+}
+
+// ---------- reading the feature ----------
+
+function readIfExists(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return '';
+    throw err;
+  }
+}
+
+// One checklist item = its "- [ ] FF-n ..." / "- [x] FF-n ..." line plus the indented lines under it.
+function extractChecklistItems(checklist, ids) {
+  const wanted = new Set(ids.map((id) => id.toUpperCase()));
+  const found = new Map();
+  let current = null;
+  for (const line of checklist.split('\n')) {
+    const head = line.match(/^- \[[ xX]\] (FF-[0-9]+[a-z]?)\b/);
+    if (head) {
+      current = wanted.has(head[1].toUpperCase()) ? head[1].toUpperCase() : null;
+      if (current) found.set(current, [line]);
+      continue;
+    }
+    if (/^\S/.test(line)) {
+      current = null;
+      continue;
+    }
+    if (current) found.get(current).push(line);
+  }
+  const missing = [...wanted].filter((id) => !found.has(id));
+  if (missing.length) throw new Error(`checklist has no item ${missing.join(', ')}`);
+  return [...wanted].map((id) => found.get(id).join('\n').trimEnd()).join('\n\n');
+}
+
+function readFeatureText(featuresRoot, slug, items) {
+  const dir = path.join(featuresRoot, slug);
+  if (!fs.existsSync(dir)) throw new Error(`no feature folder ${dir}`);
+  const request = readIfExists(path.join(dir, 'request.md'));
+  const checklist = readIfExists(path.join(dir, 'checklist.md'));
+  if (items && items.length) {
+    const title = (request.split('\n').find((l) => l.trim()) || slug).trim();
+    return `${title}\n\nNew checklist items to search for:\n${extractChecklistItems(checklist, items)}`;
+  }
+  const plan = readIfExists(path.join(dir, 'plan.md'));
+  const parts = [['request.md', request], ['plan.md', plan], ['checklist.md', checklist]].filter(([, t]) => t.trim());
+  if (!parts.length) throw new Error(`feature ${slug} has no request.md, plan.md or checklist.md`);
+  return parts.map(([n, t]) => `== ${n} ==\n${t.trim()}`).join('\n\n').slice(0, FEATURE_TEXT_BUDGET_CHARS);
+}
+
+// ---------- model output parsing ----------
+
+function parseJsonObject(text) {
+  const s = String(text || '');
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    return JSON.parse(s.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+function oneLine(text) {
+  return String(text || '').replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function buildQueryPrompt(featureText) {
+  return [
+    'You plan a prior-art search for one software feature before anyone builds it.',
+    'Write the search queries that would find existing code, libraries or projects that already do this feature or a large part of it.',
+    `Sources: ${SOURCES.join(', ')}.`,
+    'own-repos = the owner\'s own GitHub repositories and local repos; scouted = an index of repositories the owner already collected;',
+    'github-repos = GitHub repository search; github-code = GitHub code search (use it for a distinctive function, file or API name);',
+    'npm and pypi = package registries; huggingface = models, ONLY if the feature involves machine-learning models.',
+    'Write as many queries as the feature needs, short keyword queries (2-5 words), no GitHub qualifiers.',
+    'Answer with JSON only: {"queries":[{"source":"github-repos","text":"..."}]}',
+    '',
+    featureText,
+  ].join('\n');
+}
+
+function parseQueries(text) {
+  const obj = parseJsonObject(text);
+  const list = obj && Array.isArray(obj.queries) ? obj.queries : [];
+  const seen = new Set();
+  const out = [];
+  for (const q of list) {
+    if (!q || typeof q !== 'object') continue;
+    const source = String(q.source || '').trim().toLowerCase();
+    const qtext = oneLine(q.text);
+    if (!SOURCES.includes(source) || !qtext) continue;
+    const key = `${source}\u0000${qtext.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ source, text: qtext });
+  }
+  out.sort((a, b) => SOURCES.indexOf(a.source) - SOURCES.indexOf(b.source));
+  return out;
+}
+
+function describeRow(i, row) {
+  return [
+    `[${i}] ${row.name} ${row.url} (source ${row.source})`,
+    `  license: ${row.license || 'none'} | stars: ${row.stars == null ? 'unknown' : row.stars} | size: ${row.size == null ? 'unknown' : row.size} | last commit: ${row.lastCommit || 'unknown'}`,
+    row.description ? `  description: ${oneLine(row.description)}` : null,
+    row.readme ? `  README: ${oneLine(row.readme).slice(0, README_EXCERPT_CHARS)}` : null,
+  ].filter(Boolean).join('\n');
+}
+
+function buildLabelPrompt(featureText, described) {
+  return [
+    'Label each search result for the feature below.',
+    'use = it already does the feature, adopt it instead of building; adapt = a good base to change;',
+    'learn = worth reading for ideas only; ignore = not relevant.',
+    'Give one short line of reason for each. Label every result, by its number.',
+    'Answer with JSON only: {"labels":[{"i":0,"label":"learn","reason":"..."}]}',
+    '',
+    '== feature ==',
+    featureText.slice(0, FEATURE_TEXT_BUDGET_CHARS / 3),
+    '',
+    '== results ==',
+    described.join('\n'),
+  ].join('\n');
+}
+
+// ---------- live defaults (refused under node --test) ----------
+
+function refuseUnderTest(what) {
+  if (process.env.NODE_TEST_CONTEXT) {
+    throw new Error(`feature-search: the live ${what} is not available under node --test; inject a stub`);
+  }
+}
+
+function defaultExecGh() {
+  refuseUnderTest('gh');
+  const { execFile } = require('node:child_process');
+  return (args) => new Promise((resolve, reject) => {
+    execFile('gh', args, { maxBuffer: 32 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
+      if (err) {
+        err.message = `${err.message}\n${stderr || ''}`.trim();
+        reject(err);
+      } else resolve(stdout);
+    });
+  });
+}
+
+function defaultFetch() {
+  refuseUnderTest('fetch');
+  return (url) => fetch(url, { headers: { 'User-Agent': 'agent-manager-feature-search' } });
+}
+
+function defaultCallModel() {
+  refuseUnderTest('model');
+  let { call } = require('../local-client.js');
+  call = require('../lib/sweep-gpu-lock.js').lockedModelFn(call, { phase: 'feature-search' });
+  return async (prompt) => {
+    const res = await call({ prompt, format: 'json', temperature: 0.2, numPredict: 2000, source: 'feature_search', allowSideFindings: false });
+    return (res && res.response) || '';
+  };
+}
+
+// ---------- pacing and source runners ----------
+
+function makePacer({ now, sleep }) {
+  const last = new Map();
+  return async function pace(source) {
+    const p = PACE[source];
+    if (!p) return;
+    if (last.has(p.bucket)) {
+      const wait = last.get(p.bucket) + p.gapMs - now();
+      if (wait > 0) await sleep(wait);
+    }
+    last.set(p.bucket, now());
+  };
+}
+
+function rateLimited(err) {
+  const msg = `${(err && err.message) || ''} ${(err && err.cause && err.cause.message) || ''}`;
+  return /rate limit|secondary rate|abuse detection|HTTP 429/i.test(msg)
+    || (err && (err.status === 429 || err.statusCode === 429))
+    || (err && err.cause && (err.cause.status === 429 || err.cause.statusCode === 429));
+}
+
+function transportCode(err) {
+  const codes = ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN'];
+  if (err && codes.includes(err.code)) return err.code;
+  if (err && err.cause && codes.includes(err.cause.code)) return err.cause.code;
+  return null;
+}
+
+function makeSourceRunners({ execGh, fetchFn, reposRoot, leadsPath, ownerLogin }) {
+  const repoInfo = new Map();
+  async function lookupRepo(full) {
+    if (!repoInfo.has(full)) {
+      repoInfo.set(full, (async () => {
+        const out = JSON.parse(await execGh(['api', `repos/${full}`]));
+        return {
+          stars: out.stargazers_count,
+          license: (out.license && out.license.spdx_id) || null,
+          lastCommit: out.pushed_at || null,
+          description: out.description || '',
+          size: out.size,
+        };
+      })().catch(() => null));
+    }
+    return repoInfo.get(full);
+  }
+
+  function localReadmeMatches(text) {
+    const words = text.toLowerCase().split(/\s+/).filter((w) => w.length >= 3);
+    if (!words.length || !reposRoot) return [];
+    let entries;
+    try {
+      entries = fs.readdirSync(reposRoot, { withFileTypes: true });
+    } catch (err) {
+      throw new Error(`own-repos: cannot read ${reposRoot}: ${err.message}`);
+    }
+    const rows = [];
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const readme = readIfExists(path.join(reposRoot, e.name, 'README.md'));
+      if (!readme) continue;
+      const low = readme.toLowerCase();
+      if (words.every((w) => low.includes(w))) {
+        rows.push({ name: e.name, url: path.join(reposRoot, e.name), license: null, stars: null, readme: readme.slice(0, README_EXCERPT_CHARS) });
+      }
+    }
+    return rows;
+  }
+
+  function scoutedMatches(text) {
+    const words = text.toLowerCase().split(/\s+/).filter((w) => w.length >= 3);
+    let index;
+    try {
+      index = fs.readFileSync(leadsPath, 'utf8');
+    } catch (err) {
+      throw new Error(`scouted: cannot read ${leadsPath}: ${err.message}`);
+    }
+    const rows = [];
+    for (const line of index.split('\n')) {
+      const m = line.match(/^\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|([^|]*)\|([^|]*)\|/);
+      if (!m) continue;
+      const low = line.toLowerCase();
+      if (words.length && words.every((w) => low.includes(w))) {
+        rows.push({ name: m[1].trim(), url: m[2].trim(), license: null, stars: null, description: m[4].trim() });
+      }
+    }
+    return rows;
+  }
+
+  return {
+    'own-repos': async (text) => {
+      const login = await ownerLogin();
+      const remote = await githubRepos.search(text, { execGh, extraArgs: ['--owner', login] });
+      return [...remote, ...localReadmeMatches(text)];
+    },
+    scouted: async (text) => scoutedMatches(text),
+    'github-repos': (text) => githubRepos.search(text, { execGh }),
+    'github-code': async (text) => {
+      const rows = await githubCode.search(text, { execGh, repoLookup: lookupRepo });
+      for (const row of rows) {
+        const info = row.repository ? await lookupRepo(row.repository) : null;
+        if (info) Object.assign(row, { lastCommit: info.lastCommit, description: info.description, size: info.size });
+      }
+      return rows;
+    },
+    npm: (text) => npm.search(text, { fetch: fetchFn }),
+    pypi: (text) => pypi.search(text, { fetch: fetchFn }),
+    huggingface: (text) => huggingface.search(text, { fetch: fetchFn }),
+    lookupRepo,
+  };
+}
+
+function normalizeRow(row, source) {
+  const date = row.pushedAt || row.lastCommit || row.updatedAt || row.lastCommitDate || null;
+  return {
+    source,
+    name: row.fullName || row.repository || row.name || '',
+    url: row.url || '',
+    license: row.license || null,
+    stars: row.stars === undefined ? null : row.stars,
+    size: row.size === undefined ? null : row.size,
+    lastCommit: date ? String(date).slice(0, 10) : null,
+    description: row.description || '',
+    readme: row.readme || '',
+  };
+}
+
+async function runQueries(queries, { runners, pace, sleep }) {
+  const rows = [];
+  const seen = new Set();
+  const ran = [];
+  for (const q of queries) {
+    let lastError = null;
+    const adapter = {
+      async search() {
+        await pace(q.source);
+        try {
+          return await runners[q.source](q.text);
+        } catch (err) {
+          lastError = oneLine(err && err.message).slice(0, 300) || 'error';
+          if (rateLimited(err)) {
+            const e = new Error(err.message);
+            e.code = 'RATE_LIMIT';
+            throw e;
+          }
+          const code = transportCode(err);
+          if (code) {
+            const e = new Error(err.message);
+            e.code = code;
+            throw e;
+          }
+          throw err;
+        }
+      },
+    };
+    const res = await runSource(adapter, q.text, { sleep, maxAttempts: RETRY.maxAttempts, backoffMs: RETRY.backoffMs });
+    if (res.status === 'failed') {
+      ran.push({ ...q, error: lastError || 'failed' });
+      continue;
+    }
+    ran.push({ ...q });
+    for (const raw of res.rows || []) {
+      const row = normalizeRow(raw, q.source);
+      const key = row.url || `${q.source}:${row.name}`;
+      if (!row.name || seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+    }
+  }
+  return { ran, rows };
+}
+
+async function addReadmes(rows, execGh) {
+  for (const row of rows) {
+    if (row.readme) continue;
+    const m = /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\/|$)/.exec(row.url);
+    if (!m) continue;
+    try {
+      row.readme = String(await execGh(['api', `repos/${m[1]}/readme`, '-H', 'Accept: application/vnd.github.raw'])).slice(0, README_EXCERPT_CHARS);
+    } catch {
+      row.readme = ''; // a repo without a README is labelled from its other details
+    }
+  }
+}
+
+async function labelRows(rows, featureText, callModel) {
+  const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
+  let batch = [];
+  let size = 0;
+  const batches = [];
+  rows.forEach((row, i) => {
+    const d = describeRow(i, row);
+    if (batch.length && size + d.length > LABEL_BATCH_BUDGET_CHARS) {
+      batches.push(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push([i, d]);
+    size += d.length;
+  });
+  if (batch.length) batches.push(batch);
+  for (const b of batches) {
+    const out = parseJsonObject(await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' }));
+    const list = out && Array.isArray(out.labels) ? out.labels : [];
+    const inBatch = new Set(b.map(([i]) => i));
+    for (const l of list) {
+      const i = Number(l && l.i);
+      const label = String((l && l.label) || '').trim().toLowerCase();
+      if (!inBatch.has(i) || !LABELS.includes(label)) continue;
+      labelled[i].label = label;
+      labelled[i].reason = oneLine(l.reason) || 'no reason given';
+    }
+  }
+  const missing = labelled.filter((r) => !r.label).length;
+  return { labelled, missing };
+}
+
+function toWriterRow(row) {
+  return {
+    name: row.name,
+    url: row.url,
+    label: row.label || 'learn',
+    license: row.license || 'none',
+    stars: row.stars == null ? 'unknown' : row.stars,
+    lastCommit: row.lastCommit || 'unknown',
+    reason: row.reason || 'not labelled',
+  };
+}
+
+// ---------- the task ----------
+
+async function runFeatureSearch(opts) {
+  const { featuresRoot, slug } = opts;
+  if (!featuresRoot || !slug) throw new Error('runFeatureSearch needs featuresRoot and slug');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug) || slug.includes('..')) throw new Error(`bad slug ${slug}`);
+  const items = opts.items && opts.items.length ? opts.items : null;
+  const file = path.join(featuresRoot, slug, 'prior-art.md');
+  if (items && !fs.existsSync(file)) throw new Error(`--items needs an existing ${file}; run the full search first`);
+
+  const now = opts.now || Date.now;
+  const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const callModel = opts.callModel || defaultCallModel();
+  const execGh = opts.gh || defaultExecGh();
+  const fetchFn = opts.fetch || defaultFetch();
+  let login = null;
+  const ownerLogin = async () => {
+    if (!login) login = String(await execGh(['api', 'user', '--jq', '.login'])).trim();
+    return login;
+  };
+  const runners = makeSourceRunners({ execGh, fetchFn, reposRoot: opts.reposRoot, leadsPath: opts.leadsPath, ownerLogin });
+
+  const featureText = readFeatureText(featuresRoot, slug, items);
+  const day = new Date(now()).toISOString().slice(0, 10);
+
+  let status;
+  let ran = [];
+  let rows = [];
+  let queries = [];
+  try {
+    queries = parseQueries(await callModel(buildQueryPrompt(featureText), { phase: 'queries' }));
+    if (!queries.length) ran = [{ source: 'model', text: 'query writing', error: 'the model wrote no usable queries' }];
+  } catch (err) {
+    ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
+  }
+  if (queries.length) {
+    ({ ran, rows } = await runQueries(queries, { runners, pace: makePacer({ now, sleep }), sleep }));
+    if (rows.length) {
+      await addReadmes(rows, execGh);
+      try {
+        const { labelled, missing } = await labelRows(rows, featureText, callModel);
+        rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : r));
+        if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
+      } catch (err) {
+        ran.push({ source: 'model', text: 'labelling', error: oneLine(err && err.message).slice(0, 300) || 'error' });
+      }
+    }
+  }
+  // Any query or model step that did not complete makes the whole search failed (retried later), never nothing-found.
+  if (ran.some((q) => q.error)) status = 'failed';
+  else status = rows.length ? 'done' : 'nothing-found';
+
+  const results = { all: { status: status === 'failed' ? 'failed' : 'done', rows: rows.map(toWriterRow) } };
+  if (!items) {
+    writePriorArt({ featuresRoot, slug, isoDate: day, queries: ran, results, status });
+  } else {
+    const block = buildContent(day, status, ran, results).replace(/^searched: (\S+) status: (\S+)/, `searched: $1 status: $2 items: ${items.join(',')}`);
+    const existing = fs.readFileSync(file, 'utf8');
+    writeAtomicSync(file, `${existing.replace(/\n*$/, '\n')}\n${block}`);
+  }
+  return { file, status, queries: ran, rows };
+}
+
+module.exports = {
+  runFeatureSearch,
+  isPermissiveLicense,
+  applyLicenseRule,
+  extractChecklistItems,
+  readFeatureText,
+  parseQueries,
+  makePacer,
+  SOURCES,
+  PACE,
+};
