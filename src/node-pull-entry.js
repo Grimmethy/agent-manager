@@ -251,6 +251,46 @@ function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS) {
   return ids;
 }
 
+// The ids of the records a node is working or about to ship: queue/adhoc, queue/pending, queue/drafting/<lane> and queue/node-outbox, each once, at most `limit`. The registry reads it as `inflight`
+// and releases the node's dispatch claims for any other task. Missing folders count as empty; never throws.
+const MAX_INFLIGHT_IDS = 200;
+function inFlightTaskIds(pipelineDir, limit = MAX_INFLIGHT_IDS) {
+  const queue = path.join(String(pipelineDir || ''), 'queue');
+  const dirs = [...claimDirs(pipelineDir), path.join(queue, 'node-outbox')];
+  const ids = [];
+  const seen = new Set();
+  for (const dir of dirs) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch (e) { continue; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -5);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+      if (ids.length >= limit) return ids;
+    }
+  }
+  return ids;
+}
+
+// The ids of the records in queue/blocked, newest first, at most `limit` (the registry reads it as `blocked`): the tasks the node ended as blocked or refused. Never throws.
+const MAX_BLOCKED_IDS = 200;
+function blockedTaskIds(pipelineDir, limit = MAX_BLOCKED_IDS) {
+  const dir = path.join(String(pipelineDir || ''), 'queue', 'blocked');
+  let names;
+  try { names = fs.readdirSync(dir); } catch (e) { return []; }
+  const rows = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    let mtime = 0;
+    try { mtime = fs.statSync(path.join(dir, name)).mtimeMs; } catch (e) { continue; }
+    rows.push({ id: name.slice(0, -5), mtime });
+  }
+  rows.sort((a, b) => b.mtime - a.mtime || (a.id < b.id ? -1 : 1));
+  return rows.slice(0, limit).map((r) => r.id);
+}
+
 function buildDaemonDeps(env = process.env, overrides = {}) {
   const ensure = overrides.ensure || ((spec, opts) => require('./node-repo-ensure.js').ensureRepo(spec, opts));
   const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
@@ -280,6 +320,8 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
     },
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
     heldIds: () => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
+    inFlightIds: () => inFlightTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
+    blockedIds: () => blockedTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
     codeSha: env.AGENT_MANAGER_NODE_CODE_SHA || null,
     masterSha: env.AGENT_MANAGER_REGISTRY_MASTER_SHA || null,
@@ -287,4 +329,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { heldTaskIds, MAX_HELD_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { heldTaskIds, MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };

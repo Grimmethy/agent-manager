@@ -529,3 +529,20 @@ test('an empty, failing or malformed heldIds sends no held key and the claim sti
   assert.deepEqual(await bodyFor(t, { heldIds: () => 'not a list' }), { id: NODE_ID });
   assert.deepEqual(await bodyFor(t, { heldIds: () => [1, null, '', 'ok'] }), { id: NODE_ID, held: ['ok'] });
 });
+
+// --- FF-2 of 'Dispatch claims never leak': the claim request says what the node has in flight and what it ended as blocked ---
+
+test('deps.inFlightIds adds an inflight key, even an empty one, and blocked rides along only when it has ids', async (t) => {
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => ['a'] }), { id: NODE_ID, inflight: ['a'] });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => [] }), { id: NODE_ID, inflight: [] });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => ['a'], blockedIds: () => ['b1', 'b2'] }), { id: NODE_ID, inflight: ['a'], blocked: ['b1', 'b2'] });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => ['a'], blockedIds: () => [] }), { id: NODE_ID, inflight: ['a'] });
+});
+
+test('without a readable in-flight list nothing about in-flight or blocked is sent, and malformed entries are dropped', async (t) => {
+  assert.deepEqual(await bodyFor(t, {}), { id: NODE_ID });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => { throw new Error('boom'); }, blockedIds: () => ['b'] }), { id: NODE_ID });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => 'nope', blockedIds: () => ['b'] }), { id: NODE_ID });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => [1, '', 'ok'], blockedIds: () => { throw new Error('boom'); } }), { id: NODE_ID, inflight: ['ok'] });
+  assert.deepEqual(await bodyFor(t, { inFlightIds: () => ['a'], blockedIds: () => [2, '', 'b'] }), { id: NODE_ID, inflight: ['a'], blocked: ['b'] });
+});

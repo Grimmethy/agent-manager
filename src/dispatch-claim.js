@@ -236,5 +236,34 @@ function dispatchRelease(taskId, claimant, opts = {}) {
   return changed;
 }
 
+// A node reports which tasks it has in flight (adhoc, pending, drafting, outbox). Every claim of `claimant` that is older than the grace and whose task is not in that list is released, under the claim lock.
+// Returns the released task ids (the caller clears wok's leasedTo stamp and records node blocks). Never releases a claim of another claimant. Throws if the lock is busy.
+function releaseUnheldNodeClaims(claimant, inFlight, opts = {}) {
+  if (!claimant || typeof claimant !== 'string') throw new TypeError('releaseUnheldNodeClaims: claimant required');
+  const keep = new Set(Array.isArray(inFlight) ? inFlight : []);
+  const stateDir = stateDirFor(opts);
+  const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);
+  const historyPath = opts.historyPath || path.join(stateDir, HISTORY_FILE);
+  const nowMs = opts.now != null ? opts.now : Date.now();
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const fd = acquireLock(lockPath);
+  const released = [];
+  try {
+    const next = readQueue().map((entry) => {
+      if (entry.claimedBy !== claimant || keep.has(entry.taskId)) return entry;
+      const at = Date.parse(entry.claimedAt);
+      if (Number.isNaN(at) || nowMs - at <= ORPHAN_CLAIM_GRACE_SECONDS * 1000) return entry;
+      released.push(entry.taskId);
+      const { claimedBy, claimedAt, takenAt, ...rest } = entry;
+      return rest;
+    });
+    if (released.length > 0) writeQueue(next);
+  } finally {
+    releaseLock(fd, lockPath);
+  }
+  for (const id of released) appendHistory(historyPath, `released by ${claimant}: not in flight on the node (${id})`);
+  return released;
+}
+
 // heartbeatIsStale and resolveInstancesDir are exported so src/dispatch-hold.js judges a claim by the same rule (no second copy of the arithmetic).
-module.exports = { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };
+module.exports = { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };

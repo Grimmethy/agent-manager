@@ -336,3 +336,63 @@ test('a claim body over 128 KB is still refused as too large', async () => {
     assert.equal(r.body.error, 'body too large');
   } finally { await s.close(); }
 });
+
+// --- FF-2 of 'Dispatch claims never leak': a listed node's claim reconciles its dispatch claims with what it says it has in flight ---
+
+async function reconcileWorld({ env = { AGENT_MANAGER_NODE_DISPATCH: 'grimm' }, node = 'grimm', body, released = ['t-gone', 't-blocked'], throwOnReconcile = false }) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'reg-reconcile-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  for (const id of ['t-gone', 't-blocked']) fs.writeFileSync(path.join(pipe, 'queue', 'pending', `${id}.json`), JSON.stringify({ id, title: id, leasedTo: 'grimm' }));
+  const calls = { unheld: [], block: [], claim: 0 };
+  const server = {
+    pipelineDirs: [pipe],
+    claimNext: () => { calls.claim += 1; return null; },
+    releaseUnheldNodeClaims: (n, inflight, o) => { calls.unheld.push([n, inflight, o.now]); if (throwOnReconcile) throw new Error('lock busy'); return released; },
+    applyNodeBlock: (a) => { calls.block.push([a.taskId, a.nodeId, a.reason, a.pipelineDirs]); },
+  };
+  const s = await start({ env, server });
+  try {
+    const r = await s.post({ id: node, ...body }, s.auth, '/claim');
+    return { r, calls, pipe, stamp: (id) => JSON.parse(fs.readFileSync(path.join(pipe, 'queue', 'pending', `${id}.json`), 'utf8')).leasedTo };
+  } finally { await s.close(); }
+}
+
+test('a listed node that sends inflight has its other claims released; a blocked one gets the node block, the rest lose the leasedTo stamp', async () => {
+  const w = await reconcileWorld({ body: { inflight: ['t-keep'], blocked: ['t-blocked'] } });
+  assert.equal(w.r.status, 200);
+  assert.deepEqual(w.calls.unheld.map((c) => [c[0], c[1]]), [['grimm', ['t-keep']]]);
+  assert.equal(w.calls.unheld[0][2], T0);
+  assert.deepEqual(w.calls.block, [['t-blocked', 'grimm', 'blocked on the node', [w.pipe]]]);
+  assert.equal(w.stamp('t-gone'), undefined, 'a plain release clears the stamp');
+  assert.equal(w.calls.claim, 1, 'the claim itself still runs');
+});
+
+test('no inflight key, or a node that is not listed, reconciles nothing', async () => {
+  assert.equal((await reconcileWorld({ body: { held: ['x'] } })).calls.unheld.length, 0);
+  assert.equal((await reconcileWorld({ body: { inflight: [] }, env: { AGENT_MANAGER_NODE_DISPATCH: 'other-node' } })).calls.unheld.length, 0);
+  assert.equal((await reconcileWorld({ body: { inflight: [] }, env: {} })).calls.unheld.length, 0);
+  assert.equal((await reconcileWorld({ body: { inflight: 'nope' } })).calls.unheld.length, 0);
+});
+
+test('an empty inflight list is a real report: it is passed on as an empty list', async () => {
+  const w = await reconcileWorld({ body: { inflight: [] } });
+  assert.deepEqual(w.calls.unheld.map((c) => c[1]), [[]]);
+});
+
+test('the inflight and blocked lists are cleaned and capped at 200 ids; non-strings, empty strings and ids over 300 characters are dropped', async () => {
+  const many = Array.from({ length: 300 }, (_, i) => `t${i}`);
+  const w = await reconcileWorld({ body: { inflight: many }, released: [] });
+  assert.equal(w.calls.unheld[0][1].length, 200);
+  const w2 = await reconcileWorld({ body: { inflight: [1, null, '', 'x'.repeat(301), 'ok', 'y'.repeat(300)] }, released: [] });
+  assert.deepEqual(w2.calls.unheld[0][1], ['ok', 'y'.repeat(300)]);
+  const w3 = await reconcileWorld({ body: { inflight: [], blocked: [2, '', 't-blocked', 'z'.repeat(301)] } });
+  assert.deepEqual(w3.calls.block.map((c) => c[0]), ['t-blocked']);
+  const w4 = await reconcileWorld({ body: { inflight: [], blocked: Array.from({ length: 300 }, (_, i) => `b${i}`).concat('t-blocked') } });
+  assert.equal(w4.calls.block.length, 0, 'ids past the 200 cap are not read as blocked');
+});
+
+test('a failing reconcile never stops the claim', async () => {
+  const w = await reconcileWorld({ body: { inflight: [] }, throwOnReconcile: true });
+  assert.equal(w.r.status, 200);
+  assert.equal(w.calls.claim, 1);
+});
