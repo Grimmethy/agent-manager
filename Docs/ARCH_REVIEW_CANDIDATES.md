@@ -4528,3 +4528,40 @@ In `orient-pass.js`, add an import for `anchorFilesPromptBlock` from `./task-anc
 - No contract change: `buildOrientPrompt` still receives a `groundingText` string, and `groundingCovers(task, g)` still gates the skip decision using the unchanged `g` structure.
 
 NOTE: No flags were applied because the independent critique verified all claims against the actual file contents and found no issues with the proposed change.
+
+### AC-900 · `extractSideFindings` fails to bound body when no blank line precedes RESOLUTION:/OPTIONS:
+Strength: Strong
+
+**Strength:** High  
+**Files:** `src/side-finding.js`
+
+**Problem:**  
+The comment documents the intended contract: "A finding's body is ONLY the immediately-following paragraph (up to the first blank line)." The implementation uses `afterTitle.match(/\n\s*\n/)` to find that blank line and slice the body. However, when a SIDE-FINDING block is placed immediately before a `RESOLUTION:` or `OPTIONS:` line with no blank line between them, `/\n\s*\n/` returns `null` (no blank line exists), and the code falls through to treat the entire `afterTitle` as the body. This swallows the `RESOLUTION:`/`OPTIONS:` line into the finding's body, silently removing it from `cleanText` and corrupting the actual task response.
+
+The original draft incorrectly claimed `/\n\s*\n/` doesn't match `\n\n` — in JavaScript, `\s` includes `\n`, so the regex is actually permissive and works correctly for blank-line detection. The real defect is the **missing fallback** when no blank line is found.
+
+**Solution:**  
+Add a fallback boundary when `/\n\s*\n/` returns `null`. Use the first newline as the body boundary (or stop at known task-response keywords like `RESOLUTION:`/`OPTIONS:`) to ensure the body never extends past the finding's own content:
+
+```javascript
+const blankLineMatch = afterTitle.match(/\n\s*\n/);
+let bodyEndIndex;
+
+if (blankLineMatch) {
+  // Found a blank line — use it as the boundary
+  bodyEndIndex = blankLineMatch.index + blankLineMatch[0].length;
+} else {
+  // No blank line found — use first newline as fallback boundary
+  // This prevents swallowing RESOLUTION:/OPTIONS: lines that follow immediately
+  const firstNewline = afterTitle.indexOf('\n');
+  bodyEndIndex = firstNewline !== -1 ? firstNewline : afterTitle.length;
+}
+
+const body = afterTitle.substring(0, bodyEndIndex).trim();
+```
+
+**Benefits:**  
+- Fixes the documented hazard: SIDE-FINDING blocks no longer swallow immediately-following `RESOLUTION:`/`OPTIONS:` lines  
+- Preserves the lenient blank-line detection (`/\n\s*\n/`) that handles trailing whitespace  
+- Adds an explicit fallback that enforces the "only the immediately-following paragraph" contract  
+- Prevents silent corruption of task responses in the no-blank-line edge case
