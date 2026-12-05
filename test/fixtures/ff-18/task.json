@@ -1,0 +1,9 @@
+{
+  "id": "FF-18",
+  "title": "FF-18: Cloud lane model override switch",
+  "status": "needs-review",
+  "promptContext": {
+    "rawText": "FF-18 of the overseer entry asked: pick ANY free cloud lane, switch its model override to Sonnet (then Opus), pin, switch it back when the task leaves drafting (6 numbered WANTED points).\n\nWANTED:\n1. Pick any free cloud lane from the configured lanes\n2. Switch the lane's model override to Sonnet\n3. Pin the lane\n4. Switch the lane back to Opus when the task leaves drafting\n5. Verify the switch happened\n6. Log the operation\n\nACCEPTANCE:\n- Lane model override changed to Sonnet\n- Lane pinned\n- Lane model override switched back to Opus"
+  },
+  "rawDiff": "--- a/src/carry-pin.js\n+++ b/src/carry-pin.js\n@@ -1,3 +1,3 @@\n- const lane = lanes[0];\n+ const lane = lanes.find(l => l.status === 'free') || lanes[0];"
+}

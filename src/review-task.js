@@ -67,6 +67,7 @@ const { verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecompo
 const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
 const { runVoteAndDecide } = require('./review-vote-decision.js');
+const { checkWanted } = require('./review-wanted-check.js');
 // script-extract.js stays in core (also required directly by scripts/extract-core-ui.js,
 // a standalone dev CLI that can't depend on an optional plugin) -- this require reaches
 // its registerDeterministicReview('script-extract', ...) side effect normally, same as any
@@ -589,6 +590,22 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
 
   const preVoteBlock = runPreVoteChecks({ task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (preVoteBlock) return preVoteBlock;
+  // WANTED point check (2026-12-05, FF-18/FF-19 operator-found regressions): before the
+  // model vote, verify the draft actually implements the task's numbered WANTED points and
+  // that any new modules are wired. Blocks with the missing point numbers named. Never
+  // throws; a check failure falls through to the normal vote if the extraction fails.
+  try {
+    const wantedCheck = checkWanted({ task, diffText: task.rawDiff, repoRoot });
+    if (wantedCheck.verdict === 'blocked') {
+      const reason = `WANTED point check: ${wantedCheck.summary}`.slice(0, 900);
+      task.reviewProvider = 'deterministic-wanted-check';
+      recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+      appendHistoryEvent(task, 'blocked', reason);
+      return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict, wantedCheck: wantedCheck.pointVerdicts };
+    }
+  } catch (e) {
+    console.error(`[review] wanted-check errored for ${task.id} (non-fatal, continuing to vote): ${e && e.message}`);
+  }
 
   return runVoteAndDecide({ task, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
 }
