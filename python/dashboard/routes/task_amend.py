@@ -15,6 +15,8 @@ from flask import Blueprint, jsonify, request
 task_amend_bp = Blueprint("task-amend-bp", __name__)
 
 AMEND_STATES = ("blocked", "needs-clarification")
+# Unclaimed tasks (no claimedBy) can also be corrected before any lane has picked them up.
+UNCLAIMED_STATES = ("adhoc", "pending")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HUB_ADD_PIECE = REPO_ROOT / "src" / "hub-add-piece.js"
 
@@ -30,7 +32,7 @@ def _files_line(files):
     return "Files: " + ", ".join(files)
 
 
-def _apply_amendment(record, raw_text, files, reason):
+def _apply_amendment(record, raw_text, files, reason, from_state=None):
     pc = record.setdefault("promptContext", {})
     text = pc.get("rawText", "")
     if raw_text:
@@ -44,13 +46,16 @@ def _apply_amendment(record, raw_text, files, reason):
     record.pop("priorRejectionFeedback", None)
     record["localRejectCount"] = 0
     history = record.setdefault("history", [])
-    history.append({"stage": "amended", "reason": reason, "files": files or None})
+    event = {"stage": "amended", "reason": reason, "files": files or None}
+    if from_state:
+        event["from"] = from_state
+    history.append(event)
     return record
 
 
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
-    if state not in AMEND_STATES:
+    if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
         return jsonify({"ok": False, "error": f"amend is only allowed for blocked or needs-clarification, not {state}"}), 400
     body = request.get_json(silent=True) or {}
     reason = str(body.get("reason") or "").strip()
@@ -74,7 +79,9 @@ def api_task_amend(state, task_id):
     if not record_file.exists():
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
     record = json.loads(record_file.read_text(encoding="utf-8"))
-    _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason)
+    if state in UNCLAIMED_STATES and record.get("claimedBy"):
+        return jsonify({"ok": False, "error": f"task '{task_id}' is claimed by {record['claimedBy']}; amend only applies to unclaimed tasks"}), 400
+    _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state)
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)

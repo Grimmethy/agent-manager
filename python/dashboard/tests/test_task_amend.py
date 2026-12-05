@@ -25,6 +25,7 @@ def _fake_requeue(state, task_id):
 
 _stub.api_task_requeue = _fake_requeue
 _stub._qdir_for_request = lambda body=None, queue_only=False: ((Path(os.environ["AGENT_MANAGER_PIPELINE_DIR"]) / "queue") if os.environ.get("AGENT_MANAGER_PIPELINE_DIR") else None, None)
+_stub._hub_project_for_request = lambda body=None: (None, None, None)
 sys.modules["routes.task"] = _stub
 
 spec = importlib.util.spec_from_file_location("task_amend_under_test", ROUTE_FILE)
@@ -90,6 +91,52 @@ class AmendRouteTests(unittest.TestCase):
     def test_missing_task_is_404(self):
         r = self.client.post("/api/task/blocked/NOPE/amend", json={"reason": "x", "rawText": "y"})
         self.assertEqual(r.status_code, 404)
+
+
+class AmendUnclaimedTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name)
+        for st in ("adhoc", "pending"):
+            (self.pdir / "queue" / st).mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {"AGENT_MANAGER_PIPELINE_DIR": str(self.pdir)})
+        self.env.start()
+        app = Flask(__name__)
+        app.register_blueprint(mod.task_amend_bp)
+        self.client = app.test_client()
+        _stub.requeued.clear()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _write(self, state, tid, extra=None):
+        rec = {"id": tid, "promptContext": {"rawText": "Old text."}}
+        rec.update(extra or {})
+        (self.pdir / "queue" / state / f"{tid}.json").write_text(json.dumps(rec), encoding="utf-8")
+        return self.pdir / "queue" / state / f"{tid}.json"
+
+    def test_unclaimed_adhoc_and_pending_are_amended_with_source_state(self):
+        for state, tid in (("adhoc", "A1"), ("pending", "P1")):
+            f = self._write(state, tid)
+            r = self.client.post(f"/api/task/{state}/{tid}/amend", json={"reason": "file gone", "rawText": "New text."})
+            self.assertEqual(r.status_code, 200, state)
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            self.assertEqual(rec["promptContext"]["rawText"], "New text.")
+            last = rec["history"][-1]
+            self.assertEqual(last["stage"], "amended")
+            self.assertEqual(last["from"], state)
+        self.assertEqual(_stub.requeued, [("adhoc", "A1"), ("pending", "P1")])
+
+    def test_claimed_adhoc_and_pending_are_refused_without_writing(self):
+        for state, tid in (("adhoc", "A2"), ("pending", "P2")):
+            f = self._write(state, tid, {"claimedBy": "worker-1"})
+            before = f.read_text(encoding="utf-8")
+            r = self.client.post(f"/api/task/{state}/{tid}/amend", json={"reason": "x", "rawText": "y"})
+            self.assertEqual(r.status_code, 400, state)
+            self.assertIn("claimed", r.get_json()["error"])
+            self.assertEqual(f.read_text(encoding="utf-8"), before)
+        self.assertEqual(_stub.requeued, [])
 
 
 class InsertPieceRouteTests(unittest.TestCase):
