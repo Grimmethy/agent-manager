@@ -138,6 +138,11 @@ function codeShaOrNull(v) {
   return typeof v === 'string' && /^[0-9a-f]{40}$/.test(v) ? v : null;
 }
 
+// The sha a node's running units loaded: same rule as codeShaOrNull (exactly 40 lowercase hex characters, otherwise null; never throws).
+function loadedShaOrNull(v) {
+  return typeof v === 'string' && /^[0-9a-f]{40}$/.test(v) ? v : null;
+}
+
 // The sha wok published for agent-manager, or null when nothing usable is published (never throws).
 function publishedSha(env) {
   const dir = String(env.AGENT_MANAGER_CODE_PUBLISH_DIR || '').trim()
@@ -164,6 +169,7 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     freeRamGb: numberOrNull(payload.freeRamGb),
     paused: payload.paused === true,
     codeSha: codeShaOrNull(payload.codeSha),
+    loadedSha: loadedShaOrNull(payload.loadedSha),
   };
   const wokSha = publishedSha(env);
   if (wokSha && updated.codeSha) {
