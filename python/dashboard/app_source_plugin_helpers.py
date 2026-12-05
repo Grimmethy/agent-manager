@@ -312,7 +312,11 @@ def _manifest_tabs_enabled() -> bool:
     """Kill switch for the whole feature (section 5): AGENT_MANAGER_MANIFEST_TABS=false
     turns every plugin-declared tab back off, both in GET /api/plugins (which the tab-bar
     merge reads) and in the ui/ asset route, without touching plugins.json itself. Enabled
-    by default -- purely additive with no plugin declaring a tab."""
+    by default -- purely additive with no plugin declaring a tab.
+
+    Scope: the flag does NOT stop any running plugin server and does NOT clear process or
+    plugin state. It only hides plugin-declared tabs (asset route 404, client skips merging).
+    """
     return os.environ.get("AGENT_MANAGER_MANIFEST_TABS", "true").strip().lower() != "false"
 
 
