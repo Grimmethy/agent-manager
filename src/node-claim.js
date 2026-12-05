@@ -25,7 +25,7 @@ const fs = require('fs');
 const path = require('path');
 const { pickClaimableTasks } = require('./next-claimable-task.js');
 const { isDependencySatisfied } = require('./task-sources.js');
-const { findRecordFile } = require('./lend-task.js');
+const { findRecordFile, reclaimExpired } = require('./lend-task.js');
 const { lendLease, cancelLease, expireLeases, listLeases } = require('./lease-ledger.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { isHubBlocked } = require('./hub-stickiness.js');
@@ -211,7 +211,8 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   const stampedOnly = String(env.AGENT_MANAGER_NODE_STAMPED_ONLY || '').split(',').map((entry) => entry.trim()).filter(Boolean).includes(claimant);
 
   // Overdue leases go back to the pool through settle (expireLeases marks them expired and returns them).
-  const expired = expireLeases({ now, env });
+  // With pipelineDirs, reclaimExpired takes each expired lease back in every dir. With none, expireLeases only marks the leases (there are no records to reclaim).
+  const expired = pipelineDirs.length ? reclaimExpired({ pipelineDirs, now, env }) : expireLeases({ now, env });
   if (typeof settle === 'function') for (const row of expired) settle(row);
 
   const live = listLeases(env).filter((l) => l && l.state === 'lent' && Date.parse(l.expiresAt) > now);
