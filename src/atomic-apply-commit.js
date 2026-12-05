@@ -78,6 +78,64 @@ async function removeIfExists(filePath) {
 }
 
 /**
+ * Assert that git is available on PATH and that user.name / user.email are configured
+ * in the repository at `cwd`. Runs only read-only commands (`git --version`,
+ * `git config --get user.name`, `git config --get user.email`) via the existing
+ * `execFilePromise`.
+ *
+ * - If `git --version` fails with ENOENT, throws an Error whose message contains 'git'.
+ * - If `user.name` is unset or empty, throws an Error whose message contains 'user.name'.
+ * - If `user.email` is unset or empty, throws an Error whose message contains 'user.email'.
+ *
+ * @param {string} cwd - Working directory (the git repo root).
+ * @throws {Error} On missing git or missing git identity configuration.
+ */
+async function assertGitPrerequisites(cwd) {
+  // 1. Git must be on PATH.
+  let version;
+  try {
+    const result = await execFilePromise('git', ['--version'], { cwd });
+    version = result.stdout;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error('git is not on PATH: git --version failed with ENOENT');
+    }
+    throw err;
+  }
+  if (typeof version !== 'string' || !version.trim()) {
+    throw new Error('git is not on PATH: git --version produced no output');
+  }
+
+  // 2. user.name must be set.
+  let userName;
+  try {
+    const result = await execFilePromise('git', ['config', '--get', 'user.name'], { cwd });
+    userName = result.stdout;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error('git is not on PATH: git config --get user.name failed with ENOENT');
+    }
+  }
+  if (typeof userName !== 'string' || !userName.trim()) {
+    throw new Error('git identity missing: user.name is not configured in this repository');
+  }
+
+  // 3. user.email must be set.
+  let userEmail;
+  try {
+    const result = await execFilePromise('git', ['config', '--get', 'user.email'], { cwd });
+    userEmail = result.stdout;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new Error('git is not on PATH: git config --get user.email failed with ENOENT');
+    }
+  }
+  if (typeof userEmail !== 'string' || !userEmail.trim()) {
+    throw new Error('git identity missing: user.email is not configured in this repository');
+  }
+}
+
+/**
  * Write a candidate document atomically and commit it.
  *
  * 1. Write candidate JSON to a temp file in outputDir.
@@ -97,6 +155,8 @@ async function writeCandidateDoc(candidate, outputDir) {
   if (!candidate || !candidate.id) {
     throw new Error('Candidate must have an id');
   }
+
+  await assertGitPrerequisites(outputDir);
 
   const tempPath = path.join(outputDir, `.candidate-${candidate.id}-temp`);
   const finalPath = path.join(outputDir, `candidate-${candidate.id}.json`);
