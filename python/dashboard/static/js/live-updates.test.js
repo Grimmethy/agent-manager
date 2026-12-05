@@ -372,13 +372,13 @@ test('a closed stream (the server said no) falls back to the 5 s full refresh, o
   h.fire(0);
   await new Promise((r) => setImmediate(r));
   assert.equal(h.polls.length, 1);
-  assert.deepEqual(h.statuses, ['disconnected', 'disconnected (polling)', 'disconnected']);
+  assert.deepEqual(h.statuses, ['disconnected', 'stream unavailable — polling fallback', 'disconnected']);
 });
 
 test('no EventSource support goes straight to the fallback', () => {
   const h = harness({ EventSource: null });
   assert.equal(h.live.state().fallback, true);
-  assert.deepEqual(h.statuses, ['disconnected (polling)']);
+  assert.deepEqual(h.statuses, ['stream unavailable — polling fallback']);
 });
 
 test('a constructor that throws goes to the fallback', () => {

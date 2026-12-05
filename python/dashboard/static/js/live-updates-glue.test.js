@@ -117,7 +117,7 @@ test('startPageLiveUpdates: when the stream is closed the fallback timer runs th
   ctx.startPageLiveUpdates();
   FakeEventSource.last.readyState = 2;
   FakeEventSource.last.emit('error');
-  assert.equal(status.textContent, 'disconnected (polling)');
+  assert.equal(status.textContent, 'stream unavailable — polling fallback');
   assert.equal(timers.length, 1);
   timers[0].fn();
   await settle();

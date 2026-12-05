@@ -206,7 +206,7 @@ function startLiveUpdates(deps) {
 
   function enterFallback() {
     if (fallbackTimer || closed) return;
-    status('disconnected (polling)');
+    status('stream unavailable — polling fallback');
     fallbackTimer = setIntervalFn(() => { Promise.resolve(deps.poll()).catch(() => {}); }, pollMs);
   }
 
