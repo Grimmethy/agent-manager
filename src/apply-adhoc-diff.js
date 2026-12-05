@@ -150,11 +150,25 @@ function taskExpectsCodeChanges(task) {
 //
 // Narrow and conservative on purpose: only fires on an earlier proposal matching
 // "create/add/write/scaffold ... <path>.<ext>" (a real created-file claim, not a passing
-// mention), and only links when a LATER proposal's rawText contains that exact path
-// substring -- the same "it edits a file the earlier one creates" case the prompt already
+// mention), and only links when a LATER proposal's rawText references the basename as code (a
+// require()/import() string, an import-from string, or a path/file assignment; see
+// referencesFileAsCode), so a passing prose mention never links -- the same "it edits a file the earlier one creates" case the prompt already
 // names, just enforced mechanically when the model forgets it. Never overrides an
 // `after` the model DID set.
 const CREATED_FILE_RE = /\b(?:create|add|write|scaffold)\b(?:[^.\n]{0,60}?)\b([\w./-]+\.(?:js|ts|py|ps1|sh))\b/i;
+
+// Links a later sub-task to an earlier creator only when the basename appears as code:
+// inside a require()/import() call, an import ... from string, or a path/file assignment.
+// A passing prose mention ("see draft-file-guard.js for the pattern") does not count.
+function referencesFileAsCode(text, basename) {
+  const esc = basename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const q = `['"][^'"\\n]*${esc}['"]`;
+  const re = new RegExp(
+    `\\b(?:require|import)\\s*\\(\\s*${q}|\\bfrom\\s+${q}|\\b(?:path|file|filePath|file_path)\\s*[:=]\\s*${q}`,
+    'i'
+  );
+  return re.test(String(text));
+}
 
 function inferMissingAfterLinks(subTasks) {
   // Keyed on the file's BASENAME, not its full path -- a wiring sub-task typically
@@ -171,7 +185,7 @@ function inferMissingAfterLinks(subTasks) {
   return subTasks.map((sub, i) => {
     if (Number.isInteger(sub.after)) return sub; // the model already made this call -- leave it
     for (const [basename, j] of createdBy) {
-      if (j < i && typeof sub.rawText === 'string' && sub.rawText.includes(basename)) {
+      if (j < i && typeof sub.rawText === 'string' && referencesFileAsCode(sub.rawText, basename)) {
         return { ...sub, after: j };
       }
     }
