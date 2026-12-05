@@ -178,6 +178,38 @@ function isUrlRoute(target, text) {
   return false;
 }
 
+// 2026-12-10 (HUB1194): a read-only data file written by another item is not a repo target the plan is fabricating -- it is a side-input the plan must not edit.
+// Exempt when the plan itself uses a read verb near the target (read, reads, parse, parses, load, loads, opens), OR when the task text marks the path as
+// CONTRACT data / written by another item AND the target path contains a <...> placeholder, AND no plan mention of the target carries an edit or create verb.
+// Uses the same ~80-char mention window as isDeclaredCreateTarget for consistency.
+const READ_VERBS_RE = /\b(?:read|reads|parse|parses|load|loads|opens)\b/i;
+const EDIT_CREATE_VERBS_RE = /\b(?:edit|creates|create|write|writes|update|updates|modify|modifies|add|adds|delete|deletes|remove|removes|replace|replaces)\b/i;
+const PLACEHOLDER_RE = /<[^>]+>/;
+const CONTRACT_OR_OTHER_ITEM_RE = /\b(?:CONTRACT|another item)\b/i;
+function isReadOnlyDataPath(target, planText, taskText = '') {
+  const t = String(target || '');
+  const plan = String(planText || '');
+  const task = String(taskText || '');
+  if (!t) return false;
+  // Must have a placeholder to qualify under the CONTRACT/other-item branch, but not strictly required for the read-verb branch.
+  for (const idx of mentionIndexes(plan, t)) {
+    const before = plan.slice(Math.max(0, idx - 80), idx);
+    const after = plan.slice(idx + t.length, idx + t.length + 80);
+    const window = before + ' ' + after;
+    if (EDIT_CREATE_VERBS_RE.test(window)) return false;
+  }
+  let hasReadVerb = false;
+  for (const idx of mentionIndexes(plan, t)) {
+    const before = plan.slice(Math.max(0, idx - 80), idx);
+    const after = plan.slice(idx + t.length, idx + t.length + 80);
+    if (READ_VERBS_RE.test(before) || READ_VERBS_RE.test(after)) { hasReadVerb = true; break; }
+  }
+  if (hasReadVerb) return true;
+  const taskHasMarker = CONTRACT_OR_OTHER_ITEM_RE.test(task);
+  if (taskHasMarker && PLACEHOLDER_RE.test(t)) return true;
+  return false;
+}
+
 // 2026-12-04: a runtime file (the overseer's ~/.local/state/... output, $HOME, /tmp, /home, the model cache) is not a repo file, so a target that is one is not checked.
 // A target written with a runtime prefix outside repoRoot is runtime. Otherwise the target is runtime only when every mention of it in the text sits inside a
 // runtime path token (e.g. '~/.local/state/agent-manager/dispatch-queue.json' makes 'dispatch-queue.json' runtime), and no mention sits inside a repo-style path (src/x.json).
@@ -234,6 +266,8 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   targets = targets.filter((t) => !isUrlRoute(t, routeText));
   // 2026-12-04: a runtime file named by its home path (e.g. ~/.local/state/... for the overseer output) is not a repo file.
   targets = targets.filter((t) => !isRuntimePath(t, routeText, repoRoot));
+  // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
+  targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
 
   if (!targets.length || !repoRoot) return { blocked: false };
 
@@ -333,4 +367,4 @@ function existsOnBranch(existsAtRef, claimedPath) {
   try { return existsAtRef(claimedPath) === true; } catch { return false; }
 }
 
-module.exports = { planTargetGuard, isDeclaredCreateTarget, isUrlRoute, isRuntimePath };
+module.exports = { planTargetGuard, isDeclaredCreateTarget, isUrlRoute, isRuntimePath, isReadOnlyDataPath };

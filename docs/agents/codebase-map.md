@@ -85,7 +85,7 @@ Registry shape: `{tabs:[{id,name,open,width,lastActivatedAt}], order:[id]}`. Use
 |---|---|---|---|
 | Health check | `/api/ping` | `app.py:97-208` | Liveness probe. |
 | Alerts | `/api/alerts` | `app.py:209-456` | Feeds a bell/banner widget, not its own tab. |
-| Claude settings & usage | `/api/settings/claude*`, `/api/claude-usage`, `/api/claude-pause` | `app.py:457-608, 2074-2189` | The "pause Claude spend" kill switch is a toggle embedded in the Workers tab, not a route surface of its own. |
+| Claude settings & usage | `/api/settings/claude*`, `/api/claude-usage` | `app.py:457-608, 2074-2189` | Settings and usage only. |
 | Chat | `/api/chat/active`, `/new`, `/inject`, `/<session_id>/message`, `/<session_id>/reserve` | `app.py:4673-5271` | Ad-hoc chat session with a reasoning model; GPU-reservation preemption logic starts at `app.py:4740`. |
 | Needs-clarification flow | `/api/task/needs-clarification/<id>/resolve`, `/answer`, `/done`, `/discuss/*`, `/api/discuss/<session_id>*` | `app.py:3168-3292, 4421-4672` | Human-in-the-loop Q&A thread attached to a blocked task; opened from the Job List task-detail modal, not its own tab. |
 | Model benchmark panel | `/api/benchmark/*` | `app.py:2190-2373` | Launches/polls background model benchmark runs. |

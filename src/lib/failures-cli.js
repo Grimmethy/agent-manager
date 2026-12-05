@@ -1,12 +1,13 @@
 // CLI bridge between the Flask Failures tab and the FF-1 reader.
-// Read (default): prints one JSON line {rows, resolved} from readFailures({ days }) and readMarks().
+// Read (default): prints one JSON line {rows, resolved, grillModels} from readFailureReport({ days }) and readMarks() (FF-3 added grillModels; a reader that
+// returns a plain row array, as the tests inject, gives {rows, resolved}).
 // Write (--write-mark <cause>): reads {note, fixTaskId} as JSON from stdin and records the mark.
 // Exit codes: 0 ok, 2 invalid input (unknown cause or bad JSON), 1 unexpected error.
 'use strict';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { readFailures } = require('./failure-reader');
+const { readFailureReport } = require('./failure-reader');
 const { readMarks, writeMark, DEFAULT_MARKS_PATH } = require('./failures-resolved');
 
 const DEFAULT_CACHE_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.json');
@@ -23,6 +24,12 @@ function parseArgs(argv) {
   return args;
 }
 
+// A reader result: a row array (readFailures) or { rows, grillModels } (readFailureReport).
+function report(result) {
+  if (Array.isArray(result)) return { rows: result };
+  return { rows: (result && result.rows) || [], grillModels: (result && result.grillModels) || [] };
+}
+
 function readStdin() {
   return new Promise((resolve, reject) => {
     let data = '';
@@ -33,7 +40,7 @@ function readStdin() {
   });
 }
 
-async function run(argv, { readFailures: read = readFailures, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock } = {}) {
+async function run(argv, { readFailures: read = readFailureReport, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock } = {}) {
   const args = parseArgs(argv);
   if (args.writeMark !== null && args.writeMark !== undefined) {
     let body;
@@ -50,9 +57,7 @@ async function run(argv, { readFailures: read = readFailures, marksPath = DEFAUL
     let result;
     try {
       const days = Number.isFinite(args.days) && args.days > 0 ? args.days : 7;
-      const rows = await read({ days });
-      const resolved = readMarks(marksPath);
-      const payload = { computedAt, rows, resolved };
+      const payload = { computedAt, ...report(await read({ days })), resolved: readMarks(marksPath) };
       const dir = path.dirname(finalCachePath);
       fs.mkdirSync(dir, { recursive: true });
       const tmpPath = finalCachePath + '.tmp.' + process.pid;
@@ -67,8 +72,10 @@ async function run(argv, { readFailures: read = readFailures, marksPath = DEFAUL
     return result;
   }
   const days = Number.isFinite(args.days) && args.days > 0 ? args.days : 7;
-  const rows = await read({ days });
-  return { exitCode: 0, stdout: JSON.stringify({ rows, resolved: readMarks(marksPath) }) };
+  const { rows, grillModels } = report(await read({ days }));
+  const out = { rows, resolved: readMarks(marksPath) };
+  if (grillModels) out.grillModels = grillModels;
+  return { exitCode: 0, stdout: JSON.stringify(out) };
 }
 
 async function main() {

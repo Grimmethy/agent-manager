@@ -54,9 +54,12 @@ const NOT_LOADED_BY_DESIGN = new Set([
 test('every non-test file in static/js is loaded by index.html, and every loaded file exists', () => {
   const loaded = new Set(tags.filter((t) => t.file).map((t) => t.file));
   const onDisk = fs.readdirSync(JS_DIR).filter((f) => f.endsWith('.js') && !f.endsWith('.test.js') && !NOT_LOADED_BY_DESIGN.has(f));
-  for (const f of NOT_LOADED_BY_DESIGN) assert.ok(fs.existsSync(path.join(JS_DIR, f)), `${f} is listed in NOT_LOADED_BY_DESIGN but does not exist`);
-  for (const f of onDisk) assert.ok(loaded.has(f), `${f} is in static/js but no <script src> in index.html loads it`);
-  for (const f of loaded) assert.ok(onDisk.includes(f), `index.html loads ${f} but it does not exist in static/js`);
+  // Collect every problem before asserting, so one run names all of them (not just the first).
+  const problems = [];
+  for (const f of NOT_LOADED_BY_DESIGN) if (!fs.existsSync(path.join(JS_DIR, f))) problems.push(`${f} is listed in NOT_LOADED_BY_DESIGN but does not exist`);
+  for (const f of onDisk) if (!loaded.has(f)) problems.push(`${f} is in static/js but no <script src> in index.html loads it`);
+  for (const f of loaded) if (!fs.existsSync(path.join(JS_DIR, f))) problems.push(`index.html loads ${f} but it does not exist in static/js`);
+  assert.equal(problems.length, 0, problems.join('\n'));
 });
 
 test('every function the inline script uses at load time is defined by a script ABOVE the inline script', () => {
@@ -82,6 +85,12 @@ test('every function the inline script uses at load time is defined by a script 
   for (const m of inline.matchAll(/setInterval\(\s*([A-Za-z_$][\w$]*)\s*,/g)) {
     assert.equal(vm.runInContext(`typeof ${m[1]}`, ctx), 'function', `inline script schedules ${m[1]} but nothing above defines it`);
   }
+});
+
+test('index.html loads lane-idle-panel.js before the inline script (FF-6: the Workers tab idle panel)', () => {
+  const idx = tags.findIndex((t) => t.file === 'lane-idle-panel.js');
+  assert.ok(idx >= 0, 'index.html does not load /static/js/lane-idle-panel.js (FF-6: the Workers tab idle panel)');
+  assert.ok(idx < firstInline, 'lane-idle-panel.js must be loaded before the inline script');
 });
 
 test('no browser-loaded file uses require() or an unguarded module.exports', () => {

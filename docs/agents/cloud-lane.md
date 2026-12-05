@@ -13,7 +13,7 @@ It exists for one reason: **extra throughput for `adhoc` tasks**. Nothing else.
 
 ## Why this is not the old subscription path
 
-A task source can still be switched to Claude with `AGENT_MANAGER_CLAUDE_SOURCES` (`src/model-provider.js` -> `src/claude-client.js`, with the manual pause in `src/claude-pause.js` and the `python/dashboard/routes/claude_settings.py` settings), but that path is deliberately dialed back and fully optional. It was dialed back because its mere existence made the previous Claude lean on the subscription instead of building tasks that fit a smaller model. The owner's rule: *"Always break the task down rather than switching to a subscription model."*
+A task source can still be switched to Claude with `AGENT_MANAGER_CLAUDE_SOURCES` (`src/model-provider.js` -> `src/claude-client.js`, with the `python/dashboard/routes/claude_settings.py` settings), but that path is deliberately dialed back and fully optional. It was dialed back because its mere existence made the previous Claude lean on the subscription instead of building tasks that fit a smaller model. The owner's rule: *"Always break the task down rather than switching to a subscription model."*
 
 The cloud lane differs on purpose: it is a **separate lane**, never a per-source provider switch; it needs an explicit `lanes.json` entry; it is bounded by an allowlist; and it never takes over a source that local lanes can do. Do not use `AGENT_MANAGER_CLAUDE_SOURCES` to route work to it.
 

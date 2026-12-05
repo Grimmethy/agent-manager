@@ -7,7 +7,7 @@
 // tier lookups -- used to see only the REGISTERED model, so during an override they probed and judged a model the lane was not running (2026-10-27: a probe
 // for the dense 27B evicted a resident ornith:35b every ~14 minutes and timed out). This module is the one place that reads the override.
 //
-// Same file and path convention as the removed pause module and agent-manager-common.sh's get_model_override: ${package root}/dashboard-settings.json.
+// Same file and path convention as agent-manager-common.sh's get_model_override: ${package root}/dashboard-settings.json.
 
 const fs = require('fs');
 const path = require('path');

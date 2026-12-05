@@ -461,10 +461,12 @@
 <script src="/static/js/queue-tab.js"></script>
 <script src="/static/js/queue-view.js"></script>
 <script src="/static/js/plugins-tab.js"></script>
+<script src="/static/js/rank-badge.js"></script>
 <script src="/static/js/worker-task-picker.js"></script>
 <script src="/static/js/worker-model-select.js"></script>
 <script src="/static/js/worker-status-helpers.js"></script>
 <script src="/static/js/worker-machine-badge.js"></script>
+<script src="/static/js/worker-pin-state.js"></script>
 <script src="/static/js/workers-tab.js"></script>
 <script src="/static/js/owner-holds-strip.js"></script>
 <script src="/static/js/workers-render-signature.js"></script>
@@ -483,6 +485,7 @@
 <script src="/static/js/required-plugins-banner.js"></script>
 <script src="/static/js/triggers-tab.js"></script>
 <script src="/static/js/stalled-worker-panel.js"></script>
+<script src="/static/js/lane-idle-panel.js"></script>
 <script src="/static/js/verifier-worker-panel.js"></script>
 <script src="/static/js/needswork-worker-panel.js"></script>
 <script src="/static/js/context-worker-panel.js"></script>
@@ -491,6 +494,7 @@
 <script src="{{ url_for('static', filename='js/reports-paging.js') }}"></script>
 <script src="{{ url_for('static', filename='js/lib/deep-dive.js') }}"></script>
 <script src="{{ url_for('static', filename='js/analytics-and-discovery.js') }}"></script>
+<script src="{{ url_for('static', filename='js/lib/discovery.js') }}"></script>
 <script src="/static/js/models-tab.js"></script>
 <script src="/static/js/concepts-and-adhoc-tab.js"></script>
 <script src="/static/js/premium-provenance.js"></script>
@@ -499,6 +503,7 @@
 <script src="/static/js/task-detail-modal.js"></script>
 <script src="/static/js/branch-verdicts.js"></script>
 <script src="/static/js/branch-projects.js"></script>
+<script src="/static/js/branch-pending-list.js"></script>
 <script src="/static/js/skeleton.js"></script>
 <script src="/static/js/branches-joblist-hardware-tabs.js"></script>
 <script src="/static/js/merge-outcome.js"></script>
@@ -692,16 +697,6 @@ const TAB_COUNT_SEVERITY_THRESHOLDS = {
 // tick). Every other model-calling lane (worker-* / reviewer) only ever calls Ornith, so
 // its dropdown stays a plain Ollama-only list with no prefix. watchdog gets no dropdown at
 // all -- it never calls a model (queue-watcher.sh always heartbeats model="").
-// Manual "pause Claude" kill switch (Grimmethy, 2026-08-25: "I need a way to pause the
-// claude use... preserve the tokens since I know I'm very likely to hit my weekly
-// limit"). Global, not per-instance -- see the Node pause reader's own header for why
-// (adhoc's real Claude spend happens on whichever lane's task escalates there, not
-// exclusively worker-reasoning). Every Claude-lane gate this pipeline already has
-// (the plan-call budget-aware override, worker-reasoning's own whole-tick gate,
-// review-runner.sh's per-item gate, and adhoc/research's own unconditional implement
-// calls) checks this same dashboard-settings.json field -- flipping it here takes effect
-// on those daemons' very next tick, no restart needed, same as the per-instance model
-// override above.
 // Which worker card is expanded to show its last-10-completed-tasks list (2026-08-23,
 // "When I click on a worker to expand it's information I'd like to see a list of the
 // last 10 tasks it completed."). At most one at a time, like a details/summary accordion;

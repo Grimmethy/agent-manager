@@ -18,13 +18,38 @@
 {% if status == 'error' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
 {% if ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
 {% if status != 'error' %}
+{% if group == 'grill-model' %}
+<p>Grouped by Grill model (the model that ran the Feature Forge Grill of each piece's feature) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a></p>
+<table id="grill-model-table">
+  <tr>
+    <th>Grill model</th><th>Pieces</th><th>Clean first passes</th><th>Failed then passed</th><th>Carried by hand</th>
+    <th>Carried by Sonnet</th><th>Carried by Opus</th><th>Not yet built</th><th>First-failure causes</th>
+  </tr>
+  {% for g in grillModels %}
+  <tr>
+    <td>{{ g.model }}</td>
+    <td>{{ g.pieces }}</td>
+    <td>{{ g.cleanFirstPass }}</td>
+    <td>{{ g.failedThenPassed }}</td>
+    <td>{{ g.carriedByHand }}</td>
+    <td>{{ g.carriedBySonnet }}</td>
+    <td>{{ g.carriedByOpus }}</td>
+    <td>{{ g.notYetBuilt }}</td>
+    <td>{% for cause, n in (g.firstFailureCauses or {}).items() %}{{ cause }}: {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="9">{{ 'refreshing' if status == 'refreshing' else 'No Feature Forge pieces active in the last ' ~ days ~ ' days.' }}</td></tr>
+  {% endfor %}
+</table>
+{% else %}
+<p><a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a></p>
 <table>
   <tr>
     <th>Cause</th><th>Failures</th><th>Tasks</th><th>First failures</th><th>Resolved</th>
-    <th>Carries (by hand / sonnet / opus)</th><th>Trend ({{ days }} days)</th><th>Task list</th><th>Resolved mark</th>
+    <th>Carries (by hand / sonnet / opus)</th><th>Grill model</th><th>Trend ({{ days }} days)</th><th>Task list</th><th>Resolved mark</th>
   </tr>
   {% if status == 'refreshing' and not rows %}
-  <tr><td colspan="9">refreshing</td></tr>
+  <tr><td colspan="10">refreshing</td></tr>
   {% else %}
   {% for r in rows %}
   <tr>
@@ -34,6 +59,7 @@
     <td>{{ r.firstFailures }}</td>
     <td>{{ r.resolvedCount }}</td>
     <td>{{ r.carries.byHand }} / {{ r.carries.sonnet }} / {{ r.carries.opus }}</td>
+    <td>{% for m, n in (r.grillModels or {}).items() %}{{ m }}: {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
     <td>{% for p in r.trend %}<span class="bar" title="{{ p.date }}: {{ p.count }}" style="height: {{ p.pct if p.pct > 4 else 4 }}px"></span>{% endfor %}</td>
     <td>{% for t in r.taskIds %}<code>{{ t }}</code> {% endfor %}</td>
     <td>
@@ -51,10 +77,11 @@
     </td>
   </tr>
   {% else %}
-  <tr><td colspan="9">No failures in the last {{ days }} days.</td></tr>
+  <tr><td colspan="10">No failures in the last {{ days }} days.</td></tr>
   {% endfor %}
   {% endif %}
 </table>
+{% endif %}
 {% endif %}
 </body>
 </html>
