@@ -48,6 +48,39 @@ if [[ -z "${AGENT_MANAGER_REPO_ROOT:-}" ]]; then
   exit 64
 fi
 
+# Dirty-clone quarantine (2026-11-25): the apply clone used to refuse outright when the
+# working tree had uncommitted changes, parking every approved task in queue/blocked/ with
+# no path back until a human noticed. Now we stash the dirty state under a recognisable
+# label, log the quarantine, and let the apply continue on a clean tree. The stash is
+# recoverable (`git stash list` shows the entry, `git stash pop` restores it) and never
+# discards anything -- a true reset would be reckless against someone's in-progress edits.
+# Only applies to the dedicated apply clone (AGENT_MANAGER_APPLY_REPO_ROOT when set, else
+# AGENT_MANAGER_REPO_ROOT); the live project repo is left untouched because its dirt is
+# the operator's to manage, not ours.
+APPLY_REPO="${AGENT_MANAGER_APPLY_REPO_ROOT:-$AGENT_MANAGER_REPO_ROOT}"
+quarantine_dirty_clone() {
+  local repo="$1"
+  if [[ ! -d "$repo/.git" ]]; then
+    printf '[apply-task] skip dirty-clone quarantine: %s is not a git repo\n' "$repo" >&2
+    return 0
+  fi
+  local status
+  status="$(git -C "$repo" status --porcelain --untracked-files=normal 2>/dev/null)" || return 0
+  if [[ -z "$status" ]]; then
+    return 0  # clean, nothing to do
+  fi
+  local stash_msg="agent-manager dirty-apply-clone quarantine $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '[apply-task] quarantine: stashing %s dirty path element(s) in %s as %s\n' \
+    "$(printf '%s' "$status" | wc -l)" "$repo" "$stash_msg" >&2
+  git -C "$repo" stash push -u -m "$stash_msg" >/dev/null 2>&1
+  if [[ $? -eq 0 ]]; then
+    printf '[apply-task] quarantine: working tree clean, stash ref: %s\n' "$stash_msg" >&2
+  else
+    printf '[apply-task] quarantine: git stash push failed, leaving dirty state in place\n' >&2
+  fi
+}
+quarantine_dirty_clone "$APPLY_REPO"
+
 # Task-move lock (2026-09-27): every mv below used to be completely unguarded -- no check
 # for whether another process (reject-retry-check.js's watchdog sweep, or a second
 # apply-task.sh invocation racing this same file) is touching the same task id at the same
