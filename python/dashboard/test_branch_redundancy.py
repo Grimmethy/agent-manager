@@ -162,7 +162,8 @@ class Alternatives(unittest.TestCase):
         self._branch("agent/b", {"mod.js": self.REWIRE.replace("stepA", "stepB")})
         res = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
         self.assertEqual({v[0] for v in res.values()}, {"needs-work"})
-        self.assertIn("both rewire the same code", res["agent/a"][1][0])
+        self.assertNotIn("agent/a", res, "the fresher branch (equal behind count, lower hub) is not held")
+        self.assertTrue(res["agent/b"][1][0].startswith("restack after agent/a"), res)
 
     def test_siblings_of_the_same_hub_are_never_alternatives(self):
         self._branch("agent/a", {"mod.js": self.REWIRE})
@@ -304,8 +305,8 @@ class OrderingOnlyConflicts(unittest.TestCase):
         self._branch("agent/a", "function big() {\n  return 2;\n}\nmodule.exports = { big };\n")
         self._branch("agent/b", "function big() {\n  return 3;\n}\nmodule.exports = { big };\n")
         res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
-        self.assertEqual(res["agent/a"][0], "needs-work")
-        self.assertIn("both rewire the same code", res["agent/a"][1][0])
+        self.assertNotIn("agent/a", res, "the fresher branch (equal behind count, lower hub) is not held")
+        self.assertTrue(res["agent/b"][1][0].startswith("restack after agent/a"), res)
         self.assertEqual(stats["ordering_only_dismissals"], 0)
 
     def test_a_side_that_removes_an_export_still_conflicts_as_alternatives(self):
@@ -327,8 +328,63 @@ class OrderingOnlyConflicts(unittest.TestCase):
             self.fx.commit(name)
             self.fx.push(name)
         res, stats = self._run({"agent/a": "HUB0001 · 1/2 · a", "agent/b": "HUB0002 · 1/2 · b"})
-        self.assertEqual(res["agent/a"][0], "needs-work")
+        self.assertNotIn("agent/a", res, "the fresher branch is not held; the staler one is told to restack")
+        self.assertTrue(res["agent/b"][1][0].startswith("restack after agent/a"), res)
         self.assertEqual(stats["ordering_only_dismissals"], 0)
+
+
+class DifferentGoalRestack(unittest.TestCase):
+    """Rewiring rivals from different hubs: the fresher is not held and the staler is told to restack. A rival that does not merge cleanly onto main is never a live alternative (skipped and counted)."""
+    STALE = "function big() {\n  stepA();\n  step2();\n  step3();\n}\n"
+    FRESH = "function big() {\n  stepB();\n  step2();\n  step3();\n}\n"
+    MASTER_MOVED = "function big() {\n  stepM();\n  step2();\n  step3();\n}\n"
+
+    def setUp(self):
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.write("mod.js", "function big() {\n  step1();\n  step2();\n  step3();\n}\n")
+        self.fx.write("other.js", "function o() {}\n")
+        self.fx.commit("mod")
+        git(["push", "origin", "master"], self.fx.work)
+
+    def _branch(self, name, body):
+        self.fx.branch_from_master(name)
+        self.fx.write("mod.js", body)
+        self.fx.commit(name)
+        self.fx.push(name)
+
+    def _move_master(self, body, n_extra):
+        git(["checkout", "master"], self.fx.work)
+        for i in range(n_extra):
+            self.fx.write(f"extra{i}.js", "x\n")
+            self.fx.commit(f"master extra {i}")
+        if body is not None:
+            self.fx.write("mod.js", body)
+            self.fx.commit("master moves mod.js")
+        git(["push", "origin", "master"], self.fx.work)
+
+    def _run(self, subjects, stats=None):
+        git(["fetch", "origin", "--prune"], self.fx.work)
+        branches = [{"branch": b, "subject": s} for b, s in subjects.items()]
+        return br.find_alternatives(branches, self.fx.work, "master", run_git, stats=stats)
+
+    def test_fresher_is_not_held_and_staler_is_told_to_restack(self):
+        self._branch("agent/stale", self.STALE)
+        self._move_master(None, 5)
+        self._branch("agent/fresh", self.FRESH)
+        res = self._run({"agent/stale": "HUB0001 · 1/2 · stale", "agent/fresh": "HUB0002 · 1/2 · fresh"})
+        self.assertNotIn("agent/fresh", res)
+        self.assertEqual(res["agent/stale"][0], "needs-work")
+        self.assertTrue(res["agent/stale"][1][0].startswith("restack after agent/fresh"), res)
+
+    def test_a_rival_not_clean_on_main_is_never_a_live_alternative(self):
+        self._branch("agent/B", self.FRESH)
+        self._move_master(self.MASTER_MOVED, 0)
+        self._branch("agent/A", self.STALE)
+        stats = {}
+        res = self._run({"agent/A": "HUB0001 · 1/2 · a", "agent/B": "HUB0002 · 1/2 · b"}, stats=stats)
+        self.assertEqual(res, {})
+        self.assertEqual(stats["not_clean_on_main_skipped"], 1)
 
 
 class MergeResults(unittest.TestCase):
