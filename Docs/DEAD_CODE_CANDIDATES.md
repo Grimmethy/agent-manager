@@ -763,3 +763,17 @@ Delete `src/plan-loader.js` entirely. No call sites need updating because none e
 
 Benefits:
 Eliminates an unused module, reducing surface area and removing a misleading API surface that could tempt future developers to wire it in. Also removes the confusing `fs` parameter on `loadPlanFromFile` that is accepted but never used, avoiding a subtle correctness trap.
+
+### AC-50 · Remove unused PLAN_TARGET_SCHEMA export
+Strength: Strong
+Files: src/plan-schema.js
+Symbol: PLAN_TARGET_SCHEMA
+
+Problem:
+The `PLAN_TARGET_SCHEMA` constant in `src/plan-schema.js` is defined but never referenced anywhere in the codebase. The validation functions `validateTarget` and `validateTargets` in the same file implement their checks with hardcoded logic rather than iterating over or applying this schema. A full grep confirms zero call sites for `PLAN_TARGET_SCHEMA`, and the only file that imports this module (`src/plan-loader.js`) does not reference the schema symbol. The constant is therefore functionally inert — it documents an intended structure but is never enforced by it.
+
+Solution:
+Remove the `PLAN_TARGET_SCHEMA` export from `src/plan-schema.js` (the object literal and its surrounding comments). If the entire module becomes a thin wrapper around `validateTarget` and `validateTargets` with no schema export, consider whether `plan-schema.js` should be renamed to `plan-validation.js` or its exports reorganized, but scope the immediate removal to just the dead symbol. No call-site edits are required since no file references `PLAN_TARGET_SCHEMA`.
+
+Benefits:
+Eliminates misleading documentation that implies the schema is enforced when it is not, reducing surface area and preventing future readers from assuming validation is schema-driven. It also simplifies the module so its actual purpose — runtime validation — is immediately obvious from its exports.
