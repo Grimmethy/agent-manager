@@ -96,6 +96,37 @@ function heartbeatIsStale(instancesDir, claimedBy, nowMs, opts = {}) {
   return nowMs - t > STALE_HEARTBEAT_SECONDS * 1000;
 }
 
+// A claim older than this whose claimant instance is not working the task is orphaned (2026-12-05: 27 entries held by the idle script lane worker-uiconf, 11 of them at the top of the queue,
+// never given back because the lane heartbeat was fresh). Only a lane instance file that carries a status is judged; a claimant with no instance file (a node) is left to its own held list.
+const ORPHAN_CLAIM_GRACE_SECONDS = 600;
+
+function readInstance(instancesDir, id) {
+  try {
+    const inst = JSON.parse(fs.readFileSync(path.join(instancesDir, `${id}.json`), 'utf8'));
+    return inst && typeof inst === 'object' && typeof inst.status === 'string' ? inst : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Pure: -> { entries, released: [{ taskId, claimedBy }] }. An entry is released when it is claimed, its claimedAt parses and is older than the grace, and its claimant is a lane instance that is not
+// 'working' or whose currentTaskId is not this task. Never throws.
+function releaseOrphans(entries, instancesDir, nowMs) {
+  const released = [];
+  const next = entries.map((entry) => {
+    if (entry.claimedBy === undefined) return entry;
+    const at = Date.parse(entry.claimedAt);
+    if (Number.isNaN(at) || nowMs - at <= ORPHAN_CLAIM_GRACE_SECONDS * 1000) return entry;
+    const inst = readInstance(instancesDir, entry.claimedBy);
+    if (!inst) return entry;
+    if (inst.status === 'working' && inst.currentTaskId === entry.taskId) return entry;
+    released.push({ taskId: entry.taskId, claimedBy: entry.claimedBy });
+    const { claimedBy, claimedAt, takenAt, ...rest } = entry;
+    return rest;
+  });
+  return { entries: next, released };
+}
+
 function appendHistory(historyPath, line) {
   fs.mkdirSync(path.dirname(historyPath), { recursive: true });
   fs.appendFileSync(historyPath, `${line}\n`);
@@ -117,8 +148,12 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
   const fd = acquireLock(lockPath);
   let reclaimedFrom = null;
   let claimed = null;
+  let orphans = [];
   try {
-    const entries = readQueue();
+    const reconciled = releaseOrphans(readQueue(), instancesDir, nowMs);
+    const entries = reconciled.entries;
+    orphans = reconciled.released;
+    if (orphans.length > 0) writeQueue(entries);                  // saved even when no entry is eligible below
     // opts.skipTaskIds: task ids this claimer must not take (a node's held list): such entries are passed over without being claimed, so they cost no try and stay for others.
     const skip = new Set(Array.isArray(opts.skipTaskIds) ? opts.skipTaskIds : []);
     const idx = entries.findIndex((entry) => {
@@ -147,10 +182,32 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
     releaseLock(fd, lockPath);
   }
 
+  for (const o of orphans) appendHistory(historyPath, `released by ${o.claimedBy}: not working it (${o.taskId})`);
   if (reclaimedFrom !== null) {
     appendHistory(historyPath, `reclaimed from ${reclaimedFrom} (heartbeat stale)`);
   }
   return claimed;
+}
+
+// Releases every orphaned claim now (see releaseOrphans), under the same lock as a claim. Returns the number released; 0 writes nothing. Throws if the lock is busy.
+function releaseOrphanedClaims(opts = {}) {
+  const stateDir = stateDirFor(opts);
+  const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);
+  const historyPath = opts.historyPath || path.join(stateDir, HISTORY_FILE);
+  const instancesDir = resolveInstancesDir(opts);
+  const nowMs = opts.now != null ? opts.now : Date.now();
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const fd = acquireLock(lockPath);
+  let released = [];
+  try {
+    const reconciled = releaseOrphans(readQueue(), instancesDir, nowMs);
+    released = reconciled.released;
+    if (released.length > 0) writeQueue(reconciled.entries);
+  } finally {
+    releaseLock(fd, lockPath);
+  }
+  for (const o of released) appendHistory(historyPath, `released by ${o.claimedBy}: not working it (${o.taskId})`);
+  return released.length;
 }
 
 // Gives back every entry for taskId that `claimant` holds: clears claimedBy, claimedAt and takenAt, under the same lock as a claim. Returns the number of entries changed;
@@ -180,4 +237,4 @@ function dispatchRelease(taskId, claimant, opts = {}) {
 }
 
 // heartbeatIsStale and resolveInstancesDir are exported so src/dispatch-hold.js judges a claim by the same rule (no second copy of the arithmetic).
-module.exports = { dispatchClaimNext, dispatchRelease, heartbeatIsStale, resolveInstancesDir };
+module.exports = { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };

@@ -13,7 +13,7 @@ process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(tmp, 'dispatch-queue.json')
 const instancesDir = path.join(tmp, 'instances');
 fs.mkdirSync(instancesDir, { recursive: true });
 
-const { dispatchClaimNext, dispatchRelease } = require('./dispatch-claim');
+const { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims, ORPHAN_CLAIM_GRACE_SECONDS } = require('./dispatch-claim');
 const { writeQueue, readQueue } = require('./dispatch-queue-store');
 const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
 
@@ -271,4 +271,95 @@ test('skipTaskIds passes over the listed tasks without claiming them and takes t
 test('skipTaskIds that is not a list changes nothing', () => {
   writeQueue([entry(['node'], { taskId: 'x1' })]);
   assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), skipTaskIds: 'x1' }).taskId, 'x1');
+});
+
+// --- orphaned claims (FF-1 of 'Dispatch claims never leak') ---
+const longAgo = new Date(NOW_MS - (ORPHAN_CLAIM_GRACE_SECONDS + 60) * 1000).toISOString();
+const justNow = new Date(NOW_MS - (ORPHAN_CLAIM_GRACE_SECONDS - 60) * 1000).toISOString();
+const histPath = () => path.join(path.dirname(process.env.AGENT_MANAGER_DISPATCH_QUEUE), 'dispatch-queue-history.log');
+function writeInstance(id, fields) {
+  fs.writeFileSync(path.join(instancesDir, `${id}.json`), JSON.stringify({ instanceId: id, lastHeartbeat: fresh, ...fields }));
+}
+function claimedEntry(taskId, by, at) { return entry(['ornith'], { taskId, claimedBy: by, claimedAt: at, takenAt: at }); }
+
+test('orphans: an idle lane keeps its old claim no longer: it is released, logged and counted', () => {
+  fs.rmSync(histPath(), { force: true });
+  writeInstance('lane-idle', { status: 'idle', currentTaskId: null });
+  writeQueue([claimedEntry('t-o1', 'lane-idle', longAgo)]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 1);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+  assert.strictEqual(readQueue()[0].claimedAt, undefined);
+  assert.strictEqual(readQueue()[0].takenAt, undefined);
+  assert.match(fs.readFileSync(histPath(), 'utf8'), /released by lane-idle: not working it \(t-o1\)/);
+});
+
+test('orphans: the same claim inside the grace period stays', () => {
+  writeInstance('lane-idle', { status: 'idle', currentTaskId: null });
+  writeQueue([claimedEntry('t-o2', 'lane-idle', justNow)]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 0);
+  assert.strictEqual(readQueue()[0].claimedBy, 'lane-idle');
+});
+
+test('orphans: a lane that is working the task keeps it, a lane working another task loses an old claim', () => {
+  writeInstance('lane-w', { status: 'working', currentTaskId: 't-o3' });
+  writeInstance('lane-x', { status: 'working', currentTaskId: 'some-other-task' });
+  writeQueue([claimedEntry('t-o3', 'lane-w', longAgo), claimedEntry('t-o4', 'lane-x', longAgo)]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 1);
+  const q = readQueue();
+  assert.strictEqual(q[0].claimedBy, 'lane-w');
+  assert.strictEqual(q[1].claimedBy, undefined);
+});
+
+test('orphans: a working status with no matching task id is judged by the task id, an idle status is judged even when the task id matches', () => {
+  writeInstance('lane-i', { status: 'idle', currentTaskId: 't-o5' });
+  writeQueue([claimedEntry('t-o5', 'lane-i', longAgo)]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 1);
+});
+
+test('orphans: a claimant with no instance file, an unreadable file and a file without a status keep their claims', () => {
+  fs.writeFileSync(path.join(instancesDir, 'lane-bad.json'), '{not json');
+  writeHeartbeat('lane-nostatus', fresh);
+  writeQueue([claimedEntry('t-o6', 'grimm', longAgo), claimedEntry('t-o7', 'lane-bad', longAgo), claimedEntry('t-o8', 'lane-nostatus', longAgo)]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 0);
+  assert.deepStrictEqual(readQueue().map((e) => e.claimedBy), ['grimm', 'lane-bad', 'lane-nostatus']);
+});
+
+test('orphans: unclaimed entries and an empty queue are left alone; nothing is written for 0 releases', () => {
+  writeInstance('lane-idle', { status: 'idle', currentTaskId: null });
+  writeQueue([entry(['ornith'], { taskId: 't-o9' })]);
+  const before = fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs;
+  assert.strictEqual(releaseOrphanedClaims(opts()), 0);
+  assert.strictEqual(fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs, before);
+  writeQueue([]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 0);
+});
+
+test('orphans: dispatchClaimNext releases them first and hands out the freed entry', () => {
+  fs.rmSync(histPath(), { force: true });
+  writeInstance('lane-idle', { status: 'idle', currentTaskId: null });
+  writeQueue([claimedEntry('t-o11', 'lane-idle', longAgo)]);
+  const got = dispatchClaimNext('lane-new', 'ornith', opts());
+  assert.strictEqual(got.taskId, 't-o11');
+  assert.strictEqual(got.claimedBy, 'lane-new');
+  assert.match(fs.readFileSync(histPath(), 'utf8'), /released by lane-idle: not working it \(t-o11\)/);
+});
+
+test('orphans: dispatchClaimNext saves the release even when no entry is eligible for the caller', () => {
+  writeInstance('lane-idle', { status: 'idle', currentTaskId: null });
+  writeQueue([entry(['haiku'], { taskId: 't-o12', claimedBy: 'lane-idle', claimedAt: longAgo, takenAt: longAgo })]);
+  assert.strictEqual(dispatchClaimNext('lane-new', 'ornith', opts()), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
+test('orphans: the grace period is 600 seconds', () => {
+  assert.strictEqual(ORPHAN_CLAIM_GRACE_SECONDS, 600);
+});
+
+test('orphans: a claim exactly at the grace stays, one second older is released', () => {
+  writeInstance('lane-idle', { status: 'idle', currentTaskId: null });
+  const exact = new Date(NOW_MS - ORPHAN_CLAIM_GRACE_SECONDS * 1000).toISOString();
+  const over = new Date(NOW_MS - (ORPHAN_CLAIM_GRACE_SECONDS + 1) * 1000).toISOString();
+  writeQueue([claimedEntry('t-o13', 'lane-idle', exact), claimedEntry('t-o14', 'lane-idle', over)]);
+  assert.strictEqual(releaseOrphanedClaims(opts()), 1);
+  assert.deepStrictEqual(readQueue().map((e) => e.claimedBy), ['lane-idle', undefined]);
 });
