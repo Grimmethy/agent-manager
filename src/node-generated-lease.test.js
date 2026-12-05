@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { applyGeneratedLease } = require('./node-generated-lease.js');
+const { applyGeneratedLease, nodeMayGenerateFulfillment } = require('./node-generated-lease.js');
 const { registerTaskSource } = require('./task-source-registry.js');
 
 // Five test cases for the node-generated-lease helper
@@ -115,4 +115,32 @@ test('ten ticks on grimm does not accumulate unclaimable pending files', () => {
 
   // Cleanup
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('only the ledger owner may generate candidate-fulfillment tasks', () => {
+  assert.equal(nodeMayGenerateFulfillment({}), true);
+  assert.equal(nodeMayGenerateFulfillment({ AGENT_MANAGER_NODE_ID: '' }), true);
+  assert.equal(nodeMayGenerateFulfillment({ AGENT_MANAGER_NODE_ID: 'wok' }), true);
+  assert.equal(nodeMayGenerateFulfillment({ AGENT_MANAGER_NODE_ID: 'grimm' }), false);
+});
+
+test('a candidate-fulfillment source returns no task on a node and its task on the ledger owner; other sources are untouched', () => {
+  const saved = process.env.AGENT_MANAGER_NODE_ID;
+  const mk = (name, extra) => {
+    registerTaskSource(name, { priority: 60, next: () => ({ id: `${name}-1`, source: name, domain: 'default', title: 't' }), ...extra });
+    return require('./task-source-registry.js').getRegisteredSource(name);
+  };
+  const fulfil = mk(`fulfil_src_${process.pid}`, { candidateFulfillment: true });
+  const plain = mk(`plain_src_${process.pid}`, {});
+  try {
+    process.env.AGENT_MANAGER_NODE_ID = 'grimm';
+    assert.equal(fulfil.next(), null);
+    assert.equal(plain.next().id, `plain_src_${process.pid}-1`);
+    process.env.AGENT_MANAGER_NODE_ID = 'wok';
+    assert.equal(fulfil.next().id, `fulfil_src_${process.pid}-1`);
+    delete process.env.AGENT_MANAGER_NODE_ID;
+    assert.equal(fulfil.next().id, `fulfil_src_${process.pid}-1`);
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_NODE_ID; else process.env.AGENT_MANAGER_NODE_ID = saved;
+  }
 });
