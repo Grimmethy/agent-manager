@@ -44,13 +44,22 @@ function formatRow(row) {
   return `- ${name} ${url} | label: ${label} | license: ${license} | stars: ${stars} | last commit: ${lastCommit} | reason: ${reason}`;
 }
 
+// One queries line: the source, then (FF-2, feature_search) the query text and, for a query
+// that did not complete, the error. A query given as { source } alone keeps the old shape.
+function formatQuery(q) {
+  let line = `- ${q.source}`;
+  if (q.text) line += `: ${q.text}`;
+  if (q.error) line += ` (failed: ${q.error})`;
+  return line;
+}
+
 function buildContent(isoDate, status, queries, results) {
   const lines = [];
   lines.push(`searched: ${isoDate} status: ${status}`);
   lines.push('');
   lines.push('queries:');
   for (const q of queries) {
-    lines.push(`- ${q.source}`);
+    lines.push(formatQuery(q));
   }
   lines.push('');
   lines.push('rows:');
@@ -65,14 +74,17 @@ function buildContent(isoDate, status, queries, results) {
   return lines.join('\n') + '\n';
 }
 
-function writePriorArt({ featuresRoot, slug, isoDate, queries, results }) {
+// `status` (optional, FF-2): the caller's own overall status. feature_search passes it because
+// a failure outside the source calls (the model wrote no usable queries, or left results
+// unlabelled) must still be written as failed, never derived as nothing-found.
+function writePriorArt({ featuresRoot, slug, isoDate, queries, results, status: forcedStatus }) {
   const dir = path.join(featuresRoot, slug);
   fs.mkdirSync(dir, { recursive: true });
-  const status = computeStatus(results);
+  const status = forcedStatus || computeStatus(results);
   const content = buildContent(isoDate, status, queries, results);
   const file = path.join(dir, 'prior-art.md');
   writeAtomicSync(file, content);
   return { file, status };
 }
 
-module.exports = { writePriorArt };
+module.exports = { writePriorArt, buildContent, computeStatus, formatRow, formatQuery };

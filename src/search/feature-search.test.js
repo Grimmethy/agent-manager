@@ -1,0 +1,388 @@
+'use strict';
+
+// Tests for the feature_search task (src/search/feature-search.js). Every live dependency is stubbed:
+// gh (execGh), fetch, the model (callModel), sleep and the clock. No network, no model, no GPU arbiter.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const fsearch = require('./feature-search');
+const { runFeatureSearch, isPermissiveLicense, applyLicenseRule, extractChecklistItems, parseQueries } = fsearch;
+const { parseCodeOutput } = require('./adapters/github-code');
+const { parseArgs } = require('../../scripts/feature-search.js');
+
+const SLUG = 'demo-feature';
+const NOW = Date.parse('2026-12-05T03:04:05Z');
+
+function makeFeature({ request = '# Demo feature: queue a search\n\nrepo: agent-manager\n', plan = 'plan text\n', checklist } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'feature-search-'));
+  const dir = path.join(root, 'features', SLUG);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'request.md'), request);
+  fs.writeFileSync(path.join(dir, 'plan.md'), plan);
+  fs.writeFileSync(path.join(dir, 'checklist.md'), checklist || [
+    '# Checklist: demo',
+    '',
+    '- [x] FF-1 First piece: a pacing core',
+    '  WANTED: pace gh calls.',
+    '- [ ] FF-2 Second piece: label results with zebra-stripes',
+    '  WANTED: label every result.',
+    '- [ ] FF-3 Third piece: write the walrus file',
+    '  WANTED: write it.',
+    '',
+  ].join('\n'));
+  const repos = path.join(root, 'repos');
+  fs.mkdirSync(repos);
+  const leads = path.join(root, 'INDEX.md');
+  fs.writeFileSync(leads, '# Index\n\n| Project | Source | Description | Relevant to | Status |\n|---|---|---|---|---|\n');
+  return { root, featuresRoot: path.join(root, 'features'), file: path.join(dir, 'prior-art.md'), repos, leads };
+}
+
+function repoJson(list) {
+  return JSON.stringify(list.map((r) => ({
+    name: r.name.split('/')[1],
+    fullName: r.name,
+    url: `https://github.com/${r.name}`,
+    description: r.description || 'a repo',
+    license: r.license === null ? null : { key: 'x', name: 'x', spdxId: r.license || 'MIT' },
+    size: 120,
+    stargazersCount: r.stars === undefined ? 10 : r.stars,
+    updatedAt: '2026-11-01T00:00:00Z',
+    pushedAt: r.pushedAt || '2026-10-30T12:00:00Z',
+  })));
+}
+
+// gh stub: answers by the subcommand; `repos` maps a query text to a list (or an Error to throw).
+function makeGh({ repos = {}, code = {}, login = 'owner-x', calls = [] } = {}) {
+  return async (args) => {
+    calls.push(args);
+    if (args[0] === 'api' && args[1] === 'user') return `${login}\n`;
+    if (args[0] === 'api' && /\/readme$/.test(args[1])) return 'README text of the repo';
+    if (args[0] === 'api' && args[1].startsWith('repos/')) {
+      return JSON.stringify({ stargazers_count: 7, license: { spdx_id: 'Apache-2.0' }, pushed_at: '2026-09-09T00:00:00Z', description: 'code repo', size: 5 });
+    }
+    if (args[0] === 'search' && args[1] === 'repos') {
+      const r = repos[args[2]];
+      if (r instanceof Error) throw r;
+      if (typeof r === 'function') return r();
+      return repoJson(r || []);
+    }
+    if (args[0] === 'search' && args[1] === 'code') {
+      const r = code[args[2]];
+      if (r instanceof Error) throw r;
+      return JSON.stringify(r || []);
+    }
+    throw new Error(`unexpected gh call ${args.join(' ')}`);
+  };
+}
+
+function noFetch() {
+  return async (url) => {
+    throw new Error(`unexpected fetch ${url}`);
+  };
+}
+
+// Model stub: first call returns the queries, later calls label every result in the prompt with labelFor(name).
+function makeModel({ queries, labelFor = () => ({ label: 'learn', reason: 'ideas only' }), prompts = [], throwOn = null }) {
+  return async (prompt, meta) => {
+    prompts.push({ prompt, meta });
+    if (throwOn && meta.phase === throwOn) throw new Error(`model down in ${throwOn}`);
+    if (meta.phase === 'queries') return typeof queries === 'string' ? queries : JSON.stringify({ queries });
+    const labels = [];
+    for (const m of prompt.matchAll(/^\[(\d+)\] (\S+) /gm)) {
+      const l = labelFor(m[2]);
+      if (l) labels.push({ i: Number(m[1]), ...l });
+    }
+    return JSON.stringify({ labels });
+  };
+}
+
+function clock() {
+  let t = NOW;
+  const sleeps = [];
+  return { now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; }, sleeps };
+}
+
+function base(f, extra) {
+  const c = clock();
+  return { featuresRoot: f.featuresRoot, slug: SLUG, reposRoot: f.repos, leadsPath: f.leads, fetch: noFetch(), now: c.now, sleep: c.sleep, _clock: c, ...extra };
+}
+
+test('done: writes prior-art.md in the contract format, exactly', async () => {
+  const f = makeFeature();
+  const opts = base(f, {
+    gh: makeGh({ repos: { 'job queue': [{ name: 'acme/queue', license: 'MIT', stars: 42 }] } }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'job queue' }], labelFor: () => ({ label: 'use', reason: 'does the | whole\nthing' }) }),
+  });
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'done');
+  assert.equal(fs.readFileSync(f.file, 'utf8'), [
+    'searched: 2026-12-05 status: done',
+    '',
+    'queries:',
+    '- github-repos: job queue',
+    '',
+    'rows:',
+    '- acme/queue https://github.com/acme/queue | label: use | license: MIT | stars: 42 | last commit: 2026-10-30 | reason: does the whole thing',
+    '',
+  ].join('\n'));
+});
+
+test('first line matches the overseer gate regex (date only, no time)', async () => {
+  const f = makeFeature();
+  await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: [{ source: 'github-repos', text: 'nothing here' }] }) }));
+  const first = fs.readFileSync(f.file, 'utf8').split('\n')[0];
+  assert.match(first, /^searched: (\d{4}-\d{2}-\d{2}) status: (done|failed|nothing-found)$/);
+});
+
+test('nothing-found: every query completed with zero results', async () => {
+  const f = makeFeature();
+  const r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: [{ source: 'github-repos', text: 'zzz' }, { source: 'github-code', text: 'qqq' }] }) }));
+  assert.equal(r.status, 'nothing-found');
+  assert.equal(fs.readFileSync(f.file, 'utf8'), [
+    'searched: 2026-12-05 status: nothing-found',
+    '',
+    'queries:',
+    '- github-repos: zzz',
+    '- github-code: qqq',
+    '',
+    'rows:',
+    '',
+  ].join('\n'));
+});
+
+test('failed: a rate limit that never clears is retried, then written as failed (never nothing-found)', async () => {
+  const f = makeFeature();
+  const calls = [];
+  const rl = new Error('Command failed: gh search repos\nAPI rate limit exceeded for user');
+  const opts = base(f, {
+    gh: makeGh({ repos: { 'job queue': rl, other: [] }, calls }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'job queue' }, { source: 'github-repos', text: 'other' }] }),
+  });
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'failed');
+  const searches = calls.filter((a) => a[1] === 'repos' && a[2] === 'job queue');
+  assert.equal(searches.length, 4, 'four attempts on a rate-limit answer');
+  assert.ok(opts._clock.sleeps.includes(20000), 'waited before retrying');
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.equal(text.split('\n')[0], 'searched: 2026-12-05 status: failed');
+  assert.match(text, /^- github-repos: job queue \(failed: gh search repos failed: Command failed: gh search repos API rate limit exceeded for user\)$/m);
+  assert.match(text, /^- github-repos: other$/m);
+});
+
+test('retry: a rate-limit answer followed by results gives done', async () => {
+  const f = makeFeature();
+  let n = 0;
+  const flaky = () => {
+    n += 1;
+    if (n === 1) throw new Error('HTTP 403: You have exceeded a secondary rate limit');
+    return repoJson([{ name: 'acme/q2', license: 'Apache-2.0' }]);
+  };
+  const opts = base(f, { gh: makeGh({ repos: { flaky } }), callModel: makeModel({ queries: [{ source: 'github-repos', text: 'flaky' }] }) });
+  const r = await runFeatureSearch(opts);
+  assert.equal(n, 2);
+  assert.equal(r.status, 'done');
+  assert.ok(opts._clock.sleeps.includes(20000));
+});
+
+test('a non-rate-limit error is not retried and is failed', async () => {
+  const f = makeFeature();
+  const calls = [];
+  const opts = base(f, { gh: makeGh({ repos: { bad: new Error('HTTP 422 validation failed') }, calls }), callModel: makeModel({ queries: [{ source: 'github-repos', text: 'bad' }] }) });
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'failed');
+  assert.equal(calls.filter((a) => a[1] === 'repos').length, 1);
+});
+
+test('failed: the model wrote no usable queries, or the model call threw', async () => {
+  const f = makeFeature();
+  let r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: 'not json at all' }) }));
+  assert.equal(r.status, 'failed');
+  assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: query writing \(failed: the model wrote no usable queries\)$/m);
+  r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: [], throwOn: 'queries' }) }));
+  assert.equal(r.status, 'failed');
+  assert.match(fs.readFileSync(f.file, 'utf8'), /\(failed: model down in queries\)$/m);
+});
+
+test('failed: a result the model did not label makes the search failed', async () => {
+  const f = makeFeature();
+  const r = await runFeatureSearch(base(f, {
+    gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'q' }], labelFor: (name) => (name === 'acme/a' ? { label: 'learn', reason: 'ok' } : null) }),
+  }));
+  assert.equal(r.status, 'failed');
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /^- model: labelling \(failed: the model left 1 result\(s\) unlabelled\)$/m);
+  assert.match(text, /^- acme\/b .*\| label: learn \|.*\| reason: not labelled$/m);
+});
+
+test('license rule: only MIT, Apache-2.0 and BSD may be use or adapt', () => {
+  for (const lic of ['MIT', 'mit', 'MIT License', 'Apache-2.0', 'apache-2.0', 'Apache License 2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'BSD']) {
+    assert.equal(isPermissiveLicense(lic), true, lic);
+  }
+  for (const lic of ['GPL-3.0', 'AGPL-3.0', 'LGPL-2.1', 'NOASSERTION', 'other', '', null, 'ISC', 'MPL-2.0']) {
+    assert.equal(isPermissiveLicense(lic), false, String(lic));
+  }
+  const row = (label, license) => ({ name: 'x', url: 'u', label, license, reason: 'r' });
+  assert.equal(applyLicenseRule(row('use', 'GPL-3.0')).label, 'learn');
+  assert.equal(applyLicenseRule(row('adapt', 'AGPL-3.0')).label, 'learn');
+  assert.equal(applyLicenseRule(row('use', null)).label, 'learn');
+  assert.equal(applyLicenseRule(row('use', null)).reason, 'r (license none: lowered from use to learn)');
+  assert.equal(applyLicenseRule(row('use', 'MIT')).label, 'use');
+  assert.equal(applyLicenseRule(row('adapt', 'Apache-2.0')).label, 'adapt');
+  assert.equal(applyLicenseRule(row('adapt', 'BSD-3-Clause')).label, 'adapt');
+  assert.equal(applyLicenseRule(row('ignore', 'GPL-3.0')).label, 'ignore');
+});
+
+test('license rule runs in code after the model: a GPL "use" is written as learn', async () => {
+  const f = makeFeature();
+  await runFeatureSearch(base(f, {
+    gh: makeGh({ repos: { q: [{ name: 'acme/gpl', license: 'GPL-3.0' }, { name: 'acme/none', license: null }, { name: 'acme/mit', license: 'MIT' }] } }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'q' }], labelFor: () => ({ label: 'use', reason: 'fits' }) }),
+  }));
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /^- acme\/gpl \S+ \| label: learn \| license: GPL-3\.0 \|.*reason: fits \(license GPL-3\.0: lowered from use to learn\)$/m);
+  assert.match(text, /^- acme\/none \S+ \| label: learn \| license: none \|/m);
+  assert.match(text, /^- acme\/mit \S+ \| label: use \| license: MIT \|/m);
+});
+
+test('pacing: repository searches 2 s apart, code searches 6 s apart', async () => {
+  const f = makeFeature();
+  const opts = base(f, {
+    gh: makeGh(),
+    callModel: makeModel({ queries: [
+      { source: 'github-repos', text: 'a1' }, { source: 'github-repos', text: 'a2' },
+      { source: 'github-code', text: 'c1' }, { source: 'github-code', text: 'c2' }, { source: 'github-code', text: 'c3' },
+    ] }),
+  });
+  // a clock that does not move between calls: every gap is a full pacing wait
+  opts.now = () => NOW;
+  await runFeatureSearch(opts);
+  assert.deepEqual(opts._clock.sleeps, [2000, 6000, 6000]);
+});
+
+test('sources run in the owner order: own-repos, scouted, GitHub, npm, PyPI', () => {
+  const q = parseQueries(JSON.stringify({ queries: [
+    { source: 'npm', text: 'n' }, { source: 'github-code', text: 'c' }, { source: 'own-repos', text: 'o' },
+    { source: 'pypi', text: 'p' }, { source: 'scouted', text: 's' }, { source: 'github-repos', text: 'r' },
+    { source: 'bogus', text: 'x' }, { source: 'npm', text: '' }, { source: 'npm', text: 'n' },
+  ] }));
+  assert.deepEqual(q.map((x) => x.source), ['own-repos', 'scouted', 'github-repos', 'github-code', 'npm', 'pypi']);
+});
+
+test('own-repos uses gh --owner <logged-in account> plus local READMEs; scouted reads INDEX.md rows', async () => {
+  const f = makeFeature();
+  fs.mkdirSync(path.join(f.repos, 'mine'));
+  fs.writeFileSync(path.join(f.repos, 'mine', 'README.md'), 'A Walrus queue runner for jobs');
+  fs.mkdirSync(path.join(f.repos, 'other'));
+  fs.writeFileSync(path.join(f.repos, 'other', 'README.md'), 'unrelated');
+  fs.appendFileSync(f.leads, '| [walrus-lib](https://github.com/z/walrus-lib) | github | Walrus queue helpers (3 stars) | x -- y | lead |\n');
+  const calls = [];
+  await runFeatureSearch(base(f, {
+    gh: makeGh({ calls, repos: { 'walrus queue': [{ name: 'owner-x/walrus' }] } }),
+    callModel: makeModel({ queries: [{ source: 'own-repos', text: 'walrus queue' }, { source: 'scouted', text: 'walrus queue' }] }),
+  }));
+  const own = calls.find((a) => a[1] === 'repos');
+  assert.deepEqual(own.slice(0, 5), ['search', 'repos', 'walrus queue', '--owner', 'owner-x']);
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /^- owner-x\/walrus https:\/\/github.com\/owner-x\/walrus \|/m);
+  assert.ok(text.includes(`- mine ${path.join(f.repos, 'mine')} |`));
+  assert.ok(!text.includes('- other '));
+  assert.match(text, /^- walrus-lib https:\/\/github.com\/z\/walrus-lib \| label: learn \| license: none \| stars: unknown \|/m);
+});
+
+test('github-code: gh prints repository as an object; rows get the repo license, stars and last push', async () => {
+  assert.equal(parseCodeOutput(JSON.stringify([{ repository: { nameWithOwner: 'o/r', url: 'https://github.com/o/r' }, path: 'a.js', url: 'https://github.com/o/r/blob/x/a.js' }]))[0].repository, 'o/r');
+  assert.equal(parseCodeOutput(JSON.stringify([{ repository: 'o/r', path: 'a.js', url: 'u' }]))[0].repository, 'o/r');
+  const f = makeFeature();
+  await runFeatureSearch(base(f, {
+    gh: makeGh({ code: { runSource: [{ repository: { nameWithOwner: 'o/r' }, path: 'a.js', url: 'https://github.com/o/r/blob/x/a.js' }] } }),
+    callModel: makeModel({ queries: [{ source: 'github-code', text: 'runSource' }], labelFor: () => ({ label: 'adapt', reason: 'close' }) }),
+  }));
+  assert.match(fs.readFileSync(f.file, 'utf8'), /^- o\/r https:\/\/github.com\/o\/r\/blob\/x\/a.js \| label: adapt \| license: Apache-2.0 \| stars: 7 \| last commit: 2026-09-09 \| reason: close$/m);
+});
+
+test('the query prompt is built from request.md, plan.md and checklist.md', async () => {
+  const f = makeFeature();
+  const prompts = [];
+  await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: [{ source: 'github-repos', text: 'x' }], prompts }) }));
+  const p = prompts[0].prompt;
+  assert.ok(p.includes('== request.md ==') && p.includes('== plan.md ==') && p.includes('== checklist.md =='));
+  assert.ok(p.includes('zebra-stripes') && p.includes('walrus file'));
+});
+
+test('--items: searches only the named items and appends a dated block; the first line stays', async () => {
+  const f = makeFeature();
+  await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: [{ source: 'github-repos', text: 'first' }] }) }));
+  const before = fs.readFileSync(f.file, 'utf8');
+  const prompts = [];
+  const opts = base(f, {
+    items: ['FF-3'],
+    gh: makeGh({ repos: { walrus: [{ name: 'acme/walrus', license: 'BSD-3-Clause' }] } }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'walrus' }], prompts, labelFor: () => ({ label: 'adapt', reason: 'base' }) }),
+  });
+  opts.now = () => Date.parse('2026-12-06T00:00:00Z');
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'done');
+  assert.ok(prompts[0].prompt.includes('walrus file'));
+  assert.ok(!prompts[0].prompt.includes('zebra-stripes'), 'other items are not searched');
+  assert.ok(!prompts[0].prompt.includes('== plan.md =='));
+  const after = fs.readFileSync(f.file, 'utf8');
+  assert.equal(after, `${before}\n${[
+    'searched: 2026-12-06 status: done items: FF-3',
+    '',
+    'queries:',
+    '- github-repos: walrus',
+    '',
+    'rows:',
+    '- acme/walrus https://github.com/acme/walrus | label: adapt | license: BSD-3-Clause | stars: 10 | last commit: 2026-10-30 | reason: base',
+    '',
+  ].join('\n')}`);
+  assert.equal(after.split('\n')[0], 'searched: 2026-12-05 status: nothing-found');
+});
+
+test('--items: an unknown item or a missing prior-art.md is refused without writing', async () => {
+  const f = makeFeature();
+  await assert.rejects(
+    runFeatureSearch(base(f, { items: ['FF-3'], gh: makeGh(), callModel: makeModel({ queries: [] }) })),
+    /run the full search first/,
+  );
+  assert.equal(fs.existsSync(f.file), false);
+  fs.writeFileSync(f.file, 'searched: 2026-12-05 status: done\n');
+  await assert.rejects(
+    runFeatureSearch(base(f, { items: ['FF-9'], gh: makeGh(), callModel: makeModel({ queries: [] }) })),
+    /checklist has no item FF-9/,
+  );
+  assert.equal(fs.readFileSync(f.file, 'utf8'), 'searched: 2026-12-05 status: done\n');
+});
+
+test('extractChecklistItems keeps the item line and its indented lines only', () => {
+  const text = '- [ ] FF-1 a\n  one\n- [x] FF-2 b\n  two\n  more\n- [ ] FF-3 c\n  three\n';
+  assert.equal(extractChecklistItems(text, ['FF-2']), '- [x] FF-2 b\n  two\n  more');
+  assert.equal(extractChecklistItems(text, ['ff-1', 'FF-3']), '- [ ] FF-1 a\n  one\n\n- [ ] FF-3 c\n  three');
+});
+
+test('a bad slug or a missing feature folder throws before anything is written', async () => {
+  const f = makeFeature();
+  await assert.rejects(runFeatureSearch(base(f, { slug: '../x', gh: makeGh(), callModel: makeModel({ queries: [] }) })), /bad slug/);
+  await assert.rejects(runFeatureSearch(base(f, { slug: 'nope', gh: makeGh(), callModel: makeModel({ queries: [] }) })), /no feature folder/);
+});
+
+test('under node --test the live model, gh and fetch defaults refuse to start', async () => {
+  const f = makeFeature();
+  assert.ok(process.env.NODE_TEST_CONTEXT, 'runs under node --test');
+  await assert.rejects(runFeatureSearch(base(f, { gh: makeGh(), callModel: undefined })), /live model is not available under node --test/);
+  await assert.rejects(runFeatureSearch(base(f, { gh: undefined, callModel: makeModel({ queries: [] }) })), /live gh is not available/);
+  await assert.rejects(runFeatureSearch(base(f, { fetch: undefined, gh: makeGh(), callModel: makeModel({ queries: [] }) })), /live fetch is not available/);
+});
+
+test('CLI arguments: slug, --items list, --features-root', () => {
+  assert.deepEqual(parseArgs(['s1']), { slug: 's1', items: null, featuresRoot: null });
+  assert.deepEqual(parseArgs(['s1', '--items', 'FF-3, FF-4', '--features-root', '/x']), { slug: 's1', items: ['FF-3', 'FF-4'], featuresRoot: '/x' });
+  assert.throws(() => parseArgs([]), /usage/);
+  assert.throws(() => parseArgs(['s1', '--items', '']), /at least one item/);
+  assert.throws(() => parseArgs(['s1', '--bogus']), /unknown argument/);
+});

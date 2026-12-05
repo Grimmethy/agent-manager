@@ -29,7 +29,9 @@ function parseCodeOutput(stdout) {
     throw new Error(`gh search code: unexpected output shape (expected array, got ${typeof parsed})`);
   }
   return parsed.map((item) => {
-    const repository = item.repository || null;
+    // gh prints `repository` as an object ({ nameWithOwner, url, ... }); a plain "owner/repo" string is still accepted.
+    const rawRepo = item.repository;
+    const repository = (rawRepo && typeof rawRepo === 'object' ? rawRepo.nameWithOwner : rawRepo) || null;
     const [owner, repo] = (repository || '').split('/');
     return {
       repository,
