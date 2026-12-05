@@ -50,6 +50,44 @@ function dryRunConflictPaths({ run, mainRef, oldSha }) {
   return paths;
 }
 
+// Paths that are shared, append-only generated docs -- every task that touches them writes
+// the same file, so a stacked rebuild will always cherry-pick them in conflict. These are
+// safe to auto-resolve by taking the incoming change (theirs): the next writer re-derives
+// the full file from source of truth anyway, and the old content is preserved in the rescue
+// ref. Without this list the rebuild fails on a non-transient conflict and the task lands
+// in needs-clarification after exhausting its redraft attempts.
+const SHARED_DOCS_PATHS = new Set([
+  'Docs/ARCH_IMPORT_CANDIDATES.md',
+  'Docs/ARCH_REVIEW_CANDIDATES.md',
+  'docs/candidates/arch-import-candidates.md',
+  'docs/candidates/arch-review-candidates.md',
+]);
+
+// True when every path in `conflicts` is a known shared-generated doc that can be safely
+// auto-resolved by taking the incoming change. Returns false if any path is outside the
+// list so a real code conflict still aborts the rebuild.
+function isAutoResolveableConflict(conflicts) {
+  if (!conflicts || conflicts.length === 0) return false;
+  return conflicts.every((p) => SHARED_DOCS_PATHS.has(p));
+}
+
+// Resolve a cherry-pick conflict on shared docs by taking the incoming version for every
+// conflicted path, then continue the cherry-pick sequence. Returns true on success, false
+// if the follow-up add/continue failed (branch left in an inconsistent state).
+function autoResolveSharedDocsConflict({ run, conflicts }) {
+  try {
+    for (const p of conflicts) {
+      run(['checkout', '--theirs', p]);
+      run(['add', p]);
+    }
+    run(['cherry-pick', '--continue', '--no-edit']);
+    return true;
+  } catch {
+    try { run(['cherry-pick', '--abort']); } catch { /* best-effort */ }
+    return false;
+  }
+}
+
 function rebuildStaleStackedBranch({ run, name, remote, mainBranch }) {
   const mainRef = `origin/${mainBranch}`;
   const oldSha = String(run(['rev-parse', remote])).trim();
@@ -88,10 +126,18 @@ function rebuildStaleStackedBranch({ run, name, remote, mainBranch }) {
         if (conflicts.length === 0) {
           // Became empty: its change already landed in main. Skip it.
           try { run(['cherry-pick', '--skip']); continue; } catch { /* fall through to abort */ }
+        } else if (isAutoResolveableConflict(conflicts)) {
+          // Shared generated doc: take the incoming change and keep going.
+          if (!autoResolveSharedDocsConflict({ run, conflicts })) {
+            failedPaths = conflicts;
+            break;
+          }
+          continue;
+        } else {
+          failedPaths = conflicts;
+          try { run(['cherry-pick', '--abort']); } catch { /* best-effort */ }
+          break;
         }
-        failedPaths = conflicts;
-        try { run(['cherry-pick', '--abort']); } catch { /* best-effort */ }
-        break;
       }
     }
   } else {
