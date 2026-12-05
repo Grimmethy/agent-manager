@@ -23,6 +23,8 @@
 const fs = require('fs');
 const path = require('path');
 
+// poll-ok: two stat calls + this node start per tick; reconcile itself only runs when one
+// of them moved. Slow full run (every RECONCILE_EVERY_MS) is the counted safety net.
 const RECONCILE_EVERY_MS = 6 * 60 * 60 * 1000;
 const STATE_FILE = 'brain-dump-reconcile-state.json';
 
@@ -190,6 +192,14 @@ function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(
     summary.reconcileMissed = result.changes.length;
     log(`[brain-dump-reconcile] WARNING: ${result.changes.length} change(s) found by the periodic run although neither queue/done nor the brain dump changed: a writer is not announcing`);
   }
+  // Requeue blocked tasks whose clone is now clean (infra fix, not draft-quality).
+  // Only runs when the sweep actually ran (not unchanged/skipped), and uses the same
+  // isCloneClean check so we never release into a still-dirty clone.
+  const requeueResult = requeueCleanCloneBlockedTasks({ pipelineDir });
+  if (requeueResult.requeued > 0) {
+    log(`[brain-dump-reconcile] requeued ${requeueResult.requeued} blocked task(s) to approved/: ${requeueResult.tasks.join(', ')}`);
+    summary.requeued = requeueResult.requeued;
+  }
   try {
     fs.mkdirSync(queueDir, { recursive: true });
     fs.writeFileSync(statePath, JSON.stringify({ doneMtimeMs, dumpMtimeMs, lastRunAt: now }));
@@ -197,7 +207,68 @@ function sweepBrainDumpReconcile({ reconcile, env = process.env, now = Date.now(
   return summary;
 }
 
-module.exports = { sweepBrainDumpReconcile, buildTaskIndex, lookupEntryInIndex, mode, RECONCILE_EVERY_MS, STATE_FILE };
+// Requeue blocked tasks whose clone is now clean (2026-11-25). Tasks blocked due to a
+// dirty apply clone (infra, not draft-quality) sit in queue/blocked/ with no path back
+// until a human notices. This function scans blocked/ for tasks whose blockedReason matches
+// the dirty-clone pattern and moves them back to approved/ if the clone is now clean.
+// Returns { requeued: number, tasks: string[] } for visibility.
+function requeueCleanCloneBlockedTasks({ pipelineDir, isCloneClean = defaultIsApplyCloneClean }) {
+  const blockedDir = path.join(pipelineDir, 'queue', 'blocked');
+  const approvedDir = path.join(pipelineDir, 'queue', 'approved');
+  const requeued = [];
+  try {
+    if (!fs.existsSync(approvedDir)) return { requeued: 0, tasks: [] };
+    const files = fs.readdirSync(blockedDir).filter((f) => f.endsWith('.json'));
+    for (const file of files) {
+      const taskPath = path.join(blockedDir, file);
+      let task;
+      try { task = JSON.parse(fs.readFileSync(taskPath, 'utf8')); } catch { continue; }
+      if (!task || typeof task !== 'object') continue;
+      // Match the dirty-clone pattern from git-runner.js's DIRTY_CLONE_ERROR_PREFIX
+      // and the infra pattern from apply-retry-check.js's INFRA_APPLY_RE.
+      const reason = String(task.blockedReason || '');
+      if (!/apply clone is dirty|local changes to the following files would be overwritten|cannot rebase: you have unstaged changes/i.test(reason)) continue;
+      // Only requeue if the clone is now clean -- otherwise we'd just re-fail.
+      if (!isCloneClean()) continue;
+      // Move to approved/ for re-application.
+      const destPath = path.join(approvedDir, file);
+      try {
+        fs.renameSync(taskPath, destPath);
+        // Clear the blocked state so the task is treated as freshly approved.
+        delete task.blockedReason;
+        delete task.blockedStage;
+        task.status = 'approved';
+        task.history = Array.isArray(task.history) ? task.history : [];
+        task.history.push({ stage: 'approved', at: new Date().toISOString(), detail: 'requeued by brain-dump-reconcile-sweep: apply clone is now clean' });
+        fs.writeFileSync(destPath, JSON.stringify(task, null, 2));
+        requeued.push(task.id || file.replace('.json', ''));
+      } catch (e) {
+        // Best-effort: if the move fails, leave it for the next tick.
+        console.error(`[brain-dump-reconcile-sweep] requeue failed for ${file}: ${e.message}`);
+      }
+    }
+  } catch (e) {
+    console.error(`[brain-dump-reconcile-sweep] requeue scan failed: ${e.message}`);
+  }
+  return { requeued: requeued.length, tasks: requeued };
+}
+
+// Default isCloneClean function: checks if the apply clone has no uncommitted tracked changes.
+function defaultIsApplyCloneClean() {
+  try {
+    const { execFileSync } = require('child_process');
+    const config = require('./config.js');
+    const cfg = config.getConfig ? config.getConfig() : config;
+    const applyRepoRoot = cfg.applyRepoRoot || cfg.repoRoot;
+    if (!applyRepoRoot) return false;
+    const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: applyRepoRoot, encoding: 'utf8', stdio: 'pipe', timeout: 30_000 });
+    return status.trim() === '';
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { sweepBrainDumpReconcile, buildTaskIndex, lookupEntryInIndex, mode, RECONCILE_EVERY_MS, STATE_FILE, requeueCleanCloneBlockedTasks, defaultIsApplyCloneClean };
 
 if (require.main === module) {
   const config = require('./config.js');
