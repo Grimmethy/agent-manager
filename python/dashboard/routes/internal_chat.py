@@ -94,6 +94,35 @@ def api_internal_chat_roots():
     return jsonify({"roots": _chat_roots()})
 
 
+def _paths_overlap(a, b):
+    """True when a and b are the same path or one contains the other (component-wise, not string prefix)."""
+    a = os.path.normcase(os.path.realpath(a))
+    b = os.path.normcase(os.path.realpath(b))
+    try:
+        return os.path.commonpath([a, b]) in (a, b)
+    except ValueError:
+        return False
+
+
+def _pipeline_overlap_conflict(repo_root, pipeline_dir, entries):
+    """Returns the conflicting registered repoRoot if the new repo's root or pipeline dir overlaps
+    an existing entry's root or pipeline dir, else None. Re-registering the same root is an upsert, not a conflict."""
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        existing_root = e.get("repoRoot")
+        existing_pipe = e.get("pipelineDir")
+        if not isinstance(existing_root, str) or not isinstance(existing_pipe, str):
+            continue
+        if os.path.normpath(os.path.abspath(existing_root)) == repo_root:
+            continue
+        for mine in (repo_root, pipeline_dir):
+            for theirs in (existing_root, existing_pipe):
+                if _paths_overlap(mine, theirs):
+                    return existing_root
+    return None
+
+
 @internal_chat_bp.route("/api/internal/chat/register-repo", methods=["POST"])
 def api_internal_chat_register_repo():
     # Operator route: registers an EXISTING local checkout as a project. Body: {path, cloneUrl?}.
@@ -101,7 +130,7 @@ def api_internal_chat_register_repo():
     # directory is refused so the operator clones it manually and retries.
     # pipelineDir is a sibling <repoRoot>-pipeline directory, never inside the tracked repo.
     _require_internal_token()
-    from app import _chat_roots, get_registry_warnings, record_project_registry_entry, validate_project_entry
+    from app import _chat_roots, get_registry_warnings, read_project_registry, record_project_registry_entry, validate_project_entry
 
     body = request.get_json(silent=True) or {}
     raw_path = (body.get("path") or "").strip()
@@ -112,6 +141,9 @@ def api_internal_chat_register_repo():
         abort(400, description=f"repo directory does not exist: {repo_root} -- clone it manually, then retry (this route never runs git clone)")
 
     pipeline_dir = repo_root + "-pipeline"
+    conflict = _pipeline_overlap_conflict(repo_root, pipeline_dir, read_project_registry())
+    if conflict:
+        abort(409, description=f"repo {repo_root} (pipeline {pipeline_dir}) overlaps already-registered repo {conflict} -- nothing was written")
     domains_path = os.path.join(pipeline_dir, "task-domains.json")
     roots_before = _chat_roots()
     os.makedirs(pipeline_dir, exist_ok=True)
