@@ -105,7 +105,8 @@ function lookupEntryInIndex(entry, index) {
     }
   }
   if (entry.serial != null) {
-    const keyBySerial = `brain-dump-${entry.serial}`;
+    // buildTaskIndex stores keys without the 'brain-dump-' prefix, so look up the bare serial.
+    const keyBySerial = String(entry.serial);
     if (index.byRaisedFrom.has(keyBySerial)) {
       const task = index.byRaisedFrom.get(keyBySerial);
       if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {
