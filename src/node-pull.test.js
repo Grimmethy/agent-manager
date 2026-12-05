@@ -301,6 +301,34 @@ test('consecutive errors double the backoff up to a 10 minute cap and stay there
   assert.deepEqual(waits, [30000, 60000, 120000, 240000, 480000, 600000, 600000, 600000]);
 });
 
+test('after MAX_CONSECUTIVE_FAILURES errors the pull gives up and sends no further claim', async (t) => {
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' });
+  const c = clock();
+  const state = makeState();
+  let calls = 0;
+  const deps = { now: c.now, log: noLog, fetch: async () => { calls += 1; return { ok: false, status: 503 }; } };
+  for (let i = 0; i < 20; i += 1) await pullOnce({ env, deps, state });
+  assert.equal(state.gaveUp, true);
+  const before = calls;
+  const out = await pullOnce({ env, deps, state });
+  assert.equal(calls, before, 'no claim request once the pull has given up');
+  assert.equal(out.gaveUp, true);
+});
+
+test('a huge retryAfterSec is clamped to one hour', async (t) => {
+  const { env } = setup(t);
+  const c = clock();
+  const state = makeState();
+  const deps = {
+    now: c.now,
+    log: noLog,
+    ensureRepo: async () => {},
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: null, retryAfterSec: 1000000 }) }),
+  };
+  await pullOnce({ env: { ...env, AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' }, deps, state });
+  assert.equal(state.nextAllowedAt - c.now(), 3600 * 1000);
+});
+
 // --- the request body never carries an empty classes list (HUB0416 corrective) ---
 // An absent classes key means "no class filter" on the claim side; claimNext filters with Array.isArray(classes) && !classes.includes(...),
 // so an empty array would filter out every task and a node started with the daemon would never claim anything.

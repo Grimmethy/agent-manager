@@ -15,6 +15,12 @@ const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
 const BACKOFF_CAP_MS = 600000;
+// Give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger.
+const MAX_CONSECUTIVE_FAILURES = 20;
+// Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
+const RETRY_AFTER_MAX_SEC = 3600;
+// Bound on the claim POST so a stuck server cannot hang a pull forever.
+const CLAIM_TIMEOUT_MS = 30000;
 const SAFETY_RECHECK_MS = 10 * 60 * 1000;
 const WATCHED_QUEUES = ['adhoc', 'pending', 'blocked', 'review', 'node-outbox'];
 const DRAFTING_DIR = 'drafting';
@@ -58,11 +64,17 @@ function resolveDeps(deps = {}) {
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0 };
+  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false };
 }
 
 // Records an error: 30 s on the first one, doubling on each consecutive one, capped at 10 minutes.
 function failure(d, state, error) {
+  state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
+  if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    state.gaveUp = true;
+    d.log(`node-pull: ${error}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
+    return { error, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
+  }
   state.backoffMs = state.backoffMs ? Math.min(BACKOFF_CAP_MS, state.backoffMs * 2) : BACKOFF_FIRST_MS;
   state.nextAllowedAt = d.now() + state.backoffMs;
   d.log(`node-pull: ${error}; next attempt in ${state.backoffMs} ms`);
@@ -120,6 +132,7 @@ async function ensureTaskTargetRepo(d, task, claimRemoteUrl) {
 
 async function pullOnce({ env = process.env, deps = {}, state = makeState() } = {}) {
   const d = resolveDeps(deps);
+  if (state.gaveUp) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
     if (!claimUrl) return failure(d, state, 'AGENT_MANAGER_CLAIM_URL is not set');
@@ -159,6 +172,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(CLAIM_TIMEOUT_MS),
     });
     if (!res || !res.ok) {
       return failure(d, state, `claim request failed with HTTP ${res ? res.status : 'no response'}`);
@@ -166,6 +180,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     const body = await res.json();
     if (!body || body.ok !== true) return failure(d, state, 'claim response was not ok');
     state.backoffMs = 0;
+    state.consecutiveFailures = 0;
 
     if (body.task) {
       const remoteUrl = String((body.repo && body.repo.remoteUrl) || '').trim();
@@ -185,7 +200,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     }
 
     const sec = Number(body.retryAfterSec);
-    state.nextAllowedAt = d.now() + (Number.isFinite(sec) && sec >= 0 ? sec * 1000 : BACKOFF_FIRST_MS);
+    state.nextAllowedAt = d.now() + (Number.isFinite(sec) && sec >= 0 ? Math.min(sec, RETRY_AFTER_MAX_SEC) * 1000 : BACKOFF_FIRST_MS);
     d.log(`node-pull: idle; wok asked to retry in ${Number.isFinite(sec) ? sec : 'unknown'} s`);
     return { task: null, retryAfterSec: body.retryAfterSec };
   } catch (e) {
@@ -214,7 +229,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 
   const trigger = () => {
-    if (stopped) return;
+    if (stopped || state.gaveUp) return;
     if (inFlight) {
       pending = true;
       return;
@@ -228,7 +243,11 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
     pullOnce({ env, deps: d, state }).then(() => {
       inFlight = false;
       if (stopped) return;
-      if (state.nextAllowedAt > d.now()) {
+      if (state.gaveUp) {
+        // Gave up: no retry and no safety timer until restart or a manual trigger.
+        safetyTimer = clear(safetyTimer);
+        retryTimer = clear(retryTimer);
+      } else if (state.nextAllowedAt > d.now()) {
         // Error or retryAfterSec: retry only. Never a safety timer alongside it.
         safetyTimer = clear(safetyTimer);
         armRetry();
