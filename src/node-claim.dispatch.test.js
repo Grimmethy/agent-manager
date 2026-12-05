@@ -245,3 +245,36 @@ test('a task the node already holds is passed over without being claimed (no ski
     assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, undefined);
   } finally { w.restore(); }
 });
+
+test('a record that names its repo (generatedForRepoRoot) gets that repo\'s remote, so a project whose pipeline dir is not a git repo is claimable', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: '/repos/other-project' } });
+  try {
+    const asked = [];
+    const got = claim(w, { readRemote: (dir) => { asked.push(dir); return dir === '/repos/other-project' ? 'https://example.invalid/other.git' : null; } });
+    assert.equal(got.task.id, 't1');
+    assert.deepEqual(asked, ['/repos/other-project']);
+    assert.deepEqual(got.repo, { root: '/repos/other-project', remoteUrl: 'https://example.invalid/other.git' });
+  } finally { w.restore(); }
+});
+
+test('without generatedForRepoRoot the pipeline dir is still the repo, and a named repo with no remote is still no-remote', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: '/repos/no-remote-here' } });
+  try {
+    const skipped = [];
+    assert.equal(claim(w, { skipped, readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) }), null);
+    assert.equal(skipped[0].reason, 'no-remote');
+  } finally { w.restore(); }
+  const w2 = world(['t1'], { t1: {} });
+  try {
+    const got = claim(w2, { readRemote: (dir) => (dir === w2.pipe ? 'https://example.invalid/pipe.git' : null) });
+    assert.deepEqual(got.repo, { root: w2.pipe, remoteUrl: 'https://example.invalid/pipe.git' });
+  } finally { w2.restore(); }
+});
+
+test('a blank generatedForRepoRoot counts as no name: the pipeline dir is the repo', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: '   ' } });
+  try {
+    const got = claim(w, { readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) });
+    assert.deepEqual(got.repo, { root: w.pipe, remoteUrl: 'https://example.invalid/pipe.git' });
+  } finally { w.restore(); }
+});
