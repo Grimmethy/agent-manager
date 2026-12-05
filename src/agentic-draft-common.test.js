@@ -13,10 +13,24 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const {
-  parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock,
+  parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
 } = require('./agentic-draft-common.js');
+
+test('groundedOnlyBlock returns empty string for an empty list', () => {
+  assert.equal(groundedOnlyBlock([]), '');
+});
+
+test('groundedOnlyBlock drops absolute paths and returns empty when only absolute paths remain', () => {
+  assert.equal(groundedOnlyBlock(['/etc/x']), '');
+});
+
+test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
+  const out = groundedOnlyBlock(['src/a.js']);
+  assert.ok(out.includes('GROUNDED-ONLY'));
+  assert.ok(out.includes('  - src/a.js'));
+});
 
 test('parseSubTaskProposals pulls a 2+ {title,rawText} array out of surrounding prose', () => {
   const text = 'here is the split:\n[{"title":"a","rawText":"do a"},{"title":"b","rawText":"do b"}]\nthat is why';

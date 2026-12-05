@@ -32,7 +32,7 @@ const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { recordIfThrows } = require('./partial-usage.js');
-const { runAgenticDraftInWorktree, priorRejectionBlock, formatSubTaskProposalsForReview } = require('./agentic-draft-common.js');
+const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
@@ -551,6 +551,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     anchorFilesPromptBlock(task),
     hubStatusGroundingBlock(task),
     priorRejectionBlock(task),
+    groundedOnlyBlock(Array.isArray(task.groundedPaths) ? task.groundedPaths : []),
     priorVerdictBlock(task),
     externalDepAdvisoryBlock(task),
     blindPlanBlock(task),
