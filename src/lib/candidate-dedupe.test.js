@@ -3,13 +3,20 @@
 // Tests for candidate-dedupe.js. Incident (2026-09-26): AC-187 re-appended AC-51's finding
 // (`api_task_requeue`, python/dashboard/routes/task.py) because nothing compared file + function.
 
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { candidateKey, entriesIn, findDuplicateCandidate, fallbackTitleIdentifier } = require('./candidate-dedupe.js');
 
-const doc = (entries) => '# Candidates\n\n' + entries.map(([id, title, files]) =>
-  [`### ${id} · ${title}`, 'Strength: Strong', files ? `Files: ${files}` : '', '', 'Problem:', 'p'].filter((l, i) => l !== '' || i > 2).join('\n')
-).join('\n\n') + '\n';
+const doc = (entries) => '# Candidates\n\n' + entries.map((e) => {
+  const [id, title, files, symbol, snippet] = Array.isArray(e) ? e : [e.id, e.title, e.files, e.symbol, e.snippet];
+  const head = [`### ${id} · ${title}`, 'Strength: Strong'];
+  if (files) head.push(`Files: ${files}`);
+  if (symbol) head.push(`Symbol: ${symbol}`);
+  if (snippet) head.push('Snippet:', '```', snippet, '```');
+  return [...head, '', 'Problem:', 'p'].join('\n');
+}).join('\n\n') + '\n';
 
 const cand = (title, files) => ({ title, files });
 
@@ -84,8 +91,33 @@ test('an explicit symbol wins over the title, whatever the title says', () => {
   assert.notEqual(k('Decompose `foo`', 'bar'), k('Decompose `foo`', undefined));
 });
 
-test('entriesIn reads a Symbol: line, so an entry whose title has no identifier is still keyed', () => {
-  const text = '# C\n\n### AC-7 \u00b7 Tidy the retry logic\nStrength: Strong\nFiles: src/a.js\nSymbol: realFn\n\nProblem:\np\n';
+test('entriesIn parses a hand-written fixture file', () => {
+  const text = fs.readFileSync(path.join(__dirname, 'fixtures', 'candidate-dedupe-literal.md'), 'utf8');
+  assert.deepEqual(entriesIn(text), [{
+    id: 'AC-30',
+    key: 'src/c.js::handleretry',
+    snippetKey: 'snip:src/c.js::const delay = backoff(attempt);',
+  }]);
+});
+
+test('a doc built with the helper round-trips through entriesIn', () => {
+  const text = doc([{ id: 'AC-5', title: 'Tidy the thing', files: 'src/d.js', symbol: 'doThing', snippet: '  const x = doThing(1);' }]);
+  assert.deepEqual(entriesIn(text), [{
+    id: 'AC-5',
+    key: 'src/d.js::dothing',
+    snippetKey: 'snip:src/d.js::const x = dothing(1);',
+  }]);
+});
+
+test('candidateKey ignores the title when files and symbol match', () => {
+  assert.equal(
+    candidateKey({ title: 'Decompose the first thing', files: 'src/a.js', symbol: 'fn' }),
+    candidateKey({ title: 'Totally different wording', files: 'src/a.js', symbol: 'fn' }),
+  );
+});
+
+test('entriesIn reads the symbol field, so an entry whose title has no identifier is still keyed', () => {
+  const text = doc([{ id: 'AC-7', title: 'Tidy the retry logic', files: 'src/a.js', symbol: 'realFn' }]);
   assert.deepEqual(entriesIn(text), [{ id: 'AC-7', key: 'src/a.js::realfn' }]);
   assert.deepEqual(findDuplicateCandidate({ title: 'Something unrelated', files: 'src/a.js', symbol: 'realFn' }, [{ ref: 'master', text }]), { duplicateOf: 'AC-7', ref: 'master', matchedBy: 'identifier' });
 });
