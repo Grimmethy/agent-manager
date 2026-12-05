@@ -4565,3 +4565,44 @@ const body = afterTitle.substring(0, bodyEndIndex).trim();
 - Preserves the lenient blank-line detection (`/\n\s*\n/`) that handles trailing whitespace  
 - Adds an explicit fallback that enforces the "only the immediately-following paragraph" contract  
 - Prevents silent corruption of task responses in the no-blank-line edge case
+
+### AC-901 · Single-responsibility split in applyDirectToMainBatchOnBranch
+Strength: Strong
+Files: src/lib/apply-main-batch.js
+
+Problem:
+`applyDirectToMainBatchOnBranch` bundles eligibility filtering, branch state management, artifact writing, git operations, and push logic into one function. The coupling means changes to one concern (e.g. push paths) require understanding the others, and unit tests must mock git operations even when validating artifact behavior. This makes the function hard to test in isolation and easy to break when refactoring one path.
+
+Solution:
+Extract each concern into its own function: `filterDirectToMainEligible`, `manageTriageBranchState`, `writeAndHandleArtifacts`, `commitStagedChanges`, and `executePushPath`. The top-level function becomes a thin orchestrator that composes these steps and returns results. Each extracted function should have a single, testable contract and no knowledge of the others' internals.
+
+Benefits:
+Each concern becomes independently testable without git mocks. New push paths or artifact strategies can be added without touching filtering or branch state logic. The top-level function becomes a clear, readable sequence of steps, reducing the chance of inconsistencies when modifying one path.
+
+### AC-902 · Unified push-outcome helper for apply-main-batch.js
+Strength: Strong
+Files: src/lib/apply-main-batch.js
+
+Problem:
+The three push paths (local-only, gated, ungated) each contain nearly identical error-handling and result-recording patterns, inlined three times. The duplication makes it easy for error messages, result structures, and failure semantics to drift between paths. Adding a new push path requires duplicating the pattern again, increasing the risk of inconsistency.
+
+Solution:
+Extract a single `recordPushOutcome(results, staged, pushed, reason)` helper that encapsulates the common pattern of marking all staged tasks as failed with a consistent result shape and returning a standardized `{ results, committed, pushed }` object. Each push path calls this helper with its specific reason instead of inlining the loop.
+
+Benefits:
+Eliminates duplication of the failure-recording pattern. Error messages and result structures stay consistent across all push paths. Adding a new push path requires only providing a reason string, not re-implementing the outcome-recording logic.
+
+### AC-903 · Separate classification and action passes in blocked-drain.js
+Strength: Strong
+Files: src/blocked-drain.js
+
+Problem:
+The drain function collects eligible tasks in Pass 1 and acts on them in Pass 2, but classification logic (filtering, bucketing into zero-hit vs non-zero-hit) is interleaved with action logic (requeuing, suppression). The zero-hit cap logic is embedded in the action loop rather than being a separate filtering step. This coupling makes it hard to test classification independently and obscures the distinction between deciding what to requeue and actually requeuing it.
+
+Solution:
+Split the function into three clear phases: (1) `classifyEligibleTasks` returns a structured result with zero-hit and non-zero-hit buckets, (2) `applyZeroHitCap` filters the zero-hit bucket based on the cap, (3) `requeueTasks` acts on the final filtered set. Each phase has a single responsibility and a clean input/output contract.
+
+Benefits:
+Classification logic becomes independently testable. The zero-hit cap is applied as a distinct filtering step, making its behavior explicit and easy to modify. The action loop focuses only on requeuing, not on decision-making, improving readability and reducing the chance of accidentally requeuing suppressed tasks.
+
+NOTE: No corrections were applied because the independent review found no issues with the original draft.
