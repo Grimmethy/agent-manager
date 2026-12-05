@@ -91,6 +91,12 @@ const domainAliases = Object.create(null);
 /** Unresolved-task drops, keyed by task id + raw source + raw domain. */
 const unresolvedDrops = new Map();
 
+/** Cap on recorded updateTaskSource collisions; the oldest entries are dropped past this. */
+const UPDATE_COLLISION_CAP = 500;
+
+/** Overwrites of an already-set field by updateTaskSource: [{ name, field, previous, next, at }]. */
+const updateCollisions = [];
+
 /** Markers for gated next() wrappers, so a function is never double-wrapped. */
 const gatedNextFns = new WeakSet();
 
@@ -241,6 +247,7 @@ function clearRegistry() {
   Object.keys(sourceAliases).forEach(key => delete sourceAliases[key]);
   Object.keys(domainAliases).forEach(key => delete domainAliases[key]);
   unresolvedDrops.clear();
+  updateCollisions.length = 0;
   seedBuiltinAliases();
 }
 
@@ -312,11 +319,25 @@ function updateTaskSource(name, partialConfig) {
   // Same gate as registration: a gated source's next() must stay gated even when it is attached
   // or replaced after registration, or when a gate is attached later.
   validateGate(name, partialConfig);
+  // Record every overwrite of an already-set field (before the gate reassignment below, so the
+  // caller's own values are compared). The merge result itself is unchanged.
+  for (const key of Object.keys(partialConfig)) {
+    const previous = registry[name][key];
+    if (previous !== undefined && previous !== partialConfig[key]) {
+      updateCollisions.push({ name, field: key, previous, next: partialConfig[key], at: Date.now() });
+      if (updateCollisions.length > UPDATE_COLLISION_CAP) updateCollisions.shift();
+    }
+  }
   const merged = { ...registry[name], ...partialConfig };
   if (typeof merged.gate === 'function' && typeof merged.next === 'function' && !gatedNextFns.has(merged.next)) {
     partialConfig = { ...partialConfig, next: gateNext(merged.gate, merged.next) };
   }
   Object.assign(registry[name], partialConfig);
+}
+
+/** Recorded updateTaskSource overwrites of already-set fields: [{ name, field, previous, next, at }]. Returns a copy. */
+function getUpdateCollisions() {
+  return updateCollisions.map(r => ({ ...r }));
 }
 
 /** The parent source `name` is a variant of, or null. Follows chains (a variant of a variant) to the root; cycle-safe. */
@@ -337,4 +358,4 @@ function getVariantsOf(parent) {
 
 seedBuiltinAliases();
 
-module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources, ownerMismatchCounts };
+module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources, getUpdateCollisions, ownerMismatchCounts };
