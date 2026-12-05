@@ -168,15 +168,16 @@ function discardAllResultText(result) {
 }
 
 async function runDiscardAll(main) {
-  const triage = discardAllCandidates(currentBranches, true).filter((b) => b.branch === DISCARD_TRIAGE_BRANCH);
+  const branches = (typeof currentBranches !== 'undefined' && Array.isArray(currentBranches)) ? currentBranches : [];
+  const triage = discardAllCandidates(branches, true).filter((b) => b.branch === DISCARD_TRIAGE_BRANCH);
   let includeTriage = false;
   if (triage.length && confirm(`Also include ${DISCARD_TRIAGE_BRANCH}${_discardProjectLabel(triage[0])}? It is the rolling candidate-doc branch and normally left out. OK = include it, Cancel = leave it out.`)) includeTriage = true;
-  const candidates = discardAllCandidates(currentBranches, includeTriage);
+  const candidates = discardAllCandidates(branches, includeTriage);
   if (!candidates.length) return;
   const typed = prompt(discardAllDialogText(candidates));
   if (!discardAllConfirmOk(typed, candidates.length)) return;
   discardAllRunning = true;
-  refreshBranchVerdictFilterBar(main, currentBranches);
+  refreshBranchVerdictFilterBar(main, branches);
   let text;
   try {
     const resp = await fetch('/api/git/branches/discard-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(discardAllPayload(candidates, includeTriage)) });
