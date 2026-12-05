@@ -36,6 +36,7 @@ const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases }
 const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
 const { findRecordFile, releaseStaleLeasedTo, reclaimExpired } = require('./lend-task.js');
+const { withoutLiveDispatchClaims } = require('./dispatch-hold.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -199,7 +200,7 @@ function createServer({
       }
     }
     try {
-      for (const o of findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env))) {
+      for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
         console.log(`settle: orphan leasedTo taskId=${o.taskId} node=${o.node}`);
       }
     } catch (e) {

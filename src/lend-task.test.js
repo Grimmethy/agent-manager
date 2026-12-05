@@ -239,3 +239,57 @@ test('applyNodeBlock drops leasedTo and writes a node-blocked history event with
   assert.deepEqual(applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'tc', nodeId: 'grimm', reason: 'x' }), []);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'adhoc', 'tc.json')).leasedTo, 'elsewhere');
 });
+
+// --- FF-7: a live dispatch claim keeps its leasedTo stamp (no lease row by design) ---
+
+function withDispatchQueue(entries, fn) {
+  const { writeQueue } = require('./dispatch-queue-store.js');
+  const crypto = require('node:crypto');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'lend-dispatch-')), 'dispatch-queue.json');
+  const saved = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = file;
+  try {
+    writeQueue(entries.map((e) => ({ id: crypto.randomUUID(), project: 'p', laneTypes: ['node'], size: 'normal', reason: 'r', ...e })));
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = saved;
+  }
+}
+function registerSeen(w, id, ageMs) {
+  fs.mkdirSync(path.join(w.dir, 'nodes'), { recursive: true });
+  fs.writeFileSync(path.join(w.dir, 'nodes', 'nodes.json'), JSON.stringify({ [id]: { id, lastSeen: new Date(Date.now() - ageMs).toISOString() } }));
+}
+
+test('releaseStaleLeasedTo keeps the leasedTo stamp of a task held by a live dispatch claim of that node', () => {
+  const w = world();
+  w.put('pending', 'held', { leasedTo: 'grimm' });
+  registerSeen(w, 'grimm', 5000);
+  const claimed = new Date().toISOString();
+  const healed = withDispatchQueue([{ taskId: 'held', claimedBy: 'grimm', claimedAt: claimed, takenAt: claimed }], () => releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }));
+  assert.deepEqual(healed, []);
+  assert.equal(read(path.join(w.pipelineDir, 'queue', 'pending', 'held.json')).leasedTo, 'grimm');
+});
+
+test('releaseStaleLeasedTo clears the stamp when the dispatch claim is stale, held by another node, or absent', () => {
+  const w = world();
+  w.put('pending', 'stale-claim', { leasedTo: 'grimm' });
+  w.put('pending', 'other-claim', { leasedTo: 'grimm' });
+  w.put('pending', 'no-claim', { leasedTo: 'grimm' });
+  registerSeen(w, 'grimm', 3600 * 1000);
+  const claimed = new Date().toISOString();
+  const healed = withDispatchQueue([
+    { taskId: 'stale-claim', claimedBy: 'grimm', claimedAt: claimed, takenAt: claimed },
+    { taskId: 'other-claim', claimedBy: 'worker-9', claimedAt: claimed, takenAt: claimed },
+  ], () => releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }));
+  assert.deepEqual(healed.sort(), ['no-claim', 'other-claim', 'stale-claim']);
+});
+
+test('the live dispatch claim must be the one of the node the stamp names, whatever that node is called', () => {
+  const w = world();
+  w.put('pending', 'node-b-task', { leasedTo: 'node-b' });
+  registerSeen(w, 'node-b', 5000);
+  const claimed = new Date().toISOString();
+  const healed = withDispatchQueue([{ taskId: 'node-b-task', claimedBy: 'node-b', claimedAt: claimed, takenAt: claimed }], () => releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }));
+  assert.deepEqual(healed, []);
+  assert.equal(read(path.join(w.pipelineDir, 'queue', 'pending', 'node-b-task.json')).leasedTo, 'node-b');
+});
