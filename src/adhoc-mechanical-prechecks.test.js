@@ -135,6 +135,33 @@ test('a cost claim with NO recorded stats/history is unverified, and unverified 
   assert.equal(r.mechanicalPass, false);
 });
 
+test('a function value in modelCallStats makes recordText fail closed: costMatches unverified, mechanicalPass false, no throw', () => {
+  const task = {
+    id: 'adhoc-fn-stats',
+    implementResponse: 'This draft used 5 model calls this session.',
+    modelCallStats: { calls: 5, cachedLookup: function () { return 42; } },
+  };
+  // Must not throw -- the previous behavior (TypeError propagation) is the hazard being fixed.
+  const r = computeMechanicalPreChecks(task, []);
+  assert.equal(r.costMatches, 'unverified');
+  assert.equal(r.mechanicalPass, false);
+});
+
+test('a self-referential history makes recordText fail closed: costMatches unverified, mechanicalPass false, no throw', () => {
+  const task = {
+    id: 'adhoc-circular',
+    implementResponse: 'This draft used 5 model calls this session.',
+  };
+  // Build a self-referential structure: history[0] references the array itself.
+  const circular = [];
+  circular[0] = { stage: 'implement', turnsUsed: 5, backRef: circular };
+  task.history = circular;
+  // Must not throw -- the previous behavior (TypeError propagation) is the hazard being fixed.
+  const r = computeMechanicalPreChecks(task, []);
+  assert.equal(r.costMatches, 'unverified');
+  assert.equal(r.mechanicalPass, false);
+});
+
 test('a cost-adjacent number that IS in the task history does not fail costMatches', () => {
   const task = {
     ...cleanTask(),
