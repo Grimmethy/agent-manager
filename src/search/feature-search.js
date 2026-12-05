@@ -166,20 +166,46 @@ function buildQueryPrompt(featureText) {
   ].join('\n');
 }
 
+// Tolerant query parser: strips code fences and <think> blocks, accepts
+// `queries` or `query` keys and bare arrays, and normalizes source names
+// (case, underscores, spaces) before validating against SOURCES.
 function parseQueries(text) {
-  const obj = parseJsonObject(text);
-  const list = obj && Array.isArray(obj.queries) ? obj.queries : [];
+  let cleaned = String(text || '');
+  // Strip fenced code blocks (```json ... ``` or ``` ... ```).
+  cleaned = cleaned.replace(/```(?:json)?\s*\n?/g, '').replace(/\n?```\s*/g, '');
+  // Strip <think>...</think> blocks (case-insensitive, multi-line).
+  cleaned = cleaned.replace(/<think[^>]*>[\s\S]*?<\/think>/gi, '');
+  // Try strict JSON first; fall back to the lenient brace-extractor.
+  let parsed = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    parsed = parseJsonObject(cleaned);
+  }
+  if (!parsed || typeof parsed !== 'object') return [];
+  // Accept {queries: [...]}, {query: [...]}, or a bare array.
+  let list = [];
+  if (Array.isArray(parsed)) {
+    list = parsed;
+  } else if (Array.isArray(parsed.queries)) {
+    list = parsed.queries;
+  } else if (Array.isArray(parsed.query)) {
+    list = parsed.query;
+  }
   const seen = new Set();
   const out = [];
   for (const q of list) {
     if (!q || typeof q !== 'object') continue;
-    const source = String(q.source || '').trim().toLowerCase();
+    const raw = String(q.source || '').trim().toLowerCase();
+    const normalized = raw.replace(/[_\s-]+/g, '');
+    const match = SOURCES.find((s) => s.toLowerCase().replace(/[_\s-]+/g, '') === normalized);
+    if (!match) continue;
     const qtext = oneLine(q.text);
-    if (!SOURCES.includes(source) || !qtext) continue;
-    const key = `${source}\u0000${qtext.toLowerCase()}`;
+    if (!qtext) continue;
+    const key = `${match}\u0000${qtext.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ source, text: qtext });
+    out.push({ source: match, text: qtext });
   }
   out.sort((a, b) => SOURCES.indexOf(a.source) - SOURCES.indexOf(b.source));
   return out;
@@ -504,9 +530,28 @@ async function runFeatureSearch(opts) {
   let ran = [];
   let rows = [];
   let queries = [];
+  let queryText = '';
   try {
-    queries = parseQueries(await callModel(buildQueryPrompt(featureText), { phase: 'queries' }));
-    if (!queries.length) ran = [{ source: 'model', text: 'query writing', error: 'the model wrote no usable queries' }];
+    queryText = await callModel(buildQueryPrompt(featureText), { phase: 'queries' });
+    queries = parseQueries(queryText);
+    if (!queries.length) {
+      // Single retry: quote the parse error back to the model and ask again.
+      const retryPrompt = [
+        'You previously failed to produce valid search queries. The parser rejected the response and returned zero queries.',
+        'Original response (first 500 chars):',
+        queryText.slice(0, 500),
+        'Sources to use: ' + SOURCES.join(', ') + '.',
+        'Sources are hyphen-separated lowercase words: github-repos, github-code, own-repos, scouted, npm, pypi, huggingface.',
+        'Answer with JSON only: {"queries":[{"source":"github-repos","text":"keyword query"}]}',
+        '',
+        featureText,
+      ].join('\n');
+      const retryText = await callModel(retryPrompt, { phase: 'queries' });
+      queries = parseQueries(retryText);
+      if (!queries.length) {
+        ran.push({ source: 'model', text: 'query writing', error: 'the model wrote no usable queries after retry' });
+      }
+    }
   } catch (err) {
     ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
   }
