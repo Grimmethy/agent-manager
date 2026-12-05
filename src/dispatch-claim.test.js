@@ -251,3 +251,24 @@ test('an instance path that cannot be read (not just missing) counts as stale ev
   writeQueue([a]);
   assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ unreadable: fresh })).id, a.id);
 });
+
+// --- skipTaskIds: entries a claimer must not take are passed over without being claimed ---
+
+test('skipTaskIds passes over the listed tasks without claiming them and takes the next eligible entry', () => {
+  const a = entry(['node'], { taskId: 'skip-a' });
+  const b = entry(['node'], { taskId: 'skip-b' });
+  const c = entry(['node'], { taskId: 'take-c' });
+  writeQueue([a, b, c]);
+  const got = dispatchClaimNext('worker-1', 'node', { ...opts(), skipTaskIds: ['skip-a', 'skip-b'] });
+  assert.strictEqual(got.taskId, 'take-c');
+  const q = readQueue();
+  assert.strictEqual(q.find((e) => e.taskId === 'skip-a').claimedBy, undefined);
+  assert.strictEqual(q.find((e) => e.taskId === 'skip-b').claimedBy, undefined);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), skipTaskIds: ['skip-a', 'skip-b'] }), null);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', opts()).taskId, 'skip-a', 'without the list the entry is taken');
+});
+
+test('skipTaskIds that is not a list changes nothing', () => {
+  writeQueue([entry(['node'], { taskId: 'x1' })]);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), skipTaskIds: 'x1' }).taskId, 'x1');
+});

@@ -80,7 +80,7 @@ test('bad bodies are 400: not JSON, an array, an oversized body, a bad state, a 
     assert.equal((await s.post('not json', s.auth)).status, 400);
     assert.equal((await s.post('[1,2]', s.auth)).status, 400);
     assert.equal((await s.post('null', s.auth)).status, 400);
-    const big = await s.post({ id: 'grimm', pad: 'x'.repeat(9000) }, s.auth);
+    const big = await s.post({ id: 'grimm', pad: 'x'.repeat(200000) }, s.auth);
     assert.equal(big.status, 400);
     assert.equal(big.body.error, 'body too large');
     const state = await s.post({ id: 'grimm', state: 'sleeping' }, s.auth);
@@ -300,5 +300,39 @@ test('/release answers for the node that sent it: the live-claim check and the e
     assert.equal(r.status, 200);
     assert.deepEqual(w.calls.release, [['T1', 'node-b']]);
     assert.deepEqual(w.calls.live.map((c) => c[1]), ['node-b']);
+  } finally { await s.close(); }
+});
+
+// --- a claim request may carry the node's held ids: a body far over a heartbeat's size is read, the list is cleaned and capped ---
+
+async function heldSeen(held) {
+  const seen = [];
+  const s = await start({ server: { claimNext: (args) => { seen.push(args); return null; } } });
+  try {
+    const r = await s.post({ id: 'grimm', held }, s.auth, '/claim');
+    return { status: r.status, held: seen[0] && seen[0].held };
+  } finally { await s.close(); }
+}
+
+test('a claim with 600 held ids (about 40 KB) is read and the whole list reaches the claim', async () => {
+  const ids = Array.from({ length: 600 }, (_, i) => `adhoc-some-long-task-name-for-a-held-record-number-${i}-1790000000000`);
+  const r = await heldSeen(ids);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.held, ids);
+});
+
+test('the held list is capped at 1000 ids, and non-strings, empty strings and ids over 300 characters are dropped', async () => {
+  const many = Array.from({ length: 1500 }, (_, i) => `t${i}`);
+  assert.equal((await heldSeen(many)).held.length, 1000);
+  assert.deepEqual((await heldSeen([1, null, '', 'x'.repeat(301), 'ok', 'y'.repeat(300)])).held, ['ok', 'y'.repeat(300)]);
+  assert.deepEqual((await heldSeen('nope')).held, []);
+});
+
+test('a claim body over 128 KB is still refused as too large', async () => {
+  const s = await start();
+  try {
+    const r = await s.post({ id: 'grimm', held: ['x'.repeat(1000)], pad: 'x'.repeat(140000) }, s.auth, '/claim');
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'body too large');
   } finally { await s.close(); }
 });

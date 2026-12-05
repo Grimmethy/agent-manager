@@ -119,7 +119,10 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
   let claimed = null;
   try {
     const entries = readQueue();
+    // opts.skipTaskIds: task ids this claimer must not take (a node's held list): such entries are passed over without being claimed, so they cost no try and stay for others.
+    const skip = new Set(Array.isArray(opts.skipTaskIds) ? opts.skipTaskIds : []);
     const idx = entries.findIndex((entry) => {
+      if (skip.has(entry.taskId)) return false;
       if (!Array.isArray(entry.laneTypes)) return false;
       if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
       if (entry.claimedBy === undefined) return true;

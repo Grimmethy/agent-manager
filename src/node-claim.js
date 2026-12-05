@@ -148,7 +148,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   };
   const releaseUnusable = () => { for (const taskId of unusable) dispatchRelease(taskId, claimant, { now, env }); };
   for (let tried = 0; tried < MAX_DISPATCH_TRIES; tried += 1) {
-    const entry = dispatchClaimNext(claimant, 'node', { now, env });
+    const entry = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: held });
     if (!entry) { releaseUnusable(); return null; }
     const giveBack = (reason) => {
       skipped.push({ taskId: entry.taskId, reason });

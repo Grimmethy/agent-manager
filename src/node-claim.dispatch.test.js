@@ -80,7 +80,6 @@ for (const [name, records, extra, reason] of [
   ['a missing record', { t2: {} }, {}, 'record-missing'],
   ['a repo with no remote', { t1: {}, t2: {} }, { readRemote: (dir) => null }, 'no-remote'],
   ['an unmerged dependency', { t1: { dependsOn: ['no-such-dep'] }, t2: {} }, {}, 'dependency-not-merged'],
-  ['a task the node already holds', { t1: {}, t2: {} }, { held: ['t1'] }, 'node-holds-it'],
   ['a record leased to another node', { t1: { leasedTo: 'node-b' }, t2: {} }, {}, 'leased-to-another-node'],
 ]) {
   test(`${name}: the entry goes back to the queue and the next one is tried`, () => {
@@ -223,4 +222,26 @@ test('boundaries: a task pinned to this node, a premium task without the knob, a
     lendLease('mine', 'node-a', { env: w5.env, now: w5.nowMs, ttlMs: 3600000 });
     assert.equal(claim(w5).task.id, 'piece');
   } finally { w5.restore(); }
+});
+
+test('held tasks are passed over without costing a try: a usable entry behind more than the per-call limit of held ones is still taken', () => {
+  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
+  const heldIds = Array.from({ length: MAX_DISPATCH_TRIES + 5 }, (_, i) => `held-${i}`);
+  const w = world(heldIds.concat(['good']), { good: {} });
+  try {
+    const got = claim(w, { held: heldIds });
+    assert.equal(got.task.id, 'good');
+    assert.deepEqual(readQueue().filter((e) => e.claimedBy).map((e) => e.taskId), ['good']);
+  } finally { w.restore(); }
+});
+
+test('a task the node already holds is passed over without being claimed (no skip is recorded: the entry never leaves the queue) and the next entry is taken', () => {
+  const w = world(['t1', 't2'], { t1: {}, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped, held: ['t1'] });
+    assert.equal(got.task.id, 't2');
+    assert.deepEqual(skipped, []);
+    assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, undefined);
+  } finally { w.restore(); }
 });

@@ -227,6 +227,30 @@ function maxTasks(env) {
   }
 }
 
+// The task ids this node already has a copy of, for the claim request's held list: every record in adhoc, pending and each drafting folder, then each terminal folder of DEAD_DUPLICATE_DIRS (a task
+// this node handled before). The registry never offers a task named here again, so a task that came back from this node, was refused or blocked there is not pulled a second time. Ids are file names
+// without .json, each once, in that order, at most `limit` of them (the registry reads at most MAX_HELD_IDS). Missing folders count as empty; never throws.
+const MAX_HELD_IDS = 1000;
+function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS) {
+  const ids = [];
+  const seen = new Set();
+  const queue = path.join(String(pipelineDir || ''), 'queue');
+  const dirs = [...claimDirs(pipelineDir), ...DEAD_DUPLICATE_DIRS.map((d) => path.join(queue, d))];
+  for (const dir of dirs) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch (e) { continue; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -5);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+      if (ids.length >= limit) return ids;
+    }
+  }
+  return ids;
+}
+
 function buildDaemonDeps(env = process.env, overrides = {}) {
   const ensure = overrides.ensure || ((spec, opts) => require('./node-repo-ensure.js').ensureRepo(spec, opts));
   const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
@@ -255,6 +279,7 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       }
     },
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
+    heldIds: () => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
     codeSha: env.AGENT_MANAGER_NODE_CODE_SHA || null,
     masterSha: env.AGENT_MANAGER_REGISTRY_MASTER_SHA || null,
@@ -262,4 +287,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { heldTaskIds, MAX_HELD_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
