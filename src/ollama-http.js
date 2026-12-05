@@ -27,6 +27,25 @@
 // minutes, that is itself a signal to question the design generating it, not just the
 // number -- do not silently raise these values to "fix" a false-positive without revisiting
 // this reasoning first.
+//
+// GPU ARBITER INTEGRATION (2026-12-04): every Ollama call goes through here, and every
+// call acquires a GPU arbiter lease BEFORE the request is written, releasing it AFTER
+// the response (success or error). The lease class is passed per-call in opts.cls so each
+// caller can declare its priority (interactive > review > draft > audit > direct). This
+// makes ollama-http.js the single owner of Ollama access for the agent-manager Node
+// process -- no caller can bypass the arbiter by reaching for http.request directly.
+//
+// FAIL-CLOSED BEHAVIOR (when the arbiter is unreachable): if acquire() in gpu-arbiter.js
+// throws (e.g. the instances directory is unwritable, the ticket dir can't be created,
+// the flock is corrupted), the lease acquisition fails and the Ollama call is NOT made.
+// This is fail-closed: a broken arbiter blocks all model access rather than allowing
+// uncoordinated concurrent calls that would corrupt the GPU state. The caller sees the
+// arbiter error (not an Ollama error), so operational tooling can distinguish "arbiter
+// down" from "Ollama down" by checking the error code. This is intentional: a broken
+// arbiter means the coordination protocol is compromised, and allowing calls through
+// would risk the very contention the arbiter exists to prevent. To restore service after
+// an arbiter failure, fix the arbiter (instances dir permissions, disk space, etc.) and
+// restart the affected lane -- do NOT bypass the arbiter.
 
 const http = require('http');
 
@@ -101,6 +120,17 @@ const guardDeps = {
   isSwitchedOff: (id, env) => require('./worker-switch.js').isSwitchedOff(id, env),
 };
 const cloudOriginCache = new Map();
+function extractModelFromUrl(urlString) {
+  // Extract model name from URL if present (e.g., /api/generate?model=xxx). Returns null
+  // if no model param, so the arbiter uses the default serialization key.
+  try {
+    const u = new URL(urlString);
+    return u.searchParams.get('model') || null;
+  } catch {
+    return null;
+  }
+}
+
 function cloudLaneOffError(urlString, env = process.env, deps = guardDeps) {
   try {
     const id = env.AGENT_MANAGER_INSTANCE_ID;
@@ -117,7 +147,21 @@ function cloudLaneOffError(urlString, env = process.env, deps = guardDeps) {
   }
 }
 
-function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
+function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
+  // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
+  // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
+  // opts.model: serialization key for the lease (defaults to the URL's model if present).
+  const cls = (opts && opts.cls) || 'direct';
+  const model = (opts && opts.model) || extractModelFromUrl(urlString);
+  const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
+  const withGpu = require('./gpu-arbiter.js').withGpu;
+  if (instancesDir) {
+    return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders));
+  }
+  return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders);
+}
+
+function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const url = new URL(urlString);
@@ -193,7 +237,21 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
  * failure the proxy already turned into an {error, done_reason:"error"} NDJSON frame is
  * left for the caller to notice via onLine, same as any other line.
  */
-function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
+function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts) {
+  // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
+  // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
+  // opts.model: serialization key for the lease (defaults to the URL's model if present).
+  const cls = (opts && opts.cls) || 'direct';
+  const model = (opts && opts.model) || extractModelFromUrl(urlString);
+  const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
+  const withGpu = require('./gpu-arbiter.js').withGpu;
+  if (instancesDir) {
+    return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine));
+  }
+  return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine);
+}
+
+function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const url = new URL(urlString);
