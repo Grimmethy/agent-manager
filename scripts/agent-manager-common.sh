@@ -234,6 +234,10 @@ cloud_take_review() {
 # worker-cloudN instance is ever asked; every other worker returns 1 at once. With no dial file (today's state) it returns 1 without spawning node. With a file it asks
 # `node src/cloud-dial.js is-off <id>` only when the dial file or lanes.json is newer than a per-instance stamp, and otherwise reuses the last answer (CLOUD_DIAL_LAST), so
 # a steady dial costs no spawn per tick. Any node failure counts as NOT off (a broken dial must never stall the swarm). No timer or loop: the caller's tick is the trigger.
+# A PINNED lane runs past the dial (the pin feature, src/pinned-lane.js, switches a lane on for one task, and the node lane feeder pins stamped tasks to node lanes): when the
+# lane has a pin record and `node src/cloud-dial.js is-off-unless-pinned <id>` answers 2 (off, but its pin is waiting or working), the lane is NOT turned off this tick. While a pin
+# record exists the cached answer is ignored (a pin made after an 'off' was cached must not be hidden) and the last answer is cleared when the lane runs on a pin, so the first tick
+# after the pin is settled asks the dial again. A lane with no pin record behaves exactly as before.
 cloud_dial_off() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
@@ -242,12 +246,20 @@ cloud_dial_off() {
   dial="${AGENT_MANAGER_CLOUD_DIAL_PATH:-${HOME}/.local/state/agent-manager/cloud-dial.json}"
   lanes="${AGENT_MANAGER_LANES_PATH:-${here}/../lanes.json}"
   stamp="${CLOUD_DIAL_STAMP:-${TEMP_DIR:-/tmp}/cloud-dial-${id}.stamp}"
+  local pinfile="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
   if [[ ! -f "$dial" ]]; then CLOUD_DIAL_LAST=""; return 1; fi
-  if [[ -n "${CLOUD_DIAL_LAST:-}" && ! "$dial" -nt "$stamp" && ! "$lanes" -nt "$stamp" ]]; then
+  if [[ ! -f "$pinfile" && -n "${CLOUD_DIAL_LAST:-}" && ! "$dial" -nt "$stamp" && ! "$lanes" -nt "$stamp" ]]; then
     [[ "$CLOUD_DIAL_LAST" == "off" ]]; return
   fi
   touch "$stamp" 2>/dev/null || true
-  if node "${here}/../src/cloud-dial.js" is-off "$id" >/dev/null 2>&1; then CLOUD_DIAL_LAST="off"; return 0; fi
+  if node "${here}/../src/cloud-dial.js" is-off "$id" >/dev/null 2>&1; then
+    if [[ -f "$pinfile" ]]; then
+      local pin_rc=0
+      node "${here}/../src/cloud-dial.js" is-off-unless-pinned "$id" >/dev/null 2>&1 || pin_rc=$?
+      if (( pin_rc == 2 )); then CLOUD_DIAL_LAST=""; return 1; fi
+    fi
+    CLOUD_DIAL_LAST="off"; return 0
+  fi
   CLOUD_DIAL_LAST="on"; return 1
 }
 
