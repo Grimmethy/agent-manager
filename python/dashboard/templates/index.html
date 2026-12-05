@@ -159,6 +159,8 @@
   .worker-model-select { margin-left: 12px; margin-right: auto; font-size: 12px; max-width: 220px; }
   .worker-model-fixed { margin: 0 auto 0 12px; }
   .worker-card .meta { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  /* A <p class="meta"> keeps the browser's default 1em bottom margin (14px at the 14px body size), off the 4px grid. Reset it to the grid; inline margin-top still wins. */
+  p.meta { margin: 0 0 12px; }
   .worker-card.clickable { cursor: pointer; }
   .worker-card.worker-off { opacity: .65; }
   /* Workers Graph view (workflow-graph-view.js): edges under absolutely positioned node cards inside ONE scroll box, so the page itself never scrolls sideways. */
