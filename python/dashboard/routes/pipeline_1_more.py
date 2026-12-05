@@ -1040,7 +1040,7 @@ def api_git_merge_branch(branch):
         _execute_git_merge(context)
         mergeS = round(time.monotonic() - _t_merge, 1)
     except MergeLockBusy:
-        abort(409, description="the pipeline is mid-apply right now -- try again in a few seconds")
+        return jsonify({"succeeded": False, "reason": "the pipeline is mid-apply, try again in a few seconds"}), 409
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("merging the branch", e, changed=True)
     except RuntimeError as e:
