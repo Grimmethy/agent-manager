@@ -163,6 +163,50 @@ test('hasZeroHitHarnessSearch and hasUnreliableGrounding are re-exported as stan
   assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: [{ anchorConfidence: 'strong' }] } }), false);
 });
 
+test('hasUnreliableGrounding: no promptContext or no fetchedFiles is not unreliable', () => {
+  assert.equal(hasUnreliableGrounding({}), false);
+  assert.equal(hasUnreliableGrounding({ promptContext: {} }), false);
+  assert.equal(hasUnreliableGrounding({ promptContext: null }), false);
+});
+
+test('hasUnreliableGrounding: non-array fetchedFiles is not unreliable', () => {
+  assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: { anchorConfidence: 'none' } } }), false);
+  assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: 'none' } }), false);
+});
+
+test('hasUnreliableGrounding: a context-only file with anchorConfidence none is not unreliable', () => {
+  assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: [{ path: 'src/a.js', context: true, anchorConfidence: 'none' }] } }), false);
+});
+
+test('hasUnreliableGrounding: a non-context file with anchorConfidence none is unreliable', () => {
+  assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: [{ path: 'src/a.js', context: false, anchorConfidence: 'none' }] } }), true);
+});
+
+test('hasUnreliableGrounding: a context-only none file alongside a strong-anchored target is not unreliable', () => {
+  const task = { promptContext: { fetchedFiles: [
+    { path: 'src/target.js', anchorConfidence: 'strong' },
+    { path: 'src/context.js', context: true, anchorConfidence: 'none' },
+  ] } };
+  assert.equal(hasUnreliableGrounding(task), false);
+});
+
+test('hasUnreliableGrounding: any non-context none file flags the task even among strong files', () => {
+  const task = { promptContext: { fetchedFiles: [
+    { path: 'src/ok.js', anchorConfidence: 'strong' },
+    { path: 'src/bad.js', anchorConfidence: 'none' },
+  ] } };
+  assert.equal(hasUnreliableGrounding(task), true);
+});
+
+test('hasUnreliableGrounding: falsy entries in fetchedFiles do not throw', () => {
+  assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: [null, undefined, 0, ''] } }), false);
+  assert.equal(hasUnreliableGrounding({ promptContext: { fetchedFiles: [null, { path: 'src/x.js', anchorConfidence: 'none' }] } }), true);
+});
+
+// Open question for a human (not asserted): anchorConfidence values other than 'none'
+// (e.g. a partial/weak match) are currently NOT treated as unreliable by this classifier.
+// Whether that is the intended boundary is not stated in the code comments.
+
 test('signatureForTask matches the exact `${source}::${category}` format, unchanged from before this registry existed', () => {
   assert.equal(signatureForTask({ source: 'observability_fix', blockedReason: 'fabricated claim' }), 'observability_fix::fabricated-ungrounded-claim');
   assert.equal(signatureForTask({ source: 'pipeline_forensics_fix', promptContext: { fetchedFiles: [{ anchorConfidence: 'none' }] } }), 'pipeline_forensics_fix::unreliable-grounding');
