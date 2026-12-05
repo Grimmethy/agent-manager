@@ -56,6 +56,7 @@ async function runVoteAndDecide(ctx) {
     const _sourceName = resolveSourceName(task);
     const _inconclusiveDecision = decideInconclusiveOutcome(_sourceName, voteResult);
     if (_inconclusiveDecision.passThrough) {
+      task.reviewCaveat = 'inconclusive-votes';
       task.reviewedAt = new Date().toISOString();
       task.reviewProvider = 'local';
       task.localVotes = voteResult.votes;

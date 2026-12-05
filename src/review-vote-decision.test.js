@@ -77,6 +77,14 @@ test('runVoteAndDecide waits for the local model first, then builds the prompt f
   assert.equal(opts.stage, 'review-vote');
 });
 
+test('3/3 inconclusive votes on an adhoc source pass through and mark the task reviewCaveat inconclusive-votes', async () => {
+  const vote = { confident: false, verdict: null, votes: Fx.votes(['APPROVE', 'REJECT', 'APPROVE'], ['a', 'b', 'c']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const ctx = Fx.ctx(vote, { task: Fx.task({ source: 'adhoc' }), decideInconclusiveOutcome: () => ({ passThrough: true }) });
+  const result = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(result.verdict, 'approved');
+  assert.equal(ctx.task.reviewCaveat, 'inconclusive-votes');
+});
+
 test('a confident APPROVE approves: verdict text with the first approving response, votes and errors stamped, outcome and history recorded', async () => {
   const vote = { confident: true, verdict: 'APPROVE', votes: Fx.votes(['REJECT', 'APPROVE', 'APPROVE'], ['REJECT: x', 'first approval', 'second']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
   const ctx = Fx.ctx(vote);
