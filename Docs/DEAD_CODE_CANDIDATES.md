@@ -777,3 +777,17 @@ Remove the `PLAN_TARGET_SCHEMA` export from `src/plan-schema.js` (the object lit
 
 Benefits:
 Eliminates misleading documentation that implies the schema is enforced when it is not, reducing surface area and preventing future readers from assuming validation is schema-driven. It also simplifies the module so its actual purpose — runtime validation — is immediately obvious from its exports.
+
+### AC-51 · Remove unused CROSS_REPO_PREFIX constant from decompose-structure-check.js
+Strength: Strong
+Files: src/decompose-structure-check.js
+Symbol: CROSS_REPO_PREFIX
+
+Problem:
+`CROSS_REPO_PREFIX` (line 34) is defined as a placeholder string for a cross-repo validation feature that was never wired up. A grep across the entire codebase returns zero references to this symbol, and it is absent from the module's `module.exports` list at line 332. It sits alongside `WRONG_LANGUAGE_PREFIX` (also unreferenced) as an orphan from an abandoned validation block described in the docstring at lines 27-33.
+
+Solution:
+Remove line 34 (`const CROSS_REPO_PREFIX = 'A piece may not cite files from another repo as its own targets.';`) and the associated docblock at lines 27-33 that describes the unimplemented cross-repo validation. No call sites need updating because the symbol is never referenced anywhere in the codebase.
+
+Benefits:
+Eliminates a misleading constant that suggests an incomplete feature exists, reducing surface area and preventing future readers from wondering why the prefix is defined but never consumed. Also clears the way to remove `WRONG_LANGUAGE_PREFIX` if it is similarly unreferenced.
