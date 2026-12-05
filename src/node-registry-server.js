@@ -36,7 +36,8 @@ const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases }
 const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
 const { findRecordFile, releaseStaleLeasedTo, reclaimExpired } = require('./lend-task.js');
-const { withoutLiveDispatchClaims } = require('./dispatch-hold.js');
+const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
+const { dispatchRelease } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -124,6 +125,8 @@ function createServer({
   recordEvent,
   returnLease: release = returnLease,
   leaseFor: lookupLease = leaseFor,
+  hasLiveDispatchClaim: hasLiveClaim = hasLiveDispatchClaim,
+  dispatchRelease: releaseEntry = dispatchRelease,
   pipelineDirs = [],
   settleAskNode: settleAskNodeOpt,
   notify: sendNotice = notify,
@@ -217,12 +220,15 @@ function createServer({
     }
   };
 
+  // AGENT_MANAGER_NODE_DISPATCH (comma separated node ids, read from the registry's env on every call): a node listed there is served from the dispatch queue (src/node-claim.js dispatchQueue mode), the others as before.
+  const dispatchNodes = () => String(env.AGENT_MANAGER_NODE_DISPATCH || '').split(',').map((id) => id.trim()).filter(Boolean);
+
   const handleClaim = async (res, payload, registered) => {
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
     if (registered && registered.paused) return idle();
     await runSettlePass('claim');
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string') : [];
-    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held });
+    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
     if (!result || !result.task) return idle();
     if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);
     return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo });
@@ -240,6 +246,12 @@ function createServer({
   const handleRelease = async (res, payload) => {
     if (typeof payload.taskId !== 'string' || !payload.taskId) return send(res, 400, { ok: false, error: 'taskId required' });
     const lease = lookupLease(payload.taskId, env);
+    // A task claimed from the dispatch queue has no lease row: the node's hand-back gives the queue entry back (and clears wok's leasedTo stamp) while its claim is live.
+    if (!lease && hasLiveClaim(payload.taskId, payload.id, { env, now: now() })) {
+      releaseEntry(payload.taskId, payload.id, { env, now: now() });
+      clearLeasedTo(payload.taskId, payload.id, pipelineDirs);
+      return send(res, 200, { ok: true });
+    }
     if (!lease || lease.nodeId !== payload.id) return send(res, 409, { ok: false, error: 'lease is not held by this node' });
     const returned = release(payload.taskId, { env });
     if (!returned) return send(res, 409, { ok: false, error: 'no lent lease for this task' });

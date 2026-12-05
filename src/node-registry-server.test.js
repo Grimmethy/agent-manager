@@ -14,7 +14,7 @@ const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
 
 async function start(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-intake-'));
-  const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch') };
+  const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch'), ...(opts.env || {}) };
   const { token } = registerNode({ id: 'grimm', address: opts.address === undefined ? '127.0.0.1' : opts.address, cores: 4 }, env);
   const sweeps = [];
   const server = createServer({ env, now: () => T0, sweep: opts.sweep || (async () => { sweeps.push(1); }), ...(opts.server || {}) });
@@ -202,4 +202,103 @@ test('normalizeIp strips the IPv4-mapped prefix and bearer reads exactly one tok
   assert.equal(normalizeIp(undefined), '');
   assert.equal(bearer('Bearer abc123'), 'abc123');
   for (const bad of ['', 'bearer abc', 'Bearer', 'Bearer a b', 'Basic abc', undefined]) assert.equal(bearer(bad), '', String(bad));
+});
+
+// --- FF-9: /claim serves dispatch claims to the nodes the registry is told to serve from the queue; /release gives a dispatch claim back ---
+
+const claimSeen = async (envExtra, node = 'grimm') => {
+  const seen = [];
+  const s = await start({ env: envExtra, server: { claimNext: (args) => { seen.push(args); return null; } } });
+  try { await s.post({ id: node }, s.auth, '/claim'); } finally { await s.close(); }
+  return seen[0];
+};
+
+test('a listed node\'s claim is called with dispatchQueue true; an unlisted node, an unset list and an empty list change nothing', async () => {
+  assert.equal((await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'grimm' })).dispatchQueue, true);
+  assert.equal((await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'other-node' })).dispatchQueue, undefined);
+  assert.equal('dispatchQueue' in (await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'other-node' })), false);
+  assert.equal('dispatchQueue' in (await claimSeen({})), false);
+  assert.equal('dispatchQueue' in (await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: ' , ' })), false);
+});
+
+test('the list is comma separated, trimmed, and matches the whole node id only', async () => {
+  assert.equal((await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: ' other-node , grimm ' })).dispatchQueue, true);
+  assert.equal('dispatchQueue' in (await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'grimm-2,xgrimm' })), false);
+});
+
+test('a dispatch claim answered with a null lease is passed to the node as it is', async () => {
+  const s = await start({ env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' }, server: { claimNext: () => ({ task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' } }) } });
+  try {
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' } });
+  } finally { await s.close(); }
+});
+
+function releaseWorld({ live, leaseRow = null }) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'reg-release-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  const rec = path.join(pipe, 'queue', 'pending', 'T1.json');
+  fs.writeFileSync(rec, JSON.stringify({ id: 'T1', title: 'T1', leasedTo: 'grimm' }));
+  const calls = { live: [], release: [] };
+  const server = {
+    pipelineDirs: [pipe],
+    leaseFor: () => leaseRow,
+    hasLiveDispatchClaim: (taskId, node, opts) => { calls.live.push([taskId, node, opts.now]); return typeof live === 'function' ? live(taskId, node) : live; },
+    dispatchRelease: (taskId, node) => { calls.release.push([taskId, node]); return 1; },
+  };
+  return { server, calls, rec };
+}
+
+test('/release of a dispatch claim (no lease row) answers 200, gives the entry back and clears the leasedTo stamp', async () => {
+  const w = releaseWorld({ live: true });
+  const s = await start({ server: w.server });
+  try {
+    const r = await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { ok: true });
+    assert.deepEqual(w.calls.release, [['T1', 'grimm']]);
+    assert.deepEqual(w.calls.live, [['T1', 'grimm', T0]]);
+    assert.equal('leasedTo' in JSON.parse(fs.readFileSync(w.rec, 'utf8')), false);
+  } finally { await s.close(); }
+});
+
+test('/release with neither a lease nor a live claim stays 409 and gives nothing back', async () => {
+  const w = releaseWorld({ live: false });
+  const s = await start({ server: w.server });
+  try {
+    assert.equal((await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release')).status, 409);
+    assert.deepEqual(w.calls.release, []);
+    assert.equal(JSON.parse(fs.readFileSync(w.rec, 'utf8')).leasedTo, 'grimm');
+  } finally { await s.close(); }
+});
+
+test('/release by a node that does not hold the claim stays 409', async () => {
+  const w = releaseWorld({ live: (taskId, node) => node === 'other' });
+  const s = await start({ server: w.server });
+  try {
+    assert.equal((await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release')).status, 409);
+    assert.deepEqual(w.calls.release, []);
+  } finally { await s.close(); }
+});
+
+test('/release of a task whose lease row names another node stays 409 even when this node has a live claim', async () => {
+  const w = releaseWorld({ live: true, leaseRow: { nodeId: 'someone-else' } });
+  const s = await start({ server: w.server });
+  try {
+    assert.equal((await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release')).status, 409);
+    assert.deepEqual(w.calls.release, []);
+  } finally { await s.close(); }
+});
+
+test('/release answers for the node that sent it: the live-claim check and the entry release name that node, not a fixed one', async () => {
+  const w = releaseWorld({ live: (taskId, node) => node === 'node-b' });
+  const s = await start({ server: w.server });
+  try {
+    const { token } = registerNode({ id: 'node-b', address: '127.0.0.1', cores: 2 }, s.env);
+    const r = await s.post({ id: 'node-b', taskId: 'T1' }, { Authorization: `Bearer ${token}` }, '/release');
+    assert.equal(r.status, 200);
+    assert.deepEqual(w.calls.release, [['T1', 'node-b']]);
+    assert.deepEqual(w.calls.live.map((c) => c[1]), ['node-b']);
+  } finally { await s.close(); }
 });
