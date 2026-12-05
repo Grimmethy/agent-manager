@@ -347,6 +347,9 @@ async function recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resol
   }
 }
 
+// Sources whose implement pass writes a full report over an evidence blob with a tiny plan.
+const WHOLE_DOC_REPORT_SOURCES = new Set(['pipeline_forensics', 'pipeline_debrief']);
+
 function computeImplementBudget(task, implPrompt) {
   // A fixedLiterals task must reproduce that content verbatim, character for
   // character, inside a JSON string value -- JSON-string-escaping alone (every
@@ -411,7 +414,7 @@ function computeImplementBudget(task, implPrompt) {
   // truncated" back to back, one of them AFTER its plan pass succeeded -- the implement
   // pass alone still exhausted the un-widened 2800 floor. Belongs in this class for the
   // exact reason pipeline_forensics does.
-  const isWholeDocReport = task.source === 'pipeline_forensics' || task.source === 'pipeline_debrief';
+  const isWholeDocReport = WHOLE_DOC_REPORT_SOURCES.has(task.source);
   // change_review (2026-09-19, ghost-in-the-machine retroactive audit of the blocked/
   // bucket): the SAME "how much output" signal is the evidence blob, not the plan" shape
   // pipeline_forensics/pipeline_debrief already document above -- its implement pass must
