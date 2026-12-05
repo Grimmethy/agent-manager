@@ -201,10 +201,16 @@ function stampFlagOnOriginal(pipelineDir, originalTaskId, flag) {
  */
 function applyStalenessAuditVerdict({ implementResponse, pipelineDir, task }) {
   const text = (implementResponse || '').trim();
-  if (!text) return { skipped: true, reason: '(no verdict text returned)' };
+  if (!text) {
+    const originalTaskId = task && task.promptContext && task.promptContext.originalTaskId;
+    _recordSkipEvent(pipelineDir, originalTaskId, task && task.id, 'no-verdict-text');
+    return { skipped: true, reason: '(no verdict text returned)' };
+  }
 
   const recommendation = parseStalenessRecommendation(text);
   if (recommendation !== 'archive') {
+    const originalTaskId = task && task.promptContext && task.promptContext.originalTaskId;
+    _recordSkipEvent(pipelineDir, originalTaskId, task && task.id, 'recommendation-investigate');
     return { skipped: true, reason: text.slice(0, 500) };
   }
 
@@ -224,6 +230,7 @@ function applyStalenessAuditVerdict({ implementResponse, pipelineDir, task }) {
   try {
     stampedId = stampFlagOnOriginal(pipelineDir, originalTaskId, flag);
   } catch (e) {
+    _recordSkipEvent(pipelineDir, originalTaskId, task && task.id, 'stamp-failed', e.message);
     return { skipped: true, reason: `recommended archive; stamping the flag on "${originalTaskId}" failed: ${e.message}` };
   }
   return {
@@ -232,6 +239,26 @@ function applyStalenessAuditVerdict({ implementResponse, pipelineDir, task }) {
       ? `flagged original task "${stampedId}" for human-gated retirement (${flag.confidence}): ${text.slice(0, 240)}`
       : `recommended archive, but original task "${originalTaskId}" was no longer in blocked/needs-clarification`,
   };
+}
+
+// Helper: read the original task (if we have an id) and append a history event
+// recording that this skip branch was taken. Non-fatal: if the original task can't
+// be read, we silently continue -- the skip reason is already in the return value.
+function _recordSkipEvent(pipelineDir, originalTaskId, auditTaskId, reasonCode, detail) {
+  if (!originalTaskId) return;
+  const queueDir = path.join(pipelineDir, 'queue');
+  for (const dirName of ['blocked', 'needs-clarification']) {
+    const p = path.join(queueDir, dirName, `${originalTaskId}.json`);
+    let data;
+    try { data = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; }
+    const stage = reasonCode === 'stamp-failed' ? 'advisory' : 'archived';
+    const msg = detail
+      ? `staleness_audit ${auditTaskId} skipped: ${reasonCode} -- ${detail}`
+      : `staleness_audit ${auditTaskId} skipped: ${reasonCode}`;
+    appendHistoryEvent(data, stage, msg);
+    fs.writeFileSync(p, JSON.stringify(data, null, 2));
+    return;
+  }
 }
 
 module.exports = {
