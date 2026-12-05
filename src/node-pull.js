@@ -49,6 +49,7 @@ function resolveDeps(deps = {}) {
     listDirs: deps.listDirs || defaultListDirs,
     classes: deps.classes,
     isPaused: deps.isPaused || (() => false),
+    heldIds: deps.heldIds || (() => []),
     isWorkerFree: deps.isWorkerFree || (() => true),
     codeSha: deps.codeSha || null,
     masterSha: deps.masterSha || null,
@@ -149,7 +150,11 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
 
     // An absent classes key means "no class filter" on the claim side; an empty array would filter out every task, so it is never sent.
     const classes = Array.isArray(d.classes) ? d.classes : [];
-    const requestBody = classes.length > 0 ? { id, classes } : { id };
+    // The task ids this node already has (held or handled before): the registry never offers them again. An empty or unreadable list is not sent.
+    let held = [];
+    try { held = d.heldIds(); } catch (e) { held = []; }
+    held = Array.isArray(held) ? held.filter((x) => typeof x === 'string' && x) : [];
+    const requestBody = { id, ...(classes.length > 0 ? { classes } : {}), ...(held.length > 0 ? { held } : {}) };
     const res = await d.fetch(claimUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },

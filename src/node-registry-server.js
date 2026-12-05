@@ -40,7 +40,10 @@ const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-
 const { dispatchRelease } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
-const MAX_BODY_BYTES = 8 * 1024;
+// A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
+const MAX_BODY_BYTES = 128 * 1024;
+const MAX_HELD_IDS = 1000;
+const MAX_HELD_ID_LENGTH = 300;
 const RETRY_AFTER_SEC = 60;
 const EVENTS = ['drafted', 'reviewed', 'applied', 'merged', 'blocked', 'failed'];
 
@@ -227,7 +230,7 @@ function createServer({
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
     if (registered && registered.paused) return idle();
     await runSettlePass('claim');
-    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string') : [];
+    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
     const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
     if (!result || !result.task) return idle();
     if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);

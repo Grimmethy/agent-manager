@@ -431,3 +431,36 @@ test('isDeadDuplicate: exact names in a sibling are dead; drafting, prefixes, ot
   put(pipelineDir, 'done', 'y', {});
   assert.equal(isDeadDuplicate(pipelineDir, 'adhoc', 'y.json'), false, 'done is not a dead-duplicate directory');
 });
+
+// --- FF: the claim request carries the node's held task ids ---
+
+test('heldTaskIds lists the ids of adhoc, pending, drafting and the terminal folders, each once, in that order, and ignores non-json files and missing folders', () => {
+  const { heldTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-ids-'));
+  const q = path.join(dir, 'queue');
+  const put = (sub, name) => { fs.mkdirSync(path.join(q, sub), { recursive: true }); fs.writeFileSync(path.join(q, sub, name), '{}'); };
+  put('adhoc', 'a1.json'); put('pending', 'p1.json'); put('adhoc', 'dup.json'); put('blocked', 'dup.json'); put(path.join('drafting', 'worker-cloud4'), 'd1.json');
+  put('node-sent', 's1.json'); put('node-outbox', 'o1.json'); put('node-refused', 'r1.json'); put('needs-clarification', 'n1.json'); put('blocked', 'notes.txt');
+  const ids = heldTaskIds(dir);
+  assert.deepEqual([...ids].sort(), ['a1', 'd1', 'dup', 'n1', 'o1', 'p1', 'r1', 's1']);
+  assert.equal(ids.filter((x) => x === 'dup').length, 1);
+  assert.ok(ids.indexOf('a1') < ids.indexOf('s1') && ids.indexOf('d1') < ids.indexOf('s1'), 'queue folders come before the terminal ones');
+  assert.deepEqual(heldTaskIds(path.join(dir, 'nowhere')), []);
+});
+
+test('heldTaskIds stops at the limit', () => {
+  const { heldTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-limit-'));
+  fs.mkdirSync(path.join(dir, 'queue', 'adhoc'), { recursive: true });
+  for (let i = 0; i < 12; i += 1) fs.writeFileSync(path.join(dir, 'queue', 'adhoc', `t${i}.json`), '{}');
+  assert.equal(heldTaskIds(dir, 5).length, 5);
+  assert.equal(heldTaskIds(dir).length, 12);
+});
+
+test('buildDaemonDeps wires heldIds to the node pipeline dir', () => {
+  const { buildDaemonDeps } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-deps-'));
+  fs.mkdirSync(path.join(dir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'pending', 'x1.json'), '{}');
+  assert.deepEqual(buildDaemonDeps({ AGENT_MANAGER_PIPELINE_DIR: dir }).heldIds(), ['x1']);
+});

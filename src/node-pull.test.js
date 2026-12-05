@@ -487,3 +487,17 @@ test('a failing /release never throws and the pull still reports the missing rem
   });
   assert.match(out.error, /no repo\.remoteUrl \(task no-remote-2\)/);
 });
+
+// --- the claim request carries the node's held task ids (never an empty list) ---
+
+test('deps.heldIds adds a held key with the ids to the request body, next to id and classes', async (t) => {
+  assert.deepEqual(await bodyFor(t, { heldIds: () => ['a', 'b'] }), { id: NODE_ID, held: ['a', 'b'] });
+  assert.deepEqual(await bodyFor(t, { classes: ['adhoc'], heldIds: () => ['a'] }), { id: NODE_ID, classes: ['adhoc'], held: ['a'] });
+});
+
+test('an empty, failing or malformed heldIds sends no held key and the claim still goes out', async (t) => {
+  assert.deepEqual(await bodyFor(t, { heldIds: () => [] }), { id: NODE_ID });
+  assert.deepEqual(await bodyFor(t, { heldIds: () => { throw new Error('boom'); } }), { id: NODE_ID });
+  assert.deepEqual(await bodyFor(t, { heldIds: () => 'not a list' }), { id: NODE_ID });
+  assert.deepEqual(await bodyFor(t, { heldIds: () => [1, null, '', 'ok'] }), { id: NODE_ID, held: ['ok'] });
+});
