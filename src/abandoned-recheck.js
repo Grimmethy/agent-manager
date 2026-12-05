@@ -18,13 +18,28 @@ const { shouldRestore, restoreRecord, restoreEnabled } = require('./shared-branc
 const TTL_MS = 6 * 3600 * 1000;
 const LIMIT = 25;
 const statePath = (pipelineDir) => path.join(pipelineDir, 'queue', 'abandoned-recheck-state.json');
-const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
+// Returns null only for a genuinely missing file. Any other failure (I/O or permission error, truncated or corrupt JSON)
+// is logged with its path and error class before returning null, so it is never silent.
+const readJson = (p) => {
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); }
+  catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    const kind = err instanceof SyntaxError ? 'parse-error' : ((err && err.code) || (err && err.name) || 'read-error');
+    console.warn(`abandoned-recheck: could not read ${p} (${kind}): ${err && err.message}`);
+    return null;
+  }
+};
 
 function loadState(pipelineDir) {
-  const s = readJson(statePath(pipelineDir)) || {};
-  return { scannedAtMs: Number(s.scannedAtMs) || 0, abandoned: Array.isArray(s.abandoned) ? s.abandoned : [], checked: s.checked && typeof s.checked === 'object' ? s.checked : {} };
+  const file = statePath(pipelineDir);
+  const s = readJson(file);
+  // The file exists but could not be read or parsed: keep it on disk rather than overwrite it with defaults, so a transient failure cannot erase the throttle state.
+  const keepFile = !s && fs.existsSync(file);
+  const base = s || {};
+  return { scannedAtMs: Number(base.scannedAtMs) || 0, abandoned: Array.isArray(base.abandoned) ? base.abandoned : [], checked: base.checked && typeof base.checked === 'object' ? base.checked : {}, keepFile };
 }
 function saveState(pipelineDir, st) {
+  if (st.keepFile) return; // unreadable state file: left in place for a human to inspect
   try { fs.writeFileSync(statePath(pipelineDir), JSON.stringify({ updatedAt: new Date().toISOString(), scannedAtMs: st.scannedAtMs, abandoned: [...new Set(st.abandoned)].sort(), checked: st.checked }, null, 2)); } catch { /* best-effort */ }
 }
 
@@ -95,4 +110,4 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   return out;
 }
 
-module.exports = { recheckAbandoned, scanForAbandoned, loadState, TTL_MS };
+module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, TTL_MS };
