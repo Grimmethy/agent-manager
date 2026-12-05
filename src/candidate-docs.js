@@ -194,9 +194,14 @@ function renderCandidateSection(c, id, { snippet = null, dependsOnId = null } = 
   // refers to an EARLIER candidate in THIS SAME call.
   if (dependsOnId) lines.push(`Depends-On: ${dependsOnId}`);
   // Fenced, not backtick-inline -- the real snippet is often multi-line and may itself
-  // contain backticks (template literals are common in this codebase), so a fence is
-  // the only delimiter that can't collide with the content it's wrapping.
-  if (snippet) lines.push('Snippet:', '```', snippet, '```');
+  // contain backticks (template literals are common in this codebase). The fence is one
+  // backtick longer than the longest backtick run in the snippet (minimum 3), so the snippet
+  // can never close its own fence early (CommonMark: a closing fence must be at least as long as the opener).
+  if (snippet) {
+    const longestRun = Math.max(0, ...(String(snippet).match(/`+/g) || []).map((r) => r.length));
+    const fence = '`'.repeat(Math.max(3, longestRun + 1));
+    lines.push('Snippet:', fence, snippet, fence);
+  }
   lines.push('', c.body);
   return lines.join('\n') + '\n';
 }

@@ -16,7 +16,24 @@ const fs = require('fs');
 const candidateDocs = require('./candidate-docs.js');
 const applyGroupA = require('./apply-group-a.js');
 
-const { isEffectivelyEmptyResponse, parseArchDiscoveryCandidates, nextAvailableCandidateId, applyArchDiscoveryCandidates } = candidateDocs;
+const { isEffectivelyEmptyResponse, parseArchDiscoveryCandidates, nextAvailableCandidateId, applyArchDiscoveryCandidates, renderCandidateSection } = candidateDocs;
+
+test('renderCandidateSection sizes the Snippet fence longer than any backtick run inside the snippet', () => {
+  const cand = { title: 'T', strength: 'Strong', body: 'B' };
+  const snippet = 'const s = ```x```;\nfoo();';
+  const lines = renderCandidateSection(cand, 'AC-1', { snippet }).split('\n');
+  const idx = lines.indexOf('Snippet:');
+  assert.notEqual(idx, -1);
+  const fence = lines[idx + 1];
+  assert.equal(fence, '````');
+  assert.equal(lines.slice(idx + 2, idx + 4).join('\n'), snippet);
+  assert.equal(lines[idx + 4], fence);
+});
+
+test('renderCandidateSection without a snippet emits no Snippet block and keeps the three-line body shape', () => {
+  const out = renderCandidateSection({ title: 'T', strength: 'Strong', body: 'B' }, 'AC-1');
+  assert.equal(out, '### AC-1 · T\nStrength: Strong\n\nB\n');
+});
 
 test('apply-group-a.js re-exports the exact same function objects as candidate-docs.js', () => {
   assert.equal(applyGroupA.isEffectivelyEmptyResponse, candidateDocs.isEffectivelyEmptyResponse);
