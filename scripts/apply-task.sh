@@ -210,24 +210,61 @@ mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"
 # human triaging the dashboard, and task-log-reconcile.js's terminal-disposition sweep
 # alike. Called right before every mv into $BLOCKED_DIR below; a task that already has a
 # real blockedReason (the normal case) is left untouched.
+#
+# 2026-11-13: extended to also capture the node process's stderr (last 40 lines, trimmed
+# to 1500 chars) and classify the failure as transient (git timeout) vs non-transient
+# (TypeError/ReferenceError/Cannot find module/Error: at the top level). Non-transient
+# failures get the captured stderr as blockedReason (with the exception line first) and an
+# apply-failed history entry; transient failures keep the old generic text. A record whose
+# apply failed for a non-transient reason is NOT requeued to queue/pending -- it goes to
+# queue/blocked with the real reason so a human can triage it instead of the task being
+# silently swallowed and re-applied in an infinite loop.
 ensure_blocked_reason() {
-  local task_path="$1" fallback_note="$2"
+  local task_path="$1" fallback_note="$2" stderr_capture="$3"
   node -e '
     const fs = require("fs");
-    const [p, fallback] = process.argv.slice(1);
+    const [p, fallback, stderr] = process.argv.slice(1);
     try {
       const task = JSON.parse(fs.readFileSync(p, "utf8"));
       if (task.blockedReason) process.exit(0); // already has a real reason -- nothing to backstop
-      const reason = (fallback && fallback.trim())
-        ? `apply-task.sh backstop: no blockedReason was ever recorded for this failure (likely a SIGKILL mid-apply, since even a caught exception writes one) -- last known output: ${fallback.trim().slice(0, 500)}`
-        : "apply-task.sh backstop: no blockedReason was ever recorded for this failure (likely a SIGKILL mid-apply) and no output was captured either -- check apply-task.log around this task'\''s timestamp for the real cause.";
+      let reason;
+      const hasStderr = stderr && stderr.trim().length > 0;
+      if (hasStderr) {
+        // Capture last 40 lines of stderr, trimmed to 1500 chars
+        const lines = stderr.trim().split("\n").slice(-40).join("\n");
+        const trimmed = lines.length > 1500 ? lines.slice(0, 1500) + "..." : lines;
+        // Check if this is a transient git timeout (keep old behaviour for these)
+        const isTransient = /fatal: unable to access.*timed out|fatal: index pack exited with fatal signal|git timeout|Could not read from remote repository.*Connection timed out|ssh: connect to host.*Operation timed out/i.test(stderr);
+        if (isTransient) {
+          reason = `apply-task.sh backstop: transient git timeout -- ${trimmed}`;
+        } else {
+          // Non-transient: extract the first exception/error line and put it first
+          const errorLines = stderr.trim().split("\n");
+          let exceptionLine = "";
+          for (const line of errorLines) {
+            if (/^TypeError:|^ReferenceError:|^Error:|^Cannot find module|^SyntaxError:/.test(line)) {
+              exceptionLine = line;
+              break;
+            }
+          }
+          if (exceptionLine) {
+            reason = `apply-task.sh captured stderr (non-transient failure):\n${exceptionLine}\n\n${trimmed}`;
+          } else {
+            reason = `apply-task.sh backstop: no blockedReason was ever recorded for this failure (likely a SIGKILL mid-apply) -- stderr:\n${trimmed}`;
+          }
+        }
+      } else {
+        reason = "apply-task.sh backstop: no blockedReason was ever recorded for this failure (likely a SIGKILL mid-apply) and no output was captured either -- check apply-task.log around this task'\''s timestamp for the real cause.";
+      }
       task.blockedReason = reason;
       task.blockedStage = task.blockedStage || "apply";
       task.history = Array.isArray(task.history) ? task.history : [];
       task.history.push({ stage: "blocked", at: new Date().toISOString(), detail: reason });
+      // Mark as apply-failed for traceability
+      task.history.push({ stage: "apply-failed", at: new Date().toISOString(), detail: reason });
       fs.writeFileSync(p, JSON.stringify(task, null, 2));
     } catch (e) { /* best-effort -- never block the real mv on this backstop */ }
-  ' "$task_path" "$fallback_note" 2>/dev/null || true
+  ' "$task_path" "$fallback_note" "$stderr_capture" 2>/dev/null || true
 }
 
 # Split approved tasks into directToMain triage tasks (candidate-doc appends -- batchable
@@ -247,7 +284,10 @@ fi
 
 if [[ ${#direct_files[@]} -gt 0 ]]; then
   printf '[apply-task] batching %s directToMain triage task(s) into one commit...\n' "${#direct_files[@]}"
-  batch_result="$(node "${REPO_DIR}/src/apply-task.js" --batch "${direct_files[@]}")"
+  # Capture stderr separately so we can record it in blockedReason on failure
+  batch_result="$(node "${REPO_DIR}/src/apply-task.js" --batch "${direct_files[@]}" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  batch_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  rm -f "${TEMP_DIR}/apply-stderr-${$}.tmp"
   # One TSV line per task: <path>\t<succeeded 1|0>\t<needsConfirmation 1|0>\t<coordinating 1|0>\t<note>
   # needsConfirmation / coordinating are checked BEFORE succeeded, exactly like the per-task
   # path below: a directToMain source (pipeline_forensics) whose apply returns
@@ -276,7 +316,7 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
         move_task_file_locked "$btid" "$bpath" "${DONE_DIR}/${btid}.json"
         printf '[apply-task] %s: applied (triage batch) -- %s\n' "$btid" "$bnote"
       else
-        ensure_blocked_reason "$bpath" "$bnote"
+        ensure_blocked_reason "$bpath" "$bnote" "$batch_stderr"
         move_task_file_locked "$btid" "$bpath" "${BLOCKED_DIR}/${btid}.json"
         printf '[apply-task] %s: FAILED (triage batch) -- %s\n' "$btid" "$bnote" >&2
       fi
@@ -288,7 +328,9 @@ for file in "${other_files[@]}"; do
   report_id_mismatch "$file" "$task_id"
   printf '[apply-task] applying %s...\n' "$task_id"
 
-  result="$(node "${REPO_DIR}/src/apply-task.js" "$file")"
+  result="$(node "${REPO_DIR}/src/apply-task.js" "$file" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  apply_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  rm -f "${TEMP_DIR}/apply-stderr-${$}.tmp"
   succeeded="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.succeeded?"true":"false")}catch(e){console.log("false")}')"
   # Checked BEFORE succeeded -- a delete-containing Group B batch reports succeeded:false
   # (nothing was touched, so it genuinely isn't a success) but this is a hold for a human,
@@ -310,7 +352,7 @@ for file in "${other_files[@]}"; do
     move_task_file_locked "$task_id" "$file" "${DONE_DIR}/${task_id}.json"
     printf '[apply-task] %s: applied -> %s\n' "$task_id" "$result"
   else
-    ensure_blocked_reason "$file" "$result"
+    ensure_blocked_reason "$file" "$apply_stderr"
     move_task_file_locked "$task_id" "$file" "${BLOCKED_DIR}/${task_id}.json"
     printf '[apply-task] %s: FAILED -> %s\n' "$task_id" "$result" >&2
   fi
