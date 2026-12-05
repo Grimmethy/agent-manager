@@ -7,6 +7,7 @@ const path = require('path');
 const os = require('os');
 
 const {
+  computeRx580State,
   onLimitStatusChange,
   enableRx580,
   disableRx580,
@@ -16,7 +17,8 @@ const {
   HYSTERESIS_MS,
 } = require('../src/rx580-automation.js');
 
-// Test helpers
+// ── Test helpers ──────────────────────────────────────────────────────
+
 function createSandbox() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rx580-test-'));
   const lanesPath = path.join(dir, 'lanes.json');
@@ -31,11 +33,149 @@ function makeRegistry(env, entries) {
   fs.writeFileSync(lanesPath, JSON.stringify(entries, null, 2));
 }
 
-function nowAt(offsetMs) {
-  return Date.now() + offsetMs;
+// Build a default previous-state object for the pure function.
+function defaultPrevState(overrides) {
+  return Object.assign(
+    {
+      lastStatus: null,
+      statusSince: null,
+      lastChangeWasByAutomation: false,
+      manualOverride: false,
+      actedForStatus: null,
+      rx580Enabled: false,
+    },
+    overrides || {},
+  );
 }
 
-describe('RX 580 automation', () => {
+// ── Pure function tests ───────────────────────────────────────────────
+
+describe('computeRx580State (pure)', () => {
+  const t0 = 1_000_000_000_000; // fixed epoch ms for determinism
+  const tHysteresis = t0 + HYSTERESIS_MS + 1; // just past hysteresis
+
+  it('returns action "enable" when cloud limited, rx580 off, no override', () => {
+    const prev = defaultPrevState({ lastStatus: 'limited', statusSince: t0 });
+    const { state: next, action } = computeRx580State(prev, 'limited', tHysteresis);
+    assert.equal(action, 'enable', 'should want to enable');
+    assert.equal(next.lastChangeWasByAutomation, true, 'should mark automation origin');
+    assert.equal(next.manualOverride, false, 'should clear manual override');
+  });
+
+  it('returns action "none" when cloud limited but rx580 already on', () => {
+    const prev = defaultPrevState({
+      lastStatus: 'limited',
+      statusSince: t0,
+      rx580Enabled: true,
+    });
+    const { action } = computeRx580State(prev, 'limited', tHysteresis);
+    assert.equal(action, 'none', 'should not re-enable');
+  });
+
+  it('returns action "none" when cloud limited but manualOverride is set', () => {
+    const prev = defaultPrevState({
+      lastStatus: 'limited',
+      statusSince: t0,
+      manualOverride: true,
+      rx580Enabled: false,
+    });
+    const { action } = computeRx580State(prev, 'limited', tHysteresis);
+    assert.equal(action, 'none', 'should not enable with manual override');
+  });
+
+  it('returns action "disable" when cloud cleared and automation turned it on', () => {
+    const prev = defaultPrevState({
+      lastStatus: 'clear',
+      statusSince: t0,
+      lastChangeWasByAutomation: true,
+      rx580Enabled: true,
+    });
+    const { state: next, action } = computeRx580State(prev, 'clear', tHysteresis);
+    assert.equal(action, 'disable', 'should want to disable');
+    assert.equal(next.lastChangeWasByAutomation, false, 'should clear automation flag');
+  });
+
+  it('returns action "none" when cloud cleared but automation did not turn it on', () => {
+    const prev = defaultPrevState({
+      lastStatus: 'clear',
+      statusSince: t0,
+      lastChangeWasByAutomation: false,
+      rx580Enabled: true,
+    });
+    const { action } = computeRx580State(prev, 'clear', tHysteresis);
+    assert.equal(action, 'none', 'should not disable non-automated change');
+  });
+
+  it('respects custom holdMs via options', () => {
+    const shortHold = 1000; // 1 second
+    const prev = defaultPrevState({ lastStatus: 'limited', statusSince: t0 });
+    const justBefore = computeRx580State(prev, 'limited', t0 + shortHold - 1, { holdMs: shortHold });
+    assert.equal(justBefore.action, 'none', 'should not act before holdMs');
+
+    const justAfter = computeRx580State(prev, 'limited', t0 + shortHold + 1, { holdMs: shortHold });
+    assert.equal(justAfter.action, 'enable', 'should act after holdMs');
+  });
+
+  it('defaults holdMs to HYSTERESIS_MS when options omitted', () => {
+    const prev = defaultPrevState({ lastStatus: 'limited', statusSince: t0 });
+    // Without options, should use HYSTERESIS_MS.
+    const tooSoon = computeRx580State(prev, 'limited', t0 + HYSTERESIS_MS - 1);
+    assert.equal(tooSoon.action, 'none', 'should not act before default hysteresis');
+
+    const past = computeRx580State(prev, 'limited', t0 + HYSTERESIS_MS + 1);
+    assert.equal(past.action, 'enable', 'should act after default hysteresis');
+  });
+
+  it('ignores invalid status', () => {
+    const prev = defaultPrevState();
+    const { action } = computeRx580State(prev, 'bogus', tHysteresis);
+    assert.equal(action, 'none', 'invalid status should yield no action');
+  });
+
+  it('resets hysteresis timer on status change', () => {
+    // First: status goes to 'limited' at t0, then we immediately see 'clear'.
+    const prev1 = defaultPrevState({ lastStatus: null, statusSince: t0 });
+    const afterLimited = computeRx580State(prev1, 'limited', t0);
+    assert.equal(afterLimited.action, 'none', 'first transition starts timer, no action');
+
+    // Now switch to 'clear' at t0 + 1s (well before hysteresis).
+    const prev2 = defaultPrevState({
+      lastStatus: 'limited',
+      statusSince: t0 + 100,
+      actedForStatus: null,
+    });
+    const afterClear = computeRx580State(prev2, 'clear', t0 + 100 + HYSTERESIS_MS + 1);
+    assert.equal(afterClear.action, 'none', 'timer was reset by status change');
+  });
+
+  it('does not act twice for same status (actedForStatus guard)', () => {
+    const prev = defaultPrevState({
+      lastStatus: 'limited',
+      statusSince: t0,
+      actedForStatus: 'limited',
+    });
+    const { action } = computeRx580State(prev, 'limited', tHysteresis);
+    assert.equal(action, 'none', 'already acted for this status');
+  });
+
+  it('does not mutate the input prevState', () => {
+    const prev = defaultPrevState({ lastStatus: 'limited', statusSince: t0 });
+    const prevCopy = Object.assign({}, prev);
+    computeRx580State(prev, 'limited', tHysteresis);
+    assert.deepEqual(prev, prevCopy, 'prevState should be unchanged');
+  });
+
+  it('returns unchanged state for status unchanged and under hysteresis', () => {
+    const prev = defaultPrevState({ lastStatus: 'clear', statusSince: t0 });
+    const { state: next } = computeRx580State(prev, 'clear', t0 + 100);
+    assert.equal(next.lastStatus, 'clear', 'status unchanged');
+    assert.equal(next.statusSince, t0, 'timer not reset');
+  });
+});
+
+// ── Integration tests via onLimitStatusChange ─────────────────────────
+
+describe('RX 580 automation (integration)', () => {
   let sandbox;
 
   before(() => {
@@ -118,28 +258,6 @@ describe('RX 580 automation', () => {
 
     assert.equal(acted, false, 'automation should not have acted');
     assert.equal(isRx580Enabled(sandbox.env), false, 'rx580 should stay off');
-  });
-
-  it('does not re-enable manually switched-off rx580 when limit starts', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // Owner manually disables rx580 (before any cloud event).
-    // Start with rx580 enabled, then disable it.
-    enableRx580(sandbox.env);
-    assert.equal(isRx580Enabled(sandbox.env), true);
-    disableRx580(sandbox.env);
-    assert.equal(isRx580Enabled(sandbox.env), false);
-
-    // Cloud becomes limited. Automation should NOT re-enable (owner's choice).
-    const acted = onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-
-    // Note: this test expects the automation to respect the manual override.
-    // However, the current implementation doesn't track manual overrides
-    // automatically. The caller must invoke setManualOverride(true) when
-    // they detect a manual change. For this test, we'll verify the behavior
-    // with the manual override flag.
-    // Actually, let's test the scenario where the caller DOES set the flag.
   });
 
   it('respects manual override flag when limit starts', () => {
