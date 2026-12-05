@@ -102,6 +102,13 @@ const gatedNextFns = new WeakSet();
  * @param {Function} next - the source's next() implementation
  * @returns {Function} the gated next()
  */
+// The one source a node still generates from (its pulled tasks are adhoc records promoted by nextAdhocTask).
+const NODE_GENERATING_SOURCES = new Set(['adhoc']);
+
+function nodeOnlyWhenLedgerOwner(next) {
+  return (...args) => (require('./node-generated-lease.js').nodeMayGenerateFulfillment() ? next(...args) : null);
+}
+
 function gateNext(gate, next) {
   if (gatedNextFns.has(next)) return next;
   const gated = (...args) => (gate() ? next(...args) : null);
@@ -130,10 +137,10 @@ function registerTaskSource(name, config) {
   // calling the source. Wrapped here so EVERY caller -- getNextTask, the always-run watchdog sweeps that call a
   // source directly -- sees the gate, not just the priority ladder.
   validateGate(name, config);
-  // A candidate-fulfillment source generates only on the ledger owner (src/node-generated-lease.js nodeMayGenerateFulfillment): on a node its task would be refused by wok and regenerated.
-  if (config && config.candidateFulfillment === true && typeof config.next === 'function') {
-    const fulfillNext = config.next;
-    config = { ...config, next: (...args) => (require('./node-generated-lease.js').nodeMayGenerateFulfillment() ? fulfillNext(...args) : null) };
+  // On a node (AGENT_MANAGER_NODE_ID set and not wok) only the 'adhoc' source generates: the tasks a node works come from wok through the pull and arrive as adhoc records. Every other source,
+  // core or plugin, generates on the ledger owner only (src/node-generated-lease.js nodeMayGenerateFulfillment); on a node its tasks cannot be delivered to wok and pile up in pending.
+  if (config && !NODE_GENERATING_SOURCES.has(name) && typeof config.next === 'function') {
+    config = { ...config, next: nodeOnlyWhenLedgerOwner(config.next) };
   }
   if (config && typeof config.gate === 'function' && typeof config.next === 'function') {
     config = { ...config, next: gateNext(config.gate, config.next) };

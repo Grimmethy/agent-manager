@@ -124,23 +124,17 @@ test('only the ledger owner may generate candidate-fulfillment tasks', () => {
   assert.equal(nodeMayGenerateFulfillment({ AGENT_MANAGER_NODE_ID: 'grimm' }), false);
 });
 
-test('a candidate-fulfillment source returns no task on a node and its task on the ledger owner; other sources are untouched', () => {
-  const saved = process.env.AGENT_MANAGER_NODE_ID;
-  const mk = (name, extra) => {
-    registerTaskSource(name, { priority: 60, next: () => ({ id: `${name}-1`, source: name, domain: 'default', title: 't' }), ...extra });
-    return require('./task-source-registry.js').getRegisteredSource(name);
-  };
-  const fulfil = mk(`fulfil_src_${process.pid}`, { candidateFulfillment: true });
-  const plain = mk(`plain_src_${process.pid}`, {});
-  try {
-    process.env.AGENT_MANAGER_NODE_ID = 'grimm';
-    assert.equal(fulfil.next(), null);
-    assert.equal(plain.next().id, `plain_src_${process.pid}-1`);
-    process.env.AGENT_MANAGER_NODE_ID = 'wok';
-    assert.equal(fulfil.next().id, `fulfil_src_${process.pid}-1`);
-    delete process.env.AGENT_MANAGER_NODE_ID;
-    assert.equal(fulfil.next().id, `fulfil_src_${process.pid}-1`);
-  } finally {
-    if (saved === undefined) delete process.env.AGENT_MANAGER_NODE_ID; else process.env.AGENT_MANAGER_NODE_ID = saved;
-  }
+test('on a node only the adhoc source generates: every other source, fulfillment or plain, returns no task; on wok or with no node id all of them do', () => {
+  const { spawnSync } = require('child_process');
+  const script = `
+    const { registerTaskSource, getRegisteredSource } = require('./task-source-registry.js');
+    const mk = (name, extra) => { registerTaskSource(name, { priority: 60, next: () => ({ id: name + '-1', source: name }), ...extra }); return getRegisteredSource(name); };
+    const out = {};
+    for (const [k, extra] of [['adhoc', {}], ['change_review', {}], ['fulfil', { candidateFulfillment: true }], ['coresrc', { scope: 'core', gate: () => true }]]) { const e = mk(k, extra); out[k] = e.next() ? 'task' : 'null'; }
+    process.stdout.write(JSON.stringify(out));
+  `;
+  const run = (node) => JSON.parse(spawnSync(process.execPath, ['-e', script], { cwd: __dirname, encoding: 'utf8', env: { ...process.env, AGENT_MANAGER_NODE_ID: node } }).stdout);
+  assert.deepEqual(run('grimm'), { adhoc: 'task', change_review: 'null', fulfil: 'null', coresrc: 'null' });
+  assert.deepEqual(run('wok'), { adhoc: 'task', change_review: 'task', fulfil: 'task', coresrc: 'task' });
+  assert.deepEqual(run(''), { adhoc: 'task', change_review: 'task', fulfil: 'task', coresrc: 'task' });
 });
