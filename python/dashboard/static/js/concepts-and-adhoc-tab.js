@@ -63,6 +63,29 @@ const CONCEPT_CARD_CONFIG = {
   'concept-adhoc-task-lifecycle-64935e': { lifecycleFlow: true },
 };
 
+// User-readable names for the CONCEPT_CARD_CONFIG flags, used in the missing-panel notice.
+const CONFIGURED_PANEL_NAMES = {
+  ghostTelemetry: 'Ghost telemetry',
+  lifecycleFlow: 'Adhoc task lifecycle flow',
+};
+
+// Pure: returns the CONCEPT_CARD_CONFIG keys that have no matching loaded concept ID.
+function findMissingConfiguredConcepts(configMap, concepts) {
+  const loadedIds = new Set((concepts || []).map((c) => c.id));
+  return Object.keys(configMap).filter((id) => !loadedIds.has(id));
+}
+
+// Visible banner naming each missing concept and the panel it would have shown.
+function renderMissingPanelsBanner(missingIds, configMap, deps = conceptsAdhocDefaultDeps()) {
+  if (!missingIds.length) return '';
+  const items = missingIds.map((id) => {
+    const flags = Object.keys(configMap[id] || {}).filter((k) => configMap[id][k]);
+    const label = flags.length ? flags.map((k) => CONFIGURED_PANEL_NAMES[k] || k).join(', ') : 'special';
+    return `<li><strong>${deps.escapeHtml(label)}</strong> panel unavailable: concept <code>${deps.escapeHtml(id)}</code> was not found</li>`;
+  }).join('');
+  return `<div class="missing-panels-notice" role="alert" style="border:1px solid var(--warn);border-radius:4px;padding:8px 12px;margin-bottom:12px;color:var(--warn)"><strong>Some concept panels are missing</strong><ul style="margin:4px 0 0 18px">${items}</ul></div>`;
+}
+
 function renderConceptCard(concept, deps = conceptsAdhocDefaultDeps()) {
   const cardConfig = CONCEPT_CARD_CONFIG[concept.id] || {};
   const isStable = deps.CONCEPT_STABLE_STATUSES.has(concept.status);
@@ -214,7 +237,9 @@ async function renderConceptsTab() {
   const list = concepts.length
     ? concepts.map(c => renderConceptCard(c, deps)).join('')
     : '<div class="empty">No concepts tracked yet -- add one above, or one will appear the first time a research fork runs on a new topic.</div>';
-  main.innerHTML = newConceptForm + list;
+  const missingPanels = findMissingConfiguredConcepts(CONCEPT_CARD_CONFIG, concepts);
+  if (missingPanels.length) console.warn('Concept panels missing from /api/concepts:', missingPanels);
+  main.innerHTML = renderMissingPanelsBanner(missingPanels, CONCEPT_CARD_CONFIG, deps) + newConceptForm + list;
 
   document.getElementById('concept-new-submit').onclick = async () => {
     const name = document.getElementById('concept-new-name').value.trim();
