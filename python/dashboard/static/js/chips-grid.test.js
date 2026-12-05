@@ -55,6 +55,13 @@ test('chip spacing helpers sit on the grid', () => {
   assert.equal(declaration(n, 'font-size'), '12px');
 });
 
+test('.chip-note wraps long evidence text instead of widening the page', () => {
+  const n = rule('.chip-note');
+  assert.equal(declaration(n, 'overflow-wrap'), 'anywhere');
+  assert.equal(declaration(n, 'min-width'), '0');
+  assert.equal(declaration(n, 'max-width'), '100%');
+});
+
 test('the three entry tags use the chip class, not inline boxes', () => {
   assert.match(entries, /class="chip chip-warn">🔁 seen/);
   assert.match(entries, /<span class="chip clickable" data-open-task=/);
