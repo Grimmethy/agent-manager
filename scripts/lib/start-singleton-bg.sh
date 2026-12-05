@@ -17,6 +17,16 @@
 start_singleton_bg() {
   local lockfile="$1" logfile="$2"
   shift 2
+  # Check for a live pidfile (derived from lockfile name) as an additional guard
+  local pidfile="${lockfile%.lock}.pid"
+  if [[ -f "$pidfile" ]]; then
+    local existing_pid
+    existing_pid="$(cat "$pidfile" 2>/dev/null)"
+    if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+      printf '[start-singleton-bg] %s already running (pid %s) -- skipping\n' "$(basename "$lockfile" .lock)" "$existing_pid" >&2
+      return 0
+    fi
+  fi
   if ! command -v flock >/dev/null 2>&1; then
     printf '[start-singleton-bg] flock not found -- starting %s in the background without a lock\n' "$1" >&2
     ( $(bg_priority_prefix) "$@" >>"$logfile" 2>&1 & ) >/dev/null 2>&1
