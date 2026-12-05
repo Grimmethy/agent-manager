@@ -129,8 +129,13 @@ function wireBranchCard(card) {
           headers: midFlight ? { 'Content-Type': 'application/json' } : {},
           body: midFlight ? JSON.stringify({ force: true }) : undefined,
         });
-        const result = await resp.json();
-        if (!resp.ok || !result.succeeded) throw new Error(result.reason || `HTTP ${resp.status}`);
+        let result;
+        try {
+          result = await resp.json();
+        } catch {
+          result = {};
+        }
+        if (!resp.ok || !result.succeeded) throw new Error(mergeErrorMessage(resp.status, result));
         // Show the live-sync outcome for EVERY merge, not only restartTriggered ones. This file is a
         // classic script (shared global scope, no import mechanism), so mergeOutcomeText (sibling 3/6)
         // is called as a global. Until it lands, the guard falls back to mergeNoticeText, plus a generic
