@@ -297,6 +297,14 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
       }
     }
 
+    // Debrief gate (capability-debrief-bundle.js): once a source has a recorded capability debrief on this lane's model, its tasks are not claimed here
+    // until that state entry is cleared. Reads the state file only on this claim call.
+    if (task && thisLane && thisLane.model) {
+      let debriefSource = null;
+      try { debriefSource = resolveSourceName(task); } catch (_) { debriefSource = null; }
+      if (debriefSource && require('./capability-debrief-bundle.js').isClusterDebriefed(debriefSource, thisLane.model, routing.instancesDir)) continue;
+    }
+
     // A lane with a taskClasses allowlist (lanes.js; e.g. an 8 GB GPU given only small bounded sources) is only offered tasks of
     // those sources. Fail closed: a task whose source can't be resolved is not offered to a restricted lane. An operator pin to
     // this lane was handled above and bypasses this, same as it bypasses lane avoidance.
