@@ -3300,14 +3300,18 @@ test('only brain-dump-derived, non-hub adhoc fixes are short-circuited', async (
 });
 
 test('the kill switch AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK=false sends a comment-only diff to the vote', async () => {
-  process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = 'false';
+  const prevCheck = process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK;
   try {
+    process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = 'false';
     const task = brainDumpFix({ id: 'co-off' });
     const { captured } = await reviewWithVote(task);
     assert.equal(captured.length, 1);
     assert.notEqual(task.reviewProvider, 'deterministic-comment-only');
     assert.equal(task.rawDiff, COMMENT_ONLY_DIFF);
-  } finally { delete process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK; }
+  } finally {
+    if (prevCheck === undefined) delete process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK;
+    else process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = prevCheck;
+  }
 });
 
 // 2026-11-02 stalled-task loop: a function_length_review Solution that NAMES the extracted pieces is concrete without a code fence -----------------------------------------
