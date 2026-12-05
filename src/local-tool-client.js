@@ -306,7 +306,7 @@ const CHAT_TOOLS = [
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string', description: 'Short title for the queued task, e.g. "Add re-admission path for symbol-still-referenced decompose rejections".' },
+          title: { type: 'string', description: 'Short title for the queued task, e.g. "Add retry handling for failed file uploads".' },
           description: { type: 'string', description: 'What should be built/changed and why -- include enough detail (files, the specific behavior, acceptance criteria) for the pipeline to act on without further back-and-forth.' },
           project: { type: 'string', description: 'Label or repo root of the project this task is for (from list_projects); omit only for agent-manager itself. A task about another project\'s files is refused without it.' },
           dependsOn: { type: 'array', items: { type: 'string' }, description: 'Task ids this new task depends on -- it will not be drafted until every dependency is merged. Unknown ids are rejected with a clear error. Omit for independent tasks. Useful for ordering an ordered batch (C1, C2, C3...) so C2 waits for C1 to merge before it is drafted.' },
