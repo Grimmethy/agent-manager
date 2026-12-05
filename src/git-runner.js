@@ -373,7 +373,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
   }
   return {
     mainBranch,
-    fetchMain: () => run(['fetch', 'origin', mainBranch]),
+    fetchMain: () => run(['fetch', '--prune', 'origin', mainBranch]),
     // Auto-stash before the hard reset instead of silently destroying uncommitted work --
     // this exact `git reset --hard` wiped real, unrecoverable work TWICE in one session
     // (see docs/pipeline-incident-2026-07-19.md and its 2026-07-21 repeat) because this
