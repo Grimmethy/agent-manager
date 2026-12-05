@@ -21,6 +21,8 @@ const MAX_SAMPLES = 50;
 const FRESH_MS = 30 * 60 * 1000; // a verdict older than this is not trusted either way
 const MIN_BASELINE_SAMPLES = 3;
 const PROBE_PROMPT = 'Count from 1 to 20, separated by commas, and nothing else.';
+// A probe whose request reported more load time than this had its model (re)loaded during the call: its tokens/s measured a load, not the lane.
+const LOAD_DURING_PROBE_MS = 1000;
 
 function num(raw, dflt) {
   if (raw === undefined || raw === '') return dflt;
@@ -104,7 +106,9 @@ async function probeEndpoint({ url, model, numCtx = DEFAULT_PINNED_NUM_CTX, numB
     const evalNs = Number(r && r.eval_duration);
     const evalCount = Number(r && r.eval_count);
     const tps = evalNs > 0 && evalCount > 0 ? evalCount / (evalNs / 1e9) : 0;
-    return { ok: tps > 0, tps, totalMs: Date.now() - started, error: tps > 0 ? null : 'no tokens reported' };
+    const loadNs = Number(r && r.load_duration);
+    const loadMs = Number.isFinite(loadNs) && loadNs >= 0 ? loadNs / 1e6 : null;
+    return { ok: tps > 0, tps, totalMs: Date.now() - started, error: tps > 0 ? null : 'no tokens reported', loadMs };
   } catch (e) {
     return { ok: false, tps: 0, totalMs: Date.now() - started, error: String((e && e.message) || e).slice(0, 120) };
   }
@@ -161,6 +165,15 @@ async function runDueProbes({ lanes, instancesDir, pipelineDir, env = process.en
     }
     writeState(instancesDir, lane.id, { samples, probingSince: new Date(now).toISOString(), lastInconclusiveAt });
     const r = await probe({ url, model, numCtx: lane.numCtx || DEFAULT_PINNED_NUM_CTX, numBatch: lane.numBatch || null, keepAlive: resolveKeepAlive(env.LOCAL_KEEP_ALIVE, env.ORNITH_KEEP_ALIVE), timeoutMs: cfg.timeoutMs });
+    // Evicted mid-probe: the model was evicted between the resident() check and the probe, so Ollama reloaded it inside the timed request and tokens/s
+    // includes the load. The request's load_duration is near zero on a resident hit, so a large one means the probe itself loaded the model.
+    // Inconclusive, not ok and not a failure, and it is logged as a history event for every dismissal.
+    if (Number.isFinite(r.loadMs) && r.loadMs > LOAD_DURING_PROBE_MS) {
+      writeState(instancesDir, lane.id, { samples, lastInconclusiveAt: new Date(now).toISOString() });
+      logPipelineEvent(pipelineDir, 'lane-health', { lane: lane.id, model, ok: false, inconclusive: true, evictedMidProbe: true, loadMs: Math.round(r.loadMs), reason: `${model} was loaded during the probe (load ${Math.round(r.loadMs)} ms), not a speed measurement` });
+      out.push({ lane: lane.id, inconclusive: true, evictedMidProbe: true, loadMs: Math.round(r.loadMs) });
+      continue;
+    }
     // A probe that failed while its model was NOT resident (or was replaced mid-probe) measured a model load, not the lane's speed: inconclusive, no sample,
     // retried after the normal interval. A failure with the model resident, or with the endpoint unreachable, is still a real failure.
     if (!r.ok) {
