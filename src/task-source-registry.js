@@ -130,6 +130,11 @@ function registerTaskSource(name, config) {
   // calling the source. Wrapped here so EVERY caller -- getNextTask, the always-run watchdog sweeps that call a
   // source directly -- sees the gate, not just the priority ladder.
   validateGate(name, config);
+  // A candidate-fulfillment source generates only on the ledger owner (src/node-generated-lease.js nodeMayGenerateFulfillment): on a node its task would be refused by wok and regenerated.
+  if (config && config.candidateFulfillment === true && typeof config.next === 'function') {
+    const fulfillNext = config.next;
+    config = { ...config, next: (...args) => (require('./node-generated-lease.js').nodeMayGenerateFulfillment() ? fulfillNext(...args) : null) };
+  }
   if (config && typeof config.gate === 'function' && typeof config.next === 'function') {
     config = { ...config, next: gateNext(config.gate, config.next) };
   }
