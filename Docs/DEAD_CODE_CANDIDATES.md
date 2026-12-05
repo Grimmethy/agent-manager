@@ -749,3 +749,17 @@ Eliminates dead code that could confuse future readers about the module's purpos
 **Verdict: GENUINE**
 
 The function `shmInodeStats` is genuinely dead code. The static call-site search returned zero results, the only file referencing the module is a test file, and there are no dynamic usage patterns (string-based references, eval, dynamic require) that would bypass static analysis. The export is a leftover that can be safely removed.
+
+### AC-49 · Remove unused `src/plan-loader.js` module (dead `loadPlan` and `loadPlanFromFile` exports)
+Strength: Strong
+Files: src/plan-loader.js
+Symbol: loadPlanFromFile
+
+Problem:
+Both `loadPlan` and `loadPlanFromFile` are defined in `src/plan-loader.js` and exported via `module.exports`, but the module is never imported or required anywhere in the codebase. No call sites, no barrel re-exports, no dynamic `require()` patterns, and no test files reference it. The entire file is therefore dead code.
+
+Solution:
+Delete `src/plan-loader.js` entirely. No call sites need updating because none exist. If the file is removed, also verify that `src/plan-schema.js` (its only internal dependency) is still needed on its own merits — if it too has no callers, it can be removed in the same change.
+
+Benefits:
+Eliminates an unused module, reducing surface area and removing a misleading API surface that could tempt future developers to wire it in. Also removes the confusing `fs` parameter on `loadPlanFromFile` that is accepted but never used, avoiding a subtle correctness trap.
