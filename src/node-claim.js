@@ -131,8 +131,21 @@ function mergeCandidateLists(lists) {
 // (An unusable entry near the head is tried again on the next call: the overseer that orders the queue should keep tasks a node cannot take out of the first MAX_DISPATCH_TRIES places.)
 const MAX_DISPATCH_TRIES = 25;
 
-function claimFromDispatchQueue({ claimant, pipelineDirs, now, readRemote, requireRemote, skipped, held, env }) {
+function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env }) {
   const unusable = [];
+  // The same node rules as the lease path (premium knob, filtered pipeline dirs, classes, blocked twice, hub branches): the dispatch queue orders the work, it does not widen what a node may take.
+  const filtered = new Set(filteredDirs(env));
+  const allowedDomains = filterDomains(env);
+  const allowedSources = filterSources(env);
+  const stackedAllowed = allowStackedFrom(env);
+  const skipPremium = skipPremiumFrom(env);
+  const readRecord = (taskId) => {
+    for (const dir of pipelineDirs) {
+      const f = findRecordFile(dir, taskId);
+      if (f) return readJson(f);
+    }
+    return null;
+  };
   const releaseUnusable = () => { for (const taskId of unusable) dispatchRelease(taskId, claimant, { now, env }); };
   for (let tried = 0; tried < MAX_DISPATCH_TRIES; tried += 1) {
     const entry = dispatchClaimNext(claimant, 'node', { now, env });
@@ -150,6 +163,12 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, now, readRemote, requi
     if (!found) { giveBack('record-missing'); continue; }
     const { pipelineDir, file, record } = found;
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
+    if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
+    if (skipPremium && record.premiumPriority === true) { giveBack('premium-skipped'); continue; }
+    if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(record, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) { giveBack('not-eligible-for-node'); continue; }
+    if (nodeBlockedCount(record, claimant) >= MAX_NODE_BLOCKS) { giveBack('node-blocked-twice'); continue; }
+    if (Array.isArray(classes) && !classes.includes(taskClassOf(record))) { giveBack('class-not-offered'); continue; }
+    if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) { giveBack('hub-blocked'); continue; }
     if (Array.isArray(held) && held.includes(entry.taskId)) { giveBack('node-holds-it'); continue; }
     if (Array.isArray(record.dependsOn) && record.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) { giveBack('dependency-not-merged'); continue; }
     const remoteUrl = readRemote(pipelineDir);
@@ -175,7 +194,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   // Dispatch-queue mode (laneType 'node'): claim the first usable 'node' entry from the dispatch queue and hand the node the REAL record, its repo and a leasedTo stamp.
   // Opt-in only (the registry passes it for the nodes it is told to serve from the queue). No lease row, no expireLeases, no lendLease: the claim lives on the queue entry and the node's heartbeat
   // (src/dispatch-claim.js), and src/dispatch-hold.js keeps the stamp from being healed while that claim is live.
-  if (dispatchQueue === true) return claimFromDispatchQueue({ claimant, pipelineDirs, now, readRemote, requireRemote, skipped, held, env });
+  if (dispatchQueue === true) return claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env });
   // Same owner id claimableOnNode uses: AGENT_MANAGER_NODE_ID, or 'wok' when unset.
   const ownerId = workerNode(env.AGENT_MANAGER_NODE_ID);
   // AGENT_MANAGER_NODE_STAMPED_ONLY (comma separated node ids, read from the registry's env): a claimant listed there is offered only the tasks stamped for it (pinnedWorker equals the

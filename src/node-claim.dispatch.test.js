@@ -142,3 +142,85 @@ test('without dispatchQueue the lease path is unchanged: the same task is leased
     assert.equal(listLeases(w.env).length, 1);
   } finally { w.restore(); }
 });
+
+// --- FF-8b: the dispatch queue orders the work; it does not widen what a node may take (the lease path's node rules apply) ---
+
+const { lendLease } = require('./lease-ledger.js');
+const withEnv = (w, extra) => ({ ...w.env, ...extra });
+const MANUAL = { source: 'manual', domain: 'adhoc' };
+
+for (const [name, records, envExtra, extra, reason] of [
+  ['a task pinned to another worker', { t1: { pinnedWorker: 'worker-3090' }, t2: {} }, {}, {}, 'pinned-to-another-worker'],
+  ['a premium task while premium is skipped', { t1: { premiumPriority: true }, t2: {} }, { AGENT_MANAGER_NODE_SKIP_PREMIUM: 'on' }, {}, 'premium-skipped'],
+  ['a task a node reported blocked twice', { t1: { history: [{ stage: 'node-blocked node-a' }, { stage: 'node-blocked node-a' }] }, t2: {} }, {}, {}, 'node-blocked-twice'],
+  ['a task of a class the node does not take', { t1: { taskClass: 'heavy' }, t2: { taskClass: 'light' } }, {}, { classes: ['light'] }, 'class-not-offered'],
+]) {
+  test(`${name}: skipped and given back, the next entry is taken`, () => {
+    const w = world(['t1', 't2'], records);
+    try {
+      const skipped = [];
+      const got = claim(w, { env: withEnv(w, envExtra), skipped, ...extra });
+      assert.equal(got.task.id, 't2');
+      assert.equal(skipped[0].reason, reason);
+      assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, undefined);
+    } finally { w.restore(); }
+  });
+}
+
+test('a task of one node that is not a class filter hit is taken when classes is not given', () => {
+  const w = world(['t1'], { t1: { taskClass: 'heavy' } });
+  try { assert.equal(claim(w).task.id, 't1'); } finally { w.restore(); }
+});
+
+test('in a filtered pipeline dir only manual adhoc work is taken: other sources, stacked pieces, other domains and another repo are skipped; settings widen it', () => {
+  const records = { good: { ...MANUAL }, derived: { ...MANUAL, source: 'derived_task' }, stacked: { ...MANUAL, stacked: { branch: 'b1' } }, wrongdomain: { ...MANUAL, domain: 'video' }, elsewhere: { ...MANUAL, generatedForRepoRoot: '/some/other/repo' } };
+  const order = ['derived', 'stacked', 'wrongdomain', 'elsewhere', 'good'];
+  const w = world(order, records);
+  try {
+    const filteredEnv = withEnv(w, { AGENT_MANAGER_NODE_FILTERED_DIRS: w.pipe });
+    const skipped = [];
+    const got = claim(w, { env: filteredEnv, skipped });
+    assert.equal(got.task.id, 'good');
+    assert.deepEqual(skipped.map((s) => s.reason), ['not-eligible-for-node', 'not-eligible-for-node', 'not-eligible-for-node', 'not-eligible-for-node']);
+    assert.deepEqual(readQueue().filter((e) => e.claimedBy === undefined).map((e) => e.taskId), ['derived', 'stacked', 'wrongdomain', 'elsewhere']);
+  } finally { w.restore(); }
+  const w2 = world(['derived', 'stacked'], { derived: { ...MANUAL, source: 'derived_task' }, stacked: { ...MANUAL, stacked: { branch: 'b1' } } });
+  try {
+    const widened = withEnv(w2, { AGENT_MANAGER_NODE_FILTERED_DIRS: w2.pipe, AGENT_MANAGER_NODE_FILTER_SOURCES: 'manual,derived_task', AGENT_MANAGER_NODE_ALLOW_STACKED: 'true' });
+    assert.equal(claim(w2, { env: widened }).task.id, 'derived');
+    assert.equal(claim(w2, { env: widened, nodeId: 'node-b', claimant: 'node-b' }).task.id, 'stacked');
+  } finally { w2.restore(); }
+});
+
+test('the same records in a dir that is not filtered are taken whatever their source', () => {
+  const w = world(['derived'], { derived: { ...MANUAL, source: 'derived_task' } });
+  try { assert.equal(claim(w).task.id, 'derived'); } finally { w.restore(); }
+});
+
+test('a stacked piece whose branch another node holds under a live lease is skipped (hub-blocked)', () => {
+  const w = world(['piece', 'other'], { piece: { stacked: { branch: 'hub-1' } }, other: { stacked: { branch: 'hub-1' }, leasedTo: 'node-b' }, plain: {} });
+  try {
+    lendLease('other', 'node-b', { env: w.env, now: w.nowMs, ttlMs: 3600000 });
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(skipped[0].reason, 'hub-blocked');
+    assert.equal(skipped[0].taskId, 'piece');
+    assert.notEqual(got && got.task.id, 'piece');
+  } finally { w.restore(); }
+});
+
+test('boundaries: a task pinned to this node, a premium task without the knob, a task blocked once, an allowed domain and a lease of this node on the same branch are all taken', () => {
+  const w1 = world(['p'], { p: { pinnedWorker: 'node-a' } });
+  try { assert.equal(claim(w1).task.id, 'p'); } finally { w1.restore(); }
+  const w2 = world(['p'], { p: { premiumPriority: true } });
+  try { assert.equal(claim(w2).task.id, 'p'); } finally { w2.restore(); }
+  const w3 = world(['p'], { p: { history: [{ stage: 'node-blocked node-a' }] } });
+  try { assert.equal(claim(w3).task.id, 'p'); } finally { w3.restore(); }
+  const w4 = world(['p'], { p: { ...MANUAL, domain: 'video' } });
+  try { assert.equal(claim(w4, { env: withEnv(w4, { AGENT_MANAGER_NODE_FILTERED_DIRS: w4.pipe, AGENT_MANAGER_NODE_FILTER_DOMAINS: 'adhoc,video' }) }).task.id, 'p'); } finally { w4.restore(); }
+  const w5 = world(['piece', 'mine'], { piece: { stacked: { branch: 'hub-2' } }, mine: { stacked: { branch: 'hub-2' }, leasedTo: 'node-a' } });
+  try {
+    lendLease('mine', 'node-a', { env: w5.env, now: w5.nowMs, ttlMs: 3600000 });
+    assert.equal(claim(w5).task.id, 'piece');
+  } finally { w5.restore(); }
+});
