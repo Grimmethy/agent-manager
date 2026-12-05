@@ -468,7 +468,18 @@ function ensureRegistered() {
     paths = registerPath ? registerPath.split(',').map((s) => s.trim()).filter(Boolean) : [];
   }
   for (const p of paths) {
-    require(p);
+    try {
+      require(p);
+    } catch (e) {
+      // A plugin that throws on load (e.g. references a missing sibling) must not
+      // crash every core process that loads the manifest (review-task.js, apply-task.sh,
+      // workers). Log the failure and skip this plugin; the dashboard's Plugins tab
+      // will surface it as a broken registration so a human can fix or disable it.
+      // This is the guard the evidence (2026-11-13) shows is missing -- without it,
+      // a single bad plugin crashes every apply and every worker, exactly as happened
+      // when hygiene's register.js wired two unfinished sources.
+      console.error(`[config] failed to load plugin ${p}: ${e.message}`);
+    }
   }
 }
 
