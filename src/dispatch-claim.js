@@ -176,4 +176,5 @@ function dispatchRelease(taskId, claimant, opts = {}) {
   return changed;
 }
 
-module.exports = { dispatchClaimNext, dispatchRelease };
+// heartbeatIsStale and resolveInstancesDir are exported so src/dispatch-hold.js judges a claim by the same rule (no second copy of the arithmetic).
+module.exports = { dispatchClaimNext, dispatchRelease, heartbeatIsStale, resolveInstancesDir };
