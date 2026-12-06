@@ -195,6 +195,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now() }
         continue;
       }
 
+      if (!isZombie) killSurvivingDraftChild({ heartbeatPid: hb.pid }); // daemon confirmed dead: kill its surviving draft child before relaunch.
       actions.push({
         instanceId: hb.instanceId,
         pid: hb.pid,
@@ -316,6 +317,46 @@ function currentWorkerHeartbeatPids(instancesDir) {
 // cycle or a bug elsewhere can't spin this forever.
 const MAX_ANCESTOR_DEPTH = 25;
 
+// Kill the surviving local-draft.js child of a worker whose daemon is confirmed dead.
+// Once the daemon is gone its child is reparented, so a ppid walk starting from the daemon
+// pid finds nothing. The link that survives is the heartbeat pid, because local-draft.js
+// overwrites `pid` with its own pid during a call. Walk downward from that pid, SIGTERM any
+// local-draft.js process found, wait one bounded interval, then SIGKILL survivors.
+// Only the restart (non-zombie) path calls this, so the owning daemon is already gone.
+function killSurvivingDraftChild({ heartbeatPid, listProcesses = listProcessesWithPpid, sleepMs = 500 }) {
+  const killed = [];
+  if (!heartbeatPid) return killed;
+  let processes;
+  try { processes = listProcesses(); } catch (e) { return killed; }
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  const childrenOf = new Map();
+  for (const p of processes) {
+    if (!childrenOf.has(p.ppid)) childrenOf.set(p.ppid, []);
+    childrenOf.get(p.ppid).push(p.pid);
+  }
+  const candidates = [];
+  const seen = new Set();
+  const queue = [heartbeatPid];
+  while (queue.length > 0) {
+    const pid = queue.shift();
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const proc = byPid.get(pid);
+    if (proc && MODEL_CALL_SCRIPT_RE.test(proc.cmd)) candidates.push(pid);
+    for (const child of childrenOf.get(pid) || []) queue.push(child);
+  }
+  for (const pid of candidates) {
+    try { process.kill(pid, 'SIGTERM'); killed.push(pid); } catch (e) { /* already gone */ }
+  }
+  if (killed.length === 0) return killed;
+  const sab = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(sab, 0, 0, sleepMs);
+  for (const pid of killed) {
+    if (isProcessAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch (e) { /* already gone */ } }
+  }
+  return killed;
+}
+
 function hasLiveWorkerAncestor(pid, pidToPpid, liveWorkerPids) {
   let current = pid;
   for (let i = 0; i < MAX_ANCESTOR_DEPTH; i += 1) {
@@ -382,7 +423,7 @@ async function main() {
 }
 
 module.exports = {
-  deadProcessCheck, restartTargetFor, isProcessAlive, findOrphanedModelCallProcesses, isDryRunProcess,
+  deadProcessCheck, restartTargetFor, isProcessAlive, findOrphanedModelCallProcesses, isDryRunProcess, killSurvivingDraftChild,
   // Exported for pipeline-health-audit.js's checkDaemonCounts, which needs the exact same
   // "walk the ancestor chain through bash's own subshell forks" logic -- see this
   // function's own header for the full incident history. Generic in its target set (any
