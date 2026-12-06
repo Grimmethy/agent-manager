@@ -143,6 +143,8 @@ function resolveReadOnlySiblingRoots({ repoRoot, worktreeDir, applyRepoRoot } = 
   return candidates.filter((c) => !forbidden.some((f) => overlaps(realOrResolved(c), f)));
 }
 
+// isSecretLookingPath is a filename and path heuristic only: it matches the fixed basename regex below and .ssh/.gnupg path segments.
+// It does not inspect file contents, so a secret stored under a non-credential-looking name (e.g. notes.txt or config.js holding a token) is missed.
 // A path that looks like a credential, so the read tools refuse it inside a read-only sibling repo (the pass's output is committed and pushed and nothing scans
 // diffs for secrets). run_bash cannot be filtered per file; the implement prompt tells the model not to cat these.
 const SECRET_BASENAME_RE = /^(?:\.env(?:\..*)?|.*\.(?:pem|key|pfx|p12)|id_(?:rsa|dsa|ecdsa|ed25519).*|pf-db\.env|.*(?:credential|secret|token).*)$/i;
