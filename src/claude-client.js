@@ -470,6 +470,7 @@ async function call(opts, maxRetries = 2) {
 async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, model, effort, timeoutMs, taskId, stage }) {
   const votes = [];
   const voteErrors = [];
+  let unclassifiedVotes = 0;
   for (let i = 0; i < n; i++) {
     let result;
     try {
@@ -490,7 +491,8 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     }
     if (result.degenerate) continue;
     const verdict = classify(result.response);
-    if (verdict) votes.push({ verdict, response: result.response });
+    if (typeof verdict === 'string' && verdict.length > 0) votes.push({ verdict, response: result.response });
+    else unclassifiedVotes++;
 
     // Early-exit once any verdict has mathematically already secured minAgreeing votes
     // -- no remaining vote can change the outcome (a verdict's count only ever goes UP as
@@ -531,6 +533,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     realVoteCount: votes.length,
     requestedVotes: n,
     voteErrors,
+    unclassifiedVotes,
   };
 }
 
