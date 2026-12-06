@@ -60,7 +60,16 @@ def api_git_record_branch_verdict(branch):
     if not match:
         # Check if the branch exists on origin (held hub branch or listing hasn't caught up yet)
         try:
-            _run_git(["rev-parse", "--verify", f"origin/{branch}"], repo_root)
+            try:
+                _run_git(["rev-parse", "--verify", f"origin/{branch}"], repo_root)
+            except (RuntimeError, OSError):
+                # Not known locally yet: one bounded `git fetch` and one retry of rev-parse. No loop, no sleep.
+                import subprocess
+                try:
+                    _run_git(["fetch", "origin", branch], repo_root)
+                    _run_git(["rev-parse", "--verify", f"origin/{branch}"], repo_root)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    abort(404, description=f"'{branch}' is not on the remote")
             # Branch exists on origin, store as pending
             import branch_verdicts_pending as bvp
             head_sha = _run_git(["rev-parse", f"origin/{branch}"], repo_root).strip()
