@@ -35,8 +35,9 @@ const graphPathCache = new Map();
 function resolveGraphPath(repoRoot) {
   const fs = require('fs');
   const path = require('path');
+  const { canonicalPath } = require('./utils/canonical-path.js');
 
-  const key = path.resolve(repoRoot);
+  const key = canonicalPath(path.resolve(repoRoot));
   if (graphPathCache.has(key)) return graphPathCache.get(key);
 
   const cacheDir = path.join(repoRoot, '.agent-manager-cache');
@@ -72,8 +73,9 @@ const coveragePathCache = new Map();
 function resolveCommunityCoveragePath(repoRoot, pipelineDir) {
   const fs = require('fs');
   const path = require('path');
+  const { canonicalPath } = require('./utils/canonical-path.js');
 
-  const key = path.resolve(repoRoot);
+  const key = canonicalPath(path.resolve(repoRoot));
   if (coveragePathCache.has(key)) return coveragePathCache.get(key);
 
   const cacheDir = path.join(repoRoot, '.agent-manager-cache');
