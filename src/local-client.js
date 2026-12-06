@@ -767,6 +767,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
   const voteProvider = isCloudEndpoint(OLLAMA_URL) ? 'cloud' : 'ollama';
   const voteModel = model || MODEL || null;
   const voteErrors = [];
+  let unclassifiedVotes = 0;
   for (let i = 0; i < n; i++) {
     let result;
     try {
@@ -786,6 +787,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     if (result.degenerate) continue;
     const verdict = classify(result.response);
     if (verdict) votes.push({ verdict, response: result.response, provider: voteProvider, model: voteModel });
+    else unclassifiedVotes++;
 
     // Early-exit once any verdict has mathematically already secured minAgreeing votes
     // -- no remaining vote can change the outcome (adding to a losing verdict's tally, or
@@ -812,6 +814,10 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     throw new Error(voteErrors[voteErrors.length - 1]);
   }
 
+  for (const v of votes) {
+    if (!(typeof v.verdict === 'string' && v.verdict.length > 0)) unclassifiedVotes++;
+  }
+
   const tally = {};
   for (const v of votes) tally[v.verdict] = (tally[v.verdict] || 0) + 1;
 
@@ -830,6 +836,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     votes,
     realVoteCount: votes.length,
     requestedVotes: n,
+    unclassifiedVotes,
     voteErrors,
   };
 }
