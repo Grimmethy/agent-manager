@@ -207,6 +207,14 @@ function cfgEnv() {
     VOTE_MODEL: process.env.AGENT_MANAGER_NC_TRIAGE_VOTE_MODEL,
   };
 }
+// Owner-gate guard for Bucket K (2026-12-06): a needs-clarification raised by an owner gate
+// (needs-human-decision) is a real question for the owner. Bucket K must never overwrite it.
+// Fail closed: without a reliable ordering against subTaskProposals, any open owner gate blocks the repair.
+function isOwnerGateOpen(task) {
+  const nc = task && task.needsClarification;
+  const ncReason = nc && typeof nc === 'object' ? nc.reason : null;
+  return ncReason === 'needs-human-decision' || task.adhocResolution === 'needs-human-decision';
+}
 const MIN_RAWTEXT_FOR_REQUEUE = 400;
 
 // Per-bucket requeue-attempt counters (2026-09-16, pipeline hardening): every bucket below
@@ -559,7 +567,7 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
       const isDecompose = Array.isArray(task.subTaskProposals) && subTasks.length >= 2 && subTasks.every((s) => s && typeof s === 'object');
       const hasEvidence = isDecompose && subTasks.some((s) => s && s.title
         && String(task.implementResponse || '').includes(String(s.title).slice(0, 30)));
-      if (isDecompose && !hasEvidence && bucketAttempts(task, 'K') < MAX_REQUEUES) {
+      if (isDecompose && !hasEvidence && bucketAttempts(task, 'K') < MAX_REQUEUES && !isOwnerGateOpen(task)) {
         const reviewDir = path.join(pipelineDir, 'queue', 'review');
         const reviewPath = path.join(reviewDir, `${id0}.json`);
         if (fs.existsSync(reviewPath)) {
@@ -570,6 +578,10 @@ async function needsClarificationTriage({ pipelineDir, repoRoot, majorityVote })
           log(`${id0}: bucket K (decompose-review-blind signature) -> repaired in place, sent to review ${attempt}/${MAX_REQUEUES}`);
           summary.requeued += 1;
           if (!DRY_RUN) {
+            // Preserve the previous answer before overwriting it (2026-12-06): the superseded
+            // implementResponse and needsClarification go into history so nothing is lost.
+            appendHistoryEvent(task, 'requeued',
+              `superseded before bucket K repair: ${JSON.stringify({ previousImplementResponse: task.implementResponse || null, previousNeedsClarification: task.needsClarification || null })}`);
             delete task.needsClarification;
             delete task.localRejectCount;
             delete task.retryableDraftBlock;
