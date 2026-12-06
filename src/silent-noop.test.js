@@ -1,0 +1,92 @@
+'use strict';
+
+// Silent noops (src/silent-noop.js) and the three places that read them: the dependency gate
+// (task-sources.js), the hub sibling check (hub-priority.js) and apply (apply-task.js).
+// Run: node --test src/silent-noop.test.js
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { isSilentNoop, newestReviewVerdict } = require('./silent-noop.js');
+const { hubHasUnmergedEarlierSibling } = require('./hub-priority.js');
+
+const EMPTY = { terminalDisposition: 'noop', branch: null, mergedAt: null, rawDiff: '' };
+// Real deep_dive and no-changes-needed noops carry this apply row too (queue/done survey 2026-12-06: 335 deep_dive noops).
+const UNCLASSIFIED = [{ stage: 'noop', detail: 'outcome=unclassified: adhoc agentic draft produced no diff' }];
+
+test('isSilentNoop: an adhoc noop with no branch, merge or diff is silent unless the model said no-changes-needed', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: 'needs-human-decision' }), true);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: null, history: [{ stage: 'noop', detail: 'outcome=unclassified: adhoc agentic draft produced no diff' }] }), true);
+  assert.equal(isSilentNoop({ ...EMPTY, status: 'done' }), false, 'marked done by hand (no draft evidence) stays resolved');
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: 'implemented' }), true);
+  assert.equal(isSilentNoop({ ...EMPTY, adhocResolution: 'implemented' }), true, 'a record without a domain is treated as adhoc');
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', adhocResolution: 'no-changes-needed', history: UNCLASSIFIED }), false);
+});
+
+test('isSilentNoop: noops of domains that never produce code stay resolved', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'deep_dive', history: UNCLASSIFIED }), false);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'brain_dump_sort' }), false);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'default' }), false);
+});
+
+test('isSilentNoop: anything that built something is not silent', () => {
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', mergedAt: '2026-12-06T00:00:00Z' }), false);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', branch: 'agent/x' }), false);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', rawDiff: 'diff --git a/x b/x\n' }), false);
+  assert.equal(isSilentNoop({ ...EMPTY, domain: 'adhoc', terminalDisposition: 'merged' }), false);
+  assert.equal(isSilentNoop(null), false);
+});
+
+test('newestReviewVerdict: the last approved or blocked history row wins', () => {
+  assert.equal(newestReviewVerdict({ history: [{ stage: 'approved' }, { stage: 'blocked', detail: 'missing file' }, { stage: 'applied' }] }).verdict, 'blocked');
+  assert.equal(newestReviewVerdict({ history: [{ stage: 'blocked' }, { stage: 'requeued' }, { stage: 'approved' }] }).verdict, 'approved');
+  assert.equal(newestReviewVerdict({ history: [{ stage: 'blocked', detail: 'why' }] }).detail, 'why');
+  assert.equal(newestReviewVerdict({ history: [{ stage: 'applied' }] }), null);
+  assert.equal(newestReviewVerdict({}), null);
+});
+
+function hubPipeline(siblingRecord) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'silent-noop-hub-'));
+  fs.mkdirSync(path.join(dir, 'queue', 'coordinating'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'coordinating', 'HUB-T.json'), JSON.stringify({
+    id: 'HUB-T', subTasks: [{ id: 'sib-1', status: 'noop' }, { id: 'child-2', status: 'pending' }],
+  }));
+  fs.writeFileSync(path.join(dir, 'queue', 'done', 'sib-1.json'), JSON.stringify({ id: 'sib-1', ...siblingRecord }));
+  return dir;
+}
+const CHILD = { id: 'child-2', parentHub: 'HUB-T', dependsOn: ['sib-1'] };
+
+test('hub sibling check: a silent-noop earlier sibling holds a child that depends on it', () => {
+  const dir = hubPipeline({ ...EMPTY, domain: 'adhoc', adhocResolution: 'needs-human-decision' });
+  const r = hubHasUnmergedEarlierSibling(dir, CHILD);
+  assert.equal(r.blocked, true);
+  assert.equal(r.blockingSiblingId, 'sib-1');
+});
+
+test('hub sibling check: a no-changes-needed noop sibling still releases the child', () => {
+  const dir = hubPipeline({ ...EMPTY, domain: 'adhoc', adhocResolution: 'no-changes-needed' });
+  assert.equal(hubHasUnmergedEarlierSibling(dir, CHILD).blocked, false);
+});
+
+test('hub sibling check: a noop sibling with no done record keeps today\'s rule (resolved)', () => {
+  const dir = hubPipeline({ ...EMPTY, domain: 'adhoc', adhocResolution: 'implemented' });
+  fs.unlinkSync(path.join(dir, 'queue', 'done', 'sib-1.json'));
+  assert.equal(hubHasUnmergedEarlierSibling(dir, CHILD).blocked, false);
+});
+
+test('noop-done-report lists silent noops and the open tasks waiting on them, and changes nothing', () => {
+  const { silentNoopReport } = require('../scripts/noop-done-report.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'silent-noop-report-'));
+  for (const s of ['done', 'pending']) fs.mkdirSync(path.join(dir, 'queue', s), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'done', 'a.json'), JSON.stringify({ id: 'a', ...EMPTY, domain: 'adhoc', adhocResolution: 'needs-human-decision' }));
+  fs.writeFileSync(path.join(dir, 'queue', 'done', 'b.json'), JSON.stringify({ id: 'b', ...EMPTY, domain: 'adhoc', adhocResolution: 'no-changes-needed' }));
+  fs.writeFileSync(path.join(dir, 'queue', 'pending', 'c.json'), JSON.stringify({ id: 'c', dependsOn: ['a', 'b'] }));
+  const before = fs.readdirSync(path.join(dir, 'queue', 'done')).sort();
+  const rows = silentNoopReport(dir);
+  assert.deepEqual(rows.map((r) => r.id), ['a']);
+  assert.deepEqual(rows[0].waitingDependents, [{ id: 'c', state: 'pending' }]);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'queue', 'done')).sort(), before);
+});

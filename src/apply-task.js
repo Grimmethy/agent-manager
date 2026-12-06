@@ -25,6 +25,7 @@ const { createRealGitRunner } = require('./git-runner.js');
 const { ungatedMainPushAllowed } = require('./lib/main-push-policy.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
+const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
 const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
 
@@ -124,6 +125,15 @@ ensureRegistered();
 // id in the message instead of a cryptic git pathspec error.
 function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath, gitRunner = createRealGitRunner(repoRoot), skipPush = false }) {
   try {
+    // 2026-12-06: an adhoc record whose NEWEST review verdict is 'blocked' was refused by review and is never applied
+    // (a review-blocked premium fix was applied as 'no diff' and moved to done/ ten seconds after the block). It goes
+    // back to blocked/ with the review's own reason.
+    if (task && CODE_DOMAINS.has(task.domain)) {
+      const verdict = newestReviewVerdict(task);
+      if (verdict && verdict.verdict === 'blocked') {
+        return { succeeded: false, status: 'blocked', reason: `review blocked this draft, so it is not applied: ${verdict.detail}`.slice(0, 600) };
+      }
+    }
     if (task.domain === 'secondbrain') {
       const result = applySecondBrainNote({
         implementResponse: task.implementResponse,
@@ -434,7 +444,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // its originating brain dump entry as done. 'no-changes-needed' is a genuine no-op and
       // falls through to the succeeded:true path below. Do NOT call abandonBranch() or
       // closeOriginatingBrainDumpEntry() here.
-      if (artifact.emptyDiff === true && task && task.domain === 'adhoc' && (task.adhocResolution === 'implemented' || task.adhocResolution == null)) {
+      if (artifact.emptyDiff === true && task && task.domain === 'adhoc' && task.adhocResolution !== 'no-changes-needed') { // 2026-12-06: any resolution but no-changes-needed (was implemented|null; 'needs-human-decision' slipped through to done)
         return {
           succeeded: false,
           reason: 'empty diff on an implemented adhoc draft: nothing landed',
