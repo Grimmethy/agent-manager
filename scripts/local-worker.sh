@@ -195,7 +195,13 @@ process_drafting_file() {
     fi
   fi
   write_heartbeat_file "$INSTANCE_ID" "working" "$draft_display_model" "$task_id" "draft" "$STARTED_AT"
-  draft_result="$(node "${PACKAGE_SRC_DIR}/local-draft.js" "$wpath" 2>>"$LOG_FILE")"
+  # Per-unit error isolation (anomalyco-opencode-187): wrap the per-item draft
+  # invocation so a crash becomes a recorded failure result rather than taking down
+  # the lane. The outer infra-pattern match below already treats "timed out"/"ECONNREFUSED"
+  # etc. as requeue-able; this catch adds the case where the node process itself dies
+  # with a non-zero exit (uncaught exception, OOM, segfault) so the failure is still
+  # recorded and the lane continues to the next item.
+  draft_result="$(node "${PACKAGE_SRC_DIR}/local-draft.js" "$wpath" 2>>"$LOG_FILE" || printf '{"succeeded":false,"error":"local-draft.js exited %d: %s"}' $? "$(tail -n 1 "$LOG_FILE" 2>/dev/null)" )"
   # local-draft.js prints its result as ONE JSON line on stdout. Any stray stdout line from a module it loads would make every JSON.parse below fail and
   # record a SUCCESSFUL draft as "draft call failed" (2026-09-20: a [draft-sandbox] log line did exactly that). Take the last line that looks like the
   # result; keep the raw text when none does, so a real failure still shows its message.

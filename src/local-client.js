@@ -767,6 +767,13 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
   const voteProvider = isCloudEndpoint(OLLAMA_URL) ? 'cloud' : 'ollama';
   const voteModel = model || MODEL || null;
   const voteErrors = [];
+  // Per-unit error isolation (anomalyco-opencode-187): each voter's failure is
+  // recorded as a first-class result via worker-result.js rather than silently
+  // dropped. A failed voter counts as a non-approval in the tally, so a lane that
+  // loses voters to infra errors still reports a reduced approval ratio instead of
+  // appearing to reach quorum on a shrunken sample.
+  const { fail: makeFailedResult, isFailure } = require('./worker-result.js');
+  const failedVotes = [];
   for (let i = 0; i < n; i++) {
     let result;
     try {
@@ -781,6 +788,9 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
       // majorityVote() call outright.
       console.warn(`[local-client] majorityVote: vote ${i + 1}/${n} hard-failed: ${e.message}`);
       voteErrors.push(e.message);
+      // Record the failure as a structured result so callers can see how many
+      // voters actually completed vs. failed.
+      failedVotes.push(makeFailedResult(`vote-${i + 1}`, 'review', e));
       continue;
     }
     if (result.degenerate) continue;
@@ -831,6 +841,10 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     realVoteCount: votes.length,
     requestedVotes: n,
     voteErrors,
+    // Per-unit error isolation: failed voters are recorded alongside successful ones
+    // so the caller can see the full picture (approvals + failures) rather than only
+    // the survivors.
+    failedVotes,
   };
 }
 

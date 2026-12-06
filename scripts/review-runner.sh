@@ -346,7 +346,13 @@ while :; do
     # a genuinely transient Ollama timeout already gets, not a silent permanent hang.
     if acquire_single_flight_lock "$(review_lock_key)"; then
       write_heartbeat_file "$INSTANCE_ID" "working" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
-      review_result="$(node "${PACKAGE_SRC_DIR}/review-task.js" "$file" 2>>"$LOG_FILE")"
+      # Per-unit error isolation (anomalyco-opencode-187): wrap the per-item review
+      # invocation so a crash becomes a recorded failure result rather than taking down
+      # the lane. The outer infra-pattern match below already treats "timed out"/"ECONNREFUSED"
+      # etc. as requeue-able; this catch adds the case where the node process itself dies
+      # with a non-zero exit (uncaught exception, OOM, segfault) so the failure is still
+      # recorded and the lane continues to the next item.
+      review_result="$(node "${PACKAGE_SRC_DIR}/review-task.js" "$file" 2>>"$LOG_FILE" || printf '{"succeeded":false,"error":"review-task.js exited %d: %s"}' $? "$(tail -n 1 "$LOG_FILE" 2>/dev/null)" )"
       release_single_flight_lock
     else
       printf '[review-%s] single-flight lock timed out for %s -- treating as an infra failure instead of hanging further.\n' "$INSTANCE_ID" "$task_id" >&2
