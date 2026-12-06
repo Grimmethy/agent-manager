@@ -1,6 +1,7 @@
 'use strict';
 
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
+const { isRustRepo } = require('./lib/rust-detect.js');
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
 const { PLAN_LINES: POLL_PLAN_LINES, IMPLEMENT_LINES: POLL_IMPLEMENT_LINES } = require('./lib/poll-avoidance-lines.js');
 const { PLAN_LINES: IO_PLAN_LINES, IMPLEMENT_LINES: IO_IMPLEMENT_LINES } = require('./lib/io-avoidance-lines.js');
@@ -1726,7 +1727,18 @@ function buildPlanPrompt(task) {
   const base = source && typeof source.buildPlanPrompt === 'function'
     ? source.buildPlanPrompt(task)
     : genericFallbackPlanPrompt(task);
-  return prior ? prior + base : base;
+  return rustGuideBlock() + (prior ? prior + base : base);
+}
+
+// Rust guide for local models: loaded into the prompt only when the repo the pipeline
+// builds for has a Cargo.toml at its root (isRustRepo). Static text, read per prompt build.
+function rustGuideBlock() {
+  let root;
+  try { root = require('./config.js').getConfig().repoRoot; } catch { return ''; }
+  if (!isRustRepo(root)) return '';
+  try {
+    return require('fs').readFileSync(path.join(__dirname, '..', 'docs', 'guides', 'rust.md'), 'utf8') + '\n\n';
+  } catch { return ''; }
 }
 
 function buildImplementPrompt(task, planText, options) {
