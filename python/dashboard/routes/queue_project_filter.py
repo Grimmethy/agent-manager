@@ -57,19 +57,24 @@ def parse_project_param(value):
     raise ValueError(f"unknown project: {v}")
 
 
-def _queue_dir_for(project_param):
-    """queue/ directory for 'active' or a registered slug, or None if unavailable."""
-    if project_param == ACTIVE:
-        from app import queue_dir
-
-        return queue_dir()
-    for e in _registry():
+def _queue_dir_in(reg, project_param):
+    """queue/ directory for a registered slug within an already-read registry list."""
+    for e in reg:
         if e.get("label") == project_param and e.get("pipelineDir"):
             q = Path(e["pipelineDir"]) / "queue"
             if q.is_dir():
                 return q
             return None
     return None
+
+
+def _queue_dir_for(project_param):
+    """queue/ directory for 'active' or a registered slug, or None if unavailable."""
+    if project_param == ACTIVE:
+        from app import queue_dir
+
+        return queue_dir()
+    return _queue_dir_in(_registry(), project_param)
 
 
 def _pieces_in(qdir, label):
@@ -102,6 +107,24 @@ def _pieces_in(qdir, label):
     return out
 
 
+def _all_pieces(reg):
+    """Pieces for every labelled registry entry, reading each queue folder at most once.
+
+    Entries that share a label share one parsed result; the pieces are still listed
+    once per registry entry, exactly as the per-entry loop always produced them.
+    """
+    parsed = {}
+    pieces = []
+    for e in reg:
+        label = e.get("label")
+        if not label:
+            continue
+        if label not in parsed:
+            parsed[label] = _pieces_in(_queue_dir_in(reg, label), label)
+        pieces += parsed[label]
+    return pieces
+
+
 def collect_pieces(project_param):
     """Pieces for 'active', one slug, or 'all'. Every piece gets a 'project' badge.
 
@@ -109,15 +132,8 @@ def collect_pieces(project_param):
     project's queue via queue_dir() / the registry pipelineDir.
     """
     if project_param == ALL:
-        pieces = []
-        for e in _registry():
-            label = e.get("label")
-            if not label:
-                continue
-            pieces += _pieces_in(_queue_dir_for(label), label)
-        return pieces
-    label = project_param if project_param != ACTIVE else ACTIVE
-    return _pieces_in(_queue_dir_for(project_param), label)
+        return _all_pieces(_registry())
+    return _pieces_in(_queue_dir_for(project_param), project_param)
 
 
 def resolve_depends_on(piece, full_store):
@@ -128,6 +144,10 @@ def resolve_depends_on(piece, full_store):
     whose dependency is absent from full_store.
     """
     by_id = {p.get("id"): p for p in full_store if isinstance(p, dict)}
+    return _resolve(piece, by_id)
+
+
+def _resolve(piece, by_id):
     out = []
     for dep in piece.get("dependsOn") or []:
         d = by_id.get(dep)
@@ -146,11 +166,13 @@ def _bump_stat(key):
 _STUCK_STATES = ('blocked', 'needs-clarification')
 
 
-def _waiting_counts(full):
+def _waiting_counts(full, ids=None):
     '''Map each task id to how many distinct tasks transitively depend on it.
 
     Built from dependsOn across the FULL store. Computed when a request arrives
     (queue_response); no timer, poll or watcher. A visited set makes cycles terminate.
+    When ids is given, only those ids are walked (the reverse index is still built
+    from the FULL store).
     '''
     reverse = {}
     for p in full:
@@ -158,11 +180,12 @@ def _waiting_counts(full):
             continue
         for dep in p.get('dependsOn') or []:
             reverse.setdefault(dep, set()).add(p.get('id'))
+    if ids is None:
+        ids = [p.get('id') for p in full if isinstance(p, dict)]
     counts = {}
-    for p in full:
-        if not isinstance(p, dict):
+    for tid in ids:
+        if tid in counts:
             continue
-        tid = p.get('id')
         seen = {tid}
         stack = [tid]
         while stack:
@@ -193,19 +216,22 @@ def _sort_stuck_rows(rows, counts):
 # Stuck rows (blocked, needs-clarification) also carry waitingCount, sorted descending.
 # Dependencies resolve against the FULL store (all registered projects plus the active
 # queue), built BEFORE the project filter, so a cross-project dependency still resolves.
+# Each queue folder is read at most once per call; the registry is read once.
 def queue_response(project_param):
-    full = collect_pieces(ALL)
+    reg = _registry()
+    full = _all_pieces(reg)
     seen = {p.get('id') for p in full}
-    for p in collect_pieces(ACTIVE):
+    for p in _pieces_in(_queue_dir_for(ACTIVE), ACTIVE):
         if p.get('id') not in seen:
             seen.add(p.get('id'))
             full.append(p)
+    by_id = {p.get('id'): p for p in full if isinstance(p, dict)}
     rows = []
     for piece in full:
         if project_param != ALL and piece.get('project') != project_param:
             _bump_stat('excluded_by_project:' + str(piece.get('project')))
             continue
-        deps = resolve_depends_on(piece, full)
+        deps = _resolve(piece, by_id)
         for dep in deps:
             if dep['state'] is None:
                 _bump_stat('unresolved_dependency')
@@ -216,4 +242,5 @@ def queue_response(project_param):
             'project': piece.get('project'),
             'dependsOn': deps,
         })
-    return _sort_stuck_rows(rows, _waiting_counts(full))
+    stuck_ids = [r['id'] for r in rows if r['state'] in _STUCK_STATES]
+    return _sort_stuck_rows(rows, _waiting_counts(full, stuck_ids))
