@@ -12,6 +12,10 @@
 // The overseer's gate (agent-manager-pipeline-ops src/prior-art-gate.js) reads ONLY the first line and needs the
 // date as YYYY-MM-DD, so the date written here is the day, not a full timestamp. failed = the search did not
 // complete and must be retried; it is never written as nothing-found.
+// A busy GPU queue is not a failed search (isArbiterWait): when labelling cannot get the arbiter's turn the rows found so far
+// are kept, the search is done and a "labels: pending (GPU busy)" line says how many are not labelled yet; when query writing
+// cannot get its turn, an existing done/nothing-found prior-art.md is left unchanged, otherwise the search is written failed
+// so the overseer re-runs it on its next pass.
 //
 // Steps of one run:
 //   1. A model writes the queries ({source, text}) from the feature's request.md, plan.md and checklist.md
@@ -505,6 +509,20 @@ async function addReadmes(rows, execGh) {
   }
 }
 
+// The GPU arbiter (src/gpu-arbiter.js waitForSlot) throws these two while a call waits for its turn: the queue was busy, the
+// model never ran. That is not a failed search: the rows found so far stay, and the search is not marked failed for it.
+const ARBITER_WAIT_RE = /gpu-arbiter: (?:'[^']*' ticket for '[^']*' timed out waiting to reach the head of the queue|cancelled while waiting)/;
+function isArbiterWait(err) {
+  return !!err && (err.gpuArbiterCancelled === true || ARBITER_WAIT_RE.test(String(err.message || '')));
+}
+
+// The first line of an existing prior-art.md, when it is a result the overseer gate lets through (done or nothing-found).
+function passingResult(file) {
+  const first = String(readIfExists(file) || '').split('\n')[0];
+  const m = /^searched: \d{4}-\d{2}-\d{2} status: (done|nothing-found)$/.exec(first);
+  return m ? m[1] : null;
+}
+
 async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
   const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
   let batch = [];
@@ -521,8 +539,16 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
     size += d.length;
   });
   if (batch.length) batches.push(batch);
+  let gpuBusy = false;
   for (const b of batches) {
-    const raw = await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' });
+    let raw;
+    try {
+      raw = await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' });
+    } catch (err) {
+      if (!isArbiterWait(err)) throw err;
+      gpuBusy = true; // the queue is busy: keep the labels written so far, leave the rest unlabelled
+      break;
+    }
     writeRawLog(featuresRoot, slug, 'label', raw);
     const out = parseJsonObject(raw);
     const list = out && Array.isArray(out.labels) ? out.labels : [];
@@ -536,7 +562,7 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
     }
   }
   const missing = labelled.filter((r) => !r.label).length;
-  return { labelled, missing };
+  return { labelled, missing, gpuBusy };
 }
 
 function toWriterRow(row) {
@@ -630,16 +656,25 @@ async function runFeatureSearch(opts) {
   } catch (err) {
     // Log the raw answer from the failed call.
     writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: oneLine(err && err.message) });
-    ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
+    if (isArbiterWait(err)) {
+      // The GPU queue was busy: the model never ran. A result the gate already lets through is kept unchanged; otherwise the search is
+      // written failed, which the overseer re-runs on its next pass (the gate's search-failed-retry-required).
+      const kept = passingResult(file);
+      if (kept) return { file, status: kept, queries: [], rows: [], kept: true };
+      ran = [{ source: 'model', text: 'query writing', error: `GPU busy, the model did not run (${oneLine(err.message).slice(0, 200)}); retried on the overseer's next pass` }];
+    } else {
+      ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
+    }
   }
   if (queries.length) {
     ({ ran, rows } = await runQueries(queries, { runners, pace: makePacer({ now, sleep }), sleep }));
     if (rows.length) {
       await addReadmes(rows, execGh);
       try {
-        const { labelled, missing } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
-        rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : r));
-        if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
+        const { labelled, missing, gpuBusy } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
+        rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : (gpuBusy ? { ...r, reason: 'not labelled yet (GPU busy)' } : r)));
+        if (gpuBusy) ran.push({ source: 'model', text: `labels: pending (GPU busy), ${missing} of ${rows.length} result(s) not labelled yet` });
+        else if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
       } catch (err) {
         ran.push({ source: 'model', text: 'labelling', error: oneLine(err && err.message).slice(0, 300) || 'error' });
       }

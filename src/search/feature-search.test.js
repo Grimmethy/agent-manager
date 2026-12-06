@@ -518,3 +518,108 @@ describe('defaultCallModel with an injected call', () => {
     assert.throws(() => fsearch.defaultCallModel(), /not available under node --test/);
   });
 });
+
+// ---------- a busy GPU queue is not a failed search (task 1796550008524, carried 2026-12-06) ----------
+// The two errors src/gpu-arbiter.js waitForSlot throws while a call waits for its turn.
+const LEASE_TIMEOUT = "gpu-arbiter: 'audit' ticket for 'ollama-localhost-11434' timed out waiting to reach the head of the queue";
+function arbiterCancelled() { const e = new Error('gpu-arbiter: cancelled while waiting'); e.gpuArbiterCancelled = true; return e; }
+const GATE_FIRST_LINE = /^searched: (\d{4}-\d{2}-\d{2}) status: (done|failed|nothing-found)$/; // agent-manager-pipeline-ops src/prior-art-gate.js FIRST_LINE_RE
+
+// Model stub whose label calls answer from `labelAnswers` in order: an Error is thrown, anything else labels every row 'learn'.
+function makeBusyModel({ queries, labelAnswers = [], queryError = null, prompts = [] }) {
+  let labelCall = 0;
+  return async (prompt, meta) => {
+    prompts.push({ prompt, meta });
+    if (meta.phase === 'queries') {
+      if (queryError) throw queryError;
+      return JSON.stringify({ queries });
+    }
+    const a = labelAnswers[labelCall++];
+    if (a instanceof Error) throw a;
+    const labels = [...prompt.matchAll(/^\[(\d+)\] (\S+) /gm)].map((m) => ({ i: Number(m[1]), label: 'learn', reason: 'ideas only' }));
+    return JSON.stringify({ labels });
+  };
+}
+
+describe('GPU busy (arbiter wait)', () => {
+  test('labelling cannot get the lease: done, rows kept, a labels-pending line, not failed', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
+      callModel: makeBusyModel({ queries: [{ source: 'github-repos', text: 'q' }], labelAnswers: [new Error(LEASE_TIMEOUT)] }),
+    }));
+    assert.equal(r.status, 'done');
+    assert.equal(r.rows.length, 2);
+    const text = fs.readFileSync(f.file, 'utf8');
+    assert.match(text.split('\n')[0], GATE_FIRST_LINE);
+    assert.equal(GATE_FIRST_LINE.exec(text.split('\n')[0])[2], 'done');
+    assert.match(text, /^- model: labels: pending \(GPU busy\), 2 of 2 result\(s\) not labelled yet$/m);
+    assert.match(text, /^- acme\/a .*\| reason: not labelled yet \(GPU busy\)$/m);
+    assert.match(text, /^- acme\/b .*\| reason: not labelled yet \(GPU busy\)$/m);
+    assert.doesNotMatch(text, /\(failed:/);
+  });
+
+  test('a cancel on the second label batch keeps the labels of the first batch', async () => {
+    const f = makeFeature();
+    const many = Array.from({ length: 70 }, (_, i) => ({ name: `acme/r${i}`, description: 'x'.repeat(150) }));
+    const prompts = [];
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: many } }),
+      callModel: makeBusyModel({ queries: [{ source: 'github-repos', text: 'q' }], labelAnswers: ['ok', arbiterCancelled()], prompts }),
+    }));
+    const labelCalls = prompts.filter((p) => p.meta.phase === 'label').length;
+    assert.equal(labelCalls, 2, 'the rows need two label batches for this test to mean anything');
+    assert.equal(r.status, 'done');
+    const labelledNow = r.rows.filter((row) => row.label).length;
+    assert.ok(labelledNow > 0 && labelledNow < 70, `first batch labelled, second not (got ${labelledNow})`);
+    const text = fs.readFileSync(f.file, 'utf8');
+    assert.match(text, new RegExp(`^- model: labels: pending \\(GPU busy\\), ${70 - labelledNow} of 70 result\\(s\\) not labelled yet$`, 'm'));
+    assert.match(text, /\| reason: ideas only$/m);
+  });
+
+  test('query writing cannot get the lease, no earlier result: failed (the overseer re-runs it), says GPU busy', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeBusyModel({ queries: [], queryError: new Error(LEASE_TIMEOUT) }) }));
+    assert.equal(r.status, 'failed');
+    const text = fs.readFileSync(f.file, 'utf8');
+    assert.equal(GATE_FIRST_LINE.exec(text.split('\n')[0])[2], 'failed');
+    assert.match(text, /^- model: query writing \(failed: GPU busy, the model did not run \(gpu-arbiter: 'audit' ticket .*\); retried on the overseer's next pass\)$/m);
+  });
+
+  test('query writing cannot get the lease, earlier done result: the file is left unchanged', async () => {
+    const f = makeFeature();
+    const earlier = 'searched: 2026-12-01 status: done\n\nqueries:\n- github-repos: old\n\nrows:\n- acme/old https://github.com/acme/old | label: learn | license: MIT | stars: 1 | last commit: x | reason: y\n';
+    fs.writeFileSync(f.file, earlier);
+    const r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeBusyModel({ queries: [], queryError: arbiterCancelled() }) }));
+    assert.equal(r.status, 'done');
+    assert.equal(r.kept, true);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), earlier);
+  });
+
+  test('query writing cannot get the lease, earlier FAILED result: rewritten failed, not kept', async () => {
+    const f = makeFeature();
+    fs.writeFileSync(f.file, 'searched: 2026-12-01 status: failed\n\nqueries:\n\nrows:\n');
+    const r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeBusyModel({ queries: [], queryError: new Error(LEASE_TIMEOUT) }) }));
+    assert.equal(r.status, 'failed');
+    assert.notEqual(r.kept, true);
+    assert.match(fs.readFileSync(f.file, 'utf8'), /^searched: 2026-12-05 status: failed$/m);
+  });
+
+  test('a real model error in labelling (not an arbiter wait) still makes the search failed', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }] } }),
+      callModel: makeBusyModel({ queries: [{ source: 'github-repos', text: 'q' }], labelAnswers: [new Error("gpu-arbiter: lease refused: model 'x' is not loaded")] }),
+    }));
+    assert.equal(r.status, 'failed');
+    assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: labelling \(failed: gpu-arbiter: lease refused/m);
+  });
+
+  test('an unusable query answer and zero rows from every source stay failed / nothing-found as before', async () => {
+    const f = makeFeature();
+    let r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeBusyModel({ queries: [] }) }));
+    assert.equal(r.status, 'failed');
+    r = await runFeatureSearch(base(f, { gh: makeGh({ repos: { q: [] } }), callModel: makeBusyModel({ queries: [{ source: 'github-repos', text: 'q' }] }) }));
+    assert.equal(r.status, 'nothing-found');
+  });
+});
