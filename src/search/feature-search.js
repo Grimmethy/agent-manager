@@ -457,7 +457,7 @@ async function addReadmes(rows, execGh) {
   }
 }
 
-async function labelRows(rows, featureText, callModel) {
+async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
   const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
   let batch = [];
   let size = 0;
@@ -474,7 +474,9 @@ async function labelRows(rows, featureText, callModel) {
   });
   if (batch.length) batches.push(batch);
   for (const b of batches) {
-    const out = parseJsonObject(await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' }));
+    const raw = await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' });
+    writeRawLog(featuresRoot, slug, 'label', raw);
+    const out = parseJsonObject(raw);
     const list = out && Array.isArray(out.labels) ? out.labels : [];
     const inBatch = new Set(b.map(([i]) => i));
     for (const l of list) {
@@ -499,6 +501,26 @@ function toWriterRow(row) {
     lastCommit: row.lastCommit || 'unknown',
     reason: row.reason || 'not labelled',
   };
+}
+
+// ---------- raw answer logging ----------
+
+// Logs the raw model response for a phase to <featuresRoot>/<slug>/.prior-art/<ISO time>.log.
+// Each call appends a <<RAW>> block with phase, retry count, the raw answer, and parse outcome.
+function writeRawLog(featuresRoot, slug, phase, raw, { parseResult, parseError, retry } = {}) {
+  const logDir = path.join(featuresRoot, slug, '.prior-art');
+  fs.mkdirSync(logDir, { recursive: true });
+  const now = new Date();
+  const logFile = path.join(logDir, `${now.toISOString()}.log`);
+  const lines = [];
+  lines.push(`<<RAW phase=${phase}>>`);
+  if (retry !== undefined) lines.push(`retry: ${retry}`);
+  lines.push(`answer: ${raw}`);
+  if (parseResult !== undefined) lines.push(`parsed: ${JSON.stringify(parseResult)}`);
+  if (parseError) lines.push(`parse error: ${parseError}`);
+  lines.push(`<<END RAW>>`);
+  fs.appendFileSync(logFile, lines.join('\n') + '\n');
+  return path.basename(logFile);
 }
 
 // ---------- the task ----------
@@ -535,6 +557,8 @@ async function runFeatureSearch(opts) {
     queryText = await callModel(buildQueryPrompt(featureText), { phase: 'queries' });
     queries = parseQueries(queryText);
     if (!queries.length) {
+      // Log the raw answer from the first attempt.
+      const logName = writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: 'parser returned zero queries' });
       // Single retry: quote the parse error back to the model and ask again.
       const retryPrompt = [
         'You previously failed to produce valid search queries. The parser rejected the response and returned zero queries.',
@@ -549,10 +573,15 @@ async function runFeatureSearch(opts) {
       const retryText = await callModel(retryPrompt, { phase: 'queries' });
       queries = parseQueries(retryText);
       if (!queries.length) {
-        ran.push({ source: 'model', text: 'query writing', error: 'the model wrote no usable queries after retry' });
+        // Log the raw answer from the retry.
+        writeRawLog(featuresRoot, slug, 'queries', retryText, { retry: 1, parseError: 'parser returned zero queries after retry' });
+        // Failed line includes the first 300 chars of the original raw answer.
+        ran.push({ source: 'model', text: 'query writing', error: `the model wrote no usable queries after retry (raw: ${queryText.slice(0, 300)})` });
       }
     }
   } catch (err) {
+    // Log the raw answer from the failed call.
+    writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: oneLine(err && err.message) });
     ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
   }
   if (queries.length) {
@@ -560,7 +589,7 @@ async function runFeatureSearch(opts) {
     if (rows.length) {
       await addReadmes(rows, execGh);
       try {
-        const { labelled, missing } = await labelRows(rows, featureText, callModel);
+        const { labelled, missing } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
         rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : r));
         if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
       } catch (err) {
