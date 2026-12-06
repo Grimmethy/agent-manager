@@ -16,6 +16,8 @@ import threading
 import time
 
 _lock = threading.Lock()
+_scan_done = threading.Condition(_lock)  # notified after every cache write; scan_one_now waits on it
+_request_seq = {}  # real repo root -> scan_one_now requests made for it so far (guarded by _lock)
 _state = {"cache": {}, "thread": None}  # cache: real repo root -> {"at": epoch, "branches": [...], "error": str|None}
 _queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
 _current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
@@ -157,6 +159,8 @@ def _refresh_stale(projects=None):
             _enqueue_locked(projects)
     try:
         for p in iter(_pop_next, None):
+            with _lock:
+                honored = _request_seq.get(p["repoRoot"], 0)
             started_at = time.time()
             branches, err = _scan_bounded(p["repoRoot"], p["pipelineDir"])
             if err:
@@ -170,8 +174,12 @@ def _refresh_stale(projects=None):
                     "pipelineDir": p["pipelineDir"],
                     "startedAt": started_at,
                     "finishedAt": time.time(),
+                    "scanned_seq": honored,
                 }
                 _current["root"] = None
+                if _request_seq.get(p["repoRoot"], 0) > honored and not any(q["repoRoot"] == p["repoRoot"] for q in _queue):
+                    _queue.insert(0, p)  # a request arrived during this scan: scan again, after it
+                _scan_done.notify_all()
             if event_stream.digest(branches) != event_stream.digest(previous.get("branches")):
                 event_stream.announce("branch-list-changed", project=p["repoRoot"])
     finally:
@@ -296,22 +304,19 @@ def scan_one_now(project_root_or_label):
     # Enqueue at front and wait for it
     project = next(p for p in registered_projects(None) if p["repoRoot"] == real)
     with _lock:
-        _enqueue_locked([project], front_root=real)
+        want = _request_seq.get(real, 0) + 1
+        _request_seq[real] = want
+        if real != _current["root"]:
+            # A scan already running for this root honors an older request; the worker queues it again when it finishes.
+            _enqueue_locked([project], front_root=real)
         _ensure_thread_locked()
-
-    # Wait for this specific project to finish (or timeout)
-    deadline = time.time() + BRANCH_SCAN_TIMEOUT_S
-    while time.time() < deadline:
-        with _lock:
-            entry = _state["cache"].get(real)
-            if entry and (entry.get("branches") or entry.get("error")):
-                return entry, None
-        time.sleep(0.05)
-
-    # Timed out waiting for the queue to reach this project
-    with _lock:
+        _scan_done.wait_for(lambda: (_state["cache"].get(real) or {}).get("scanned_seq", 0) >= want, timeout=BRANCH_SCAN_TIMEOUT_S)
         entry = _state["cache"].get(real) or {}
-    return entry, entry.get("error") or f"Scan timed out waiting in queue"
+
+    if entry.get("scanned_seq", 0) >= want:
+        return entry, None
+    # Timed out waiting for a scan that started after this request
+    return entry, entry.get("error") or "Scan timed out waiting in queue"
 
 
 def combined_branches(active_branches, active_root):
