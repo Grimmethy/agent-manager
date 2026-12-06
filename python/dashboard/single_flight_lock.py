@@ -196,3 +196,36 @@ def held(instances_dir: Path, key: str | None = None):
         yield
     finally:
         release(fh)
+
+
+_locks_by_path = {}
+_locks_by_path_guard = threading.Lock()
+
+
+def acquire_lock(lock_path: str) -> bool:
+    """Single non-blocking attempt at an exclusive flock on lock_path. Returns True if the
+    lock was acquired (the handle is kept in an internal registry until release_lock),
+    False if another holder has it. Never blocks and never retries. Stale locks need no
+    special handling: the kernel releases a flock when its holder's process exits, so no
+    PID checks are used."""
+    import errno
+    fh = open(lock_path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fh.close()
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return False
+        raise
+    with _locks_by_path_guard:
+        _locks_by_path[lock_path] = fh
+    return True
+
+
+def release_lock(lock_path: str) -> None:
+    """Release a lock previously acquired with acquire_lock. A no-op if lock_path is not
+    currently held by this process."""
+    with _locks_by_path_guard:
+        fh = _locks_by_path.pop(lock_path, None)
+    release(fh)
+
