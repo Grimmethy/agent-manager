@@ -28,7 +28,9 @@ const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
+const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -454,6 +456,40 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
   queued.hubLabel = hubLabel;
   queued.testDependencyUnresolved = testDependencyUnresolved;
   queued.blocked = refused;
+
+  // Build the folds array for accounting: one entry per verification-folded or tests-folded proposal,
+  // with title and reason in the form 'folded-into:<target title>'.
+  const folds = [];
+  foldTargets.forEach((targetIndex, i) => {
+    const sub = subTasks[i];
+    if (!sub || !sub.title) return;
+    const targetSub = subTasks[targetIndex];
+    const targetTitle = targetSub && targetSub.title ? targetSub.title : 'unknown';
+    folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
+  });
+  testsFoldedInto.forEach((targets, i) => {
+    const sub = subTasks[i];
+    if (!sub || !sub.title) return;
+    for (const t of Array.isArray(targets) ? targets : [targets]) {
+      const targetTitle = t && t.title ? t.title : 'unknown';
+      folds.push({ title: sub.title, reason: `folded-into:${targetTitle}` });
+    }
+  });
+  queued.folds = folds;
+
+  // Record dropped proposals (refused, verification-folded, tests-folded) in pipeline history.
+  // One history line per dropped proposal, naming its title and reason.
+  const historyDir = path.join(pipelineDir, 'history');
+  fs.mkdirSync(historyDir, { recursive: true });
+  for (const r of refused) {
+    const title = r.title || r.excerpt || 'unknown';
+    const reason = r.reason || 'refused';
+    logPipelineEvent(pipelineDir, 'proposal-dropped', { title, reason, decomposedFrom: parentTaskId });
+  }
+  for (const f of folds) {
+    logPipelineEvent(pipelineDir, 'proposal-dropped', { title: f.title, reason: f.reason, decomposedFrom: parentTaskId });
+  }
+
   return queued;
 }
 
@@ -487,6 +523,10 @@ function buildDecomposedPlan(task, pipelineDir) {
   const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }
+  // Account for dropped proposals: how many came in, how many pieces went out, which were dropped and why.
+  const children = queued.map((t) => ({ title: t.title }));
+  const refusedForAccounting = (queued.blocked || []).map((r) => ({ title: r.title || r.excerpt || 'unknown', reason: r.reason || 'refused' }));
+  const accounting = accountProposals({ proposals: subTasks, children, refused: refusedForAccounting, folds: queued.folds || [] });
   // The parent does NOT go to done/ -- it becomes a coordinator in queue/coordinating/,
   // tracking its children on a checklist and auto-completing (coordinator-sweep.js) once
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
@@ -498,6 +538,9 @@ function buildDecomposedPlan(task, pipelineDir) {
     hubLabel: queued.hubLabel,
     ownerGates: queued.ownerGates,
     testDependencyUnresolved: queued.testDependencyUnresolved || [],
+    proposalCount: accounting.proposalCount,
+    pieceCount: accounting.pieceCount,
+    proposalMismatch: accounting.mismatch,
   };
 }
 
