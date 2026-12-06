@@ -468,3 +468,53 @@ test('raw log: failed query writing writes a <<RAW>> block to .prior-art/<ISO ti
   assert.ok(logContent.includes(`answer: ${rawAnswer}`));
   assert.ok(logContent.includes('<<END RAW>>'));
 });
+
+// ---------- the live model call (stubbed): think off, schema format, thinking fallback (2026-12-06) ----------
+
+describe('defaultCallModel with an injected call', () => {
+  test('the query call is sent with think:false and the query schema, never a bare json format', async () => {
+    const seen = [];
+    const callModel = fsearch.defaultCallModel({ call: async (opts) => { seen.push(opts); return { response: '{"queries":[]}', thinking: '' }; } });
+    await callModel('prompt', { phase: 'queries' });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].think, false);
+    assert.deepEqual(seen[0].format, fsearch.QUERY_SCHEMA);
+    assert.deepEqual(seen[0].format.required, ['queries']);
+    assert.equal(seen[0].source, 'feature_search');
+  });
+
+  test('the label call gets the label schema', async () => {
+    const seen = [];
+    const callModel = fsearch.defaultCallModel({ call: async (opts) => { seen.push(opts); return { response: '{"labels":[]}' }; } });
+    await callModel('prompt', { phase: 'label' });
+    assert.equal(seen[0].think, false);
+    assert.deepEqual(seen[0].format.required, ['labels']);
+  });
+
+  test('an empty response with JSON in the thinking trace yields parsed queries', async () => {
+    const callModel = fsearch.defaultCallModel({ call: async () => ({ response: '', thinking: 'I will search for this.\n{"queries":[{"source":"github-repos","text":"stall detector"}]}\ndone' }) });
+    const text = await callModel('prompt', { phase: 'queries' });
+    assert.deepEqual(fsearch.parseQueries(text), [{ source: 'github-repos', text: 'stall detector' }]);
+  });
+
+  test('an empty JSON string response also falls back to the thinking trace', async () => {
+    const callModel = fsearch.defaultCallModel({ call: async () => ({ response: '""', thinking: '{"queries":[{"source":"npm","text":"lease lock"}]}' }) });
+    assert.deepEqual(fsearch.parseQueries(await callModel('p', { phase: 'queries' })), [{ source: 'npm', text: 'lease lock' }]);
+  });
+
+  test('a real response wins over the thinking trace', async () => {
+    const callModel = fsearch.defaultCallModel({ call: async () => ({ response: '{"queries":[{"source":"pypi","text":"a"}]}', thinking: '{"queries":[{"source":"npm","text":"b"}]}' }) });
+    assert.deepEqual(fsearch.parseQueries(await callModel('p', { phase: 'queries' })), [{ source: 'pypi', text: 'a' }]);
+  });
+
+  test('both empty -> empty text, so the search still ends failed as before', async () => {
+    const callModel = fsearch.defaultCallModel({ call: async () => ({ response: '', thinking: '' }) });
+    const text = await callModel('p', { phase: 'queries' });
+    assert.equal(text, '');
+    assert.deepEqual(fsearch.parseQueries(text), []);
+  });
+
+  test('without an injected call the live client is refused under node --test', () => {
+    assert.throws(() => fsearch.defaultCallModel(), /not available under node --test/);
+  });
+});

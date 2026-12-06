@@ -262,13 +262,61 @@ function defaultFetch() {
   return (url) => fetch(url, { headers: { 'User-Agent': 'agent-manager-feature-search' } });
 }
 
-function defaultCallModel() {
-  refuseUnderTest('model');
-  let { call } = require('../local-client.js');
-  call = require('../lib/sweep-gpu-lock.js').lockedModelFn(call, { phase: 'feature-search' });
-  return async (prompt) => {
-    const res = await call({ prompt, format: 'json', temperature: 0.2, numPredict: 2000, source: 'feature_search', allowSideFindings: false });
-    return (res && res.response) || '';
+// JSON schemas for the two model calls. A bare format:'json' let the grammar accept an empty string, and with
+// thinking on the model spent the whole budget thinking: every search ended "the model wrote no usable queries
+// (raw: )" (pipeline-history.log 2026-12-06: degenerate 'truncated' at 2000/4000 tokens with think on, 'empty'
+// after 26 tokens once think was off). A schema makes an answer without the required array unrepresentable.
+const QUERY_SCHEMA = {
+  type: 'object',
+  properties: {
+    queries: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { source: { type: 'string', enum: SOURCES }, text: { type: 'string' } },
+        required: ['source', 'text'],
+      },
+    },
+  },
+  required: ['queries'],
+};
+const LABEL_SCHEMA = {
+  type: 'object',
+  properties: {
+    labels: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { i: { type: 'integer' }, label: { type: 'string', enum: LABELS }, reason: { type: 'string' } },
+        required: ['i', 'label', 'reason'],
+      },
+    },
+  },
+  required: ['labels'],
+};
+
+// The answer text of one model call: the response, or -- when the response is empty or an empty JSON string and
+// the thinking trace holds a JSON object -- that object, so a reply that landed in the trace is still read.
+function answerText(res) {
+  const response = String((res && res.response) || '');
+  const trimmed = response.trim();
+  if (trimmed && trimmed !== '""' && trimmed !== "''") return response;
+  const thinking = String((res && res.thinking) || '');
+  const start = thinking.indexOf('{');
+  const end = thinking.lastIndexOf('}');
+  return start >= 0 && end > start ? thinking.slice(start, end + 1) : '';
+}
+
+// `call` is injectable for tests; the live one is the local client behind the sweep GPU lock.
+function defaultCallModel({ call } = {}) {
+  if (!call) {
+    refuseUnderTest('model');
+    call = require('../lib/sweep-gpu-lock.js').lockedModelFn(require('../local-client.js').call, { phase: 'feature-search' });
+  }
+  return async (prompt, opts = {}) => {
+    const format = opts.phase === 'label' ? LABEL_SCHEMA : QUERY_SCHEMA;
+    const res = await call({ prompt, think: false, format, temperature: 0.2, numPredict: 2000, source: 'feature_search', allowSideFindings: false });
+    return answerText(res);
   };
 }
 
@@ -619,6 +667,9 @@ module.exports = {
   extractChecklistItems,
   readFeatureText,
   parseQueries,
+  answerText,
+  defaultCallModel,
+  QUERY_SCHEMA,
   makePacer,
   SOURCES,
   PACE,
