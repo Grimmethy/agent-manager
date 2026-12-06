@@ -174,6 +174,28 @@ test('kill switch: AGENT_MANAGER_DECOMPOSE_PREMISE_CHECK=false disables the chec
   }
 });
 
+// --- HUB0181-04 (2026-12-04): a line ref belongs to its sentence's subject file, not the last file named.
+const HUB0181_04_TEXT = 'In src/overseer-fleet.js, replace the body of managedFeatureSet (around lines 87-93) with a call to managedFeatureSetFor from src/managed-tasks.js ... In readFleet (around lines 130-215), set featureRank ... and keep the managedFeatureSet call near line 202.';
+const hub0181Sizes = (r, rel) => (rel === 'src/overseer-fleet.js' ? 230 : rel === 'src/managed-tasks.js' ? 117 : null);
+
+test('HUB0181-04 text: line 202 belongs to the subject overseer-fleet.js (230 lines), not managed-tasks.js (117 lines) -- not blocked', () => {
+  assert.equal(detectStaleDecomposePremise({ promptContext: { decomposedFrom: 'p', rawText: HUB0181_04_TEXT } }, { repoRoot: '/repo', lineCountFn: hub0181Sizes }), null);
+});
+
+test('a line ref whose only named file is shorter than the cited line is still blocked', () => {
+  const task = { promptContext: { decomposedFrom: 'p', rawText: 'In src/managed-tasks.js, keep the managedFeatureSet call near line 202.' } };
+  const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn: hub0181Sizes });
+  assert.ok(result && result.stale, 'line 202 is impossible in a 117-line file');
+  assert.equal(result.findings[0].kind, 'line-overshoot');
+  assert.equal(result.findings[0].relPath, 'src/managed-tasks.js');
+});
+
+test('ambiguous owners (no subject): not blocked when one candidate is long enough', () => {
+  const sizes = (r, rel) => (rel === 'src/a.js' ? 50 : rel === 'src/b.js' ? 300 : null);
+  const r = detectStaleDecomposePremise({ promptContext: { decomposedFrom: 'p', rawText: 'Touch src/a.js and src/b.js: keep the call near line 120.' } }, { repoRoot: '/repo', lineCountFn: sizes });
+  assert.ok(!(r && r.stale), 'ambiguous owners with one long-enough candidate must not block');
+});
+
 // --- stacked hub-only cited files (2026-12): the file is committed on a stacked hub branch
 // (refs/remotes/origin/<branch>) and absent from the working tree. ---
 
