@@ -69,7 +69,7 @@ function resolveChatCard(preferred, env = process.env, deps = {}) {
 // lane here all mean "no preference" -- the broker is a lazily started plugin and chat must never wait on it.
 const BROKER_TIMEOUT_MS = 2000;
 function brokerUrl(env = process.env) {
-  return brokerUrlFromEnv(env, env.AGENT_MANAGER_GPU_BROKER_URL || 'http://localhost:7449');
+  return brokerUrlFromEnv(env, env.AGENT_MANAGER_GPU_BROKER_URL || 'http://localhost:7449').replace(/\/+$/, '');
 }
 
 async function chatCardPreference(env = process.env, deps = {}) {

@@ -17,7 +17,8 @@
 // blocks the task for a human, same as any apply failure.
 //
 // A registry (one fn per domain), not a single slot: several plugins can each own a domain.
-// Re-registering a domain replaces it (plugin reload / tests). wiki_content keeps its own
+// Re-registering a domain replaces it (plugin reload / tests). unregisterDomainApply removes a
+// single domain while clearDomainApplyRegistry still removes all. wiki_content keeps its own
 // dedicated seam for now; new domains should use this one.
 
 const registry = new Map();
@@ -32,8 +33,13 @@ function getDomainApply(domain) {
   return registry.get(domain) || null;
 }
 
+function unregisterDomainApply(domain) {
+  if (!domain || typeof domain !== 'string') throw new Error('unregisterDomainApply: domain must be a non-empty string');
+  return registry.delete(domain);
+}
+
 function clearDomainApplyRegistry() {
   registry.clear();
 }
 
-module.exports = { registerDomainApply, getDomainApply, clearDomainApplyRegistry };
+module.exports = { registerDomainApply, getDomainApply, unregisterDomainApply, clearDomainApplyRegistry };
