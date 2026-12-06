@@ -485,6 +485,15 @@ function ensureRegistered() {
   }
 }
 
+function parseEnumEnv(name, allowed, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const normalized = String(raw).trim().toLowerCase();
+  if (allowed.includes(normalized)) return normalized;
+  console.warn(`${name}="${raw}" is not one of [${allowed.join(', ')}]; defaulting to ${fallback}`);
+  return fallback;
+}
+
 function getSecondBrainDir() { return process.env.SECOND_BRAIN_DIR || null; }
 function requireSecondBrainDir() {
   const d = getSecondBrainDir();
@@ -502,4 +511,4 @@ function getJournalForgeUrl() {
   return v;
 }
 
-module.exports = { getConfig, ensureRegistered, resolveGraphPath, resolveCommunityCoveragePath, getSecondBrainDir, requireSecondBrainDir, getJournalForgeUrl };
+module.exports = { getConfig, ensureRegistered, resolveGraphPath, resolveCommunityCoveragePath, parseEnumEnv, getSecondBrainDir, requireSecondBrainDir, getJournalForgeUrl };
