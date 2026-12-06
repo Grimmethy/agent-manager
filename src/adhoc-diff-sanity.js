@@ -31,6 +31,7 @@
 
 const { extractRequestObjectTokens } = require('./request-object-tokens.js');
 const { findOverride, buildOverrideEvent } = require('./gate-override.js');
+const { definedLaterNames } = require('./contract-defined-names.js');
 
 // Records an applied owner override on the task's history via the existing task-history sink (appendHistoryEvent). Called for EVERY matched override, even when it
 // suppressed nothing (`suppressed` may be []), so a misapplied override can always be found later. task-history.js is required lazily at call time.
@@ -804,8 +805,14 @@ function adhocNoChangesClaimProblem(task, summary) {
   // Check B: a distinctive named object is neither mentioned anywhere in the response NOR
   // findable anywhere in the live repo -- a double-negative confirmation the "already
   // covered" claim is false for that specific object.
+  //
+  // Drop identifiers that the task text declares as being created/defined by a later
+  // subtask: those names are legitimately not in the repo yet, so a "RESOLUTION:
+  // no-changes-needed" (the work was already delivered by an earlier piece) should not
+  // be blocked on them.
   const rawText = (task.promptContext && task.promptContext.rawText) || task.title || '';
-  const tokens = extractRequestObjectTokens(rawText).filter((tok) => !tokenMentioned(tok, text));
+  const laterNames = definedLaterNames(rawText);
+  const tokens = extractRequestObjectTokens(rawText).filter((tok) => !tokenMentioned(tok, text) && !laterNames.has(tok));
   if (tokens.length === 0) return null;
 
   let fetchForQueries;
