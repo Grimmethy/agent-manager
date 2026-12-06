@@ -44,19 +44,18 @@ def api_set_claude_token():
     from app import ENV_FILE_PATH, _pipeline_running, _restart_pipeline, write_env_value
     body = request.get_json(silent=True) or {}
     raw_token = body.get("token") or ""
-    # Strip ALL whitespace, not just leading/trailing -- a real token
-    # (sk-ant-oat01-...) never legitimately contains any. Confirmed live 2026-08-16: a
-    # token pasted from a terminal that had wrapped it across two lines picked up an
-    # extra space or two at the wrap point, producing a value that looked plausible
-    # (right length, right prefix) but failed Claude's own auth check with a 401 "OAuth
-    # access token is invalid" -- silent and confusing from the user's side, since
-    # nothing here validated the shape before saving it. Removing internal whitespace
-    # rather than rejecting it: the corruption is common enough (long tokens + wrapped
-    # terminals) that silently fixing it is more useful than making the user notice,
-    # copy again, and hope it doesn't wrap the same way a second time.
-    token = re.sub(r"\s+", "", raw_token)
+    # Only trim leading/trailing whitespace here. Internal whitespace is REJECTED below
+    # rather than silently removed: confirmed live 2026-08-16, a token pasted from a
+    # terminal that had wrapped it across two lines picked up an extra space at the wrap
+    # point. The value looked plausible (right length, right prefix) but failed Claude's
+    # own auth check with a 401 "OAuth access token is invalid", and stripping the spaces
+    # silently hid the corruption. Corrupted tokens are now rejected at paste time so the
+    # user copies the token again as one line.
+    token = raw_token.strip()
     if not token:
         abort(400, description="token is required")
+    if re.search(r"\s", token):
+        abort(400, description="token contains whitespace -- this usually means the paste wrapped across lines; copy the token again as a single line")
     if not token.startswith("sk-ant-oat"):
         abort(400, description="that doesn't look like a Claude Code OAuth token (expected it to start with \"sk-ant-oat\") -- double check what was pasted")
     write_env_value(ENV_FILE_PATH, "CLAUDE_CODE_OAUTH_TOKEN", token)
