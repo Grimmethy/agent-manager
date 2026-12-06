@@ -185,6 +185,39 @@ for (const proj of uniqueProjects) {
       }
       if (!(task.domain in currentDomains)) continue;
 
+      // dependsOn guard: hold the task if any dependency is unresolved.
+      // A dependency is unresolved when its <id>.json is not present in
+      // queue/done/ (or queue/done/_archived*/ for archived done tasks).
+      // Entries in dependsOn may be bare ids or .json filenames.
+      const dependsOn = task.dependsOn;
+      if (Array.isArray(dependsOn) && dependsOn.length > 0) {
+        const doneDir = path.join(pipelineDir, "queue", "done");
+        const unresolved = [];
+        for (const dep of dependsOn) {
+          const depId = dep.endsWith(".json") ? dep.slice(0, -5) : dep;
+          const candidateFiles = [
+            `${depId}.json`,
+            depId,
+          ];
+          let found = false;
+          for (const candidate of candidateFiles) {
+            if (fs.existsSync(path.join(doneDir, candidate))) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            unresolved.push(dep);
+          }
+        }
+        if (unresolved.length > 0) {
+          console.log(
+            `[sweep] held ${task.id}: unresolved dependsOn [${unresolved.join(", ")}]`
+          );
+          continue;
+        }
+      }
+
       // Requeue: move from blocked/needs-clarification/hold to pending/.
       // Preserve premiumPriority, hub membership (stacked, dependsOn), etc.
       const pendingDir = path.join(queueDir, "pending");
