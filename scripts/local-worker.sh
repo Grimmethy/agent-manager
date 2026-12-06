@@ -587,6 +587,10 @@ CONSECUTIVE_INFRA_FAILURES=0
 # process is drafting the item.
 release_drafting_leftovers_while_off() {
   local why="$1" dir="${QUEUE_DIR}/drafting/${INSTANCE_ID}" name wpath
+  # 1) Release pinned tasks that are stuck in their OWN project's drafting/<lane>/ folder
+  #    (a pin to another project's lane does not put files here, but a pin to THIS lane that
+  #     got mid-draft when the switch flipped does). Same release shape as the cross-project
+  #     case below: one history line, mv -n, no draft attempt, no failure count.
   [[ -d "$dir" ]] || return 0
   for wpath in "$dir"/*.json; do
     [[ -f "$wpath" ]] || continue
@@ -609,6 +613,46 @@ release_drafting_leftovers_while_off() {
     mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] %s -- released leftover %s back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$why" "$name" >&2
   done
+  # 2) Release pinned tasks stuck in ANOTHER project's drafting/<lane>/ folder. A pin writes
+  #    the task file under its OWN queueDir (the project it was pinned from), so a task pinned
+  #    to THIS lane but belonging to another project sits in <other-pipeline>/queue/drafting/<lane>/.
+  #    When the lane goes off, that task cannot be claimed by any lane (the pin is the only route
+  #    it would ever reach this folder) and has no release path -- the requeue route refuses a
+  #    drafting task, and the UI cannot reach it. Read the pin file (which we own for THIS lane),
+  #    and if the pinned task is still in drafting/<lane>/ of its queueDir, move it back to
+  #    pending/ and delete the pin file so the lane can be pinned again.
+  local pin_dir="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}"
+  if [[ -f "${pin_dir}/${INSTANCE_ID}.json" ]]; then
+    local pin_task_id pin_queue_dir pin_draft_path pin_pending_dir pin_pending_path
+    pin_task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.taskId||"")}' "${pin_dir}/${INSTANCE_ID}.json" 2>/dev/null)" || pin_task_id=""
+    pin_queue_dir="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.queueDir||"")}' "${pin_dir}/${INSTANCE_ID}.json" 2>/dev/null)" || pin_queue_dir=""
+    if [[ -n "$pin_task_id" && -n "$pin_queue_dir" ]]; then
+      pin_draft_path="${pin_queue_dir}/drafting/${INSTANCE_ID}/${pin_task_id}.json"
+      if [[ -f "$pin_draft_path" ]]; then
+        pin_pending_dir="${pin_queue_dir}/pending"
+        pin_pending_path="${pin_pending_dir}/${pin_task_id}.json"
+        if [[ ! -f "$pin_pending_path" ]]; then
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            try {
+              const o = JSON.parse(fs.readFileSync(p, "utf8"));
+              delete o.pinnedWorker;
+              o.history = o.history || [];
+              o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: pinned task stuck in drafting/ of another project while its lane was switched off -- moved back to pending/" });
+              fs.writeFileSync(p, JSON.stringify(o, null, 2));
+            } catch (e) { /* the move below still releases the task */ }
+          ' "$pin_draft_path"
+          mkdir -p "$pin_pending_dir" >/dev/null 2>&1
+          mv -n "$pin_draft_path" "$pin_pending_path"
+          printf '[worker-%s] %s -- released pinned task %s from %s/drafting/%s/ back to %s/pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$why" "$pin_task_id" "$pin_queue_dir" "$INSTANCE_ID" "$pin_queue_dir" >&2
+        fi
+      fi
+      # Clear the pin file: the task is no longer waiting or working for this lane.
+      rm -f "${pin_dir}/${INSTANCE_ID}.json"
+      printf '[worker-%s] %s -- cleared pin file for %s (task released)\n' "$INSTANCE_ID" "$why" "$INSTANCE_ID" >&2
+    fi
+  fi
 }
 
 SWITCHED_OFF_TICKS=0                                                     # consecutive ticks this worker has been switched off by the operator (worker_switched_off); only used to print one line on each transition

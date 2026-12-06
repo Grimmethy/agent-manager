@@ -359,6 +359,11 @@ while :; do
       # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).
       node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "approved" "$QUEUE_DIR/.." >/dev/null
       printf '[review-%s] approved %s -- queued for apply-task.sh\n' "$INSTANCE_ID" "$task_id"
+    elif [[ "$review_succeeded" == "true" && "$review_verdict" == "needs-work" ]]; then
+      # 2026-12-06 (operator option 2): review-task.js returns needs-work for an adhoc implement draft that holds no code and no diff (emptyAdhocDraftReason), before any vote. Move it to blocked/ with reasons[0] as blockedReason so the existing blocked-retry path redrafts it with that reason as feedback.
+      review_reason="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((o.reasons&&o.reasons[0])||"the draft is empty: no code and no diff")}catch(e){console.log("the draft is empty: no code and no diff")}')"
+      node -e 'const qo=require(process.argv[1]);const id=process.argv[2];const pd=process.argv[3];const reason=process.argv[4];qo.update(id,{blockedReason:reason,blockedStage:"review",blockedAt:new Date().toISOString()},{pipelineDir:pd});qo.move(id,"blocked",{pipelineDir:pd});' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_reason" >/dev/null
+      printf '[review-%s] needs-work %s: %s -- moved to blocked/ for redraft\n' "$INSTANCE_ID" "$task_id" "$review_reason" >&2
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "blocked" ]]; then
       # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).
       node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "blocked" "$QUEUE_DIR/.." >/dev/null

@@ -283,11 +283,46 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
     return best || allPaths[0];
   }
 
+  // Sentence-scoped owner of a line reference (HUB0181-04: "line 202" belongs to the
+  // sentence's subject file, not the last file named after "from"). Ellipses "..." do not
+  // end a sentence here, so a line ref after a "..." still belongs to its sentence's subject.
+  // Returns [] when the sentence names no path (caller falls back to nearestPathFor).
+  const ownerText = rawText.replace(/(?<=\w)\.(?=\w)|\.{2,}|\u2026/g, (m) => 'x'.repeat(m.length));
+  function ownersFor(refIndex) {
+    let a = 0;
+    for (let i = 0; i < refIndex; i++) if (SENTENCE_BREAK_RE.test(ownerText[i])) a = i + 1;
+    const inSpan = allPaths.filter((p) => p.index >= a && p.index < refIndex);
+    if (!inSpan.length) return [];
+    const first = inSpan[0];
+    const tail = rawText.slice(first.index).replace(/^`/, '');
+    const isSubject = /^\s*In\s+`?$/i.test(rawText.slice(a, first.index))
+      && tail.startsWith(first.relPath)
+      && /^`?,/.test(tail.slice(first.relPath.length));
+    return isSubject ? [first] : inSpan;
+  }
+  function ownerLineCount(p) {
+    let n = lineCountFn(repoRoot, p.relPath);
+    if (n === null) {
+      const r = resolveFn(repoRoot, p.relPath);
+      if (r && r.status === 'unique') n = lineCountFn(repoRoot, r.relPath);
+    }
+    return n;
+  }
+
   const findings = [];
   const suppressions = [];
   const checkedFiles = new Map(); // relPath -> lineCount | null | 'ambiguous', avoid re-reading the same file per ref
   for (const ref of lineRefs) {
-    const p = nearestPathFor(ref.index);
+    const owners = ownersFor(ref.index);
+    if (owners.length > 1) {
+      // Several candidate owners (no subject opener): not blocked when any one of them is long enough for the cited line.
+      const fits = owners.find((o) => { const n = ownerLineCount(o); return typeof n === 'number' && ref.line <= n + LINE_OVERSHOOT_SLACK; });
+      if (fits) {
+        suppressions.push({ path: fits.relPath, reason: 'ambiguous-owner', sentence: sentenceAround(rawText, ref.index), lineRef: ref.line });
+        continue;
+      }
+    }
+    const p = owners.length === 1 ? owners[0] : nearestPathFor(ref.index);
     const relPath = p.relPath;
     if (p.bare) {
       // Bare filename (no directory prefix): never pin to the nearest preceding PREFIXED

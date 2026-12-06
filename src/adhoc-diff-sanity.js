@@ -436,13 +436,37 @@ function verbObjectTargets(text) {
 // <verb> ..." clause, scanned against whichever text is passed (task rawText or plan
 // body). See rule 4's own header comment for the full rationale and false-positive shape
 // this stays deliberately narrow to avoid reintroducing.
+// A clause that ends with a colon may carry its edit verb in the list that follows it (2026-12-04, adhoc-ff-3-3b-3b-cleanup-entry-on-task-state-change-1796383549307,
+// blocked on `diff touches scripts/local-worker.sh (matches forbidden "scripts/local-worker.sh")`): "In scripts/local-worker.sh, when task moves to
+// review/done/blocked:\n- Remove its entry ..." has no verb before the colon, so the target was missed and the lane's own plan caution "Do not touch the 3a
+// claim block at `scripts/local-worker.sh:1104`" forbade the whole file. Only the list items directly after the colon count (lines starting with -, *, + or
+// a number), and a restriction item never supplies the verb.
+const LIST_ITEM_RE = /^(?:[-*+]|\d+[.)])\s+/;
+// `rest` is the text after the colon clause; its lines are read as whole lines (a list item may hold its own colon, "- Trigger: on change").
+function verbInFollowingList(rest) {
+  const lines = String(rest || '').split('\n');
+  if (lines.length && !lines[0].trim()) lines.shift();
+  for (const line of lines) {
+    const item = line.trim();
+    if (!LIST_ITEM_RE.test(item)) return false;
+    if (RESTRICTION_SENTENCE_RE.test(item) || IMPERATIVE_PROHIBITION_RE.test(item)) continue;
+    if (EDIT_VERB_RE.test(item)) return true;
+  }
+  return false;
+}
+
 function leadingInClauseTargets(text) {
   const out = [];
-  for (const frag of String(text || '').split(/(?<=[.!?:;])\s+|\n+/)) {
+  const src = String(text || '');
+  let cursor = 0;
+  for (const frag of src.split(/(?<=[.!?:;])\s+|\n+/)) {
+    const at = src.indexOf(frag, cursor);
+    if (at >= 0) cursor = at + frag.length;
     const sentence = frag.trim();
     if (RESTRICTION_SENTENCE_RE.test(sentence)) continue;
     const leading = /^(?:In|At)\s+[`'"]?([\w./@-]+\.\w+)(?!\()[`'"]?\s*(?:\([^)]*\)\s*)?,/i.exec(sentence);
-    if (leading && EDIT_VERB_RE.test(sentence)) out.push(leading[1]);
+    if (!leading) continue;
+    if (EDIT_VERB_RE.test(sentence) || (sentence.endsWith(':') && at >= 0 && verbInFollowingList(src.slice(cursor)))) out.push(leading[1]);
   }
   return out;
 }
