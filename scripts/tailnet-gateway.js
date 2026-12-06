@@ -107,6 +107,19 @@ function validPort(n) { return Number.isInteger(n) && n >= 1 && n <= 65535; }
 // ---- the forwarding ---------------------------------------------------------------------------------------------------------------
 
 /**
+ * wireRelayEnds(client, up): how the two sides of a forwarded connection end. An error on the plugin side, or the caller going away,
+ * tears both down at once. A CLEAN close of the plugin side (Werkzeug sends Connection: close after every response) only ENDS the
+ * caller: up.pipe(client) has already queued the last bytes, and end() sends them before closing. Destroying here dropped whatever a
+ * slow caller had not taken yet (2026-12-05: Feature Forge's 48 KB feature list never reached the phone, "Failed to fetch").
+ * The end() below also covers a plugin side that closes without ever piping (a connect timeout), so the caller is never left open.
+ */
+function wireRelayEnds(client, up) {
+  up.on('error', () => { client.destroy(); up.destroy(); });
+  client.on('close', () => up.destroy());
+  up.on('close', () => { if (!client.destroyed && !client.writableEnded) client.end(); });
+}
+
+/**
  * createGateway({bind, ports, target, authorize, log}): listen on bind:port for each port and, for an authorized caller, pipe the
  * connection to target:port (same port number). listen()/addPorts() resolve {listening, skipped:[{port, error}]}: a port that cannot
  * be opened (for example a plugin that already binds 0.0.0.0 on it) is skipped with the reason, never fatal.
@@ -135,9 +148,7 @@ function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () =
           client.pipe(up);
           up.pipe(client);
         });
-        up.on('error', () => { client.destroy(); up.destroy(); });
-        client.on('close', () => up.destroy());
-        up.on('close', () => client.destroy());
+        wireRelayEnds(client, up);
       }).catch(e => { log('deny ' + peer + ' -> :' + port + ' (authorizer error: ' + (e && e.message || e) + ')'); client.destroy(); });
     };
   }
@@ -202,7 +213,7 @@ async function main(env = process.env) {
   return gateway;
 }
 
-module.exports = {parseWhois, createWhois, makeAuthorizer, assertTailnetAddress, portsFromPluginsJson, createGateway, tailnetIpv4, main};
+module.exports = {parseWhois, createWhois, makeAuthorizer, assertTailnetAddress, portsFromPluginsJson, createGateway, wireRelayEnds, tailnetIpv4, main};
 
 if (require.main === module) {
   main().catch(e => { process.stderr.write('[tailnet-gateway] ' + e.message + '\n'); process.exit(1); });
