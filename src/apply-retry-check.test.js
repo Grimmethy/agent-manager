@@ -14,8 +14,21 @@ const os = require('os');
 
 const { applyRetryCheck, isDivergedHistoryFailure } = require('./apply-retry-check.js');
 
+// Every scratch dir this file makes is removed when the file's tests end (FF-5/5a of the /dev/shm scratch cleaner feature): the
+// mkdtemp calls below go through tmpDir(), and the after() hook from node:test deletes them all, pass or fail.
+const madeDirs = new Set();
+function tmpDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  madeDirs.add(dir);
+  return dir;
+}
+test.after(() => {
+  for (const dir of madeDirs) fs.rmSync(dir, { recursive: true, force: true });
+  madeDirs.clear();
+});
+
 function setupDirs() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-retry-test-'));
+  const root = tmpDir('apply-retry-test-');
   const blockedDir = path.join(root, 'queue', 'blocked');
   const pendingDir = path.join(root, 'queue', 'pending');
   fs.mkdirSync(blockedDir, { recursive: true });
@@ -101,7 +114,7 @@ test('applyRetryCheck reports step "record" (not "write") when recordModelOutcom
 });
 
 test('applyRetryCheck returns an all-zero summary when queue/blocked/ does not exist at all', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-retry-test-'));
+  const root = tmpDir('apply-retry-test-');
   const summary = applyRetryCheck({
     blockedDir: path.join(root, 'queue', 'blocked'),
     pendingDir: path.join(root, 'queue', 'pending'),
@@ -377,7 +390,7 @@ test('applyRetryCheck: after APPLY_TIMEOUT_MAX_RELEASES timeouts the failure is 
 // 2026-10-08 (TaxHarvest AC-271): a find-string miss redrafts with the REAL nearby lines, not just the bare reason.
 test('applyRetryCheck: a find-string miss is requeued with the failing edit and the real file lines as priorRejectionFeedback (once)', () => {
   const { blockedDir, pendingDir } = setupDirs();
-  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-retry-repo-'));
+  const repoRoot = tmpDir('apply-retry-repo-');
   fs.writeFileSync(path.join(repoRoot, 'a.py'), 'import os\n\ndef run(x):\n    return x + 1\n');
   writeBlockedTask(blockedDir, 'ac-271', {
     blockedReason: 'find string not found in a.py',
@@ -403,7 +416,7 @@ test('applyRetryCheck: a non-find apply failure gets no find feedback; an unpars
 
 test('applyRetryCheck: the find feedback is not appended twice for the same failing edit set', () => {
   const { blockedDir, pendingDir } = setupDirs();
-  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-retry-repo-'));
+  const repoRoot = tmpDir('apply-retry-repo-');
   fs.writeFileSync(path.join(repoRoot, 'a.py'), 'import os\n\ndef run(x):\n    return x + 1\n');
   const implementResponse = JSON.stringify([{ mode: 'edit', file: 'a.py', find: 'def run(x, y):', replace: 'def run(x):' }]);
   writeBlockedTask(blockedDir, 'dup', { blockedReason: 'find string not found in a.py', implementResponse });
