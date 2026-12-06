@@ -673,4 +673,5 @@ module.exports = {
   makePacer,
   SOURCES,
   PACE,
+  FEATURE_TEXT_BUDGET_CHARS,
 };
