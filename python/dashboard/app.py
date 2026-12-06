@@ -3550,6 +3550,7 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
+from routes.owner_holds import owner_holds_bp  # noqa: E402
 
 app.register_blueprint(reports_bp)
 app.register_blueprint(event_stream_bp)
@@ -3597,6 +3598,7 @@ app.register_blueprint(context_worker_bp)
 app.register_blueprint(task_bp)
 app.register_blueprint(task_amend_bp)
 app.register_blueprint(shared_misc_bp)
+app.register_blueprint(owner_holds_bp)
 
 
 def _wait_for_plugin_health(entry: dict, timeout_s: float = 5.0) -> bool:
