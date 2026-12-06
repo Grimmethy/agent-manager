@@ -86,7 +86,15 @@ STARTED_AT="$(date -u '+%FT%T.%NZ' 2>/dev/null)"
 # right after finishing whatever draft is in flight rather than mid-call -- no orphaned
 # node child, no half-written task file. stop.sh's SIGTERM-then-grace-period-then-SIGKILL
 # handles the case where a single call runs long enough that this isn't fast enough.
-trap '[[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "stopped" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true; printf "[worker-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT
+DRAFT_CHILD_PID=""
+kill_draft_group() {
+  if [[ -n "${DRAFT_CHILD_PID:-}" ]]; then
+    kill -TERM -- "-$DRAFT_CHILD_PID" 2>/dev/null || true
+    DRAFT_CHILD_PID=""
+  fi
+}
+trap 'kill_draft_group; [[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "stopped" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true; printf "[worker-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT HUP
+trap 'kill_draft_group' EXIT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files; same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern so multiple runs don't clobber each other.
 LOG_FILE="${HOME_LOGS}/local-worker-${INSTANCE_ID}.log"          # per-instance log file for daemon status; keeps logs grouped by worker so user can grep / watch progress of specific loop instance without wading through others' output (same pattern as PowerShell's `Start-Transcript -Path $logFile` per-job pattern).
@@ -195,7 +203,13 @@ process_drafting_file() {
     fi
   fi
   write_heartbeat_file "$INSTANCE_ID" "working" "$draft_display_model" "$task_id" "draft" "$STARTED_AT"
-  draft_result="$(node "${PACKAGE_SRC_DIR}/local-draft.js" "$wpath" 2>>"$LOG_FILE")"
+  draft_out="$(mktemp)"
+setsid node "${PACKAGE_SRC_DIR}/local-draft.js" "$wpath" >"$draft_out" 2>>"$LOG_FILE" &
+DRAFT_CHILD_PID=$!
+wait "$DRAFT_CHILD_PID"; draft_rc=$?
+DRAFT_CHILD_PID=""
+draft_result="$(cat "$draft_out")"
+rm -f "$draft_out"
   # local-draft.js prints its result as ONE JSON line on stdout. Any stray stdout line from a module it loads would make every JSON.parse below fail and
   # record a SUCCESSFUL draft as "draft call failed" (2026-09-20: a [draft-sandbox] log line did exactly that). Take the last line that looks like the
   # result; keep the raw text when none does, so a real failure still shows its message.
