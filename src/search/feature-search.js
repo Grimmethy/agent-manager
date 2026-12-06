@@ -512,8 +512,12 @@ async function addReadmes(rows, execGh) {
 // The GPU arbiter (src/gpu-arbiter.js waitForSlot) throws these two while a call waits for its turn: the queue was busy, the
 // model never ran. That is not a failed search: the rows found so far stay, and the search is not marked failed for it.
 const ARBITER_WAIT_RE = /gpu-arbiter: (?:'[^']*' ticket for '[^']*' timed out waiting to reach the head of the queue|cancelled while waiting)/;
+// The single-flight GPU lock (src/single-flight-lock.js makeTimeoutError, reached through src/lib/sweep-gpu-lock.js lockedModelFn) throws
+// this when another lane held the lock for the whole wait: the same "the GPU was busy, the model never ran" case (seen live 2026-12-06).
+const LOCK_WAIT_RE = /single-flight lock acquisition timed out after \d+s waiting for lock '/;
 function isArbiterWait(err) {
-  return !!err && (err.gpuArbiterCancelled === true || ARBITER_WAIT_RE.test(String(err.message || '')));
+  const msg = String((err && err.message) || '');
+  return !!err && (err.gpuArbiterCancelled === true || ARBITER_WAIT_RE.test(msg) || LOCK_WAIT_RE.test(msg));
 }
 
 // The first line of an existing prior-art.md, when it is a result the overseer gate lets through (done or nothing-found).

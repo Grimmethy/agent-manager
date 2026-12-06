@@ -541,6 +541,52 @@ function makeBusyModel({ queries, labelAnswers = [], queryError = null, prompts 
   };
 }
 
+// The single-flight GPU lock's timeout (src/single-flight-lock.js makeTimeoutError), exactly as two live searches logged it on 2026-12-06.
+const LOCK_TIMEOUT_Q = "single-flight lock acquisition timed out after 600s waiting for lock 'ollama-localhost-11434': held by another lane for the full wait (Command failed: flock -w 27 3)";
+const LOCK_TIMEOUT_L = "single-flight lock acquisition timed out after 600s waiting for lock 'ollama-localhost-11434': held by another lane for the full wait (Command failed: flock -w 30 3)";
+
+describe('GPU busy (single-flight lock timeout)', () => {
+  test('labelling times out on the GPU lock: done, rows kept, labels pending, not failed', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
+      callModel: makeBusyModel({ queries: [{ source: 'github-repos', text: 'q' }], labelAnswers: [new Error(LOCK_TIMEOUT_L)] }),
+    }));
+    assert.equal(r.status, 'done');
+    assert.equal(r.rows.length, 2);
+    const text = fs.readFileSync(f.file, 'utf8');
+    assert.equal(GATE_FIRST_LINE.exec(text.split('\n')[0])[2], 'done');
+    assert.match(text, /^- model: labels: pending \(GPU busy\), 2 of 2 result\(s\) not labelled yet$/m);
+    assert.doesNotMatch(text, /\(failed:/);
+  });
+
+  test('query writing times out on the GPU lock: the GPU-busy retry line, not a model failure', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeBusyModel({ queries: [], queryError: new Error(LOCK_TIMEOUT_Q) }) }));
+    assert.equal(r.status, 'failed');
+    const text = fs.readFileSync(f.file, 'utf8');
+    assert.match(text, /^- model: query writing \(failed: GPU busy, the model did not run \(single-flight lock acquisition timed out .*\); retried on the overseer's next pass\)$/m);
+  });
+
+  test('query writing times out on the GPU lock, earlier done result: the file is left unchanged', async () => {
+    const f = makeFeature();
+    const earlier = 'searched: 2026-12-01 status: done\n\nqueries:\n- github-repos: old\n\nrows:\n';
+    fs.writeFileSync(f.file, earlier);
+    const r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeBusyModel({ queries: [], queryError: new Error(LOCK_TIMEOUT_Q) }) }));
+    assert.equal(r.kept, true);
+    assert.equal(fs.readFileSync(f.file, 'utf8'), earlier);
+  });
+
+  test('another lock error (not a timeout) still fails labelling as a model failure', async () => {
+    const f = makeFeature();
+    await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }] } }),
+      callModel: makeBusyModel({ queries: [{ source: 'github-repos', text: 'q' }], labelAnswers: [new Error("single-flight lock: cannot open lock file 'ollama-localhost-11434'")] }),
+    }));
+    assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: labelling \(failed: single-flight lock: cannot open lock file/m);
+  });
+});
+
 describe('GPU busy (arbiter wait)', () => {
   test('labelling cannot get the lease: done, rows kept, a labels-pending line, not failed', async () => {
     const f = makeFeature();
