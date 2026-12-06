@@ -138,6 +138,21 @@ Some plugins are separate repositories that Agent Manager cannot run without. `c
 - `node src/required-plugins.js [--config <file>] [--json]` is the same check as a command: it prints the status, writes the failure text to stderr and exits 3 when anything is unmet (2 when the config itself cannot be read, 0 when all are met). `scripts/launch.sh` runs it before anything else is started: when it fails, no pipeline daemon is started (the dashboard still is), the error is printed on stderr and the script exits with the check's code (3 unmet, 2 unusable config). `scripts/queue-watcher.sh` runs it on every tick and writes the failure text of each unmet plugin to its log (`[watchdog] [required-plugins] ERROR: ...`); it never aborts a tick. The dashboard status is a later piece.
 - The list is data. It names only the plugins that exist as separate repositories today; each extraction task adds its plugin (adhoc, draft, review, apply, merge, models) in the same change that creates the repository.
 
+## Backend registration
+
+`registerBackend(name, { module, label, endpoint })` is the intended way to declare a model backend that the pipeline routes calls through. This section records the contract as currently understood.
+
+- `name` is the backend key that a model profile refers to. Assumed; verify.
+- `module` is the module that implements the backend. Assumed; verify.
+- `label` is a human-readable display string. Assumed; verify.
+- `endpoint` is the backend's target endpoint, where one applies. Assumed; verify.
+
+`'claude'` and `'local'` are built-in backends. They exist without any plugin registering them. Whether a plugin may re-register or override either one is assumed, not confirmed; verify.
+
+**Implementation status:** at the time of writing, `registerBackend` does not appear in this repository's searched source tree. Treat this section as a specification until the backend registry lands (HUB1222 piece 1/2).
+
+**Open question for a human:** may plugins call `registerBackend` at runtime, or only at load time? This document does not decide it.
+
 ## Expiring queued work (optional)
 
 A source whose queued tasks go stale WHILE they wait (change_review: a review of a commit that has since aged past the source's recency window)
