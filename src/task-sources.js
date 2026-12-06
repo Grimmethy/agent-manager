@@ -28,6 +28,7 @@ const { writeJsonAtomicSync: writeBrainDumpAtomic } = require('./atomic-write.js
 const { rotationDemoted } = require('./premium-rotation.js');
 const { readCritical, isCritical, compareCritical } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
 const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the claim order's band rule, shared with next-claimable-task.js (FF-1/1d)
+const { isSilentNoop } = require('./silent-noop.js'); // a noop that built nothing never releases dependents (shared with hub-priority.js)
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
@@ -136,12 +137,11 @@ const NO_CODE_COMING_DISPOSITIONS = new Set(['noop', 'dismissed', 'filed', 'aban
 // A done record that claims to be a noop for an implemented adhoc draft, but carries no branch,
 // no mergedAt and no diff. Nothing ever landed, so it must not release dependents. Without this
 // guard the 'noop' disposition in NO_CODE_COMING_DISPOSITIONS released them anyway.
+// 2026-12-06: widened to every silent noop (src/silent-noop.js): any adhoc resolution except
+// 'no-changes-needed' (null, 'implemented', 'needs-human-decision'), so a blocked or unbuilt draft
+// that apply closed as 'no diff' never releases dependents.
 function isEmptyImplementedNoop(record) {
-  if (!record || typeof record !== 'object') return false;
-  if (record.terminalDisposition !== 'noop') return false;
-  if (record.adhocResolution !== 'implemented') return false;
-  if (record.branch || record.mergedAt) return false;
-  return typeof record.rawDiff !== 'string' || record.rawDiff.trim() === '';
+  return isSilentNoop(record);
 }
 
 // Default dependency-release predicate (S1 of the hub-tasks extraction, 2026-09-23) -- the

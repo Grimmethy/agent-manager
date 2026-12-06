@@ -27,6 +27,7 @@
 const fs = require('fs');
 const path = require('path');
 const { QUEUE_STATES } = require('./task-anywhere.js');
+const { isSilentNoop } = require('./silent-noop.js');
 
 // A hub with no explicit priority sorts AFTER every explicitly-ranked hub. Kept finite so
 // callers can do plain arithmetic sorts without special-casing Infinity.
@@ -164,6 +165,15 @@ const SIBLING_RESOLVED_STATUSES = new Set([
 // ON THE SAME BRANCH is visible to this child -- the very thing this check exists to guarantee. Waiting for its merge would freeze the
 // chain at "step 1 of N" until a human merged a half-built branch (PropertyForager function-length-fix-ac-2, 2026-09-20: piece 2 held
 // with dependsOn satisfied, this check the only thing left). A non-stacked sibling, or one on a different branch, still holds.
+// A sibling whose subTasks status says 'noop' may be a silent noop (src/silent-noop.js): apply closed it as
+// 'no diff' although nothing was built. Read its done record; a silent noop is NOT resolved (2026-12-06).
+function siblingIsSilentNoop(pipelineDir, siblingId) {
+  if (!siblingId) return false;
+  try {
+    return isSilentNoop(JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'done', `${siblingId}.json`), 'utf8')));
+  } catch { return false; }
+}
+
 function siblingIsOnStackedBranch(pipelineDir, siblingId, branch) {
   if (!siblingId || !branch) return false;
   for (const state of QUEUE_STATES) {
@@ -204,7 +214,7 @@ function hubHasUnmergedEarlierSibling(pipelineDir, task, hubRecord = null) {
   for (let i = 0; i < myIndex; i += 1) {
     const sib = subTasks[i];
     if (!sib) continue;
-    if (!SIBLING_RESOLVED_STATUSES.has(sib.status)) {
+    if (!SIBLING_RESOLVED_STATUSES.has(sib.status) || (sib.status === 'noop' && siblingIsSilentNoop(pipelineDir, sib.id))) {
       // Pending-merge on the same stacked branch is visible to this child -- skip.
       if (myBranch && sib.status === 'pending-merge' && siblingIsOnStackedBranch(pipelineDir, sib.id, myBranch)) continue;
       // Block only when the child depends on this sibling, or the child is stacked and
