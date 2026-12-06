@@ -314,6 +314,7 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
         printf '[apply-task] %s: awaiting human confirmation (triage batch) -- %s\n' "$btid" "$bnote"
       elif [[ "$bok" == "1" ]]; then
         move_task_file_locked "$btid" "$bpath" "${DONE_DIR}/${btid}.json"
+        node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${btid}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
         printf '[apply-task] %s: applied (triage batch) -- %s\n' "$btid" "$bnote"
       else
         ensure_blocked_reason "$bpath" "$bnote" "$batch_stderr"
@@ -350,6 +351,7 @@ for file in "${other_files[@]}"; do
     printf '[apply-task] %s: awaiting human confirmation (delete in batch) -> %s\n' "$task_id" "$result"
   elif [[ "$succeeded" == "true" ]]; then
     move_task_file_locked "$task_id" "$file" "${DONE_DIR}/${task_id}.json"
+    node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${task_id}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
     printf '[apply-task] %s: applied -> %s\n' "$task_id" "$result"
   else
     ensure_blocked_reason "$file" "$apply_stderr"
