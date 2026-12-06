@@ -626,6 +626,17 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 // comment on the apply-failed branch for why the stamping matters, not just the history
 // event.
 function recordApplyOutcome(task, result) {
+  // Transient remote failure (DNS or connect error, see src/lib/transient-remote-error.js): the
+  // batch never reached the apply step, so the task is retryable, not blocked. Every deferral is
+  // recorded as an 'apply.deferred' history event and counted in transientDeferrals.
+  if (result.transient) {
+    task.status = 'retryable';
+    delete task.blockedStage;
+    delete task.blockedReason;
+    task.transientDeferrals = (task.transientDeferrals || 0) + 1;
+    appendHistoryEvent(task, 'apply.deferred', `host=${result.host || 'unknown'} ${result.gitError || result.reason || ''}`.slice(0, 400));
+    return 'apply-deferred';
+  }
   // Precedence matches apply-task.sh's move logic: `coordinating` (a decomposed parent
   // that now tracks its sub-tasks) and `needsConfirmation` (a human hold) are both checked
   // before succeeded/failed -- neither reports succeeded:true but neither is a failure.
@@ -726,6 +737,11 @@ function safeApplyCall(fn, label) {
   try {
     return fn();
   } catch (e) {
+    // A transient remote failure (src/lib/transient-remote-error.js) keeps its classification so
+    // recordApplyOutcome can mark the task retryable instead of blocked.
+    if (e && e.transient) {
+      return { succeeded: false, transient: true, host: e.host, gitError: e.gitError, taskIds: e.taskIds, reason: `${label} deferred, remote unreachable: ${e.message}` };
+    }
     return { succeeded: false, reason: `${label} crashed before producing a result: ${e.message}${e.stack ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}` };
   }
 }
@@ -783,7 +799,7 @@ function mainBatch() {
     const r = results[task.id] || { succeeded: false, reason: 'no batch result produced for this task' };
     recordApplyOutcome(task, r);
     try { fs.writeFileSync(p, JSON.stringify(task, null, 2)); } catch { /* non-fatal, same as single path */ }
-    out.push({ taskId: task.id, path: p, succeeded: !!r.succeeded, needsConfirmation: !!r.needsConfirmation, coordinating: !!r.coordinating, doneMarker: r.doneMarker, reason: r.reason });
+    out.push({ taskId: task.id, path: p, succeeded: !!r.succeeded, needsConfirmation: !!r.needsConfirmation, coordinating: !!r.coordinating, deferred: !!r.transient, doneMarker: r.doneMarker, reason: r.reason });
   }
   process.stdout.write(JSON.stringify({ batch: true, results: out }));
 }
