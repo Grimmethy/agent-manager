@@ -3,7 +3,7 @@
 // Tests for the feature_search task (src/search/feature-search.js). Every live dependency is stubbed:
 // gh (execGh), fetch, the model (callModel), sleep and the clock. No network, no model, no GPU arbiter.
 
-const { test } = require('node:test');
+const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -201,7 +201,7 @@ test('failed: the model wrote no usable queries, or the model call threw', async
   const f = makeFeature();
   let r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: 'not json at all' }) }));
   assert.equal(r.status, 'failed');
-  assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: query writing \(failed: the model wrote no usable queries\)$/m);
+  assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: query writing \(failed: the model wrote no usable queries after retry \(raw: not json at all\)\)$/m);
   r = await runFeatureSearch(base(f, { gh: makeGh(), callModel: makeModel({ queries: [], throwOn: 'queries' }) }));
   assert.equal(r.status, 'failed');
   assert.match(fs.readFileSync(f.file, 'utf8'), /\(failed: model down in queries\)$/m);
@@ -385,4 +385,86 @@ test('CLI arguments: slug, --items list, --features-root', () => {
   assert.throws(() => parseArgs([]), /usage/);
   assert.throws(() => parseArgs(['s1', '--items', '']), /at least one item/);
   assert.throws(() => parseArgs(['s1', '--bogus']), /unknown argument/);
+});
+
+// ---------- tolerant parseQueries and retry path ----------
+
+describe('parseQueries tolerant', () => {
+  test('strips fenced JSON blocks (```json ... ```)', () => {
+    const text = '```json\n{"queries":[{"source":"github-repos","text":"x"}]}\n```';
+    const q = parseQueries(text);
+    assert.deepEqual(q, [{ source: 'github-repos', text: 'x' }]);
+  });
+
+  test('strips fenced code blocks without json hint', () => {
+    const text = '```\n{"queries":[{"source":"npm","text":"y"}]}\n```';
+    const q = parseQueries(text);
+    assert.deepEqual(q, [{ source: 'npm', text: 'y' }]);
+  });
+
+  test('strips <think>...</think> blocks (case-insensitive, multi-line)', () => {
+    const text = '<think>\nLet me parse this.\n</think>\n{"queries":[{"source":"pypi","text":"z"}]}';
+    const q = parseQueries(text);
+    assert.deepEqual(q, [{ source: 'pypi', text: 'z' }]);
+  });
+
+  test('accepts bare array input', () => {
+    const text = '[{"source":"github-repos","text":"a"},{"source":"npm","text":"b"}]';
+    const q = parseQueries(text);
+    assert.deepEqual(q.map((x) => x.source), ['github-repos', 'npm']);
+  });
+
+  test('normalizes source names: GitHub repos → github-repos, github_code → github-code', () => {
+    const text = JSON.stringify({ queries: [
+      { source: 'GitHub repos', text: 'a' },
+      { source: 'github_code', text: 'b' },
+      { source: 'own-repos', text: 'c' },
+    ] });
+    const q = parseQueries(text);
+    assert.deepEqual(q.map((x) => x.source), ['own-repos', 'github-repos', 'github-code']);
+  });
+
+  test('retry path: second prompt includes parse-error note when first call fails', async () => {
+    const f = makeFeature();
+    const prompts = [];
+    let calls = 0;
+    const callModel = async (prompt) => {
+      calls += 1;
+      prompts.push({ prompt });
+      if (calls === 1) return 'not json at all';
+      return JSON.stringify({ queries: [{ source: 'github-repos', text: 'x' }] });
+    };
+    await runFeatureSearch(base(f, { gh: makeGh(), callModel }));
+    assert.equal(calls, 2);
+    assert.ok(prompts[1].prompt.includes('You previously failed to produce valid search queries'));
+    assert.ok(prompts[1].prompt.includes('not json at all'));
+  });
+});
+
+test('failed query writing: prior-art.md failed line includes first 300 chars of raw answer', async () => {
+  const f = makeFeature();
+  const rawAnswer = 'x'.repeat(500);
+  const callModel = async () => rawAnswer;
+  const opts = base(f, { gh: makeGh(), callModel });
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'failed');
+  const text = fs.readFileSync(f.file, 'utf8');
+  const match = text.match(/- model: query writing \(failed: the model wrote no usable queries after retry \(raw: (.+)\)\)/m);
+  assert.ok(match, 'failed line found');
+  assert.equal(match[1], rawAnswer.slice(0, 300));
+});
+
+test('raw log: failed query writing writes a <<RAW>> block to .prior-art/<ISO time>.log', async () => {
+  const f = makeFeature();
+  const rawAnswer = 'raw answer text';
+  const callModel = async () => rawAnswer;
+  await runFeatureSearch(base(f, { gh: makeGh(), callModel }));
+  const logDir = path.join(f.featuresRoot, SLUG, '.prior-art');
+  assert.ok(fs.existsSync(logDir), 'log directory exists');
+  const logFiles = fs.readdirSync(logDir);
+  assert.ok(logFiles.length > 0, 'at least one log file');
+  const logContent = fs.readFileSync(path.join(logDir, logFiles[0]), 'utf8');
+  assert.ok(logContent.includes('<<RAW phase=queries>>'));
+  assert.ok(logContent.includes(`answer: ${rawAnswer}`));
+  assert.ok(logContent.includes('<<END RAW>>'));
 });
