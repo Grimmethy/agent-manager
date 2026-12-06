@@ -166,20 +166,46 @@ function buildQueryPrompt(featureText) {
   ].join('\n');
 }
 
+// Tolerant query parser: strips code fences and <think> blocks, accepts
+// `queries` or `query` keys and bare arrays, and normalizes source names
+// (case, underscores, spaces) before validating against SOURCES.
 function parseQueries(text) {
-  const obj = parseJsonObject(text);
-  const list = obj && Array.isArray(obj.queries) ? obj.queries : [];
+  let cleaned = String(text || '');
+  // Strip fenced code blocks (```json ... ``` or ``` ... ```).
+  cleaned = cleaned.replace(/```(?:json)?\s*\n?/g, '').replace(/\n?```\s*/g, '');
+  // Strip <think>...</think> blocks (case-insensitive, multi-line).
+  cleaned = cleaned.replace(/<think[^>]*>[\s\S]*?<\/think>/gi, '');
+  // Try strict JSON first; fall back to the lenient brace-extractor.
+  let parsed = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    parsed = parseJsonObject(cleaned);
+  }
+  if (!parsed || typeof parsed !== 'object') return [];
+  // Accept {queries: [...]}, {query: [...]}, or a bare array.
+  let list = [];
+  if (Array.isArray(parsed)) {
+    list = parsed;
+  } else if (Array.isArray(parsed.queries)) {
+    list = parsed.queries;
+  } else if (Array.isArray(parsed.query)) {
+    list = parsed.query;
+  }
   const seen = new Set();
   const out = [];
   for (const q of list) {
     if (!q || typeof q !== 'object') continue;
-    const source = String(q.source || '').trim().toLowerCase();
+    const raw = String(q.source || '').trim().toLowerCase();
+    const normalized = raw.replace(/[_\s-]+/g, '');
+    const match = SOURCES.find((s) => s.toLowerCase().replace(/[_\s-]+/g, '') === normalized);
+    if (!match) continue;
     const qtext = oneLine(q.text);
-    if (!SOURCES.includes(source) || !qtext) continue;
-    const key = `${source}\u0000${qtext.toLowerCase()}`;
+    if (!qtext) continue;
+    const key = `${match}\u0000${qtext.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ source, text: qtext });
+    out.push({ source: match, text: qtext });
   }
   out.sort((a, b) => SOURCES.indexOf(a.source) - SOURCES.indexOf(b.source));
   return out;
@@ -431,7 +457,7 @@ async function addReadmes(rows, execGh) {
   }
 }
 
-async function labelRows(rows, featureText, callModel) {
+async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
   const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
   let batch = [];
   let size = 0;
@@ -448,7 +474,9 @@ async function labelRows(rows, featureText, callModel) {
   });
   if (batch.length) batches.push(batch);
   for (const b of batches) {
-    const out = parseJsonObject(await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' }));
+    const raw = await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' });
+    writeRawLog(featuresRoot, slug, 'label', raw);
+    const out = parseJsonObject(raw);
     const list = out && Array.isArray(out.labels) ? out.labels : [];
     const inBatch = new Set(b.map(([i]) => i));
     for (const l of list) {
@@ -473,6 +501,26 @@ function toWriterRow(row) {
     lastCommit: row.lastCommit || 'unknown',
     reason: row.reason || 'not labelled',
   };
+}
+
+// ---------- raw answer logging ----------
+
+// Logs the raw model response for a phase to <featuresRoot>/<slug>/.prior-art/<ISO time>.log.
+// Each call appends a <<RAW>> block with phase, retry count, the raw answer, and parse outcome.
+function writeRawLog(featuresRoot, slug, phase, raw, { parseResult, parseError, retry } = {}) {
+  const logDir = path.join(featuresRoot, slug, '.prior-art');
+  fs.mkdirSync(logDir, { recursive: true });
+  const now = new Date();
+  const logFile = path.join(logDir, `${now.toISOString()}.log`);
+  const lines = [];
+  lines.push(`<<RAW phase=${phase}>>`);
+  if (retry !== undefined) lines.push(`retry: ${retry}`);
+  lines.push(`answer: ${raw}`);
+  if (parseResult !== undefined) lines.push(`parsed: ${JSON.stringify(parseResult)}`);
+  if (parseError) lines.push(`parse error: ${parseError}`);
+  lines.push(`<<END RAW>>`);
+  fs.appendFileSync(logFile, lines.join('\n') + '\n');
+  return path.basename(logFile);
 }
 
 // ---------- the task ----------
@@ -504,10 +552,36 @@ async function runFeatureSearch(opts) {
   let ran = [];
   let rows = [];
   let queries = [];
+  let queryText = '';
   try {
-    queries = parseQueries(await callModel(buildQueryPrompt(featureText), { phase: 'queries' }));
-    if (!queries.length) ran = [{ source: 'model', text: 'query writing', error: 'the model wrote no usable queries' }];
+    queryText = await callModel(buildQueryPrompt(featureText), { phase: 'queries' });
+    queries = parseQueries(queryText);
+    if (!queries.length) {
+      // Log the raw answer from the first attempt.
+      const logName = writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: 'parser returned zero queries' });
+      // Single retry: quote the parse error back to the model and ask again.
+      const retryPrompt = [
+        'You previously failed to produce valid search queries. The parser rejected the response and returned zero queries.',
+        'Original response (first 500 chars):',
+        queryText.slice(0, 500),
+        'Sources to use: ' + SOURCES.join(', ') + '.',
+        'Sources are hyphen-separated lowercase words: github-repos, github-code, own-repos, scouted, npm, pypi, huggingface.',
+        'Answer with JSON only: {"queries":[{"source":"github-repos","text":"keyword query"}]}',
+        '',
+        featureText,
+      ].join('\n');
+      const retryText = await callModel(retryPrompt, { phase: 'queries' });
+      queries = parseQueries(retryText);
+      if (!queries.length) {
+        // Log the raw answer from the retry.
+        writeRawLog(featuresRoot, slug, 'queries', retryText, { retry: 1, parseError: 'parser returned zero queries after retry' });
+        // Failed line includes the first 300 chars of the original raw answer.
+        ran.push({ source: 'model', text: 'query writing', error: `the model wrote no usable queries after retry (raw: ${queryText.slice(0, 300)})` });
+      }
+    }
   } catch (err) {
+    // Log the raw answer from the failed call.
+    writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: oneLine(err && err.message) });
     ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
   }
   if (queries.length) {
@@ -515,7 +589,7 @@ async function runFeatureSearch(opts) {
     if (rows.length) {
       await addReadmes(rows, execGh);
       try {
-        const { labelled, missing } = await labelRows(rows, featureText, callModel);
+        const { labelled, missing } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
         rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : r));
         if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
       } catch (err) {

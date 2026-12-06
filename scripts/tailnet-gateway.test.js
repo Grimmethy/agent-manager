@@ -117,6 +117,44 @@ test('an owner connection is forwarded both ways, including a payload bigger tha
   assert.equal(back.length, big.length);
 }));
 
+test('wireRelayEnds: when the plugin closes first, everything already queued for a slow caller still arrives', async () => {
+  // Werkzeug sends Connection: close, so the plugin side closes right after its last byte. A phone on a mobile link takes a while
+  // to accept the data; the gateway must finish handing it over instead of throwing the queue away (2026-12-05: Feature Forge's
+  // 48 KB feature list never reached the phone, "Failed to fetch").
+  const {Duplex} = require('node:stream');
+  const received = [];
+  // A slow link: a chunk counts as delivered only when its write completes, and a destroyed socket drops writes still in flight.
+  const client = new Duplex({read() {}, write(chunk, enc, cb) { setTimeout(() => { if (!client.destroyed) received.push(chunk); cb(); }, 5); }});
+  const up = new Duplex({read() {}, write(chunk, enc, cb) { cb(); }});
+  gw.wireRelayEnds(client, up);
+  up.pipe(client);
+  const body = Buffer.alloc(200000, 'z');
+  for (let i = 0; i < body.length; i += 16384) up.push(body.subarray(i, i + 16384));
+  up.push(null);                                   // the plugin's last byte...
+  up.on('end', () => up.destroy());                // ...then it closes the connection
+  await new Promise(r => client.on('finish', r).on('close', r));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(Buffer.concat(received).length, body.length);
+});
+
+test('wireRelayEnds: an error on the plugin side still tears down both sides at once', () => {
+  const {Duplex} = require('node:stream');
+  const client = new Duplex({read() {}, write(c, e, cb) { cb(); }});
+  const up = new Duplex({read() {}, write(c, e, cb) { cb(); }});
+  gw.wireRelayEnds(client, up);
+  up.destroy(new Error('ECONNRESET'));
+  return new Promise(r => setImmediate(() => { assert.ok(client.destroyed); assert.ok(up.destroyed); r(); }));
+});
+
+test('wireRelayEnds: the caller going away closes the plugin side', () => {
+  const {Duplex} = require('node:stream');
+  const client = new Duplex({read() {}, write(c, e, cb) { cb(); }});
+  const up = new Duplex({read() {}, write(c, e, cb) { cb(); }});
+  gw.wireRelayEnds(client, up);
+  client.destroy();
+  return new Promise(r => setImmediate(() => { assert.ok(up.destroyed); r(); }));
+});
+
 test('a refused caller is closed before ANYTHING reaches the upstream, and the refusal is logged with the login', () => withGateway(async ({port, up, logs}) => {
   const back = await roundTrip(port, '127.0.0.4', Buffer.from('let me in'));
   assert.equal(back.length, 0);
