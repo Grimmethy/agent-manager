@@ -19,15 +19,16 @@ const { getConfig } = require('../src/config.js');
 const { runFeatureSearch } = require('../src/search/feature-search.js');
 
 function parseArgs(argv) {
-  const out = { slug: null, items: null, featuresRoot: null };
+  const out = { slug: null, items: null, featuresRoot: null, project: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--items') out.items = String(argv[++i] || '').split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--features-root') out.featuresRoot = argv[++i];
+    else if (a === '--project') out.project = argv[++i];
     else if (!a.startsWith('--') && !out.slug) out.slug = a;
     else throw new Error(`unknown argument ${a}`);
   }
-  if (!out.slug) throw new Error('usage: feature-search.js <slug> [--items FF-3,FF-4] [--features-root DIR]');
+  if (!out.slug && !out.project) throw new Error('usage: feature-search.js <slug> [--items FF-3,FF-4] [--features-root DIR] [--project MASTER-REPO]');
   if (out.items && !out.items.length) throw new Error('--items needs at least one item id');
   return out;
 }
@@ -40,6 +41,35 @@ async function main() {
     process.stderr.write(`${e.message}\n`);
     process.exit(2);
   }
+
+  // If --project is specified, run the project research flow
+  if (args.project) {
+    const { defaultWebSearch, defaultWebFetch } = require('../src/search/web-tools.js');
+    try {
+      // Check if web tools are installed by calling the default functions
+      defaultWebSearch();
+      defaultWebFetch();
+    } catch (e) {
+      process.stderr.write(`${e.message}\n`);
+      process.exit(2);
+    }
+
+    const { runProjectResearch } = require('../src/search/project-research-runner.js');
+    try {
+      const r = await runProjectResearch({
+        webSearch: defaultWebSearch,
+        webFetch: defaultWebFetch,
+        callModel: require('../src/search/call-model.js').defaultCallModel,
+        masterRepo: args.project,
+      });
+      process.stdout.write(`${JSON.stringify({ project: args.project, status: r.status, files: r.files.length, proposed: r.proposed.count, grill: r.grill.appended })}\n`);
+    } catch (e) {
+      process.stderr.write(`project-research: ${e && e.message}\n`);
+      process.exit(2);
+    }
+    return;
+  }
+
   const cfg = getConfig();
   const githubRoot = path.dirname(cfg.repoRoot);
   const featuresRoot = args.featuresRoot || process.env.FEATURE_SEARCH_FEATURES_ROOT || path.join(githubRoot, 'feature-forge', 'features');

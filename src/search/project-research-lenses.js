@@ -139,7 +139,7 @@ async function parts({ callModel, webSearch, webFetch, skip }) {
 
 async function safetyAndRegulatory({ callModel, webSearch, webFetch, skip }) {
   if (skip) {
-    return { lens: 'safety-and-regulatory', claims: [], skipped: true, skipReason: skip };
+    return { lens: 'safety-regulatory', claims: [], skipped: true, skipReason: skip };
   }
   const query = 'safety standards and regulations applicable to the described feature';
   const results = await webSearch(query);
@@ -155,7 +155,7 @@ async function safetyAndRegulatory({ callModel, webSearch, webFetch, skip }) {
     const parsed = Array.isArray(extracted) ? extracted : [];
     for (const c of parsed) {
       claims.push({
-        lens: 'safety-and-regulatory',
+        lens: 'safety-regulatory',
         source: url,
         claim: c.claim || c.text || '',
         standard: c.standard || c.regulation || null,
@@ -163,7 +163,7 @@ async function safetyAndRegulatory({ callModel, webSearch, webFetch, skip }) {
       });
     }
   }
-  return { lens: 'safety-and-regulatory', claims };
+  return { lens: 'safety-regulatory', claims };
 }
 
 // ---------- Lens 5: reusable software ----------
@@ -215,8 +215,8 @@ function validateLenses(results) {
     const text = claim.claim || '';
     const source = claim.source || '';
 
-    // Reject claims without a link or [V]/[U] mark
-    if (!hasLink(text) && !hasLink(source) && !hasEvidenceMark(text)) {
+    // Reject claims without a link in the claim text or [V]/[U] mark
+    if (!hasLink(text) && !hasEvidenceMark(text)) {
       violations.push({ claim, reason: 'claim lacks a link and has no [V] or [U] evidence mark' });
     }
 
