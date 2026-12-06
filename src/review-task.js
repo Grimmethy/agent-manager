@@ -533,6 +533,16 @@ function formatSkipPathSection(sp) {
  * The actual review logic, independent of the CLI/stdout wrapper below -- exported (via
  * the reviewTask wrapper) so tests can call it directly with a fake localMajorityVote.
  */
+// Deterministic pre-vote refusal (2026-12-01 incident): an adhoc implement draft whose record holds neither an implementResponse nor a rawDiff has no code to judge, so no vote is spent on it. A draft that resolved no-changes-needed, decompose or research is not an implement draft and is left alone.
+const EMPTY_DRAFT_EXEMPT_RESOLUTIONS = ['no-changes-needed', 'decompose', 'research'];
+function emptyAdhocDraftReason(task) {
+  if (!task || task.domain !== 'adhoc') return null;
+  if (EMPTY_DRAFT_EXEMPT_RESOLUTIONS.includes(task.adhocResolution)) return null;
+  const implEmpty = typeof task.implementResponse !== 'string' || task.implementResponse.trim() === '';
+  const diffEmpty = typeof task.rawDiff !== 'string' || task.rawDiff.trim() === '';
+  return implEmpty && diffEmpty ? 'the draft is empty: no code and no diff' : null;
+}
+
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {
   // Resolved here rather than as a static default param, same reasoning as
   // local-draft.js's draftTask() -- the right backend depends on the task's reasoning
@@ -575,6 +585,12 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
     ? (opts) => baseMajorityVote({ ...profileOverrides, ...opts })
     : baseMajorityVote;
   appendHistoryEvent(task, 'review-started');
+
+  const emptyReason = emptyAdhocDraftReason(task);
+  if (emptyReason) {
+    appendHistoryEvent(task, 'needs-work', emptyReason);
+    return { succeeded: true, verdict: 'needs-work', blockedReason: emptyReason, blockedStage: 'review', reasons: [emptyReason] };
+  }
 
   const earlyResult = runEarlyGates({ task, recordModelOutcome, secondBrainDir, repoRoot });
   if (earlyResult) return earlyResult;
