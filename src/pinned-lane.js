@@ -167,7 +167,10 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
 }
 
 // Settle ONE pin. Returns { settled, gatewayStopped, reason }.
-function settlePin(pin, { env = process.env, gateway = gw, force = false } = {}) {
+// When the pin is settled (task has left the lane), the optional `onSettled`
+// callback is invoked with (pin, result) so an external listener can record
+// the lifecycle (e.g. src/task-state-hook.js appends to pinned-lane-logs.json).
+function settlePin(pin, { env = process.env, gateway = gw, force = false, onSettled } = {}) {
   const position = force ? 'left' : taskPosition(pin);
   if (position !== 'left') return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position };
   // A lane that was already on before the pin (switched on by the dial or the burn manager, not by this one-task pin) stays on and its gateway stays up: it claims its next task.
@@ -179,12 +182,14 @@ function settlePin(pin, { env = process.env, gateway = gw, force = false } = {})
   const stopped = pin.gatewayStartedByPin === false ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
   if (!stopped.ok) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: false, error: stopped.error };
   try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  return { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: true };
+  const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: true };
+  if (typeof onSettled === 'function') onSettled(pin, result);
+  return result;
 }
 
 function settlePins(opts = {}) {
   const env = opts.env || process.env;
-  return listPins(env).map((pin) => settlePin(pin, { env, gateway: opts.gateway || gw }));
+  return listPins(env).map((pin) => settlePin(pin, { env, gateway: opts.gateway || gw, onSettled: opts.onSettled }));
 }
 
 // Write (or clear) the pinnedWorker stamp on a task record. When `laneId` is null/undefined the stamp is removed; otherwise it is set to `laneId`.
@@ -244,7 +249,7 @@ function unpinLane(laneId, opts = {}) {
     task.history.push({ stage: 'operator-assigned', at: new Date().toISOString(), detail: `unpinned from cloud lane ${laneId}` });
     writeJsonAtomic(taskPath, task);
   }
-  return settlePin(pin, { env, gateway: opts.gateway || gw, force: false });
+  return settlePin(pin, { env, gateway: opts.gateway || gw, force: false, onSettled: opts.onSettled });
 }
 
 // Unpin a task by taskId (and optional laneId). Handles the stale-record-stamp case: when the
