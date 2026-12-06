@@ -16,6 +16,9 @@
 // are kept, the search is done and a "labels: pending (GPU busy)" line says how many are not labelled yet; when query writing
 // cannot get its turn, an existing done/nothing-found prior-art.md is left unchanged, otherwise the search is written failed
 // so the overseer re-runs it on its next pass.
+// Overflow (design D4, src/search/prior-art-overflow.js, docs/design/D4-prior-art-overflow.md): before either of those, a busy-GPU
+// error sends that one model call to Haiku through a cloud lane's gateway; only when the overflow also fails does the busy handling
+// above apply. A real local error never goes to Haiku. prior-art.md then lists "- model: haiku (overflow) for <steps>: ...".
 //
 // Steps of one run:
 //   1. A model writes the queries ({source, text}) from the feature's request.md, plan.md and checklist.md
@@ -312,16 +315,34 @@ function answerText(res) {
 }
 
 // `call` is injectable for tests; the live one is the local client behind the sweep GPU lock.
-function defaultCallModel({ call } = {}) {
+// `overflow` (design D4, src/search/prior-art-overflow.js): the call used only when the local GPU was busy (isArbiterWait). Live default:
+// the first cloud lane's gateway (Haiku). With an injected `call` and no `overflow`, there is no overflow. The returned function lists the
+// phases that overflowed in .overflowed, so the run can record "model: haiku (overflow)".
+// Which overflow call a run gets: the one passed in; else, for the live local call (none injected), the live Haiku overflow; else none.
+function overflowFor({ callInjected, overflow, make = () => require('./prior-art-overflow.js').makeOverflowCall() }) {
+  if (overflow !== undefined) return overflow;
+  return callInjected ? null : make();
+}
+
+function defaultCallModel({ call, overflow } = {}) {
+  const callInjected = !!call;
   if (!call) {
     refuseUnderTest('model');
     call = require('../lib/sweep-gpu-lock.js').lockedModelFn(require('../local-client.js').call, { phase: 'feature-search' });
   }
-  return async (prompt, opts = {}) => {
+  overflow = overflowFor({ callInjected, overflow });
+  const overflowed = [];
+  const fn = async (prompt, opts = {}) => {
     const format = opts.phase === 'label' ? LABEL_SCHEMA : QUERY_SCHEMA;
-    const res = await call({ prompt, think: false, format, temperature: 0.2, numPredict: 2000, source: 'feature_search', allowSideFindings: false });
+    const phase = opts.phase === 'label' ? 'labelling' : 'query writing';
+    const run = overflow
+      ? require('./prior-art-overflow.js').withOverflow(call, overflow, { isBusy: isArbiterWait, onOverflow: () => { if (!overflowed.includes(phase)) overflowed.push(phase); } })
+      : call;
+    const res = await run({ prompt, think: false, format, temperature: 0.2, numPredict: 2000, source: 'feature_search', allowSideFindings: false });
     return answerText(res);
   };
+  fn.overflowed = overflowed;
+  return fn;
 }
 
 // ---------- pacing and source runners ----------
@@ -684,6 +705,8 @@ async function runFeatureSearch(opts) {
       }
     }
   }
+  // Design D4: say which model steps ran on the Haiku overflow because the local GPU was busy.
+  if (callModel.overflowed && callModel.overflowed.length) ran.push({ source: 'model', text: `haiku (overflow) for ${callModel.overflowed.join(', ')}: the local GPU was busy` });
   // Any query or model step that did not complete makes the whole search failed (retried later), never nothing-found.
   if (ran.some((q) => q.error)) status = 'failed';
   else status = rows.length ? 'done' : 'nothing-found';
@@ -708,6 +731,7 @@ module.exports = {
   parseQueries,
   answerText,
   defaultCallModel,
+  overflowFor,
   QUERY_SCHEMA,
   makePacer,
   SOURCES,
