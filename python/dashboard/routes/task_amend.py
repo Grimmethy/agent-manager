@@ -1,13 +1,15 @@
 """Amend a blocked / needs-clarification task, and insert a piece into a coordinating hub.
 
 Routes:
-  POST /api/task/<state>/<task_id>/amend   (state: blocked | needs-clarification)
-  POST /api/hub/<hub_id>/insert-piece      (exactly one of before / after)
+  POST /api/task/<state>/<task_id>/amend            (state: blocked | needs-clarification)
+  POST /api/task/pending/<task_id>/correct-criteria  (operator correction of acceptance criteria)
+  POST /api/hub/<hub_id>/insert-piece                (exactly one of before / after)
 """
 import json
 import os
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request
@@ -19,6 +21,36 @@ AMEND_STATES = ("blocked", "needs-clarification")
 UNCLAIMED_STATES = ("adhoc", "pending")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HUB_ADD_PIECE = REPO_ROOT / "src" / "hub-add-piece.js"
+
+
+# ---------------------------------------------------------------------------
+# Pending-record criteria correction
+# ---------------------------------------------------------------------------
+# An operator may need to fix acceptance criteria on a task that is stuck in
+# pending/ because every retry replayed the same wrong spec.  The requeue route
+# refuses ("already has a task in pending") and /answer only works for
+# needs-clarification -- so this is the only in-place correction path that does
+# not move the record or reset its retry count.
+#
+# Refused while a drafting lane is holding the task: the lane is mid-stream on
+# the bad spec and the correction would race its output.  The caller must wait
+# for the lane to finish (or abandon) before correcting.
+
+
+def amend_block_format(task_id: str, operator_id: str, text: str, now_iso: str) -> str:
+    """Format a dated CORRECTED CRITERIA block for appending to a task's text.
+
+    Defined in one place so the amend route and the lane's prompt builder both
+    render the same shape -- the prompt builder only appends the block when the
+    task text already contains a CORRECTED CRITERIA marker, so the format must
+    be parseable by both sides.
+    """
+    return (
+        f"\n---\n"
+        f"CORRECTED CRITERIA ({now_iso} by {operator_id})\n"
+        f"{text}\n"
+        f"---\n"
+    )
 
 
 def _pipeline_queue_dir():
@@ -51,6 +83,101 @@ def _apply_amendment(record, raw_text, files, reason, from_state=None):
         event["from"] = from_state
     history.append(event)
     return record
+
+
+def _find_lane_holding(qdir: Path, task_id: str):
+    """Return the lane instance id that is currently drafting this task, or None.
+
+    A lane holds a task by placing a copy at queue/drafting/<lane-id>/<task-id>.json.
+    Pure read, no write -- callers decide whether to refuse or proceed.
+    """
+    drafting_root = qdir / "drafting"
+    if not drafting_root.is_dir():
+        return None
+    try:
+        for lane_dir in drafting_root.iterdir():
+            if not lane_dir.is_dir():
+                continue
+            if (lane_dir / f"{task_id}.json").is_file():
+                return lane_dir.name
+    except OSError:
+        return None
+    return None
+
+
+def amend_pending_criteria(task_id: str, operator_id: str, correction_text: str, qdir: Path):
+    """Append a dated CORRECTED CRITERIA block to a pending task's text in place.
+
+    Returns (record, error_response) where exactly one of them is None:
+      - success: (updated_record, None)
+      - not found: (None, (jsonify({...}), 404))
+      - lane holds it: (None, (jsonify({...}), 409))
+      - empty correction: (None, (jsonify({...}), 400))
+
+    Does NOT move the record, does NOT touch retry_count, does NOT re-trigger
+    the requeue route's "already pending" refusal.
+    """
+    if not correction_text or not correction_text.strip():
+        return (None, (jsonify({"ok": False, "error": "correction text is required"}), 400))
+
+    record_file = qdir / "pending" / f"{task_id}.json"
+    if not record_file.is_file():
+        return (None, (jsonify({"ok": False, "error": f"no task '{task_id}' in pending/"}), 404))
+
+    record = json.loads(record_file.read_text(encoding="utf-8"))
+
+    lane = _find_lane_holding(qdir, task_id)
+    if lane:
+        return (None, (
+            jsonify({
+                "ok": False,
+                "error": f"task {task_id} is currently being worked on by lane {lane}; amend after the lane completes or abandons the task.",
+            }),
+            409,
+        ))
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    block = amend_block_format(task_id, operator_id, correction_text.strip(), now_iso)
+    pc = record.setdefault("promptContext", {})
+    pc["rawText"] = (pc.get("rawText") or "") + block
+
+    record.setdefault("history", []).append({
+        "ts": now_iso,
+        "actor": operator_id,
+        "action": "corrected_criteria",
+        "summary": correction_text[:80],
+    })
+
+    tmp = record_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, record_file)
+    return (record, None)
+
+
+@task_amend_bp.route("/api/task/pending/<task_id>/correct-criteria", methods=["POST"])
+def api_task_correct_pending_criteria(task_id):
+    """Operator correction of acceptance criteria on a stuck pending task.
+
+    Appends a dated CORRECTED CRITERIA block to the task's promptContext.rawText
+    (the text the lane actually reads) and logs a history row.  Does not move
+    the record and does not reset retry_count.  Refused with 409 while a drafting
+    lane holds the task, because the lane is mid-stream on the bad spec.
+    """
+    body = request.get_json(silent=True) or {}
+    correction = str(body.get("correction") or "").strip()
+    operator_id = (body.get("operator") or body.get("operatorId") or "").strip() or "operator"
+    if not correction:
+        return jsonify({"ok": False, "error": "correction is required"}), 400
+
+    from app import queue_dir as _queue_dir
+    qdir = _queue_dir()
+    if qdir is None:
+        return jsonify({"ok": False, "error": "AGENT_MANAGER_PIPELINE_DIR is not set"}), 500
+
+    record, err = amend_pending_criteria(task_id, operator_id, correction, qdir)
+    if err is not None:
+        return err
+    return jsonify({"ok": True, "id": task_id, "corrected": True, "task": record}), 200
 
 
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])

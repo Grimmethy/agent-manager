@@ -256,5 +256,140 @@ class RequeueCauseFixedTest(AnswerClarificationTest):
         )
 
 
+class PendingCriteriaCorrectTest(AnswerClarificationTest):
+    """POST /api/task/pending/<id>/correct-criteria -- in-place operator correction.
+
+    Covers the leaf that fixes HUB1280-02's "no route can correct a pending
+    task's text" gap: the correction appends a dated block to promptContext.rawText
+    (which the lane reads), logs a history row, leaves the record in pending/
+    and its retry count alone, and refuses with 409 while a drafting lane holds
+    the task.
+    """
+
+    def _pending(self, task_id, extra=None):
+        task = {
+            "id": task_id,
+            "status": "pending",
+            "history": [],
+            "promptContext": {"rawText": "original task text"},
+            "retry_count": 2,
+            **(extra or {}),
+        }
+        (self.queue / "pending" / "drafting").mkdir(parents=True, exist_ok=True)
+        (self.queue / "pending").mkdir(parents=True, exist_ok=True)
+        (self.queue / "adhoc").mkdir(parents=True, exist_ok=True)
+        (self.queue / "needs-clarification").mkdir(parents=True, exist_ok=True)
+        (self.queue / "pending" / f"{task_id}.json").write_text(json.dumps(task))
+        return task
+
+    def _drafting_hold(self, task_id, lane="lane-alpha"):
+        """Place a copy of the task in a drafting lane to simulate a hold."""
+        drafting_dir = self.queue / "drafting" / lane
+        drafting_dir.mkdir(parents=True, exist_ok=True)
+        src = (self.queue / "pending" / f"{task_id}.json")
+        drafting_dir.joinpath(f"{task_id}.json").write_text(src.read_text())
+
+    def test_amend_appends_block_and_history_and_stays_in_pending(self):
+        self._pending("t1")
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "use option B instead of A"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["corrected"])
+
+        data = json.loads((self.queue / "pending" / "t1.json").read_text())
+        self.assertIn(
+            "CORRECTED CRITERIA",
+            data["promptContext"]["rawText"],
+            "the block header must be in the text the lane reads",
+        )
+        self.assertIn(
+            "use option B instead of A",
+            data["promptContext"]["rawText"],
+            "the operator's correction must be in the block body",
+        )
+        self.assertIn(
+            "original task text",
+            data["promptContext"]["rawText"],
+            "the original text must be preserved, not replaced",
+        )
+        stages = [h.get("action") or h.get("stage") for h in data.get("history") or []]
+        self.assertIn(
+            "corrected_criteria",
+            stages,
+            "history must record the correction event",
+        )
+        # Record stayed in pending/ -- the amend must not move it.
+        self.assertTrue(
+            (self.queue / "pending" / "t1.json").is_file(),
+            "the task must remain in pending/",
+        )
+        self.assertFalse(
+            (self.queue / "adhoc" / "t1.json").exists(),
+            "the amend must not move the task to adhoc",
+        )
+
+    def test_amend_does_not_reset_retry_count(self):
+        self._pending("t1", extra={"retry_count": 3})
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "fix the retention window"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        data = json.loads((self.queue / "pending" / "t1.json").read_text())
+        self.assertEqual(
+            data.get("retry_count"), 3,
+            "the amend must not touch the retry counter",
+        )
+
+    def test_amend_refuses_when_lane_is_drawing(self):
+        self._pending("t1")
+        self._drafting_hold("t1", lane="lane-alpha")
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "fix it"},
+        )
+        self.assertEqual(resp.status_code, 409, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertIn(
+            "currently being worked on by lane",
+            body.get("error", ""),
+            "the refusal must name the holding lane",
+        )
+        # The pending file is untouched on refusal.
+        txt = (self.queue / "pending" / "t1.json").read_text()
+        self.assertNotIn("CORRECTED CRITERIA", txt)
+
+    def test_prompt_builder_includes_corrected_block(self):
+        """The lane reads promptContext.rawText; a corrected task must surface the block."""
+        self._pending("t1")
+        self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": "use option B instead of A"},
+        )
+        data = json.loads((self.queue / "pending" / "t1.json").read_text())
+        raw = data["promptContext"]["rawText"]
+        self.assertIn("CORRECTED CRITERIA", raw)
+        self.assertIn("use option B instead of A", raw)
+
+    def test_route_refuses_with_empty_correction(self):
+        self._pending("t1")
+        resp = self.client.post(
+            "/api/task/pending/t1/correct-criteria",
+            json={"correction": ""},
+        )
+        self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+
+    def test_route_returns_404_for_missing_task(self):
+        resp = self.client.post(
+            "/api/task/pending/does-not-exist/correct-criteria",
+            json={"correction": "fix it"},
+        )
+        self.assertEqual(resp.status_code, 404, resp.get_data(as_text=True))
+
+
 if __name__ == "__main__":
     unittest.main()
