@@ -467,7 +467,7 @@ async function call(opts, maxRetries = 2) {
 // background pipeline stage, not human-blocking, so wall-clock is the cheap axis. The
 // real gap AC-4 sat next to -- this copy having drifted out of parity (no try/catch, no
 // voteErrors despite review-task.js reading it, no early-exit) -- is closed instead.
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, model, effort, timeoutMs, taskId, stage }) {
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, model, effort, timeoutMs, taskId, stage, callFn = call }) {
   const votes = [];
   const voteErrors = [];
   for (let i = 0; i < n; i++) {
@@ -477,7 +477,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
       // the SIDE-FINDING channel is pure noise here. Parity with local-client.js's
       // majorityVote (see its note for the needs_clarification_triage incident). taskId/
       // stage still threaded for call()'s hard-failure-audit log.
-      result = await call({ prompt, think: false, temperature, model, effort, timeoutMs, taskId, stage, allowSideFindings: false }, 1);
+      result = await callFn({ prompt, think: false, temperature, model, effort, timeoutMs, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own
       // retry above) -- must not abort the other n-1 votes, which may well succeed under
