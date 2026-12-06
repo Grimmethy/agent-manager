@@ -4,6 +4,10 @@ This file is a glossary of terms used in this repository. It is a glossary and n
 
 ## Language
 
+**Pinned task**:
+One pending task bound to one switched-off cloud lane (see `docs/agents/lanes.md`, "Pinned lanes"). The pin turns that lane and its gateway on for that one task and turns them off again when the task has left the lane. A lane holds at most one pin. A pin is **waiting** (the task is in `queue/pending/`, stamped for the lane), **working** (the task is in `queue/drafting/<lane>/`) or **left** (settled). Settling is event-driven: there is no timer and no count.
+_Avoid_: "activate lane" (the lane is not put in a mode; only one task is pinned to it)
+
 **Task Source**:
 A priority-ranked generator, registered via `registerTaskSource`, that produces tasks for the queue (e.g. `adhoc`, `deep_dive`, `backlog_fulfillment`). The priority ladder between task sources determines claim order. Sources come from this repo's `src/task-sources.js` **and** from any out-of-tree plugin loaded via `AGENT_MANAGER_REGISTER_PATH` — the programming-hygiene sources (`observability_*`, `performance_*`, `function_length_*`, `arch_*`, `unused_export`) live in the **agent-manager-hygiene** plugin, not here. See `docs/PLUGIN_API.md`.
 _Avoid_: source (ambiguous with the `source` field below — always say "task source" for the generator)

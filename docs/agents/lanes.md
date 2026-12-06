@@ -242,6 +242,24 @@ result is stored on the task (`task.scriptResult`), the task gets `terminalDispo
 `provider: "script"` (no model, no reviewer; see the entry-fields table); `lanes.example.json` ships a disabled example. The plugin that owns the source (llm-tuner's `tuning_experiment`) registers the handler and the lane's `taskClasses` names that source. Tests:
 `src/script-handler-registry.test.js`, `src/local-draft-script-handler.test.js`, `scripts/local-worker-recorded.test.js`.
 
+## Pinned lanes
+
+A cloud lane is normally off. An operator can **pin** one pending task to an off cloud lane (`src/pinned-lane.js`, `pinTaskToLane`). The lane and its gateway go on for that one task and off again once the task has left the lane.
+
+The pin runs in this order, so a failure part way leaves the lane off:
+
+1. Checks only, nothing changes: the lane is a cloud lane, its own switch is off, no other task is pinned to it, the task is in `queue/pending/` (or `queue/adhoc/` with its dependencies merged, or `queue/review/`) and is not stamped for another lane, the task is claimable on this node, and a gateway unit serves the lane.
+2. Write the pin record, `<pinsDir>/<lane>.json`. `pinsDir` is `AGENT_MANAGER_PINNED_LANES_DIR`, or `~/.local/state/agent-manager/pinned-lanes` by default.
+3. Start the gateway, unless it already runs. On failure the pin is settled (the gateway is stopped only if this pin started it) and the call throws.
+4. Stamp `pinnedWorker` on the task. The lane's claim takes the stamp off, and the picker hands a pinned task only to its lane.
+5. Switch the lane on. This is last, so the lane never sees an unpinned queue.
+
+The gateway unit is found by port: `gatewayUnitFor` (`src/gateway-control.js`) matches the lane's `OLLAMA_URL` port against `CLOUD_PROVIDERS_PORT` in the systemd user units, or uses `src/lane-gateway-map.js`. When no unit matches, the pin is refused with `no cloud-providers gateway unit serves <lane>`.
+
+Refusals, each with nothing changed: the lane is not a cloud lane, the lane is already on, the lane already has a pin, the task is not in `queue/pending/`, the task is stamped for another lane, the task is not claimable on this node, an adhoc task has an unmerged dependency, or no gateway unit serves the lane.
+
+**Settling is event-driven.** `settlePin` runs when the pipeline sees the task leave the lane. A pin is **waiting** while the task is in `pending/` stamped for the lane, **working** while the task is in `queue/drafting/<lane>/`, and **left** otherwise. A left pin switches the lane off first (it stops claiming), then stops the gateway, then removes the record. A gateway that will not stop keeps its record, so the next settle retries. There is no timer and no count, and no new poll is added: the only bound is the one task.
+
 ## Tests
 
 `src/worker-model-override.test.js`, `scripts/model-override-reset.test.js` (override read, effective model, restore on clear), `src/lanes.test.js` (registry parsing, validation, fail-closed, id/endpoint collisions, CLI), `src/next-claimable-task.test.js` (allowlist),
