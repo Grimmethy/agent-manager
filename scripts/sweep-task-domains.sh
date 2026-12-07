@@ -185,6 +185,28 @@ for (const proj of uniqueProjects) {
       }
       if (!(task.domain in currentDomains)) continue;
 
+      // Hold tasks whose dependsOn ids have not yet landed in queue/done/<id>.json.
+      const deps = Array.isArray(task.dependsOn) ? task.dependsOn : [];
+      if (deps.length > 0) {
+        const doneHas = id => {
+          const root = path.join(queueDir, "done");
+          if (fs.existsSync(path.join(root, id + ".json"))) return true;
+          let names;
+          try { names = fs.readdirSync(root).filter(n => n.startsWith("_archived")); } catch { return false; }
+          return names.some(n => {
+            const dir = path.join(root, n);
+            if (fs.existsSync(path.join(dir, id + ".json"))) return true;
+            try { return fs.readdirSync(dir).some(m => fs.existsSync(path.join(dir, m, id + ".json"))); } catch { return false; }
+          });
+        };
+        const unresolved = deps.filter(id => !doneHas(id));
+        if (unresolved.length > 0) {
+          // stderr keeps stdout clean for the JSON summary.
+          console.error(`[sweep] held ${task.id || file} in ${subdir}: unresolved dependsOn ${unresolved.join(", ")}`);
+          continue;
+        }
+      }
+
       // Requeue: move from blocked/needs-clarification/hold to pending/.
       // Preserve premiumPriority, hub membership (stacked, dependsOn), etc.
       const pendingDir = path.join(queueDir, "pending");
