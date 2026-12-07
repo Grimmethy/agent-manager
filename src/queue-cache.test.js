@@ -288,3 +288,48 @@ test('readTaskCached reads a file the scan did not list directly, and reports a 
   const gone = readTaskCached(cache, path.join(dir, 'gone.json'));
   assert.deepEqual(gone, { task: null, mtimeMs: 0 });
 });
+
+test('a corrupt file in an open stage is recorded once across passes (edge-triggered)', (t) => {
+  const { dir } = setup(t, { 'bad.json': '{ not json' });
+  const first = scan(dir, BASE);
+  const recs = Object.values(first.cache.getParseFailures());
+  assert.equal(recs.length, 1);
+  assert.equal(recs[0].file, 'bad.json');
+  assert.equal(recs[0].dir, dir);
+  assert.ok(recs[0].error.length > 0 && recs[0].error.length <= 200);
+  assert.equal(recs[0].firstSeen, BASE);
+  const again = scan(dir, BASE + REVALIDATE_MS);
+  assert.equal(again.cache.stats.reads, 0);
+  const after = Object.values(again.cache.getParseFailures());
+  assert.equal(after.length, 1);
+  assert.equal(after[0].firstSeen, BASE);
+});
+
+test('fixing a recorded file clears its parse failure and the cleared state is saved', (t) => {
+  const { dir } = setup(t, { 'bad.json': '{ not json' });
+  assert.equal(Object.keys(scan(dir, BASE).cache.getParseFailures()).length, 1);
+  fs.writeFileSync(path.join(dir, 'bad.json'), JSON.stringify({ id: 'fixed', pad: 'xxxx' }));
+  const fixed = scan(dir, BASE + REVALIDATE_MS);
+  assert.deepEqual(fixed.tasks['bad.json'], { id: 'fixed', pad: 'xxxx' });
+  assert.deepEqual(fixed.cache.getParseFailures(), {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(cacheFileFor(dir), 'utf8')).parseFailures, {});
+});
+
+test('a corrupt file in the done directory is not recorded', (t) => {
+  const { root } = setup(t, {});
+  const done = path.join(root, 'done');
+  fs.mkdirSync(done);
+  fs.writeFileSync(path.join(done, 'old.json'), '{ not json');
+  const { cache, names } = scan(done, BASE);
+  assert.deepEqual(names, ['old.json']);
+  assert.deepEqual(cache.getParseFailures(), {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(cacheFileFor(done), 'utf8')).parseFailures, {});
+});
+
+test('the parse-failure record carries the file and error that the alert payload is built from', (t) => {
+  const { dir } = setup(t, { 'bad.json': '{ not json' });
+  const rec = Object.values(scan(dir, BASE).cache.getParseFailures())[0];
+  assert.equal(rec.file, 'bad.json');
+  assert.equal(typeof rec.error, 'string');
+  assert.ok(rec.error.length > 0);
+});

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import os
 import string
+import hashlib
+import tempfile
 import threading
 import time
 
@@ -27,6 +29,51 @@ def is_task_record(data) -> bool:
     """True only for a dict containing every key in _TASK_RECORD_KEYS. Guards the
     drafting rglob scan against non-task JSON (lists, strings, partial dicts)."""
     return isinstance(data, dict) and all(k in data for k in _TASK_RECORD_KEYS)
+
+# Queue-cache parse failures: src/queue-cache.js keeps them in the cache file's "parseFailures"
+# map (keyed by directory/file/mtime) and only for the open queue stages, never done/. This
+# mirrors the JS cacheRoot/cacheFileFor naming so Python reads the same cache file.
+_PARSE_FAILURE_OPEN_DIRS = ("pending", "adhoc", "review", "approved", "blocked", "needs-clarification")
+_QUEUE_CACHE_VERSION = 1
+
+
+def _queue_cache_file(dir_path) -> Path:
+    real = os.path.realpath(str(dir_path))
+    digest = hashlib.sha1(real.encode("utf-8")).hexdigest()[:12]
+    override = os.environ.get("AGENT_MANAGER_QUEUE_CACHE_DIR")
+    if override:
+        root = Path(override)
+    elif os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        root = Path("/dev/shm/agent-manager-queue-cache")
+    else:
+        root = Path(tempfile.gettempdir()) / "agent-manager-queue-cache"
+    return root / f"{digest}.json"
+
+
+def _parse_failure_records(qdir) -> list:
+    """Parse-failure records (dicts with file, dir, error, firstSeen) for the open queue
+    stages under qdir. Empty when the cache is disabled or nothing is recorded."""
+    if not qdir or os.environ.get("AGENT_MANAGER_QUEUE_CACHE", "").strip().lower() == "false":
+        return []
+    records = []
+    for stage in _PARSE_FAILURE_OPEN_DIRS:
+        state_dir = Path(qdir) / stage
+        if not state_dir.is_dir():
+            continue
+        try:
+            saved = json.loads(_queue_cache_file(state_dir).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, dict) or saved.get("version") != _QUEUE_CACHE_VERSION:
+            continue
+        if saved.get("dir") != os.path.realpath(str(state_dir)):
+            continue
+        failures = saved.get("parseFailures")
+        if not isinstance(failures, dict):
+            continue
+        records.extend(r for r in failures.values() if isinstance(r, dict))
+    return records
+
 
 @shared_misc_bp.route("/api/ping")
 def api_ping():
@@ -96,6 +143,15 @@ def api_alerts():
                 "level": "warn",
                 "body": f"Actioned entry's task is {e.get('taskStatus')} -- needs a look.",
             })
+
+    # Queue-cache parse failures: one alert per recorded unreadable/corrupt task file.
+    for rec in _parse_failure_records(qdir):
+        alerts.append({
+            "type": "parse_failure",
+            "file": rec.get("file"),
+            "directory": rec.get("dir"),
+            "error": rec.get("error"),
+        })
 
     # National-backfill event feed (progress-report.js writes alerts.json; see
     # alerts_path()). Was its own duplicate @app.route("/api/alerts") definition after
