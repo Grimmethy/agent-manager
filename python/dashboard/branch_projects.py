@@ -19,6 +19,9 @@ _lock = threading.Lock()
 _state = {"cache": {}, "thread": None}  # cache: real repo root -> {"at": epoch, "branches": [...], "error": str|None}
 _queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
 _current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
+_requested = {}  # real repo root -> how many scan_one_now asks were made (guarded by _lock)
+_served = {}  # real repo root -> the _requested count the last finished scan started with (guarded by _lock)
+_scan_done = threading.Condition(_lock)  # notified whenever a scan result is stored in _served
 
 # Per-project scan timeout: a single project's git fetch + per-branch work must finish within this window
 # or the project is marked errored and the queue keeps moving. Default 30 s (enough for a healthy repo on
@@ -157,6 +160,8 @@ def _refresh_stale(projects=None):
             _enqueue_locked(projects)
     try:
         for p in iter(_pop_next, None):
+            with _lock:
+                started = _requested.get(p["repoRoot"], 0)
             started_at = time.time()
             branches, err = _scan_bounded(p["repoRoot"], p["pipelineDir"])
             if err:
@@ -171,6 +176,8 @@ def _refresh_stale(projects=None):
                     "startedAt": started_at,
                     "finishedAt": time.time(),
                 }
+                _served[p["repoRoot"]] = started
+                _scan_done.notify_all()
                 _current["root"] = None
             if event_stream.digest(branches) != event_stream.digest(previous.get("branches")):
                 event_stream.announce("branch-list-changed", project=p["repoRoot"])
@@ -282,7 +289,7 @@ def scan_one_now(project_root_or_label):
     """Scan one project immediately, ahead of the queue. Used by the /scan-project route.
 
     Takes either a label or a repo root. Returns the cached entry (branches + error) for that project
-    after the scan completes (blocking up to BRANCH_SCAN_TIMEOUT_S). If the project is not registered,
+    after a scan that started after this call completes (waits up to BRANCH_SCAN_TIMEOUT_S + 0.5 s, queue time included). If the project is not registered,
     returns (None, "unknown project").
     """
     real = None
@@ -296,22 +303,28 @@ def scan_one_now(project_root_or_label):
     # Enqueue at front and wait for it
     project = next(p for p in registered_projects(None) if p["repoRoot"] == real)
     with _lock:
-        _enqueue_locked([project], front_root=real)
+        _requested[real] = _requested.get(real, 0) + 1
+        target = _requested[real]
+        # Front of the queue even when this root is being scanned right now: that scan started before this request, so it cannot satisfy it.
+        _queue[:] = [q for q in _queue if q["repoRoot"] != real]
+        _queue.insert(0, project)
         _ensure_thread_locked()
 
-    # Wait for this specific project to finish (or timeout)
-    deadline = time.time() + BRANCH_SCAN_TIMEOUT_S
-    while time.time() < deadline:
-        with _lock:
-            entry = _state["cache"].get(real)
-            if entry and (entry.get("branches") or entry.get("error")):
-                return entry, None
-        time.sleep(0.05)
-
-    # Timed out waiting for the queue to reach this project
+    # Wait until a scan that started after this call has stored its result (or the bound runs out).
+    # The bound includes time queued behind other roots; the +0.5 s lets the worker's own timeout write land first.
+    deadline = time.monotonic() + BRANCH_SCAN_TIMEOUT_S + 0.5
+    with _scan_done:
+        while _served.get(real, 0) < target:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _scan_done.wait(remaining)
+        served = _served.get(real, 0) >= target
     with _lock:
         entry = _state["cache"].get(real) or {}
-    return entry, entry.get("error") or f"Scan timed out waiting in queue"
+    if served:
+        return entry, entry.get("error")
+    return entry, f"Scan did not finish within {BRANCH_SCAN_TIMEOUT_S}s"
 
 
 def combined_branches(active_branches, active_root):
