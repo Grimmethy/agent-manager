@@ -101,3 +101,12 @@ Evidence for the exact head SHA on main: branch equals reviewed diff, merges cle
 
 **Critical state**:
 The critical state is one slot holding one task or one feature, offered first by every lane, before premium and before feature rank. It is only a claim-order rule: it does not switch a lane on, change a model, or bypass a lane's allowlist, the cloud pass cap, review, apply, or the merge checks. A second claim while the slot is taken is refused. See `docs/design-notes/critical-state.md`.
+
+**Pinned task**:
+One pending task bound to one switched-off cloud lane, with at most one pin per lane. The pin switches the lane on for that one task only (`src/pinned-lane.js`). Its position is one of three:
+- `waiting`: the task is in `queue/pending/`, or in `queue/review/`, stamped `pinnedWorker` for the lane.
+- `working`: the task file is in `queue/drafting/<lane>/`.
+- `left`: neither of the above (it went to review, was split, archived, claimed by another lane, or unpinned). The pin is then settled.
+
+Settling is event-driven: `settlePins()` runs when the node feed or the `pinned-lane` CLI calls it. There is no timer and no count; the only bound is the one task.
+_Avoid_: activate lane (a pin switches a lane on for one task; say "pin" or "switch on for the task" instead)
