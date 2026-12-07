@@ -47,7 +47,16 @@ async function runVoteAndDecide(ctx) {
   const voteErrorSuffix = voteResult.voteErrors && voteResult.voteErrors.length > 0
     ? `, ${voteResult.voteErrors.length} vote(s) hard-failed`
     : '';
-  const voteSummary = `votes: ${voteResult.realVoteCount}/${voteResult.requestedVotes} real${voteErrorSuffix}`;
+  const excludedCount = Array.isArray(voteResult.excludedVotes) ? voteResult.excludedVotes.length : 0;
+  const excludedSuffix = excludedCount > 0 ? `, ${excludedCount} vote(s) excluded by the capability check` : '';
+  const voteSummary = `votes: ${voteResult.realVoteCount}/${voteResult.requestedVotes} real${voteErrorSuffix}${excludedSuffix}`;
+
+  // 2026-12-07: zero counted votes means no reviewer read the change. That is a reviewer fault, never an approval and never a
+  // content block: throw a 'review-inconclusive' error so review-runner.sh treats it like an infra failure (the task stays in
+  // review/ for another round, bounded by its infra-requeue limit) instead of the adhoc pass-through approving it unread.
+  if (!voteResult.realVoteCount) {
+    throw new Error(`review-inconclusive: no vote was counted (${voteSummary}) -- reviewer fault, the change was not read; retry`);
+  }
 
   if (!voteResult.confident || !voteResult.verdict) {
     // brain-dump bd-1788725054994: Tasks 13/18/20/24 were requeued solely on 3/3
