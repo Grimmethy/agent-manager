@@ -1134,6 +1134,7 @@ async function runPlanPass(task, {
       task.contextProvenance = buildContextProvenance({ grounding, orient: orientResult, task, substanceGated });
     } catch (e) {
       console.warn(`[local-draft] context-provenance failed for ${task.id}: ${e.message}`);
+      appendHistoryEvent(task, 'advisory', `context-provenance failed (non-fatal): ${String(e && e.message || e).slice(0, 160)}`);
     }
   }
 
