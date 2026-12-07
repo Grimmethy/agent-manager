@@ -952,7 +952,24 @@ function resolveNeedsHuman(ctx) {
 // subTaskProposals, needsClarification) and returns a draftTask-shaped verdict. Provider-
 // neutral: reads only `result.response` / `result.degenerate` and stages the worktree's
 // diff. `retriedForTurnBudget` only tunes the "did not end with RESOLUTION" note.
-function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false, maxTurns = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35 }) {
+// In-process in-flight guard (no file locks, no timers). A second call for the same key
+// while one is still running returns early instead of re-running the work.
+const inFlight = new Set();
+
+function resolveAgenticDraft(task, args = {}) {
+  const key = (task && (task.id || task.target)) || null;
+  if (key !== null && inFlight.has(key)) {
+    return { succeeded: false, blocked: true, blockedReason: `resolveAgenticDraft already in flight for ${key}; duplicate call skipped`, response: '' };
+  }
+  if (key !== null) inFlight.add(key);
+  try {
+    return resolveAgenticDraftInner(task, args);
+  } finally {
+    if (key !== null) inFlight.delete(key);
+  }
+}
+
+function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false, maxTurns = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35 }) {
   const summary = (result && result.response) || '';
   // Both cleared on every outcome; set true again below only for the specific
   // draft-stage blocks a redraft could plausibly fix, which reject-retry-check.js then

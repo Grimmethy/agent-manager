@@ -123,7 +123,12 @@ ensureRegistered();
 // pathspec failure: artifact.files absent AND artifact.file undefined yields
 // [undefined] from `artifact.files || [artifact.file]`. Fails fast with the task
 // id in the message instead of a cryptic git pathspec error.
+// In-process in-flight guard: task ids currently being applied. A re-entrant call for the same task returns early.
+const inFlight = new Set();
 function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath, gitRunner = createRealGitRunner(repoRoot), skipPush = false }) {
+  const key = task && task.id;
+  if (inFlight.has(key)) return { succeeded: false, reason: 'apply already in flight for this task' };
+  inFlight.add(key);
   try {
     // 2026-12-06: an adhoc record whose NEWEST review verdict is 'blocked' was refused by review and is never applied
     // (a review-blocked premium fix was applied as 'no diff' and moved to done/ ten seconds after the block). It goes
@@ -617,6 +622,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
   } catch (e) {
     const reason = e.stderr ? e.stderr.toString() : e.message;
     return { succeeded: false, reason };
+  } finally {
+    inFlight.delete(key);
   }
 }
 
