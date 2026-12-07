@@ -131,6 +131,24 @@ class Workers(Base):
         with mock.patch.object(es, "_read_edge", side_effect=AssertionError("read a non-json file")):
             self.assertEqual(self.names(), [])
 
+    def test_workers_changed_carries_the_changed_instance_ids(self):
+        self.beat("worker-a")
+        self.beat("worker-b")
+        self.names()
+        self.beat("worker-a", status="working")
+        self.assertEqual(self.names(), ["workers-changed"])
+        entry = self.hub._ring[-1]
+        self.assertEqual(entry["event"], "workers-changed")
+        self.assertEqual(entry["data"]["instances"], ["worker-a"])
+
+    def test_an_added_instance_is_listed_and_an_unchanged_one_is_not(self):
+        self.beat("worker-a")
+        self.beat("worker-b")
+        self.names()
+        self.beat("worker-c")
+        self.assertEqual(self.names(), ["workers-changed"])
+        self.assertEqual(self.hub._ring[-1]["data"]["instances"], ["worker-c"])
+
     def test_an_unchanged_file_is_not_read_again(self):
         self.beat("worker-a")
         self.names()

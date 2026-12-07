@@ -268,11 +268,20 @@ class Hub:
             "plugins-changed": _stat_key(plugins) if plugins else None,
         }
 
-    def _publish(self, names, why):
+    def _workers_changed_instances(self, old, new):
+        """The instanceIds whose edge differs between two workers signatures: added, removed or altered. A sorted list of strings."""
+        before = {e[0]: e for e in (old or ())}
+        after = {e[0]: e for e in (new or ())}
+        return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+    def _publish(self, names, why, instances=None):
         with self._cond:
             for name in names:
                 self._seq += 1
-                self._ring.append({"id": self._seq, "event": name, "data": {"seq": self._seq, "why": why}})
+                data = {"seq": self._seq, "why": why}
+                if name == "workers-changed" and instances is not None:
+                    data["instances"] = list(instances)
+                self._ring.append({"id": self._seq, "event": name, "data": data})
                 self._gen[name] = self._gen.get(name, 0) + 1
             self._cond.notify_all()
 
@@ -302,9 +311,10 @@ class Hub:
             if "counts-changed" not in changed and self._last_counts_full is not None and facts["counts-full"] != self._last_counts_full:
                 changed.insert(0, "counts-changed")
             self._last_counts_full = facts["counts-full"]
+        instances = self._workers_changed_instances(self._last["workers-changed"], facts["workers-changed"]) if "workers-changed" in changed else None
         self._last = facts
         if changed:
-            self._publish(changed, "reconcile" if full else "watch")
+            self._publish(changed, "reconcile" if full else "watch", instances=instances)
         return changed
 
     def reconcile(self):
