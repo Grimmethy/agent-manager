@@ -25,7 +25,7 @@ ENV_FILE="${REPO_DIR}/agent-manager.env"
 # ACTIVE project, so sourcing it would silently point this pass back at the active project's queue and repo. Remember the project-scoped values
 # (including "unset": a project without an applyRepoRoot / grepDirs must not inherit the active project's) and restore them after the source.
 declare -A _pool_saved=()
-_pool_keys=(AGENT_MANAGER_REPO_ROOT AGENT_MANAGER_PIPELINE_DIR AGENT_MANAGER_DOMAINS_PATH AGENT_MANAGER_APPLY_REPO_ROOT AGENT_MANAGER_GREP_DIRS AGENT_MANAGER_INSTANCES_DIR)
+_pool_keys=(AGENT_MANAGER_REPO_ROOT AGENT_MANAGER_PIPELINE_DIR AGENT_MANAGER_DOMAINS_PATH AGENT_MANAGER_APPLY_REPO_ROOT AGENT_MANAGER_APPLY_MODE AGENT_MANAGER_APPLY_WORKDIR AGENT_MANAGER_GREP_DIRS AGENT_MANAGER_INSTANCES_DIR)
 if [[ -n "${AGENT_MANAGER_BORROWING_FROM:-}" ]]; then
   for _k in "${_pool_keys[@]}"; do
     if [[ -v "$_k" ]]; then _pool_saved[$_k]="${!_k}"; else _pool_saved[$_k]="__UNSET__"; fi
