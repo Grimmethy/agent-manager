@@ -1404,7 +1404,10 @@ function nextBrainDumpSortTask() {
   // nothing to act on, because generation itself had stopped dead. Same "skip an
   // in-queue one and keep looking" loop nextArchImportTask/nextUnusedExportTask already
   // use for their own oldest-first selection.
+  // Owner-captured entries (no raisedBy) first, oldest first inside each group (2026-12-07: 21 owner notes waited behind 453 machine-filed
+  // findings, and the owner's brain dumps 2890-2901 were sorted only after their sort tasks were set premium by hand).
   const eligible = entries.filter(isBrainDumpEntrySortable);
+  eligible.sort((a, b) => (a.raisedBy ? 1 : 0) - (b.raisedBy ? 1 : 0));   // Array.prototype.sort is stable: file order is kept inside each group
   // Existing-work check (2026-10-18, see brain-dump-existing-work.js): an entry whose work is already a task -- queued,
   // done or archived -- is linked to that task instead of being sorted again (no classification spent). Bounded per call.
   let chosen = null;
@@ -1425,6 +1428,7 @@ function nextBrainDumpSortTask() {
     id: taskId,
     domain: 'brain_dump_sort',
     source: 'brain_dump_sort',
+    ...(chosen.raisedBy ? {} : { ownerCaptured: true }),   // ranked one place ahead of machine-filed sorts (src/rank-priority.js effectivePriority)
     title: `Sort brain dump entry: ${chosen.rawText.slice(0, 80)}`,
     promptContext: {
       brainDumpEntryId: chosen.id,

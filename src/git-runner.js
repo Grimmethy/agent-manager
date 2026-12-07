@@ -13,7 +13,19 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { ungatedMainPushAllowed, assertMainWriteAllowed } = require('./lib/main-push-policy.js');
-const { healGeneratedDirt } = require('./lib/apply-clone-dirt.js');
+const { healGeneratedDirt, isCandidateCommitPath } = require('./lib/apply-clone-dirt.js');
+
+// Subject of the single commit that gathers generated candidate docs left dirty in the apply clone.
+const GENERATED_COMMIT_SUBJECT = 'Triage batch: generated candidate docs (auto)';
+// Stages and commits only the given (already classified) paths. Uses the configured git identity when one exists;
+// otherwise a fixed non-personal identity is passed inline.
+function commitGeneratedDirt(run, paths) {
+  run(['add', '--', ...paths]);
+  let hasIdentity = true;
+  try { run(['config', 'user.email']); } catch { hasIdentity = false; }
+  const identity = hasIdentity ? [] : ['-c', 'user.name=agent-manager', '-c', 'user.email=agent-manager@localhost'];
+  run([...identity, 'commit', '-m', GENERATED_COMMIT_SUBJECT, '--', ...paths]);
+}
 
 const { GIT_ENV } = require('./git-env.js');
 const { gitTimeoutMs } = require('./lib/git-timeout.js');   // AGENT_MANAGER_GIT_TIMEOUT_MS (default 60000), read on each call
@@ -401,9 +413,9 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // assertCleanTree() then fails the batch once, up front, with a stable, recognisable message.
     quarantineDirtyTree: () => {
       if (!dedicatedApplyClone) return null;
-      if (!run(['status', '--porcelain', '--untracked-files=normal']).trim()) return null;
-      run(['stash', 'push', '-u', '-m', `agent-manager quarantine before triage batch ${new Date().toISOString()}`]);
-      return quarantineStash();
+      // No stash here any more: assertCleanTree() either commits generated candidate docs as one labelled commit,
+      // or stops apply and leaves every dirty file where it is. Nothing is moved out of the tree first.
+      return null;
     },
     assertCleanTree: () => {
       // Compiled-cache dirt (tracked __pycache__/*.pyc rewritten by any Python run) is restored first; see lib/apply-clone-dirt.js.
@@ -412,6 +424,17 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       else if (healed.wouldRestore.length) console.error(`[git-runner] (dry-run) would restore ${healed.wouldRestore.length} generated file(s) in ${repoRoot}: ${healed.wouldRestore.slice(0, 5).join(', ')}`);
       const status = run(['status', '--porcelain', '--untracked-files=no']);
       if (!status.trim()) return; // clean -- proceed
+      // Generated candidate docs (Docs/*_CANDIDATES.md, task-logs/, queue/) are committed as one labelled commit and apply
+      // continues. If any other tracked file is dirty, nothing is committed, restored or stashed: the throw below stops apply.
+      const dirtyFiles = status.split('\n').filter(Boolean).map((l) => l.slice(3).replace(/^"|"$/g, ''));
+      if (dirtyFiles.every(isCandidateCommitPath)) {
+        commitGeneratedDirt(run, dirtyFiles);
+        const committed = run(['status', '--porcelain', '--untracked-files=no']);
+        if (!committed.trim()) {
+          console.error(`[git-runner] committed ${dirtyFiles.length} generated candidate file(s) in ${repoRoot}: ${dirtyFiles.slice(0, 5).join(', ')}`);
+          return;
+        }
+      }
       // Try known-paths recovery first: if all dirty paths are pipeline-generated
       // (match KNOWN_RECOVERABLE_PREFIXES), restore them and re-check.
       const { classifyDirtyPaths, restoreKnownPaths } = require('./lib/apply-clone-dirt.js');

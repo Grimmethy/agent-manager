@@ -66,6 +66,35 @@ async function gitUnstage(filePath, cwd) {
 }
 
 /**
+ * Preflight: verify git is on PATH and user.name/user.email are set in cwd.
+ * Only read-only git commands are run here.
+ * @param {string} cwd - Repository directory the commit will run in.
+ */
+async function assertGitPrerequisites(cwd) {
+  try {
+    await execFilePromise('git', ['--version'], {});
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new Error('git is not available on PATH');
+    }
+    throw err;
+  }
+  for (const key of ['user.name', 'user.email']) {
+    let value = '';
+    try {
+      const { stdout } = await execFilePromise('git', ['config', '--get', key], { cwd });
+      value = stdout.trim();
+    } catch (err) {
+      // git config --get exits 1 when the key is unset.
+      if (err.code !== 1) throw err;
+    }
+    if (!value) {
+      throw new Error(`git config ${key} is not set in ${cwd}`);
+    }
+  }
+}
+
+/**
  * Remove a file if it exists, ignoring ENOENT.
  * @param {string} filePath - Path to remove.
  */
@@ -97,6 +126,8 @@ async function writeCandidateDoc(candidate, outputDir) {
   if (!candidate || !candidate.id) {
     throw new Error('Candidate must have an id');
   }
+
+  await assertGitPrerequisites(outputDir);
 
   const tempPath = path.join(outputDir, `.candidate-${candidate.id}-temp`);
   const finalPath = path.join(outputDir, `candidate-${candidate.id}.json`);

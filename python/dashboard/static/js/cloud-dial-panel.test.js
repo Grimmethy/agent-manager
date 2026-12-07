@@ -116,3 +116,36 @@ test('the shell has the input, minus, plus, Set and the mode toggle, and escapes
   for (const part of ['id="cloud-dial-input"', 'data-cloud-dial="minus"', 'data-cloud-dial="plus"', 'data-cloud-dial="set"', 'data-cloud-dial="mode"', 'Cloud agents']) assert.ok(html.includes(part), part);
   assert.match(call(`buildCloudDialMonitorHtml(${JSON.stringify({ available: false, error: '<b>x</b>' })})`), /&lt;b&gt;x&lt;\/b&gt;/);
 });
+
+// renderCloudEstimateLine (FF-5/5b): the one-line API-equivalent estimate from GET /api/cloud-cost.
+
+const block = (usd) => ({ usd, inputTokens: 1000, outputTokens: 100, unpricedModels: [] });
+
+test('full figures: the exact estimate line with per-hour, today and this-month values', () => {
+  const html = call(`renderCloudEstimateLine(${JSON.stringify({ perHour: 0.5, today: block(1.2), monthToDate: block(30.4), prices: {}, pricesError: null, note: 'x', unavailable: [] })})`);
+  assert.match(html, /API-equivalent estimate: \$0\.50 per hour, \$1\.20 today, \$30\.40 this month \(not billed\)/);
+});
+
+test('all figures null: dashes in place of every value', () => {
+  const html = call(`renderCloudEstimateLine(${JSON.stringify({ perHour: null, today: block(null), monthToDate: block(null) })})`);
+  assert.match(html, /API-equivalent estimate: — per hour, — today, — this month \(not billed\)/);
+  assert.doesNotMatch(html, /\$/);
+});
+
+test('payload missing entirely: dashes, never NaN or undefined', () => {
+  for (const cost of [undefined, null, {}]) {
+    const html = call(`renderCloudEstimateLine(${JSON.stringify(cost)})`);
+    assert.match(html, /API-equivalent estimate: — per hour, — today, — this month \(not billed\)/);
+    assert.doesNotMatch(html, /NaN|undefined|null/);
+  }
+});
+
+test('partly known: a number where it is known, a dash where it is not', () => {
+  const html = call(`renderCloudEstimateLine(${JSON.stringify({ perHour: 0.25, today: block(null), monthToDate: block(4) })})`);
+  assert.match(html, /\$0\.25 per hour, — today, \$4\.00 this month/);
+});
+
+test('no price or cap text, even when the payload carries prices and a price-file error', () => {
+  const html = call(`renderCloudEstimateLine(${JSON.stringify({ perHour: 1, today: block(1), monthToDate: block(2), prices: { 'claude-haiku-5-5': { inPerMTok: 1, outPerMTok: 5 } }, pricesError: 'price file missing: x', note: 'cap none' })})`);
+  assert.doesNotMatch(html, /CLOUD_PRICE|unpriced|\bcap\b|No monthly cap|price file/i);
+});

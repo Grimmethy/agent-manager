@@ -104,4 +104,14 @@ function healGeneratedDirt(run, { mode = healMode() } = {}) {
   return result;
 }
 
-module.exports = { isGeneratedPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, KNOWN_RECOVERABLE_PREFIXES };
+// Paths the apply clone may commit itself as one labelled triage-batch commit: Docs/<name>_CANDIDATES.md (directly under Docs/),
+// anything under task-logs/ or queue/. Plain string checks only; any '..' segment is refused.
+function isCandidateCommitPath(p) {
+  const f = String(p || '').replace(/\\/g, '/');
+  if (!f || f.split('/').includes('..')) return false;
+  if (f.startsWith('task-logs/') || f.startsWith('queue/')) return true;
+  if (f.startsWith('Docs/') && f.endsWith('_CANDIDATES.md')) return !f.slice(5).includes('/');
+  return false;
+}
+
+module.exports = { isGeneratedPath, isCandidateCommitPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, KNOWN_RECOVERABLE_PREFIXES };
