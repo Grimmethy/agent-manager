@@ -50,6 +50,28 @@ There is no GPU behind the gateway, so the GPU-only logic skips it (`isCloudEndp
 
 To turn it off, set `"enabled": false` on the entry and restart the pipeline.
 
+## Pinning one task to a cloud lane (any registered project)
+
+`src/pinned-lane.js` pins ONE pending or adhoc task to an otherwise-off cloud lane. `pinTaskToLane(taskId, laneId, { project })` works for a task in ANY project registered in `projects.json`, not only the active one: `project` is that project's repo root, and the pin uses its own `queue/`. A task in `queue/adhoc/` is moved to `queue/pending/` with the stamp, but only when its `dependsOn` predecessors are merged; a task already in `queue/pending/` is stamped in place. The lane then drafts it in that project, and the lane is on only for that pin.
+
+## The lane switches off after drafting
+
+The pin is temporary. `taskPosition()` reports `waiting` while the task is in pending/ stamped for the lane, `working` while it is in `queue/drafting/<lane>/`, and `left` otherwise. `settlePin()` and `settlePins()` settle a pin once it has left: the lane is switched off first, then the gateway this pin started is stopped, then the pin record is deleted. `unpinLane()` lets the operator take the pin back.
+
+## Assigning to a local lane across registered projects
+
+A local `worker-*` lane needs no gateway, so it is not pinned through `pinTaskToLane`. The dashboard route `POST /api/instances/<id>/assign-task` (`python/dashboard/routes/instances.py`) takes `taskId` and an optional `project` label. With `project`, the task is found in that registered project's queue; without it, in the active queue. The task is stamped `pinnedWorker` for that lane with an `operator-assigned` history event, and the lane's in-flight task is preempted if it has one.
+
+## Refusal of unregistered projects
+
+`pinTaskToLane` refuses a project that is not registered before it writes anything. The reason is returned as the thrown error:
+
+```
+project <path> is not registered in projects.json; the pin is refused
+```
+
+Nothing is written, the lane stays off, and no gateway is started. The assign-task route returns HTTP 404 for an unregistered project label and writes nothing. A pin is also refused when the lane is already on, already has a pinned task, or the task is pinned to another lane.
+
 ## What went wrong on the lane, and the budget check
 
 Diagnosis from the lane's own records on 2026-11-11 (gateway at `http://127.0.0.1:7450`, tailnet address `100.80.1.14:7450`, worker log `~/.local/state/agent-manager/logs/local-worker-worker-cloud.log`, 825 KB; run log `GET /api/instances/worker-cloud/run-log`; the gateway ledger and `GET /meter`):
