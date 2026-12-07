@@ -306,6 +306,12 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
       [[ -z "$bpath" ]] && continue
       btid="$(resolve_task_id "$bpath")"
       report_id_mismatch "$bpath" "$btid"
+      # Transient remote failure (apply-task.js recordApplyOutcome -> status 'retryable'): leave the file in approved/
+      # so the next apply run retries it. Not moved to blocked/, and no backstop reason is written.
+      if [[ "$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status==="retryable"?"1":"0")}catch(e){process.stdout.write("0")}' "$bpath")" == "1" ]]; then
+        printf '[apply-task] %s: remote unreachable, left in approved/ for retry -- %s\n' "$btid" "$bnote" >&2
+        continue
+      fi
       if [[ "$bcoordinating" == "1" ]]; then
         move_task_file_locked "$btid" "$bpath" "${COORDINATING_DIR}/${btid}.json"
         printf '[apply-task] %s: coordinating sub-tasks (triage batch) -- %s\n' "$btid" "$bnote"
