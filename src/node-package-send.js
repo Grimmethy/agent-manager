@@ -108,7 +108,7 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
     failed += 1;
     const prev = backoff[name] || { fails: 0 };
     const fails = (Number(prev.fails) || 0) + 1;
-    backoff[name] = { fails, reason, nextTryAt: fails >= backoffAfter ? now() + backoffMs : 0 };
+    backoff[name] = { ...prev, fails, reason, nextTryAt: fails >= backoffAfter ? now() + backoffMs : 0 };
     err(`failed ${name}: ${reason}${fails >= backoffAfter ? ` (${fails} in a row; not tried again for ${Math.round(backoffMs / 60000)} min)` : ''}\n`);
   };
   for (const name of outboxFiles(outbox)) {
@@ -117,6 +117,18 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
     const record = readJson(file);
     if (!record || typeof record.id !== 'string' || !record.id) { fail(name, 'not a JSON record with a string id'); continue; }
     if (!hasDraft(record)) { skippedUndrafted += 1; err(`skipped ${name}: the record has no draft (implementResponse is empty); it stays in the outbox\n`); continue; }
+    if (backoff[name] && Number(backoff[name].permFails) >= PERMANENT_AFTER) {
+      const body = backoff[name].reason ? String(backoff[name].reason).slice(0, 300) : '(permanent)';
+      if (moveToRefused(file, refusedDir, `HTTP 409 at ${new Date(now()).toISOString()}: ${body}`)) {
+        refused += 1;
+        delete backoff[name];
+        err(`permanent ${name}: HTTP 409 ${body}\n`);
+      } else {
+        failed += 1;
+        err(`permanent ${name}: HTTP 409 and the refile into node-refused failed\n`);
+      }
+      continue;
+    }
     const pkg = buildRecordPackage({ record, nodeId, now: now() });
     const r = await sendPackage(pkg, { url, tokenFile, post: deps.post });
     if (r.ok) { if (moveToSent(file, sentDir)) { sent += 1; } else fail(name, `accepted (HTTP ${r.status}) but could not be moved to node-sent`); }
@@ -126,6 +138,18 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
         const entry = backoff[name] || { fails: 0, reason: '', nextTryAt: 0 };
         entry.permFails = (entry.permFails || 0) + 1;
         backoff[name] = entry;
+        if (entry.permFails >= PERMANENT_AFTER) {
+          const body = r.body ? String(r.body).slice(0, 300) : '(no body)';
+          if (moveToRefused(file, refusedDir, `HTTP 409 at ${new Date(now()).toISOString()}: ${body}`)) {
+            refused += 1;
+            delete backoff[name];
+            err(`permanent ${name}: HTTP 409 ${body}\n`);
+          } else {
+            failed += 1;
+            err(`permanent ${name}: HTTP 409 and the refile into node-refused failed\n`);
+          }
+          continue;
+        }
       }
       fail(name, reasonOf(r));
     }
