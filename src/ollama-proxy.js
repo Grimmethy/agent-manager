@@ -1,0 +1,137 @@
+'use strict';
+// ollama-proxy.js -- a streaming pass-through proxy in front of Ollama (feature 'local-model-access-is-enforced-through-the-arbiter-not-just-documented', FF-2/2a).
+//
+// OBSERVE MODE ONLY (this piece): every request (method, path, headers, body) is forwarded to the upstream and the response is streamed back chunk by chunk (the NDJSON of
+// /api/chat and /api/generate is never buffered); a client that disconnects aborts the upstream request. Nothing is ever queued or rejected. Enforce mode is FF-3/3b.
+//
+// It runs on a SPARE port (AGENT_MANAGER_OLLAMA_PROXY_PORT, default 11436) and forwards to AGENT_MANAGER_OLLAMA_UPSTREAM (default http://127.0.0.1:11434): Ollama's own port,
+// process and loaded model are not touched. Mode: AGENT_MANAGER_OLLAMA_PROXY_MODE = observe (default) | enforce (not built here: treated as observe and said so in the log).
+//
+// Audit: one JSON line per call appended to <instancesDir>/direct-ollama-audit.log:
+//   { ts, path, model, class, status, waitMs, holdMs, bytes }
+//   model  = the request body's "model" field (parsed from a copy; the forwarded body is byte-identical), or null
+//   class  = the X-Arbiter-Class request header, else 'unlabelled'
+//   waitMs = 0 in observe mode; holdMs = time from forwarding to the end of the response; bytes = response bytes streamed to the client
+// Triggered only by incoming requests: no timers, no polls.
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const DEFAULT_PORT = 11436;
+const DEFAULT_UPSTREAM = 'http://127.0.0.1:11434';
+const AUDIT_FILE = 'direct-ollama-audit.log';
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer']);
+
+function settingsFrom(env = process.env) {
+  const port = Number(env.AGENT_MANAGER_OLLAMA_PROXY_PORT);
+  const mode = String(env.AGENT_MANAGER_OLLAMA_PROXY_MODE || 'observe').trim() || 'observe';
+  return {
+    port: Number.isInteger(port) && port > 0 ? port : DEFAULT_PORT,
+    upstream: String(env.AGENT_MANAGER_OLLAMA_UPSTREAM || DEFAULT_UPSTREAM).replace(/\/+$/, ''),
+    mode,
+    instancesDir: String(env.AGENT_MANAGER_INSTANCES_DIR || '').trim() || path.join(require('node:os').homedir(), '.local', 'state', 'agent-manager', 'instances'),
+  };
+}
+
+// The model named in a request body, read from a copy; null when the body is not JSON or has no string model.
+function modelOf(body) {
+  if (!body || !body.length) return null;
+  try {
+    const parsed = JSON.parse(body.toString('utf8'));
+    return parsed && typeof parsed.model === 'string' ? parsed.model : null;
+  } catch {
+    return null;
+  }
+}
+
+function classOf(headers) {
+  const v = headers && headers['x-arbiter-class'];
+  const s = Array.isArray(v) ? v[0] : v;
+  return typeof s === 'string' && s.trim() ? s.trim() : 'unlabelled';
+}
+
+function appendAudit(instancesDir, row, fsImpl = fs) {
+  try {
+    fsImpl.mkdirSync(instancesDir, { recursive: true });
+    fsImpl.appendFileSync(path.join(instancesDir, AUDIT_FILE), JSON.stringify(row) + '\n');
+  } catch {
+    // the audit must never break a model call
+  }
+}
+
+function forwardHeaders(headers, upstreamUrl, bodyLength) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (!HOP_BY_HOP.has(k.toLowerCase()) && k.toLowerCase() !== 'content-length' && k.toLowerCase() !== 'host') out[k] = v;
+  }
+  out.host = upstreamUrl.host;
+  if (bodyLength > 0) out['content-length'] = String(bodyLength);
+  return out;
+}
+
+// createProxy(settings, { now, fsImpl }) -> http.Server (not listening yet).
+function createProxy(settings, deps = {}) {
+  const now = deps.now || (() => Date.now());
+  const fsImpl = deps.fsImpl || fs;
+  const upstreamUrl = new URL(settings.upstream);
+  return http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      const started = now();
+      let bytes = 0;
+      let logged = false;
+      const finish = (status) => {
+        if (logged) return;
+        logged = true;
+        appendAudit(settings.instancesDir, {
+          ts: new Date(started).toISOString(), path: req.url, model: modelOf(body), class: classOf(req.headers),
+          status, waitMs: 0, holdMs: Math.max(0, now() - started), bytes,
+        }, fsImpl);
+      };
+      const upstreamReq = http.request({
+        protocol: upstreamUrl.protocol, hostname: upstreamUrl.hostname, port: upstreamUrl.port || 80,
+        method: req.method, path: req.url, headers: forwardHeaders(req.headers, upstreamUrl, body.length),
+      }, (upRes) => {
+        const headers = {};
+        for (const [k, v] of Object.entries(upRes.headers)) if (!HOP_BY_HOP.has(k.toLowerCase())) headers[k] = v;
+        res.writeHead(upRes.statusCode, headers);
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        upRes.on('data', (c) => { bytes += c.length; res.write(c); });
+        upRes.on('end', () => { res.end(); finish(upRes.statusCode); });
+        upRes.on('error', () => { res.destroy(); finish(upRes.statusCode); });
+      });
+      upstreamReq.on('error', (err) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: `ollama-proxy: upstream ${settings.upstream} failed: ${err.code || err.message}` }));
+        } else {
+          res.destroy();
+        }
+        finish(502);
+      });
+      // a client that goes away aborts the upstream request
+      res.on('close', () => {
+        if (!res.writableFinished) { upstreamReq.destroy(); finish(499); }
+      });
+      if (body.length) upstreamReq.write(body);
+      upstreamReq.end();
+    });
+  });
+}
+
+function main(env = process.env) {
+  const settings = settingsFrom(env);
+  if (settings.mode !== 'observe') process.stderr.write(`ollama-proxy: mode '${settings.mode}' is not built yet (FF-3/3b); running in observe mode\n`);
+  const server = createProxy({ ...settings, mode: 'observe' });
+  server.listen(settings.port, '127.0.0.1', () => {
+    process.stdout.write(`ollama-proxy: observe mode on 127.0.0.1:${settings.port} -> ${settings.upstream}; audit ${path.join(settings.instancesDir, AUDIT_FILE)}\n`);
+  });
+  return server;
+}
+
+module.exports = { createProxy, settingsFrom, modelOf, classOf, forwardHeaders, appendAudit, AUDIT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
+
+if (require.main === module) main();
