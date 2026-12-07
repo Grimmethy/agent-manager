@@ -171,8 +171,7 @@ test('majorityVote: below minAgreeing after exclusion → unconfident result, no
   });
 });
 
-test('majorityVote: default flags (null) → all votes excluded', async () => {
-  // When flags are not passed, they default to null and all votes are excluded
+test('majorityVote: default flags (omitted) → the local path counts its votes (2026-12-07: null defaults excluded every vote)', async () => {
   await withServer(okServer('APPROVE'), async (base) => {
     const { majorityVote } = freshLocalClient(base);
     const classify = (t) => (/APPROVE/.test(t) ? 'APPROVE' : null);
@@ -181,10 +180,14 @@ test('majorityVote: default flags (null) → all votes excluded', async () => {
       classify,
       n: 3,
       minAgreeing: 2,
-      // No determinism or contextIsolation passed
+      // No determinism or contextIsolation passed: the local path declares both
     });
-    assert.equal(out.verdict, null);
-    assert.equal(out.realVoteCount, 0);
-    assert.equal(out.excludedVotes.length, 3);
+    assert.equal(out.verdict, 'APPROVE');
+    assert.equal(out.realVoteCount, 2);
+    assert.equal(out.excludedVotes.length, 0);
+    for (const vote of out.votes) {
+      assert.equal(vote.determinism, true);
+      assert.equal(vote.contextIsolation, true);
+    }
   });
 });

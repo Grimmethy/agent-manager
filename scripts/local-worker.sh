@@ -364,7 +364,7 @@ rm -f "$draft_out"
     # legitimate "this task itself is bad" verdict -- it can only mean the process
     # never got to finish, exactly the same "stop claiming more this tick, let a fresh
     # tick re-evaluate" situation the pattern match below exists to catch.
-    if [[ -z "$draft_result" ]] || grep -qEi "timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model '[^']*' not found|\b50[0-9]\b" <<< "$draft_result"; then
+    if [[ -z "$draft_result" ]] || grep -qEi "review-inconclusive|timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model '[^']*' not found|\b50[0-9]\b" <<< "$draft_result"; then
       TICK_HAD_INFRA_FAILURE=true
     fi
 
@@ -455,7 +455,7 @@ rm -f "$draft_out"
         // model is a config/ops problem exactly like an unreachable host, and "the model
         // was pulled 20 minutes ago" is just as real a self-clearing outage as "the VM
         // came back" -- bounded by the same infraRequeueLimit either way.
-        const INFRA_FAILURE_PATTERN = /timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
+        const INFRA_FAILURE_PATTERN = /review-inconclusive|timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
         // 2026-08-25, Grimmethy: found live -- a real overnight adhoc/research backlog
         // (draft calls hitting manual pause, worded to match
         // INFRA_FAILURE_PATTERN "service unavailable" on purpose -- see that module own
