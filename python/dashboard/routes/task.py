@@ -73,13 +73,31 @@ def _registered_project_entry(value, registry):
     return None
 
 
+def _project_root_for(project):
+    """A queue row's project as the list route gives it (dashboard-across-all-repos FF-1/1c, HUB0677-01): /api/queue/<state> items carry the project LABEL
+    (routes/queue_page_index.py: the sentinel "active" for the active project, else the registry label), while resolve_scope needs a repoRoot. "active"
+    -> None (the active project's queue); a registered label -> that entry's repoRoot; anything else (a path, an unknown label) is returned unchanged, so
+    an unknown label still answers 404 and never falls back to the active project."""
+    if not project or not isinstance(project, str):
+        return project
+    if project == "active":
+        return None
+    if "/" in project:
+        return project
+    from app import read_project_registry
+    for e in read_project_registry():
+        if isinstance(e, dict) and e.get("label") == project and e.get("repoRoot"):
+            return e["repoRoot"]
+    return project
+
+
 def _qdir_for_request(body=None, queue_only=False, project=None):
     """(queue dir, scope) for the project a request names (2026-10-30). `?project=<repoRoot>` (or "project" in a JSON body) selects another registered
     project's queue exactly like the branch and premium routes do (branch_projects.resolve_scope); absent or equal to the active project = the active
     project's queue as before, scope None. An unregistered project is a 404 and never falls back to the active one. `queue_only=True` (the archive route) also accepts a registered project that is not its own git repo, via
     queue_projects.resolve_queue_dir; every other caller keeps the git-repo requirement."""
     from app import get_active_repo_root, queue_dir
-    project = project or request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+    project = _project_root_for(project or request.args.get("project") or (body.get("project") if isinstance(body, dict) else None))
     if not project:
         return queue_dir(), None
     import branch_projects
