@@ -39,6 +39,8 @@ function outboxFiles(dir) {
 }
 
 const BACKOFF_FILE = 'node-send-backoff.json';
+const PERMANENT_409 = ['no original record for this task', 'no lease for this task on this node'];
+const PERMANENT_AFTER = 5;
 const positive = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
 
 // -> { name: { fails, reason, nextTryAt } }; {} when the file is missing or unreadable. Writes are best effort: a lost state only costs an earlier retry.
@@ -119,7 +121,14 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
     const r = await sendPackage(pkg, { url, tokenFile, post: deps.post });
     if (r.ok) { if (moveToSent(file, sentDir)) { sent += 1; } else fail(name, `accepted (HTTP ${r.status}) but could not be moved to node-sent`); }
     else if (r.status === 400) { const body = r.body ? String(r.body).slice(0, 300) : '(no body)'; if (moveToRefused(file, refusedDir, `HTTP 400 at ${new Date(now()).toISOString()}: ${body}`)) { refused += 1; } else fail(name, 'HTTP 400 and the refile into node-refused failed'); }
-    else fail(name, reasonOf(r));
+    else {
+      if (r.status === 409 && PERMANENT_409.includes(r.body)) {
+        const entry = backoff[name] || { fails: 0, reason: '', nextTryAt: 0 };
+        entry.permFails = (entry.permFails || 0) + 1;
+        backoff[name] = entry;
+      }
+      fail(name, reasonOf(r));
+    }
   }
   for (const name of Object.keys(backoff)) if (!fs.existsSync(path.join(outbox, name))) delete backoff[name];
   writeBackoff(backoffFile, backoff);
