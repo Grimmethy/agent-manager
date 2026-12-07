@@ -4388,7 +4388,7 @@ test('every real call site threads task.id and its own stage name into opts, so 
 // subprocess and simulating an OS-level broken pipe -- the risky, novel part is the
 // listener's own logic (does it swallow EPIPE and exit clean, does it still surface a
 // genuinely different error), not the OS plumbing around it.
-test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set to 0, not crashed, nothing written to stderr', () => {
+test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set to 0, not crashed, and the lost result is reported on stderr', () => {
   const { installStdoutEpipeGuard } = require('./local-draft.js');
   const originalExitCode = process.exitCode;
   const stderrWrites = [];
@@ -4402,7 +4402,8 @@ test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set t
     err.code = 'EPIPE';
     fakeStream.emit('error', err);
     assert.equal(process.exitCode, 0);
-    assert.deepEqual(stderrWrites, [], 'a clean EPIPE swallow should not print anything');
+    assert.equal(stderrWrites.length, 1, 'an EPIPE swallow reports the lost result on stderr exactly once');
+    assert.match(stderrWrites[0], /\[test-label\] stdout broken pipe \(EPIPE\): result not delivered/);
   } finally {
     process.stderr.write = originalStderrWrite;
     process.exitCode = originalExitCode;
