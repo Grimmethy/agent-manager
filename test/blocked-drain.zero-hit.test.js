@@ -103,3 +103,53 @@ test('protected case holds when the non-zero-hit task is listed first', () => {
     { name: 'c-z2.json', task: makeTask('Z2', true) },
   ]);
 });
+
+// arch_import tasks with zero harness hits are marked no-op and not requeued
+test('arch_import task with zero harness hits is marked no-op and not requeued', () => {
+  const root = setup([
+    { name: 'arch-1.json', task: { id: 'ARCH1', source: 'arch_import', status: 'blocked', domain: 'test', title: 'arch-1', promptContext: {}, history: [{ stage: 'harness-search', at: '2026-01-01T00:00:00Z', detail: '0 hit(s) for "q"' }] } },
+  ]);
+  const { requeue } = loadDrain();
+  requeue(root, 'SIG', { dirs: ['blocked'] });
+
+  const blockedIds = idsIn(path.join(root, 'queue', 'blocked'));
+  const pendingIds = idsIn(path.join(root, 'queue', 'pending'));
+
+  // The arch_import task with zero hits should NOT be requeued
+  assert.ok(!pendingIds.includes('ARCH1'), 'arch_import task should not be requeued');
+  assert.ok(blockedIds.includes('ARCH1'), 'arch_import task should remain in blocked/');
+
+  // Read the task file to verify it was marked as no-op
+  const blockedFile = fs.readdirSync(path.join(root, 'queue', 'blocked')).find((n) => n.endsWith('.json'));
+  const taskData = JSON.parse(fs.readFileSync(path.join(root, 'queue', 'blocked', blockedFile), 'utf8'));
+
+  assert.strictEqual(taskData.status, 'no-op', 'task status should be no-op');
+  assert.strictEqual(taskData.metadata.zeroHitsReason, 'zero harness hits - no counterpart', 'metadata should indicate zero harness hits - no counterpart');
+  assert.ok(taskData.history.some((h) => h.stage === 'no-op' && h.detail === 'zero harness hits - no counterpart'), 'history should record no-op event');
+});
+
+// non-arch_import tasks with zero hits follow normal suppression (not no-op)
+test('non-arch_import task with zero hits follows normal suppression (not no-op)', () => {
+  const root = setup([
+    { name: 'manual-1.json', task: { id: 'MANUAL1', source: 'manual', status: 'blocked', domain: 'test', title: 'manual-1', promptContext: {}, history: [{ stage: 'harness-search', at: '2026-01-01T00:00:00Z', detail: '0 hit(s) for "q"' }] } },
+    { name: 'manual-2.json', task: { id: 'MANUAL2', source: 'manual', status: 'blocked', domain: 'test', title: 'manual-2', promptContext: {}, history: [{ stage: 'harness-search', at: '2026-01-01T00:00:00Z', detail: '0 hit(s) for "q"' }] } },
+  ]);
+  const { requeue, suppressed } = loadDrain();
+  requeue(root, 'SIG', { dirs: ['blocked'] });
+
+  const blockedIds = idsIn(path.join(root, 'queue', 'blocked'));
+  const pendingIds = idsIn(path.join(root, 'queue', 'pending'));
+
+  // The first manual task with zero hits should be requeued (within the cap of 1)
+  assert.ok(pendingIds.includes('MANUAL1') || pendingIds.includes('MANUAL2'), 'one manual task should be requeued (within cap)');
+  // The second manual task with zero hits should be suppressed
+  assert.ok(suppressed.length === 1, 'exactly one manual task should be suppressed');
+  assert.ok(suppressed.includes('MANUAL1') || suppressed.includes('MANUAL2'), 'suppression recorded for the blocked manual task');
+
+  // Neither task should be marked as no-op
+  const blockedFiles = fs.readdirSync(path.join(root, 'queue', 'blocked')).filter((n) => n.endsWith('.json'));
+  for (const blockedFile of blockedFiles) {
+    const taskData = JSON.parse(fs.readFileSync(path.join(root, 'queue', 'blocked', blockedFile), 'utf8'));
+    assert.notStrictEqual(taskData.status, 'no-op', 'manual task should not be marked as no-op');
+  }
+});
