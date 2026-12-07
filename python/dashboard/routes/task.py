@@ -18,6 +18,8 @@ import tempfile
 task_bp = Blueprint("task-bp", __name__)
 
 # Optional operator feedback on a manual requeue (api_task_requeue's "feedback" body key): one more entry of the array-of-strings priorRejectionFeedback.
+# Valid reasonCode values for a manual archive (api_task_archive's optional body key). Omitted -> stamped 'MANUAL'.
+VALID_ARCHIVE_REASONS = ['STALLED', 'MODEL_FAILURE', 'INFRA_ERROR', 'BUDGET_EXHAUSTED', 'MANUAL']
 REQUEUE_FEEDBACK_MAX_CHARS = 2000
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -362,7 +364,11 @@ def api_task_archive(state, task_id):
         return jsonify({"error": f"an archived copy of '{src.stem}' already exists", "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
     # Record what this archive MEANS before moving it (see _stamp_manual_archive): without a disposition the task is
     # "unclassified" forever and silently blocks anything that dependsOn it.
-    stamped = _stamp_manual_archive(src, resolved_state, body.get("reason"))
+    # reasonCode is optional (absent or null -> 'MANUAL'); when supplied it must be a known code. Checked before any mutation.
+    reason_code = body.get("reasonCode")
+    if reason_code is not None and reason_code not in VALID_ARCHIVE_REASONS:
+        return jsonify({"error": "reasonCode must be one of: " + ", ".join(VALID_ARCHIVE_REASONS), "validReasonCodes": VALID_ARCHIVE_REASONS}), 400
+    stamped = _stamp_manual_archive(src, resolved_state, body.get("reason"), reason_code)
     try:
         _archive_task_file(qdir, src)
     except FileExistsError as e:

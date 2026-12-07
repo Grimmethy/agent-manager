@@ -1325,7 +1325,7 @@ def _work_log_for(task_id: str) -> dict | None:
         return None
 
 
-def _stamp_manual_archive(src, state, reason=None):
+def _stamp_manual_archive(src, state, reason=None, reason_code=None):
     """Records WHAT a manual archive of an unfinished task means, on the record, before it is moved.
 
     Root-caused 2026-09-19: the Archive button only moved the file, so a blocked/needs-clarification task archived by a
@@ -1355,7 +1355,9 @@ def _stamp_manual_archive(src, state, reason=None):
         "detail": f"archived by a human from {state}/ via the dashboard" + (f" -- {why}" if why else ""),
     })
     data["terminalDisposition"] = "abandoned"
-    data["manualArchive"] = {"at": now_iso, "from": state, "reason": why}
+    code = reason_code or "MANUAL"
+    data["reasonCode"] = code
+    data["manualArchive"] = {"at": now_iso, "from": state, "reason": why, "reasonCode": code}
     try:
         src.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except OSError as exc:
