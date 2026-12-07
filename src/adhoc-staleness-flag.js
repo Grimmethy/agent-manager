@@ -31,6 +31,7 @@ const { classifyVote } = require('./auto-confirm-review.js');
 const { normalizeTaskTokens, dupSimilarityThreshold, sharedFileTargets } = require('./staleness-audit-dedup.js');
 const { jaccardSimilarity } = require('./text-similarity.js');
 const { siblingsShareFeatureOrChain } = require('./staleness-feature-preamble.js');
+const queueOwner = require('./queue-owner.js');
 
 const SCAN_DIRS = ['blocked', 'needs-clarification', 'coordinating'];
 const CORPUS_DIRS = ['pending', 'drafting', 'blocked', 'needs-clarification', 'coordinating', 'adhoc', 'approved', 'review'];
@@ -139,7 +140,7 @@ function keepCooldownActive(task, now) {
   return Number.isFinite(until) && until > now;
 }
 
-function writeFlag(taskFilePath, task, flag, now) {
+function writeFlag(taskId, task, flag, now, pipelineDir) {
   task.stalenessFlag = {
     reason: flag.reason,
     disposition: flag.disposition,
@@ -152,46 +153,27 @@ function writeFlag(taskFilePath, task, flag, now) {
   };
   appendHistoryEvent(task, 'advisory',
     `staleness flag: ${flag.reason} (${flag.confidence}, ${flag.disposition}) -- ${flag.evidence[0] || ''}`.slice(0, 400));
-  // NOTE: Between the re-check in the sweep (verifySameQueueState) and this write, the
-  // file could be deleted or moved by another process. Opening with 'r+' (read-write,
-  // file must exist) ensures a missing file fails with ENOENT instead of silently creating
-  // a ghost record at the stale path. The residual race window is the brief interval
-  // between the existence check and this open() -- acceptably small for a local filesystem
-  // operation but not zero.
-  let fd;
-  try {
-    fd = fs.openSync(taskFilePath, 'r+');
-  } catch (e) {
-    if (e && e.code === 'ENOENT') {
-      console.error(`[adhoc-staleness-flag] ${task.id}: skipping write, file no longer at captured path ${taskFilePath}`);
-      return false;
-    }
-    throw e;
+  // queue-owner.update() re-resolves the record's current folder on every call, so a task
+  // that moved between our initial read and this write is never recreated at its stale path.
+  const result = queueOwner.update(taskId, { stalenessFlag: task.stalenessFlag, history: task.history }, { pipelineDir });
+  if (!result.updated) {
+    console.error(`[adhoc-staleness-flag] ${taskId}: skipping write, ${result.reason}`);
+    return false;
   }
-  fs.closeSync(fd);
-  fs.writeFileSync(taskFilePath, JSON.stringify(task, null, 2));
   return true;
 }
 
-function writeKeep(taskFilePath, task, reason, now) {
+function writeKeep(taskId, task, reason, now, pipelineDir) {
   delete task.stalenessFlag;
   task.stalenessKeep = { until: new Date(now + KEEP_COOLDOWN_MS).toISOString(), by: 'staleness-vote', reason };
   appendHistoryEvent(task, 'advisory', `staleness flag dropped by CONFIRM/DENY vote -- ${reason}`.slice(0, 300));
-  // NOTE: Same residual race window as writeFlag -- file could be deleted between
-  // re-check and this open(). 'r+' fails with ENOENT if the file is gone, preventing
-  // a ghost Keep record at a stale path.
-  let fd;
-  try {
-    fd = fs.openSync(taskFilePath, 'r+');
-  } catch (e) {
-    if (e && e.code === 'ENOENT') {
-      console.error(`[adhoc-staleness-flag] ${task.id}: skipping keep write, file no longer at captured path ${taskFilePath}`);
-      return false;
-    }
-    throw e;
+  // queue-owner.update() re-resolves the record's current folder on every call, so a task
+  // that moved between our initial read and this write is never recreated at its stale path.
+  const result = queueOwner.update(taskId, { stalenessKeep: task.stalenessKeep, history: task.history }, { pipelineDir });
+  if (!result.updated) {
+    console.error(`[adhoc-staleness-flag] ${taskId}: skipping keep write, ${result.reason}`);
+    return false;
   }
-  fs.closeSync(fd);
-  fs.writeFileSync(taskFilePath, JSON.stringify(task, null, 2));
   return true;
 }
 
@@ -421,27 +403,14 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
     // Re-check: has the task file moved or been deleted since we captured state?
     // If the file at the captured path no longer exists, another process moved or
     // removed it -- writing to the stale path would recreate a ghost record.
-    if (!verifySameQueueState(entry.filePath, entry.task.id)) {
-      summary.skipped += 1;
-      continue;
-    }
     try {
       appendHistoryEvent(entry.task, 'advisory', text);
-      // NOTE: Same residual race window as writeFlag -- file could be deleted between
-      // the verifySameQueueState check and this open(). 'r+' fails with ENOENT if the
-      // file is gone, preventing a ghost record at a stale path.
-      let fd;
-      try {
-        fd = fs.openSync(entry.filePath, 'r+');
-      } catch (openErr) {
-        if (openErr && openErr.code === 'ENOENT') {
-          console.error(`[adhoc-staleness-flag] ${entry.task.id}: skipping advisory write, file no longer at captured path ${entry.filePath}`);
-          continue;
-        }
-        throw openErr;
+      const result = queueOwner.update(entry.task.id, { history: entry.task.history }, { pipelineDir });
+      if (!result.updated) {
+        console.error(`[adhoc-staleness-flag] ${entry.task.id}: skipping advisory write, ${result.reason}`);
+        summary.skipped += 1;
+        continue;
       }
-      fs.closeSync(fd);
-      fs.writeFileSync(entry.filePath, JSON.stringify(entry.task, null, 2));
     } catch (e) {
       console.error(`[adhoc-staleness-flag] ${entry.task.id}: ${e && e.message}`);
     }
@@ -483,17 +452,9 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
   for (const candidate of candidates) {
     const entry = byId.get(candidate.task.id);
     if (!entry) continue;
-    const { task, filePath } = entry;
+    const { task } = entry;
 
     if (keepCooldownActive(task, now)) { summary.skipped += 1; continue; }
-
-    // Re-check: has the task file moved or been deleted since we captured state?
-    // If the file at the captured path no longer exists, another process moved or
-    // removed it -- writing to the stale path would recreate a ghost record.
-    if (!verifySameQueueState(filePath, task.id)) {
-      summary.skipped += 1;
-      continue;
-    }
 
     const taskText = (candidate.task.promptContext && candidate.task.promptContext.rawText) || candidate.task.title || '';
     const flag = classifyStaleTask(candidate, taskText);
@@ -508,14 +469,14 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
 
     try {
       if (flag.confidence === 'high') {
-        if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
+        if (writeFlag(task.id, task, flag, now, pipelineDir) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.highConfidence += 1;
         continue;
       }
       // medium -> optionally a capped CONFIRM/DENY vote; otherwise stamp directly.
       // A low-confidence (different-files) flag is never sent to the CONFIRM/DENY vote, so it cannot be promoted by a vote.
       if (flag.confidence === 'low' || !VOTE_ENABLED || !majorityVote || summary.voted >= MAX_VOTES_PER_SWEEP) {
-        if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
+        if (writeFlag(task.id, task, flag, now, pipelineDir) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; continue;
       }
       summary.voted += 1;
@@ -525,19 +486,19 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
       } catch (e) {
         if (isForgePause(e)) { summary.paused = true; break; }   // the Forge family holds the GPU: stop this sweep quietly -- no history note, no stamp
         // all votes hard-failed (infra) -- stamp the medium flag anyway so the human sees it
-        if (writeFlag(filePath, task, { ...flag, voteResult: 'vote-error' }, now) === false) { summary.skipped += 1; continue; }
+        if (writeFlag(task.id, task, { ...flag, voteResult: 'vote-error' }, now, pipelineDir) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.errors += 1;
         continue;
       }
       const votedAt = new Date(now).toISOString();
       if (vote.confident && vote.verdict === 'CONFIRM') {
-        if (writeFlag(filePath, task, { ...flag, confidence: 'high', confidenceSource: 'model-vote', votedAt, voteResult: `CONFIRM ${vote.realVoteCount}/${vote.requestedVotes}` }, now) === false) { summary.skipped += 1; continue; }
+        if (writeFlag(task.id, task, { ...flag, confidence: 'high', confidenceSource: 'model-vote', votedAt, voteResult: `CONFIRM ${vote.realVoteCount}/${vote.requestedVotes}` }, now, pipelineDir) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; summary.confirmed += 1;
       } else if (vote.confident && vote.verdict === 'DENY') {
-        if (writeKeep(filePath, task, `vote DENY ${vote.realVoteCount}/${vote.requestedVotes}`, now) === false) { summary.skipped += 1; continue; }
+        if (writeKeep(task.id, task, `vote DENY ${vote.realVoteCount}/${vote.requestedVotes}`, now, pipelineDir) === false) { summary.skipped += 1; continue; }
         summary.dropped += 1;
       } else {
-        if (writeFlag(filePath, task, { ...flag, votedAt, voteResult: 'inconclusive' }, now) === false) { summary.skipped += 1; continue; }
+        if (writeFlag(task.id, task, { ...flag, votedAt, voteResult: 'inconclusive' }, now, pipelineDir) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1;
       }
     } catch (e) {
