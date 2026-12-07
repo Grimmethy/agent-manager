@@ -760,8 +760,9 @@ async function callUnrecorded(opts, maxRetries = 2) {
 // through the verdict itself (a REJECT reason), not a side-finding.
 // taskId/stage are still threaded through for call()'s hard-failure-audit log
 // (logHardFailureAudit keys off opts.taskId).
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage }) {
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = null, contextIsolation = null }) {
   const votes = [];
+  const excludedVotes = [];
   // Every vote records who cast it (feature cloud-agent-pool, FF-2b): provider 'cloud' when this process's OLLAMA_URL is a cloud-providers gateway (src/lanes.js isCloudEndpoint),
   // else 'ollama', and the model the pass used (call()'s own `model || LOCAL_MODEL` rule). Two keys added; nothing existing is renamed or reordered, and readers that ignore them are unaffected.
   const voteProvider = isCloudEndpoint(OLLAMA_URL) ? 'cloud' : 'ollama';
@@ -785,7 +786,20 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     }
     if (result.degenerate) continue;
     const verdict = classify(result.response);
-    if (verdict) votes.push({ verdict, response: result.response, provider: voteProvider, model: voteModel });
+    if (!verdict) continue;
+    
+    // Tri-state capability check: if the worker fails to declare both determinism and
+    // context-isolation as true, exclude this vote from the tally. A vote without these
+    // guarantees could be non-deterministic or from an unverified source, undermining the
+    // voting mechanism's correctness. The local model path (standard worker) declares
+    // both as true; any caller that cannot verify these properties passes null, which
+    // triggers exclusion.
+    const vote = { verdict, response: result.response, provider: voteProvider, model: voteModel, determinism, contextIsolation };
+    if (determinism !== true || contextIsolation !== true) {
+      excludedVotes.push({ sampleIndex: i, vote });
+      continue;
+    }
+    votes.push(vote);
 
     // Early-exit once any verdict has mathematically already secured minAgreeing votes
     // -- no remaining vote can change the outcome (adding to a losing verdict's tally, or
@@ -831,6 +845,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     realVoteCount: votes.length,
     requestedVotes: n,
     voteErrors,
+    excludedVotes,
   };
 }
 
