@@ -10,6 +10,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlparse
 from app_settings_helpers import QUEUE_STATES, logger
 
 
@@ -346,6 +347,43 @@ def _validate_plugin_tab(tab) -> str | None:
     for field in ("description", "group", "replaces"):
         if field in tab and (not isinstance(tab[field], str) or not tab[field].strip()):
             return f"tab.{field} must be a non-empty string"
+    return None
+
+
+def _validate_plugin_url(url) -> str | None:
+    """Validates a plugin manifest entry's 'url'. Returns an error string or None."""
+    if not isinstance(url, str) or not url.strip():
+        return "url must be a non-empty http(s) URL"
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return "url must be a non-empty http(s) URL"
+    return None
+
+
+def _validate_plugin_process(process) -> str | None:
+    """Validates a plugin manifest entry's optional 'process' dict. Returns an error string
+    or None. 'args' defaults to [] and is applied by readers, not inserted here."""
+    if not isinstance(process, dict):
+        return "process must be an object"
+    command = process.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return "process.command must be a non-empty string"
+    if "args" in process:
+        args = process["args"]
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            return "process.args must be a list of strings"
+    if "cwd" in process and not isinstance(process["cwd"], str):
+        return "process.cwd must be a string"
+    if "env" in process:
+        env = process["env"]
+        if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+        ):
+            return "process.env must be an object of string to string"
+    if "healthPath" in process:
+        health_path = process["healthPath"]
+        if not isinstance(health_path, str) or not health_path.strip():
+            return "process.healthPath must be a non-empty string"
     return None
 
 
