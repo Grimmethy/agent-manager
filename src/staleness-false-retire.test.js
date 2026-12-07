@@ -107,13 +107,15 @@ test('a done task with the same text but a different title is reported for revie
   const body = 'CONTRACT: bundles are tar files named by commit, listed in bundles.json, verified by sha256 before use, kept three deep, never applied while a lane drafts. Publish side and apply side share this.';
   const mine = task('Publish a code bundle when master changes (wok side, no transport)', body, { id: 'adhoc-publish-1' });
   const sibling = { ...task('Apply a published code bundle on a node (no restarts)', body, { id: 'adhoc-apply-2' }), state: 'done' };
+  mine.promptContext = { ...(mine.promptContext || {}), newFile: 'src/bundle.js' };
+  sibling.promptContext = { ...(sibling.promptContext || {}), newFile: 'src/bundle.js' };
   const dup = findDuplicateTask(mine, [sibling]);
   assert.equal(dup && dup.id, 'adhoc-apply-2');
   assert.equal(dup.titlesDiffer, true);
-  const flag = classifyStaleTask({ reasons: ['duplicate-of'], duplicateOf: dup, evidence: [] });
+  const flag = classifyStaleTask({ task: mine, reasons: ['duplicate-of'], duplicateOf: { ...dup, record: sibling }, evidence: [] });
   assert.deepEqual([flag.reason, flag.disposition, flag.confidence], ['duplicate-of', 'review', 'medium']);
   const same = findDuplicateTask(mine, [{ ...sibling, title: mine.title }]);
   assert.equal(same.titlesDiffer, undefined);
-  const flag2 = classifyStaleTask({ reasons: ['duplicate-of'], duplicateOf: same, evidence: [] });
+  const flag2 = classifyStaleTask({ task: mine, reasons: ['duplicate-of'], duplicateOf: { ...same, record: { ...sibling, title: mine.title } }, evidence: [] });
   assert.deepEqual([flag2.disposition, flag2.confidence], ['retire', 'high']);
 });

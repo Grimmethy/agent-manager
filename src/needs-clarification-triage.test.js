@@ -919,6 +919,40 @@ test('bucket K: decompose-review-blind signature -> implementResponse regenerate
   assert.ok(moved.history.some((h) => h.stage === 'requeued' && /decompose-review-blind signature/.test(h.detail)));
 });
 
+test('bucket K: an owner-gate needsClarification is skipped and never overwritten', async () => {
+  const dir = makePipeline();
+  fs.mkdirSync(at(dir, 'review'), { recursive: true });
+  const ownerQuestion = 'OWNER GATE QUESTION: which DB should we use?';
+  held(dir, baseTask('tk-og', {
+    adhocResolution: 'needs-human-decision',
+    subTaskProposals: REAL_SUB_TASKS,
+    implementResponse: 'Opus answer asking the owner which DB to use.',
+    needsClarification: { reason: 'needs-human-decision', openQuestions: ownerQuestion },
+  }));
+  const s = await needsClarificationTriage(args(dir));
+  assert.equal(s.requeued, 0);
+  assert.ok(!exists(at(dir, 'review', 'tk-og.json')));
+  const kept = read(at(dir, 'needs-clarification', 'tk-og.json'));
+  assert.equal(kept.implementResponse, 'Opus answer asking the owner which DB to use.');
+  assert.deepEqual(kept.needsClarification, { reason: 'needs-human-decision', openQuestions: ownerQuestion });
+});
+
+test('bucket K repair: the superseded implementResponse is preserved in history', async () => {
+  const dir = makePipeline();
+  fs.mkdirSync(at(dir, 'review'), { recursive: true });
+  held(dir, baseTask('tk-hist', {
+    adhocResolution: 'decompose',
+    subTaskProposals: REAL_SUB_TASKS,
+    implementResponse: 'PRIOR ANSWER TEXT to keep',
+    needsClarification: { reason: 'design-decision', openQuestions: 'old question' },
+  }));
+  const s = await needsClarificationTriage(args(dir));
+  assert.equal(s.requeued, 1);
+  const moved = read(at(dir, 'review', 'tk-hist.json'));
+  assert.ok(moved.history.some((h) => /PRIOR ANSWER TEXT to keep/.test(h.detail)));
+  assert.ok(moved.history.some((h) => /old question/.test(h.detail)));
+});
+
 // 2026-09-16, same-day positioning fix: root-caused live via this exact task shape --
 // EVERY real bucket K target also carries stalenessFlag.reason === 'decompose-loop', and
 // often targets a real oversized file (the give-up backstop's own repeated-decompose

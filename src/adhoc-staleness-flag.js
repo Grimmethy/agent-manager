@@ -28,7 +28,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { isForgePause } = require('./gpu-guard.js');
 const { findStalenessCandidates } = require('./staleness-audit.js');
 const { classifyVote } = require('./auto-confirm-review.js');
-const { normalizeTaskTokens, dupSimilarityThreshold } = require('./staleness-audit-dedup.js');
+const { normalizeTaskTokens, dupSimilarityThreshold, sharedFileTargets } = require('./staleness-audit-dedup.js');
 const { jaccardSimilarity } = require('./text-similarity.js');
 const { siblingsShareFeatureOrChain } = require('./staleness-feature-preamble.js');
 
@@ -92,12 +92,16 @@ function classifyStaleTask(candidate, taskText) {
   if (r.has('invalid-premise')) return mk('invalid-premise', 'retire', 'high', [], 'deterministic-rule');
   // The overlap is high but the titles name different work (steps of a series, studies of different parts): a person looks, nothing is stamped 'high, retire'.
   if (dup && dup.titlesDiffer) return mk('duplicate-of', 'review', 'medium', [`the matched task ${dup.id} has a different title: likely a sibling step, not the same work`]);
+  // Deliberately conservative: a duplicate-of match is rated retire only when both records share at least one normalized file target
+  // (sharedFileTargets). Records with no Files lines, or with different files, are never rated retire on token overlap alone.
+  const sharedFiles = dup ? sharedFileTargets(candidate.task, dup.record || null) : [];
+  if (dup && sharedFiles.length === 0) return mk('similar text, different files', 'review', 'low', [`token overlap with ${dup.id} but no shared file target: not rated retire`]);
   if (dup && !dup.hubCapped && DONE_STATES.has(String(dup.state))) {
-    return mk('duplicate-of', 'retire', 'high', [`the matched task ${dup.id} is already ${dup.state}`], 'deterministic-rule');
+    return mk('duplicate-of', 'retire', 'high', [`the matched task ${dup.id} is already ${dup.state} and shares file target(s): ${sharedFiles.join(', ')}`], 'deterministic-rule');
   }
 
   // Medium -- a human (or a vote) should confirm.
-  if (dup) return mk('duplicate-of', 'retire', 'medium', [`overlaps live task ${dup.id} (${dup.state || 'queued'})`]);
+  if (dup) return mk('duplicate-of', 'retire', 'medium', [`overlaps live task ${dup.id} (${dup.state || 'queued'}) and shares file target(s): ${sharedFiles.join(', ')}`]);
   if (r.has('decompose-loop')) {
     return mk('decompose-loop', 're-scope', 'medium',
       ['every draft attempt chose to decompose and never produced usable pieces -- re-file as a product_spec or split into smaller adhoc tasks by hand']);
@@ -466,6 +470,13 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
     scanned.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus },
   );
   const candidates = applySameHubGuard({ scanned, corpus, candidates: rawCandidates, dryRun, summary });
+  // Attach the full matched record so classifyStaleTask can gate duplicate-of retire on shared file targets.
+  for (const c of candidates) {
+    if (c.duplicateOf && !c.duplicateOf.record) {
+      const rec = corpus.find((o) => o && o.id === c.duplicateOf.id);
+      if (rec) c.duplicateOf.record = rec;
+    }
+  }
   for (const c of candidates) { if (hasOtherLivePieces(c.task, corpus)) c.featureGuarded = true; }
   const byId = new Map(scanned.map((s) => [s.task.id, s]));
 
@@ -502,7 +513,8 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
         continue;
       }
       // medium -> optionally a capped CONFIRM/DENY vote; otherwise stamp directly.
-      if (!VOTE_ENABLED || !majorityVote || summary.voted >= MAX_VOTES_PER_SWEEP) {
+      // A low-confidence (different-files) flag is never sent to the CONFIRM/DENY vote, so it cannot be promoted by a vote.
+      if (flag.confidence === 'low' || !VOTE_ENABLED || !majorityVote || summary.voted >= MAX_VOTES_PER_SWEEP) {
         if (writeFlag(filePath, task, flag, now) === false) { summary.skipped += 1; continue; }
         summary.flagged += 1; continue;
       }

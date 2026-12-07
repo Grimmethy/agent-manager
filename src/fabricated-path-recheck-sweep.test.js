@@ -10,8 +10,21 @@ const { formatFabricatedReason } = require('./candidate-path-grounding.js');
 
 const REASON = `Ungrounded draft: ${formatFabricatedReason([{ claimedPath: 'src/lib/dealCsv.ts' }, { claimedPath: 'src/lib/dealAnalyzer.ts' }])}`;
 
+// Every scratch dir this file makes is removed when the file's tests end (FF-5/5b of the /dev/shm scratch cleaner feature):
+// every mkdtemp call goes through tmpDir(), and the test.after() hook below deletes them all, pass or fail.
+const madeDirs = new Set();
+function tmpDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  madeDirs.add(dir);
+  return dir;
+}
+test.after(() => {
+  for (const dir of madeDirs) fs.rmSync(dir, { recursive: true, force: true });
+  madeDirs.clear();
+});
+
 function pipeline(tasks) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fprs-'));
+  const dir = tmpDir('fprs-');
   for (const [state, t] of tasks) {
     fs.mkdirSync(path.join(dir, 'queue', state), { recursive: true });
     fs.writeFileSync(path.join(dir, 'queue', state, `${t.id}.json`), JSON.stringify(t));
@@ -105,7 +118,7 @@ test('a stale copy in derived/ is replaced; a real duplicate in pending/ blocks'
 test('end to end with real git: stale checkout, file on origin/main -> requeued; invented file -> left', () => {
   const { execFileSync } = require('child_process');
   const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fprs-git-'));
+  const root = tmpDir('fprs-git-');
   const origin = path.join(root, 'o.git'); const work = path.join(root, 'w');
   g(root, 'init', '-q', '--bare', '-b', 'main', origin); g(root, 'clone', '-q', origin, work);
   g(work, 'config', 'user.email', 't@t'); g(work, 'config', 'user.name', 't');

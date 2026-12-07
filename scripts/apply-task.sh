@@ -220,7 +220,7 @@ mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"
 # queue/blocked with the real reason so a human can triage it instead of the task being
 # silently swallowed and re-applied in an infinite loop.
 ensure_blocked_reason() {
-  local task_path="$1" fallback_note="$2" stderr_capture="$3"
+  local task_path="$1" fallback_note="${2:-}" stderr_capture="${3:-}"
   node -e '
     const fs = require("fs");
     const [p, fallback, stderr] = process.argv.slice(1);
@@ -306,6 +306,12 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
       [[ -z "$bpath" ]] && continue
       btid="$(resolve_task_id "$bpath")"
       report_id_mismatch "$bpath" "$btid"
+      # Transient remote failure (apply-task.js recordApplyOutcome -> status 'retryable'): leave the file in approved/
+      # so the next apply run retries it. Not moved to blocked/, and no backstop reason is written.
+      if [[ "$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status==="retryable"?"1":"0")}catch(e){process.stdout.write("0")}' "$bpath")" == "1" ]]; then
+        printf '[apply-task] %s: remote unreachable, left in approved/ for retry -- %s\n' "$btid" "$bnote" >&2
+        continue
+      fi
       if [[ "$bcoordinating" == "1" ]]; then
         move_task_file_locked "$btid" "$bpath" "${COORDINATING_DIR}/${btid}.json"
         printf '[apply-task] %s: coordinating sub-tasks (triage batch) -- %s\n' "$btid" "$bnote"
@@ -354,7 +360,7 @@ for file in "${other_files[@]}"; do
     node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${task_id}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
     printf '[apply-task] %s: applied -> %s\n' "$task_id" "$result"
   else
-    ensure_blocked_reason "$file" "$apply_stderr"
+    ensure_blocked_reason "$file" "apply failed" "$apply_stderr"
     move_task_file_locked "$task_id" "$file" "${BLOCKED_DIR}/${task_id}.json"
     printf '[apply-task] %s: FAILED -> %s\n' "$task_id" "$result" >&2
   fi

@@ -266,6 +266,11 @@ async function renderWorkers(isPoll) {
     if (active && (active.classList.contains('worker-type-select') || active.classList.contains('worker-task-select'))) {
       return;
     }
+    // The operator is in the Cloud agents panel (cloud-dial-panel.js): refresh only its values, never redraw the tab under the input.
+    if (typeof cloudDialHasFocus === 'function' && cloudDialHasFocus(active)) {
+      await refreshCloudDialOnly();
+      return;
+    }
     // Top up the completed-tasks log with anything newer than what's already loaded --
     // see refreshNewestCompletedTasks's own header note. Only on the real poll cycle,
     // not every action-triggered re-render (assign-task, filter click, expand/collapse).
@@ -283,7 +288,7 @@ async function renderWorkers(isPoll) {
   // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
   if (!isPoll) await refreshOwnerHoldsStrip();
   const ownerHoldsStrip = getOwnerHoldsStripHtml();
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard] = await Promise.all([
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -312,6 +317,8 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/lanes/idle?days=7').catch(() => null),
     // Price refresh card (HUB1192 · 5/5): fail soft, a failed fetch hides the card.
     fetchJson('/api/price-refresh/card').catch(() => null),
+    // Cloud agents dial (cloud-dial-panel.js): fail soft, a failed fetch hides the panel.
+    fetchJson('/api/cloud-dial').catch(() => null),
   ]);
   const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
@@ -374,6 +381,8 @@ async function renderWorkers(isPoll) {
   const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
     { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, refreshCard, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
     { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
+  // The dial panel updates its own values in place (only when they changed), so it never forces a full redraw (entry workers-tab-stutter).
+  if (typeof updateCloudDialPanel === 'function') updateCloudDialPanel(cloudDial);
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
   const shown = instances;
@@ -416,8 +425,9 @@ async function renderWorkers(isPoll) {
         ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
       </div>` : ''}
     </div>
-  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
+  if (typeof mountCloudDialPanel === 'function') mountCloudDialPanel(main.querySelector('#cloud-dial-host'), cloudDial);
   window.scrollTo(0, scrollY);
   setupCompletedTasksObserver();
   if (!completedTasksLog.length && !completedTasksLoading && !completedTasksExhausted) {
