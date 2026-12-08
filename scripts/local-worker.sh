@@ -843,11 +843,16 @@ borrow_critical_from_project() {
 # Returns 0 when the dispatched tick did work (the caller ends this tick), 1 otherwise (the tick goes on in today's order).
 # Skipped (return 1, today's behaviour): a lane with an active pin, a script lane (dispatchClaimNext refuses it too), a missing or
 # empty queue, no eligible entry, a busy lock, an entry whose project is not registered (released), AGENT_MANAGER_DISPATCH_CLAIM=off.
-# What happens when the queue goes stale is FF-13's to define; nothing here waits, sleeps or polls. Its lines go to stdout (the lane log), like
+# FF-13: a STALE queue (file missing or unreadable, or the overseer's last write older than DISPATCH_QUEUE_STALE_MS, default 15 min; see
+# src/dispatch-tick.js --freshness) is skipped, so the lane claims in today's order (home, borrow, premium reach). One line when a stale
+# episode starts and one when the queue is fresh again, not one per tick. Decided at the start of each tick; nothing here waits, sleeps or polls.
+# Its lines go to stdout (the lane log), like
 # the borrow lines: a tick's stderr can be lost after the task-sources seeding block's bare `exec {ts_fd}>>... 2>/dev/null` (friction filed).
 declare -A DISPATCH_SKIP_UNTIL=()                                              # task id -> epoch until which this lane passes over that dispatch entry (FF-12)
+DISPATCH_QUEUE_STALE=''                                                        # '' = not yet seen, 'yes' = in a stale episode, 'no' = fresh (FF-13)
 dispatch_claim_tick() {
   [[ "${AGENT_MANAGER_DISPATCH_CLAIM:-on}" != "off" ]] || return 1
+  dispatch_queue_fresh || return 1
   local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${INSTANCE_ID}.json"
   if [[ -f "$pin_file" ]] && [[ -n "$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).taskId||"")}catch(e){}' "$pin_file" 2>/dev/null)" ]]; then return 1; fi
   local lane_type='' entry='' task_id='' target='' env_args=() rc=0 stage='' at_home=false
@@ -903,6 +908,30 @@ dispatch_claim_tick() {
     if (( rc != 0 )); then printf '[worker-%s] dispatch tick in %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc"; fi
     return 1
   done
+}
+
+# FF-13: 0 when the dispatch queue is fresh, 1 when stale. Logs once when a stale episode starts and once when it ends.
+dispatch_queue_fresh() {
+  local f='' state='' reason='' age_ms='' age=''
+  f="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --freshness 2>>"$LOG_FILE")" || f=''
+  read -r state reason age_ms <<<"$f"
+  if [[ "$state" == fresh ]]; then
+    if [[ "$DISPATCH_QUEUE_STALE" == yes ]]; then
+      printf '[worker-%s] dispatch queue fresh again (%sm old), using the queue\n' "$INSTANCE_ID" "$(( ${reason:-0} / 60000 ))"
+    fi
+    DISPATCH_QUEUE_STALE=no
+    return 0
+  fi
+  if [[ "$DISPATCH_QUEUE_STALE" != yes ]]; then
+    case "$reason" in
+      old) age="$(( ${age_ms:-0} / 60000 ))m old" ;;
+      '') age='unknown (freshness check failed)' ;;
+      *) age="$reason" ;;
+    esac
+    printf '[worker-%s] dispatch queue stale: %s, using home order\n' "$INSTANCE_ID" "$age"
+  fi
+  DISPATCH_QUEUE_STALE=yes
+  return 1
 }
 
 # Release this lane's claim on a dispatch entry it is not working, say why in the lane log, and pass the entry over for the skip window.
