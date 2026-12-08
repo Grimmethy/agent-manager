@@ -37,6 +37,9 @@ else
   echo "[register-project] wrote $DOMAINS_PATH from task-domains-registry.js"
 fi
 
+echo "[register-project] ensuring queue folders"
+"$SCRIPT_DIR/ensure-queue-folders.sh" "$PIPELINE_DIR"
+
 echo "[register-project] registering in projects.json"
 python3 - "$PROJECTS_JSON" "$REPO_DIR" "$PIPELINE_DIR" "$NAME" <<'PYEOF'
 import json, sys, os
