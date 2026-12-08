@@ -106,7 +106,11 @@ test('a POST body arrives byte-identical and the audit line has the right fields
   assert.strictEqual(receivedClass, 'lane');
   await waitFor(() => auditRows(h.dir).length === 1);
   const row = auditRows(h.dir)[0];
-  assert.deepStrictEqual(Object.keys(row).sort(), ['bytes', 'class', 'holdMs', 'model', 'path', 'status', 'ts', 'waitMs']);
+  const base = ['bytes', 'class', 'holdMs', 'model', 'path', 'status', 'ts', 'waitMs'];
+  const peerKeys = row.peerPid === null ? ['peerPid', 'resolveError'] : ['parentCmd', 'peerCmd', 'peerPid'];
+  assert.deepStrictEqual(Object.keys(row).sort(), [...base, ...peerKeys].sort());
+  assert.strictEqual(row.peerPid, process.pid, 'the calling process is this test process');
+  assert.match(row.peerCmd, /node/);
   assert.strictEqual(row.path, '/api/chat');
   assert.strictEqual(row.model, 'ornith:35b');
   assert.strictEqual(row.class, 'lane');
@@ -136,4 +140,22 @@ test('helpers: model from a copy of the body, class from the header', () => {
   assert.strictEqual(modelOf(Buffer.alloc(0)), null);
   assert.strictEqual(classOf({}), 'unlabelled');
   assert.strictEqual(classOf({ 'x-arbiter-class': ' review ' }), 'review');
+});
+
+test('a failed peer lookup still writes the audit line, with peerPid null and resolveError', { timeout: 5000 }, async (t) => {
+  const upstream = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+  const upPort = await listen(upstream);
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'ollama-proxy-'));
+  const proxy = createProxy({ upstream: `http://127.0.0.1:${upPort}`, instancesDir: dir, mode: 'observe' },
+    { peerResolver: async () => ({ peerPid: null, resolveError: 'no-socket-row' }) });
+  const port = await listen(proxy);
+  t.after(() => { proxy.closeAllConnections(); upstream.closeAllConnections(); proxy.close(); upstream.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  await new Promise((resolve, reject) => {
+    http.get({ port, path: '/api/tags' }, (res) => { res.resume(); res.on('end', resolve); }).on('error', reject);
+  });
+  await waitFor(() => auditRows(dir).length === 1);
+  const row = auditRows(dir)[0];
+  assert.strictEqual(row.peerPid, null);
+  assert.strictEqual(row.resolveError, 'no-socket-row');
+  assert.ok(!('peerCmd' in row));
 });

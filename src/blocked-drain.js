@@ -72,6 +72,22 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
       const already = Array.isArray(data.requeuedForSignatures) ? data.requeuedForSignatures : [];
       if (already.includes(signature)) continue;
 
+      // Zero-hits no-op for arch_import tasks: when an arch_import task has zero harness
+      // hits, it means there's no counterpart in the codebase to import from. This is a
+      // structural no-op, not a failure -- the task should be closed as no-op, not requeued.
+      // This check happens before the existing requeue logic so zero-hit arch_import tasks
+      // are never considered for requeue.
+      if (data.source === 'arch_import' && hasZeroHitHarnessSearch(data)) {
+        data.status = 'no-op';
+        data.metadata = data.metadata || {};
+        data.metadata.zeroHitsReason = 'zero harness hits - no counterpart';
+        appendHistoryEvent(data, 'no-op', 'zero harness hits - no counterpart');
+        // Write the updated task back to the file system
+        fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+        // Skip this task entirely -- do not add to zeroHit or nonZeroHit buckets
+        continue;
+      }
+
       const candidate = { dir, name, filePath, data, already };
       if (hasZeroHitHarnessSearch(data)) zeroHit.push(candidate);
       else nonZeroHit.push(candidate);

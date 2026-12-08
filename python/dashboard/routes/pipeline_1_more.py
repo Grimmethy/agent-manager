@@ -352,12 +352,14 @@ def _registered_projects_payload():
 
 @pipeline_1_more_bp.route("/api/pipeline/status")
 def api_pipeline_status():
-    from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, read_env_file
+    from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, queue_dir, read_env_file
+    from routes.shared_misc import _parse_failure_records
     env = read_env_file(ENV_FILE_PATH)
     running = _pipeline_running()
     return jsonify({
         "activeRepoRoot": get_active_repo_root(),
         "running": running, "drains": drain_registry.running_drains(), "registeredProjects": _registered_projects_payload(),
+        "parseFailures": len(_parse_failure_records(queue_dir())),
         # "stoppable" is looser than "running": true whenever a real daemon process
         # exists, even if every heartbeat says otherwise. The frontend gates its Stop
         # control on (running || stoppable) so a wrong "running" can never hide the only

@@ -394,3 +394,24 @@ test('unheld: a claim exactly at the grace stays, unclaimed entries are untouche
   writeQueue([claimedEntry('t-u9', 'grimm', exact), entry(['ornith'], { taskId: 't-u10' })]);
   assert.deepStrictEqual(releaseUnheldNodeClaims('grimm', [], { now: NOW_MS }), []);
 });
+
+// --- FF-1: hook in src/heartbeat.js triggers release on idle / task-change ---
+const { writeHeartbeatFile } = require('./heartbeat.js');
+
+test('FF-1: lane:idle event triggers releaseOrphanedClaims', () => {
+  fs.rmSync(histPath(), { force: true });
+  writeInstance('lane-idle', { status: 'working', currentTaskId: 't-o1' });
+  writeQueue([claimedEntry('t-o1', 'lane-idle', longAgo)]);
+  writeHeartbeatFile(instancesDir, 'lane-idle', 'idle', null, null, null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+  assert.match(fs.readFileSync(histPath(), 'utf8'), /released by lane-idle: not working it \(t-o1\)/);
+});
+
+test('FF-1: lane:task-assigned event triggers releaseOrphanedClaims', () => {
+  fs.rmSync(histPath(), { force: true });
+  writeInstance('lane-w', { status: 'working', currentTaskId: 't-o2' });
+  writeQueue([claimedEntry('t-o2', 'lane-w', longAgo)]);
+  writeHeartbeatFile(instancesDir, 'lane-w', 'working', null, 't-new', null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+  assert.match(fs.readFileSync(histPath(), 'utf8'), /released by lane-w: not working it \(t-o2\)/);
+});

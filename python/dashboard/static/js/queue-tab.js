@@ -10,30 +10,49 @@ var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', 
 // The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
 var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
 
-async function postTaskAction(state, id, action, confirmMessage, body) {
+// The row's own project (HUB0677-01): every row button carries data-project, the project label the list route gave the row ("active" or a registry
+// label), and it is sent in the body so the server acts on that row's queue, never on whichever project is active. No project -> no field (as before).
+function taskActionBody(body, project) {
+  if (!project) return body || null;
+  return { ...(body || {}), project };
+}
+
+async function postTaskAction(state, id, action, confirmMessage, body, project) {
   if (confirmMessage && !confirm(confirmMessage)) return;
+  if (!project) {
+    showToast(`Cannot ${action} '${id}': this row has no project assigned.`, 'error');
+    return;
+  }
   try {
     const opts = { method: 'POST' };
-    if (body) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = JSON.stringify(body); }
+    const sendBody = taskActionBody(body, project);
+    if (sendBody) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = JSON.stringify(sendBody); }
     const res = await fetch(`/api/task/${state}/${encodeURIComponent(id)}/${action}`, opts);
     if (!res.ok) {
-      const respBody = await res.json().catch(() => ({}));
+      let errorMessage;
+      try {
+        const respBody = await res.json();
+        errorMessage = respBody.description || respBody.error || `${res.status} ${res.statusText}`;
+      } catch {
+        errorMessage = `${res.status} ${res.statusText}`;
+      }
       // 2026-08-24 (pipeline hardening): a requeue can come back 409 specifically because
       // this task's blockedReason looks like the same problem as an earlier attempt (see
       // app.py's _repeated_blocker_match) -- not a generic error, a real "are you sure"
       // checkpoint. Only requeue ever sends this shape; every other 409 (e.g. "already
       // has a task in pending/") falls through to the plain alert below same as before.
       if (res.status === 409 && action === 'requeue' && !(body && body.force)) {
-        if (confirm(`${respBody.description}\n\nRequeue anyway?`)) {
-          return postTaskAction(state, id, action, null, { force: true });
+        if (confirm(`${errorMessage}\n\nRequeue anyway?`)) {
+          return postTaskAction(state, id, action, null, { force: true }, project);
         }
         return;
       }
-      throw new Error(respBody.description || `${res.status}`);
+      showToast(`Could not ${action} '${id}': ${errorMessage}`, 'error');
+      return;
     }
     await renderQueueTab(state);
   } catch (e) {
-    alert(`Could not ${action} '${id}': ` + e.message);
+    showToast(`Could not ${action} '${id}': ${e.message}`, 'error');
   }
 }
 
@@ -290,8 +309,8 @@ async function renderQueueTab(state) {
       const col = sf.confidence === 'high' ? 'chip-bad' : 'chip-warn';
       return `<span title="${tip}" class="chip chip-block ${col}">${label}</span><br>`;
     })() : '';
-    const rereviewBtn = t.rereviewable ? `<button type="button" class="secondary task-rereview-btn" data-id="${escapeAttr(t.id)}" title="Send this SAME draft back to review (no redraft) -- for when the draft was fine and the review side was wrong">Re-review</button>` : '';
-    const keepBtn = sf ? `<button type="button" class="secondary task-staleness-keep-btn" data-id="${escapeAttr(t.id)}" title="Dismiss this flag -- the task stays and is not re-flagged for a while">Keep</button>` : '';
+    const rereviewBtn = t.rereviewable ? `<button type="button" class="secondary task-rereview-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" title="Send this SAME draft back to review (no redraft) -- for when the draft was fine and the review side was wrong">Re-review</button>` : '';
+    const keepBtn = sf ? `<button type="button" class="secondary task-staleness-keep-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" title="Dismiss this flag -- the task stays and is not re-flagged for a while">Keep</button>` : '';
     // Stale-grounding flag (context-trim-sweep.js): the task's file-content anchoring went
     // stale and re-anchoring against current content never resolved it. Same chip + Keep
     // pattern as stalenessFlag above -- both can show simultaneously, though the sweep
@@ -302,7 +321,7 @@ async function renderQueueTab(state) {
       const col = ctf.confidence === 'strong' ? 'chip-bad' : 'chip-warn';
       return `<span title="${tip}" class="chip chip-block ${col}">🔍 stale grounding — needs re-anchoring</span><br>`;
     })() : '';
-    const trimKeepBtn = ctf ? `<button type="button" class="secondary task-context-trim-keep-btn" data-id="${escapeAttr(t.id)}" title="Dismiss this flag -- the task stays as-is and won't be re-anchored for a while">Keep grounding as-is</button>` : '';
+    const trimKeepBtn = ctf ? `<button type="button" class="secondary task-context-trim-keep-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" title="Dismiss this flag -- the task stays as-is and won't be re-anchored for a while">Keep grounding as-is</button>` : '';
     // Hub Tasks family indent (2026-09-08): hubDepth comes pre-computed from api_queue_state's
     // parentHub tree walk (coordinating state only, undefined/0 everywhere else -- no-op).
     // Hub priority chip + Set-priority button (2026-09-09): `hubPriority` (lower = worked
@@ -336,27 +355,27 @@ async function renderQueueTab(state) {
       <td>${t.domain || ''}/${t.source || ''}</td>
       <td>${staleChip}${trimChip}${detailCell}</td>
       ${showArchiveRequeue ? `<td>
-        <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}">Archive</button>
-        <button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}">Requeue</button>
+        <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Archive</button>
+        <button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Requeue</button>
         ${state === 'adhoc' || state === 'pending' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
         ${keepBtn}
         ${trimKeepBtn}
       </td>` : ''}
       ${showArchiveOnly ? `<td>
-        ${isAdhocShapedTask(t) ? '' : `<button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}" title="Send it back for a fresh draft (adhoc tasks use the picker / answer box instead)">Requeue</button>`}
-        <button type="button" class="secondary task-done-btn" data-id="${escapeAttr(t.id)}">Mark Done</button>
-        <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}">Reject</button>
+        ${isAdhocShapedTask(t) ? '' : `<button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" title="Send it back for a fresh draft (adhoc tasks use the picker / answer box instead)">Requeue</button>`}
+        <button type="button" class="secondary task-done-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Mark Done</button>
+        <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Reject</button>
         <button type="button" class="secondary task-discuss-btn" data-id="${escapeAttr(t.id)}">Discuss</button>
         ${state === 'needs-clarification' ? `<button type="button" class="secondary task-waits-on-btn" data-id="${escapeAttr(t.id)}">Waits on...</button>` : ''}
         ${rereviewBtn}
         ${keepBtn}
       </td>` : ''}
       ${showConfirmDeny ? `<td>
-        <button type="button" class="secondary task-confirm-delete-btn" data-id="${escapeAttr(t.id)}" data-adhoc="${isAdhocConfirm}" data-research="${isResearchConfirm}" data-forensics="${isForensicsConfirm}">${isAdhocConfirm ? 'Confirm & Apply' : isResearchConfirm ? 'Confirm & File' : isForensicsConfirm ? 'Confirm & File Fix Candidate' : 'Confirm Delete'}</button>
-        <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-adhoc="${isAdhocConfirm}" data-research="${isResearchConfirm}" data-forensics="${isForensicsConfirm}">Deny</button>
+        <button type="button" class="secondary task-confirm-delete-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" data-adhoc="${isAdhocConfirm}" data-research="${isResearchConfirm}" data-forensics="${isForensicsConfirm}">${isAdhocConfirm ? 'Confirm & Apply' : isResearchConfirm ? 'Confirm & File' : isForensicsConfirm ? 'Confirm & File Fix Candidate' : 'Confirm Delete'}</button>
+        <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}" data-adhoc="${isAdhocConfirm}" data-research="${isResearchConfirm}" data-forensics="${isForensicsConfirm}">Deny</button>
       </td>` : ''}
-      ${showApply ? `<td><button type="button" class="secondary task-apply-btn" data-id="${escapeAttr(t.id)}">Apply</button></td>` : ''}
+      ${showApply ? `<td><button type="button" class="secondary task-apply-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Apply</button></td>` : ''}
     </tr>
   `;
   }).join('');
@@ -379,23 +398,27 @@ async function renderQueueTab(state) {
     };
   });
   main.querySelectorAll('.task-archive-btn').forEach((btn) => {
+    const project = btn.dataset.project;
+    const projectPart = project ? ` in ${project}` : '';
     const msg = state === 'needs-clarification'
-      ? `Reject '${btn.dataset.id}'? This holds it aside without ever drafting it -- the original brain-dump entry is unaffected.`
+      ? `Reject '${btn.dataset.id}'${projectPart}? This holds it aside without ever drafting it -- the original brain-dump entry is unaffected.`
       : state === 'awaiting-confirm'
         ? (btn.dataset.adhoc === 'true'
-          ? `Deny '${btn.dataset.id}'? This gives up on the drafted code diff entirely -- nothing will be committed.`
+          ? `Deny '${btn.dataset.id}'${projectPart}? This gives up on the drafted code diff entirely -- nothing will be committed.`
           : btn.dataset.research === 'true'
-            ? `Deny '${btn.dataset.id}'? This gives up on the drafted research write-up entirely -- nothing will be filed into SecondBrain.`
+            ? `Deny '${btn.dataset.id}'${projectPart}? This gives up on the drafted research write-up entirely -- nothing will be filed into SecondBrain.`
             : btn.dataset.forensics === 'true'
-              ? `Deny '${btn.dataset.id}'? This discards the forensic root-cause report -- no pipeline-fix candidate will be filed.`
-              : `Deny the delete in '${btn.dataset.id}'? This gives up on the batch entirely -- nothing in it (including any non-delete items in the same batch) will be applied.`)
-        : `Archive '${btn.dataset.id}'? This frees up its underlying item for reconsideration but does not apply anything.`;
-    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'archive', msg); };
+              ? `Deny '${btn.dataset.id}'${projectPart}? This discards the forensic root-cause report -- no pipeline-fix candidate will be filed.`
+              : `Deny the delete in '${btn.dataset.id}'${projectPart}? This gives up on the batch entirely -- nothing in it (including any non-delete items in the same batch) will be applied.`)
+        : `Archive '${btn.dataset.id}'${projectPart}? This frees up its underlying item for reconsideration but does not apply anything.`;
+    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'archive', msg, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-done-btn').forEach((btn) => {
+    const project = btn.dataset.project;
+    const projectPart = project ? ` in ${project}` : '';
     btn.onclick = (e) => {
       e.stopPropagation();
-      postTaskAction(state, btn.dataset.id, 'done', `Mark '${btn.dataset.id}' as done? Use this when the underlying work is already finished (e.g. done by hand) -- unlike Reject, this moves it to the Done tab and stops it from being regenerated.`);
+      postTaskAction(state, btn.dataset.id, 'done', `Mark '${btn.dataset.id}' as done${projectPart}? Use this when the underlying work is already finished (e.g. done by hand) -- unlike Reject, this moves it to the Done tab and stops it from being regenerated.`, undefined, btn.dataset.project);
     };
   });
   // 2026-08-24 (Grimmethy: "we also need one on the page where Mark Done and Reject
@@ -415,34 +438,42 @@ async function renderQueueTab(state) {
     btn.onclick = (e) => {
       e.stopPropagation();
       postTaskAction(state, btn.dataset.id, 'staleness-keep',
-        `Dismiss the staleness flag on '${btn.dataset.id}'? The task stays where it is and won't be re-flagged for a while.`);
+        `Dismiss the staleness flag on '${btn.dataset.id}'? The task stays where it is and won't be re-flagged for a while.`, undefined, btn.dataset.project);
     };
   });
   main.querySelectorAll('.task-context-trim-keep-btn').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       postTaskAction(state, btn.dataset.id, 'context-trim-keep',
-        `Dismiss the stale-grounding flag on '${btn.dataset.id}'? The task stays as-is and won't be re-anchored for a while.`);
+        `Dismiss the stale-grounding flag on '${btn.dataset.id}'? The task stays as-is and won't be re-anchored for a while.`, undefined, btn.dataset.project);
     };
   });
   main.querySelectorAll('.task-confirm-delete-btn').forEach((btn) => {
+    const project = btn.dataset.project;
+    const projectPart = project ? ` in ${project}` : '';
     const msg = btn.dataset.adhoc === 'true'
-      ? `Confirm '${btn.dataset.id}'? Click into the row first to review the real diff this agentic pass drafted -- confirming lets the next apply pass commit and push it for real.`
+      ? `Confirm '${btn.dataset.id}'${projectPart}? Click into the row first to review the real diff this agentic pass drafted -- confirming lets the next apply pass commit and push it for real.`
       : btn.dataset.research === 'true'
-        ? `Confirm '${btn.dataset.id}'? Click into the row first to review the real research write-up this agentic pass drafted -- confirming lets the next apply pass file it into SecondBrain for real.`
+        ? `Confirm '${btn.dataset.id}'${projectPart}? Click into the row first to review the real research write-up this agentic pass drafted -- confirming lets the next apply pass file it into SecondBrain for real.`
         : btn.dataset.forensics === 'true'
-          ? `Confirm '${btn.dataset.id}'? Click into the row first to read the ranked root-cause report -- confirming files its RECOMMENDED FOLLOW-UP FIX as an AC-NNN candidate in Docs/PIPELINE_FIX_CANDIDATES.md for pipeline_forensics_fix to turn into a real diff.`
-          : `Confirm the delete in '${btn.dataset.id}'? This lets the next apply pass run the batch for real, including the delete.`;
-    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'confirm', msg); };
+          ? `Confirm '${btn.dataset.id}'${projectPart}? Click into the row first to read the ranked root-cause report -- confirming files its RECOMMENDED FOLLOW-UP FIX as an AC-NNN candidate in Docs/PIPELINE_FIX_CANDIDATES.md for pipeline_forensics_fix to turn into a real diff.`
+          : `Confirm the delete in '${btn.dataset.id}'${projectPart}? This lets the next apply pass run the batch for real, including the delete.`;
+    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'confirm', msg, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-rereview-btn').forEach((btn) => {
-    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'rereview', `Re-review '${btn.dataset.id}'? Its draft is kept and goes straight back to review -- no redraft.`); };
+    const project = btn.dataset.project;
+    const projectPart = project ? ` in ${project}` : '';
+    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'rereview', `Re-review '${btn.dataset.id}'${projectPart}? Its draft is kept and goes straight back to review -- no redraft.`, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-requeue-btn').forEach((btn) => {
-    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'requeue', `Requeue '${btn.dataset.id}' for a fresh draft? This resets its retry history.`); };
+    const project = btn.dataset.project;
+    const projectPart = project ? ` in ${project}` : '';
+    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'requeue', `Requeue '${btn.dataset.id}'${projectPart} for a fresh draft? This resets its retry history.`, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-apply-btn').forEach((btn) => {
-    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'apply', `Apply '${btn.dataset.id}' now? This runs the real git branch/commit/push (or vault-note write) for this one task.`); };
+    const project = btn.dataset.project;
+    const projectPart = project ? ` in ${project}` : '';
+    btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'apply', `Apply '${btn.dataset.id}'${projectPart} now? This runs the real git branch/commit/push (or vault-note write) for this one task.`, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-waits-on-btn').forEach((btn) => {
     btn.onclick = (e) => {
