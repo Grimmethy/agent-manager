@@ -101,6 +101,30 @@ to a larger lane instead of looping on the small one. A reviewer rejection is no
 Needs known tiers on both lanes; the biggest lane never escalates. Caveat: `avoidLanes` is per task and permanent, so a task escalated off the
 8B waits for a bigger lane even if none is currently alive.
 
+## Pinned lanes
+
+A **pin** puts one pending task on an otherwise-off cloud lane for that task only: the lane's gateway and the lane's switch go on, and both go off again once the task has left the lane. The code is `src/pinned-lane.js`. The gateway is started and stopped by `src/gateway-control.js`, and the lane's own switch is `src/worker-switch.js`. Only a `provider: cloud` lane can be pinned, and each lane holds at most one pinned task.
+
+**Pin order** (`pinTaskToLane`, and the header comment of `src/pinned-lane.js`). The order is fixed so that a failure part-way leaves the lane off:
+
+1. Checks, with nothing changed: the lane is a cloud lane whose switch is off, no other pin exists for it, the task is in `queue/pending/` (or `queue/adhoc/` or `queue/review/`) and is not pinned to another lane, and a gateway unit serves the lane.
+2. Write the pin record `<pinsDir>/<lane>.json` (default `~/.local/state/agent-manager/pinned-lanes/`).
+3. Start the gateway unless it already runs. On failure, settle the pin (the lane was never switched on) and throw.
+4. Stamp `pinnedWorker` on the task.
+5. Switch the lane on, last.
+
+**Gateway unit** (`gatewayUnitFor` in `src/gateway-control.js`). `LANE_GATEWAY_MAP` in `src/lane-gateway-map.js` is checked first. Otherwise the unit is the one among `cloud-providers-gw<N>.service` and `am-cloud-gateway<N>.service` in `~/.config/systemd/user` (or `AGENT_MANAGER_SYSTEMD_USER_DIR`) whose `Environment=CLOUD_PROVIDERS_PORT=` equals the port of the lane's `ollamaUrl`. If there is no such unit, the pin is refused. The unit is driven with `systemctl --user start|stop|is-active` through `execFileSync`, with no shell. `startGateway` and `stopGateway` return `{ ok, active, error? }` and never throw.
+
+**Waiting, working, left** (`taskPosition`):
+
+- **waiting**: the task is in `pending/` or in `review/`, stamped `pinnedWorker` with the lane's id. The header comment mentions only `pending/`; the code also counts `review/`.
+- **working**: the task file is in `queue/drafting/<lane>/`.
+- **left**: none of the above (it went to review, was split, archived, claimed by another lane, or unpinned).
+
+**Settling** (`settlePin` / `settlePins`). Only a pin whose task is `left` is settled. The order is: switch the lane off first (it stops claiming), then stop the gateway (only when this pin started it), then delete the record. A gateway that will not stop keeps its record, so the next settle tries again; the lane is already off by then. Waiting and working pins are left alone.
+
+**When settling runs.** `src/pinned-lane.js` has no timer, interval or count. `settlePins` is called from two places: the node heartbeat, through `feedLanes` in `src/node-lane-feed.js` (run by `src/node-heartbeat.js` only when `AGENT_MANAGER_LANE_FEED` is `on`), and from `src/pinned-lane-cli.js settle`. Settling therefore happens on a heartbeat or a manual CLI call, not on queue or task-state events. `src/task-state-hook.js` only records the lifecycle through the `onSettled` callback.
+
 ## The P40 VM's memory
 
 The P40 lane's `llama-server` runs in a libvirt VM with the card passed through, so its RAM is pinned and the virtio balloon cannot hand it back to the host. The virtio-mem design, the pre-checks, the operator runbook and the rollback are in `docs/agents/p40-vm-memory.md` (tooling in `scripts/p40-vm-memory/`).
