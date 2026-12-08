@@ -16,6 +16,7 @@ const { readQueue, writeQueue, queuePath } = require('./dispatch-queue-store');
 const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
 const { sharedInstancesDir } = require('./instances-dir');
 const { loadNodes } = require('./node-registry');
+const { laneById } = require('./lanes');
 
 const LOCK_STALE_MS = 60 * 1000;
 const LOCK_FILE = 'dispatch-queue.lock';
@@ -132,10 +133,32 @@ function appendHistory(historyPath, line) {
   fs.appendFileSync(historyPath, `${line}\n`);
 }
 
+// A claimant that can never work a dispatch entry (2026-12-08: the script lanes worker-tuner and worker-uiconf took the top entries every tick,
+// held them until the orphan release, then took them again). Dispatch entries are pipeline tasks (adhoc and hub pieces). Refused: a script lane
+// (provider 'script' / script:true), and a non-cloud lane whose taskClasses allowlist does not include 'adhoc' (cloud lanes ignore their list,
+// see src/lanes.js laneAllowsSource). An id with no lane in the registry (a node such as grimm) is not refused here. Pure; never throws.
+function cannotWorkDispatch(lane) {
+  if (!lane || typeof lane !== 'object') return false;
+  if (lane.script === true || lane.provider === 'script') return true;
+  if (lane.provider === 'cloud') return false;
+  return Array.isArray(lane.taskClasses) && !lane.taskClasses.includes('adhoc');
+}
+
+function lookupLane(instanceId, opts) {
+  try {
+    return typeof opts.laneLookup === 'function' ? opts.laneLookup(instanceId) : laneById(instanceId);
+  } catch (_) {
+    return null;
+  }
+}
+
 // Returns the claimed entry, or null when no entry is eligible. Throws if the lock is busy.
+// A claimant lane that cannot work dispatch entries (cannotWorkDispatch) gets null at once: no lock taken, the queue untouched.
+// opts.laneLookup(id) replaces the lanes-registry lookup in tests.
 function dispatchClaimNext(instanceId, laneType, opts = {}) {
   if (!instanceId || typeof instanceId !== 'string') throw new TypeError('dispatchClaimNext: instanceId required');
   if (!laneType || typeof laneType !== 'string') throw new TypeError('dispatchClaimNext: laneType required');
+  if (cannotWorkDispatch(lookupLane(instanceId, opts))) return null;
 
   const stateDir = stateDirFor(opts);
   const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);
@@ -266,4 +289,4 @@ function releaseUnheldNodeClaims(claimant, inFlight, opts = {}) {
 }
 
 // heartbeatIsStale and resolveInstancesDir are exported so src/dispatch-hold.js judges a claim by the same rule (no second copy of the arithmetic).
-module.exports = { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };
+module.exports = { dispatchClaimNext, cannotWorkDispatch, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };

@@ -1181,9 +1181,10 @@ while :; do                                                                     
     fi
 
     # FF-3/3a: claim from the dispatch queue first. Only a lane with no active pin consults it; a pinned lane never does.
+    # A script lane (provider 'script': worker-tuner, worker-uiconf) never consults it: it cannot work a dispatch entry (2026-12-08).
     # The queue entry's taskId is used only when that task is among this tick's claimable items. Otherwise the existing order stands.
     if [[ -z "$PINNED_TASK_ID" && ${#items[@]} -gt 0 ]]; then
-      dispatch_lane_type="$(node -e 'try{const l=require(process.argv[1]).laneById(process.argv[2]);if(!l){process.exit(0)}console.log(l.cloud===true?"haiku":"ornith")}catch(e){}' "${PACKAGE_SRC_DIR}/lanes.js" "$INSTANCE_ID" 2>/dev/null)"
+      dispatch_lane_type="$(node -e 'try{const l=require(process.argv[1]).laneById(process.argv[2]);if(!l||l.script===true||l.provider==="script"){process.exit(0)}console.log(l.cloud===true?"haiku":"ornith")}catch(e){}' "${PACKAGE_SRC_DIR}/lanes.js" "$INSTANCE_ID" 2>/dev/null)"
       if [[ -n "$dispatch_lane_type" ]]; then
         dispatch_entry="$(node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$dispatch_lane_type" 2>>"$LOG_FILE")" || dispatch_entry=""
         dispatch_task_id=""
