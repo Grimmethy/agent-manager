@@ -30,6 +30,7 @@ def api_plugins():
             p["running"] = plugin_process_manager.is_running(plugin_process_manager.process_key(p))
         behind_info = pm.behind_checkout(p)
         p["restartNeeded"] = bool(behind_info.get("behind"))
+        p["behindBy"] = int(behind_info.get("behindBy") or 0)
         if behind_info.get("behind"):
             behind_plugins.append(p.get("name") or p.get("slot") or str(p))
     return jsonify({
@@ -383,6 +384,38 @@ def api_plugin_ensure_started(name):
         "alreadyRunning": already_running,
         "started": started,
         "healthy": healthy,
+    })
+
+
+@plugins_bp.route("/api/plugins/<name>/restart", methods=["POST"])
+def api_plugin_restart(name):
+    """Restart a plugin's companion process: stop() the tracked pid, re-start via the
+    ensure-started path, wait for health, and report the post-restart behind-checkout
+    status. 404 for unknown plugin names, 400 when the entry has neither a slot nor a
+    processName (nothing to restart). Mirrors the contract of api_plugin_ensure_started
+    but always tears the process down first."""
+    from app import _read_plugins_manifest, _wait_for_plugin_health
+    manifest = _read_plugins_manifest()
+    entry = next((p for p in manifest if p.get("name") == name), None)
+    if entry is None:
+        abort(404, description=f"no plugin named '{name}'")
+    if not entry.get("slot") and not entry.get("processName"):
+        abort(400, description=f"plugin '{name}' has neither slot nor processName -- nothing to restart")
+
+    key = plugin_process_manager.process_key(entry)
+    plugin_process_manager.stop(key)
+    started = plugin_process_manager.start(entry)
+    healthy = started and _wait_for_plugin_health(entry)
+
+    pm = plugin_process_manager.PluginProcessManager()
+    behind_info = pm.behind_checkout(entry)
+    restart_needed = bool(behind_info.get("behind"))
+
+    return jsonify({
+        "name": name,
+        "restarted": True,
+        "health": healthy,
+        "restartNeeded": restart_needed,
     })
 
 

@@ -1537,6 +1537,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (activeTimingEntry) activeTimingEntry.forcedSummaryMs = (activeTimingEntry.forcedSummaryMs || 0) + (Date.now() - forcedT0);
     }
   };
+  // 2026-12-07 (premature-stop carry): this turn is sent with tools: [], and a cloud gateway then also tells the model it has no tools at all.
+  // Three cloud passes on 2026-12-03 read that as a fact about the whole pass, wrote 'I have no file read, edit, or shell tools here' and tagged
+  // BLOCKER-TYPE: infra-error after 3-6 working tool calls. Say plainly that the tools are withheld for this one turn only.
+  const TOOLS_WITHHELD_NOTE = 'Tools are withheld only for this summary turn: the tools you were offered earlier in this pass (file read, edit, write and shell) were real and available the whole time, so do not report a lack of tools as a fact about this pass or as an infra-error.';
   const runForcedSummaryTurnBody = async (reason = 'turns') => {
     turnStartLengths.push(messages.length);
     turnStartLogLengths.push(toolCallLog.length);
@@ -1580,7 +1584,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
     // trigger no longer fires for chat at all now.
     const content = isChatCaller
       ? `${leadIn} Using only what you have already learned, give your best complete answer now -- a real, substantive reply, not a placeholder or a single word.${budgetWarning}`
-      : `${leadIn} Using only what you have already learned, give your best final answer now and end with exactly one RESOLUTION: line plus the follow-up its format requires.${budgetWarning} If you never got far enough to implement or decide, use RESOLUTION: decompose (followed by the sub-task JSON array) or RESOLUTION: needs-human-decision (followed by the open question).`;
+      : `${leadIn} ${TOOLS_WITHHELD_NOTE} Using only what you have already learned, give your best final answer now and end with exactly one RESOLUTION: line plus the follow-up its format requires.${budgetWarning} If you never got far enough to implement or decide, use RESOLUTION: decompose (followed by the sub-task JSON array) or RESOLUTION: needs-human-decision (followed by the open question).`;
     // 'context' only: the earlier tool results may no longer be in the model's window, so hand it a compact digest of what it already did and tell it to report that.
     const digestBlock = reason === 'context' && toolCallLog.length
       ? `\n\nHere is a compact log of the ${toolCallLog.length} tool call(s) you ALREADY completed this run. You have already made these tool calls; report their results to the user instead of saying you lost context or did not finish:\n${renderToolLogDigest(buildToolLogDigest(toolCallLog))}`
@@ -1856,6 +1860,9 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       // only a genuinely degenerate (empty or near-empty) final answer gets one retry,
       // and that retry never mentions RESOLUTION.
       if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content)) {
+        // Keep the stopping message in the history: the forced turn says "Your last message ended without a RESOLUTION: line", and without this
+        // push the model was shown two user messages in a row and no "last message" at all (seen in the 2026-12-03 premature-stop trajectories).
+        if (content.trim()) messages.push({ role: 'assistant', content });
         return runForcedSummaryTurn('voluntary-stop');
       }
       // Chat's own safety net: a voluntary stop that produced next to nothing (the "I" /

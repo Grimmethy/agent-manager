@@ -1096,6 +1096,9 @@ def api_git_merge_branch(branch):
     except Exception:
         logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
 
+    # Plugins the merge left behind; the UI offers the same Restart button for these.
+    restart_available = list(restart_needed)
+
     totalS = round(time.monotonic() - _t_start, 1)
 
     try:
@@ -1115,6 +1118,7 @@ def api_git_merge_branch(branch):
         "liveSync": live_sync,
         "warnings": warnings,
         "restartNeeded": restart_needed,
+        "restartAvailable": restart_available,
         "timings": {
             "validateS": validateS,
             "mergeS": mergeS,
