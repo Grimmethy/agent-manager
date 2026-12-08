@@ -484,3 +484,70 @@ test('buildStalenessAuditTask returns null for an abstract title', () => {
   };
   assert.equal(buildStalenessAuditTask(candidate, 'default'), null);
 });
+
+// HUB0959-04: files named in a task can live in another registered repo the task describes; that is not an invalid premise.
+const { missingFilesLiveInNamedRepo } = require('./staleness-audit.js');
+
+function makeOtherRepo(relPath) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'staleness-other-repo-'));
+  fs.mkdirSync(path.join(dir, path.dirname(relPath)), { recursive: true });
+  fs.writeFileSync(path.join(dir, relPath), 'x');
+  return dir;
+}
+
+const OTHER_REPO_TASK = (extra = '') => makeTask({
+  id: 'hub0959-04-t',
+  promptContext: { rawText: `In the questforge repo, update docs/deploy-guide.md and src/deploy-kit.js to match the new port.${extra}` },
+});
+
+test('HUB0959-04: no invalid-premise when every missing file exists in a registered repo the task names', () => {
+  const dir = makeRepoWithFile('src/unrelated.js', 'x', '2026-01-01T00:00:00.000Z');
+  const other = makeOtherRepo('docs/deploy-guide.md');
+  fs.mkdirSync(path.join(other, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'src', 'deploy-kit.js'), 'x');
+  const task = OTHER_REPO_TASK();
+  assert.equal(invalidPremiseSignal(dir, task).hit, true);   // the raw signal still sees them absent here
+  const out = findStalenessCandidates([task], {}, Date.now(), { repoRoot: dir, knownRepoRoots: [{ name: 'questforge', root: other }] });
+  assert.ok(!out.some((c) => c.reasons && c.reasons.includes('invalid-premise')), JSON.stringify(out));
+});
+
+test('HUB0959-04: still invalid-premise when the registered repo holding the files is not named in the task', () => {
+  const dir = makeRepoWithFile('src/unrelated.js', 'x', '2026-01-01T00:00:00.000Z');
+  const other = makeOtherRepo('docs/deploy-guide.md');
+  fs.mkdirSync(path.join(other, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'src', 'deploy-kit.js'), 'x');
+  const out = findStalenessCandidates([OTHER_REPO_TASK()], {}, Date.now(), { repoRoot: dir, knownRepoRoots: [{ name: 'storyforge', root: other }] });
+  assert.ok(out.some((c) => c.reasons.includes('invalid-premise')));
+});
+
+test('HUB0959-04: still invalid-premise when only some of the missing files exist in the named repo', () => {
+  const dir = makeRepoWithFile('src/unrelated.js', 'x', '2026-01-01T00:00:00.000Z');
+  const other = makeOtherRepo('docs/deploy-guide.md');   // src/deploy-kit.js is in neither repo
+  const out = findStalenessCandidates([OTHER_REPO_TASK()], {}, Date.now(), { repoRoot: dir, knownRepoRoots: [{ name: 'questforge', root: other }] });
+  assert.ok(out.some((c) => c.reasons.includes('invalid-premise')));
+});
+
+test('HUB0959-04: the task own repo never counts as the other repo, and an empty list keeps the old behaviour', () => {
+  const dir = makeRepoWithFile('src/unrelated.js', 'x', '2026-01-01T00:00:00.000Z');
+  const task = makeTask({ promptContext: { rawText: `In ${path.basename(dir)}, fix src/ghost-one.js and src/ghost-two.js.` } });
+  // src/unrelated.js exists in dir, so only the own-repo exclusion keeps this false.
+  assert.equal(missingFilesLiveInNamedRepo(task, ['src/unrelated.js'], dir, [{ name: path.basename(dir), root: dir }]), false);
+  const out = findStalenessCandidates([task], {}, Date.now(), { repoRoot: dir, knownRepoRoots: [] });
+  assert.ok(out.some((c) => c.reasons.includes('invalid-premise')));
+});
+
+test('HUB0959-04: repo names match as whole words, case-insensitively, and the root basename also counts', () => {
+  const other = makeOtherRepo('docs/deploy-guide.md');
+  const roots = [{ name: 'forge', root: other }];
+  const t = (rawText) => makeTask({ promptContext: { rawText } });
+  assert.equal(missingFilesLiveInNamedRepo(t('the questforge repo has docs/deploy-guide.md'), ['docs/deploy-guide.md'], '/nonexistent', roots), false);
+  assert.equal(missingFilesLiveInNamedRepo(t('the FORGE repo has docs/deploy-guide.md'), ['docs/deploy-guide.md'], '/nonexistent', roots), true);
+  assert.equal(missingFilesLiveInNamedRepo(t(`see ${path.basename(other)}: docs/deploy-guide.md`), ['docs/deploy-guide.md'], '/nonexistent', roots), true);
+  assert.equal(missingFilesLiveInNamedRepo(t('forge'), [], '/nonexistent', roots), false);
+});
+
+test('HUB0959-04: invalidPremiseSignal reports the missing paths it saw', () => {
+  const dir = makeRepoWithFile('src/unrelated.js', 'x', '2026-01-01T00:00:00.000Z');
+  const r = invalidPremiseSignal(dir, makeTask({ promptContext: { rawText: 'Fix src/ghost-a.js and src/ghost-b.js.' } }));
+  assert.deepEqual(r.missing, ['src/ghost-a.js', 'src/ghost-b.js']);
+});
