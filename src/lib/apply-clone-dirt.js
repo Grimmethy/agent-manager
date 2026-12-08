@@ -69,18 +69,36 @@ function healMode() {
   return v === 'off' || v === 'false' || v === '0' ? 'off' : v === 'on' || v === 'true' || v === '1' ? 'on' : 'dry-run';
 }
 
-// `git status --porcelain --untracked-files=no` output -> { generated: [paths], other: [raw lines] }
+// `git status --porcelain --untracked-files=no` output -> { generated: [paths], other: [raw lines], repoResult?: { reason, files, timestamp } }
+//
+// Known-generated dirty paths (matching GENERATED_RE) go into `generated` and
+// are eligible for self-heal. Anything else stays in `other` (raw porcelain
+// lines, for backward compat) AND, when present, is also summarised as a
+// repo-level hold result in `repoResult` so callers can flag the whole apply
+// clone as blocked on unattributable dirt without re-parsing porcelain.
 function classifyStatus(porcelain) {
   const generated = [];
   const other = [];
+  const unattributableFiles = [];
   for (const line of String(porcelain || '').split('\n').filter(Boolean)) {
     const x = line[0];
     const y = line[1];
     const file = line.slice(3).replace(/^"|"$/g, '');
     if (x === ' ' && (y === 'M' || y === 'D') && isGeneratedPath(file)) generated.push(file);
-    else other.push(line);
+    else {
+      other.push(line);
+      unattributableFiles.push(file);
+    }
   }
-  return { generated, other };
+  const result = { generated, other };
+  if (unattributableFiles.length) {
+    result.repoResult = {
+      reason: 'unattributable-dirt',
+      files: unattributableFiles,
+      timestamp: new Date().toISOString(),
+    };
+  }
+  return result;
 }
 
 // run(args) -> stdout (throws on failure). Returns { mode, restored, wouldRestore, other }. Never throws: a failed restore leaves the file in `other`.
