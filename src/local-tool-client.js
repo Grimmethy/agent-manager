@@ -87,6 +87,8 @@ const { KEEP_ALIVE } = require('./local-client.js'); // same keep_alive the /api
 const { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, withApplyLock, runBashTool, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS } = require('./local-tool-fs-tools.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS } = require('./local-tool-task-tools.js');
+const { findHubByLabel } = require('./hub-label-lookup.js');
+const { withToolTimeout } = require('./tool-timeout-log.js');
 
 // nextOffset = returnedThrough + 1, so paging visits every line exactly once. A first line that alone exceeds the ceiling is shown as a prefix and paging continues with the NEXT line.
 // -> { slice, truncated, returnedThrough }
@@ -597,7 +599,7 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'read_task',
-      description: 'Look up one pipeline task by its exact ID or a hub label of the form HUB\\d{4} (searches every queue state: drafting, pending, review, blocked, done, needs-clarification, awaiting-confirm, coordinating, approved, adhoc, and archived). With no "section", returns a summary (title, source, status, blockedReason, etc.) -- cheap, use this first. Pass "section" to pull one specific piece of the full content on demand instead of everything at once.',
+      description: 'Look up one pipeline task by its exact ID or a hub label of the form HUB\\d{4} (searches every queue state: drafting, pending, review, blocked, done, needs-clarification, awaiting-confirm, coordinating, approved, adhoc, and archived). With no "section", returns a summary (title, source, status, blockedReason, etc.) -- cheap, use this first. Pass "section" to pull one specific piece of the full content on demand instead of everything at once. If the lookup fails for a HUB#### label, retry once with the bare HUB label (this cheap filename scan is faster than a full state sweep) before asking the task owner where it lives.',
       parameters: {
         type: 'object',
         properties: {
@@ -667,7 +669,14 @@ function buildToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
     list_roots: () => listRootsTool(allowedRoots, readOnlyRoots),
     read_task: (args) => {
       const t = pipelineFor(args.project, { pipelineDir });
-      return t.error ? { error: t.error } : readTaskTool(t.pipelineDir, { taskId: args.taskId, section: args.section, offset: args.offset, limit: args.limit });
+      if (t.error) return { error: t.error };
+      const hubLabelRe = /^HUB[0-9]{4}$/;
+      const hubLabelQueues = hubLabelRe.test(args.taskId)
+        ? (() => { try { return findHubByLabel(t.pipelineDir, args.taskId); } catch { return []; } })()
+        : undefined;
+      const base = readTaskTool(t.pipelineDir, { taskId: args.taskId, section: args.section, offset: args.offset, limit: args.limit });
+      if (hubLabelQueues !== undefined) base.hubLabelQueues = hubLabelQueues;
+      return base;
     },
     search_tasks: (args) => {
       const search = { query: args.query, state: args.state, includeArchived: args.includeArchived, source: args.source };
@@ -1275,7 +1284,8 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
       result = { error: `unknown tool: ${name}. Available tools: ${Object.keys(toolHandlers).join(', ')}.` };
     } else {
       try {
-        result = await handler(args);
+        const runWithTimeout = withToolTimeout({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler: () => handler(args) });
+        result = await runWithTimeout();
       } catch (e) {
         result = { error: `tool ${name} failed: ${e.message}` };
       }
