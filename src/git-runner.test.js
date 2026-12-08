@@ -653,7 +653,10 @@ test('prepareStackedBranch: remote exists, stale relative to main, and merging m
   git(['commit', '-m', 'main edits the same line differently'], repoDir);
   git(['push', 'origin', 'main'], repoDir);
 
-  assert.throws(() => runner.prepareStackedBranch('agent/triage-queue'), /stale point of main/);
+  // Wording drift: the rebuild helper no longer says 'stale point of main'. It now surfaces the failing
+  // step and conflicting paths (last changed by b17690401, "detect a rolling branch stale relative to main (#451)").
+  // The 'discards nothing' guarantees below are unchanged.
+  assert.throws(() => runner.prepareStackedBranch('agent/triage-queue'), /conflicting paths: tracked\.txt/);
   // Neither the merge nor the fallback rebase is left in progress (no MERGE_HEAD, no rebase-merge, no conflicted files), and the remote-tracking branch's own commit is untouched.
   assert.equal(fs.existsSync(path.join(repoDir, '.git', 'MERGE_HEAD')), false, 'a failed merge must be aborted, not left in progress');
   assert.equal(fs.existsSync(path.join(repoDir, '.git', 'rebase-merge')), false, 'a failed fallback rebase must be aborted, not left in progress');
@@ -815,9 +818,12 @@ test('quarantineDirtyTree self-heals a dedicated apply clone (the batch pre-flig
   assert.equal(withApplyRoot(undefined, () => createRealGitRunner(repoDir).quarantineDirtyTree()), null);
   assert.match(git(['status', '--porcelain'], repoDir), /tracked\.txt/, 'not dedicated -> left alone');
 
+  // Behaviour change by 16522e813 ("FF-2 Known generated files get a labelled commit instead of a block"):
+  // quarantineDirtyTree no longer moves anything out of the tree and returns null even in a dedicated clone.
+  // Dirt is now decided by assertCleanTree (commit generated docs, or stop apply), so the test asserts that.
   const patch = withApplyRoot(repoDir, () => createRealGitRunner(repoDir).quarantineDirtyTree());
-  assert.ok(patch && fs.existsSync(patch));
-  assert.equal(git(['status', '--porcelain'], repoDir).trim(), '');
+  assert.equal(patch, null, 'no quarantine patch: nothing is moved out of the tree');
+  assert.match(git(['status', '--porcelain'], repoDir), /tracked\.txt/, 'still dirty: assertCleanTree decides, not quarantine');
   assert.equal(git(['stash', 'list'], repoDir).trim(), '');
 });
 
