@@ -21,6 +21,7 @@ def api_plugins():
     manifest = _read_plugins_manifest()
     behind_plugins = []
     pm = plugin_process_manager.PluginProcessManager()
+    listening = plugin_process_manager.local_listen_ports()
     for p in manifest:
         # A processName-bearing entry (e.g. the 4 wikiforge-* tabs sharing one real
         # node server.js) needs live status just as much as a slotted one -- process_key()
@@ -28,6 +29,12 @@ def api_plugins():
         # under, not necessarily this entry's own name (2026-09-28).
         if p.get("slot") or p.get("processName"):
             p["running"] = plugin_process_manager.is_running(plugin_process_manager.process_key(p))
+        # 2026-12-08: every entry with a process block can be restarted from the Plugins tab (the restart route stops
+        # the process that really serves the port, tracked or not); an entry without one says so instead of a bare 400.
+        p["restartable"] = bool(p.get("process"))
+        if p["restartable"] and "running" not in p:
+            p["running"] = (plugin_process_manager.is_running(plugin_process_manager.process_key(p))
+                            or plugin_process_manager._port_from_url(p.get("url") or "") in listening)
         behind_info = pm.behind_checkout(p)
         p["restartNeeded"] = bool(behind_info.get("behind"))
         p["behindBy"] = int(behind_info.get("behindBy") or 0)
@@ -403,21 +410,25 @@ def api_plugin_ensure_started(name):
 
 @plugins_bp.route("/api/plugins/<name>/restart", methods=["POST"])
 def api_plugin_restart(name):
-    """Restart a plugin's companion process: stop() the tracked pid, re-start via the
-    ensure-started path, wait for health, and report the post-restart behind-checkout
-    status. 404 for unknown plugin names, 400 when the entry has neither a slot nor a
-    processName (nothing to restart). Mirrors the contract of api_plugin_ensure_started
-    but always tears the process down first."""
+    """Restart a plugin's companion process: stop the process that serves it (the pid in our pidfile, and the entry's
+    own process on its port when it was started outside this dashboard), start it again through the ensure-started
+    path, wait for health, and report the new pid and the post-restart behind-checkout status. 404 for unknown plugin
+    names, 400 when the entry has no process block (nothing this dashboard knows how to start).
+
+    2026-12-08: this used to refuse every entry without a slot or processName (featureforge, grillbot, books and 30
+    more), so a merged plugin change could only go live by someone running `kill <pid>` in a shell."""
     from app import _read_plugins_manifest, _wait_for_plugin_health
     manifest = _read_plugins_manifest()
     entry = next((p for p in manifest if p.get("name") == name), None)
     if entry is None:
         abort(404, description=f"no plugin named '{name}'")
-    if not entry.get("slot") and not entry.get("processName"):
-        abort(400, description=f"plugin '{name}' has neither slot nor processName -- nothing to restart")
+    if not entry.get("process"):
+        abort(400, description=f"plugin '{name}' has no process block -- the dashboard cannot start it, so it cannot restart it")
 
-    key = plugin_process_manager.process_key(entry)
-    plugin_process_manager.stop(key)
+    stopped = plugin_process_manager.stop_entry(entry)
+    if not stopped.get("stopped"):
+        return jsonify({"name": name, "restarted": False, "health": False, "previousPids": stopped.get("pids") or [],
+                        "error": "the old process did not exit"}), 500
     started = plugin_process_manager.start(entry)
     healthy = started and _wait_for_plugin_health(entry)
 
@@ -427,20 +438,25 @@ def api_plugin_restart(name):
 
     return jsonify({
         "name": name,
-        "restarted": True,
+        "restarted": bool(started),
         "health": healthy,
+        "pid": plugin_process_manager.current_pid(entry),
+        "previousPids": stopped.get("pids") or [],
         "restartNeeded": restart_needed,
-    })
+    }), (200 if started else 500)
 
 
 _PLUGIN_PROBE_TIMEOUT_SECONDS = 1.0
 
 
 def _probe_plugin_once(entry):
-    """One health request to the plugin's url + healthPath (default /healthz). True only
+    """One health request to the plugin's url + healthPath (top level or process.healthPath, default /healthz). True only
     for a 2xx response, False on any exception. Single shot: no loop, no sleep."""
     try:
-        url = str(entry["url"]).rstrip("/") + (entry.get("healthPath") or "/healthz")
+        # The manifest keeps healthPath inside the process block (app_source_plugin_helpers validates it there);
+        # reading only a top-level key made every plugin whose health route is not /healthz report "not running".
+        health_path = entry.get("healthPath") or (entry.get("process") or {}).get("healthPath") or "/healthz"
+        url = str(entry["url"]).rstrip("/") + health_path
         with urllib.request.urlopen(url, timeout=_PLUGIN_PROBE_TIMEOUT_SECONDS) as r:
             return 200 <= r.status < 300
     except Exception:
