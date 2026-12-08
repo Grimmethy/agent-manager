@@ -17,6 +17,7 @@ const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
 const { sharedInstancesDir } = require('./instances-dir');
 const { loadNodes } = require('./node-registry');
 const { laneById } = require('./lanes');
+const { taskMatchesScope } = require('./lane-scope-filter');
 
 const LOCK_STALE_MS = 60 * 1000;
 const LOCK_FILE = 'dispatch-queue.lock';
@@ -158,7 +159,8 @@ function lookupLane(instanceId, opts) {
 function dispatchClaimNext(instanceId, laneType, opts = {}) {
   if (!instanceId || typeof instanceId !== 'string') throw new TypeError('dispatchClaimNext: instanceId required');
   if (!laneType || typeof laneType !== 'string') throw new TypeError('dispatchClaimNext: laneType required');
-  if (cannotWorkDispatch(lookupLane(instanceId, opts))) return null;
+  const lane = lookupLane(instanceId, opts);
+  if (cannotWorkDispatch(lane)) return null;
 
   const stateDir = stateDirFor(opts);
   const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);
@@ -183,6 +185,8 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
       if (skip.has(entry.taskId)) return false;
       if (!Array.isArray(entry.laneTypes)) return false;
       if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
+      // Lane scope (FF-1/1c): a scoped lane takes only entries its projects / raisedFromPrefix allow.
+      if (!taskMatchesScope({ scopeLane: lane, task: entry, instanceId, raisedFromPrefix: opts.raisedFromPrefix, project: entry.project })) return false;
       if (entry.claimedBy === undefined) return true;
       if (heartbeatIsStale(instancesDir, entry.claimedBy, nowMs, opts)) {
         return true;
