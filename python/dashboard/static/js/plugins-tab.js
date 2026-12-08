@@ -60,6 +60,12 @@ function buildAddPluginForm() {
       <input type="text" id="plugin-add-path" placeholder="Absolute path to the plugin's register.js (e.g. /media/model-cache/github/agent-manager-imagegen/register.js)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
       <input type="text" id="plugin-add-name" placeholder="Name (optional -- defaults to the plugin folder name)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
       <input type="text" id="plugin-add-desc" placeholder="Description (optional)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
+      <input type="text" id="plugin-add-url" placeholder="Server URL (optional -- e.g. http://127.0.0.1:7433 for a server-backed plugin)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
+      <input type="text" id="plugin-add-command" placeholder="Process command (optional -- e.g. /usr/bin/python3)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
+      <textarea id="plugin-add-args" rows="2" placeholder="Process args (optional -- separated by commas or new lines, e.g. server/app.py, --port, 7433)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);"></textarea>
+      <input type="text" id="plugin-add-cwd" placeholder="Process working directory (optional)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
+      <textarea id="plugin-add-env" rows="2" placeholder='Process env (optional -- JSON object, e.g. {"PORT": "7433"})' style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);"></textarea>
+      <input type="text" id="plugin-add-health-path" placeholder="Health path (optional -- defaults to /healthz)" style="padding:8px; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text);">
       <button class="action" id="plugin-add-btn" style="align-self:flex-start;">Add plugin</button>
       <div id="plugin-add-msg" class="meta"></div>
     </div>`;
@@ -121,6 +127,27 @@ function wirePluginToggles(main) {
   });
 }
 
+// Pure parsers for the add form's process fields (plain string in, value out; no DOM).
+// Args are split on commas or newlines. Env is JSON text that must parse to a plain object.
+function parseArgsText(text) {
+  return String(text || '').split(/[,\n]/).map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
+function parseEnvText(text) {
+  const t = String(text || '').trim();
+  if (!t) return { ok: true, value: null };
+  let value;
+  try {
+    value = JSON.parse(t);
+  } catch (e) {
+    return { ok: false, error: 'Process env must be valid JSON: ' + e.message };
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, error: 'Process env must be a JSON object, e.g. {"PORT": "7433"}.' };
+  }
+  return { ok: true, value };
+}
+
 function wireAddPluginForm(main) {
   const addBtn = main.querySelector('#plugin-add-btn');
   addBtn.onclick = async () => {
@@ -128,14 +155,31 @@ function wireAddPluginForm(main) {
     const registerPath = main.querySelector('#plugin-add-path').value.trim();
     const name = main.querySelector('#plugin-add-name').value.trim();
     const description = main.querySelector('#plugin-add-desc').value.trim();
+    const url = main.querySelector('#plugin-add-url').value.trim();
+    const command = main.querySelector('#plugin-add-command').value.trim();
+    const args = parseArgsText(main.querySelector('#plugin-add-args').value);
+    const cwd = main.querySelector('#plugin-add-cwd').value.trim();
+    const envParsed = parseEnvText(main.querySelector('#plugin-add-env').value);
+    const healthPath = main.querySelector('#plugin-add-health-path').value.trim();
     if (!registerPath) { msg.textContent = 'A register.js path is required.'; return; }
+    if (!envParsed.ok) { msg.textContent = envParsed.error; return; }
+    // url and process are sent only when the user fills them in; the server validates them.
+    const payload = { registerPath, name, description };
+    if (url) payload.url = url;
+    const processDef = {};
+    if (command) processDef.command = command;
+    if (args.length) processDef.args = args;
+    if (cwd) processDef.cwd = cwd;
+    if (envParsed.value && Object.keys(envParsed.value).length) processDef.env = envParsed.value;
+    if (healthPath) processDef.healthPath = healthPath;
+    if (Object.keys(processDef).length) payload.process = processDef;
     addBtn.disabled = true;
     msg.textContent = 'Adding...';
     try {
       const r = await fetch('/api/plugins/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registerPath, name, description }),
+        body: JSON.stringify(payload),
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(body.description || r.status);
