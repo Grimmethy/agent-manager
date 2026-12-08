@@ -10,7 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { pipelineFor, waitingStage } = require('./dispatch-tick.js');
+const { pipelineFor, waitingStage, staleLimitMs, stampPathFor, queueFreshness, DEFAULT_STALE_MS } = require('./dispatch-tick.js');
 
 const CLI = path.join(__dirname, 'dispatch-tick.js');
 
@@ -116,4 +116,92 @@ test('CLI --release frees only that lane\'s claim on that entry', () => {
 test('CLI with no or unknown flag is a usage error (exit 2)', () => {
   assert.equal(run([], {}).status, 2);
   assert.equal(run(['--release', 'T1'], {}).status, 2);
+});
+
+// FF-13: a stale dispatch queue (missing, unreadable, or the overseer's last write older than the limit) is skipped by the lane.
+
+const MIN = 60 * 1000;
+
+function queueAt(dir, ageMs, { stampAgeMs } = {}) {
+  const q = path.join(dir, 'dispatch-queue.json');
+  fs.writeFileSync(q, '[]\n');
+  const t = (Date.now() - ageMs) / 1000;
+  fs.utimesSync(q, t, t);
+  if (stampAgeMs !== undefined) fs.writeFileSync(stampPathFor(q), JSON.stringify({ writtenAt: new Date(Date.now() - stampAgeMs).toISOString() }));
+  return q;
+}
+
+test('staleLimitMs: DISPATCH_QUEUE_STALE_MS sets the limit; missing, non-numeric, zero or negative means 15 minutes', () => {
+  assert.equal(DEFAULT_STALE_MS, 15 * MIN);
+  assert.equal(staleLimitMs({}), 15 * MIN);
+  assert.equal(staleLimitMs({ DISPATCH_QUEUE_STALE_MS: '60000' }), 60000);
+  assert.equal(staleLimitMs({ DISPATCH_QUEUE_STALE_MS: 'soon' }), 15 * MIN);
+  assert.equal(staleLimitMs({ DISPATCH_QUEUE_STALE_MS: '0' }), 15 * MIN);
+  assert.equal(staleLimitMs({ DISPATCH_QUEUE_STALE_MS: '-5' }), 15 * MIN);
+});
+
+test('stampPathFor: the stamp sits next to the queue as dispatch-queue.stamp.json', () => {
+  assert.equal(stampPathFor('/s/dispatch-queue.json'), path.join('/s', 'dispatch-queue.stamp.json'));
+});
+
+test('queueFreshness: a missing queue file counts as stale', () => {
+  const f = queueFreshness(path.join(tmp(), 'dispatch-queue.json'), Date.now(), 15 * MIN);
+  assert.deepEqual(f, { stale: true, reason: 'missing', ageMs: null, source: null });
+});
+
+test('queueFreshness: an unreadable queue file (not JSON, or not an array) counts as stale', () => {
+  const dir = tmp();
+  const q = path.join(dir, 'dispatch-queue.json');
+  fs.writeFileSync(q, '{not json');
+  assert.equal(queueFreshness(q, Date.now(), 15 * MIN).reason, 'unreadable');
+  fs.writeFileSync(q, '{"a":1}');
+  assert.equal(queueFreshness(q, Date.now(), 15 * MIN).reason, 'unreadable');
+  assert.equal(queueFreshness(q, Date.now(), 15 * MIN).stale, true);
+});
+
+test('queueFreshness: without a stamp, the queue file\'s write time decides (older than the limit = stale)', () => {
+  const dir = tmp();
+  const old = queueAt(dir, 20 * MIN);
+  const f = queueFreshness(old, Date.now(), 15 * MIN);
+  assert.equal(f.stale, true);
+  assert.equal(f.reason, 'old');
+  assert.equal(f.source, 'mtime');
+  assert.ok(f.ageMs >= 19 * MIN && f.ageMs <= 21 * MIN, String(f.ageMs));
+  const fresh = queueAt(tmp(), 2 * MIN);
+  assert.deepEqual({ ...queueFreshness(fresh, Date.now(), 15 * MIN), ageMs: 0 }, { stale: false, reason: null, ageMs: 0, source: 'mtime' });
+});
+
+test('queueFreshness: exactly at the limit is still fresh; one ms past it is stale', () => {
+  const q = queueAt(tmp(), 0);
+  const mtime = fs.statSync(q).mtimeMs;
+  assert.equal(queueFreshness(q, mtime + 15 * MIN, 15 * MIN).stale, false);
+  assert.equal(queueFreshness(q, mtime + 15 * MIN + 1, 15 * MIN).stale, true);
+});
+
+test('queueFreshness: the overseer stamp wins over a fresh file time (lanes rewrite the file; a stuck overseer is still caught)', () => {
+  const q = queueAt(tmp(), 0, { stampAgeMs: 30 * MIN });
+  const f = queueFreshness(q, Date.now(), 15 * MIN);
+  assert.equal(f.stale, true);
+  assert.equal(f.source, 'stamp');
+  const q2 = queueAt(tmp(), 40 * MIN, { stampAgeMs: 1 * MIN });
+  assert.equal(queueFreshness(q2, Date.now(), 15 * MIN).stale, false, 'a fresh stamp keeps an old-looking file fresh');
+});
+
+test('queueFreshness: a stamp without a valid writtenAt falls back to the file time', () => {
+  const dir = tmp();
+  const q = queueAt(dir, 1 * MIN);
+  fs.writeFileSync(stampPathFor(q), JSON.stringify({ writtenAt: 'yesterday-ish' }));
+  assert.equal(queueFreshness(q, Date.now(), 15 * MIN).source, 'mtime');
+  fs.writeFileSync(stampPathFor(q), 'garbage');
+  assert.equal(queueFreshness(q, Date.now(), 15 * MIN).source, 'mtime');
+});
+
+test('CLI --freshness prints fresh/stale for the queue named by AGENT_MANAGER_DISPATCH_QUEUE and honours DISPATCH_QUEUE_STALE_MS', () => {
+  const dir = tmp();
+  const missing = run(['--freshness'], { AGENT_MANAGER_DISPATCH_QUEUE: path.join(dir, 'dispatch-queue.json') });
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(missing.stdout.trim(), 'stale missing -');
+  const q = queueAt(dir, 5 * MIN);
+  assert.match(run(['--freshness'], { AGENT_MANAGER_DISPATCH_QUEUE: q, DISPATCH_QUEUE_STALE_MS: '' }).stdout, /^fresh \d+\n$/);
+  assert.match(run(['--freshness'], { AGENT_MANAGER_DISPATCH_QUEUE: q, DISPATCH_QUEUE_STALE_MS: String(60 * 1000) }).stdout, /^stale old \d+\n$/);
 });
