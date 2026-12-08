@@ -19,13 +19,17 @@ const isGeneratedPath = (p) => GENERATED_RE.test(String(p || '').replace(/\\/g, 
 // runtime discovery. Each entry is an exact path or a prefix (paths starting
 // with <prefix>/ also match).
 const KNOWN_RECOVERABLE_PREFIXES = ['Docs/CHANGE_REVIEW_CANDIDATES.md'];
+const { isRuntimeDataPath } = require('./runtime-data-paths.js');
 
 // Classify dirty porcelain lines into recoverable (known pipeline paths) vs
 // unattributable (anything else). Returns { recoverable: string[], unattributable: string[] }
 // where each entry is the raw file path (no status prefix).
-function classifyDirtyPaths(porcelain) {
+// With repoKey (a project label as listed in runtime-data-paths.js), files listed as runtime data for that repo go to
+// runtimeData instead. runtimeData never adds to the hold and never clears it: only unattributable entries decide that.
+function classifyDirtyPaths(porcelain, repoKey) {
   const recoverable = [];
   const unattributable = [];
+  const runtimeData = [];
   for (const line of String(porcelain || '').split('\n').filter(Boolean)) {
     const file = line.slice(3).replace(/^"|"$/g, '');
     const isKnown = KNOWN_RECOVERABLE_PREFIXES.some(
@@ -33,11 +37,13 @@ function classifyDirtyPaths(porcelain) {
     );
     if (isKnown) {
       recoverable.push(file);
+    } else if (repoKey && isRuntimeDataPath(repoKey, file)) {
+      runtimeData.push(file);
     } else {
       unattributable.push(file);
     }
   }
-  return { recoverable, unattributable };
+  return { recoverable, unattributable, runtimeData };
 }
 
 // Attempt to restore known recoverable paths to their HEAD state.
