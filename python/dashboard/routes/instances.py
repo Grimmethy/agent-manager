@@ -562,18 +562,30 @@ def api_instance_assignable_tasks(instance_id):
     script = PACKAGE_ROOT / "src" / "next-claimable-task.js"
     if not script.is_file():
         return jsonify({"items": []})
-    try:
+    env = {**os.environ, **read_env_file(ENV_FILE_PATH)}
+
+    def scan(qd, lane):
         cp = subprocess.run(
-            ["node", str(script), "--list-assignable", str(qdir), instance_id],
-            capture_output=True, text=True, timeout=15,
-            env={**os.environ, **read_env_file(ENV_FILE_PATH)},
+            ["node", str(script), "--list-assignable", str(qd), lane],
+            capture_output=True, text=True, timeout=15, env=env,
         )
-        items = json.loads((cp.stdout or "[]").strip() or "[]")
+        return json.loads((cp.stdout or "[]").strip() or "[]")
+
+    try:
+        # One scan per (queue, lane) and one hub lookup per task, reused while the queue's own change signature is unchanged
+        # (assignable_cache.py; task ...-1796124166626: the per-lane, per-poll rescans made the poll burst take ~15.8 s).
+        import assignable_cache
         from app import _hub_label_index, get_hub_data_provider
-        hub_index = _hub_label_index(qdir)
         hub_data = get_hub_data_provider()
-        for it in items:
-            it["hub"] = hub_data.hub_info_for_task(it.get("id"), index=hub_index, qdir=qdir)
+        index_box = []
+
+        def hub_lookup(task_id):
+            if not index_box:
+                index_box.append(_hub_label_index(qdir))
+            return hub_data.hub_info_for_task(task_id, index=index_box[0], qdir=qdir)
+
+        signature = assignable_cache.queue_signature(qdir, extra_paths=(ENV_FILE_PATH,))
+        items = assignable_cache.assignable_items(qdir, instance_id, signature, scan, hub_lookup)
     except Exception as e:  # noqa: BLE001 -- best-effort; an empty list is a safe fallback for a dropdown
         print(f"[assignable-tasks] failed for {instance_id} (non-fatal): {e}", file=sys.stderr, flush=True)
         items = []
