@@ -229,7 +229,9 @@ from app_source_plugin_helpers import (  # noqa: F401
     _validate_catalog_entry,
     _validate_catalog_pricing,
     _validate_catalog_source,
+    _validate_plugin_process,
     _validate_plugin_tab,
+    _validate_plugin_url,
     _version_tuple,
     validate_plugin_catalog,
 )
