@@ -777,6 +777,17 @@ def _shared_branch_siblings(qdir, branch, task_id):
         return {"siblings": [], "error": str(e)[:120]}
 
 
+def _enqueue_dispatch(task_id, qdir, record, event):
+    """FF-11: the task just became claimable in qdir's project; give it its dispatch entry (dispatch_enqueue.py, started in the background).
+    Never fails the route: the task file is already written."""
+    try:
+        from dispatch_enqueue import enqueue_task
+        enqueue_task(task_id, Path(qdir).parent, premium=bool(isinstance(record, dict) and record.get("premiumPriority") is True), event=event)
+    except Exception as exc:  # noqa: BLE001
+        from app import logger
+        logger.warning("dispatch enqueue (%s) skipped for %s: %s", event, task_id, exc)
+
+
 @task_bp.route("/api/task/<state>/<task_id>/requeue", methods=["POST"])
 def api_task_requeue(state, task_id):
     """Manual requeue (Job Status > Blocked/Needs Clarification/Done tabs, per-row button; also the Brain Dump
@@ -1148,6 +1159,7 @@ def api_task_requeue(state, task_id):
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
                            pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, fresh, "requeue")
     return jsonify({"id": task_id, "requeued": True})
 
 
@@ -1185,6 +1197,7 @@ def api_task_resolve_clarification(task_id):
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint="needs-clarification resolved via the file-path picker", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, data, "needs-clarification resolved")
     return jsonify({"id": task_id, "resolved": True, "prefetchedPaths": data.get("promptContext", {}).get("prefetchedPaths")})
 
 
@@ -1288,6 +1301,7 @@ def api_task_answer_clarification(task_id):
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"needs-clarification answered from the picker: {answer[:200]}", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, data, "needs-clarification answered")
     return jsonify({"id": task_id, "answered": True})
 
 

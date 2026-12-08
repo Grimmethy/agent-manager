@@ -289,4 +289,5 @@ function releaseUnheldNodeClaims(claimant, inFlight, opts = {}) {
 }
 
 // heartbeatIsStale and resolveInstancesDir are exported so src/dispatch-hold.js judges a claim by the same rule (no second copy of the arithmetic).
-module.exports = { dispatchClaimNext, cannotWorkDispatch, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };
+// acquireLock, releaseLock, appendHistory, LOCK_FILE and HISTORY_FILE are shared with src/dispatch-enqueue.js (FF-11), so an enqueue and a claim use one lock and one log.
+module.exports = { dispatchClaimNext, cannotWorkDispatch, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir, acquireLock, releaseLock, appendHistory, LOCK_FILE, HISTORY_FILE };
