@@ -1122,6 +1122,23 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   });
 });
 
+test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
+  const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
+  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    const last = sentBodies[sentBodies.length - 1];
+    assert.deepEqual(last.tools, []);
+    const msgs = last.messages;
+    assert.match(msgs[msgs.length - 1].content, /Tools are withheld only for this summary turn/);
+    assert.match(msgs[msgs.length - 1].content, /do not report a lack of tools as a fact about this pass/);
+    assert.equal(msgs[msgs.length - 2].role, 'assistant', 'the message the forced turn calls "your last message" is in the history');
+    assert.equal(msgs[msgs.length - 2].content, 'Next I will write the change.');
+  });
+});
+
 test('runPlanWithTools with forceSummaryOnCap does NOT add a turn when an early stop already has a RESOLUTION line', async () => {
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'Done.\n\nRESOLUTION: no-changes-needed\nthe behaviour is already correct.' };

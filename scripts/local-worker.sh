@@ -1028,18 +1028,40 @@ while :; do                                                                     
   if ! "$PREMIUM_ONLY" || node "${PACKAGE_SRC_DIR}/pool-projects.js" --has-premium "$PIPELINE_DIR" worker-seed 2>>"$LOG_FILE"; then
     # Several lanes tick on one project and each one walked the whole generation ladder (a node start with its module load, about 0.14 CPU-s, plus three git probes of the
     # candidate docs) a few seconds after the last: 13 runs in 75 s for ONE idle lane, ~100 child processes a minute (CPU analysis 2026-11-07). A run that another lane (or this one)
-    # finished for the same pipeline within AGENT_MANAGER_TASK_SOURCES_DEDUPE_SECS (default 5, 0 = off) has nothing new to find, so this tick skips it. The stamp is a file holding the
+    # finished for the same pipeline within AGENT_MANAGER_TASK_SOURCES_DEDUPE_SECS (default 60, 0 = off) has nothing new to find, so this tick skips it. The stamp is a file holding the
     # epoch of the last run, read with builtins only (no fork); a missing or unreadable stamp runs it, so the worst case is today's behaviour.
-    ts_window="${AGENT_MANAGER_TASK_SOURCES_DEDUPE_SECS:-5}"
+    # 2026-12-07 (IO measurement on wok's HDD): one run now takes 37+ s (8,900 read syscalls/s, 58 MB/s rchar), so with a 5 s window measured from the START another lane began an
+    # overlapping copy for the same pipeline 5 s later and a run was in progress almost all the time. Now: (1) a non-blocking flock on <stamp>.lock lets only one run per pipeline
+    # happen at once -- a lane that finds it held skips this tick, no waiting; (2) the stamp is written again when the run ENDS, so the window counts from the end (the pre-run write
+    # stays so a killed run still holds the window, and so a lane checking during the run skips without trying the lock); (3) the default is 60 s: a run queues at most one task, and
+    # the measured arrival into pending/ was about 9 an hour for agent-manager, far under the ~37 an hour one run per (37 + 60) s allows, so a minute's delay is harmless.
+    ts_window="${AGENT_MANAGER_TASK_SOURCES_DEDUPE_SECS:-60}"
     ts_stamp="${AGENT_MANAGER_STATE_DIR:-$HOME/.local/state/agent-manager}/task-sources-stamps/${PIPELINE_DIR//\//_}"
     ts_now=0 ts_last=0
     printf -v ts_now '%(%s)T' -1
-    [[ "$ts_window" =~ ^[0-9]+$ ]] || ts_window=5
+    [[ "$ts_window" =~ ^[0-9]+$ ]] || ts_window=60
     if (( ts_window > 0 )) && [[ -r "$ts_stamp" ]]; then read -r ts_last < "$ts_stamp" 2>/dev/null || ts_last=0; fi
     [[ "$ts_last" =~ ^[0-9]+$ ]] || ts_last=0
     if (( ts_window == 0 || ts_now - ts_last >= ts_window )); then
-      if (( ts_window > 0 )); then mkdir -p "${ts_stamp%/*}" 2>/dev/null && printf '%s\n' "$ts_now" > "$ts_stamp" 2>/dev/null; fi
-      node "${PACKAGE_SRC_DIR}/task-sources.js" >>"$LOG_FILE" 2>&1 || true
+      ts_fd=''
+      # Lock fd opened with a builtin; if the lock file cannot be opened the run goes ahead unlocked (worst case = the old behaviour, never a stuck seed).
+      # A window of 0 turns the whole guard off (no stamp, no lock), as before.
+      if (( ts_window > 0 )) && mkdir -p "${ts_stamp%/*}" 2>/dev/null && exec {ts_fd}>>"${ts_stamp}.lock" 2>/dev/null; then
+        if ! flock -n "$ts_fd" 2>/dev/null; then exec {ts_fd}>&-; ts_fd='-'; fi
+      else
+        ts_fd=''
+      fi
+      if [[ "$ts_fd" != '-' ]]; then
+        if (( ts_window > 0 )); then printf '%s\n' "$ts_now" > "$ts_stamp" 2>/dev/null; fi
+        # The lock fd is closed for node ({fd}>&-) so a child it leaves behind (a clone, a graph build) can never keep the lock held.
+        if [[ -n "$ts_fd" ]]; then
+          node "${PACKAGE_SRC_DIR}/task-sources.js" >>"$LOG_FILE" 2>&1 {ts_fd}>&- || true
+        else
+          node "${PACKAGE_SRC_DIR}/task-sources.js" >>"$LOG_FILE" 2>&1 || true
+        fi
+        if (( ts_window > 0 )); then printf -v ts_now '%(%s)T' -1; printf '%s\n' "$ts_now" > "$ts_stamp" 2>/dev/null; fi
+        if [[ -n "$ts_fd" ]]; then exec {ts_fd}>&-; fi
+      fi
     fi
   fi
 
