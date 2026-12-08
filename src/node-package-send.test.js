@@ -375,6 +375,76 @@ test('AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER and _MS change the threshold and the
   assert.equal(JSON.parse(lines[2]).sent, 1);
 });
 
+for (const text of ['no original record for this task', 'no lease for this task on this node']) {
+  test(`five permanent 409 answers saying ${text} park the record in node-refused and a sixth run does not send it`, async () => {
+    const s = setup();
+    put(s, 'a.json', REC('a'));
+    const refusedDir = path.join(s.dir, 'queue', 'node-refused');
+    let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+    const now = () => t;
+    let posts = 0;
+    const post = async () => { posts += 1; return { status: 409, body: text }; };
+    for (let i = 1; i <= 5; i++) {
+      await run(s, { post, now });
+      assert.equal(posts, i, `answer ${i} was posted`);
+      t += 11 * 60 * 1000;
+    }
+    assert.deepEqual(fs.readdirSync(s.outbox), [], 'the record left the outbox after the fifth answer');
+    assert.deepEqual(fs.readdirSync(refusedDir).sort(), ['a.json', 'a.json.reason.txt'], 'the record and its reason file are in node-refused');
+    assert.match(fs.readFileSync(path.join(refusedDir, 'a.json.reason.txt'), 'utf8'), /HTTP 409 /, 'the reason file records the 409');
+    const sixth = await run(s, { post, now });
+    assert.equal(sixth.code, 0, 'a sixth run exits 0');
+    assert.equal(posts, 5, 'a sixth run does not call sendPackage');
+    assert.deepEqual(sixth.result, { sent: 0, failed: 0, refused: 0, remaining: 0 }, 'a sixth run has nothing to send');
+  });
+}
+
+test('a network error leaves the record in the outbox under backoff and retries it after the pause without moving it to node-refused', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  let posts = 0;
+  const post = async () => { posts += 1; throw new Error('down'); };
+  for (let i = 0; i < 3; i++) { const r = await run(s, { post, now }); assert.equal(r.code, 3, `failure ${i + 1} exits 3`); t += 1000; }
+  assert.equal(posts, 3, 'three network failures were posted');
+  const quiet = await run(s, { post, now });
+  assert.equal(posts, 3, 'inside the backoff nothing is posted');
+  assert.equal(quiet.result.backedOff, 1, 'the record is counted as backed off');
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json'], 'the record stays in the outbox');
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-refused')), false, 'nothing is moved to node-refused');
+  t += 11 * 60 * 1000;
+  await run(s, { post, now });
+  assert.equal(posts, 4, 'after the pause the record is retried');
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-refused')), false, 'still nothing in node-refused after the retry');
+});
+
+test('a 409 with other text stays in the outbox under backoff and is never moved to node-refused', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  let posts = 0;
+  const post = async () => { posts += 1; return { status: 409, body: 'some other conflict' }; };
+  for (let i = 0; i < 6; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
+  assert.equal(posts, 6, 'each of the six runs posted the record');
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json'], 'the record stays in the outbox');
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-refused')), false, 'nothing is moved to node-refused');
+});
+
+test('a record already at the permanent threshold is moved to node-refused without any send', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  fs.writeFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), JSON.stringify({ 'a.json': { fails: 5, permFails: 5, reason: 'no original record for this task', nextTryAt: 0 } }));
+  let posts = 0;
+  const post = async () => { posts += 1; throw new Error('must not post'); };
+  const r = await run(s, { post, now: () => Date.UTC(2026, 10, 18, 12, 0, 0) });
+  assert.equal(posts, 0, 'no send happens for a record at the threshold');
+  assert.equal(r.code, 0, 'the run exits 0');
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 1, remaining: 0 }, 'the record is counted as refused');
+  assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-refused')).sort(), ['a.json', 'a.json.reason.txt'], 'the record and its reason file are in node-refused');
+});
+
 test('a refused (400) or sent record leaves no failure entry behind, and the entry of a record that left the outbox is dropped', async () => {
   const s = setup();
   put(s, 'gone.json', REC('gone'));
