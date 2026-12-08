@@ -88,6 +88,7 @@ const { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFi
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS } = require('./local-tool-task-tools.js');
 const { findHubByLabel } = require('./hub-label-lookup.js');
+const { withToolTimeout } = require('./tool-timeout-log.js');
 
 // nextOffset = returnedThrough + 1, so paging visits every line exactly once. A first line that alone exceeds the ceiling is shown as a prefix and paging continues with the NEXT line.
 // -> { slice, truncated, returnedThrough }
@@ -1283,7 +1284,8 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
       result = { error: `unknown tool: ${name}. Available tools: ${Object.keys(toolHandlers).join(', ')}.` };
     } else {
       try {
-        result = await handler(args);
+        const runWithTimeout = withToolTimeout({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler: () => handler(args) });
+        result = await runWithTimeout();
       } catch (e) {
         result = { error: `tool ${name} failed: ${e.message}` };
       }
