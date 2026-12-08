@@ -720,6 +720,11 @@ function detectTextContradiction(task, reason) {
 // has only ever burned tokens without changing task complexity. Exported so it is
 // testable in isolation.
 function decideInconclusiveOutcome(sourceName, voteResult) {
+  // Zero real votes means no reviewer read the change: never a pass-through approval. The reviewer fault itself is
+  // recorded upstream by the 'review-inconclusive' throw in review-vote-decision.js.
+  if (voteResult.realVoteCount === 0) {
+    return { passThrough: false, reason: 'review votes inconclusive (0/3 real)' };
+  }
   if (sourceName === 'adhoc' && !voteResult.verdict) {
     return { passThrough: true, outcome: 'pass-with-caveat' };
   }
