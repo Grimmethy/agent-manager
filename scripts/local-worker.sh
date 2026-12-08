@@ -93,7 +93,18 @@ kill_draft_group() {
     DRAFT_CHILD_PID=""
   fi
 }
-trap 'kill_draft_group; [[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "stopped" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true; printf "[worker-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT HUP
+# A planned restart (scripts/restart-lane.sh wrote instances/<lane>.restart before its SIGTERM; HUB1316) writes status 'restarting' instead of
+# 'stopped', so the watchdog (src/dead-process-check.js) starts the lane again at its next tick instead of after the 300 s stale threshold.
+# The marker is left in place: the watchdog removes it when it emits the restart.
+on_stop_signal() {
+  kill_draft_group
+  local stop_status="stopped"
+  [[ -n "$INSTANCE_ID" && -f "${INSTANCES_DIR}/${INSTANCE_ID}.restart" ]] && stop_status="restarting"
+  [[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "$stop_status" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true
+  printf "[worker-%s] SIGTERM/SIGINT received (%s) -- exiting after current tick.\n" "$INSTANCE_ID" "$stop_status" >&2
+  exit 0
+}
+trap on_stop_signal TERM INT HUP
 trap 'kill_draft_group' EXIT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files; same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern so multiple runs don't clobber each other.
