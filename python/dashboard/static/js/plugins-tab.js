@@ -10,9 +10,14 @@ function buildUnslottedRows(plugins) {
     const enabled = p.enabled !== false;
     const restartNeeded = !!p.restartNeeded;
     const behindBy = p.behindBy || 0;
-    const restartLabel = `restart needed: ${behindBy} commits behind`;
-    const restartBtnHtml = restartNeeded
-      ? `<button class="action" data-restart-for="${escapeAttr(p.name)}" title="${restartLabel}" style="align-self:flex-start; white-space:nowrap;">${restartLabel}</button>`
+    const restartLabel = restartNeeded ? `restart needed: ${behindBy} commits behind` : 'Restart';
+    // 2026-12-08: every plugin with a process block gets a Restart button (not only when its checkout is behind), so a
+    // merged plugin change never needs someone to `kill` its server from a shell; one without a process says why not.
+    const restartBtnHtml = (restartNeeded || p.restartable)
+      ? `<div style="display:flex; flex-direction:column; align-items:flex-end; gap:4px;"><button class="action" data-restart-for="${escapeAttr(p.name)}" data-restart-label="${escapeAttr(restartLabel)}" title="${escapeAttr(restartLabel)}" style="white-space:nowrap;">${restartLabel}</button><span class="meta plugin-restart-msg" data-restart-msg-for="${escapeAttr(p.name)}" style="font-size:12px;"></span></div>`
+      : (p.restartable === false ? '<span class="meta" style="font-size:12px; white-space:nowrap;">cannot restart (no process)</span>' : '');
+    const runningBadge = p.restartable && typeof p.running === 'boolean'
+      ? (p.running ? ' <span class="badge ok" style="margin-left:8px;">running</span>' : ' <span class="badge idle" style="margin-left:8px;">stopped</span>')
       : '';
     return `
       <div style="display:flex; align-items:flex-start; gap:12px; padding:12px 16px; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
@@ -20,7 +25,7 @@ function buildUnslottedRows(plugins) {
           <input type="checkbox" class="plugin-toggle" data-name="${escapeAttr(p.name)}" ${enabled ? 'checked' : ''}>
         </label>
         <div style="flex:1; min-width:0;">
-          <div style="font-weight:600;">${escapeHtml(p.name)} ${enabled ? '' : '<span class="badge idle" style="margin-left:8px;">disabled</span>'}</div>
+          <div style="font-weight:600;">${escapeHtml(p.name)}${runningBadge} ${enabled ? '' : '<span class="badge idle" style="margin-left:8px;">disabled</span>'}</div>
           ${p.description ? `<div class="meta" style="margin-top:4px;">${escapeHtml(p.description)}</div>` : ''}
           <div class="meta" style="margin-top:4px; word-break:break-all; font-family:monospace; font-size:12px; color:var(--muted);">${escapeHtml(p.registerPath || '(no path)')}</div>
         </div>
@@ -128,26 +133,34 @@ function wirePluginToggles(main) {
   });
 }
 
+// The last restart result per plugin, shown under its button after the tab re-renders (no native alert dialog).
+const pluginRestartMessages = {};
+
 function wireRestartButtons(main) {
+  main.querySelectorAll('[data-restart-msg-for]').forEach((el) => {
+    el.textContent = pluginRestartMessages[el.dataset.restartMsgFor] || '';
+  });
   main.querySelectorAll('[data-restart-for]').forEach((btn) => {
     btn.onclick = async () => {
       const name = btn.dataset.restartFor;
+      const msg = main.querySelector(`[data-restart-msg-for="${CSS.escape(name)}"]`);
       btn.disabled = true;
       btn.textContent = 'Restarting...';
+      if (msg) msg.textContent = '';
       try {
         const r = await fetch('/api/plugins/' + encodeURIComponent(name) + '/restart', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
         });
-        if (!r.ok) {
-          const body = await r.json().catch(() => ({}));
-          throw new Error(body.description || body.error || 'Error ' + r.status);
-        }
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.description || body.error || 'Error ' + r.status);
+        pluginRestartMessages[name] = 'restarted: pid ' + (body.pid || '?') + (body.health ? ', healthy' : ', not answering yet');
         await renderPluginsTab();
       } catch (e) {
-        alert('Could not restart plugin: ' + e.message);
+        pluginRestartMessages[name] = 'restart failed: ' + e.message;
+        if (msg) msg.textContent = pluginRestartMessages[name];
         btn.disabled = false;
-        btn.textContent = 'restart needed: ' + (btn.dataset.behindBy || '0') + ' commits behind';
+        btn.textContent = btn.dataset.restartLabel || 'Restart';
       }
     };
   });
