@@ -114,6 +114,7 @@ const APPLY_NETWORK_MAX_RELEASES = 4;
 // 2026-12-05: also matches git's "error: pathspec '...' did not match any file(s) known to git" -- a candidate-doc
 // path resolved against the wrong root, so git cannot find the path it was given. Like the "is outside repository" shape above,
 // this is a path-config mismatch, not a draft-content problem, so it is held for an infra fix instead of burning a redraft retry.
+const { releaseDirtyCloneBlocks } = require('./dirty-clone-release.js');
 const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following files would be overwritten|cannot rebase: you have unstaged changes|is outside repository at|did not match any file/i;
 // 2026-09-26: a git subprocess hitting git-runner.js's 60s cap ("spawnSync git ETIMEDOUT", or its annotated form "git <cmd> timed out
 // after <n>ms") is also infrastructure -- the apply clone sits on the same rotational disk as the model files (IO pressure avg300 ~13%),
@@ -233,6 +234,14 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
     // once the apply clone is verifiably clean on a subsequent apply attempt. No timers.
     const holdRepo = getConfig().applyRepoRoot;
     if (holdRepo && getRepoApplyHold(holdRepo)) clearRepoApplyHold(holdRepo);
+          releaseDirtyCloneBlocks(repoRoot || getConfig().repoRoot, {
+            listBlocked: () => names.filter((n) => n !== name).flatMap((n) => { try { return [JSON.parse(fs.readFileSync(path.join(blockedDir, n), 'utf8'))]; } catch { return []; } }),
+            saveRecord: (rec) => {
+              fs.mkdirSync(approvedDirResolved, { recursive: true });
+              fs.writeFileSync(path.join(approvedDirResolved, `${rec.id}.json`), JSON.stringify(rec, null, 2));
+              fs.unlinkSync(path.join(blockedDir, `${rec.id}.json`));
+            },
+          });
           step = 'record';
           if (isGitTimeoutApplyFailure(task)) task.applyTimeoutReleases = (Number(task.applyTimeoutReleases) || 0) + 1;
           delete task.blockedReason;
