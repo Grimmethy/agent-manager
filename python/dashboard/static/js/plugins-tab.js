@@ -8,6 +8,12 @@
 function buildUnslottedRows(plugins) {
   return plugins.filter((p) => !p.slot).map((p) => {
     const enabled = p.enabled !== false;
+    const restartNeeded = !!p.restartNeeded;
+    const behindBy = p.behindBy || 0;
+    const restartLabel = `restart needed: ${behindBy} commits behind`;
+    const restartBtnHtml = restartNeeded
+      ? `<button class="action" data-restart-for="${escapeAttr(p.name)}" title="${restartLabel}" style="align-self:flex-start; white-space:nowrap;">${restartLabel}</button>`
+      : '';
     return `
       <div style="display:flex; align-items:flex-start; gap:12px; padding:12px 16px; background:var(--panel); border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
         <label style="display:flex; align-items:center; gap:8px; margin-top:4px; cursor:pointer;">
@@ -18,6 +24,7 @@ function buildUnslottedRows(plugins) {
           ${p.description ? `<div class="meta" style="margin-top:4px;">${escapeHtml(p.description)}</div>` : ''}
           <div class="meta" style="margin-top:4px; word-break:break-all; font-family:monospace; font-size:12px; color:var(--muted);">${escapeHtml(p.registerPath || '(no path)')}</div>
         </div>
+        ${restartBtnHtml}
       </div>`;
   }).join('');
 }
@@ -116,6 +123,31 @@ function wirePluginToggles(main) {
         alert('Could not update plugin: ' + e.message);
         cb.checked = !cb.checked;
         cb.disabled = false;
+      }
+    };
+  });
+}
+
+function wireRestartButtons(main) {
+  main.querySelectorAll('[data-restart-for]').forEach((btn) => {
+    btn.onclick = async () => {
+      const name = btn.dataset.restartFor;
+      btn.disabled = true;
+      btn.textContent = 'Restarting...';
+      try {
+        const r = await fetch('/api/plugins/' + encodeURIComponent(name) + '/restart', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        if (!r.ok) {
+          const body = await r.json().catch(() => ({}));
+          throw new Error(body.description || body.error || 'Error ' + r.status);
+        }
+        await renderPluginsTab();
+      } catch (e) {
+        alert('Could not restart plugin: ' + e.message);
+        btn.disabled = false;
+        btn.textContent = 'restart needed: ' + (btn.dataset.behindBy || '0') + ' commits behind';
       }
     };
   });
@@ -271,6 +303,7 @@ async function renderPluginsTab() {
 
   wireSlotRadios(main);
   wirePluginToggles(main);
+  wireRestartButtons(main);
   wireAddPluginForm(main);
 
   // Marketplace: fetch catalog entries annotated with install status and render
