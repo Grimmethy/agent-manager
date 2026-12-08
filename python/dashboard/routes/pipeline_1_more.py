@@ -998,6 +998,15 @@ def _record_merge_in_task_log(repo_root, branch, main_branch, qdir=None):
         logger.warning("Non-fatal: could not record merge disposition in task-logs/%s.json: %s", task_id, exc)
 
 
+_NETWORK_GIT_ERROR_PHRASES = ("could not resolve host", "temporary failure in name resolution", "connection timed out", "connection refused")
+
+
+def _is_network_git_error(exc):
+    """True when a git failure's text names a network-level cause (DNS failure, timeout, refused connection). Pure: no git calls and no I/O, so any route's push step can reuse it."""
+    text = str(exc).lower()
+    return any(phrase in text for phrase in _NETWORK_GIT_ERROR_PHRASES)
+
+
 def _git_busy_response(step, exc, changed):
     """A git command outlasted its limit because the host is busy: a retryable 503 that says what happened, never a bare 500. A timeout while checking changed nothing; one
     during the merge may have stopped anywhere, so that message sends the caller to the branch list before another try."""
@@ -1046,6 +1055,8 @@ def api_git_merge_branch(branch):
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("merging the branch", e, changed=True)
     except RuntimeError as e:
+        if _is_network_git_error(e):  # nothing was pushed: a retryable 503, not an unexplained 500
+            return jsonify({"succeeded": False, "retryable": True, "reason": "network", "detail": str(e)}), 503
         return jsonify({"succeeded": False, "reason": str(e)}), 500
 
     # The merge is already on origin here, so nothing below may turn the response into a failure: each step is guarded on its own, a
