@@ -753,12 +753,27 @@ function safeApplyCall(fn, label) {
   }
 }
 
+// Per-project apply working copy (src/apply-workdir.js, docs/apply-workdir.md). Resolves the
+// git-mutating destination for this stage: an explicit AGENT_MANAGER_APPLY_REPO_ROOT wins,
+// 'in-place' (the default) is repoRoot unchanged, and 'dedicated' prepares a separate clone
+// that is reset to origin before each run. The owner checkout is never the 'dedicated' target.
+function prepareApplyRepoRoot(pipelineDir) {
+  const { resolveApplyWorkdir, prepareApplyWorkdir } = require('./apply-workdir.js');
+  const repoRoot = process.env.AGENT_MANAGER_REPO_ROOT;
+  const dest = resolveApplyWorkdir({ repoRoot, pipelineDir, env: process.env });
+  if (dest !== repoRoot && dest !== process.env.AGENT_MANAGER_APPLY_REPO_ROOT) {
+    prepareApplyWorkdir({ repoRoot, workdir: dest });
+  }
+  return dest;
+}
+
 function mainBatch() {
   // applyRepoRoot (see config.js's own comment): the real git-mutating destination,
   // deliberately separate from repoRoot when AGENT_MANAGER_APPLY_REPO_ROOT is set --
   // never the shared interactive checkout, so a human's uncommitted work in repoRoot
   // can't be auto-stashed by this batch's own resetToMain() calls.
-  const { applyRepoRoot, pipelineDir, secondBrainDir, brainDumpPath } = getConfig();
+  const { pipelineDir, secondBrainDir, brainDumpPath } = getConfig();
+  const applyRepoRoot = prepareApplyRepoRoot(pipelineDir);
   const paths = process.argv.slice(3);
   const loaded = [];
   const out = [];
@@ -825,7 +840,8 @@ function main() {
   // deliberately separate from repoRoot when AGENT_MANAGER_APPLY_REPO_ROOT is set --
   // never the shared interactive checkout, so a human's uncommitted work in repoRoot
   // can't be auto-stashed by this apply's own resetToMain() call.
-  const { applyRepoRoot, pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath } = getConfig();
+  const { pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath } = getConfig();
+  const applyRepoRoot = prepareApplyRepoRoot(pipelineDir);
 
   let task;
   try {

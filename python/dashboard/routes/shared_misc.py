@@ -413,6 +413,7 @@ _queue_lock = threading.Lock()
 
 def _compute_queue_page(qdir, state, source_filter, offset, limit):
     """Uncached body of the /api/queue/<state> state-dir branch."""
+    from app import read_json_safe, task_summary
     entries = []
     total = 0
     state_dir = qdir / state
