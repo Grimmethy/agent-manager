@@ -636,12 +636,59 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 // Repo-level apply hold (HUB1303 3/3): an apply that fails on a dirty apply clone is a
 // repo-wide condition, not a per-task draft failure. Hold the repo ONCE (getRepoApplyHold
 // guards repeat writes) and leave the task approved -- no blocked transition for it.
+//
+// HUB1312 4/5: the hold string now NAMES each dirty file, includes the
+// `git update-index --assume-unchanged <path>` fix line for each, and lists the
+// untrack-and-ignore alternative as text only. No git command is executed -- the
+// `update-index` reference appears in hold strings only. Deduplication is the same
+// `setRepoApplyHold` guard that already exists: a no-origin repo yields one
+// 'no origin remote' hold across all queued tasks in the once-per-batch preflight.
 const DIRTY_CLONE_RE = /apply clone is dirty/i;
+
+// Build the hold text for a dirty-clone failure: names each listed runtime file,
+// includes the `git update-index --assume-unchanged <path>` fix line for each, and
+// lists the untrack-and-ignore alternative as text only. No git command is executed.
+function buildDirtyHoldText(files, repo) {
+  const repoLabel = repo || 'unknown repo';
+  const fileLines = (Array.isArray(files) && files.length)
+    ? files.map((f) => `  - ${f}`).join('\n')
+    : '  (none listed)';
+  const fixLines = (Array.isArray(files) && files.length)
+    ? files.map((f) => `git update-index --assume-unchanged ${f}`).join('\n')
+    : '';
+  const parts = [
+    `Hold: dirty apply clone in ${repoLabel}`,
+    '',
+    'Dirty files:',
+    fileLines,
+  ];
+  if (fixLines) {
+    parts.push('', `Fix: run each of the following, then retry:`, fixLines);
+  }
+  parts.push(
+    '',
+    'Alternative (text only, not executed): for each file, `git rm --cached <file>` then add to .gitignore, then retry.',
+  );
+  return parts.join('\n');
+}
+
+// Build the hold text for a no-origin-remote failure. A single such hold is emitted
+// per repo (deduped by setRepoApplyHold) so a no-origin repo yields one 'no origin
+// remote' hold across all queued tasks in the once-per-batch preflight.
+function buildNoOriginHoldText(repo) {
+  const repoLabel = repo || 'unknown repo';
+  return `Hold: no origin remote in ${repoLabel} -- cannot apply without an origin remote.`;
+}
+
 function holdRepoForDirtyClone(result, repo) {
   repo = repo || result.applyRepoRoot || getConfig().applyRepoRoot;
   if (!repo) return false;
   if (!getRepoApplyHold(repo)) {
-    setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: Array.isArray(result.dirtyFiles) ? result.dirtyFiles : [] });
+    const files = Array.isArray(result.dirtyFiles) ? result.dirtyFiles : [];
+    const noOrigin = !!result.noOrigin;
+    const reason = noOrigin ? 'no-origin-remote' : 'unattributable-dirt';
+    const hold = noOrigin ? buildNoOriginHoldText(repo) : buildDirtyHoldText(files, repo);
+    setRepoApplyHold(repo, { reason, files, hold });
   }
   return true;
 }
