@@ -391,7 +391,14 @@ def api_task_archive(state, task_id):
         _archive_task_file(qdir, src)
     except FileExistsError as e:
         return jsonify({"error": str(e), "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
-    return jsonify({"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None})
+    # A reason that says the work was re-filed ('replaced by <id>', 'goal re-filed as <id>') moves this task's dependents onto the re-file, so they
+    # keep waiting for real work instead of treating the 'abandoned' stamp as satisfied (dependency_move.py).
+    from dependency_move import move_dependents
+    moved = move_dependents(qdir, [task_id], body.get("reason"))
+    out = {"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None}
+    if moved["to"]:                                   # only a re-file adds the key: a plain archive answers exactly as before
+        out["dependentsMoved"] = moved
+    return jsonify(out)
 
 
 # Where a hub's not-yet-finished child can be sitting and safely retired (nothing is working on it), vs. where it is IN FLIGHT (a worker,
@@ -496,7 +503,14 @@ def api_hub_retire(hub_id):
         archived.append(child_id)
     _stamp_and_archive(hub_file, "coordinating", "hub retired by a human via the dashboard" + (f" -- {reason}" if reason else "")
                        + (f"; retired {len(archived)} unfinished sub-task(s)" if archived else ""))
-    return jsonify({"hub": hub_id, "archived": archived, "left": left})
+    # The hub worker retires a stuck hub with 'goal re-filed as <id>': dependents of the hub (and of the pieces retired with it) move onto the re-file
+    # (dependency_move.py). A reason with no re-file keeps 'abandoned = satisfied'.
+    from dependency_move import move_dependents
+    moved = move_dependents(qdir, [hub_id] + archived, reason)
+    out = {"hub": hub_id, "archived": archived, "left": left}
+    if moved["to"]:                                   # only a re-file adds the key: a plain retire answers exactly as before
+        out["dependentsMoved"] = moved
+    return jsonify(out)
 
 
 @task_bp.route("/api/hub/<hub_id>/waive-abandoned", methods=["POST"])

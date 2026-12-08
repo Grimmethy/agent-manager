@@ -268,22 +268,10 @@ def api_task_depends_on(task_id):
     if not other_target:
         abort(400, description=f"task '{other}' not found")
 
-    depends_on = data.get("dependsOn")
-    if not isinstance(depends_on, list):
-        depends_on = []
-    if remove:
-        if other in depends_on:
-            depends_on.remove(other)
-    else:
-        if other not in depends_on:
-            depends_on.append(other)
-    data["dependsOn"] = depends_on
-    now_iso = datetime.now(timezone.utc).isoformat()
-    data.setdefault("history", []).append({
-        "stage": "advisory", "at": now_iso,
-        "detail": f"{'removed' if remove else 'added'} depends-on: {other}",
-    })
-    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    # The one dependsOn edit (dependency_move.edit_depends_on): the re-file move on archive / hub retire makes the same edit.
+    from dependency_move import edit_depends_on
+    depends_on = edit_depends_on(target, data, remove=[other] if remove else [], add=[] if remove else [other],
+                                 detail=f"{'removed' if remove else 'added'} depends-on: {other}")
     return jsonify({"id": task_id, "dependsOn": depends_on})
 
 
