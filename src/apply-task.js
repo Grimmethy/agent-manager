@@ -28,6 +28,7 @@ const { isNoopApplyDetail } = require('./task-disposition.js');
 const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
 const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
+const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 
 // Registers this package's 6 built-in sources FIRST (side effect of the require) -- the
 // consumer's own registration file (ensureRegistered, below) calls updateTaskSource on
@@ -632,7 +633,24 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 // from main() so this is unit-testable without spawning the CLI -- see its own inline
 // comment on the apply-failed branch for why the stamping matters, not just the history
 // event.
+// Repo-level apply hold (HUB1303 3/3): an apply that fails on a dirty apply clone is a
+// repo-wide condition, not a per-task draft failure. Hold the repo ONCE (getRepoApplyHold
+// guards repeat writes) and leave the task approved -- no blocked transition for it.
+const DIRTY_CLONE_RE = /apply clone is dirty/i;
+function holdRepoForDirtyClone(result, repo) {
+  repo = repo || result.applyRepoRoot || getConfig().applyRepoRoot;
+  if (!repo) return false;
+  if (!getRepoApplyHold(repo)) {
+    setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: Array.isArray(result.dirtyFiles) ? result.dirtyFiles : [] });
+  }
+  return true;
+}
+
 function recordApplyOutcome(task, result) {
+  if (!result.succeeded && DIRTY_CLONE_RE.test(String(result.reason || ''))) {
+    holdRepoForDirtyClone(result);
+    return 'apply-held';
+  }
   // Transient remote failure (DNS or connect error, see src/lib/transient-remote-error.js): the
   // batch never reached the apply step, so the task is retryable, not blocked. Every deferral is
   // recorded as an 'apply.deferred' history event and counted in transientDeferrals.
@@ -883,7 +901,7 @@ function main() {
   process.stdout.write(JSON.stringify(result));
 }
 
-module.exports = { applyTask, recordApplyOutcome, applyDirectToMainBatch, safeApplyCall };
+module.exports = { applyTask, recordApplyOutcome, applyDirectToMainBatch, safeApplyCall, holdRepoForDirtyClone };
 
 if (require.main === module) {
   main();
