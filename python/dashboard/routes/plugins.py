@@ -62,12 +62,14 @@ def api_plugins_toggle():
 
 @plugins_bp.route("/api/plugins/add", methods=["POST"])
 def api_plugins_add():
-    from app import _pipeline_running, _plugin_name_from_path, _read_plugins_manifest, _restart_pipeline, _validate_plugin_tab, _write_plugins_manifest
+    from app import _pipeline_running, _plugin_name_from_path, _read_plugins_manifest, _restart_pipeline, _validate_plugin_process, _validate_plugin_tab, _validate_plugin_url, _write_plugins_manifest
     body = request.get_json(silent=True) or {}
     register_path = (body.get("registerPath") or "").strip()
     name = (body.get("name") or "").strip() or _plugin_name_from_path(register_path)
     description = (body.get("description") or "").strip()
     tab = body.get("tab")
+    url = body.get("url")
+    process = body.get("process")
 
     if not register_path:
         abort(400, description="registerPath is required")
@@ -80,6 +82,14 @@ def api_plugins_add():
         tab_error = _validate_plugin_tab(tab)
         if tab_error:
             abort(400, description=f"tab: {tab_error}")
+    if url is not None:
+        url_error = _validate_plugin_url(url)
+        if url_error:
+            abort(400, description=f"url: {url_error}")
+    if process is not None:
+        process_error = _validate_plugin_process(process)
+        if process_error:
+            abort(400, description=f"process: {process_error}")
 
     manifest = _read_plugins_manifest()
     if any(pl.get("name") == name for pl in manifest):
@@ -90,6 +100,10 @@ def api_plugins_add():
     entry = {"name": name, "registerPath": register_path, "enabled": True, "description": description}
     if tab is not None:
         entry["tab"] = tab
+    if url is not None:
+        entry["url"] = url
+    if process is not None:
+        entry["process"] = process
     manifest.append(entry)
     _write_plugins_manifest(manifest)
     restarted = False
