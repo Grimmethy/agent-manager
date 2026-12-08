@@ -34,4 +34,24 @@ function releaseDirtyCloneBlocks(repo, deps) {
   return { released, skipped };
 }
 
-module.exports = { releaseDirtyCloneBlocks };
+// sweepDirtyCloneBlocks(deps) -- runs releaseDirtyCloneBlocks for every repo whose apply
+// hold is clean. Extra injected deps (no I/O here, no timers, no polling):
+//   listRepos(): array of repo roots to sweep
+//   isHeld(repo): true when the repo still has an apply hold (clone not yet clean)
+// Idempotent: a released record no longer matches DIRTY_CLONE_ERROR_PREFIX, so a second
+// run releases nothing.
+// Returns { released: [ids], heldRepos: [repos] }.
+function sweepDirtyCloneBlocks(deps) {
+  const released = [];
+  const heldRepos = [];
+  for (const repo of deps.listRepos()) {
+    if (deps.isHeld(repo)) {
+      heldRepos.push(repo);
+      continue;
+    }
+    released.push(...releaseDirtyCloneBlocks(repo, deps).released);
+  }
+  return { released, heldRepos };
+}
+
+module.exports = { releaseDirtyCloneBlocks, sweepDirtyCloneBlocks };
