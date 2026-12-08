@@ -15,6 +15,8 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
 const SCRIPT = path.join(__dirname, 'local-worker.sh');
+// An idle lane waits for a pending/adhoc change (scripts/wake-common.sh, 120 s fallback); the FF-13 tests need several ticks in a row.
+const NO_IDLE_WAIT = { AGENT_MANAGER_LANE_WAKE: 'off' };
 
 function sandbox({ lane = { gpu: 'x', ollamaUrl: 'http://127.0.0.1:9', model: 'x' } } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-dispatch-'));
@@ -173,11 +175,68 @@ test('no dispatch queue file: today\'s behaviour, the lane claims its home work'
   const sb = sandbox();
   task(sb.A, 'home-task');
   task(sb.B, 'far-task');
-  const lane = startLane(sb);
+  const lane = startLane(sb, NO_IDLE_WAIT);
   try {
     assert.ok(await waitFor(() => /claiming home-task\.json/.test(lane.log())), lane.log());
     assert.doesNotMatch(lane.log(), /dispatch queue: working/);
     assert.ok(fs.existsSync(path.join(sb.B, 'queue', 'pending', 'far-task.json')));
+    // FF-13: a missing queue file counts as stale, said once (not once per tick).
+    assert.ok(await waitFor(() => (lane.log().match(/tick at/g) || []).length >= 3, 30000), lane.log());
+    assert.equal((lane.log().match(/dispatch queue stale: missing, using home order/g) || []).length, 1, lane.log());
+  } finally { stop(lane.child); }
+});
+
+// FF-13: if the overseer stops refreshing the dispatch queue, lanes fall back to today's claim order and say so once.
+function ageFile(file, ageMs) { const t = (Date.now() - ageMs) / 1000; fs.utimesSync(file, t, t); }
+
+test('FF-13: a queue older than DISPATCH_QUEUE_STALE_MS is skipped: home order, one stale line, the entry is not taken', async () => {
+  const sb = sandbox();
+  task(sb.A, 'home-task');
+  task(sb.B, 'far-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('far-task', sb.repoB)]));
+  ageFile(sb.queueFile, 20 * 60 * 1000);
+  const lane = startLane(sb, NO_IDLE_WAIT);
+  try {
+    assert.ok(await waitFor(() => /claiming home-task\.json/.test(lane.log())), lane.log());
+    assert.ok(await waitFor(() => (lane.log().match(/tick at/g) || []).length >= 3, 30000), lane.log());
+    assert.equal((lane.log().match(/dispatch queue stale: 20m old, using home order/g) || []).length, 1, lane.log());
+    assert.doesNotMatch(lane.log(), /dispatch queue: working/);
+    assert.equal(JSON.parse(fs.readFileSync(sb.queueFile, 'utf8'))[0].claimedBy, undefined, 'a stale queue is not claimed from');
+    assert.ok(fs.existsSync(path.join(sb.B, 'queue', 'pending', 'far-task.json')));
+  } finally { stop(lane.child); }
+});
+
+test('FF-13: the overseer stamp decides over a fresh file time, and DISPATCH_QUEUE_STALE_MS sets the limit', async () => {
+  const sb = sandbox();
+  task(sb.A, 'home-task');
+  task(sb.B, 'far-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('far-task', sb.repoB)]));
+  fs.writeFileSync(path.join(path.dirname(sb.queueFile), 'dispatch-queue.stamp.json'), JSON.stringify({ writtenAt: new Date(Date.now() - 3 * 60 * 1000).toISOString() }));
+  const lane = startLane(sb, { ...NO_IDLE_WAIT, DISPATCH_QUEUE_STALE_MS: String(60 * 1000) });
+  try {
+    assert.ok(await waitFor(() => /claiming home-task\.json/.test(lane.log())), lane.log());
+    assert.match(lane.log(), /dispatch queue stale: 3m old, using home order/);
+    assert.doesNotMatch(lane.log(), /dispatch queue: working/);
+  } finally { stop(lane.child); }
+});
+
+test('FF-13: when the queue is fresh again the lane says so once and works the queue again', async () => {
+  const sb = sandbox();
+  task(sb.B, 'far-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('far-task', sb.repoB)]));
+  ageFile(sb.queueFile, 20 * 60 * 1000);
+  const lane = startLane(sb, NO_IDLE_WAIT);
+  try {
+    assert.ok(await waitFor(() => /dispatch queue stale: 20m old/.test(lane.log())), lane.log());
+    assert.ok(await waitFor(() => (lane.log().match(/tick at/g) || []).length >= 2, 90000), lane.log()); // an idle lane sleeps its tick interval
+    assert.doesNotMatch(lane.log(), /dispatch queue: working/);
+    fs.writeFileSync(sb.queueFile, JSON.stringify([entry('far-task', sb.repoB)])); // the overseer writes again: fresh
+    assert.ok(await waitFor(() => /claiming far-task\.json/.test(lane.log()), 90000), lane.log());
+    // the fresh line ends the episode: later fresh ticks say nothing more
+    const ticksAtClaim = (lane.log().match(/tick at/g) || []).length;
+    assert.ok(await waitFor(() => (lane.log().match(/tick at/g) || []).length >= ticksAtClaim + 2, 90000), lane.log());
+    assert.equal((lane.log().match(/dispatch queue fresh again \(0m old\), using the queue/g) || []).length, 1, lane.log());
+    assert.equal((lane.log().match(/dispatch queue stale:/g) || []).length, 1, 'one line per stale episode');
   } finally { stop(lane.child); }
 });
 
