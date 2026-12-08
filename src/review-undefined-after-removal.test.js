@@ -27,6 +27,42 @@ const read = (map) => (file) => (Object.prototype.hasOwnProperty.call(map, file)
 const find = (args, files = { 'src/db.js': BASE }) => findUndefinedAfterRemoval({ readBase: read(files), ...args });
 const names = (r) => r.uses.map((u) => u.name);
 
+// ---- destructuring in a loop, parameter or catch head: a rewritten head that still declares the names is no finding ----
+const DESTRUCTURING_CASES = [
+  ['for-of array', ['function run(todo) {', '  for (const [i, cand] of todo.entries()) {', '    use(cand);', '  }', '}', ''], 'todo.entries()', 'queue.entries()'],
+  ['for-in', ['function run(obj) {', '  for (const key in obj) {', '    use(key);', '  }', '}', ''], 'in obj)', 'in other)'],
+  ['classic let array', ['function run(pairs) {', '  for (let [lo, hi] = pairs[0]; lo < hi; lo += 1) {', '    use(lo);', '  }', '}', ''], 'pairs[0]', 'pairs[1]'],
+  ['var object', ['function run(cfg) {', '  var { host, port } = cfg;', '  return host + port;', '}', ''], '= cfg;', '= settings;'],
+  ['let object', ['function run(cfg) {', '  let { host } = cfg;', '  return host;', '}', ''], '= cfg;', '= settings;'],
+  ['const array', ['function run(list) {', '  const [first, second] = list;', '  return first + second;', '}', ''], '= list;', '= items;'],
+  ['var array', ['function run(list) {', '  var [first, second] = list;', '  return first + second;', '}', ''], '= list;', '= items;'],
+  ['for-of let object', ['function run(rows) {', '  for (let { id, name } of rows) {', '    use(id, name);', '  }', '}', ''], 'for (let { id, name } of rows) {', 'for (let { id, name } of list) {'],
+  ['for-of var object', ['function run(rows) {', '  for (var { id, name } of rows) {', '    use(id, name);', '  }', '}', ''], 'for (var { id, name } of rows) {', 'for (var { id, name } of list) {'],
+  ['for-of let array', ['function run(todo) {', '  for (let [i, cand] of todo.entries()) {', '    use(cand);', '  }', '}', ''], 'for (let [i, cand] of todo.entries()) {', 'for (let [i, cand] of queue.entries()) {'],
+  ['for-of var array', ['function run(todo) {', '  for (var [i, cand] of todo.entries()) {', '    use(cand);', '  }', '}', ''], 'for (var [i, cand] of todo.entries()) {', 'for (var [i, cand] of queue.entries()) {'],
+  ['function parameter', ['function run({ host, port }) {', '  return host + port;', '}', ''], '{ host, port }', '{ port, host }'],
+  ['arrow parameter', ['const run = ([first, second]) => first + second;', ''], '([first, second])', '([second, first])'],
+  ['catch', ['function run() {', '  try {', '    go();', '  } catch ({ message }) {', '    log(message);', '  }', '}', ''], 'go();', 'go(1);'],
+];
+for (const [label, lines, f, r] of DESTRUCTURING_CASES) {
+  test(`destructuring in a ${label} head: a rewritten head that still declares the names gives no finding`, () => {
+    const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: f, replace: r }] }, { 'src/a.js': lines.join('\n') });
+    assert.deepEqual(res.uses, []);
+  });
+}
+
+test('a removed const [first, second] whose first is still used on an unchanged line is reported', () => {
+  const base = ['function run(list) {', '  const [first, second] = list;', '  return second;', '}', 'function other() {', '  return first;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const [first, second] = list;', replace: 'const second = list[1];' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['first']);
+});
+
+test('a removed let { host } whose host is still used is reported', () => {
+  const base = ['function run(cfg) {', '  let { host } = cfg;', '  return host;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'let { host } = cfg;', replace: 'const port = cfg.port;' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['host']);
+});
+
 const INCIDENT_EDITS = [
   { mode: 'edit', file: 'src/db.js', find: "const { AGENT_TASK_STATUSES } = require('./agent-task-statuses');\nconst [STATUS_PENDING, STATUS_DRAFTING] = AGENT_TASK_STATUSES;", replace: "const { STATUS } = require('./agent-task-statuses');" },
   { mode: 'edit', file: 'src/db.js', find: 'status: STATUS_PENDING };', replace: 'status: STATUS.pending };' },
