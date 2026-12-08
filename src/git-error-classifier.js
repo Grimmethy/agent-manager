@@ -33,6 +33,7 @@ const RULES = [
     'does not appear to be a git repository',
     'no such file or directory',
     'does not exist',
+    'repository not found',
   ] },
 ];
 
