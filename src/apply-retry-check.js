@@ -41,6 +41,7 @@ const { fileGhostDebt } = require('./ghost-debt.js');
 const { decideFindingResolved } = require('./premise-recheck-decision.js');
 const { alreadyEscalatedSinceLastReadmission } = require('./reject-retry-check.js');
 const { classifyPatchFailure } = require('./patch-failure-classifier.js');
+const { clearRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 
 const MAX_APPLY_RETRIES = 2;
 
@@ -228,6 +229,10 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
       // applyRetryCount: the failure says nothing about this task, so it neither burns a retry nor gets redrafted.
       if (isInfraApplyFailure(task)) {
         if (approvedDirResolved && isApplyCloneClean()) {
+    // Repo-level apply hold (set by apply-task.js on unattributable dirt): cleared only here,
+    // once the apply clone is verifiably clean on a subsequent apply attempt. No timers.
+    const holdRepo = getConfig().applyRepoRoot;
+    if (holdRepo && getRepoApplyHold(holdRepo)) clearRepoApplyHold(holdRepo);
           step = 'record';
           if (isGitTimeoutApplyFailure(task)) task.applyTimeoutReleases = (Number(task.applyTimeoutReleases) || 0) + 1;
           delete task.blockedReason;

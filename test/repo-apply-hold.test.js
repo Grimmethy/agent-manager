@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 
 const { classifyStatus, isGeneratedPath } = require('../src/lib/apply-clone-dirt.js');
 
+// src/apply-task.js calls getConfig() at require time, which needs this env var set.
+if (!process.env.AGENT_MANAGER_REPO_ROOT) process.env.AGENT_MANAGER_REPO_ROOT = require('path').resolve(__dirname, '..');
+
 // Verify the known-generated classification is preserved: paths that match
 // GENERATED_RE must land in `generated`, never in the repo-level hold result.
 test('classifyStatus: __pycache__ and .py[co] files are classified as generated, not as repo-level hold', () => {
@@ -64,4 +67,55 @@ test('isGeneratedPath round-trip: every path in GENERATED_RE is generated, other
   ];
   for (const p of generatedPaths) assert.equal(isGeneratedPath(p), true, p);
   for (const p of nonGeneratedPaths) assert.equal(isGeneratedPath(p), false, p);
+});
+
+// Shared helper: a throwaway repo root with a .git directory, as the hold module expects.
+function tmpRepo() {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-apply-hold-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  return dir;
+}
+
+test('30 approved tasks in a dirty repo -> exactly one hold and zero blocked records', () => {
+  const { recordApplyOutcome, holdRepoForDirtyClone } = require('../src/apply-task.js');
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  const tasks = Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, status: 'approved', history: [] }));
+  for (const t of tasks) {
+    const result = { succeeded: false, reason: 'apply clone is dirty', dirtyFiles: ['docs/out.html'], applyRepoRoot: repo };
+    holdRepoForDirtyClone(result, repo);
+    assert.equal(recordApplyOutcome(t, result), 'apply-held');
+  }
+  assert.ok(getRepoApplyHold(repo), 'one hold record exists');
+  const blocked = tasks.filter((t) => t.status === 'blocked' || t.blockedStage === 'apply');
+  assert.equal(blocked.length, 0, 'no per-task blocked records');
+  assert.ok(tasks.every((t) => t.status === 'approved'));
+});
+
+test('a known-generated dirty file creates no hold', () => {
+  const c = classifyStatus(' M __pycache__/a.cpython-312.pyc');
+  assert.equal(c.repoResult, undefined, 'generated-only dirt yields no repoResult, so no hold is set');
+});
+
+test('repeated hold attempts do not rewrite the existing hold', () => {
+  const { holdRepoForDirtyClone } = require('../src/apply-task.js');
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  holdRepoForDirtyClone({ dirtyFiles: ['a.md'] }, repo);
+  const first = getRepoApplyHold(repo);
+  for (let i = 0; i < 5; i++) holdRepoForDirtyClone({ dirtyFiles: ['b.md'] }, repo);
+  assert.deepEqual(getRepoApplyHold(repo), first, 'hold record unchanged by repeated attempts');
+});
+
+test('clearing the hold after the clone is clean removes it', () => {
+  const { holdRepoForDirtyClone } = require('../src/apply-task.js');
+  const { getRepoApplyHold, clearRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  holdRepoForDirtyClone({ dirtyFiles: ['a.md'] }, repo);
+  assert.ok(getRepoApplyHold(repo));
+  clearRepoApplyHold(repo);
+  assert.equal(getRepoApplyHold(repo), null);
 });
