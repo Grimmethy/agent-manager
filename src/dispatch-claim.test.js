@@ -415,3 +415,62 @@ test('FF-1: lane:task-assigned event triggers releaseOrphanedClaims', () => {
   assert.strictEqual(readQueue()[0].claimedBy, undefined);
   assert.match(fs.readFileSync(histPath(), 'utf8'), /released by lane-w: not working it \(t-o2\)/);
 });
+
+// 2026-12-08: script lanes (worker-tuner, worker-uiconf) took the top entries they can never work and held them until the orphan release.
+test('a script lane never takes a dispatch entry; the entry stays unclaimed', () => {
+  const e = entry(['ornith', 'haiku', 'node']);
+  writeQueue([e]);
+  const lookup = (id) => (id === 'worker-uiconf' ? { id, provider: 'script', script: true, taskClasses: ['ui_conformance'] } : null);
+  assert.strictEqual(dispatchClaimNext('worker-uiconf', 'ornith', Object.assign(opts(), { laneLookup: lookup })), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
+test('a script lane is refused even with no taskClasses list', () => {
+  writeQueue([entry(['ornith'])]);
+  const lookup = (id) => ({ id, provider: 'script' });
+  assert.strictEqual(dispatchClaimNext('worker-tuner', 'ornith', Object.assign(opts(), { laneLookup: lookup })), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
+test('an ornith lane with no allowlist takes the same entry', () => {
+  const e = entry(['ornith', 'haiku', 'node']);
+  writeQueue([e]);
+  const lookup = (id) => ({ id, taskClasses: null });
+  const got = dispatchClaimNext('worker-3090', 'ornith', Object.assign(opts(), { laneLookup: lookup }));
+  assert.ok(got);
+  assert.strictEqual(got.taskId, e.taskId);
+  assert.strictEqual(readQueue()[0].claimedBy, 'worker-3090');
+});
+
+test('a non-cloud lane whose allowlist excludes adhoc is refused; one that includes adhoc is not', () => {
+  writeQueue([entry(['ornith'])]);
+  const narrow = (id) => ({ id, taskClasses: ['brain_dump_sort'] });
+  assert.strictEqual(dispatchClaimNext('worker-x', 'ornith', Object.assign(opts(), { laneLookup: narrow })), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+  const wide = (id) => ({ id, taskClasses: ['adhoc', 'brain_dump_sort'] });
+  assert.ok(dispatchClaimNext('worker-x', 'ornith', Object.assign(opts(), { laneLookup: wide })));
+});
+
+test('a cloud lane claims whatever its (ignored) allowlist says', () => {
+  writeQueue([entry(['haiku'])]);
+  const lookup = (id) => ({ id, provider: 'cloud', cloud: true, taskClasses: ['deep_dive'] });
+  assert.ok(dispatchClaimNext('worker-cloud3', 'haiku', Object.assign(opts(), { laneLookup: lookup })));
+});
+
+test('an id with no lane (a node) and a lookup that throws are not refused', () => {
+  writeQueue([entry(['node'])]);
+  assert.ok(dispatchClaimNext('grimm', 'node', Object.assign(opts(), { laneLookup: () => null })));
+  writeQueue([entry(['node'])]);
+  assert.ok(dispatchClaimNext('grimm', 'node', Object.assign(opts(), { laneLookup: () => { throw new Error('bad registry'); } })));
+});
+
+test('cannotWorkDispatch is pure on its inputs', () => {
+  const { cannotWorkDispatch } = require('./dispatch-claim');
+  assert.strictEqual(cannotWorkDispatch(null), false);
+  assert.strictEqual(cannotWorkDispatch({ script: true }), true);
+  assert.strictEqual(cannotWorkDispatch({ provider: 'script' }), true);
+  assert.strictEqual(cannotWorkDispatch({ provider: 'cloud', taskClasses: [] }), false);
+  assert.strictEqual(cannotWorkDispatch({ taskClasses: ['adhoc'] }), false);
+  assert.strictEqual(cannotWorkDispatch({ taskClasses: ['ui_conformance'] }), true);
+  assert.strictEqual(cannotWorkDispatch({ taskClasses: null }), false);
+});
