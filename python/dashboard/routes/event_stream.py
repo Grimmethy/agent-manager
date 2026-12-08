@@ -238,6 +238,11 @@ def api_plugin_announce(name):
 
 
 @event_stream_bp.route("/api/stream")
+# The dashboard page's only persistent stream (GET /api/stream). Every topic it
+# listens to is delivered here: the Hub derives counts/workers/branches/plugins/project
+# from the queue directories, ANNOUNCE_EVENTS (plugin-changed, project-build-changed,
+# branch-list-changed) come from writers, _providers() covers hardware through
+# discovery, and snapshot is sent on every connect. No per-topic endpoint exists.
 def api_stream():
     if not event_stream.enabled():
         return jsonify({"enabled": False}), 404
