@@ -449,7 +449,7 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
   return out.filter((c) => c.duplicateOf || (c.reasons || []).some((r) => r !== 'duplicate-of'));
 }
 
-async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now = Date.now() }) {
+async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now = Date.now(), knownRepoRoots }) {
   const summary = { scanned: 0, flagged: 0, highConfidence: 0, voted: 0, confirmed: 0, dropped: 0, skipped: 0, errors: 0, sameHubSuppressed: 0, siblingFeatureGuard: 0, wouldFlag: [] };
   if (process.env.AGENT_MANAGER_ADHOC_STALENESS_FLAG === 'false') return summary;
 
@@ -467,7 +467,7 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
   ];
 
   const rawCandidates = findStalenessCandidates(
-    scanned.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus },
+    scanned.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus, knownRepoRoots },
   );
   const candidates = applySameHubGuard({ scanned, corpus, candidates: rawCandidates, dryRun, summary });
   // Attach the full matched record so classifyStaleTask can gate duplicate-of retire on shared file targets.
