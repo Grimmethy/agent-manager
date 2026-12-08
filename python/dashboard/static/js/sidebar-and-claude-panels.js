@@ -57,10 +57,9 @@ async function mountPersistentSidebarPlugins() {
     const aside = document.createElement('aside');
     aside.className = 'plugin-sidebar' + (collapsed ? ' sidebar-collapsed' : '');
     aside.dataset.plugin = plugin.name;
-    const iframe = document.createElement('iframe');
-    iframe.src = `${proxyBase}/${pagePath}`;
-    iframe.title = plugin.description || plugin.name;
-    aside.appendChild(iframe);
+    // Defer iframe creation (and the network connection it opens) to the first
+    // time the sidebar is actually shown. The iframe stays in the DOM after hide
+    // so an in-flight chat turn is not lost.
     layout.appendChild(aside);
 
     const toggle = document.createElement('button');
@@ -69,7 +68,17 @@ async function mountPersistentSidebarPlugins() {
     toggle.dataset.plugin = plugin.name;
     toggle.title = `Show/hide ${plugin.description || plugin.name}`;
     toggle.textContent = plugin.sidebarLabel || 'Chat';
-    toggle.onclick = () => setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
+    toggle.onclick = () => {
+      // Lazy-create the iframe on first show so the sidebar plugin does not
+      // open a network connection until the user actually opens the sheet.
+      if (!aside.querySelector('iframe')) {
+        const iframe = document.createElement('iframe');
+        iframe.src = `${proxyBase}/${pagePath}`;
+        iframe.title = plugin.description || plugin.name;
+        aside.appendChild(iframe);
+      }
+      setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
+    };
     toggle.classList.toggle('sidebar-open', !collapsed);
     document.body.appendChild(toggle);
   }
@@ -99,6 +108,14 @@ async function sendTextToChat(text) {
   await r.json().catch(() => null);
   const aside = document.querySelector(`.plugin-sidebar[data-plugin="${plugin.name}"]`);
   if (aside) {
+    // Ensure the iframe exists before posting (sidebar may not have been shown yet).
+    if (!aside.querySelector('iframe')) {
+      const pagePath = plugin.homePath || 'chat';
+      const iframe = document.createElement('iframe');
+      iframe.src = `${proxyBase}/${pagePath}`;
+      iframe.title = plugin.description || plugin.name;
+      aside.appendChild(iframe);
+    }
     setPluginSidebarCollapsed(aside, document.querySelector(`.plugin-sidebar-toggle[data-plugin="${plugin.name}"]`), false);
     const iframe = aside.querySelector('iframe');
     if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage({ type: 'agent-manager-chat-refresh' }, '*');
