@@ -50,6 +50,9 @@ class DivergedMainError extends Error {
     this.remoteOnly = remoteOnly;
   }
 }
+// Returned (not thrown) by doResetToMain when the repo has no 'origin' remote, e.g. a repo whose only remote is 'legacy'.
+// Checked before any mutation, so nothing is stashed, reset or fetched in that case.
+const NO_ORIGIN = Object.freeze({ status: 'no-origin' });
 // Short SHA list for a git rev-list range; empty array when unknown.
 function revListShas(run, range) {
   try { return String(run(['rev-list', range])).split('\n').map((s) => s.trim()).filter(Boolean); } catch { return []; }
@@ -243,6 +246,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     }
   }
   function doResetToMain() {
+    // Check for an 'origin' remote before the auto-stash, so a repo without one is not mutated and does not throw per task.
+    let remotes = null;
+    try { remotes = String(run(['remote'])).split('\n').map((s) => s.trim()); } catch { remotes = null; }
+    if (remotes && !remotes.includes('origin')) return NO_ORIGIN;
     const stashBefore = stashTip();
     let stashOk = false;
     let stashFallback = null;
@@ -801,4 +808,4 @@ function createFakeGitRunner(opts = {}) {
   };
 }
 
-module.exports = { createRealGitRunner, createFakeGitRunner, detectDefaultBranch, annotateGitTimeout, DIRTY_CLONE_ERROR_PREFIX, DivergedMainError };
+module.exports = { createRealGitRunner, createFakeGitRunner, detectDefaultBranch, annotateGitTimeout, DIRTY_CLONE_ERROR_PREFIX, DivergedMainError, NO_ORIGIN };
