@@ -4141,3 +4141,33 @@ test('isDependencySatisfied: return value is always a boolean', () => {
   assert.equal(typeof isDependencySatisfied(dir, null), 'boolean');
   assert.equal(typeof isDependencySatisfied(dir, undefined), 'boolean');
 });
+
+test('nextBrainDumpSortTask sorts an owner-captured entry before older machine-filed findings and stamps ownerCaptured (2026-12-07)', () => {
+  const dir = makeBrainDumpFixtureRepo();
+  fs.writeFileSync(process.env.AGENT_MANAGER_BRAIN_DUMP_PATH, JSON.stringify({
+    entries: [
+      { id: 'bd-1', rawText: 'older machine finding', status: 'captured', raisedBy: 'side-finding-sweep' },
+      { id: 'bd-2', rawText: 'another machine finding', status: 'captured', raisedBy: 'pipeline_debrief' },
+      { id: 'bd-3', rawText: 'the owner\'s note', status: 'captured' },
+      { id: 'bd-4', rawText: 'a later owner note', status: 'captured' },
+    ],
+  }));
+  const { nextBrainDumpSortTask } = freshTaskSources(dir);
+  const task = nextBrainDumpSortTask();
+  assert.equal(task.id, 'brain-dump-sort-bd-3');
+  assert.equal(task.ownerCaptured, true);
+});
+
+test('nextBrainDumpSortTask with only machine-filed entries takes the oldest and does not stamp ownerCaptured', () => {
+  const dir = makeBrainDumpFixtureRepo();
+  fs.writeFileSync(process.env.AGENT_MANAGER_BRAIN_DUMP_PATH, JSON.stringify({
+    entries: [
+      { id: 'bd-1', rawText: 'older machine finding', status: 'captured', raisedBy: 'side-finding-sweep' },
+      { id: 'bd-2', rawText: 'newer machine finding', status: 'captured', raisedBy: 'side-finding-sweep' },
+    ],
+  }));
+  const { nextBrainDumpSortTask } = freshTaskSources(dir);
+  const task = nextBrainDumpSortTask();
+  assert.equal(task.id, 'brain-dump-sort-bd-1');
+  assert.equal('ownerCaptured' in task, false);
+});

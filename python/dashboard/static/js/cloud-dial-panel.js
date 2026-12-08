@@ -14,6 +14,23 @@ function cloudDialEsc(value) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// Cloud agents estimate line (FF-5/5b): the API-equivalent cost estimate from GET /api/cloud-cost. One line:
+// "API-equivalent estimate: $X.XX per hour, $Y today, $Z this month (not billed)", with a dash for any figure that is null or missing. Display only.
+// renderCloudEstimateLine is pure: no DOM, no fetch. The caller fetches /api/cloud-cost on each render of the Workers tab and passes the payload in.
+
+function cloudEstimateUsd(n) {
+  return typeof n === 'number' && isFinite(n) ? '$' + n.toFixed(2) : '—';
+}
+
+function renderCloudEstimateLine(cost) {
+  const c = cost || {};
+  const usdOf = (block) => (block && typeof block === 'object' ? block.usd : null);
+  const line = 'API-equivalent estimate: ' + cloudEstimateUsd(c.perHour) + ' per hour, '
+    + cloudEstimateUsd(usdOf(c.today)) + ' today, '
+    + cloudEstimateUsd(usdOf(c.monthToDate)) + ' this month (not billed)';
+  return '<div class="meta" style="margin-top:4px">' + cloudDialEsc(line) + '</div>';
+}
+
 // A count or rate, or a dash while it is null/undefined (rates are null until the route has two meter readings).
 function cloudDialDash(n) {
   if (n === null || n === undefined || n === '' || !Number.isFinite(Number(n))) return '–';

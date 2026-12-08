@@ -553,10 +553,42 @@ function resolveDegenerate(ctx) {
   return { succeeded: true, blocked: true, blockedReason: `Agentic implement pass degenerate: ${result.degenerate}${retriedForTurnBudget ? ' (retried once at a larger turn budget)' : ''}`, ...meta, capturedDiff: bestEffortDiff() };
 }
 
+// premature-stop (2026-12-07 carry, three cloud passes on 2026-12-03): a pass stopped on its own after a few working tool calls, with no edits, and
+// its forced final summary turn (sent without tools, see runForcedSummaryTurnBody in local-tool-client.js) claimed the pass had no tools, e.g.
+// 'I have no file read, edit, or shell tools here'. That is not an infra error and not a design question: the pass had tools. NO_TOOLS_CLAIM_RE
+// matches the three phrasings seen live ('no file read, edit, or shell tools', 'no edit or shell tools', 'no edit or write tool').
+const NO_TOOLS_CLAIM_RE = /\bno\s+(?:[a-z_-]+,?\s+){0,6}?tools?\b|\b(?:tools?|edit_file|write_file|run_bash)\s+(?:is|are|was|were)\s+(?:not\s+available|unavailable)\b/i;
+const PREMATURE_STOP_RATIO = 0.8;
+
+/** premature-stop check, shared by resolveNoResolutionForced and resolveNeedsHuman. Returns the block verdict, or null when it does not apply. */
+function detectPrematureStop(ctx, capturedDiff) {
+  const { task, result, summary, meta } = ctx;
+  if (!result || !result.forcedSummary || capturedDiff) return null;
+  const edits = (result.toolCallLog || []).filter((c) => c && /^(edit_file|write_file)$/.test(c.tool)).length;
+  if (edits > 0) return null;
+  const turnsUsed = result.turnsUsed;
+  const maxTurns = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+  if (typeof turnsUsed !== 'number' || turnsUsed >= PREMATURE_STOP_RATIO * maxTurns) return null;
+  if (!NO_TOOLS_CLAIM_RE.test(String(summary || ''))) return null;
+  task.prematureStop = { turnsUsed, maxTurns };
+  task.prematureStopNote = `The previous pass stopped after ${turnsUsed} of ${maxTurns} turns without editing and then said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Make the edits with them before summarising; only the final summary turn runs without tools.`;
+  task.retryableDraftBlock = true;
+  appendHistoryEvent(task, 'premature-stop', `${turnsUsed} of ${maxTurns} turns, no edits, forced summary claimed no tools`);
+  return {
+    succeeded: true,
+    blocked: true,
+    blockedReason: `Agentic implement pass stopped early (premature-stop): ${turnsUsed} of ${maxTurns} turns, no edits, and its forced final summary claimed it had no tools -- the pass had tools; requeued with a note, not an infra-error`,
+    ...meta,
+    capturedDiff: undefined,
+  };
+}
+
 /** Early-exit: no RESOLUTION line, but runPlanWithTools' forced final no-tools turn produced a forced summary. */
 function resolveNoResolutionForced(ctx) {
   const { task, result, summary, meta, bestEffortDiff } = ctx;
   const capturedDiff = bestEffortDiff();
+  const prematureStop = detectPrematureStop(ctx, capturedDiff);
+  if (prematureStop) return prematureStop;
   const edits = ((result && result.toolCallLog) || [])
     .filter((c) => c && /^(edit_file|write_file)$/.test(c.tool)).length;
   // The failure class this whole grounding change targets: the model spent its entire
@@ -761,6 +793,10 @@ function resolveNeedsHuman(ctx) {
   const resolution = 'needs-human-decision';
   const capturedDiff = bestEffortDiff();
   const continuations = Number(task.agenticContinuationCount) || 0;
+
+  // Checked first: a premature stop whose forced summary claims there were no tools is often tagged BLOCKER-TYPE: infra-error, which is wrong.
+  const prematureStop = detectPrematureStop(ctx, capturedDiff);
+  if (prematureStop) return prematureStop;
 
   // 2026-10-28 (HUB0008-03): prerequisite-stop check. If the model's own text
   // contains a stop instruction (a sentence naming 'needs-clarification' or beginning
@@ -980,6 +1016,8 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   //                           marker (turn-budget exhaustion OR a malformed decompose)
   task.turnBudgetExhausted = false;
   task.retryableDraftBlock = false;
+  // premature-stop note from an earlier attempt: reject-retry-check.js already showed and deleted it; never let a stale one pick the next feedback.
+  delete task.prematureStopNote;
   // draft-attempt-record.js: the caller records this tier's real output, tool activity,
   // and -- on a NON-clean outcome (degenerate / no RESOLUTION line / bad decompose) where
   // resolveAgenticDraft otherwise stages nothing -- whatever the model left in the
@@ -1268,4 +1306,5 @@ module.exports = {
   detectPrerequisiteStop,
   detectMissingTargetReport,
   MISSING_TARGET_SIGNALS,
+  detectPrematureStop, NO_TOOLS_CLAIM_RE,
 };

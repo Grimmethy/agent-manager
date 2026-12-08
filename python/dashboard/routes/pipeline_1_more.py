@@ -352,12 +352,14 @@ def _registered_projects_payload():
 
 @pipeline_1_more_bp.route("/api/pipeline/status")
 def api_pipeline_status():
-    from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, read_env_file
+    from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, queue_dir, read_env_file
+    from routes.shared_misc import _parse_failure_records
     env = read_env_file(ENV_FILE_PATH)
     running = _pipeline_running()
     return jsonify({
         "activeRepoRoot": get_active_repo_root(),
         "running": running, "drains": drain_registry.running_drains(), "registeredProjects": _registered_projects_payload(),
+        "parseFailures": len(_parse_failure_records(queue_dir())),
         # "stoppable" is looser than "running": true whenever a real daemon process
         # exists, even if every heartbeat says otherwise. The frontend gates its Stop
         # control on (running || stoppable) so a wrong "running" can never hide the only
@@ -1094,6 +1096,9 @@ def api_git_merge_branch(branch):
     except Exception:
         logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
 
+    # Plugins the merge left behind; the UI offers the same Restart button for these.
+    restart_available = list(restart_needed)
+
     totalS = round(time.monotonic() - _t_start, 1)
 
     try:
@@ -1113,6 +1118,7 @@ def api_git_merge_branch(branch):
         "liveSync": live_sync,
         "warnings": warnings,
         "restartNeeded": restart_needed,
+        "restartAvailable": restart_available,
         "timings": {
             "validateS": validateS,
             "mergeS": mergeS,

@@ -261,7 +261,14 @@ function renderTabButton(tab, indent) {
   }
   const count = (tab.key === 'workers' || tab.key === 'models' || tab.key === 'joblist' || tab.key === 'plugins' || tab.key === 'deepdive') ? '' : (counts[tab.key] ?? '');
   const severity = severityForTab(tab.key, count);
-  const dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  let dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  // Plugins nav dot (restart-needed signal): shown only when a plugin's checkout is behind its running code.
+  // Data comes from the /api/plugins load syncPluginTabs already performs -- no extra fetch, no timer.
+  if (tab.key === 'plugins' && pluginRestartState.restartNeeded) {
+    const behind = pluginRestartState.behindBy;
+    const title = Number.isFinite(behind) ? ` title="restart needed: ${behind} commits behind"` : '';
+    dot = `<span class="status-dot warn"${title}></span>`;
+  }
   btn.innerHTML = `${navTabLabelHtml(tab)}<span class="count">${dot}${count}</span>`;
   btn.onclick = () => switchToTab(tab.key);
   return btn;
@@ -364,9 +371,19 @@ function mergePluginTabs(plugins, manifestTabsEnabled) {
                // can inspect the merge result directly.
 }
 
+// Restart state for the Plugins nav dot, taken from the same /api/plugins load that
+// syncPluginTabs already performs. restartNeeded is true when any plugin's checkout is
+// behind its running code; behindBy is the largest commit gap among those plugins.
+let pluginRestartState = { restartNeeded: false, behindBy: 0 };
+
 async function syncPluginTabs() {
   try {
     const data = await fetchJson('/api/plugins');
+    const behindPlugins = (data.plugins || []).filter((p) => p && p.restartNeeded);
+    pluginRestartState = {
+      restartNeeded: behindPlugins.length > 0,
+      behindBy: behindPlugins.reduce((max, p) => Math.max(max, Number(p.behindBy) || 0), 0),
+    };
     mergePluginTabs(data.plugins, data.manifestTabsEnabled);
     restoreStoredActiveTabOnce(); // first successful merge only; a no-op on every later call
   } catch (e) {

@@ -41,8 +41,12 @@ function requireFreshClaudeClient() {
 // Installs the mock, THEN requires claude-client.js fresh (so the module's own
 // `const { execFileSync } = require('child_process')` captures the mock), runs `fn`
 // with the fresh module, and always restores the real execFileSync afterward.
+let lastStdinInput;
 async function withMockedClient(mockFn, fn) {
-  child_process.execFileSync = mockFn;
+  child_process.execFileSync = (bin, args, opts) => {
+    lastStdinInput = opts && opts.input;
+    return mockFn(bin, args, opts);
+  };
   try {
     const claudeClient = requireFreshClaudeClient();
     return await fn(claudeClient);
@@ -131,7 +135,7 @@ test('callOnce builds the expected non-interactive invocation shape', async () =
     // rather than the whole arg being exactly the caller's string. Not end-anchored:
     // 2026-09-05, callOnce also appends the SIDE-FINDING: instruction blurb after the
     // caller's own prompt (see side-finding.test.js for that behavior's own coverage).
-    assert.match(capturedArgs[1], /summarize this/);
+    assert.match(lastStdinInput, /summarize this/);
     assert.ok(capturedArgs.includes('--output-format'));
     assert.ok(capturedArgs.includes('json'));
     assert.ok(capturedArgs.includes('--max-turns'));
@@ -149,7 +153,7 @@ test('callOnce prepends a real-date anchor line to the prompt', async () => {
       async ({ callOnce }) => { await callOnce({ prompt: 'summarize this' }); },
     );
     const today = new Date().toISOString().slice(0, 10);
-    assert.match(capturedArgs[1], new RegExp(`Real current date: ${today}`));
+    assert.match(lastStdinInput, new RegExp(`Real current date: ${today}`));
   });
 });
 
@@ -214,7 +218,7 @@ const { currentDateLine: currentDateLineForArgsTests } = require('./current-date
 
 function expectedArgs({ prompt, model, maxTurns = 1, permissionMode = 'dontAsk', effort, allowedTools, resume, addDirs }) {
   const args = [
-    '-p', `${currentDateLineForArgsTests()}\n\n${prompt}`,
+    '-p',
     '--output-format', 'json',
     '--model', model || process.env.CLAUDE_MODEL || 'sonnet',
     '--max-turns', String(Math.min(maxTurns, 20)),
@@ -546,7 +550,7 @@ test('callOnce injects the SIDE-FINDING instruction into the prompt by default',
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task' }); },
     );
-    assert.match(capturedArgs[1], /SIDE-FINDING:/);
+    assert.match(lastStdinInput, /SIDE-FINDING:/);
   });
 });
 
@@ -557,7 +561,7 @@ test('callOnce does not inject when allowSideFindings is false', async () => {
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'classify this', allowSideFindings: false }); },
     );
-    assert.doesNotMatch(capturedArgs[1], /SIDE-FINDING/);
+    assert.doesNotMatch(lastStdinInput, /SIDE-FINDING/);
   });
 });
 
@@ -588,7 +592,7 @@ test('callOnce does not inject AMPLIFY by default (allowAmplification defaults f
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task' }); },
     );
-    assert.doesNotMatch(capturedArgs[1], /AMPLIFY:/);
+    assert.doesNotMatch(lastStdinInput, /AMPLIFY:/);
   });
 });
 
@@ -599,7 +603,7 @@ test('callOnce injects AMPLIFY when allowAmplification is true', async () => {
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task', allowAmplification: true }); },
     );
-    assert.match(capturedArgs[1], /AMPLIFY:/);
+    assert.match(lastStdinInput, /AMPLIFY:/);
   });
 });
 
@@ -649,7 +653,7 @@ test('callOnce does NOT inject CONCEPT-BUILD when no conceptId is given', async 
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task' }); },
     );
-    assert.doesNotMatch(capturedArgs[1], /CONCEPT-BUILD/);
+    assert.doesNotMatch(lastStdinInput, /CONCEPT-BUILD/);
   });
 });
 
@@ -660,7 +664,7 @@ test('callOnce injects the CONCEPT-BUILD instruction when conceptId is set', asy
       (bin, args) => { capturedArgs = args; return JSON.stringify({ result: 'ok' }); },
       async ({ callOnce }) => { await callOnce({ prompt: 'do the task', conceptId: 'concept-foo-abc' }); },
     );
-    assert.match(capturedArgs[1], /CONCEPT-BUILD:/);
+    assert.match(lastStdinInput, /CONCEPT-BUILD:/);
   });
 });
 
@@ -755,6 +759,45 @@ test('call() returns a normal stop_reason end_turn response through the success 
     assert.equal(result.response, 'a normal, complete response here');
     assert.equal(result.sessionId, 's1');
   });
+});
+
+// 2026-12-07: the prompt travels on stdin, not argv. A 500 KB prompt must arrive intact and no
+// argv element may approach the kernel's per-argument limit (the E2BIG failure in the Grill).
+test('callOnce delivers a 500 KB prompt on stdin intact, with no argv element over 4 KB', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-client-stdin-test-'));
+  const script = path.join(dir, 'fake-claude.js');
+  fs.writeFileSync(script, `#!${process.execPath}
+let d = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (c) => { d += c; });
+process.stdin.on('end', () => {
+  const argvMax = Math.max(...process.argv.map((a) => Buffer.byteLength(a)));
+  process.stdout.write(JSON.stringify({ result: JSON.stringify({ bytes: Buffer.byteLength(d), argvMax }), stop_reason: 'end_turn', num_turns: 1, session_id: 's' }));
+});
+`, { mode: 0o755 });
+  try {
+    const prompt = 'x'.repeat(500 * 1024);
+    await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token', CLAUDE_CLI_BIN: script }, async () => {
+      const { callOnce } = requireFreshClaudeClient();
+      const result = await callOnce({ prompt, allowSideFindings: false });
+      const seen = JSON.parse(result.response);
+      assert.equal(seen.bytes, Buffer.byteLength(`${currentDateLineForArgsTests()}\n\n${prompt}`));
+      assert.ok(seen.argvMax <= 4096, `largest argv element was ${seen.argvMax} bytes`);
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('describeSpawnFailure leads with the prompt-too-large cause for E2BIG', () => {
+  const { describeSpawnFailure } = requireFreshClaudeClient();
+  const e = new Error('spawnSync claude E2BIG');
+  e.code = 'E2BIG';
+  e.status = null;
+  e.signal = null;
+  e.stderr = 'lanes.js warning: unrelated';
+  const text = describeSpawnFailure(e);
+  assert.match(text, /^prompt too large for the command line/);
 });
 
 // 2026-11-02: describeSpawnFailure -- a killed `claude -p` used to surface as ~2000 characters of

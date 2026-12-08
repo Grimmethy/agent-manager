@@ -243,6 +243,7 @@ class PluginProcessManager:
 
         Returns a dict with:
             - behind (bool): True if the process started before the current HEAD commit
+            - behindBy (int): Number of commits made since the process started (0 if not behind)
             - startedAt (str): ISO timestamp when the process started
             - headCommittedAt (str): ISO timestamp of the HEAD commit
             - files (list): Up to 10 changed files since the process started (empty if unavailable)
@@ -255,6 +256,7 @@ class PluginProcessManager:
         if pid is None or not is_running(key):
             return {
                 "behind": False,
+                "behindBy": 0,
                 "startedAt": None,
                 "headCommittedAt": None,
                 "files": [],
@@ -268,16 +270,19 @@ class PluginProcessManager:
         except (OSError, AttributeError):
             return {
                 "behind": False,
+                "behindBy": 0,
                 "startedAt": None,
                 "headCommittedAt": None,
                 "files": [],
             }
 
+        git_cwd = entry.get("cwd") or (entry.get("process") or {}).get("cwd") or os.getcwd()
+
         # Get HEAD commit time from git
         try:
             result = subprocess.run(
                 ["git", "log", "-1", "--format=%ct"],
-                cwd=entry.get("cwd") or (entry.get("process") or {}).get("cwd") or os.getcwd(),
+                cwd=git_cwd,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -286,9 +291,24 @@ class PluginProcessManager:
                 head_timestamp = int(result.stdout.strip())
                 head_committed_at = datetime.fromtimestamp(head_timestamp, tz=timezone.utc).isoformat()
                 behind = start_mtime < head_timestamp
+                behind_by = 0
+                if behind:
+                    try:
+                        count_result = subprocess.run(
+                            ["git", "rev-list", "--count", f"@{started_at}..HEAD"],
+                            cwd=git_cwd,
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        if count_result.returncode == 0:
+                            behind_by = int(count_result.stdout.strip())
+                    except (subprocess.TimeoutExpired, OSError, ValueError):
+                        behind_by = 0
             else:
                 return {
                     "behind": False,
+                    "behindBy": 0,
                     "startedAt": started_at,
                     "headCommittedAt": None,
                     "files": [],
@@ -296,6 +316,7 @@ class PluginProcessManager:
         except (subprocess.TimeoutExpired, OSError, ValueError):
             return {
                 "behind": False,
+                "behindBy": 0,
                 "startedAt": started_at,
                 "headCommittedAt": None,
                 "files": [],
@@ -305,7 +326,7 @@ class PluginProcessManager:
         try:
             result = subprocess.run(
                 ["git", "diff", "--name-only", f"@{started_at}"],
-                cwd=entry.get("cwd") or (entry.get("process") or {}).get("cwd") or os.getcwd(),
+                cwd=git_cwd,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -319,6 +340,7 @@ class PluginProcessManager:
 
         return {
             "behind": behind,
+            "behindBy": behind_by,
             "startedAt": started_at,
             "headCommittedAt": head_committed_at,
             "files": files,
