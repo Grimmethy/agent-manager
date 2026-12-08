@@ -46,6 +46,7 @@ const githubCode = require('./adapters/github-code');
 const npm = require('./adapters/npm');
 const pypi = require('./adapters/pypi');
 const huggingface = require('./adapters/huggingface');
+const { relaxQuery } = require('./query-relax');
 
 // The owner's source order (request.md WANTED 2): own repos first, then the Scouted Repos leads, then GitHub, npm, PyPI;
 // Hugging Face only when the model judges the feature involves models.
@@ -472,17 +473,35 @@ function normalizeRow(row, source) {
   };
 }
 
+const RELAX_EXTRA_CALLS = 4;
+
+function wordCount(text) {
+  return String(text).trim().split(/\s+/).filter(Boolean).length;
+}
+
+// Relaxed variants of a zero-result GitHub query, in order, at most RELAX_EXTRA_CALLS. The original is never repeated.
+function relaxedVariants(text) {
+  const out = [];
+  for (const n of [3, 2, 4, 1]) {
+    for (const v of relaxQuery(text, n).slice(1)) if (v !== text && !out.includes(v)) out.push(v);
+  }
+  return out.slice(0, RELAX_EXTRA_CALLS);
+}
+
 async function runQueries(queries, { runners, pace, sleep }) {
   const rows = [];
   const seen = new Set();
   const ran = [];
+  let longGithubQuery = false;
+  let githubRowCount = 0;
   for (const q of queries) {
     let lastError = null;
+    let cur = q.text;
     const adapter = {
       async search() {
         await pace(q.source);
         try {
-          return await runners[q.source](q.text);
+          return await runners[q.source](cur);
         } catch (err) {
           lastError = oneLine(err && err.message).slice(0, 300) || 'error';
           if (rateLimited(err)) {
@@ -500,21 +519,51 @@ async function runQueries(queries, { runners, pace, sleep }) {
         }
       },
     };
-    const res = await runSource(adapter, q.text, { sleep, maxAttempts: RETRY.maxAttempts, backoffMs: RETRY.backoffMs });
+    const isGithub = q.source === 'github-repos' || q.source === 'github-code';
+    const long = wordCount(q.text) > 3;
+    const runOpts = { sleep, maxAttempts: RETRY.maxAttempts, backoffMs: RETRY.backoffMs };
+    const res = await runSource(adapter, cur, runOpts);
     if (res.status === 'failed') {
       ran.push({ ...q, error: lastError || 'failed' });
       continue;
     }
-    ran.push({ ...q });
-    for (const raw of res.rows || []) {
+    let got = res.rows || [];
+    let matched = null;
+    if (isGithub && long && got.length === 0) {
+      // A long GitHub query that found nothing: try relaxed variants in order, stop at the first with results.
+      for (const v of relaxedVariants(q.text)) {
+        cur = v;
+        const vr = await runSource(adapter, v, runOpts);
+        if (vr.status === 'failed') {
+          ran.push({ ...q, error: lastError || 'failed' });
+          matched = undefined;
+          break;
+        }
+        if ((vr.rows || []).length) {
+          got = vr.rows;
+          matched = v;
+          break;
+        }
+      }
+      if (matched === undefined) continue;
+    }
+    if (isGithub) {
+      githubRowCount += got.length;
+      if (long) longGithubQuery = true;
+    }
+    ran.push(matched ? { source: q.source, text: `${matched} (relaxed from: ${q.text})` } : { ...q });
+    for (const raw of got) {
       const row = normalizeRow(raw, q.source);
       const key = row.url || `${q.source}:${row.name}`;
       if (!row.name || seen.has(key)) continue;
+      if (isGithub && seen.has(`name:${row.name}`)) continue;
       seen.add(key);
+      if (isGithub) seen.add(`name:${row.name}`);
       rows.push(row);
     }
   }
-  return { ran, rows };
+  // True when a long GitHub query ran and every GitHub query came back empty even after relaxed retries.
+  return { ran, rows, longZero: longGithubQuery && githubRowCount === 0 };
 }
 
 async function addReadmes(rows, execGh) {
@@ -691,8 +740,12 @@ async function runFeatureSearch(opts) {
       ran = [{ source: 'model', text: 'query writing', error: oneLine(err && err.message).slice(0, 300) || 'error' }];
     }
   }
+  let longZero = false;
   if (queries.length) {
-    ({ ran, rows } = await runQueries(queries, { runners, pace: makePacer({ now, sleep }), sleep }));
+    const pr = await runQueries(queries, { runners, pace: makePacer({ now, sleep }), sleep });
+    ran = pr.ran;
+    rows = pr.rows;
+    longZero = pr.longZero;
     if (rows.length) {
       await addReadmes(rows, execGh);
       try {
@@ -709,7 +762,7 @@ async function runFeatureSearch(opts) {
   if (callModel.overflowed && callModel.overflowed.length) ran.push({ source: 'model', text: `haiku (overflow) for ${callModel.overflowed.join(', ')}: the local GPU was busy` });
   // Any query or model step that did not complete makes the whole search failed (retried later), never nothing-found.
   if (ran.some((q) => q.error)) status = 'failed';
-  else status = rows.length ? 'done' : 'nothing-found';
+  else status = rows.length ? 'done' : (longZero ? 'failed' : 'nothing-found');
 
   const results = { all: { status: status === 'failed' ? 'failed' : 'done', rows: rows.map(toWriterRow) } };
   if (!items) {
