@@ -39,18 +39,35 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   if (!confirm(msg)) {
     return;
   }
-  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ taskId }),
-  });
-  // Back to the type picker for this card's next assignment, rather than staying
-  // drilled into whatever type was just used -- the confirm() above already gated
-  // this on the operator actually going through with it (a decline returns before
-  // this point and leaves the drill-down as-is, so re-picking another task of the
-  // same type doesn't require re-choosing the type too).
-  delete selectedWorkerTaskType[instanceId];
+  // Optimistic marker: snapshot the prior state so a failed request can roll it back.
+  const hadPending = Object.prototype.hasOwnProperty.call(pendingWorkerAssign, instanceId);
+  const prevPending = pendingWorkerAssign[instanceId];
+  const hadChosen = Object.prototype.hasOwnProperty.call(selectedWorkerTaskType, instanceId);
+  const prevChosen = selectedWorkerTaskType[instanceId];
   pendingWorkerAssign[instanceId] = taskId;
+  await renderWorkers();
+  try {
+    const resp = await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId }),
+    });
+    if (!resp.ok) {
+      throw new Error(`assign-task failed: ${resp.status} ${resp.statusText}`);
+    }
+  } catch (e) {
+    if (hadPending) pendingWorkerAssign[instanceId] = prevPending;
+    else delete pendingWorkerAssign[instanceId];
+    if (hadChosen) selectedWorkerTaskType[instanceId] = prevChosen;
+    else delete selectedWorkerTaskType[instanceId];
+    await renderWorkers();
+    alert(`Assign failed: ${e.message}`);
+    return;
+  }
+  // Back to the type picker for this card's next assignment, rather than staying
+  // drilled into whatever type was just used. Cleared only on success, so a failed
+  // assign leaves the drill-down exactly as the operator had it.
+  delete selectedWorkerTaskType[instanceId];
   await renderWorkers();
 }
 
