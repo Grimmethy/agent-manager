@@ -31,6 +31,7 @@ const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'ne
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
 const GIT_TIMEOUT_MS = gitTimeoutMs();   // AGENT_MANAGER_GIT_TIMEOUT_MS overrides the 60 s default
 
+const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
 function runGit(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
 }
@@ -400,7 +401,14 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
-    return { ok: false, reason: `could not fetch origin/${mainBranch} before starting adhoc worktree: ${e.message}` };
+    // A crash can leave 0-byte refs / loose objects that make every fetch fail ("bad object", "object file ... is empty"). Move them aside once and fetch again
+    // (src/lib/git-empty-files.js); the reason names what was moved, so an inconclusive review says which files broke it.
+    const heal = healAfterGitError(resolvedRepoRoot, e);
+    let err = e;
+    if (heal.moved.length) {
+      try { runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot); err = null; } catch (e2) { err = e2; }
+    }
+    if (err) return { ok: false, reason: `could not fetch origin/${mainBranch} before starting adhoc worktree: ${err.message}${heal.moved.length ? ` (after it ${describeHeal(heal)})` : ''}` };
   }
 
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup worktree remove failed', worktreeDir, e.message); }
