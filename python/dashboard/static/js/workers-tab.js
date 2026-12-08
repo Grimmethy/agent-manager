@@ -258,6 +258,23 @@ async function runPriceRefreshNow() {
   }
 }
 
+// A lane's assign-task list arrived (worker-assignable-loader.js). If its picker is still open, refresh the options in place
+// (a redraw would close a native picker); otherwise redraw the tab so the picker shows the list.
+function onWorkerAssignableLoaded(id) {
+  const main = document.getElementById('main');
+  const sel = main && Array.from(main.querySelectorAll('.worker-type-select[data-instance-id]')).find((s) => s.dataset.instanceId === id);
+  if (sel && document.activeElement === sel) {
+    const st = workerAssignableState(id);
+    const chosen = selectedWorkerTaskType[id] || '';
+    const tmp = document.createElement('div');
+    tmp.innerHTML = buildTaskPickerHtml({ instanceId: id }, st.items, chosen, st.failed, st.loading);
+    const fresh = tmp.querySelector('.worker-type-select');
+    if (fresh) { sel.innerHTML = fresh.innerHTML; sel.value = chosen; }
+    return;
+  }
+  renderWorkers();
+}
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
@@ -332,21 +349,17 @@ async function renderWorkers(isPoll) {
   // surfaces tasks already claimed by other lanes (queue/drafting/<lane>/), not just
   // queue/pending/ -- a plain worker-model-style shared list can't express either of
   // those. Fetched only for worker-* instances (canAssignTask), in parallel.
+  // Since task ...-1796124166626 the lists are NOT fetched here: a lane's list is fetched when its picker is opened
+  // (worker-assignable-loader.js); a render only reads what was last loaded.
   const assignableByInstance = {};
-  let assignableFetchFailed = false;
-  // Per-instance record of which assignable-tasks fetches failed this cycle, so the picker can say "couldn't load" instead of the same text as an empty queue.
   const assignableFetchFailedIds = new Set();
-  await Promise.all(instances.filter(canAssignTask).map(async (inst) => {
-    try {
-      const r = await fetchJson(`/api/instances/${encodeURIComponent(inst.instanceId)}/assignable-tasks`);
-      assignableByInstance[inst.instanceId] = r.items || [];
-    } catch (e) {
-      console.warn(`[core-ui] Failed to fetch assignable-tasks for instance ${inst.instanceId}`, e);
-      assignableFetchFailed = true;
-      assignableFetchFailedIds.add(inst.instanceId);
-      assignableByInstance[inst.instanceId] = [];
-    }
-  }));
+  const assignableLoadingIds = new Set();
+  instances.filter(canAssignTask).forEach((inst) => {
+    const st = workerAssignableState(inst.instanceId);
+    assignableByInstance[inst.instanceId] = st.items;
+    if (st.failed) assignableFetchFailedIds.add(inst.instanceId);
+    if (st.loading) assignableLoadingIds.add(inst.instanceId);
+  });
   const overrides = workerModels.overrides || {};
   // Per-instance cumulative estimated API cost (2026-08-23, "Where else would it make
   // sense to track it?" -> Workers tab): AGENT_MANAGER_INSTANCE_ID is stamped onto every
@@ -380,7 +393,7 @@ async function renderWorkers(isPoll) {
     }
   });
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
-  const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
+  const renderSignature = typeof workersRenderSignature === 'function' ? workersRenderSignature(
     { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, refreshCard, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
     { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
   // The dial panel updates its own values in place (only when they changed), so it never forces a full redraw (entry workers-tab-stutter).
@@ -404,7 +417,7 @@ async function renderWorkers(isPoll) {
         <span class="id">${inst.instanceId}</span>
         ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
-        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId)) : ''}
+        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId), assignableLoadingIds.has(inst.instanceId)) : ''}
         <div class="badge-col">
           <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
           ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
@@ -454,6 +467,7 @@ async function renderWorkers(isPoll) {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => { e.stopPropagation(); setWorkerModel(sel.dataset.instanceId, sel.value); };
   });
+  if (typeof wireWorkerAssignableOpen === 'function') wireWorkerAssignableOpen(main, fetchJson, onWorkerAssignableLoaded);
   main.querySelectorAll('.worker-type-select').forEach((sel) => {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => {
