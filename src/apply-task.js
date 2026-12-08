@@ -621,7 +621,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 
     return { succeeded: true, branch: branchName, pushed: true };
   } catch (e) {
-    const reason = e.stderr ? e.stderr.toString() : e.message;
+    const { cleanApplyStderr } = require('./apply-stderr-filter.js');
+    const reason = e.stderr ? cleanApplyStderr(e.stderr.toString(), e.status) : e.message;
     return { succeeded: false, reason };
   } finally {
     inFlight.delete(key);

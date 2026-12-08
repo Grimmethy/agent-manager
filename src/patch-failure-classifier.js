@@ -24,6 +24,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { addedPaths } = require('./patch-added-paths.js');
 
 // Extract the file path and hunk headers from a unified diff
 function parsePatchFiles(rawDiff) {
@@ -87,8 +88,12 @@ function classifyPatchFailure({ rawDiff, blockedReason, repoRoot }) {
     };
   }
 
+  // Paths the patch itself creates are supposed to be absent; they are not missing.
+  const created = addedPaths(rawDiff);
+
   // Check for missing file first (easiest to detect)
   for (const file of files) {
+    if (created.has(file.path)) continue;
     const filePath = path.join(repoRoot, file.path);
     if (!fs.existsSync(filePath)) {
       return {
@@ -101,9 +106,13 @@ function classifyPatchFailure({ rawDiff, blockedReason, repoRoot }) {
   // For each file in the patch, check if context lines exist in the current file
   const fileStates = [];
   for (const file of files) {
+    const fileState = { path: file.path, state: 'ok' };
+    if (created.has(file.path)) {
+      fileStates.push(fileState);
+      continue;
+    }
     const filePath = path.join(repoRoot, file.path);
     const currentContent = fs.readFileSync(filePath, 'utf8');
-    const fileState = { path: file.path, state: 'ok' };
 
     for (const hunk of file.hunks) {
       // Check if at least one context line exists in the current file
