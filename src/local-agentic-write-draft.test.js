@@ -1046,3 +1046,47 @@ test('write tier: budget-exhausted tagged twice ends the pass, no second resume'
     adc.runAgenticDraftInWorktree = realRun;
   }
 });
+
+// HUB0959-02: the gate reads what the task asks for (externalStateScope), and a git-remote hit also needs an imperative action form.
+test('HUB0959-02: a git push described only in SAW prose does not block when WANTED asks for a local change', () => {
+  const { detectExternalDependency, classifyExternalDependency } = freshModule();
+  const rawText = 'SAW (2026-12-08): the push to origin failed after a good commit; git push origin main returned 403.\nWANTED: retry the failed step in src/apply.js and log the attempt count.\nACCEPTANCE: node --test src/apply.test.js passes.';
+  const task = { title: 'Retry the push step', promptContext: { rawText } };
+  assert.equal(detectExternalDependency(task, { mode: 'block' }), null);
+  assert.equal(classifyExternalDependency(task), null);
+});
+
+test('HUB0959-02: a git push asked for in WANTED still blocks', () => {
+  const { detectExternalDependency } = freshModule();
+  const rawText = 'SAW: the branch is ready.\nWANTED: git push origin main once the edit is committed.';
+  assert.equal(detectExternalDependency({ title: 'Publish the branch', promptContext: { rawText } }, { mode: 'advisory' }), 'a git remote operation');
+});
+
+test('HUB0959-02: a bare mention of a git remote (no action form) does not block', () => {
+  const { detectExternalDependency } = freshModule();
+  for (const rawText of ['read which URL git remote reports for origin and show it on the card', 'the git remote named origin points at the HDD mirror']) {
+    assert.equal(detectExternalDependency({ promptContext: { rawText } }, { mode: 'block' }), null, rawText);
+  }
+});
+
+test('HUB0959-02: the git-remote marker carries isGitRemoteAction as its confirm check; the other markers have none', () => {
+  const { EXTERNAL_DEP_MARKERS } = freshModule();
+  const { isGitRemoteAction } = require('./external-state-scope.js');
+  const git = EXTERNAL_DEP_MARKERS.find((m) => m.label === 'a git remote operation');
+  assert.equal(git.confirm, isGitRemoteAction);
+  assert.deepEqual(EXTERNAL_DEP_MARKERS.filter((m) => m.confirm).map((m) => m.label), ['a git remote operation']);
+});
+
+test('HUB0959-02: the other markers also read only the scoped ask', () => {
+  const { detectExternalDependency } = freshModule();
+  const describedOnly = 'SAW: last week someone tried to deploy to production by hand.\nWANTED: add a unit test for parseConfig in src/config.js.';
+  assert.equal(detectExternalDependency({ promptContext: { rawText: describedOnly } }, { mode: 'block' }), null);
+  const asked = 'SAW: the plugin has no home.\nWANTED: create a new repo for the plugin.';
+  assert.equal(detectExternalDependency({ promptContext: { rawText: asked } }, { mode: 'advisory' }), 'creating a new repo');
+});
+
+test('HUB0959-02: a structured acceptance field is part of the scope', () => {
+  const { detectExternalDependency } = freshModule();
+  const task = { title: 'Ship it', promptContext: { rawText: 'SAW: nothing external here.\nWANTED: tidy src/a.js.', acceptance: ['git push origin main after the tests pass'] } };
+  assert.equal(detectExternalDependency(task, { mode: 'advisory' }), 'a git remote operation');
+});
