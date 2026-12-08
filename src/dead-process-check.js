@@ -81,6 +81,11 @@ function restartTargetFor(instanceId) {
   return null; // no rule -- e.g. 'watchdog' (never restarts itself) or an unrecognized instanceId.
 }
 
+// The planned-restart marker for one lane: instances/<lane>.restart (written by scripts/restart-lane.sh, removed here when the restart is emitted).
+function restartMarkerPath(instancesDir, instanceId) {
+  return path.join(instancesDir, `${instanceId}.restart`);
+}
+
 function isProcessAlive(pid) {
   if (!pid) return false;
   try {
@@ -158,6 +163,33 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now() }
       if (hb.instanceId === 'queue-watchdog') continue; // never watch ourselves.
 
       const ageSeconds = (now - new Date(hb.lastHeartbeat).getTime()) / 1000;
+      // Planned restart (HUB1316, 2026-12-08): scripts/restart-lane.sh writes instances/<lane>.restart and then SIGTERMs the lane; the lane's trap writes
+      // status 'restarting'. Such a worker is restarted as soon as its daemon is gone, without waiting STALE_HEARTBEAT_SECONDS (before this every planned
+      // lane restart left the lane down 5 to 13 minutes). Still alive = still finishing its exit: wait. The cooldown below still applies.
+      const markerPath = restartMarkerPath(instancesDir, hb.instanceId);
+      const planned = hb.instanceId.startsWith('worker-') && (hb.status === 'restarting' || fs.existsSync(markerPath));
+      if (planned) {
+        const plannedOwnerPid = hb.daemonPid != null ? hb.daemonPid : hb.pid;
+        if (isProcessAlive(plannedOwnerPid)) continue;
+        const lastPlanned = cooldowns[hb.instanceId];
+        if (lastPlanned && (now - lastPlanned) / 1000 < RESTART_COOLDOWN_SECONDS) continue;
+        const plannedTarget = restartTargetFor(hb.instanceId);
+        if (!plannedTarget) continue; // not a lane any more: the normal stale path flags it later.
+        actions.push({
+          instanceId: hb.instanceId,
+          pid: hb.pid,
+          action: 'restart',
+          reason: `planned restart (restart marker or 'restarting' heartbeat), process gone, heartbeat ${Math.round(ageSeconds)}s old`,
+          script: plannedTarget.script,
+          args: plannedTarget.args,
+          pidfileName: plannedTarget.pidfileName,
+          ...(plannedTarget.env ? { env: plannedTarget.env } : {}),
+        });
+        try { fs.unlinkSync(markerPath); } catch (e) { /* already gone */ }
+        cooldowns[hb.instanceId] = now;
+        cooldownsChanged = true;
+        continue;
+      }
       if (ageSeconds < STALE_HEARTBEAT_SECONDS) continue; // recently updated, fine.
 
       // Liveness must be judged against daemonPid, not plain pid (2026-09-15,
@@ -423,7 +455,7 @@ async function main() {
 }
 
 module.exports = {
-  deadProcessCheck, restartTargetFor, isProcessAlive, findOrphanedModelCallProcesses, isDryRunProcess, killSurvivingDraftChild,
+  deadProcessCheck, restartTargetFor, restartMarkerPath, isProcessAlive, findOrphanedModelCallProcesses, isDryRunProcess, killSurvivingDraftChild,
   // Exported for pipeline-health-audit.js's checkDaemonCounts, which needs the exact same
   // "walk the ancestor chain through bash's own subshell forks" logic -- see this
   // function's own header for the full incident history. Generic in its target set (any

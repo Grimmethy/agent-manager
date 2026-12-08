@@ -203,6 +203,35 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+@instances_bp.route("/api/instances/<instance_id>/restart", methods=["POST"])
+def api_instance_restart(instance_id):
+    """Planned restart of one worker lane (Workers tab Restart button; HUB1316, 2026-12-08): runs scripts/restart-lane.sh, which checks the lane's
+    daemon pid really is local-worker.sh <lane>, writes the restart marker instances/<lane>.restart and sends that one pid SIGTERM. The watchdog starts
+    the lane again at its next tick (no 300 s stale wait); the new pid shows on the card once its first heartbeat lands. Only defined worker lanes
+    (src/lanes.js) can be restarted. 200 {"ok": true, "pid": <old pid>, ...}; 404 unknown lane; 409 {"ok": false, "error"} when the script refused."""
+    from app import instances_dir, worker_lane_ids
+    lanes = worker_lane_ids()
+    if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
+        abort(404, description=f"'{instance_id}' is not a defined worker lane")
+    inst_dir = instances_dir()
+    if inst_dir is None:
+        abort(404, description="no active pipeline")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_INSTANCES_DIR": str(inst_dir)}
+    try:
+        res = subprocess.run(["bash", os.path.join(repo_root, "scripts", "restart-lane.sh"), instance_id],
+                             capture_output=True, text=True, cwd=repo_root, env=env, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return jsonify({"ok": False, "lane": instance_id, "error": f"could not run restart-lane.sh: {e}"}), 500
+    try:
+        body = json.loads((res.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        body = {"ok": False, "lane": instance_id, "error": (res.stderr or res.stdout or "restart-lane.sh printed nothing").strip()[:300]}
+    if body.get("ok"):
+        body["note"] = "the watchdog starts the lane again at its next tick"
+    return jsonify(body), (200 if body.get("ok") else 409)
+
+
 def _run_pinned_lane_cli(args):
     """Run src/pinned-lane-cli.js (the one place that switches a cloud lane on for a pin and off again) and return (http status, parsed json).
     The CLI prints exactly one JSON line; exit 1 with {"error": ...} means it refused (nothing was changed). Pin and unpin are rare operator

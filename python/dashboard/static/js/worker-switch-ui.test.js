@@ -215,3 +215,42 @@ test('click on Turn on with other and an invalid number posts nothing and shows 
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(JSON.parse(calls.fetch[0].init.body), { enabled: true, hours: 36 });
 });
+
+// HUB1316 (2026-12-08): the Restart button on each local lane card.
+test('buildWorkerRestartHtml: a Restart button on a switchable worker lane, none on other cards', () => {
+  const { ctx } = load();
+  const html = vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "idle", pid: 5 }, {})', ctx);
+  assert.match(html, /class="secondary worker-restart-btn" data-instance-id="worker-tuner"/);
+  assert.match(html, /↻ Restart/);
+  assert.doesNotMatch(html, /disabled/);
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "reviewer", switchable: true }, {})', ctx), '');
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-node", switchable: false }, {})', ctx), '');
+  const busy = vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-3090", switchable: true, status: "working" }, {})', ctx);
+  assert.match(busy, /the draft in flight stops now and the task resumes after the restart/);
+});
+
+test('buildWorkerRestartHtml: restarting while the pid is the old one, restarted with the new pid after', () => {
+  const { ctx } = load();
+  const pending = '{ "worker-tuner": { oldPid: 5 } }';
+  const waiting = vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "restarting", pid: 5, daemonPid: 5 }, ${pending})`, ctx);
+  assert.match(waiting, /restarting \(was pid 5\)/);
+  assert.match(waiting, / disabled>/);
+  // right after the click the old heartbeat (old pid, still idle) has not changed yet: still restarting, not restarted
+  const notYet = vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "idle", pid: 5, daemonPid: 5 }, ${pending})`, ctx);
+  assert.match(notYet, /restarting \(was pid 5\)/);
+  const done = vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "idle", pid: 77, daemonPid: 77 }, ${pending})`, ctx);
+  assert.match(done, /restarted: pid 77/);
+  assert.doesNotMatch(done, / disabled>/);
+});
+
+test('restartWorkerLane: POSTs the restart route, remembers the old pid and redraws; a refusal is shown as a toast', async () => {
+  const ok = load({ fetch: async (url, init) => ({ ok: true, status: 200, json: async () => ({ ok: true, pid: 42 }) }) });
+  ok.ctx.fetchLog = [];
+  const res = await vm.runInContext('restartWorkerLane("worker-tuner")', ok.ctx);
+  assert.equal(res, true);
+  assert.equal(vm.runInContext('workerRestartPending["worker-tuner"].oldPid', ok.ctx), 42);
+  assert.equal(ok.calls.renders, 1);
+  const refused = load({ fetch: async () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: 'pid 1 is not local-worker.sh worker-tuner' }) }) });
+  assert.equal(await vm.runInContext('restartWorkerLane("worker-tuner")', refused.ctx), false);
+  assert.match(refused.calls.toasts[0], /is not local-worker.sh worker-tuner/);
+});
