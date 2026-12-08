@@ -89,6 +89,66 @@ test('diffTouchesOnlyTestFiles: test-only, mixed, empty and header-less diffs', 
   assert.equal(stage.diffTouchesOnlyTestFiles('--- a/x.spec.js\n+++ b/x.spec.js\n'), true);
 });
 
+function gitIn(cwd, args) {
+  return require('node:child_process').execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+}
+
+// A real repo with an origin: main has src/a.js; with withHubBranch, a 'hub' branch on origin also adds src/hub-only.js (main lacks it).
+function stackedFixture({ withHubBranch }) {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'precheck-stacked-'));
+  const bare = path.join(root, 'origin.git');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  gitIn(root, ['init', '-q', '--bare', '-b', 'main', bare]);
+  gitIn(repo, ['init', '-q', '-b', 'main']);
+  fs.mkdirSync(path.join(repo, 'src'));
+  fs.writeFileSync(path.join(repo, 'src', 'a.js'), 'a\n');
+  gitIn(repo, ['add', '.']);
+  gitIn(repo, ['commit', '-q', '-m', 'main']);
+  gitIn(repo, ['remote', 'add', 'origin', bare]);
+  gitIn(repo, ['push', '-q', 'origin', 'main']);
+  if (withHubBranch) {
+    gitIn(repo, ['checkout', '-q', '-b', 'hub']);
+    fs.writeFileSync(path.join(repo, 'src', 'hub-only.js'), 'x\n');
+    gitIn(repo, ['add', '.']);
+    gitIn(repo, ['commit', '-q', '-m', 'hub piece']);
+    gitIn(repo, ['push', '-q', 'origin', 'hub']);
+    gitIn(repo, ['checkout', '-q', 'main']);
+  }
+  return { repo, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+const HUB_ONLY_DIFF = 'diff --git a/src/hub-only.js b/src/hub-only.js\n--- a/src/hub-only.js\n+++ b/src/hub-only.js\n@@ -1 +1 @@\n-x\n+y\n';
+
+function runStageOn(repo, task) {
+  return stage.runExecutedVerificationStage({ task, repoRoot: repo, pipelineDir: repo,
+    verifyDiffFn: () => ({ status: 'passed', reasons: [], tests: { ran: [], passed: true, failures: [] }, commands: [] }),
+    recordModelOutcome: () => {}, factCheckVerdict: 'pass' });
+}
+
+test('a stacked piece editing a file only its hub branch has is not blocked diff-not-applied', () => {
+  const fx = stackedFixture({ withHubBranch: true });
+  try {
+    const task = Fx.task({ rawDiff: HUB_ONLY_DIFF, stacked: { branch: 'hub' } });
+    runStageOn(fx.repo, task);
+    assert.notEqual(task.verdictCause, 'diff-not-applied');
+  } finally { fx.cleanup(); }
+});
+
+test('a non-stacked piece editing a file missing from the checkout is blocked diff-not-applied', () => {
+  const fx = stackedFixture({ withHubBranch: true });
+  try {
+    const task = Fx.task({ rawDiff: HUB_ONLY_DIFF });
+    const result = runStageOn(fx.repo, task);
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(task.verdictCause, 'diff-not-applied');
+    assert.equal(task.status, 'needs-clarification');
+  } finally { fx.cleanup(); }
+});
+
 test('review-task.js still exports the helpers that moved', () => {
   for (const name of ['extractTaskDiff', 'summariseExecutedVerification', 'executedVerificationBlockReason', 'isHubChildTask', 'summariseGateReplay', 'EXECUTED_VERIFY_BUDGET_MS']) {
     assert.strictEqual(reviewTask[name], stage[name], name);
