@@ -2284,9 +2284,38 @@ async function runDraftPasses(task, attempt, {
     // collapses to a single cheap rejection instead of burning 3 retry cycles.
     // Keyed on the in-memory checklist, not a disk re-grep; a source with no
     // harnessFiles (harness-search skipped) passes through untouched.
+    //
+    // 2026-12-09 (this task): not_in_harness_files failures are now recoverable.
+    // When the implementer cites a file the harness never listed (because it was
+    // never shown), the implementer may need to CREATE that file rather than
+    // reference an existing one. Instead of blocking permanently (which parked
+    // tasks in needs-clarification when the model couldn't self-resolve), return
+    // a retry result that routes back to the implementer with verification
+    // instructions. The gate's extractCreateModeTargets already exempts files the
+    // implementer created in this run, so a same-run create will pass on retry.
     if (typeof task.implementResponse === 'string' && task.implementResponse.length > 0) {
       const gate = checkCitationsAgainstHarnessFiles(task.implementResponse, (task.promptContext && task.promptContext.harnessFiles) || []);
       if (!gate.valid) {
+        const harnessFailures = gate.failures.filter((f) => f.reason === 'not_in_harness_files');
+        if (harnessFailures.length > 0 && gate.failures.length === harnessFailures.length) {
+          // All failures are not_in_harness_files: recoverable, route back to implementer.
+          const paths = harnessFailures.map((f) => f.path).join(', ');
+          const message = (
+            'harness-citation gate: cited file(s) not in harness files (not_in_harness_files): ' + paths +
+            '. Verify the path with a tool call (read_file or list_directory) before citing it. ' +
+            'If the task requires a new file, create it in create mode (write_file with content) during this run; ' +
+            'the gate exempts files created in create mode in the same run and will pass on retry.'
+          );
+          appendHistoryEvent(task, 'blocked', 'harness-citation gate: ' + message);
+          return {
+            succeeded: false,
+            blocked: true,
+            blockedReason: message,
+            blockedStage: 'pre-critique',
+            retryWithImplementer: true,
+          };
+        }
+        // Mixed failures (not_in_harness_files + line_out_of_range or other): still block.
         const desc = gate.failures.map((f) => f.path + (f.line != null ? ':' + f.line : '') + ' (' + f.reason + ')').join('; ');
         appendHistoryEvent(task, 'blocked', 'harness-citation gate: ' + desc);
         return {
