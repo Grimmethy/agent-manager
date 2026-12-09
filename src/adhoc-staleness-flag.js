@@ -347,7 +347,7 @@ function lastAdvisoryDetail(task) {
 
 // Mutates `candidates` entries / returns the filtered list. Counts suppressed pairs in
 // summary.sameHubSuppressed and appends one advisory event per affected task (aggregated).
-function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
+function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary, pipelineDir }) {
   const threshold = dupSimilarityThreshold();
   const out = candidates.slice();
   const candById = new Map(out.map((c) => [c.task.id, c]));
@@ -371,7 +371,7 @@ function applySameHubGuard({ scanned, corpus, candidates, dryRun, summary }) {
       const rem = (sa.size >= 4 && sb.size >= 4) ? jaccardSimilarity(sa, sb) : 0;
       const capped = rem >= threshold;
       const parts = notes.get(task.id) || [];
-      parts.push(`duplicate-of suppressed: same hub ${key} as ${other.id} (raw overlap ${Math.round(raw * 100)}%, ${capped ? 'capped at medium' : 'cleared after removing repeated paragraphs'})`);
+      parts.push(`duplicate-of suppressed for ${task.id}: same hub ${key} as ${other.id} (raw overlap ${Math.round(raw * 100)}%, ${capped ? 'capped at medium' : 'cleared after removing repeated paragraphs'})`);
       notes.set(task.id, parts);
 
       let cand = candById.get(task.id);
@@ -438,7 +438,7 @@ async function sweep({ pipelineDir, repoRoot, majorityVote, dryRun = false, now 
   const rawCandidates = findStalenessCandidates(
     scanned.map((s) => s.task), {}, now, { repoRoot, corpusTasks: corpus, knownRepoRoots },
   );
-  const candidates = applySameHubGuard({ scanned, corpus, candidates: rawCandidates, dryRun, summary });
+  const candidates = applySameHubGuard({ scanned, corpus, candidates: rawCandidates, dryRun, summary, pipelineDir });
   // Attach the full matched record so classifyStaleTask can gate duplicate-of retire on shared file targets.
   for (const c of candidates) {
     if (c.duplicateOf && !c.duplicateOf.record) {
