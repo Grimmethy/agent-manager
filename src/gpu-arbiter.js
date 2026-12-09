@@ -419,9 +419,69 @@ function status(instancesDir, model) {
   };
 }
 
+// Per-lane model unload (rx580 site-yield FF-2, owner decision R2 2026-12-09: "the model is unloaded through the GPU arbiter /
+// proper unload path, never a direct session call"). When the lane on a host that serves a live website must get out of the way
+// (the RX580 lane on grimm), its model has to leave that host's memory at once so the site's database gets it back.
+// unloadLane(idOrGpu) finds the lane in the lanes registry (lanes.js getLanes: id like 'worker-rx580', or the gpu slug 'rx580'),
+// and unloads EXACTLY that lane's model on that lane's own endpoint (env.OLLAMA_URL) with Ollama's standard per-model unload: a
+// POST to /api/generate with {model, keep_alive: 0}. It does not take a GPU ticket (the lane being unloaded may be the holder; an
+// unload must not wait behind it), it never touches other models on the host (the owner-gated whole-host unload in the GPU broker is
+// the wrong tool here and is left alone), and the arbiter is the only module that sends it. This is the one owner-approved exception to
+// keep-alive.js's 2026-11-06 rule that the local model is never unloaded: it applies only when a caller asks to unload a named lane.
+// Returns true when the endpoint answered 2xx, false otherwise (unknown lane, cloud lane, no endpoint or model, HTTP error, network
+// error); it never throws. One log line per call. Inside a node --test run the real HTTP call is refused unless the caller injects
+// `post`, so no test and no mutation run can reach a real model.
+const http = require('http');
+
+const UNLOAD_TIMEOUT_MS = 15_000;
+
+function realPost(urlString, body, timeoutMs) {
+  if (process.env.NODE_TEST_CONTEXT) {
+    return Promise.reject(new Error('gpu-arbiter: real Ollama call refused inside a test run (inject opts.post)'));
+  }
+  const url = new URL(urlString);
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: url.hostname, port: url.port || 80, path: url.pathname, method: 'POST', agent: false, timeout: timeoutMs,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    }, (res) => { res.resume(); res.on('end', () => resolve({ status: res.statusCode })); });
+    req.on('timeout', () => req.destroy(new Error(`timeout after ${timeoutMs} ms`)));
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+function findLane(idOrGpu, lanes) {
+  return (lanes || []).find((l) => l && (l.id === idOrGpu || l.gpu === idOrGpu)) || null;
+}
+
+async function unloadLane(idOrGpu, { lanes, post = realPost, log = (m) => console.log(m), timeoutMs = UNLOAD_TIMEOUT_MS } = {}) {
+  const all = lanes || require('./lanes.js').getLanes();
+  const lane = findLane(idOrGpu, all);
+  if (!lane) { log(`[gpu-arbiter] unload ${idOrGpu}: no such lane or GPU`); return false; }
+  const base = lane.env && lane.env.OLLAMA_URL;
+  const model = lane.model || (lane.env && lane.env.LOCAL_MODEL);
+  if (lane.provider === 'cloud' || !base || !model) {
+    log(`[gpu-arbiter] unload ${lane.id}: no local model endpoint to unload`);
+    return false;
+  }
+  const url = base.replace(/\/+$/, '') + '/api/generate';
+  try {
+    const res = await post(url, { model, keep_alive: 0 }, timeoutMs);
+    const ok = !!res && res.status >= 200 && res.status < 300;
+    log(`[gpu-arbiter] unload ${lane.id}: ${model} at ${base} -> ${ok ? 'unloaded' : `HTTP ${res && res.status}`}`);
+    return ok;
+  } catch (e) {
+    log(`[gpu-arbiter] unload ${lane.id}: ${model} at ${base} -> failed: ${e.message}`);
+    return false;
+  }
+}
+
 module.exports = {
   acquire, withGpu, holdPlace, cancelBelow, status,
   waitForSlot,
   liveTickets, ticketsDir, pidAlive,
   CLASS_RANK, classRank,
+  unloadLane, findLane,
 };
