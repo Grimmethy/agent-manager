@@ -61,6 +61,29 @@ function changedFilesOfDiff(rawDiff) {
   return [...new Set(files)];
 }
 
+// Files the diff DELETES (a 'deleted file mode' header, or a '+++ /dev/null' side), in diff order.
+function deletedFilesOfDiff(rawDiff) {
+  const out = [];
+  let cur = null;
+  for (const line of String(rawDiff || '').split('\n')) {
+    const head = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    if (head) { cur = head[1]; continue; }
+    if (cur && (/^deleted file mode /.test(line) || line === '+++ /dev/null')) { out.push(cur); cur = null; }
+  }
+  return [...new Set(out)];
+}
+
+// Files the diff deletes that the TASK TEXT (its title and raw text) does not name, by full path or basename.
+// Incident (pipeline-ops, 2026-12-09): a hand carry's patch was cut against a newer main than its worktree base, so besides its own new files
+// it deleted four merged files (src/dedupe-gate.js and three more) nothing in the task named; the review approved and the checker marked it merge.
+// The plan or the draft's own summary does not count here: a draft cannot justify a deletion the task never asked for.
+function unnamedDeletedFiles(task) {
+  if (!task || !task.rawDiff) return [];
+  const pc = task.promptContext || {};
+  const blob = [task.title, pc.rawText].filter(Boolean).join('\n');
+  return deletedFilesOfDiff(task.rawDiff).filter((f) => !blob.includes(f) && !blob.includes(path.basename(f)));
+}
+
 // Files the diff changes that NOTHING in the task, plan or draft summary mentions (by full path or basename).
 function unnamedChangedFiles(task) {
   if (!task || !task.rawDiff) return [];
@@ -72,4 +95,4 @@ function unnamedChangedFiles(task) {
   return changedFilesOfDiff(task.rawDiff).filter((f) => !blob.includes(f) && !blob.includes(path.basename(f)));
 }
 
-module.exports = { SIDE_EFFECT_PATH_RE, taskWantsDependencyChange, stageDraftChanges, changedFilesOfDiff, unnamedChangedFiles };
+module.exports = { SIDE_EFFECT_PATH_RE, taskWantsDependencyChange, stageDraftChanges, changedFilesOfDiff, unnamedChangedFiles, deletedFilesOfDiff, unnamedDeletedFiles };
