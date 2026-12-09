@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import app  # noqa: E402
 from dependency_move import refiled_ids, move_dependents  # noqa: E402
+from dependency_move import cross_project_refiles, held_on  # noqa: E402
 
 HUB = "adhoc-ff-12-lanes-claim-only-1796721512682"
 REFILE = "adhoc-re-filed-hub1311-ff-12-lanes-1796743142910"
@@ -134,6 +135,41 @@ class TestMoveDependentsDirect(unittest.TestCase):
         out = move_dependents(q, [a], f"replaced by {b}")
         self.assertEqual(json.loads((q / "pending" / f"{b}.json").read_text())["dependsOn"], [])
         self.assertEqual(sorted(out["moved"]), [b])
+
+
+class TestCrossProjectHolds(RouteBase):
+    def test_cross_project_refiles_parses_the_repo_and_the_id(self):
+        x = "adhoc-x-1000000000021"
+        self.assertEqual(cross_project_refiles(f"replaced by {x} in agent-manager"), [("agent-manager", x)])
+
+    def test_archive_holds_a_dependent_when_the_replacement_is_in_another_queue(self):
+        a, remote = "adhoc-a-1000000000022", "adhoc-r-1000000000023"
+        self.put("needs-clarification", a)
+        dep = self.put("pending", "adhoc-d-1000000000024", dependsOn=[a])
+        r = self.client.post(f"/api/task/needs-clarification/{a}/archive", json={"reason": f"replaced by {remote} in agent-manager"})
+        self.assertEqual(r.status_code, 200)
+        data = self.read(dep)
+        self.assertEqual(data["dependsOn"], [f"agent-manager/{remote}"])
+        self.assertEqual(held_on(data), [f"agent-manager/{remote}"])
+        self.assertTrue(data["history"][-1]["detail"].startswith("dependency held for agent-manager/"))
+
+    def test_a_mixed_reason_moves_the_local_id_and_holds_the_remote_one(self):
+        a, local, remote = "adhoc-a-1000000000025", "adhoc-l-1000000000026", "adhoc-r-1000000000027"
+        self.put("adhoc", local)
+        dep = self.put("pending", "adhoc-d-1000000000028", dependsOn=[a])
+        out = move_dependents(self.q, [a], f"replaced by {local}; replaced by {remote} in agent-manager")
+        self.assertEqual(self.read(dep)["dependsOn"], [local, f"agent-manager/{remote}"])
+        self.assertEqual(out["to"], [local])
+        self.assertEqual(out["held"], {"adhoc-d-1000000000028": [f"agent-manager/{remote}"]})
+
+    def test_a_dependent_in_review_is_not_edited(self):
+        a, remote = "adhoc-a-1000000000029", "adhoc-r-1000000000030"
+        dep = self.put("review", "adhoc-d-1000000000031", dependsOn=[a])
+        out = move_dependents(self.q, [a], f"replaced by {remote} in agent-manager")
+        data = self.read(dep)
+        self.assertEqual(data["dependsOn"], [a])
+        self.assertEqual(len(data["history"]), 1)
+        self.assertNotIn("adhoc-d-1000000000031", out["held"])
 
 
 if __name__ == "__main__":
