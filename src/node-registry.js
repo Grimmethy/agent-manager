@@ -168,6 +168,8 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     load: numberOrNull(payload.load),
     freeRamGb: numberOrNull(payload.freeRamGb),
     paused: payload.paused === true,
+    // pausedSince (rx580 FF-3): when this pause episode began, so a lane held by it can say since when (src/host-pause.js). Kept while paused, removed on resume.
+    pausedSince: payload.paused === true ? (record.paused === true && record.pausedSince ? record.pausedSince : new Date(now).toISOString()) : undefined,
     codeSha: codeShaOrNull(payload.codeSha),
     loadedSha: loadedShaOrNull(payload.loadedSha),
   };
@@ -176,6 +178,7 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     if (updated.codeSha === wokSha) delete updated.behindSince;
     else if (!updated.behindSince) updated.behindSince = updated.lastSeen;
   }
+  if (updated.pausedSince === undefined) delete updated.pausedSince;
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
   return { ...updated, previousBehindSince: record.behindSince || null };
