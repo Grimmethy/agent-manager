@@ -89,7 +89,7 @@ const READMIT_CLEAN_SLATE_FIELDS = [
   // share one counter).
   'needsClarification', 'localRejectCount', 'ncTriageAttempts', 'ncTriageBucketAttempts', 'ncTriageDecision', 'ncTriageReviewedAt',
   'retryableDraftBlock', 'turnBudgetExhausted', 'turnBudgetExhaustedBefore',
-  'infraErrorRetry', 'infraErrorNote', 'adhocResolution', 'subTaskProposals',
+  'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage', 'claimedAt',
   'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff',
   'adhocDiffSubstanceFeedback', 'adhocNoChangesClaimFeedback', 'premiseReadmitCount',
@@ -468,12 +468,13 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
 // that single decision. (The first extraction re-wrapped each branch's deletion in its own independent `if`, so a task matching several conditions had
 // several cleanups run, e.g. a continuation that also carried a rescoped scope overwrote promptContext.rawText, and a pointed feedback field was
 // deleted without ever being shown.) Both functions are pure: no mutation, no I/O.
-//   continuation > rescoped-from-decompose > turn-budget-exhausted > adhoc-diff-substance > adhoc-no-changes-claim > infra-error-note >
+//   continuation > rescoped-from-decompose > turn-budget-exhausted > premature-stop > adhoc-diff-substance > adhoc-no-changes-claim > infra-error-note >
 //   malformed-decompose JSON > pre-critique block > pre-implement block > draft-call failure > plan-degenerate > default
 function selectFeedbackBranch({ task, isContinuation, retryableDraftBlock, preCritiqueBlock, preImplementBlock, draftFailureBlock, planDegenerateBlock }) {
   if (isContinuation) return 'continuation';
   if (retryableDraftBlock && task.rescopedFromDecompose === true && typeof task.rescopedRawText === 'string' && task.rescopedRawText.trim()) return 'rescoped';
   if (retryableDraftBlock && task.turnBudgetExhausted === true) return 'turn-budget';
+  if (retryableDraftBlock && typeof task.prematureStopNote === 'string' && task.prematureStopNote.trim()) return 'premature-stop';
   if (retryableDraftBlock && typeof task.adhocDiffSubstanceFeedback === 'string' && task.adhocDiffSubstanceFeedback.trim()) return 'diff-substance';
   if (retryableDraftBlock && typeof task.adhocNoChangesClaimFeedback === 'string' && task.adhocNoChangesClaimFeedback.trim()) return 'no-changes-claim';
   if (retryableDraftBlock && typeof task.infraErrorNote === 'string' && task.infraErrorNote.trim()) return 'infra-error';
@@ -504,6 +505,8 @@ function buildFeedbackString(ctx) {
     return `A prior pass decided this task's real scope is exactly: ${task.rescopedRawText}\nThat is the task now. Implement THAT with edit_file/write_file in this pass. Do not decompose again.`;
     case 'turn-budget':
     return 'A prior attempt spent its whole turn budget exploring and made ZERO edits. Do not re-explore from scratch: the PLAN and PRIOR INVESTIGATION are already in your prompt -- use them, get to a concrete edit_file within the first few turns, and answer RESOLUTION: decompose if the task is genuinely too large to finish in one pass.';
+    case 'premature-stop':
+    return task.prematureStopNote;
     case 'diff-substance':
     return task.adhocDiffSubstanceFeedback;
     case 'no-changes-claim':
@@ -953,6 +956,11 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
           // (stacked / dependsOn / atomic / noDecompose / decomposeDirective ...) must survive so buildWriteAgenticPrompt
           // (src/local-agentic-write-draft.js) stays intact. Only the fields explicitly listed in READMIT_CLEAN_SLATE_FIELDS (line 42 above) are
           // safe to clear in this branch; decomposeDirective is deliberately not among them.
+          break;
+        case 'premature-stop':
+          // resolveAgenticDraft (agentic-draft-common.js detectPrematureStop): the pass stopped early with no edits and its forced summary claimed
+          // it had no tools. The note tells the next pass it has tools for the whole pass.
+          delete task.prematureStopNote;
           break;
         case 'infra-error':
           // resolveAgenticDraft (agentic-draft-common.js): the model tagged BLOCKER-TYPE: infra-error -- a tool/command/file-op that should have

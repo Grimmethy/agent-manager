@@ -669,3 +669,36 @@ describe('GPU busy (arbiter wait)', () => {
     assert.equal(r.status, 'nothing-found');
   });
 });
+
+// Long GitHub queries that find nothing are retried with relaxed variants.
+test('a long github query with zero results recovers via a relaxed variant', async () => {
+  const f = makeFeature();
+  const opts = base(f, {
+    gh: makeGh({ repos: { 'alpha beta gamma delta epsilon zeta': [], 'alpha beta gamma': [{ name: 'acme/found', license: 'MIT' }] } }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'alpha beta gamma delta epsilon zeta' }] }),
+  });
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'done');
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /^- github-repos: alpha beta gamma \(relaxed from: alpha beta gamma delta epsilon zeta\)$/m);
+  assert.match(text, /^- acme\/found /m);
+});
+
+test('long github queries that all return zero give status failed', async () => {
+  const f = makeFeature();
+  const r = await runFeatureSearch(base(f, {
+    gh: makeGh({ repos: { 'alpha beta gamma delta epsilon zeta': [], 'one two three four five six': [] } }),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'alpha beta gamma delta epsilon zeta' }, { source: 'github-repos', text: 'one two three four five six' }] }),
+  }));
+  assert.equal(r.status, 'failed');
+  assert.match(fs.readFileSync(f.file, 'utf8'), /^searched: 2026-12-05 status: failed$/m);
+});
+
+test('short github queries that all return zero give nothing-found', async () => {
+  const f = makeFeature();
+  const r = await runFeatureSearch(base(f, {
+    gh: makeGh(),
+    callModel: makeModel({ queries: [{ source: 'github-repos', text: 'one two three' }] }),
+  }));
+  assert.equal(r.status, 'nothing-found');
+});

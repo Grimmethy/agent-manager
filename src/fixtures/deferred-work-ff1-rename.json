@@ -1,0 +1,39 @@
+{
+ "_source": "agent-manager-skills-plugin task adhoc-ff-1-rename-repo-from-claude-skills-to-agent-manager-skills-plugin-1796784328804 (merged 2026-12-09 as a README-only change; trimmed to the fields the gate reads)",
+ "title": "FF-1 Rename repo from claude-skills to agent-manager-skills-plugin",
+ "source": "adhoc",
+ "adhocResolution": "implemented",
+ "acceptanceCriteria": [
+  "`grep -rn \"claude-skills\" . --exclude-dir=.git` returns hits only in files listed in the report as historical records.",
+  "Every manifest with a `name` field that was edited has `\"name\": \"agent-manager-skills-plugin\"`, and its version field is unchanged (confirm with `git diff` on that file).",
+  "`git diff --stat` lists only text files in the working tree that were identified in the inventory, and no file outside that list has changed.",
+  "The report lists the git remote URL and the directory name `claude-cwd-temp` as human follow-ups, and no git write command was run."
+ ],
+ "acceptanceResults": [
+  {
+   "criterion": "`grep -rn \"claude-skills\" . --exclude-dir=.git`",
+   "check": "PASS with a caveat. The only remaining hit is `./.git:1`, which is the worktree's gitdir pointer (`gitdir: /media/model-cache/github/claude-skills/.git/worktrees/...`). It is git plumbing, not a repo file, and must not be edited. No file in the repo content still uses the old name.",
+   "result": "PASS with a caveat. The only remaining hit is `./.git:1`, which is the worktree's gitdir pointer (`gitdir: /media/model-cache/github/claude-skills/.git/worktrees/...`). It is git plumbing, not a repo file, and must not be edited. No file in the repo content still uses the old name.",
+   "pass": true
+  },
+  {
+   "criterion": "Every edited manifest has `\"name\": \"agent-manager-skills-plugin\"` and an unchanged version",
+   "check": "PASS (vacuously). No manifest exists, so none was edited. Checked with `ls package.json plugin.json .claude-plugin`, which reported all three missing.",
+   "result": "PASS (vacuously). No manifest exists, so none was edited. Checked with `ls package.json plugin.json .claude-plugin`, which reported all three missing.",
+   "pass": true
+  },
+  {
+   "criterion": "`git diff --stat` lists only text files from the inventory",
+   "check": "PASS. Output: ` README.md | 2 +-` with \"1 file changed, 1 insertion(+), 1 deletion(-)\".",
+   "result": "PASS. Output: ` README.md | 2 +-` with \"1 file changed, 1 insertion(+), 1 deletion(-)\".",
+   "pass": true
+  },
+  {
+   "criterion": "Human follow-ups listed, no git write run",
+   "check": "PASS. Follow-ups: the git remote still points at the `claude-skills` repo (the gitdir path shows `/media/model-cache/github/claude-skills/.git`), and I did not run `git remote -v` to read the exact URL. The primary directory is `claude-skills-adhoc-worktree-adhoc-ff-1-rename-repo-from-claude-skills-to-agent-manager-skills-plugin-1796784328804`, not `claude-cwd-temp` as the plan assumed, and it is unchanged. No git write command was run.",
+   "result": "PASS. Follow-ups: the git remote still points at the `claude-skills` repo (the gitdir path shows `/media/model-cache/github/claude-skills/.git`), and I did not run `git remote -v` to read the exact URL. The primary directory is `claude-skills-adhoc-worktree-adhoc-ff-1-rename-repo-from-claude-skills-to-agent-manager-skills-plugin-1796784328804`, not `claude-cwd-temp` as the plan assumed, and it is unchanged. No git write command was run.",
+   "pass": true
+  }
+ ],
+ "rawDiff": "diff --git a/README.md b/README.md\nindex 02987239ab5875cadaa47fe5c071530051f34394..747f957ae6bd420af45d1272ce47708bb473bdb2 100644\n--- a/README.md\n+++ b/README.md\n@@ -1,4 +1,4 @@\n-# claude-skills\n+# agent-manager-skills-plugin\n \n Managed Claude Code skills: each one is the hand-run version of a process the system will own. Steps name the feature that will automate them and are trimmed once it is merged and live (see `skill-builder/SKILL.md`).\n \n"
+}

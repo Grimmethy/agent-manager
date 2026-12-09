@@ -310,7 +310,8 @@ def api_task_archive(state, task_id):
     body = request.get_json(silent=True) or {}
     qdir, _scope = _qdir_for_request(body, queue_only=True)
     if not qdir:
-        abort(404)
+        project_value = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+        return jsonify({"error": "no queue dir for project", "project": project_value, "holdingLane": None}), 404
     
     # Resolve the task's ACTUAL folder, not the one the request path claims.
     try:
@@ -318,7 +319,8 @@ def api_task_archive(state, task_id):
     except TaskLookupConflict as exc:
         return jsonify({"error": str(exc), "holdingLane": None}), 409
     if not data:
-        abort(404)
+        from app import QUEUE_STATES
+        return jsonify({"error": f"task '{task_id}' not found", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES), "holdingLane": None}), 404
     
     # Refuse terminal folders: done/ and _archived_/* are not movable.
     if resolved_state in ("done", "archived", "superseded"):
@@ -346,14 +348,14 @@ def api_task_archive(state, task_id):
                 if lane.is_dir() and candidate.is_file():
                     src = candidate
                     break
-    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending"):
+    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending", "coordinating"):
         src = qdir / resolved_state / f"{task_id}.json"
     
     if not src:
-        abort(404)
+        return jsonify({"error": f"'{task_id}' is in queue/{resolved_state} but has no archivable file there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
     
     # For review/ and drafting/: check for live instance claims.
-    if resolved_state in ("review", "drafting"):
+    if resolved_state in ("review", "drafting", "coordinating"):
         inst_dir = instances_dir()
         if inst_dir and inst_dir.is_dir():
             now = datetime.now(timezone.utc)
@@ -372,10 +374,12 @@ def api_task_archive(state, task_id):
                     # Live claim: refuse.
                     holding_lane = inst.get("instanceId")
                     folder = f"queue/{resolved_state}"
+                    from app import logger
+                    logger.info("archive-refused taskId=%s state=%s reason=live-claim holdingLane=%s", task_id, resolved_state, holding_lane)
                     return jsonify({"error": f"'{task_id}' is currently held by '{holding_lane}' in {folder}", "folder": folder, "holdingLane": holding_lane}), 409
     
     if not src.is_file():
-        abort(404)
+        return jsonify({"error": f"'{task_id}' is recorded in queue/{resolved_state} but its file is missing there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
     
     dest = qdir / "done" / "_archived_no_action" / src.name
     if dest.exists():
@@ -391,7 +395,14 @@ def api_task_archive(state, task_id):
         _archive_task_file(qdir, src)
     except FileExistsError as e:
         return jsonify({"error": str(e), "folder": "queue/done/_archived_no_action", "holdingLane": None}), 409
-    return jsonify({"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None})
+    # A reason that says the work was re-filed ('replaced by <id>', 'goal re-filed as <id>') moves this task's dependents onto the re-file, so they
+    # keep waiting for real work instead of treating the 'abandoned' stamp as satisfied (dependency_move.py).
+    from dependency_move import move_dependents
+    moved = move_dependents(qdir, [task_id], body.get("reason"))
+    out = {"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None}
+    if moved["to"]:                                   # only a re-file adds the key: a plain archive answers exactly as before
+        out["dependentsMoved"] = moved
+    return jsonify(out)
 
 
 # Where a hub's not-yet-finished child can be sitting and safely retired (nothing is working on it), vs. where it is IN FLIGHT (a worker,
@@ -496,7 +507,14 @@ def api_hub_retire(hub_id):
         archived.append(child_id)
     _stamp_and_archive(hub_file, "coordinating", "hub retired by a human via the dashboard" + (f" -- {reason}" if reason else "")
                        + (f"; retired {len(archived)} unfinished sub-task(s)" if archived else ""))
-    return jsonify({"hub": hub_id, "archived": archived, "left": left})
+    # The hub worker retires a stuck hub with 'goal re-filed as <id>': dependents of the hub (and of the pieces retired with it) move onto the re-file
+    # (dependency_move.py). A reason with no re-file keeps 'abandoned = satisfied'.
+    from dependency_move import move_dependents
+    moved = move_dependents(qdir, [hub_id] + archived, reason)
+    out = {"hub": hub_id, "archived": archived, "left": left}
+    if moved["to"]:                                   # only a re-file adds the key: a plain retire answers exactly as before
+        out["dependentsMoved"] = moved
+    return jsonify(out)
 
 
 @task_bp.route("/api/hub/<hub_id>/waive-abandoned", methods=["POST"])
@@ -775,6 +793,17 @@ def _shared_branch_siblings(qdir, branch, task_id):
         return data
     except Exception as e:  # noqa: BLE001 -- anything unexpected means "unknown", which keeps the branch
         return {"siblings": [], "error": str(e)[:120]}
+
+
+def _enqueue_dispatch(task_id, qdir, record, event):
+    """FF-11: the task just became claimable in qdir's project; give it its dispatch entry (dispatch_enqueue.py, started in the background).
+    Never fails the route: the task file is already written."""
+    try:
+        from dispatch_enqueue import enqueue_task
+        enqueue_task(task_id, Path(qdir).parent, premium=bool(isinstance(record, dict) and record.get("premiumPriority") is True), event=event)
+    except Exception as exc:  # noqa: BLE001
+        from app import logger
+        logger.warning("dispatch enqueue (%s) skipped for %s: %s", event, task_id, exc)
 
 
 @task_bp.route("/api/task/<state>/<task_id>/requeue", methods=["POST"])
@@ -1148,6 +1177,7 @@ def api_task_requeue(state, task_id):
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"manually requeued from {state}/", requeue_writer="operator-manual",
                            pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, fresh, "requeue")
     return jsonify({"id": task_id, "requeued": True})
 
 
@@ -1185,6 +1215,7 @@ def api_task_resolve_clarification(task_id):
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint="needs-clarification resolved via the file-path picker", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, data, "needs-clarification resolved")
     return jsonify({"id": task_id, "resolved": True, "prefetchedPaths": data.get("promptContext", {}).get("prefetchedPaths")})
 
 
@@ -1288,6 +1319,7 @@ def api_task_answer_clarification(task_id):
     dest.write_text(json.dumps(data, indent=2), encoding="utf-8")
     src.unlink()
     _record_manual_requeue(data, reason_hint=f"needs-clarification answered from the picker: {answer[:200]}", requeue_writer="operator-manual", pipeline_dir=scope["pipelineDir"] if scope else None)
+    _enqueue_dispatch(task_id, qdir, data, "needs-clarification answered")
     return jsonify({"id": task_id, "answered": True})
 
 

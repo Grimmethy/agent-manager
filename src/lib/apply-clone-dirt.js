@@ -19,13 +19,17 @@ const isGeneratedPath = (p) => GENERATED_RE.test(String(p || '').replace(/\\/g, 
 // runtime discovery. Each entry is an exact path or a prefix (paths starting
 // with <prefix>/ also match).
 const KNOWN_RECOVERABLE_PREFIXES = ['Docs/CHANGE_REVIEW_CANDIDATES.md'];
+const { isRuntimeDataPath } = require('./runtime-data-paths.js');
 
 // Classify dirty porcelain lines into recoverable (known pipeline paths) vs
 // unattributable (anything else). Returns { recoverable: string[], unattributable: string[] }
 // where each entry is the raw file path (no status prefix).
-function classifyDirtyPaths(porcelain) {
+// With repoKey (a project label as listed in runtime-data-paths.js), files listed as runtime data for that repo go to
+// runtimeData instead. runtimeData never adds to the hold and never clears it: only unattributable entries decide that.
+function classifyDirtyPaths(porcelain, repoKey) {
   const recoverable = [];
   const unattributable = [];
+  const runtimeData = [];
   for (const line of String(porcelain || '').split('\n').filter(Boolean)) {
     const file = line.slice(3).replace(/^"|"$/g, '');
     const isKnown = KNOWN_RECOVERABLE_PREFIXES.some(
@@ -33,11 +37,13 @@ function classifyDirtyPaths(porcelain) {
     );
     if (isKnown) {
       recoverable.push(file);
+    } else if (repoKey && isRuntimeDataPath(repoKey, file)) {
+      runtimeData.push(file);
     } else {
       unattributable.push(file);
     }
   }
-  return { recoverable, unattributable };
+  return { recoverable, unattributable, runtimeData };
 }
 
 // Attempt to restore known recoverable paths to their HEAD state.
@@ -69,18 +75,36 @@ function healMode() {
   return v === 'off' || v === 'false' || v === '0' ? 'off' : v === 'on' || v === 'true' || v === '1' ? 'on' : 'dry-run';
 }
 
-// `git status --porcelain --untracked-files=no` output -> { generated: [paths], other: [raw lines] }
+// `git status --porcelain --untracked-files=no` output -> { generated: [paths], other: [raw lines], repoResult?: { reason, files, timestamp } }
+//
+// Known-generated dirty paths (matching GENERATED_RE) go into `generated` and
+// are eligible for self-heal. Anything else stays in `other` (raw porcelain
+// lines, for backward compat) AND, when present, is also summarised as a
+// repo-level hold result in `repoResult` so callers can flag the whole apply
+// clone as blocked on unattributable dirt without re-parsing porcelain.
 function classifyStatus(porcelain) {
   const generated = [];
   const other = [];
+  const unattributableFiles = [];
   for (const line of String(porcelain || '').split('\n').filter(Boolean)) {
     const x = line[0];
     const y = line[1];
     const file = line.slice(3).replace(/^"|"$/g, '');
     if (x === ' ' && (y === 'M' || y === 'D') && isGeneratedPath(file)) generated.push(file);
-    else other.push(line);
+    else {
+      other.push(line);
+      unattributableFiles.push(file);
+    }
   }
-  return { generated, other };
+  const result = { generated, other };
+  if (unattributableFiles.length) {
+    result.repoResult = {
+      reason: 'unattributable-dirt',
+      files: unattributableFiles,
+      timestamp: new Date().toISOString(),
+    };
+  }
+  return result;
 }
 
 // run(args) -> stdout (throws on failure). Returns { mode, restored, wouldRestore, other }. Never throws: a failed restore leaves the file in `other`.
@@ -114,4 +138,35 @@ function isCandidateCommitPath(p) {
   return false;
 }
 
-module.exports = { isGeneratedPath, isCandidateCommitPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, KNOWN_RECOVERABLE_PREFIXES };
+// Build hold text that names each tracked runtime data file and offers the one-line
+// fix (`git update-index --assume-unchanged <path>`), plus the untrack-and-ignore
+// alternative. No git commands are executed; text only. One line per file for clarity.
+function buildRuntimeDataHoldText(runtimeFiles, repo) {
+  if (!runtimeFiles || !runtimeFiles.length) return '';
+  const lines = ['Tracked runtime data files detected in this repo. These are rewritten by the app at runtime and should not block apply:'];
+  for (const f of runtimeFiles) {
+    lines.push(`  - ${f}: run \`git update-index --assume-unchanged ${f}\` to tell git to stop tracking changes, or untrack + ignore it.`);
+  }
+  lines.push('Confirm this fix with the repo owner; nothing is changed automatically.');
+  return lines.join('\n');
+}
+
+// True when the repo has an 'origin' remote. Uses the provided run(args) -> stdout
+// helper (same shape as git-runner.js's run); attempts `git remote get-url origin` and
+// returns true if it succeeds (non-empty stdout), false otherwise.
+function hasOriginRemote(run) {
+  try {
+    const out = run(['remote', 'get-url', 'origin']);
+    return typeof out === 'string' && out.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Build hold text for a repo that has no 'origin' remote. Used with setRepoApplyHold
+// so the message appears under ONE hold per repo (the existing guard deduplicates).
+function buildNoOriginHoldText(repo) {
+  return `Repo has no 'origin' remote (only: legacy or other). Cannot push a fix branch. Confirm with the repo owner.`;
+}
+
+module.exports = { isGeneratedPath, isCandidateCommitPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, buildRuntimeDataHoldText, hasOriginRemote, buildNoOriginHoldText, KNOWN_RECOVERABLE_PREFIXES };

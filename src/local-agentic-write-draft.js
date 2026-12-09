@@ -36,6 +36,7 @@ const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, forma
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
+const { externalStateScope, isGitRemoteAction } = require('./external-state-scope.js');
 const { runDecomposePassIfAvailable } = require('./decompose-pass-route.js');
 const { deterministicPlanSplit, repairEnabled } = require('./plan-step-split.js');
 const { oversizedFiles } = require('./file-length-flags-reader.js');
@@ -159,7 +160,9 @@ function isEnabled() {
 const EXTERNAL_DEP_MARKERS = [
   { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(a\s+)?(new\s+)?(git\s+)?repo(sitory)?\b/i },
   { label: 'hosting/deploying/publishing', severity: 'hard', re: /\b(host|deploy|publish)\s+(at|to)\s+\S/i },
-  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(remote|push|clone)\b/i },
+  // HUB0959-02: a git-remote hit also needs an imperative action form in the scoped text (isGitRemoteAction), so a bare mention of the remote
+  // ('the origin remote', 'git remote -v output') no longer blocks.
+  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(remote|push|clone)\b/i, confirm: isGitRemoteAction },
   { label: 'credentials/API keys/tokens/secrets', severity: 'soft', re: /\b(credentials?|api[\s_-]?keys?|secrets?|(?:api|auth(?:entication)?|access|bearer|session|oauth|personal[\s_-]access)[\s_-]?tokens?)\b/i },
   // 2026-09-11 (screaminggoatclubmt, from two real blocked hub-children -- adhoc-add-
   // node-test-coverage-for-scopecomplexitygate-1789097760618-2 and adhoc-exclude-turn-
@@ -263,10 +266,13 @@ function firstGenuineMatch(marker, text) {
 }
 
 // Pure classifier: the first non-negated marker hit in the task's own ask, or null.
+// HUB0959-02: the markers run against what the task ASKS FOR (externalStateScope: its WANTED:/ACCEPTANCE: sections or structured acceptance
+// or target files; title + rawText when it has none), not against SAW/COST prose that only describes the problem. A marker with a `confirm`
+// function also needs that function to accept the scoped text.
 function classifyExternalDependency(task) {
-  const ctx = (task && task.promptContext) || {};
-  const text = stripCodeForGate([task && task.title, ctx.rawText].filter(Boolean).join(' '));
+  const text = stripCodeForGate(externalStateScope(task));
   for (const marker of EXTERNAL_DEP_MARKERS) {
+    if (marker.confirm && !marker.confirm(text)) continue;
     if (firstGenuineMatch(marker, text)) return { label: marker.label, severity: marker.severity };
   }
   return null;

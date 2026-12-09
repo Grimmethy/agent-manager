@@ -64,6 +64,80 @@ class PluginsAddTabTest(unittest.TestCase):
         self.assertIn(b"tab:", resp.data)
         self.assertEqual(app._read_plugins_manifest(), [])
 
+    def test_add_with_valid_url_and_process_is_stored(self):
+        url = "https://localhost:3456"
+        process = {
+            "command": "node",
+            "args": ["server.js"],
+            "cwd": "/opt/plugins/promptforge",
+            "env": {"PORT": "3456"},
+            "healthPath": "/healthz",
+        }
+        resp = self._post_add(url=url, process=process)
+        self.assertEqual(resp.status_code, 200)
+        plugin = resp.get_json()["plugin"]
+        self.assertEqual(plugin["url"], url)
+        self.assertEqual(plugin["process"], process)
+
+        manifest = app._read_plugins_manifest()
+        self.assertEqual(manifest[0]["url"], url)
+        self.assertEqual(manifest[0]["process"], process)
+
+    def test_add_with_bad_url_is_rejected_with_400(self):
+        # Non http(s) URL
+        resp = self._post_add(url="ftp://localhost:3456")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"url:", resp.data)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+        # Empty string
+        resp = self._post_add(url="")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+        # Missing scheme
+        resp = self._post_add(url="localhost:3456")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+    def test_add_with_process_without_command_is_rejected_with_400(self):
+        # Process block present but no command
+        resp = self._post_add(process={"args": ["server.js"]})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"process:", resp.data)
+        self.assertIn(b"command", resp.data)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+        # Command is empty
+        resp = self._post_add(process={"command": ""})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+    def test_add_with_invalid_process_keys_is_rejected(self):
+        # Unknown key in process
+        resp = self._post_add(process={"command": "node", "bogus": True})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"unknown key", resp.data)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+        # args not a list of strings
+        resp = self._post_add(process={"command": "node", "args": "not-a-list"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+        # healthPath not starting with /
+        resp = self._post_add(process={"command": "node", "healthPath": "no-slash"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(app._read_plugins_manifest(), [])
+
+    def test_add_without_url_or_process_behaves_as_today(self):
+        # Existing behaviour: no url/process stored, no validation triggered
+        resp = self._post_add()
+        self.assertEqual(resp.status_code, 200)
+        plugin = resp.get_json()["plugin"]
+        self.assertNotIn("url", plugin)
+        self.assertNotIn("process", plugin)
+
 
 if __name__ == "__main__":
     unittest.main()

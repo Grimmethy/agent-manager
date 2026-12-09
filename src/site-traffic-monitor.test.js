@@ -36,8 +36,8 @@ function setup(extra = {}) {
   return t;
 }
 
-test('the site ports are 8080, 3002 and 3010 and a pause lasts 10 minutes unless refreshed', () => {
-  assert.deepEqual(SITE_PORTS, [8080, 3002, 3010]);
+test('the site ports are 8080, 3002, 3010 and 3001 and a pause lasts 10 minutes unless refreshed', () => {
+  assert.deepEqual(SITE_PORTS, [8080, 3002, 3010, 3001]);
   assert.equal(PAUSE_TTL_MIN, 10);
 });
 
@@ -120,16 +120,69 @@ test('the probe marker: absent, in the future, or a visitor from the LAN all lea
   assert.equal(t.marker().source, 'site-traffic', 'a LAN visitor during the probe window still pauses');
 });
 
+test('any hosted site port (8080, 3002, 3010, 3001) sets the pause from one visit', async () => {
+  for (const port of [8080, 3002, 3010, 3001]) {
+    const t = setup();
+    t.ss = `${IDLE_SS}ESTAB 0 0 192.168.40.83:${port} 192.168.40.20:51234\n`;
+    assert.equal((await t.pass()).action, 'paused', `port ${port}`);
+    assert.equal(t.marker().source, 'site-traffic', `port ${port}`);
+  }
+});
+
+test('AGENT_MANAGER_SITE_PORTS decides which ports are covered', async () => {
+  const t = setup({ AGENT_MANAGER_SITE_PORTS: '8080,3002,3010,3001' });
+  assert.deepEqual(t.monitor.cfg.sitePorts, [8080, 3002, 3010, 3001]);
+  t.ss = `${IDLE_SS}ESTAB 0 0 192.168.40.83:3001 192.168.40.20:51234\n`;
+  assert.equal((await t.pass()).action, 'paused');
+  const u = setup({ AGENT_MANAGER_SITE_PORTS: '8080' });
+  u.ss = `${IDLE_SS}ESTAB 0 0 192.168.40.83:3002 192.168.40.20:51234\n`;
+  assert.equal((await u.pass()).sockets, 0);
+  assert.equal(u.marker(), null);
+});
+
+test('on grimm a visit inside the 10 minute idle window restarts the clock', async () => {
+  const t = setup({ AGENT_MANAGER_SITE_IDLE_MIN: '10' });
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(9 * MIN);
+  await t.pass();
+  t.ss = IDLE_SS;
+  t.at(18 * MIN);
+  assert.equal((await t.pass()).action, 'none', 'only 9 minutes since the last visit');
+  t.at(19 * MIN);
+  await t.pass();
+  assert.equal(t.marker(), null, 'the 10 minute pause expires as the 10 minute idle window ends, so the machine is resumed');
+});
+
+test('a new site-traffic pause emits node-pause once', async () => {
+  const t = setup();
+  const seen = [];
+  t.monitor.events.on('node-pause', (e) => seen.push(e));
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(10 * 1000);
+  await t.pass();
+  assert.deepEqual(seen, [{ source: 'site-traffic', paused: true }]);
+});
+
+test('the idle window defaults to 10 minutes on grimm, an explicit value wins, and other hosts keep 5', () => {
+  assert.equal(config({}, 'grimm').idleMin, 10);
+  assert.equal(config({}, 'grimm.local').idleMin, 10);
+  assert.equal(config({ AGENT_MANAGER_SITE_IDLE_MIN: '3' }, 'grimm').idleMin, 3);
+  assert.equal(config({}, 'grimm-test').idleMin, 5);
+  assert.equal(config({}, 'other').idleMin, 5);
+});
+
 test('config defaults and overrides', () => {
   assert.equal(config({ HOME: '/h' }).probeMarker, '/h/.local/state/agent-manager/site-probe-marker');
   assert.equal(config({}).probeTtlS, 12);
   assert.equal(config({ AGENT_MANAGER_SITE_PROBE_MARKER: '/x/m', AGENT_MANAGER_SITE_PROBE_TTL_S: '30' }).probeMarker, '/x/m');
   assert.equal(config({ AGENT_MANAGER_SITE_PROBE_TTL_S: '30' }).probeTtlS, 30);
-  const { probeMarker, probeTtlS, ...rest } = config({});
-  assert.deepEqual(rest, { idleMin: 5, maxLoad: 3, minFreeGb: 3, pollS: 10, stuckHours: 6, minSockets: 1 });
+  const { probeMarker, probeTtlS, ...rest } = config({}, 'test-box');
+  assert.deepEqual(rest, { sitePorts: [8080, 3002, 3010, 3001], idleMin: 5, maxLoad: 3, minFreeGb: 3, pollS: 10, stuckHours: 6, minSockets: 1 });
   const c = config({ AGENT_MANAGER_SITE_IDLE_MIN: '2', AGENT_MANAGER_SITE_MAX_LOAD: '1.5', AGENT_MANAGER_SITE_MIN_FREE_GB: '4', AGENT_MANAGER_SITE_POLL_S: '30', AGENT_MANAGER_SITE_STUCK_HOURS: '1' });
-  assert.deepEqual({ ...c, probeMarker: undefined, probeTtlS: undefined }, { idleMin: 2, maxLoad: 1.5, minFreeGb: 4, pollS: 30, stuckHours: 1, minSockets: 1, probeMarker: undefined, probeTtlS: undefined });
-  assert.equal(config({ AGENT_MANAGER_SITE_IDLE_MIN: '0' }).idleMin, 5);
+  assert.deepEqual({ ...c, probeMarker: undefined, probeTtlS: undefined }, { sitePorts: [8080, 3002, 3010, 3001], idleMin: 2, maxLoad: 1.5, minFreeGb: 4, pollS: 30, stuckHours: 1, minSockets: 1, probeMarker: undefined, probeTtlS: undefined });
+  assert.equal(config({ AGENT_MANAGER_SITE_IDLE_MIN: '0' }, 'test-box').idleMin, 5);
   assert.equal(config({ AGENT_MANAGER_SITE_MAX_LOAD: 'x' }).maxLoad, 3);
 });
 

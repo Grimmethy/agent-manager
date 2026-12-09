@@ -13,6 +13,9 @@ const { appendTierWorkLog, pruneWorkLogs } = require('../work-log.js');
 const { providerFor, labelFor, resolveModelProfile } = require('../model-provider.js');
 const { getConfig, ensureRegistered } = require('../config.js');
 const { withLock: defaultWithLock } = require('../single-flight-lock.js');
+
+// Passes whose model calls each take their own GPU ticket (multi-turn tool loops); maybeLocked runs them without a whole-pass lock.
+const PER_CALL_LOCKED_PASSES = Object.freeze(new Set(['local-agentic-write']));
 const gpuArbiter = require('../gpu-arbiter.js');
 const { parseClarificationOptions, formatSubTaskProposalsForReview } = require('../agentic-draft-common.js');
 const { runDecomposePassIfAvailable } = require('../decompose-pass-route.js');
@@ -139,6 +142,13 @@ function resolveDraftContext(task, { localCall, withLockFn }) {
   // OLLAMA_URL for that lane) still runs fully independently, exactly as before.
   const maybeLocked = (isLocal, fn, pass) => {
     if (!isLocal) return fn();
+    // A multi-turn pass locks per model call inside (local-tool-client.js turnLock takes a 'draft' arbiter ticket for every turn), so it must
+    // NOT hold the GPU for the whole pass: held for the pass, an interactive chat/grill turn waited behind a 20-40 min agentic write until its
+    // 600 s lock deadline and ended with no reply (2026-12-06/08, the 600 s local-turn wait). Between this pass's turns the interactive place now wins.
+    if (PER_CALL_LOCKED_PASSES.has(pass)) {
+      if (instanceId) writeHeartbeatFile(instancesDir, instanceId, 'working', resolvedLabel, task.id, pass);
+      return fn();
+    }
     if (instanceId) writeHeartbeatFile(instancesDir, instanceId, 'queued', resolvedLabel, task.id, pass);
     const run = () => {
       if (instanceId) writeHeartbeatFile(instancesDir, instanceId, 'working', resolvedLabel, task.id, pass);
@@ -508,6 +518,7 @@ async function draftResearchBranch(task, { recordModelCall, draftResearchImpleme
 
 module.exports = {
   resolveDraftContext,
+  PER_CALL_LOCKED_PASSES,
   runStalenessFastpath,
   runPreliminaryDecomposeGate,
   draftAdhocBranch,

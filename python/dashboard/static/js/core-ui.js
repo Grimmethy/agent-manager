@@ -261,7 +261,14 @@ function renderTabButton(tab, indent) {
   }
   const count = (tab.key === 'workers' || tab.key === 'models' || tab.key === 'joblist' || tab.key === 'plugins' || tab.key === 'deepdive') ? '' : (counts[tab.key] ?? '');
   const severity = severityForTab(tab.key, count);
-  const dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  let dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  // Plugins nav dot (restart-needed signal): shown only when a plugin's checkout is behind its running code.
+  // Data comes from the /api/plugins load syncPluginTabs already performs -- no extra fetch, no timer.
+  if (tab.key === 'plugins' && pluginRestartState.restartNeeded) {
+    const behind = pluginRestartState.behindBy;
+    const title = Number.isFinite(behind) ? ` title="restart needed: ${behind} commits behind"` : '';
+    dot = `<span class="status-dot warn"${title}></span>`;
+  }
   btn.innerHTML = `${navTabLabelHtml(tab)}<span class="count">${dot}${count}</span>`;
   btn.onclick = () => switchToTab(tab.key);
   return btn;
@@ -364,9 +371,19 @@ function mergePluginTabs(plugins, manifestTabsEnabled) {
                // can inspect the merge result directly.
 }
 
+// Restart state for the Plugins nav dot, taken from the same /api/plugins load that
+// syncPluginTabs already performs. restartNeeded is true when any plugin's checkout is
+// behind its running code; behindBy is the largest commit gap among those plugins.
+let pluginRestartState = { restartNeeded: false, behindBy: 0 };
+
 async function syncPluginTabs() {
   try {
-    const data = await fetchJson('/api/plugins');
+    const data = await fetchJson('/api/plugins', { timeoutMs: 15000 });
+    const behindPlugins = (data.plugins || []).filter((p) => p && p.restartNeeded);
+    pluginRestartState = {
+      restartNeeded: behindPlugins.length > 0,
+      behindBy: behindPlugins.reduce((max, p) => Math.max(max, Number(p.behindBy) || 0), 0),
+    };
     mergePluginTabs(data.plugins, data.manifestTabsEnabled);
     restoreStoredActiveTabOnce(); // first successful merge only; a no-op on every later call
   } catch (e) {
@@ -478,15 +495,30 @@ async function ensurePluginTabStarted(tab, main) {
   if (!hasContent) main.innerHTML = typeof skeletonHtml === 'function' ? skeletonHtml({ caption: `Starting ${tab.label}...` }) : `<div class="empty">Starting ${escapeHtml(tab.label)}...</div>`;
   pluginTabStarting[tab.pluginName] = true;
   let why = '';
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  let r;
   try {
-    const r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST' });
+    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: controller.signal });
     const body = await r.json().catch(() => ({}));
-    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; return 'ready'; }
+    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; clearTimeout(timeoutId); return 'ready'; }
     why = body.description || (r.ok ? 'it did not report healthy within its start window (it may still be starting; this retries on the next refresh)' : `HTTP ${r.status}`);
   } catch (e) {
+    clearTimeout(timeoutId);
+    if (e.name === 'AbortError') {
+      // The server may still finish starting on its own -- tell the user and let the next
+      // render retry. We deliberately return 'failed' (not 'ready') so the caller at
+      // renderPluginTab (line 516) takes its non-ready branch and skips the renderer.
+      why = 'the start request did not finish in 15 seconds (the server may still be starting; click to retry)';
+      main.innerHTML = `<div class="empty" data-plugin-start-error data-plugin-start-timeout><p>Could not start the "${escapeHtml(tab.label)}" server (plugin ${escapeHtml(tab.pluginName)}): ${escapeHtml(why)}</p><p>Start command: <code>${escapeHtml(tab.startCommand)}</code></p><p>Log: <code>${escapeHtml(tab.processLog)}</code></p><button class="plugin-start-retry" data-plugin="${escapeAttr(tab.pluginName)}">Retry start</button></div>`;
+      delete pluginTabStarting[tab.pluginName];
+      return 'failed';
+    }
     why = e.message;
   } finally {
-    delete pluginTabStarting[tab.pluginName];
+    if (why !== 'the start request did not finish in 15 seconds (the server may still be starting; click to retry)') {
+      delete pluginTabStarting[tab.pluginName];
+    }
   }
   main.innerHTML = `<div class="empty" data-plugin-start-error>Could not start the "${escapeHtml(tab.label)}" server (plugin ${escapeHtml(tab.pluginName)}): ${escapeHtml(why)}<br>Start command: <code>${escapeHtml(tab.startCommand)}</code><br>Log: <code>${escapeHtml(tab.processLog)}</code></div>`;
   return 'failed';

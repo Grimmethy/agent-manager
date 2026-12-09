@@ -13,7 +13,9 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { ungatedMainPushAllowed, assertMainWriteAllowed } = require('./lib/main-push-policy.js');
-const { healGeneratedDirt, isCandidateCommitPath } = require('./lib/apply-clone-dirt.js');
+const { healGeneratedDirt, isCandidateCommitPath, buildRuntimeDataHoldText, buildNoOriginHoldText, hasOriginRemote } = require('./lib/apply-clone-dirt.js');
+const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
+const { resolveProject } = require('./chat-projects.js');
 
 // Subject of the single commit that gathers generated candidate docs left dirty in the apply clone.
 const GENERATED_COMMIT_SUBJECT = 'Triage batch: generated candidate docs (auto)';
@@ -32,6 +34,7 @@ const { gitTimeoutMs } = require('./lib/git-timeout.js');   // AGENT_MANAGER_GIT
 const FETCH_RETRY_PAUSE_MS = 2000;
 const FETCH_RETRY_TIMEOUT_FACTOR = 3;
 const { clearStaleRefLocks } = require('./lib/git-lock-utils.js');
+const { healAfterGitError } = require('./lib/git-empty-files.js');
 const FETCH_MAX_ATTEMPTS = 3;          // total attempts for one fetch, however timeouts and lock errors mix
 const LOCK_RETRY_BASE_MS = 1_000;      // pause after the nth failed attempt on a lock error: 1 s, then 2 s
 const LOCK_ERROR_RE = /cannot lock ref.*File exists|Unable to create.*\.lock.*File exists|Another git process seems to be running/i;
@@ -49,6 +52,9 @@ class DivergedMainError extends Error {
     this.remoteOnly = remoteOnly;
   }
 }
+// Returned (not thrown) by doResetToMain when the repo has no 'origin' remote, e.g. a repo whose only remote is 'legacy'.
+// Checked before any mutation, so nothing is stashed, reset or fetched in that case.
+const NO_ORIGIN = Object.freeze({ status: 'no-origin' });
 // Short SHA list for a git rev-list range; empty array when unknown.
 function revListShas(run, range) {
   try { return String(run(['rev-list', range])).split('\n').map((s) => s.trim()).filter(Boolean); } catch { return []; }
@@ -99,7 +105,7 @@ function annotateGitTimeout(err, args, timeoutMs) {
  */
 // `exec` and `sleepMs` are injectable so the retry can be tested without real git or real waiting.
 function syncSleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
-function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSleep, lockOpts = {} } = {}) {
+function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSleep, lockOpts = {}, heal = healAfterGitError } = {}) {
   const mainBranch = detectDefaultBranch(repoRoot);
   function run(args, extra = {}) {
     const attempt = (timeout) => exec('git', args, { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout, ...extra });
@@ -112,6 +118,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // ref locks that are old and have no git process behind them are removed (src/lib/git-lock-utils.js; a lock that might be live is never touched). The runner stays synchronous.
     let timeout = limit;
     let timedOutOnce = false;
+    let healedOnce = false;
     for (let n = 1; ; n++) {
       clearStaleRefLocks(repoRoot, lockOpts);
       try {
@@ -124,6 +131,8 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
           timeout = limit * FETCH_RETRY_TIMEOUT_FACTOR;
         } else if (isLockError(e)) {
           sleepMs(LOCK_RETRY_BASE_MS * Math.pow(2, n - 1));
+        } else if (!healedOnce && heal(repoRoot, e).moved.length) {
+          healedOnce = true;   // 0-byte refs / loose objects left by a crash were moved aside (src/lib/git-empty-files.js): fetch again at once, only once
         } else {
           throw annotateGitTimeout(e, args, timeout);
         }
@@ -239,6 +248,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     }
   }
   function doResetToMain() {
+    // Check for an 'origin' remote before the auto-stash, so a repo without one is not mutated and does not throw per task.
+    let remotes = null;
+    try { remotes = String(run(['remote'])).split('\n').map((s) => s.trim()); } catch { remotes = null; }
+    if (remotes && !remotes.includes('origin')) return NO_ORIGIN;
     const stashBefore = stashTip();
     let stashOk = false;
     let stashFallback = null;
@@ -438,7 +451,11 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       // Try known-paths recovery first: if all dirty paths are pipeline-generated
       // (match KNOWN_RECOVERABLE_PREFIXES), restore them and re-check.
       const { classifyDirtyPaths, restoreKnownPaths } = require('./lib/apply-clone-dirt.js');
-      const { recoverable, unattributable } = classifyDirtyPaths(status);
+      // Derive the project label (repoKey) from repoRoot for runtime data classification.
+      // Unknown keys cause isRuntimeDataPath to return false, so this is safe for any repo.
+      const resolved = resolveProject(repoRoot);
+      const repoKey = resolved.error ? null : resolved.project.label;
+      const { recoverable, unattributable, runtimeData } = classifyDirtyPaths(status, repoKey);
       if (unattributable.length === 0 && recoverable.length > 0) {
         // All dirty paths are known pipeline artifacts -- restore them.
         const { restored, failed } = restoreKnownPaths(run);
@@ -447,6 +464,20 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
         const status2 = run(['status', '--porcelain', '--untracked-files=no']);
         if (!status2.trim()) return; // recovered successfully
         // Defensive: still dirty after recovery -- fall through to the generic error.
+      }
+      // If only runtime data files are dirty (no unattributable), offer the one-line fix
+      // and set a hold. The hold is deduplicated by setRepoApplyHold (one per repo).
+      if (unattributable.length === 0 && runtimeData.length > 0) {
+        const holdText = buildRuntimeDataHoldText(runtimeData, repoRoot);
+        setRepoApplyHold(repoRoot, { reason: 'runtime-data-dirt', files: runtimeData, at: new Date().toISOString() });
+        throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} (tracked runtime data: ${runtimeData.join(', ')}) -- ${holdText}`);
+      }
+      // Check for no-origin remote: if the repo has no 'origin', set a hold and fail.
+      // This is deduplicated to one hold per repo by setRepoApplyHold.
+      if (!hasOriginRemote(run)) {
+        const holdText = buildNoOriginHoldText(repoRoot);
+        setRepoApplyHold(repoRoot, { reason: 'no-origin-remote', files: [], at: new Date().toISOString() });
+        throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} -- ${holdText}`);
       }
       // Unattributable dirt remains (or recovery didn't fully clean).
       const files = unattributable.length > 0
@@ -797,4 +828,4 @@ function createFakeGitRunner(opts = {}) {
   };
 }
 
-module.exports = { createRealGitRunner, createFakeGitRunner, detectDefaultBranch, annotateGitTimeout, DIRTY_CLONE_ERROR_PREFIX, DivergedMainError };
+module.exports = { createRealGitRunner, createFakeGitRunner, detectDefaultBranch, annotateGitTimeout, DIRTY_CLONE_ERROR_PREFIX, DivergedMainError, NO_ORIGIN };

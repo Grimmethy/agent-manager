@@ -64,8 +64,14 @@ test('derivePublicModules: doc-named src modules plus everything under src/sdk',
   fs.mkdirSync(path.join(root, 'sdk'));
   fs.mkdirSync(path.join(root, 'lib'));
   for (const f of ['config.js', 'lib/helper.js', 'sdk/one.js', 'sdk/one.test.js', 'unmentioned.js']) fs.writeFileSync(path.join(root, f), '');
-  const out = derivePublicModules('Use `src/config.js` and lib/helper.js and ghost.js.', root);
+  const out = derivePublicModules('## The contract\n\nUse `src/config.js` and lib/helper.js and ghost.js.', root);
   assert.deepEqual(out, ['config.js', 'lib/helper.js', 'sdk/one.js']);
+});
+
+test('derivePublicModules: throws when the doc has no "## The contract" section', () => {
+  const root = tmpDir();
+  fs.writeFileSync(path.join(root, 'config.js'), '');
+  assert.throws(() => derivePublicModules('Use `src/config.js`.', root), /## The contract/);
 });
 
 test('checkPluginImports: end to end on a fixture, fails on a new violation and passes once allowlisted', () => {

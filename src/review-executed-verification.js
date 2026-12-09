@@ -174,8 +174,10 @@ function diffTouchesOnlyTestFiles(diff) {
 }
 
 // Detect the remote base ref (origin/main if it exists, otherwise origin/master). Uses read-only git branch -r.
-function detectBaseRef(repoRoot) {
+function detectBaseRef(repoRoot, stackedBranch) {
   if (!repoRoot || typeof repoRoot !== 'string') return null;
+  // A stacked piece's differential base is its hub branch (the base its verify call and precheck use), not main.
+  if (stackedBranch) return `origin/${stackedBranch}`;
   let out = '';
   try {
     out = execFileSync('git', ['branch', '-r', '--list', 'origin/*'], { cwd: repoRoot, encoding: 'utf8', timeout: 5000 }).toString();
@@ -268,10 +270,13 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     // downstream voters see a deterministic disposition instead of an inconclusive run. Only
     // runs when repoRoot is a real git worktree; otherwise falls through to the verify flow
     // which creates its own scratch worktree.
+    // A stacked hub sub-task is checked (and differenced) against its hub branch, the same base its verify call uses, not the live checkout's main.
+    let groundingBranch = null;
+    try { groundingBranch = resolveGroundingRef(task, repoRoot); } catch (e) { groundingBranch = null; }
     let pre = null;
     if (repoRoot && fs.existsSync(repoRoot) && fs.existsSync(path.join(repoRoot, '.git'))) {
       try {
-        pre = precheckPatch({ diff: extractedDiff, worktree: repoRoot });
+        pre = precheckPatch({ diff: extractedDiff, worktree: repoRoot, baseRef: groundingBranch ? `origin/${groundingBranch}` : null });
       } catch (e) {
         // precheck itself errored (e.g. git not installed) -- fall through to verify flow.
         pre = null;
@@ -311,7 +316,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       // 'Not reproduced' check (review-repro.js): only brain-dump-derived adhoc tasks that are not a hub slice.
       const verify = require('./review-repro.js').wantsRepro(task, { hubChild: isHubChildTask(task) }) ? (a) => verifyBase({ ...a, checkRepro: true }) : verifyBase;
       // A stacked hub sub-task builds on its shared branch, not on master -- verify against the same base the draft used.
-      const baseBranch = resolveGroundingRef(task, repoRoot) || require('./git-runner.js').detectDefaultBranch(repoRoot);
+      const baseBranch = groundingBranch || require('./git-runner.js').detectDefaultBranch(repoRoot);
       const budget = parseInt(process.env.AGENT_MANAGER_REVIEW_VERIFY_BUDGET_MS, 10);
       ev = verify({ taskId: task.id, rawDiff: extractedDiff, acceptanceResults: task.acceptanceResults || [], repoRoot, mainBranch: baseBranch, budgetMs: budget > 0 ? budget : EXECUTED_VERIFY_BUDGET_MS, checkUnpinned: process.env.AGENT_MANAGER_REVIEW_UNPINNED_CHECK !== 'false', pipelineDir, checkReplay: process.env.AGENT_MANAGER_REVIEW_GATE_REPLAY !== 'false' });
     } catch (e) {
@@ -406,7 +411,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       // Only block when there are failures that pass on the base (blocking).
       if (ev.status === 'failed' && ev.tests && Array.isArray(ev.tests.failures) && ev.tests.failures.length) {
         const branchFailures = ev.tests.failures;
-        const baseRef = detectBaseRef(repoRoot);
+        const baseRef = detectBaseRef(repoRoot, groundingBranch);
         let advisoryNames = [];
         if (baseRef) {
           const scratchDir = populateBaseScratch(repoRoot, baseRef, pipelineDir);

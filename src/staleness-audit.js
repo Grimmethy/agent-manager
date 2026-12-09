@@ -25,6 +25,7 @@
 // step" -- see staleness-auto-archive.js for the actual archiving mechanism and its
 // safety scoping; this module still never performs that action itself).
 
+const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { REASON_CATEGORIES } = require('./blocked-task-classifiers.js');
@@ -228,6 +229,36 @@ const { normalizeTokens, jaccardSimilarity: jaccard, STOPWORDS: DUP_STOPWORDS, d
 // here to answer, deterministically or otherwise.
 const SELF_AUDIT_SOURCES = new Set(['staleness_audit', 'pipeline_self_audit']);
 
+// HUB0959-04: a task can name files that live in ANOTHER registered repo it describes ("the guide in questforge: docs/DEPLOY.md"). Those files
+// are absent from this repo by design, so 'invalid-premise' must not fire for them. knownRepoRoots is [{name, root}]; the default is the repo
+// registry (projects.json through pool-projects.js registeredProjects, which already leaves out the active project), read only when an
+// invalid-premise hit needs it. The check is one fs.existsSync per missing path per named repo: no directory scans, no timers.
+function defaultKnownRepoRoots() {
+  try {
+    return require('./pool-projects.js').registeredProjects().map((p) => ({ name: p.label || path.basename(p.repoRoot), root: p.repoRoot }));
+  } catch { return []; }
+}
+
+function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+function taskNamesRepo(text, name) {
+  if (!name) return false;
+  return new RegExp(`(^|[^\\w-])${escapeRe(name)}([^\\w-]|$)`, 'i').test(text);
+}
+
+// True when every missing path exists under a registered repo (other than repoRoot) whose name the task text contains.
+function missingFilesLiveInNamedRepo(task, missing, repoRoot, knownRepoRoots) {
+  if (!Array.isArray(missing) || missing.length === 0) return false;
+  const ctx = (task && task.promptContext) || {};
+  const text = [task && task.title, ctx.rawText].filter(Boolean).join('\n');
+  const own = repoRoot ? path.resolve(repoRoot) : '';
+  const named = (Array.isArray(knownRepoRoots) ? knownRepoRoots : [])
+    .filter((r) => r && r.root && path.resolve(r.root) !== own)
+    .filter((r) => taskNamesRepo(text, r.name) || taskNamesRepo(text, path.basename(r.root)));
+  if (named.length === 0) return false;
+  return missing.every((p) => named.some((r) => fs.existsSync(path.join(r.root, p))));
+}
+
 // (repoRoot, task, cache) -> (claimedPath) => boolean, or null when the task is not stacked / its branch is not on origin. The branch lookup
 // (a fetch) is cached per branch for the sweep: many children of one hub share it.
 function stackedExistsAtRef(repoRoot, task, cache) {
@@ -242,7 +273,9 @@ function stackedExistsAtRef(repoRoot, task, cache) {
   return ref ? (p) => !!resolveAtRef(repoRoot, ref, p) : null;
 }
 
-function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoRoot, corpusTasks } = {}) {
+function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoRoot, corpusTasks, knownRepoRoots } = {}) {
+  let repoRoots = knownRepoRoots;   // read the registry once per pass, and only when an invalid-premise hit needs it
+  const otherRepos = () => (repoRoots === undefined ? (repoRoots = defaultKnownRepoRoots()) : repoRoots);
   // One prefix-filter index per pass, so duplicate lookups don't rebuild it per task.
   const dupIndex = corpusTasks ? buildDupIndex(corpusTasks) : null;
   const stackedRefCache = new Map();
@@ -284,7 +317,7 @@ function findStalenessCandidates(tasks, coverage = {}, now = Date.now(), { repoR
         evidence.push(...impl.phraseHits);
       }
       const bad = invalidPremiseSignal(repoRoot, task, existsAtRef);
-      if (bad.hit) { reasons.push('invalid-premise'); evidence.push(...bad.evidence); }
+      if (bad.hit && !missingFilesLiveInNamedRepo(task, bad.missing, repoRoot, otherRepos())) { reasons.push('invalid-premise'); evidence.push(...bad.evidence); }
     }
 
     const dup = corpusTasks ? findDuplicateTask(task, corpusTasks, { index: dupIndex }) : null;
@@ -465,6 +498,7 @@ module.exports = {
   symbolDefinedInRepo,
   alreadyImplementedSignal,
   invalidPremiseSignal,
+  missingFilesLiveInNamedRepo,
   normalizeTaskTokens,
   findDuplicateTask,
   isDecomposeLoop,

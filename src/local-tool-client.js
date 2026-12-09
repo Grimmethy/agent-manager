@@ -87,6 +87,8 @@ const { KEEP_ALIVE } = require('./local-client.js'); // same keep_alive the /api
 const { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, withApplyLock, runBashTool, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS } = require('./local-tool-fs-tools.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS } = require('./local-tool-task-tools.js');
+const { findHubByLabel } = require('./hub-label-lookup.js');
+const { withToolTimeout } = require('./tool-timeout-log.js');
 
 // nextOffset = returnedThrough + 1, so paging visits every line exactly once. A first line that alone exceeds the ceiling is shown as a prefix and paging continues with the NEXT line.
 // -> { slice, truncated, returnedThrough }
@@ -497,8 +499,8 @@ const MODEL = process.env.LOCAL_MODEL;
 // HOLDER on this node child) takes the GPU at the 'interactive' priority class via the
 // arbiter -- ahead of every worker draft and reviewer vote, with the whole run holding a
 // place ticket (see the CLI entry). Any other caller of runPlanWithTools (an in-worker
-// agentic draft) keeps the plain reentrant flock; it is already inside the worker's own
-// 'draft' arbiter ticket.
+// agentic draft) takes a 'draft' arbiter ticket per model call (2026-12-08: it used to
+// keep the plain flock inside one whole-pass draft ticket, which starved interactive turns).
 const CHAT_IS_INTERACTIVE = !!process.env.AGENT_MANAGER_PRIORITY_HOLDER;
 function turnLock(instancesDir, fn) {
   if (CHAT_IS_INTERACTIVE) {
@@ -506,7 +508,11 @@ function turnLock(instancesDir, fn) {
     // shared a ticket dir or flock with the lane it is supposed to take over. The P40 lane is a different endpoint, so it is never touched.
     return gpuArbiter.withGpu(instancesDir, { cls: 'interactive', model: MODEL, lockKey: localOllamaLockKey(), phase: 'chat' }, fn);
   }
-  return withLock(instancesDir, fn, MODEL);
+  // Any other caller (a lane's agentic write draft) takes a 'draft' arbiter ticket for THIS model call only, on the same endpoint key, so
+  // an interactive chat/grill turn waiting for the GPU gets it between two of the draft's turns (the draft's whole pass is no longer locked:
+  // draft-context.js PER_CALL_LOCKED_PASSES). Nested inside a caller's own withGpu ticket the arbiter skips the queue (shouldSkipWait) and
+  // single-flight-lock.js re-grants the flock reentrantly.
+  return gpuArbiter.withGpu(instancesDir, { cls: 'draft', model: MODEL, lockKey: localOllamaLockKey(), phase: 'tool-turn' }, fn);
 }
 
 // Matches local-client.js's REQUEST_TIMEOUT_MS exactly -- was 1_800_000 (30 min) under the
@@ -597,7 +603,7 @@ const TOOLS = [
     type: 'function',
     function: {
       name: 'read_task',
-      description: 'Look up one pipeline task by its exact ID or a hub label of the form HUB\\d{4} (searches every queue state: drafting, pending, review, blocked, done, needs-clarification, awaiting-confirm, coordinating, approved, adhoc, and archived). With no "section", returns a summary (title, source, status, blockedReason, etc.) -- cheap, use this first. Pass "section" to pull one specific piece of the full content on demand instead of everything at once.',
+      description: 'Look up one pipeline task by its exact ID or a hub label of the form HUB\\d{4} (searches every queue state: drafting, pending, review, blocked, done, needs-clarification, awaiting-confirm, coordinating, approved, adhoc, and archived). With no "section", returns a summary (title, source, status, blockedReason, etc.) -- cheap, use this first. Pass "section" to pull one specific piece of the full content on demand instead of everything at once. If the lookup fails for a HUB#### label, retry once with the bare HUB label (this cheap filename scan is faster than a full state sweep) before asking the task owner where it lives.',
       parameters: {
         type: 'object',
         properties: {
@@ -667,7 +673,14 @@ function buildToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
     list_roots: () => listRootsTool(allowedRoots, readOnlyRoots),
     read_task: (args) => {
       const t = pipelineFor(args.project, { pipelineDir });
-      return t.error ? { error: t.error } : readTaskTool(t.pipelineDir, { taskId: args.taskId, section: args.section, offset: args.offset, limit: args.limit });
+      if (t.error) return { error: t.error };
+      const hubLabelRe = /^HUB[0-9]{4}$/;
+      const hubLabelQueues = hubLabelRe.test(args.taskId)
+        ? (() => { try { return findHubByLabel(t.pipelineDir, args.taskId); } catch { return []; } })()
+        : undefined;
+      const base = readTaskTool(t.pipelineDir, { taskId: args.taskId, section: args.section, offset: args.offset, limit: args.limit });
+      if (hubLabelQueues !== undefined) base.hubLabelQueues = hubLabelQueues;
+      return base;
     },
     search_tasks: (args) => {
       const search = { query: args.query, state: args.state, includeArchived: args.includeArchived, source: args.source };
@@ -1275,7 +1288,8 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
       result = { error: `unknown tool: ${name}. Available tools: ${Object.keys(toolHandlers).join(', ')}.` };
     } else {
       try {
-        result = await handler(args);
+        const runWithTimeout = withToolTimeout({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler: () => handler(args) });
+        result = await runWithTimeout();
       } catch (e) {
         result = { error: `tool ${name} failed: ${e.message}` };
       }
@@ -1537,6 +1551,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (activeTimingEntry) activeTimingEntry.forcedSummaryMs = (activeTimingEntry.forcedSummaryMs || 0) + (Date.now() - forcedT0);
     }
   };
+  // 2026-12-07 (premature-stop carry): this turn is sent with tools: [], and a cloud gateway then also tells the model it has no tools at all.
+  // Three cloud passes on 2026-12-03 read that as a fact about the whole pass, wrote 'I have no file read, edit, or shell tools here' and tagged
+  // BLOCKER-TYPE: infra-error after 3-6 working tool calls. Say plainly that the tools are withheld for this one turn only.
+  const TOOLS_WITHHELD_NOTE = 'Tools are withheld only for this summary turn: the tools you were offered earlier in this pass (file read, edit, write and shell) were real and available the whole time, so do not report a lack of tools as a fact about this pass or as an infra-error.';
   const runForcedSummaryTurnBody = async (reason = 'turns') => {
     turnStartLengths.push(messages.length);
     turnStartLogLengths.push(toolCallLog.length);
@@ -1580,7 +1598,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
     // trigger no longer fires for chat at all now.
     const content = isChatCaller
       ? `${leadIn} Using only what you have already learned, give your best complete answer now -- a real, substantive reply, not a placeholder or a single word.${budgetWarning}`
-      : `${leadIn} Using only what you have already learned, give your best final answer now and end with exactly one RESOLUTION: line plus the follow-up its format requires.${budgetWarning} If you never got far enough to implement or decide, use RESOLUTION: decompose (followed by the sub-task JSON array) or RESOLUTION: needs-human-decision (followed by the open question).`;
+      : `${leadIn} ${TOOLS_WITHHELD_NOTE} Using only what you have already learned, give your best final answer now and end with exactly one RESOLUTION: line plus the follow-up its format requires.${budgetWarning} If you never got far enough to implement or decide, use RESOLUTION: decompose (followed by the sub-task JSON array) or RESOLUTION: needs-human-decision (followed by the open question).`;
     // 'context' only: the earlier tool results may no longer be in the model's window, so hand it a compact digest of what it already did and tell it to report that.
     const digestBlock = reason === 'context' && toolCallLog.length
       ? `\n\nHere is a compact log of the ${toolCallLog.length} tool call(s) you ALREADY completed this run. You have already made these tool calls; report their results to the user instead of saying you lost context or did not finish:\n${renderToolLogDigest(buildToolLogDigest(toolCallLog))}`
@@ -1856,6 +1874,9 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       // only a genuinely degenerate (empty or near-empty) final answer gets one retry,
       // and that retry never mentions RESOLUTION.
       if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content)) {
+        // Keep the stopping message in the history: the forced turn says "Your last message ended without a RESOLUTION: line", and without this
+        // push the model was shown two user messages in a row and no "last message" at all (seen in the 2026-12-03 premature-stop trajectories).
+        if (content.trim()) messages.push({ role: 'assistant', content });
         return runForcedSummaryTurn('voluntary-stop');
       }
       // Chat's own safety net: a voluntary stop that produced next to nothing (the "I" /

@@ -210,13 +210,13 @@ function invalidPremiseSignal(repoRoot, task, existsAtRef = null) {
     const missingOwn = own.filter((p) => !existsAnywhere(repoRoot, p, existsAtRef));
     if (missingOwn.length !== own.length) return { hit: false, evidence: [] };
     if (titleSaysCreate(task)) return { hit: false, evidence: [] };   // it creates them: absent is the expected state
-    return { hit: true, evidence: [`every file this task's Files line names is absent from the repo: ${missingOwn.join(', ')}`] };
+    return { hit: true, evidence: [`every file this task's Files line names is absent from the repo: ${missingOwn.join(', ')}`], missing: missingOwn };
   }
   const named = candidateFilePaths(task).filter((p) => p !== ownCreateTarget);
   if (named.length === 0) return { hit: false, evidence: [] };
   const missing = named.filter((p) => !existsAnywhere(repoRoot, p, existsAtRef));
   if (missing.length !== named.length) return { hit: false, evidence: [] };
-  return { hit: true, evidence: [`every file this task names is absent from the repo: ${missing.join(', ')}`] };
+  return { hit: true, evidence: [`every file this task names is absent from the repo: ${missing.join(', ')}`], missing };
 }
 
 function isDecomposeLoop(task) {

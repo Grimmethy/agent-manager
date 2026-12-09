@@ -955,7 +955,7 @@ function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallRespons
     const resolved = require.resolve(relId);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
   };
-  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
     delete require.cache[require.resolve(relId)];
   }
   const sentBodies = [];
@@ -972,16 +972,35 @@ function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallRespons
     postJsonStream: async () => { throw new Error('streaming path not exercised in this test'); },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  const arbCalls = [];
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, opts, f) => { arbCalls.push(opts); return f({ cancelled: () => false }); }, holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: localCallResponse }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
-    return fn(mod, dir, { sentBodies });
+    return fn(mod, dir, { sentBodies, arbCalls });
   } finally {
-    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
   }
 }
+
+// 2026-12-08 (the 600 s local-turn wait): a non-interactive caller (a lane's agentic write draft) takes a 'draft' arbiter ticket on the
+// Ollama ENDPOINT key for every model call, so an interactive chat/grill turn gets the GPU between two of the draft's turns.
+test('runPlanWithTools (non-interactive): every model call takes a draft-class arbiter ticket on the endpoint lock key', async () => {
+  const { localOllamaLockKey } = require('./lib/ollama-lock-key.js');
+  await withMockedChat([
+    { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_roots', arguments: {} } }] },
+    { role: 'assistant', content: 'done' },
+  ], async (mod, _dir, { arbCalls }) => {
+    await mod.runPlanWithTools({ prompt: 'hi' });
+    assert.ok(arbCalls.length >= 2, `one ticket per model call, got ${arbCalls.length}`);
+    for (const o of arbCalls) {
+      assert.equal(o.cls, 'draft');
+      assert.equal(o.lockKey, localOllamaLockKey());
+    }
+  });
+});
 
 // --- concept-build self-report (2026-09-06) -------------------------------------------
 
@@ -1119,6 +1138,23 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
     // must NOT claim the model was out of turns -- it wasn't, it just omitted the sentinel
     assert.doesNotMatch(last.messages[last.messages.length - 1].content, /out of turns/i);
     assert.match(last.messages[last.messages.length - 1].content, /RESOLUTION/);
+  });
+});
+
+test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
+  const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
+  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    const last = sentBodies[sentBodies.length - 1];
+    assert.deepEqual(last.tools, []);
+    const msgs = last.messages;
+    assert.match(msgs[msgs.length - 1].content, /Tools are withheld only for this summary turn/);
+    assert.match(msgs[msgs.length - 1].content, /do not report a lack of tools as a fact about this pass/);
+    assert.equal(msgs[msgs.length - 2].role, 'assistant', 'the message the forced turn calls "your last message" is in the history');
+    assert.equal(msgs[msgs.length - 2].content, 'Next I will write the change.');
   });
 });
 
@@ -1860,7 +1896,7 @@ async function withMockedStreamingChat(turnsOfLines, fn) {
     const resolved = require.resolve(relId);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
   };
-  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
     delete require.cache[require.resolve(relId)];
   }
   stub('./ollama-http.js', {
@@ -1871,13 +1907,14 @@ async function withMockedStreamingChat(turnsOfLines, fn) {
     },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, _opts, f) => f({ cancelled: () => false }), holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: 'fallback' }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
     return await fn(mod, dir);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
   }

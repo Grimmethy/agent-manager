@@ -156,3 +156,70 @@ test('the pre-vote module does not require review-task.js (no import cycle)', ()
   const graph = buildGraph(path.join(__dirname, '..'));
   assert.equal(graph.all['src/review-prevote-checks.js'].includes('src/review-task.js'), false);
 });
+
+// Unnamed-deletion gate (2026-12-09, agent-manager task ...1796787293658). The fixture is the real file list of the pipeline-ops hand carry @15e79f1
+// (5 new grill-review files, and 4 merged dedupe-gate files deleted that the task never named), trimmed to its headers and first hunk lines.
+const DELETION_FIXTURE = fs.readFileSync(path.join(__dirname, 'fixtures', 'unnamed-deletion-15e79f1.diff'), 'utf8');
+const GRILL_FF1_TITLE = 'FF-1 Grill checklist reviewer: find the failure classes in a proposal (hand carry)';
+
+test('unnamedDeletionGate blocks the real 15e79f1 patch before the vote and names all four deleted files', () => {
+  clearRegistry();
+  const ctx = Fx.ctx({ task: Fx.task({ title: GRILL_FF1_TITLE, rawDiff: DELETION_FIXTURE, promptContext: { rawText: 'Build src/overseer-grill-review.js and its test.' } }), factCheckVerdict: 'flagged' });
+  const r = prevote.unnamedDeletionGate(ctx);
+  assert.equal(r.verdict, 'blocked');
+  assert.equal(r.blockedStage, 'review');
+  assert.equal(r.factCheckVerdict, 'flagged');
+  assert.match(r.blockedReason, /^Deterministic gate: unnamed-deletion -- the diff deletes 4 file\(s\)/);
+  for (const f of ['bin/dedupe-gate.js', 'bin/dedupe-gate.test.js', 'src/dedupe-gate.js', 'src/dedupe-gate.test.js']) assert.ok(r.blockedReason.includes(f), f);
+  assert.ok(!r.blockedReason.includes('overseer-grill-review'), 'a created file is never listed');
+  assert.equal(ctx.task.reviewProvider, 'deterministic-unnamed-deletion');
+  assert.equal(ctx.outcomes[0].outcome, 'rejected');
+  assert.equal(ctx.task.history.at(-1).stage, 'blocked');
+});
+
+test('unnamedDeletionGate allows a deletion the task text names (path or basename), and lets a diff with no deletion through', () => {
+  clearRegistry();
+  const named = Fx.ctx({ task: Fx.task({ title: GRILL_FF1_TITLE, rawDiff: DELETION_FIXTURE,
+    promptContext: { rawText: 'Remove bin/dedupe-gate.js, bin/dedupe-gate.test.js, src/dedupe-gate.js and dedupe-gate.test.js; they move to another repo.' } }) });
+  assert.equal(prevote.unnamedDeletionGate(named), null);
+  const add = 'diff --git a/src/new.js b/src/new.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.js\n@@ -0,0 +1 @@\n+x\n';
+  assert.equal(prevote.unnamedDeletionGate(Fx.ctx({ task: Fx.task({ rawDiff: add }) })), null);
+  assert.equal(prevote.unnamedDeletionGate(Fx.ctx({ task: Fx.task({}) })), null, 'no diff, nothing to check');
+});
+
+test('unnamedDeletionGate: the plan or the draft summary naming a file does not justify deleting it; only the task text does', () => {
+  clearRegistry();
+  const ctx = Fx.ctx({ task: Fx.task({ title: GRILL_FF1_TITLE, rawDiff: DELETION_FIXTURE, planResponse: 'delete src/dedupe-gate.js bin/dedupe-gate.js dedupe-gate.test.js',
+    implementResponse: 'removed src/dedupe-gate.js, src/dedupe-gate.test.js, bin/dedupe-gate.js, bin/dedupe-gate.test.js', promptContext: { rawText: 'Build the reviewer.' } }) });
+  assert.equal(prevote.unnamedDeletionGate(ctx).verdict, 'blocked');
+});
+
+test('unnamedDeletionGate advisory and off modes, and runPreVoteChecks runs it before the edit-set gate', () => {
+  clearRegistry();
+  const mk = () => Fx.ctx({ task: Fx.task({ title: GRILL_FF1_TITLE, rawDiff: DELETION_FIXTURE, implementResponse: BAD_JS }) });
+  const adv = mk();
+  Fx.withEnv('AGENT_MANAGER_UNNAMED_DELETION_GATE', 'advisory', () => assert.equal(prevote.unnamedDeletionGate(adv), null));
+  assert.equal(adv.task.history.at(-1).stage, 'advisory');
+  assert.match(adv.task.history.at(-1).detail, /unnamed-deletion/);
+  const off = mk();
+  Fx.withEnv('AGENT_MANAGER_UNNAMED_DELETION_GATE', 'off', () => assert.equal(prevote.unnamedDeletionGate(off), null));
+  assert.equal(off.task.history.length, 0);
+  const none = () => ({ inert: [], overlaps: [], uses: [], paths: [] });
+  const both = mk();
+  Object.assign(both, { verifyDiffFn: none, findInertFn: none, findOverlapFn: none, findUndefinedFn: none, findSkipPathsFn: none });
+  assert.equal(prevote.runPreVoteChecks(both).verdict, 'blocked');
+  assert.equal(both.task.reviewProvider, 'deterministic-unnamed-deletion', 'the deletion gate runs before the edit-set syntax gate');
+});
+
+test('unnamedDeletionGate: a diff adding 1 file and deleting 2 unnamed files is refused and the reason lists both', () => {
+  clearRegistry();
+  const rawDiff = [
+    'diff --git a/src/added.js b/src/added.js', 'new file mode 100644', '--- /dev/null', '+++ b/src/added.js', '@@ -0,0 +1 @@', '+module.exports = 1;',
+    'diff --git a/src/first-gone.js b/src/first-gone.js', 'deleted file mode 100644', '--- a/src/first-gone.js', '+++ /dev/null', '@@ -1 +0,0 @@', '-a',
+    'diff --git a/lib/second-gone.py b/lib/second-gone.py', 'deleted file mode 100644', '--- a/lib/second-gone.py', '+++ /dev/null', '@@ -1 +0,0 @@', '-b',
+  ].join('\n');
+  const ctx = Fx.ctx({ task: Fx.task({ title: 'add src/added.js', rawDiff, promptContext: { rawText: 'Create src/added.js.' } }) });
+  const r = prevote.unnamedDeletionGate(ctx);
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.blockedReason, /deletes 2 file\(s\) the task text does not name: src\/first-gone\.js, lib\/second-gone\.py\./);
+});

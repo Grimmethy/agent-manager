@@ -230,6 +230,8 @@ from app_source_plugin_helpers import (  # noqa: F401
     _validate_catalog_pricing,
     _validate_catalog_source,
     _validate_plugin_tab,
+    _validate_plugin_url,
+    _validate_plugin_process,
     _version_tuple,
     validate_plugin_catalog,
 )
@@ -2340,6 +2342,10 @@ def _hub_and_piece_for_branch(qdir, branch, commit_task_ids):
                     break
         if d.get("branch") == branch or piece_id is not None:
             return _summarize_hub(d, hstate), piece_id
+        # A sub-task that was run on its own branch (per-sub-task `branch` field, see
+        # Docs/PARALLEL_HUB_BRANCHES.md) also identifies the hub that owns it.
+        if any(isinstance(st, dict) and st.get("branch") == branch for st in (d.get("subTasks") or [])):
+            return _summarize_hub(d, hstate), None
         sub_ids = {st.get("id") for st in (d.get("subTasks") or []) if isinstance(st, dict)}
         if task_set & sub_ids:
             return _summarize_hub(d, hstate), None

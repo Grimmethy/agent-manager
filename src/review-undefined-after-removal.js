@@ -120,6 +120,8 @@ function removedDeclarations(text) {
   while ((m = objRe.exec(t))) add(listNames(m[1]));
   const arrRe = /\b(?:const|let|var)\s*\[([^\]]*)\]\s*=/g;
   while ((m = arrRe.exec(t))) add(listNames(m[1]));
+  const destructHeadRe = /\b(?:const|let|var)\s*([\[{])([^\]}]*)[\]}]\s*(?=[=;)]|\bof\b|\bin\b)/g;
+  while ((m = destructHeadRe.exec(t))) add(listNames(m[2]));
   const plainRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g;
   while ((m = plainRe.exec(t))) add([m[1]]);
   const fnRe = /\b(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g;

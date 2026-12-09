@@ -378,3 +378,25 @@ test('classifyStaleTask still returns invalid-premise for missing-file reference
   assert.equal(result.reason, 'invalid-premise');
   assert.equal(result.confidence, 'high');
 });
+
+// HUB0959-04: sweep passes knownRepoRoots through, so files that live in a named registered repo are not flagged invalid-premise.
+test('HUB0959-04: sweep does not flag invalid-premise when the named files live in a registered repo the task names', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'adhoc-stale-repo-'));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'adhoc-stale-other-'));
+  fs.mkdirSync(path.join(other, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'docs', 'deploy-guide.md'), 'x');
+  const task = (id) => exhaustedTask(id, { promptContext: { rawText: 'In the questforge repo, update docs/deploy-guide.md for the changed port.' } });
+  const vote = async () => ({ verdict: 'yes' });
+
+  const flagged = tmpPipeline();
+  writeTask(flagged, 'blocked', task('qf-a'));
+  await sweep({ pipelineDir: flagged, repoRoot: repo, majorityVote: vote, now: Date.now(), knownRepoRoots: [] });
+  const a = readTask(flagged, 'blocked', 'qf-a');
+  assert.equal(a.stalenessFlag && a.stalenessFlag.reason, 'invalid-premise');
+
+  const clean = tmpPipeline();
+  writeTask(clean, 'blocked', task('qf-b'));
+  await sweep({ pipelineDir: clean, repoRoot: repo, majorityVote: vote, now: Date.now(), knownRepoRoots: [{ name: 'questforge', root: other }] });
+  const b = readTask(clean, 'blocked', 'qf-b');
+  assert.notEqual(b.stalenessFlag && b.stalenessFlag.reason, 'invalid-premise');
+});

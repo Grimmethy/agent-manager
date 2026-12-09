@@ -221,9 +221,16 @@ mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"
 # silently swallowed and re-applied in an infinite loop.
 ensure_blocked_reason() {
   local task_path="$1" fallback_note="${2:-}" stderr_capture="${3:-}"
+  local exit_status="${APPLY_EXIT_STATUS:-1}" filtered_stderr="" no_text_reason=""
+  # Drop git housekeeping notices (auto-gc, gc.log) so they never become the stored blockedReason.
+  filtered_stderr="$(printf '%s\n' "$stderr_capture" | grep -v -E 'Auto packing the repository|git help gc|gc\.log' || true)"
+  if [[ -z "${filtered_stderr//[[:space:]]/}" ]]; then
+    filtered_stderr=""
+    no_text_reason="apply failed with no error text (exit code ${exit_status})"
+  fi
   node -e '
     const fs = require("fs");
-    const [p, fallback, stderr] = process.argv.slice(1);
+    const [p, fallback, stderr, noText, rawStderr] = process.argv.slice(1);
     try {
       const task = JSON.parse(fs.readFileSync(p, "utf8"));
       if (task.blockedReason) process.exit(0); // already has a real reason -- nothing to backstop
@@ -234,7 +241,7 @@ ensure_blocked_reason() {
         const lines = stderr.trim().split("\n").slice(-40).join("\n");
         const trimmed = lines.length > 1500 ? lines.slice(0, 1500) + "..." : lines;
         // Check if this is a transient git timeout (keep old behaviour for these)
-        const isTransient = /fatal: unable to access.*timed out|fatal: index pack exited with fatal signal|git timeout|Could not read from remote repository.*Connection timed out|ssh: connect to host.*Operation timed out/i.test(stderr);
+        const isTransient = /fatal: unable to access.*timed out|fatal: index pack exited with fatal signal|git timeout|Could not read from remote repository.*Connection timed out|ssh: connect to host.*Operation timed out/i.test(rawStderr || stderr);
         if (isTransient) {
           reason = `apply-task.sh backstop: transient git timeout -- ${trimmed}`;
         } else {
@@ -256,6 +263,7 @@ ensure_blocked_reason() {
       } else {
         reason = "apply-task.sh backstop: no blockedReason was ever recorded for this failure (likely a SIGKILL mid-apply) and no output was captured either -- check apply-task.log around this task'\''s timestamp for the real cause.";
       }
+      if (!hasStderr && noText) reason = noText;
       task.blockedReason = reason;
       task.blockedStage = task.blockedStage || "apply";
       task.history = Array.isArray(task.history) ? task.history : [];
@@ -264,7 +272,7 @@ ensure_blocked_reason() {
       task.history.push({ stage: "apply-failed", at: new Date().toISOString(), detail: reason });
       fs.writeFileSync(p, JSON.stringify(task, null, 2));
     } catch (e) { /* best-effort -- never block the real mv on this backstop */ }
-  ' "$task_path" "$fallback_note" "$stderr_capture" 2>/dev/null || true
+  ' "$task_path" "$fallback_note" "$filtered_stderr" "$no_text_reason" "$stderr_capture" 2>/dev/null || true
 }
 
 # Split approved tasks into directToMain triage tasks (candidate-doc appends -- batchable
@@ -286,6 +294,7 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
   printf '[apply-task] batching %s directToMain triage task(s) into one commit...\n' "${#direct_files[@]}"
   # Capture stderr separately so we can record it in blockedReason on failure
   batch_result="$(node "${REPO_DIR}/src/apply-task.js" --batch "${direct_files[@]}" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  APPLY_EXIT_STATUS=$?
   batch_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
   rm -f "${TEMP_DIR}/apply-stderr-${$}.tmp"
   # One TSV line per task: <path>\t<succeeded 1|0>\t<needsConfirmation 1|0>\t<coordinating 1|0>\t<note>
@@ -336,6 +345,7 @@ for file in "${other_files[@]}"; do
   printf '[apply-task] applying %s...\n' "$task_id"
 
   result="$(node "${REPO_DIR}/src/apply-task.js" "$file" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  APPLY_EXIT_STATUS=$?
   apply_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
   rm -f "${TEMP_DIR}/apply-stderr-${$}.tmp"
   succeeded="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.succeeded?"true":"false")}catch(e){console.log("false")}')"

@@ -890,6 +890,17 @@ def _emit_branch_merged(qdir, branch, task_id):
         logging.getLogger(__name__).warning("queue-events: branch_merged not journaled for %s: %s", branch, exc)
 
 
+def _enqueue_released_dependents(qdir, task_id):
+    """FF-11: task_id just merged, so every task in this project whose dependsOn is now fully merged becomes claimable: give each its dispatch entry
+    (dispatch_enqueue.py starts scripts/dispatch-enqueue.js --dependents-of in the background). Never fails the merge."""
+    try:
+        from dispatch_enqueue import enqueue_dependents
+        enqueue_dependents(task_id, Path(os.path.abspath(str(qdir))).parent)
+    except Exception as exc:  # noqa: BLE001 -- the merge already happened
+        import logging
+        logging.getLogger(__name__).warning("dispatch enqueue of dependents of %s skipped: %s", task_id, exc)
+
+
 def _guarded_post_merge_step(step, warnings, action):
     """Run one step that happens AFTER a merge landed on origin. A git timeout, a git failure or a write error is
     appended to `warnings` as a plain sentence and None is returned; it never propagates (the merge is done, a 500 would
@@ -957,6 +968,7 @@ def _record_merge_in_task_file(branch, main_branch, qdir=None):
                     logger.error("Failed to persist merge-state for branch %r to %s: %s", branch, candidate, exc)
                     raise
                 _emit_branch_merged(qdir, branch, task_id)    # announced only after the merge-state write succeeded
+                _enqueue_released_dependents(qdir, task_id)   # FF-11: after mergedAt is on disk, so the dependency check sees it
             break
 
 
@@ -996,6 +1008,15 @@ def _record_merge_in_task_log(repo_root, branch, main_branch, qdir=None):
         task_log_path.write_text(json.dumps(log_data, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
         logger.warning("Non-fatal: could not record merge disposition in task-logs/%s.json: %s", task_id, exc)
+
+
+_NETWORK_GIT_ERROR_PHRASES = ("could not resolve host", "temporary failure in name resolution", "connection timed out", "connection refused")
+
+
+def _is_network_git_error(exc):
+    """True when a git failure's text names a network-level cause (DNS failure, timeout, refused connection). Pure: no git calls and no I/O, so any route's push step can reuse it."""
+    text = str(exc).lower()
+    return any(phrase in text for phrase in _NETWORK_GIT_ERROR_PHRASES)
 
 
 def _git_busy_response(step, exc, changed):
@@ -1046,6 +1067,8 @@ def api_git_merge_branch(branch):
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("merging the branch", e, changed=True)
     except RuntimeError as e:
+        if _is_network_git_error(e):  # nothing was pushed: a retryable 503, not an unexplained 500
+            return jsonify({"succeeded": False, "retryable": True, "reason": "network", "detail": str(e)}), 503
         return jsonify({"succeeded": False, "reason": str(e)}), 500
 
     # The merge is already on origin here, so nothing below may turn the response into a failure: each step is guarded on its own, a
@@ -1096,6 +1119,9 @@ def api_git_merge_branch(branch):
     except Exception:
         logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
 
+    # Plugins the merge left behind; the UI offers the same Restart button for these.
+    restart_available = list(restart_needed)
+
     totalS = round(time.monotonic() - _t_start, 1)
 
     try:
@@ -1115,6 +1141,7 @@ def api_git_merge_branch(branch):
         "liveSync": live_sync,
         "warnings": warnings,
         "restartNeeded": restart_needed,
+        "restartAvailable": restart_available,
         "timings": {
             "validateS": validateS,
             "mergeS": mergeS,

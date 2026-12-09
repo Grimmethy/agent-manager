@@ -57,3 +57,30 @@ test('entry for another lane type is not returned', () => {
   const onDisk = JSON.parse(fs.readFileSync(q.file, 'utf8'));
   assert.strictEqual(onDisk[0].claimedBy, undefined);
 });
+
+// FF-12: a lane passes over entries it found not claimable in their own project a moment ago (AGENT_MANAGER_DISPATCH_SKIP).
+test('AGENT_MANAGER_DISPATCH_SKIP: a listed entry is passed over (left unclaimed) and the next one is claimed', () => {
+  const q = tempQueue();
+  fs.writeFileSync(q.file, JSON.stringify([entry('e1', 'T-STUCK', ['ornith']), Object.assign(entry('e2', 'T-NEXT', ['ornith']), { id: '22222222-2222-4222-8222-222222222222' })]));
+  const res = spawnSync(process.execPath, [CLI, 'worker-3090', 'ornith'], {
+    encoding: 'utf8',
+    env: Object.assign({}, process.env, { AGENT_MANAGER_DISPATCH_QUEUE: q.file, AGENT_MANAGER_DISPATCH_SKIP: 'T-OTHER, T-STUCK' }),
+  });
+  assert.strictEqual(res.status, 0, res.stderr);
+  assert.strictEqual(JSON.parse(res.stdout.trim()).taskId, 'T-NEXT');
+  const onDisk = JSON.parse(fs.readFileSync(q.file, 'utf8'));
+  assert.strictEqual(onDisk[0].claimedBy, undefined);
+  assert.strictEqual(onDisk[1].claimedBy, 'worker-3090');
+});
+
+test('AGENT_MANAGER_DISPATCH_SKIP empty or unset: nothing is passed over', () => {
+  const q = tempQueue();
+  fs.writeFileSync(q.file, JSON.stringify([entry('e1', 'T-FIRST', ['ornith'])]));
+  const res = spawnSync(process.execPath, [CLI, 'worker-3090', 'ornith'], {
+    encoding: 'utf8',
+    env: Object.assign({}, process.env, { AGENT_MANAGER_DISPATCH_QUEUE: q.file, AGENT_MANAGER_DISPATCH_SKIP: '' }),
+  });
+  assert.strictEqual(JSON.parse(res.stdout.trim()).taskId, 'T-FIRST');
+  assert.deepStrictEqual(require('./dispatch-claim.js').skipList(' a, ,b '), ['a', 'b']);
+  assert.deepStrictEqual(require('./dispatch-claim.js').skipList(undefined), []);
+});
