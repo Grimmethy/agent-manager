@@ -29,6 +29,7 @@ const APPROVED_PASS_SET = new Set([
   'revise', 'harness-search', 'local-agentic', 'ram', 'gpu-session',
   'model-warmup', 'endpoint-unreachable',
   'draft', 'dial', 'planlimit',
+  'site-in-use', // rx580 FF-3: a lane whose model host is paused because its website is in use (scripts/local-worker.sh host-pause block)
   // The labels src/lib/draft-context.js maybeLocked / maybeLockedOn receive from their call sites (written as the heartbeat currentPass there).
   // They were missing when the allowlist landed (HUB1142 1/3), which made every draft that reached one of them throw and block.
   'orient', 'plan-critique', 'implement-retry', 'decompose-check', 'candidate-premise', 'deep-dive-grounding', 'local-agentic-write',

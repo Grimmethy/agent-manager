@@ -147,6 +147,51 @@ function cloudLaneOffError(urlString, env = process.env, deps = guardDeps) {
   }
 }
 
+// A lane whose model runs on ANOTHER machine stops at once when that machine's site is in use (rx580 FF-3, owner 2026-12-09: "a force quit when someone
+// accesses any of the hosted websites"). The lane names its model host with lanes.json "node" (env AGENT_MANAGER_LANE_NODE, src/lanes.js); the host's
+// pause comes from wok's node registry (src/host-pause.js). Only for a lane process calling its OWN model endpoint (env OLLAMA_URL): every other call is
+// untouched. A call is refused before it is written while the host is paused, and a call already in flight is stopped the moment the pause lands (an
+// fs.watch on the registry, no timer), with this message, which scripts/local-worker.sh matches to send the task back to pending/ uncounted and unload
+// the model. Kill switch AGENT_MANAGER_HOST_PAUSE_STOPS_CALLS=false. Any failure of the check means "not paused": it must never break a call.
+const hostPauseDeps = {
+  hostPause: (node, env) => require('./host-pause.js').hostPause(node, env),
+  watchHostPause: (node, cb, env) => require('./host-pause.js').watchHostPause(node, cb, env),
+};
+function hostPauseMessage(node) {
+  return `lane host ${node} is paused (site in use): model call stopped`;
+}
+function hostPauseTarget(urlString, env) {
+  try {
+    const node = String(env.AGENT_MANAGER_LANE_NODE || '').trim();
+    if (!node || !env.AGENT_MANAGER_INSTANCE_ID || !env.OLLAMA_URL) return null;
+    if (String(env.AGENT_MANAGER_HOST_PAUSE_STOPS_CALLS || '').trim().toLowerCase() === 'false') return null;
+    if (new URL(urlString).origin !== new URL(env.OLLAMA_URL).origin) return null;
+    return node;
+  } catch (_) {
+    return null;
+  }
+}
+function hostPausedError(urlString, env = process.env, deps = hostPauseDeps) {
+  try {
+    const node = hostPauseTarget(urlString, env);
+    if (!node || !deps.hostPause(node, env)) return null;
+    return taggedError(hostPauseMessage(node), OLLAMA_ERROR_CODES.CONNECTION_ERROR, { hostPaused: true, node });
+  } catch (_) {
+    return null;
+  }
+}
+// Starts the in-flight watch for one call; stop(err) runs once when the host pauses. Returns a close function (a no-op when nothing is watched).
+function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps) {
+  try {
+    const node = hostPauseTarget(urlString, env);
+    if (!node) return () => {};
+    const w = deps.watchHostPause(node, () => stop(taggedError(hostPauseMessage(node), OLLAMA_ERROR_CODES.CONNECTION_ERROR, { hostPaused: true, node })), env);
+    return () => { try { w.close(); } catch (_) { /* already closed */ } };
+  } catch (_) {
+    return () => {};
+  }
+}
+
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
@@ -164,6 +209,9 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
 function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
+  const paused = hostPausedError(urlString);
+  if (paused) return Promise.reject(paused);
+  let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(bodyObj);
   return new Promise((resolve, reject) => {
@@ -220,9 +268,10 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
     });
     req.on('timeout', () => { req.destroy(taggedError(`Ollama request timed out after ${timeoutMs}ms`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs })); });
     req.on('error', (e) => reject(isAlreadyTagged(e) ? e : taggedError(e.message, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { nodeCode: e.code })));
+    unguard = guardHostPause(urlString, (err) => { reject(err); req.destroy(err); });
     req.write(payload);
     req.end();
-  });
+  }).finally(() => unguard());
 }
 
 /**
@@ -254,6 +303,9 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opt
 function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
+  const paused = hostPausedError(urlString);
+  if (paused) return Promise.reject(paused);
+  let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(Object.assign({}, bodyObj, { stream: true }));
   return new Promise((resolve, reject) => {
@@ -299,9 +351,10 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
     });
     req.on('timeout', () => { req.destroy(taggedError(`Ollama request timed out after ${timeoutMs}ms`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs })); });
     req.on('error', (e) => reject(isAlreadyTagged(e) ? e : taggedError(e.message, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { nodeCode: e.code })));
+    unguard = guardHostPause(urlString, (err) => { reject(err); req.destroy(err); });
     req.write(payload);
     req.end();
-  });
+  }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps };
+module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };

@@ -312,6 +312,33 @@ rm -f "$draft_out"
     mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] cloud lane switched off while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
     TICK_HAD_INFRA_FAILURE=true
+  elif grep -qE "lane host [a-z0-9][a-z0-9-]* is paused \(site in use\): model call stopped" <<< "$draft_result"; then
+    # Host pause (rx580 FF-3, owner 2026-12-09: "a force quit when someone accesses any of the hosted websites"). This lane's model runs on another
+    # machine (lanes.json "node") and that machine's site came into use, so src/ollama-http.js stopped the model call (before it was written, or in flight)
+    # with this message. That is the host going away for a while, not a failure of the task: no draftFailureCount, no infra-requeue round, no block, and any
+    # draft attempt the stopped pass recorded is taken back off. The task goes straight back to pending/ for any lane, and the model is unloaded from the
+    # host at once through the GPU arbiter (src/gpu-arbiter.js unloadLane) so the site gets the memory. The pattern is pinned to the real message by
+    # scripts/local-worker-host-pause.test.js. The top-of-tick host-pause block below then keeps this lane from claiming until the host is quiet.
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      const MARK = /lane host [a-z0-9][a-z0-9-]* is paused \(site in use\): model call stopped/;
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (Array.isArray(o.draftAttempts)) {
+          while (o.draftAttempts.length && MARK.test(JSON.stringify(o.draftAttempts[o.draftAttempts.length - 1]))) o.draftAttempts.pop();
+          if (!o.draftAttempts.length) delete o.draftAttempts;
+        }
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: " + String((process.argv[2].match(MARK) || [""])[0]) + " -- no draft attempt recorded, not counted against this task" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$draft_result"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] model host paused (site in use) while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
+    unload_lane_model "site in use"
+    TICK_HAD_INFRA_FAILURE=true
   elif quota_resume="$(printf '%s' "$draft_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$wpath" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
     # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a draft failure
     # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in drafting/ and the existing per-tick
@@ -610,6 +637,14 @@ CONSECUTIVE_INFRA_FAILURES=0
 # 2026-12-02 17:53Z) sat in drafting/worker-cloud2/ for 2h50m with no route to release it. Same shape as the switched-off-mid-draft release: one history
 # line, mv -n (an existing pending/ copy is never overwritten), no draft attempt, no failure count. Runs only at the top of an off tick, so nothing in this
 # process is drafting the item.
+HOST_PAUSED_TICKS=0
+# unload_lane_model <why>: unload this lane's model from its own host through the GPU arbiter (src/gpu-arbiter.js unloadLane, rx580 FF-2); it logs one line
+# and never fails the tick. Only lanes that name a model host (AGENT_MANAGER_LANE_NODE) ever call it.
+unload_lane_model() {
+  [[ -n "${AGENT_MANAGER_LANE_NODE:-}" ]] || return 0
+  node -e 'require(process.argv[1]).unloadLane(process.argv[2]).then(() => {}, () => {})' "${PACKAGE_SRC_DIR}/gpu-arbiter.js" "$INSTANCE_ID" >>"$LOG_FILE" 2>&1 || true
+  printf '[worker-%s] %s: asked the GPU arbiter to unload this lane'"'"'s model from its host\n' "$INSTANCE_ID" "$1" >&2
+}
 release_drafting_leftovers_while_off() {
   local why="$1" dir="${QUEUE_DIR}/drafting/${INSTANCE_ID}" name wpath
   # 1) Release pinned tasks that are stuck in their OWN project's drafting/<lane>/ folder
@@ -1032,6 +1067,26 @@ while :; do                                                                     
   if (( DIAL_OFF_TICKS > 0 )); then
     printf '[worker-%s] the cloud-agent dial now includes this lane after %s tick(s) off; resuming.\n' "$INSTANCE_ID" "$DIAL_OFF_TICKS" >&2
     DIAL_OFF_TICKS=0
+  fi
+  # Host pause (rx580 FF-3): this lane's model runs on another machine (lanes.json "node") whose site is in use right now (src/host-pause.js reads that
+  # node's heartbeat in wok's node registry). Claim, resume and borrow NOTHING; a task left in this lane's drafting/ goes back to pending/ uncounted, and on
+  # the first such tick the model is unloaded from the host (src/gpu-arbiter.js unloadLane). Heartbeat status disabled with pass "site-in-use" so the
+  # Workers tab can say why. When the host has been quiet for its idle window (10 minutes on grimm, FF-1) the pause clears there and this lane resumes.
+  if host_pause_info="$(node "${PACKAGE_SRC_DIR}/host-pause.js" lane "$INSTANCE_ID" 2>/dev/null)"; then
+    if (( HOST_PAUSED_TICKS == 0 )); then
+      printf '[worker-%s] paused: model host site in use %s -- claiming nothing until it is quiet\n' "$INSTANCE_ID" "$host_pause_info" >&2
+      unload_lane_model "site in use"
+    fi
+    HOST_PAUSED_TICKS=$((HOST_PAUSED_TICKS + 1))
+    release_drafting_leftovers_while_off "model host paused (site in use)"
+    write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "site-in-use" "$STARTED_AT"
+    if "$ONCE"; then exit 0; fi
+    sleep "${AGENT_MANAGER_SWITCHED_OFF_PAUSE_S:-${ORC_TICK_SECS:-30}}"
+    continue
+  fi
+  if (( HOST_PAUSED_TICKS > 0 )); then
+    printf '[worker-%s] model host quiet again after %s tick(s) paused; resuming.\n' "$INSTANCE_ID" "$HOST_PAUSED_TICKS" >&2
+    HOST_PAUSED_TICKS=0
   fi
   # Plan-limit hold (src/cloud-plan-limit.js): a cloud lane whose cloud-providers gateway is at its plan limit claims nothing this tick -- no claim, no resume, no review (cloud_take_review below
   # runs after this) -- instead of claiming a task, getting HTTP 429 and parking it as deferred until the window resets. Heartbeat status disabled with pass "planlimit" (the Workers tab can
