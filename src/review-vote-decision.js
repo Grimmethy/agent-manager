@@ -15,6 +15,8 @@ async function runVoteAndDecide(ctx) {
   await waitForLocalAvailability(instancesDir);
 
   const verdictPrompt = buildVerdictPrompt(task, factCheck, groundingText);
+  // REJECT votes that withdraw their objection or falsely call a declared name undefined are not counted (src/review-vote-discount.js).
+  const voteOpts = { diffText: typeof task.rawDiff === 'string' && task.rawDiff ? task.rawDiff : String(task.implementResponse || ''), discounted: [] };
   // minAgreeing: 2 of 3 -- a genuine majority, matching majorityVote()'s own documented
   // default and intent (an ABSOLUTE count of agreeing real votes, guarding against e.g. 1
   // real + 2 degenerate votes looking like a confident 1-0 consensus -- see that function's
@@ -26,7 +28,7 @@ async function runVoteAndDecide(ctx) {
   // actually unclear.
   const voteResult = await resolvedMajorityVote({
     prompt: verdictPrompt,
-    classify: classifyVote(['APPROVE', 'REJECT'], 20),
+    classify: classifyVote(['APPROVE', 'REJECT'], 20, voteOpts),
     n: 3,
     minAgreeing: 2,
     temperature: 0.2,
@@ -49,7 +51,8 @@ async function runVoteAndDecide(ctx) {
     : '';
   const excludedCount = Array.isArray(voteResult.excludedVotes) ? voteResult.excludedVotes.length : 0;
   const excludedSuffix = excludedCount > 0 ? `, ${excludedCount} vote(s) excluded by the capability check` : '';
-  const voteSummary = `votes: ${voteResult.realVoteCount}/${voteResult.requestedVotes} real${voteErrorSuffix}${excludedSuffix}`;
+  const discountedSuffix = voteOpts.discounted.length ? `, ${voteOpts.discounted.length} REJECT vote(s) not counted (${voteOpts.discounted.join('; ')})` : '';
+  const voteSummary = `votes: ${voteResult.realVoteCount}/${voteResult.requestedVotes} real${voteErrorSuffix}${excludedSuffix}${discountedSuffix}`;
 
   // 2026-12-07: zero counted votes means no reviewer read the change. That is a reviewer fault, never an approval and never a
   // content block: throw a 'review-inconclusive' error so review-runner.sh treats it like an infra failure (the task stays in
