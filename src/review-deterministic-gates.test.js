@@ -404,3 +404,61 @@ test('testCoverageGate: off does nothing, report writes field without rejecting,
     delete process.env.AGENT_MANAGER_REPO_ROOT;
   }
 });
+
+// Deferred-work gate (2026-12-09, agent-manager task ...1796786426662). The fixture is the real agent-manager-skills-plugin FF-1 "Rename repo" record
+// that merged as a one-line README change (its criteria, its acceptance results and its diff).
+const FF1_RENAME = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'deferred-work-ff1-rename.json'), 'utf8'));
+
+// The pipeline workers run with gate switches set (the NW and verifier workers have AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE=false), so these tests pin both switches
+// they depend on to their default (unset) and restore them, instead of inheriting the caller's environment.
+function withDefaultGates(fn) {
+  const names = ['AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE', 'AGENT_MANAGER_DEFERRED_WORK_GATE'];
+  const saved = names.map((n) => process.env[n]);
+  for (const n of names) delete process.env[n];
+  try { return fn(); } finally { names.forEach((n, i) => { if (saved[i] === undefined) delete process.env[n]; else process.env[n] = saved[i]; }); }
+}
+
+test('deferredWorkGate blocks the real FF-1 rename draft (README-only diff, the remote left as "human follow-ups") before the vote, naming the deferred lines', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const ctx = Fx.ctx({ task: Fx.task({ source: 'adhoc', title: FF1_RENAME.title, adhocResolution: FF1_RENAME.adhocResolution, acceptanceCriteria: FF1_RENAME.acceptanceCriteria,
+    acceptanceResults: FF1_RENAME.acceptanceResults, rawDiff: FF1_RENAME.rawDiff }) });
+  const r = gates.deferredWorkGate(ctx);
+  Fx.blockedBy(r, 'deterministic-deferred-work', ctx);
+  assert.match(r.blockedReason, /^Deterministic gate: deferred-work -- /);
+  assert.match(r.blockedReason, /criterion: The report lists the git remote URL .* as human follow-ups/);
+  assert.match(r.blockedReason, /result: PASS\. Follow-ups: the git remote still points at the `claude-skills` repo/);
+  clearRegistry();
+}));
+
+test('deferredWorkGate: each deferral phrase fires alone; ordinary criteria, other sources, non-implemented drafts and the kill switch do not', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['The report names the remote as a manual follow-up'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: [{ result: 'PASS. Follow-ups: projects.json still names the old repo' }] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: [{ check: 'PASS. Owner follow-up: restart' }] })).verdict, 'blocked', 'check is read when result is absent');
+  assert.equal(gates.deferredWorkGate(mk({})), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['In a scratch copy outside the repo, the test still fails', '`src/a.js` does not import from a path outside the repo'] })), null);
+  const deferred = { acceptanceCriteria: ['lists X as human follow-ups'] };
+  assert.equal(gates.deferredWorkGate(mk({ ...deferred, adhocResolution: 'decompose' })), null);
+  assert.equal(gates.deferredWorkGate(mk({ ...deferred, source: 'trouble_log' })), null);
+  process.env.AGENT_MANAGER_DEFERRED_WORK_GATE = 'off';
+  try { assert.equal(gates.deferredWorkGate(mk(deferred)), null); } finally { delete process.env.AGENT_MANAGER_DEFERRED_WORK_GATE; }
+  clearRegistry();
+}));
+
+test('runDeterministicGates runs the deferred-work gate after the missing-acceptance gate and before the code-shape gate', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const base = (c) => ({ task: c.task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: c.recordModelOutcome });
+  const both = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'] }) });
+  gates.runDeterministicGates(base(both));
+  assert.equal(both.task.reviewProvider, 'deterministic-missing-acceptance', 'no acceptance results: the missing-acceptance gate fires first');
+  const deferred = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'], acceptanceResults: [{ result: 'PASS' }] }) });
+  const out = gates.runDeterministicGates(base(deferred));
+  assert.equal(out.early.verdict, 'blocked');
+  assert.equal(deferred.task.reviewProvider, 'deterministic-deferred-work');
+  clearRegistry();
+}));
