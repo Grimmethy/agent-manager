@@ -310,7 +310,8 @@ def api_task_archive(state, task_id):
     body = request.get_json(silent=True) or {}
     qdir, _scope = _qdir_for_request(body, queue_only=True)
     if not qdir:
-        abort(404)
+        project_value = request.args.get("project") or (body.get("project") if isinstance(body, dict) else None)
+        return jsonify({"error": "no queue dir for project", "project": project_value, "holdingLane": None}), 404
     
     # Resolve the task's ACTUAL folder, not the one the request path claims.
     try:
@@ -318,7 +319,8 @@ def api_task_archive(state, task_id):
     except TaskLookupConflict as exc:
         return jsonify({"error": str(exc), "holdingLane": None}), 409
     if not data:
-        abort(404)
+        from app import QUEUE_STATES
+        return jsonify({"error": f"task '{task_id}' not found", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES), "holdingLane": None}), 404
     
     # Refuse terminal folders: done/ and _archived_/* are not movable.
     if resolved_state in ("done", "archived", "superseded"):
@@ -346,14 +348,14 @@ def api_task_archive(state, task_id):
                 if lane.is_dir() and candidate.is_file():
                     src = candidate
                     break
-    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending"):
+    elif resolved_state in ("blocked", "needs-clarification", "awaiting-confirm", "adhoc", "pending", "coordinating"):
         src = qdir / resolved_state / f"{task_id}.json"
     
     if not src:
-        abort(404)
+        return jsonify({"error": f"'{task_id}' is in queue/{resolved_state} but has no archivable file there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
     
     # For review/ and drafting/: check for live instance claims.
-    if resolved_state in ("review", "drafting"):
+    if resolved_state in ("review", "drafting", "coordinating"):
         inst_dir = instances_dir()
         if inst_dir and inst_dir.is_dir():
             now = datetime.now(timezone.utc)
@@ -372,10 +374,12 @@ def api_task_archive(state, task_id):
                     # Live claim: refuse.
                     holding_lane = inst.get("instanceId")
                     folder = f"queue/{resolved_state}"
+                    from app import logger
+                    logger.info("archive-refused taskId=%s state=%s reason=live-claim holdingLane=%s", task_id, resolved_state, holding_lane)
                     return jsonify({"error": f"'{task_id}' is currently held by '{holding_lane}' in {folder}", "folder": folder, "holdingLane": holding_lane}), 409
     
     if not src.is_file():
-        abort(404)
+        return jsonify({"error": f"'{task_id}' is recorded in queue/{resolved_state} but its file is missing there", "folder": f"queue/{resolved_state}", "holdingLane": None}), 404
     
     dest = qdir / "done" / "_archived_no_action" / src.name
     if dest.exists():
