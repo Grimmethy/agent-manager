@@ -67,6 +67,7 @@ const { verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecompo
 const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
 const { runVoteAndDecide } = require('./review-vote-decision.js');
+const { discountReason } = require('./review-vote-discount.js');
 // script-extract.js stays in core (also required directly by scripts/extract-core-ui.js,
 // a standalone dev CLI that can't depend on an optional plugin) -- this require reaches
 // its registerDeterministicReview('script-extract', ...) side effect normally, same as any
@@ -453,7 +454,9 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
 // duplicated rather than imported since it lives inline in that file's CLI section, not
 // exported. minReasoningChars=20: discards a vote whose reasoning (after stripping the
 // verdict marker + colon) is too short to carry real signal.
-function classifyVote(markers, minReasoningChars) {
+// opts.diffText (optional): the change under review. A REJECT that withdraws its own objection, or whose only claim is that a name the diff declares
+// before use is undefined, is not counted (src/review-vote-discount.js); each such vote is pushed to opts.discounted when that array is given.
+function classifyVote(markers, minReasoningChars, opts = {}) {
   return (text) => {
     const lower = text.toLowerCase();
     const marker = markers.find((m) => lower.includes(m.toLowerCase()));
@@ -461,6 +464,13 @@ function classifyVote(markers, minReasoningChars) {
     if (minReasoningChars > 0) {
       const stripped = text.replace(new RegExp(`${marker}\\s*:?`, 'i'), '').trim();
       if (stripped.length < minReasoningChars) return null;
+    }
+    if (marker === 'REJECT' && opts && typeof opts.diffText === 'string') {
+      const why = discountReason(text, opts.diffText);
+      if (why) {
+        if (Array.isArray(opts.discounted)) opts.discounted.push(why);
+        return null;
+      }
     }
     return marker;
   };
@@ -731,7 +741,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();
