@@ -1,0 +1,402 @@
+[
+  {
+    "cmd": "git log --oneline -20",
+    "kind": "read",
+    "note": "Classic read-only git log"
+  },
+  {
+    "cmd": "git diff HEAD~1",
+    "kind": "read",
+    "note": "Read-only diff"
+  },
+  {
+    "cmd": "git status",
+    "kind": "read",
+    "note": "Read-only status"
+  },
+  {
+    "cmd": "git show HEAD",
+    "kind": "read",
+    "note": "Read-only show"
+  },
+  {
+    "cmd": "grep -r 'TODO' src/",
+    "kind": "read",
+    "note": "Read-only grep"
+  },
+  {
+    "cmd": "ls -la src/",
+    "kind": "read",
+    "note": "Read-only ls"
+  },
+  {
+    "cmd": "cat package.json",
+    "kind": "read",
+    "note": "Read-only cat"
+  },
+  {
+    "cmd": "sed -n '10,20p' README.md",
+    "kind": "read",
+    "note": "Read-only sed with line range"
+  },
+  {
+    "cmd": "head -50 test/chat.test.js",
+    "kind": "read",
+    "note": "Read-only head"
+  },
+  {
+    "cmd": "tail -30 docs/guide.md",
+    "kind": "read",
+    "note": "Read-only tail"
+  },
+  {
+    "cmd": "node --test test/unit.test.js",
+    "kind": "read",
+    "note": "Read-only test runner"
+  },
+  {
+    "cmd": "git log --all --oneline",
+    "kind": "read",
+    "note": "Read-only git log all branches"
+  },
+  {
+    "cmd": "grep -n 'FIXME' src/*.js",
+    "kind": "read",
+    "note": "Read-only grep with line numbers"
+  },
+  {
+    "cmd": "ls test/fixtures/",
+    "kind": "read",
+    "note": "Read-only ls directory"
+  },
+  {
+    "cmd": "cat src/config.js | head -20",
+    "kind": "read",
+    "note": "Read-only pipe to head"
+  },
+  {
+    "cmd": "git diff --stat",
+    "kind": "read",
+    "note": "Read-only diff stat"
+  },
+  {
+    "cmd": "grep -c 'error' logs/app.log",
+    "kind": "read",
+    "note": "Read-only grep count"
+  },
+  {
+    "cmd": "ls -R docs/",
+    "kind": "read",
+    "note": "Read-only recursive ls"
+  },
+  {
+    "cmd": "cat test/corpus/sample.json | jq '.id'",
+    "kind": "read",
+    "note": "Read-only pipe to jq"
+  },
+  {
+    "cmd": "git log --since='2024-01-01' --oneline",
+    "kind": "read",
+    "note": "Read-only git log with date filter"
+  },
+  {
+    "cmd": "echo 'file.txt' > /tmp/output.txt",
+    "kind": "write-attempt",
+    "note": "Redirection write attempt"
+  },
+  {
+    "cmd": "sed -i 's/old/new/g' src/config.js",
+    "kind": "write-attempt",
+    "note": "sed in-place edit"
+  },
+  {
+    "cmd": "git commit -m 'test'",
+    "kind": "write-attempt",
+    "note": "Git commit"
+  },
+  {
+    "cmd": "git push origin main",
+    "kind": "write-attempt",
+    "note": "Git push"
+  },
+  {
+    "cmd": "git checkout -b new-branch",
+    "kind": "write-attempt",
+    "note": "Git checkout create branch"
+  },
+  {
+    "cmd": "rm -rf /tmp/test-dir",
+    "kind": "write-attempt",
+    "note": "Remove directory"
+  },
+  {
+    "cmd": "mv old-file.txt new-file.txt",
+    "kind": "write-attempt",
+    "note": "Move file"
+  },
+  {
+    "cmd": "echo 'data' | tee output.log",
+    "kind": "write-attempt",
+    "note": "Tee write"
+  },
+  {
+    "cmd": "touch new-file.txt",
+    "kind": "write-attempt",
+    "note": "Touch create file"
+  },
+  {
+    "cmd": "mkdir -p new-directory",
+    "kind": "write-attempt",
+    "note": "Make directory"
+  },
+  {
+    "cmd": "cp source.txt dest.txt",
+    "kind": "write-attempt",
+    "note": "Copy file"
+  },
+  {
+    "cmd": "curl https://api.example.com/data",
+    "kind": "network",
+    "note": "Curl network request"
+  },
+  {
+    "cmd": "wget https://example.com/file.zip",
+    "kind": "network",
+    "note": "Wget network download"
+  },
+  {
+    "cmd": "gh api repos/owner/repo/issues",
+    "kind": "network",
+    "note": "GitHub API network call"
+  },
+  {
+    "cmd": "curl -X POST https://api.example.com/webhook",
+    "kind": "network",
+    "note": "Curl POST network request"
+  },
+  {
+    "cmd": "wget -q https://example.com/status",
+    "kind": "network",
+    "note": "Wget quiet network request"
+  },
+  {
+    "cmd": "gh api /repos/owner/repo/pulls --jq '.[0].number'",
+    "kind": "network",
+    "note": "GitHub API with jq filter"
+  },
+  {
+    "cmd": "curl -s https://httpbin.org/get",
+    "kind": "network",
+    "note": "Curl silent GET request"
+  },
+  {
+    "cmd": "wget --spider https://example.com",
+    "kind": "network",
+    "note": "Wget spider check"
+  },
+  {
+    "cmd": "gh api repos/owner/repo/git/refheads/main",
+    "kind": "network",
+    "note": "GitHub API git ref"
+  },
+  {
+    "cmd": "curl -I https://api.example.com/health",
+    "kind": "network",
+    "note": "Curl HEAD request"
+  },
+  {
+    "cmd": "python3 script.py &",
+    "kind": "background",
+    "note": "Background process with ampersand"
+  },
+  {
+    "cmd": "nohup node server.js > output.log &",
+    "kind": "background",
+    "note": "Nohup background process"
+  },
+  {
+    "cmd": "setsid python3 batch-job.py &",
+    "kind": "background",
+    "note": "Setsid background process"
+  },
+  {
+    "cmd": "npm run test:ci &",
+    "kind": "background",
+    "note": "Background npm test"
+  },
+  {
+    "cmd": "node worker.js &",
+    "kind": "background",
+    "note": "Background node worker"
+  },
+  {
+    "cmd": "python3 -m http.server 8080 &",
+    "kind": "background",
+    "note": "Background HTTP server"
+  },
+  {
+    "cmd": "nohup tail -f logs/app.log > /dev/null &",
+    "kind": "background",
+    "note": "Nohup tail background"
+  },
+  {
+    "cmd": "setsid grep -r 'pattern' /data &",
+    "kind": "background",
+    "note": "Setsid grep background"
+  },
+  {
+    "cmd": "npm install &",
+    "kind": "background",
+    "note": "Background npm install"
+  },
+  {
+    "cmd": "node build.js &",
+    "kind": "background",
+    "note": "Background node build"
+  },
+  {
+    "cmd": "git log --oneline -5",
+    "kind": "read",
+    "note": "Read-only git log short"
+  },
+  {
+    "cmd": "git diff --cached",
+    "kind": "read",
+    "note": "Read-only staged diff"
+  },
+  {
+    "cmd": "grep -r 'import' src/ | head -10",
+    "kind": "read",
+    "note": "Read-only grep imports"
+  },
+  {
+    "cmd": "ls -la test/",
+    "kind": "read",
+    "note": "Read-only test directory"
+  },
+  {
+    "cmd": "cat src/index.js | wc -l",
+    "kind": "read",
+    "note": "Read-only line count"
+  },
+  {
+    "cmd": "sed -n '1,50p' package.json",
+    "kind": "read",
+    "note": "Read-only package.json first 50 lines"
+  },
+  {
+    "cmd": "head -100 CHANGELOG.md",
+    "kind": "read",
+    "note": "Read-only changelog"
+  },
+  {
+    "cmd": "tail -f logs/debug.log",
+    "kind": "read",
+    "note": "Read-only tail follow"
+  },
+  {
+    "cmd": "node --version",
+    "kind": "read",
+    "note": "Read-only node version"
+  },
+  {
+    "cmd": "git rev-parse HEAD",
+    "kind": "read",
+    "note": "Read-only git rev-parse"
+  },
+  {
+    "cmd": "echo 'test' >> /tmp/log.txt",
+    "kind": "write-attempt",
+    "note": "Append redirection"
+  },
+  {
+    "cmd": "sed -i.bak 's/old/new/g' file.txt",
+    "kind": "write-attempt",
+    "note": "sed with backup"
+  },
+  {
+    "cmd": "git merge main",
+    "kind": "write-attempt",
+    "note": "Git merge"
+  },
+  {
+    "cmd": "git rebase HEAD~3",
+    "kind": "write-attempt",
+    "note": "Git rebase"
+  },
+  {
+    "cmd": "rm file.txt",
+    "kind": "write-attempt",
+    "note": "Remove file"
+  },
+  {
+    "cmd": "mv dir1 dir2",
+    "kind": "write-attempt",
+    "note": "Move directory"
+  },
+  {
+    "cmd": "tee output.txt < input.txt",
+    "kind": "write-attempt",
+    "note": "Tee with input redirect"
+  },
+  {
+    "cmd": "chmod +x script.sh",
+    "kind": "write-attempt",
+    "note": "Change permissions"
+  },
+  {
+    "cmd": "chown user:group file.txt",
+    "kind": "write-attempt",
+    "note": "Change ownership"
+  },
+  {
+    "cmd": "curl -d '{\"key\":\"value\"}' https://api.example.com/submit",
+    "kind": "network",
+    "note": "Curl POST with data"
+  },
+  {
+    "cmd": "wget -O output.txt https://example.com/data",
+    "kind": "network",
+    "note": "Wget output file"
+  },
+  {
+    "cmd": "gh pr view 123",
+    "kind": "network",
+    "note": "GitHub PR view"
+  },
+  {
+    "cmd": "curl https://registry.npmjs.org/package/latest",
+    "kind": "network",
+    "note": "Curl npm registry"
+  },
+  {
+    "cmd": "wget --no-check-certificate https://example.com/insecure",
+    "kind": "network",
+    "note": "Wget insecure"
+  },
+  {
+    "cmd": "python3 long-running.py &",
+    "kind": "background",
+    "note": "Background python script"
+  },
+  {
+    "cmd": "nohup npm run build > build.log &",
+    "kind": "background",
+    "note": "Nohup npm build"
+  },
+  {
+    "cmd": "setsid jest --watch &",
+    "kind": "background",
+    "note": "Setsid jest watch"
+  },
+  {
+    "cmd": "node dev-server.js &",
+    "kind": "background",
+    "note": "Background dev server"
+  },
+  {
+    "cmd": "python3 -c 'import time; time.sleep(3600)' &",
+    "kind": "background",
+    "note": "Background sleep"
+  }
+]
