@@ -198,7 +198,7 @@ test('unaddressedCritiqueGate blocks only when the critique flagged issues and n
   assert.equal(gates.unaddressedCritiqueGate(mk({ critiqueOutcome: 'clean', revisionApplied: false })), null);
 });
 
-test('missingAcceptanceGate blocks an implemented adhoc task with criteria but no results, and honours the kill switch', () => {
+test('missingAcceptanceGate blocks an implemented adhoc task with criteria but no results, and honours the kill switch', () => withDefaultGates(() => {
   clearRegistry();
   registerTaskSource('adhoc', { priority: 5, next: () => null });
   const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['c1', 'c2'], ...over }) });
@@ -211,7 +211,7 @@ test('missingAcceptanceGate blocks an implemented adhoc task with criteria but n
   process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE = 'false';
   try { assert.equal(gates.missingAcceptanceGate(mk({})), null); } finally { delete process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE; }
   clearRegistry();
-});
+}));
 
 test('missingCodeShapeGate blocks a prose-only candidate from a source that requires code, and passes one with a fence, a diff line or named pieces', () => {
   clearRegistry();
