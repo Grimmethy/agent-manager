@@ -4,6 +4,8 @@
 // and turn it into an approved or blocked review result. Moved out of review-task.js unchanged; the four helpers that still live in review-task.js
 // (waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome) are handed in through the ctx so this module never requires it.
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { resolveSourceName } = require('./task-source-registry.js');
 
@@ -16,7 +18,13 @@ async function runVoteAndDecide(ctx) {
 
   const verdictPrompt = buildVerdictPrompt(task, factCheck, groundingText);
   // REJECT votes that withdraw their objection or falsely call a declared name undefined are not counted (src/review-vote-discount.js).
-  const voteOpts = { diffText: typeof task.rawDiff === 'string' && task.rawDiff ? task.rawDiff : String(task.implementResponse || ''), discounted: [] };
+  const voteOpts = { diffText: typeof task.rawDiff === 'string' && task.rawDiff ? task.rawDiff : String(task.implementResponse || ''), discounted: [],
+    // a "file does not exist" claim is checked against the repo under review (absolute paths as they are, relative ones under the repo root)
+    fileExists: (p) => {
+      if (!p) return false;
+      if (path.isAbsolute(p)) return fs.existsSync(p);
+      return Boolean(ctx.repoRootForCheck) && fs.existsSync(path.join(ctx.repoRootForCheck, p));
+    } };
   // minAgreeing: 2 of 3 -- a genuine majority, matching majorityVote()'s own documented
   // default and intent (an ABSOLUTE count of agreeing real votes, guarding against e.g. 1
   // real + 2 degenerate votes looking like a confident 1-0 consensus -- see that function's
