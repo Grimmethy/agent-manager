@@ -373,3 +373,63 @@ test('acquire: a nested acquire inside a ticket this pid holds proceeds at once 
   assert.ok(m, `the nested acquire should succeed, got: ${res.out} ${res.err}`);
   assert.ok(Number(m[1]) < 1500, `the nested acquire waited ${m[1]}ms behind the interactive place`);
 });
+
+// ---- unloadLane (rx580 site-yield FF-2, 2026-12-09) ----
+const RX580 = { id: 'worker-rx580', gpu: 'rx580', env: { OLLAMA_URL: 'http://100.96.112.78:11434', LOCAL_MODEL: 'qwen3-vl:8b-instruct' }, model: 'qwen3-vl:8b-instruct' };
+const CLOUD = { id: 'worker-cloud3', gpu: 'cloud3', provider: 'cloud', env: { OLLAMA_URL: 'http://127.0.0.1:7460' }, model: 'claude-haiku' };
+function recorder(status) {
+  const calls = [];
+  const post = async (url, body, timeoutMs) => { calls.push({ url, body, timeoutMs }); if (status instanceof Error) throw status; return { status }; };
+  return { calls, post };
+}
+
+test('unloadLane: unloads exactly the lane model on the lane endpoint with keep_alive 0, by lane id or gpu slug', async () => {
+  for (const key of ['worker-rx580', 'rx580']) {
+    const r = recorder(200);
+    const ok = await arb.unloadLane(key, { lanes: [CLOUD, RX580], post: r.post, log: () => {} });
+    assert.equal(ok, true);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].url, 'http://100.96.112.78:11434/api/generate');
+    assert.deepEqual(r.calls[0].body, { model: 'qwen3-vl:8b-instruct', keep_alive: 0 });
+  }
+});
+
+test('unloadLane: logs one line naming the lane, the model and the result', async () => {
+  const lines = [];
+  await arb.unloadLane('rx580', { lanes: [RX580], post: recorder(200).post, log: (m) => lines.push(m) });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /worker-rx580: qwen3-vl:8b-instruct at http:\/\/100\.96\.112\.78:11434 -> unloaded/);
+});
+
+test('unloadLane: false and no call for an unknown lane or GPU, and for a cloud lane', async () => {
+  for (const key of ['worker-nope', 'p40', 'cloud3']) {
+    const r = recorder(200);
+    const lines = [];
+    assert.equal(await arb.unloadLane(key, { lanes: [CLOUD, RX580], post: r.post, log: (m) => lines.push(m) }), false);
+    assert.equal(r.calls.length, 0, key);
+    assert.equal(lines.length, 1);
+  }
+});
+
+test('unloadLane: false (never a throw) on an HTTP error or a network error', async () => {
+  assert.equal(await arb.unloadLane('rx580', { lanes: [RX580], post: recorder(500).post, log: () => {} }), false);
+  assert.equal(await arb.unloadLane('rx580', { lanes: [RX580], post: recorder(new Error('ECONNREFUSED')).post, log: () => {} }), false);
+});
+
+test('unloadLane: the real HTTP call is refused inside a test run, so no test or mutant can reach a real model', async () => {
+  const lines = [];
+  // A closed local port, never grimm: if the guard is ever removed the call fails locally instead of reaching a model.
+  const SAFE = { ...RX580, env: { ...RX580.env, OLLAMA_URL: 'http://127.0.0.1:9' } };
+  const ok = await arb.unloadLane('rx580', { lanes: [SAFE], log: (m) => lines.push(m) });
+  assert.equal(ok, false);
+  assert.match(lines[0], /refused inside a test run/);
+});
+
+test('only the arbiter (and the existing reasoning bench) sends a model unload: no other module posts keep_alive 0', () => {
+  const dir = __dirname;
+  const senders = fs.readdirSync(dir)
+    .filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'))
+    .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    .sort();
+  assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+});
