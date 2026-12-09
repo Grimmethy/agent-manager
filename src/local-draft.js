@@ -888,7 +888,7 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
     // strip that line (and the trailing newline) so the new degenerate-plan reason is
     // the only content.
     if (typeof task.blockedReason === 'string') {
-      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|incomplete-output)\b/i;
       task.blockedReason = task.blockedReason
         .split('\n')
         .filter(line => !BLOCKER_TYPE_RE.test(line))

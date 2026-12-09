@@ -26,6 +26,10 @@ const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
+const {
+  extractRequiredPaths, extractChangedPaths, checkImplementCompleteness,
+  hasEnvironmentEvidence, looksLikeDecompositionDraft,
+} = require('./implement-completeness.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -191,7 +195,7 @@ function detectPrerequisiteStop(text) {
 // local-agentic-write-draft.js's own prompt contract now requires immediately after
 // `RESOLUTION: needs-human-decision`. When present, it is AUTHORITATIVE -- it wins over
 // both regex/structural heuristics below rather than needing to also satisfy them.
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|incomplete-output)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
 // the agent's own report may in fact show the failure is NOT a tool/environment fault
@@ -915,6 +919,62 @@ function resolveNeedsHuman(ctx) {
         needsClarification: true,
       };
     }
+
+    // 2026-12-09 (incomplete-output fix): BEFORE treating this as a transient infra
+    // error, check whether the implement pass actually produced the artifacts the
+    // task required. A pass that yielded only a decomposition draft (numbered list,
+    // "Files:" preamble, "Preliminary size check") did NOT fail because of the
+    // environment -- it failed because the model did not do the work. Retrying it as
+    // infra-error just cycles the same draft. Reclassify as incomplete-output and
+    // move to a developer-actionable state instead.
+    //
+    // Signal 1: the summary itself looks like a decomposition draft (strong signal).
+    // Signal 2: the task declared required paths, none appear in the diff, AND there
+    // is no evidence of a real tool/environment failure in the summary or tool log.
+    const taskText = (task && (task.planResponse || task.description || task.title)) || '';
+    const requiredPaths = extractRequiredPaths(taskText);
+    const changedPaths = extractChangedPaths(capturedDiff || '');
+    const completeness = checkImplementCompleteness({ required: requiredPaths, changed: changedPaths });
+    const noEnvEvidence = !hasEnvironmentEvidence(summary, result);
+    const looksLikeDraft = looksLikeDecompositionDraft(summary);
+    const artifactsMissing = requiredPaths.length > 0 && !completeness.complete;
+
+    if ((looksLikeDraft || (artifactsMissing && noEnvEvidence)) && continuations < 2) {
+      // First or second incomplete-output: tag as incomplete-output, do NOT requeue.
+      // Move to a state a developer can act on (blocked, with a clear reason).
+      const consecutiveFailures = (task.incompleteOutputFailures || 0) + 1;
+      task.incompleteOutputFailures = consecutiveFailures;
+      task.incompleteOutputNote = summary;
+      task.retryableDraftBlock = false; // do not auto-requeue
+      if (consecutiveFailures >= 2) {
+        // Two in a row: escalate to needs-clarification so a human can intervene.
+        task.blockedStage = 'needs-clarification';
+        task.blockedReason = `Agentic implement pass produced incomplete output (${consecutiveFailures} consecutive failures): ${completeness.missing.length > 0 ? 'missing artifacts: ' + completeness.missing.join(', ') : 'decomposition draft only'}. Requires human review.`;
+        appendHistoryEvent(task, 'incomplete-output-escalated', { consecutiveFailures, missing: completeness.missing });
+        return {
+          succeeded: true,
+          blocked: true,
+          blockedStage: 'needs-clarification',
+          blockedReason: task.blockedReason,
+          ...meta,
+          capturedDiff: undefined,
+          needsClarification: true,
+        };
+      }
+      // First failure: tag as incomplete-output, hold in blocked state.
+      task.blockedStage = 'blocked';
+      task.blockedReason = `Agentic implement pass produced incomplete output: ${completeness.missing.length > 0 ? 'missing artifacts: ' + completeness.missing.join(', ') : 'decomposition draft only, no implementation'}. Awaiting developer action.`;
+      appendHistoryEvent(task, 'incomplete-output-detected', { missing: completeness.missing, looksLikeDraft });
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedStage: 'blocked',
+        blockedReason: task.blockedReason,
+        ...meta,
+        capturedDiff: undefined,
+      };
+    }
+
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;

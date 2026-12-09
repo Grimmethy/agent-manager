@@ -25,7 +25,7 @@ const { call: callBackend } = require('./local-client.js');
 const { recordRequeueCause, getBurnRate } = require('./requeue-attribution-client.js');
 const { recordLink } = require('./task-links-client.js');
 
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|incomplete-output)\b/i;
 const OLLAMA_TIMEOUT_RE = /OLLAMA_TIMEOUT|Ollama request timed out/i;
 
 // Fixed vocabulary the fallback model call must choose from -- DSPy Signature style.
