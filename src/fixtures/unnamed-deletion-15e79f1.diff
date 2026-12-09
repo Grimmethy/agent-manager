@@ -1,0 +1,72 @@
+diff --git a/bin/dedupe-gate.js b/bin/dedupe-gate.js
+deleted file mode 100644
+index 34bf210..0000000
+--- a/bin/dedupe-gate.js
++++ /dev/null
+@@ -1,34 +0,0 @@
+-#!/usr/bin/env node
+-'use strict';
+diff --git a/bin/dedupe-gate.test.js b/bin/dedupe-gate.test.js
+deleted file mode 100644
+index 70e654c..0000000
+--- a/bin/dedupe-gate.test.js
++++ /dev/null
+@@ -1,56 +0,0 @@
+-'use strict';
+-
+diff --git a/src/dedupe-gate.js b/src/dedupe-gate.js
+deleted file mode 100644
+index ebba426..0000000
+--- a/src/dedupe-gate.js
++++ /dev/null
+@@ -1,163 +0,0 @@
+-'use strict';
+-
+diff --git a/src/dedupe-gate.test.js b/src/dedupe-gate.test.js
+deleted file mode 100644
+index f62a126..0000000
+--- a/src/dedupe-gate.test.js
++++ /dev/null
+@@ -1,122 +0,0 @@
+-'use strict';
+-
+diff --git a/src/overseer-grill-review.js b/src/overseer-grill-review.js
+new file mode 100644
+index 0000000..2a08147
+--- /dev/null
++++ b/src/overseer-grill-review.js
+@@ -0,0 +1,442 @@
++'use strict';
++
+diff --git a/src/overseer-grill-review.test.js b/src/overseer-grill-review.test.js
+new file mode 100644
+index 0000000..b401591
+--- /dev/null
++++ b/src/overseer-grill-review.test.js
+@@ -0,0 +1,227 @@
++'use strict';
++
+diff --git a/test/fixtures/grill-review/clean-grill-reviewer.json b/test/fixtures/grill-review/clean-grill-reviewer.json
+new file mode 100644
+index 0000000..c091b47
+--- /dev/null
++++ b/test/fixtures/grill-review/clean-grill-reviewer.json
+@@ -0,0 +1,168 @@
++{
++ "source": "the grill reviewer's own entry (FF-1, FF-2 as filed 2026-12-09) against its request; open work = pipeline-ops adhoc queue titles that day (first 25)",
+diff --git a/test/fixtures/grill-review/practice-calls-round1.json b/test/fixtures/grill-review/practice-calls-round1.json
+new file mode 100644
+index 0000000..87d68f9
+--- /dev/null
++++ b/test/fixtures/grill-review/practice-calls-round1.json
+@@ -0,0 +1,141 @@
++{
++ "source": "chat-1796769776-e189ad93 round 1 (overseer grill 2026-12-08), request.md as filed; the number fact is pf-backend src/services/cletusStore.js:25 at e7a8f34a",
+diff --git a/test/fixtures/grill-review/skills-tab-round1.json b/test/fixtures/grill-review/skills-tab-round1.json
+new file mode 100644
+index 0000000..c590ee9
+--- /dev/null
++++ b/test/fixtures/grill-review/skills-tab-round1.json
+@@ -0,0 +1,408 @@
++{
++ "source": "chat-1796779818-56890e21 round 1 reply and first checklist-diff (2026-12-08); request.md and the design doc it names; the seven claude-skills tasks open then; repeated identical tool calls dropped",

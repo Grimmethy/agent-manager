@@ -76,6 +76,34 @@ function hitCountGate(ctx) {
   return null;
 }
 
+// ctx: { task, factCheckVerdict, recordModelOutcome }
+function unnamedDeletionGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  // Unnamed-deletion gate (2026-12-09, agent-manager task ...1796787293658): a diff that DELETES a file the task text (title + raw text) does not name is
+  // blocked before any vote, like a failing test. The scope note below the vote (unnamedChangedFiles) was only advice, and the voters approved a patch that
+  // deleted four merged files (pipeline-ops src/dedupe-gate.js, src/dedupe-gate.test.js, bin/dedupe-gate.js, bin/dedupe-gate.test.js). A task that wants a
+  // file removed names it. AGENT_MANAGER_UNNAMED_DELETION_GATE=advisory (history note only) | off. Never throws.
+  const mode = String(process.env.AGENT_MANAGER_UNNAMED_DELETION_GATE || '').trim().toLowerCase();
+  if (mode === 'off') return null;
+  try {
+    const { unnamedDeletedFiles } = require('./lib/draft-side-effects.js');
+    const files = unnamedDeletedFiles(task);
+    if (!files.length) return null;
+    const reason = `Deterministic gate: unnamed-deletion -- the diff deletes ${files.length} file(s) the task text does not name: ${files.slice(0, 8).join(', ')}${files.length > 8 ? ', ...' : ''}. If the deletion is wanted, the task must name each file; otherwise cut the patch from the change's own commits (git diff origin/<base>..HEAD after rebasing).`.slice(0, 900);
+    if (mode === 'advisory') {
+      appendHistoryEvent(task, 'advisory', reason.slice(0, 600));
+      return null;
+    }
+    task.reviewProvider = 'deterministic-unnamed-deletion';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+    appendHistoryEvent(task, 'blocked', reason);
+    return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+  } catch (e) {
+    console.error(`[review] unnamed-deletion gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
+    return null;
+  }
+}
+
 // base: { task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn,
 // findUndefinedFn, findSkipPathsFn } -> a final review result, or null when the draft goes on to the vote.
 function runPreVoteChecks(base) {
@@ -92,6 +120,9 @@ function runPreVoteChecks(base) {
     return { succeeded: true, verdict: 'blocked', blockedReason: truncationGate.blockedReason, blockedStage: 'review', factCheckVerdict };
   }
   
+  const deletionBlock = unnamedDeletionGate(base);
+  if (deletionBlock) return deletionBlock;
+
   const editSetBlock = editSetSyntaxGate(base);
   if (editSetBlock) return editSetBlock;
 
@@ -104,4 +135,4 @@ function runPreVoteChecks(base) {
   return hitCountGate(base);
 }
 
-module.exports = { editSetSyntaxGate, hitCountGate, runPreVoteChecks };
+module.exports = { editSetSyntaxGate, hitCountGate, unnamedDeletionGate, runPreVoteChecks };
