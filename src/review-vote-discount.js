@@ -63,13 +63,47 @@ function declaredBeforeUse(name, diffText) {
   return declAt >= 0 && (useAt < 0 || declAt <= useAt);
 }
 
-function discountReason(text, diffText) {
+// 3. missing-file-claim: the vote says a file does not exist or the draft's runs of it were fabricated, and every file path the vote names is either
+//    created by the diff (--- /dev/null, or "new file mode") or exists in the repo under review (opts.fileExists). Seen 2026-12-09 on two review
+//    rounds of the pipeline-ops sweep FF-1 part A: the fact-check marks a new test file as a create target, and the votes read that as "fabricated".
+const MISSING_FILE = /\b(?:does not|doesn'?t|do not|don'?t|neither (?:file )?)\s*exists?\b|\bnot exist\b|\bfabricat/i;
+const FILE_PATH = /(?:^|[\s`'"(])((?:\/|\.{0,2}\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:js|cjs|mjs|ts|tsx|jsx|py|sh|json|md|ya?ml|toml|txt|html|css))(?=[\s`'"),.:;]|$)/g;
+
+function claimedMissingFiles(text) {
+  const t = String(text || '');
+  if (!MISSING_FILE.test(t)) return [];
+  const files = new Set();
+  for (const m of t.matchAll(FILE_PATH)) files.add(m[1].replace(/^\.\//, ''));
+  return [...files];
+}
+
+function createdFiles(diffText) {
+  const out = new Set();
+  const lines = String(diffText || '').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const created = lines[i] === '--- /dev/null' || /^new file mode /.test(lines[i]);
+    if (!created) continue;
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+      const m = lines[j].match(/^\+\+\+ b\/(.+)$/);
+      if (m) { out.add(m[1].trim()); break; }
+    }
+  }
+  return out;
+}
+
+function discountReason(text, diffText, opts = {}) {
   if (withdrawn(text)) return 'withdrawn: the vote retracts its own objection';
   const names = claimedNames(text);
   if (names.length && String(diffText || '').trim() && names.every((nm) => declaredBeforeUse(nm, diffText))) {
     return `undeclared-claim: ${names.join(', ')} declared in the diff before use`;
   }
+  const files = claimedMissingFiles(text);
+  if (files.length && String(diffText || '').trim()) {
+    const created = createdFiles(diffText);
+    const exists = typeof opts.fileExists === 'function' ? opts.fileExists : () => false;
+    if (files.every((f) => created.has(f) || exists(f))) return `missing-file-claim: ${files.join(', ')} created by the diff or present in the repo`;
+  }
   return null;
 }
 
-module.exports = { discountReason, withdrawn, claimedNames, declaredBeforeUse };
+module.exports = { discountReason, withdrawn, claimedNames, declaredBeforeUse, claimedMissingFiles, createdFiles };

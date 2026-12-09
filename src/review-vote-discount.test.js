@@ -98,3 +98,77 @@ test('runVoteAndDecide hands the diff to the classifier and names the votes it d
   assert.equal(res.verdict, 'blocked');
   assert.match(res.blockedReason, /votes: 1\/3 real, 2 REJECT vote\(s\) not counted \(undeclared-claim: secondSighting declared in the diff before use; withdrawn/);
 });
+
+// 2026-12-09, review rounds 5 and 6 of the same carry: the votes call a file the diff creates "does not exist ... fabricated".
+const { claimedMissingFiles, createdFiles } = require('./review-vote-discount.js');
+const VOTE_R5_FILES = "{\"verdict\":\"REJECT\",\"reasoning\":\"The draft's acceptance block claims to have run `node --test src/dedupe-gate.test.js` and `node --test src/friction-ledger.test.js`, but the fact-check confirms `src/dedupe-gate.test.js` does not exist on disk (isCreateTarget:true, so the draft itself is supposed to create it) and `src/friction-ledger.test.js` exists at a different path (`/media/model-cache/github/agent-manager-pipeline-ops/src/friction-ledger.test.js`), meaning the draft's claimed test runs are unverifiable and likely fabricated.\"}";
+const VOTE_R6_BOTH = "{\"verdict\":\"REJECT\",\"reasoning\":\"The draft's acceptance block claims to have run `node --test src/dedupe-gate.test.js` and `node --test src/friction-ledger.test.js`, but the fact-check confirms neither file exists on disk (both listed with `exists: false` and `isCreateTarget: true`), meaning the draft fabricated its own test results.\"}";
+const VOTE_R6_ONE = "{\"verdict\":\"REJECT\",\"reasoning\":\"The draft's acceptance block claims `node --test src/dedupe-gate.test.js` was run and passed, but the fact-check confirms `src/dedupe-gate.test.js` does not exist on disk (isCreateTarget: true), meaning the drafter fabricated the test run output.\"}";
+const DIFF_CREATES = [
+  'diff --git a/src/dedupe-gate.test.js b/src/dedupe-gate.test.js',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/src/dedupe-gate.test.js',
+  "+'use strict';",
+  'diff --git a/src/friction-ledger.js b/src/friction-ledger.js',
+  '--- a/src/friction-ledger.js',
+  '+++ b/src/friction-ledger.js',
+  '+// a changed line',
+].join('\n');
+const inRepo = (files) => (p) => files.includes(p);
+
+test('the files a vote calls missing or fabricated are read from its reasoning; a vote with no such claim names none', () => {
+  assert.deepEqual(claimedMissingFiles(VOTE_R6_ONE), ['src/dedupe-gate.test.js']);
+  assert.deepEqual(claimedMissingFiles(VOTE_R6_BOTH), ['src/dedupe-gate.test.js', 'src/friction-ledger.test.js']);
+  assert.ok(claimedMissingFiles(VOTE_R5_FILES).includes('src/dedupe-gate.test.js'));
+  assert.deepEqual(claimedMissingFiles(VOTE_OTHER), []);
+});
+
+test('only files the diff creates count as created; a modified file does not', () => {
+  assert.deepEqual([...createdFiles(DIFF_CREATES)], ['src/dedupe-gate.test.js']);
+});
+
+test('a missing-file claim is discounted when every named file is created by the diff or present in the repo', () => {
+  assert.match(discountReason(VOTE_R6_ONE, DIFF_CREATES), /^missing-file-claim: src\/dedupe-gate\.test\.js/);
+  assert.match(discountReason(VOTE_R6_BOTH, DIFF_CREATES, { fileExists: inRepo(['src/friction-ledger.test.js']) }), /^missing-file-claim/);
+  const r5Exists = inRepo(['src/friction-ledger.test.js', '/media/model-cache/github/agent-manager-pipeline-ops/src/friction-ledger.test.js']);
+  assert.match(discountReason(VOTE_R5_FILES, DIFF_CREATES, { fileExists: r5Exists }), /^missing-file-claim/);
+});
+
+test('a missing-file claim about a file neither created nor present keeps the REJECT', () => {
+  assert.equal(discountReason(VOTE_R6_BOTH, DIFF_CREATES), null, 'friction-ledger.test.js is not created and no repo check says it exists');
+  assert.equal(discountReason(VOTE_R6_ONE, DIFF_CREATES.replace('--- /dev/null', '--- a/src/dedupe-gate.test.js').replace('new file mode 100644', 'index 1..2')), null, 'a modified file that is missing is a real problem');
+  assert.equal(discountReason(VOTE_R6_ONE, ''), null, 'no diff to check against: the vote counts');
+});
+
+test('runVoteAndDecide checks missing-file claims against the repo under review', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { runVoteAndDecide } = require('./review-vote-decision.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vote-files-'));
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.writeFileSync(path.join(root, 'src', 'friction-ledger.test.js'), '');
+  const run = (repoRootForCheck) => runVoteAndDecide({
+    task: { id: 'vd-3', domain: 'default', source: 'trouble_log', title: 't', planResponse: 'p', rawDiff: DIFF_CREATES, history: [], promptContext: {} },
+    repoRootForCheck, factCheck: {}, groundingText: '', factCheckVerdict: 'clean', instancesDir: '/i',
+    recordModelOutcome: () => {}, waitForLocalAvailability: async () => {}, buildVerdictPrompt: () => 'P', classifyVote,
+    decideInconclusiveOutcome: () => ({ passThrough: false }),
+    resolvedMajorityVote: async (opts) => {
+      const votes = [VOTE_R6_BOTH, VOTE_R6_ONE].map((r) => ({ verdict: opts.classify(r), response: r }));
+      const real = votes.filter((v) => v.verdict);
+      return { votes, realVoteCount: real.length, requestedVotes: 3, confident: real.length >= 2, verdict: real.length >= 2 ? 'REJECT' : null, voteErrors: [] };
+    },
+  });
+  // both votes discounted -> no vote counted -> the review is a reviewer fault, never a block
+  await assert.rejects(run(root), /review-inconclusive: no vote was counted \(votes: 0\/3 real, 2 REJECT vote\(s\) not counted \(missing-file-claim/);
+  const withoutRepo = await run(path.join(root, 'nowhere'));
+  assert.equal(withoutRepo.verdict, 'blocked');
+  assert.match(withoutRepo.blockedReason, /votes: 1\/3 real, 1 REJECT vote\(s\) not counted \(missing-file-claim: src\/dedupe-gate\.test\.js/);
+});
+
+test('a REJECT that names a created file for another reason (a real bug in it) is never discounted', () => {
+  const vote = '{"verdict":"REJECT","reasoning":"src/dedupe-gate.test.js asserts the wrong sighting count: the gate returns 1 there, so the test cannot pass."}';
+  assert.deepEqual(claimedMissingFiles(vote), []);
+  assert.equal(discountReason(vote, DIFF_CREATES, { fileExists: () => true }), null);
+});

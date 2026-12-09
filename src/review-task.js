@@ -454,7 +454,7 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
 // duplicated rather than imported since it lives inline in that file's CLI section, not
 // exported. minReasoningChars=20: discards a vote whose reasoning (after stripping the
 // verdict marker + colon) is too short to carry real signal.
-// opts.diffText (optional): the change under review. A REJECT that withdraws its own objection, or whose only claim is that a name the diff declares
+// opts.diffText (optional): the change under review; opts.fileExists(path) (optional) answers whether a path exists in the repo under review. A REJECT that withdraws its own objection, or whose only claim is that a name the diff declares
 // before use is undefined, is not counted (src/review-vote-discount.js); each such vote is pushed to opts.discounted when that array is given.
 function classifyVote(markers, minReasoningChars, opts = {}) {
   return (text) => {
@@ -466,7 +466,7 @@ function classifyVote(markers, minReasoningChars, opts = {}) {
       if (stripped.length < minReasoningChars) return null;
     }
     if (marker === 'REJECT' && opts && typeof opts.diffText === 'string') {
-      const why = discountReason(text, opts.diffText);
+      const why = discountReason(text, opts.diffText, opts);
       if (why) {
         if (Array.isArray(opts.discounted)) opts.discounted.push(why);
         return null;
@@ -616,7 +616,7 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   const preVoteBlock = runPreVoteChecks({ task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (preVoteBlock) return preVoteBlock;
 
-  return runVoteAndDecide({ task, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
+  return runVoteAndDecide({ task, repoRootForCheck: repoRootForCheck || repoRoot, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
 }
 
 async function reviewTask(task, opts = {}) {
