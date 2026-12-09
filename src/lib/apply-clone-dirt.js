@@ -138,4 +138,35 @@ function isCandidateCommitPath(p) {
   return false;
 }
 
-module.exports = { isGeneratedPath, isCandidateCommitPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, KNOWN_RECOVERABLE_PREFIXES };
+// Build hold text that names each tracked runtime data file and offers the one-line
+// fix (`git update-index --assume-unchanged <path>`), plus the untrack-and-ignore
+// alternative. No git commands are executed; text only. One line per file for clarity.
+function buildRuntimeDataHoldText(runtimeFiles, repo) {
+  if (!runtimeFiles || !runtimeFiles.length) return '';
+  const lines = ['Tracked runtime data files detected in this repo. These are rewritten by the app at runtime and should not block apply:'];
+  for (const f of runtimeFiles) {
+    lines.push(`  - ${f}: run \`git update-index --assume-unchanged ${f}\` to tell git to stop tracking changes, or untrack + ignore it.`);
+  }
+  lines.push('Confirm this fix with the repo owner; nothing is changed automatically.');
+  return lines.join('\n');
+}
+
+// True when the repo has an 'origin' remote. Uses the provided run(args) -> stdout
+// helper (same shape as git-runner.js's run); attempts `git remote get-url origin` and
+// returns true if it succeeds (non-empty stdout), false otherwise.
+function hasOriginRemote(run) {
+  try {
+    const out = run(['remote', 'get-url', 'origin']);
+    return typeof out === 'string' && out.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Build hold text for a repo that has no 'origin' remote. Used with setRepoApplyHold
+// so the message appears under ONE hold per repo (the existing guard deduplicates).
+function buildNoOriginHoldText(repo) {
+  return `Repo has no 'origin' remote (only: legacy or other). Cannot push a fix branch. Confirm with the repo owner.`;
+}
+
+module.exports = { isGeneratedPath, isCandidateCommitPath, classifyStatus, healGeneratedDirt, healMode, classifyDirtyPaths, restoreKnownPaths, buildRuntimeDataHoldText, hasOriginRemote, buildNoOriginHoldText, KNOWN_RECOVERABLE_PREFIXES };

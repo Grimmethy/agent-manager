@@ -13,7 +13,9 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { ungatedMainPushAllowed, assertMainWriteAllowed } = require('./lib/main-push-policy.js');
-const { healGeneratedDirt, isCandidateCommitPath } = require('./lib/apply-clone-dirt.js');
+const { healGeneratedDirt, isCandidateCommitPath, buildRuntimeDataHoldText, buildNoOriginHoldText, hasOriginRemote } = require('./lib/apply-clone-dirt.js');
+const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
+const { resolveProject } = require('./chat-projects.js');
 
 // Subject of the single commit that gathers generated candidate docs left dirty in the apply clone.
 const GENERATED_COMMIT_SUBJECT = 'Triage batch: generated candidate docs (auto)';
@@ -449,7 +451,11 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       // Try known-paths recovery first: if all dirty paths are pipeline-generated
       // (match KNOWN_RECOVERABLE_PREFIXES), restore them and re-check.
       const { classifyDirtyPaths, restoreKnownPaths } = require('./lib/apply-clone-dirt.js');
-      const { recoverable, unattributable } = classifyDirtyPaths(status);
+      // Derive the project label (repoKey) from repoRoot for runtime data classification.
+      // Unknown keys cause isRuntimeDataPath to return false, so this is safe for any repo.
+      const resolved = resolveProject(repoRoot);
+      const repoKey = resolved.error ? null : resolved.project.label;
+      const { recoverable, unattributable, runtimeData } = classifyDirtyPaths(status, repoKey);
       if (unattributable.length === 0 && recoverable.length > 0) {
         // All dirty paths are known pipeline artifacts -- restore them.
         const { restored, failed } = restoreKnownPaths(run);
@@ -458,6 +464,20 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
         const status2 = run(['status', '--porcelain', '--untracked-files=no']);
         if (!status2.trim()) return; // recovered successfully
         // Defensive: still dirty after recovery -- fall through to the generic error.
+      }
+      // If only runtime data files are dirty (no unattributable), offer the one-line fix
+      // and set a hold. The hold is deduplicated by setRepoApplyHold (one per repo).
+      if (unattributable.length === 0 && runtimeData.length > 0) {
+        const holdText = buildRuntimeDataHoldText(runtimeData, repoRoot);
+        setRepoApplyHold(repoRoot, { reason: 'runtime-data-dirt', files: runtimeData, at: new Date().toISOString() });
+        throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} (tracked runtime data: ${runtimeData.join(', ')}) -- ${holdText}`);
+      }
+      // Check for no-origin remote: if the repo has no 'origin', set a hold and fail.
+      // This is deduplicated to one hold per repo by setRepoApplyHold.
+      if (!hasOriginRemote(run)) {
+        const holdText = buildNoOriginHoldText(repoRoot);
+        setRepoApplyHold(repoRoot, { reason: 'no-origin-remote', files: [], at: new Date().toISOString() });
+        throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} -- ${holdText}`);
       }
       // Unattributable dirt remains (or recovery didn't fully clean).
       const files = unattributable.length > 0
