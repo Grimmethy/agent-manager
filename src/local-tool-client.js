@@ -499,8 +499,8 @@ const MODEL = process.env.LOCAL_MODEL;
 // HOLDER on this node child) takes the GPU at the 'interactive' priority class via the
 // arbiter -- ahead of every worker draft and reviewer vote, with the whole run holding a
 // place ticket (see the CLI entry). Any other caller of runPlanWithTools (an in-worker
-// agentic draft) keeps the plain reentrant flock; it is already inside the worker's own
-// 'draft' arbiter ticket.
+// agentic draft) takes a 'draft' arbiter ticket per model call (2026-12-08: it used to
+// keep the plain flock inside one whole-pass draft ticket, which starved interactive turns).
 const CHAT_IS_INTERACTIVE = !!process.env.AGENT_MANAGER_PRIORITY_HOLDER;
 function turnLock(instancesDir, fn) {
   if (CHAT_IS_INTERACTIVE) {
@@ -508,7 +508,11 @@ function turnLock(instancesDir, fn) {
     // shared a ticket dir or flock with the lane it is supposed to take over. The P40 lane is a different endpoint, so it is never touched.
     return gpuArbiter.withGpu(instancesDir, { cls: 'interactive', model: MODEL, lockKey: localOllamaLockKey(), phase: 'chat' }, fn);
   }
-  return withLock(instancesDir, fn, MODEL);
+  // Any other caller (a lane's agentic write draft) takes a 'draft' arbiter ticket for THIS model call only, on the same endpoint key, so
+  // an interactive chat/grill turn waiting for the GPU gets it between two of the draft's turns (the draft's whole pass is no longer locked:
+  // draft-context.js PER_CALL_LOCKED_PASSES). Nested inside a caller's own withGpu ticket the arbiter skips the queue (shouldSkipWait) and
+  // single-flight-lock.js re-grants the flock reentrantly.
+  return gpuArbiter.withGpu(instancesDir, { cls: 'draft', model: MODEL, lockKey: localOllamaLockKey(), phase: 'tool-turn' }, fn);
 }
 
 // Matches local-client.js's REQUEST_TIMEOUT_MS exactly -- was 1_800_000 (30 min) under the

@@ -343,3 +343,33 @@ test('lockKey: ticket dir/liveTickets are keyed on lockKey, not model, and the t
   });
   assert.deepEqual(arb.liveTickets(inst, 'shared-endpoint'), []);
 });
+
+// 2026-12-08 (the 600 s local-turn wait): a per-call ticket taken INSIDE a ticket this pid already holds (runPlanWithTools' per-turn
+// 'draft' ticket inside an outer withGpu) must not queue behind a higher-class waiter -- that waiter needs the flock the outer ticket holds.
+test('acquire: a nested acquire inside a ticket this pid holds proceeds at once while an interactive place of another pid waits', async () => {
+  const inst = tmpInst();
+  const holder = child(`
+    process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS = '4';
+    const outer = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'outer' });
+    process.stdout.write('ready');
+    const waitPlace = setInterval(() => {
+      if (!arb.liveTickets(${JSON.stringify(inst)}, 'm').some((t) => t.place)) return;
+      clearInterval(waitPlace);
+      const s = Date.now();
+      let inner;
+      try { inner = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'inner' }); }
+      catch (e) { process.stdout.write('|threw:' + e.message); outer.release(); process.exit(0); }
+      process.stdout.write('|inner:' + (Date.now() - s));
+      inner.release(); outer.release(); process.exit(0);
+    }, 50);
+  `);
+  await ready(holder);
+  const place = child(`
+    const p = arb.holdPlace(${JSON.stringify(inst)}, { cls: 'interactive', model: 'm', taskId: 'chat' });
+    setTimeout(() => { p.release(); process.exit(0); }, 3000);
+  `);
+  const [res] = await Promise.all([waitExit(holder), waitExit(place)]);
+  const m = /\|inner:(\d+)/.exec(res.out);
+  assert.ok(m, `the nested acquire should succeed, got: ${res.out} ${res.err}`);
+  assert.ok(Number(m[1]) < 1500, `the nested acquire waited ${m[1]}ms behind the interactive place`);
+});
