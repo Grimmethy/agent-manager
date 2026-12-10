@@ -15,7 +15,8 @@
 //   escalationCounts({ env, lanes, isOff, readPin, listPins }) -> { inFlight, freeLanes }
 //   gatewaysPlanLimit({ env, lanes, fetchHealth }) -> the first planLimit marker a cloud lane's gateway shows in GET <ollamaUrl>/health ({ window, resetsAt, ... }), else null.
 //     All of a node's gateways share one subscription, so one marker means the plan is spent; wok must not send a carry there (owner 2026-12-09, carries go to grimm first).
-//     A gateway that does not answer counts as no marker (2 s bound each).
+//     A gateway that does not answer counts as no marker (2 s bound each). A marker whose resetsAt has passed is stale and skipped: the gateway clears its marker only
+//     after its next successful call, so an idle lane kept a 'five-hour limit' from 2026-11-25 until 2026-12-10 and blocked every carry to the node.
 // settle runs first. Tasks are taken oldest first; each pairs with the next free lane. A refused pin skips that task AND drops that lane for this call (a lane-level refusal such as a missing
 // gateway must not be tried again for every task); the next heartbeat tries again. Nothing throws. One audit line per pin or skip goes to <pipelineDir>/instances/lane-feed.log.
 // No timers: the heartbeat is the trigger, and it only calls this when AGENT_MANAGER_LANE_FEED is exactly 'on'.
@@ -88,6 +89,7 @@ async function defaultFetchHealth(url) {
 async function gatewaysPlanLimit(opts = {}) {
   const env = opts.env || process.env;
   const fetchHealth = opts.fetchHealth || defaultFetchHealth;
+  const nowMs = (opts.now || Date.now)();
   const urls = [...new Set((opts.lanes ? opts.lanes() : lanesModule.getLanes(env))
     .filter((lane) => lane && lane.provider === 'cloud')
     .map((lane) => String(lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL) || '').replace(/\/+$/, ''))
@@ -95,7 +97,10 @@ async function gatewaysPlanLimit(opts = {}) {
   for (const url of urls) {
     let body = null;
     try { body = await fetchHealth(url); } catch (e) { body = null; }
-    if (body && body.planLimit && typeof body.planLimit === 'object') return body.planLimit;
+    if (!body || !body.planLimit || typeof body.planLimit !== 'object') continue;
+    const resetsAt = Date.parse(body.planLimit.resetsAt);
+    if (Number.isFinite(resetsAt) && resetsAt <= nowMs) continue;
+    return body.planLimit;
   }
   return null;
 }
