@@ -411,3 +411,26 @@ test('the heartbeat reply carries the node record\'s concurrencyCap', async () =
     await s.close();
   }
 });
+
+// 2026-12-10: a claim no longer runs the orphan report (it read ~33,000 task files on wok and held each claim ~65 s, past the node's 30 s bound).
+test('a /claim runs the settle pass without the orphan report; the report stays on the settle timer', async () => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-orphans-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'done', 't-orphan.json'), JSON.stringify({ id: 't-orphan', leasedTo: 'grimm' }));
+  const lines = [];
+  const log = console.log;
+  console.log = (...a) => { lines.push(a.join(' ')); };
+  const s = await start({ server: { claimNext: () => null, pipelineDirs: [pipe] } });
+  try {
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+  } finally {
+    console.log = log;
+    await s.close();
+    fs.rmSync(pipe, { recursive: true, force: true });
+  }
+  assert.ok(lines.some((l) => /settle: .* via=claim/.test(l)), lines.join('\n'));
+  assert.equal(lines.some((l) => /orphan leasedTo/.test(l)), false, lines.join('\n'));
+  const src = fs.readFileSync(path.join(__dirname, 'node-registry-server.js'), 'utf8');
+  assert.match(src, /if \(via !== 'claim'\) try \{\n\s+for \(const o of withoutLiveDispatchClaims\(findOrphanedLeasedTo\(readPipelineTasks\(pipelineDirs\)/);
+});
