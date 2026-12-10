@@ -5,10 +5,14 @@
 // along, src/node-claim.js). A lane is free when it is a cloud lane, switched off, and has no pin record. pinTaskToLane (src/pinned-lane.js, which accepts the node's own stamp) switches
 // the lane on for that one task and settlePins switches it off again when the task has left; nothing here switches a lane on by itself, touches a lane that is on or already pinned, or
 // pins a task that is not stamped for this node.
-//   feedLanes({ env, pipelineDir, pin, settle, lanes, isOff, readPin, now, fs, servedModels }) -> Promise<{ fed: [{ taskId, laneId, model? }], skipped: [{ taskId, laneId?, reason }] }>
+//   feedLanes({ env, pipelineDir, pin, settle, lanes, isOff, readPin, now, fs, servedModels, escalationCap, listPins }) -> Promise<{ fed: [{ taskId, laneId, model? }], skipped: [{ taskId, laneId?, reason }] }>
 // Escalation lanes (owner 2026-12-09): a stamped task whose record names a carryModel (a carry the overseer sent to this node) is pinned with that model, so the lane runs it for that one
 // task and settle switches it back (src/pinned-lane.js opts.model). The lane's gateway must list the model in GET <ollamaUrl>/api/tags first; when it does not (or does not answer) the
 // pin is refused with that reason and the lane is dropped for this call, like any other refused pin.
+// One lane per carry, up to the node's cap (owner 2026-12-09): opts.escalationCap is the node's concurrencyCap from this heartbeat's registry reply. Carry pins in flight are
+// the pin records that switched a model (modelOverride); a carry is pinned only while fewer than the cap are in flight, and not at all when the cap is unknown (the registry
+// did not answer). A carry held by the cap keeps its lane free for the next task. escalationCounts() is what the heartbeat reports, so wok can tell whether a carry fits.
+//   escalationCounts({ env, lanes, isOff, readPin, listPins }) -> { inFlight, freeLanes }
 // settle runs first. Tasks are taken oldest first; each pairs with the next free lane. A refused pin skips that task AND drops that lane for this call (a lane-level refusal such as a missing
 // gateway must not be tried again for every task); the next heartbeat tries again. Nothing throws. One audit line per pin or skip goes to <pipelineDir>/instances/lane-feed.log.
 // No timers: the heartbeat is the trigger, and it only calls this when AGENT_MANAGER_LANE_FEED is exactly 'on'.
@@ -61,6 +65,17 @@ function stampedTasks(fs, pipelineDir, nodeId) {
   return found.sort((a, b) => a.mtimeMs - b.mtimeMs);
 }
 
+// Carry pins in flight and cloud lanes free for one right now (switched off, no pin record).
+function escalationCounts(opts = {}) {
+  const env = opts.env || process.env;
+  const isOff = opts.isOff || ((id) => workerSwitch.isSwitchedOff(id, env));
+  const readPin = opts.readPin || ((id) => pinnedLane.readPin(id, env));
+  const listPins = opts.listPins || (() => pinnedLane.listPins(env));
+  const inFlight = listPins().filter((p) => p && p.modelOverride).length;
+  const freeLanes = (opts.lanes ? opts.lanes() : lanesModule.getLanes(env)).filter((lane) => lane && lane.provider === 'cloud' && isOff(lane.id) && !readPin(lane.id)).length;
+  return { inFlight, freeLanes };
+}
+
 async function feedLanes(opts = {}) {
   const env = opts.env || process.env;
   const fs = opts.fs || nodeFs;
@@ -83,10 +98,22 @@ async function feedLanes(opts = {}) {
     const readPin = opts.readPin || ((id) => pinnedLane.readPin(id, env));
     const pin = opts.pin || ((taskId, laneId, o) => pinnedLane.pinTaskToLane(taskId, laneId, o));
     const servedModels = opts.servedModels || gatewayModels;
+    const cap = Number(opts.escalationCap);
+    let inFlight = (opts.listPins ? opts.listPins() : pinnedLane.listPins(env)).filter((p) => p && p.modelOverride).length;
     const free = (opts.lanes ? opts.lanes() : lanesModule.getLanes(env))
       .filter((lane) => lane && lane.provider === 'cloud' && isOff(lane.id) && !readPin(lane.id));
     for (const { taskId, carryModel } of stampedTasks(fs, pipelineDir, nodeId)) {
       if (free.length === 0) break;
+      if (carryModel && !(Number.isInteger(cap) && cap > 0)) {
+        out.skipped.push({ taskId, reason: 'the node\'s concurrencyCap is unknown (no registry reply this heartbeat); a carry waits for the next heartbeat' });
+        audit(`held ${taskId}: concurrencyCap unknown`);
+        continue;
+      }
+      if (carryModel && inFlight >= cap) {
+        out.skipped.push({ taskId, reason: `${inFlight} carries in flight, the node's concurrencyCap is ${cap}; it waits for one to finish` });
+        audit(`held ${taskId}: ${inFlight} of ${cap} carries in flight`);
+        continue;
+      }
       const lane = free.shift();
       const laneId = lane.id;
       try {
@@ -97,6 +124,7 @@ async function feedLanes(opts = {}) {
           if (!served.includes(carryModel)) throw new Error(`the gateway of ${laneId} serves ${served.join(', ') || 'nothing'}, not ${carryModel}; the pin is refused`);
         }
         pin(taskId, laneId, { env, queueDir: path.join(pipelineDir, 'queue'), ...(carryModel ? { model: carryModel } : {}) });
+        if (carryModel) inFlight += 1;
         out.fed.push(carryModel ? { taskId, laneId, model: carryModel } : { taskId, laneId });
         audit(`pinned ${taskId} -> ${laneId}${carryModel ? ` on ${carryModel}` : ''}`);
       } catch (e) {
@@ -112,4 +140,4 @@ async function feedLanes(opts = {}) {
   return out;
 }
 
-module.exports = { feedLanes, stampedTasks, gatewayModels, LOG_FILE };
+module.exports = { feedLanes, stampedTasks, gatewayModels, escalationCounts, LOG_FILE };

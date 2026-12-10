@@ -44,7 +44,7 @@ test('freeRamGb uses MemAvailable, falls back to os.freemem, and rounds to two p
 test('the payload has the id, state up, load, free RAM, the paused flag and the time; address only when configured', () => {
   const t = setup();
   const p = buildPayload(config(t.env), t.env, T0, t.deps);
-  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null });
+  assert.deepEqual(p, { id: 'grimm', state: 'up', load: 1.23, freeRamGb: 8, paused: false, at: '2026-11-11T12:00:00.000Z', codeSha: 'b'.repeat(40), loadedSha: null, held_total: null, held_counted: null, duplicates_ignored: null, escalation: null });
   setPause('node', { ttlMin: 5 }, t.env, T0);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 1000, t.deps).paused, true);
   assert.equal(buildPayload(config(t.env), t.env, T0 + 10 * 60 * 1000, t.deps).paused, false, 'an expired node pause is not reported');
@@ -202,7 +202,7 @@ test('a run posts the payload to the intake URL with the node token as a Bearer 
   assert.equal(t.sent[0].url, 'http://wok.test:7471/heartbeat');
   assert.equal(t.sent[0].token, TOKEN);
   assert.equal(t.sent[0].body.id, 'grimm');
-  assert.deepEqual(r, { sent: true, applied: 'none', status: 200, globalPause: false });
+  assert.deepEqual(r, { sent: true, applied: 'none', status: 200, globalPause: false, concurrencyCap: null });
 });
 
 test('globalPause true sets a global pause from wok with a 3 minute expiry, and every heartbeat refreshes it', async () => {
@@ -358,4 +358,23 @@ test('an invalid intake URL is reported as could not reach wok and changes nothi
   const r = await runOnce({ env: t.env, now: () => T0, deps: t.deps });
   assert.equal(r.sent, false);
   assert.equal(r.reason, 'could not reach wok: invalid AGENT_MANAGER_NODE_URL');
+});
+
+// Escalation lanes (owner 2026-12-09): the payload carries the lane feed's counts, and the run returns the node's concurrencyCap from the reply.
+test('with the lane feed on the payload reports the escalation counts; off, or a failing count, reports null', () => {
+  const t = setup();
+  const counts = { escalationCounts: () => ({ inFlight: 1, freeLanes: 2 }) };
+  assert.deepEqual(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, ...counts }).escalation, { inFlight: 1, freeLanes: 2 });
+  assert.equal(buildPayload(config(t.env), t.env, T0, { ...t.deps, ...counts }).escalation, null);
+  assert.equal(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, escalationCounts: () => { throw new Error('boom'); } }).escalation, null);
+});
+
+test('the run returns the concurrencyCap the registry replied with, and null for a missing or bad one', async () => {
+  const t = setup();
+  t.reply.body = { ...t.reply.body, concurrencyCap: 3 };
+  assert.equal((await t.run()).concurrencyCap, 3);
+  for (const bad of [0, -1, 2.5, '3', null]) {
+    t.reply.body = { ...t.reply.body, concurrencyCap: bad };
+    assert.equal((await t.run()).concurrencyCap, null, String(bad));
+  }
 });

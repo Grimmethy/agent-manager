@@ -152,6 +152,15 @@ function publishedSha(env) {
   return entry && typeof entry.sha === 'string' ? codeShaOrNull(entry.sha) : null;
 }
 
+const countOrNull = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
+function escalationFields(report, cap) {
+  const inFlight = report && typeof report === 'object' ? countOrNull(report.inFlight) : null;
+  const freeLanes = report && typeof report === 'object' ? countOrNull(report.freeLanes) : null;
+  if (inFlight === null || freeLanes === null) return { escalation: undefined, escalationFree: undefined };
+  const room = Number.isInteger(cap) && cap > 0 ? Math.max(0, cap - inFlight) : 0;
+  return { escalation: { inFlight, freeLanes }, escalationFree: Math.min(room, freeLanes) };
+}
+
 // Records a heartbeat for a registered node and returns its record plus previousBehindSince (the stamp before this heartbeat, or null; not stored). Throws on an unknown node, an unusable state or a non-boolean paused.
 function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   const nodes = loadNodes(env);
@@ -172,6 +181,9 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     pausedSince: payload.paused === true ? (record.paused === true && record.pausedSince ? record.pausedSince : new Date(now).toISOString()) : undefined,
     codeSha: codeShaOrNull(payload.codeSha),
     loadedSha: loadedShaOrNull(payload.loadedSha),
+    // Escalation lanes (owner 2026-12-09): what the node reported (carry pins in flight, cloud lanes free) and, from it and this record's concurrencyCap, how many more
+    // carries fit now (escalationFree). A heartbeat without the report drops all three, so a stale count never outlives the heartbeat that sent it.
+    ...escalationFields(payload.escalation, record.concurrencyCap),
   };
   const wokSha = publishedSha(env);
   if (wokSha && updated.codeSha) {
@@ -179,6 +191,7 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     else if (!updated.behindSince) updated.behindSince = updated.lastSeen;
   }
   if (updated.pausedSince === undefined) delete updated.pausedSince;
+  if (updated.escalation === undefined) { delete updated.escalation; delete updated.escalationFree; }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
   return { ...updated, previousBehindSince: record.behindSince || null };

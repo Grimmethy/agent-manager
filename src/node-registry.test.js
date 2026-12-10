@@ -369,3 +369,22 @@ test('behindSince: a node that reports no codeSha is never stamped, even when wo
   recordHeartbeat({ id: 'grimm', codeSha: 'not-hex' }, s.env, T0 + MIN);
   assert.equal('behindSince' in loadNodes(s.env).grimm, false);
 });
+
+// Escalation lanes (owner 2026-12-09): the node's report and, from it and the record's concurrencyCap, how many more carries fit now.
+test('recordHeartbeat stores the escalation report and escalationFree = min(cap - in flight, free lanes); no or a bad report drops both', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  let rec = recordHeartbeat({ id: 'grimm', escalation: { inFlight: 1, freeLanes: 5 } }, env, T0);
+  assert.deepEqual([rec.escalation, rec.escalationFree], [{ inFlight: 1, freeLanes: 5 }, 2]);
+  assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 1 } }, env, T0).escalationFree, 1);
+  assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 4, freeLanes: 3 } }, env, T0).escalationFree, 0);
+  assert.equal(loadNodes(env).grimm.escalationFree, 0);
+  for (const bad of [undefined, null, 'x', { inFlight: -1, freeLanes: 2 }, { inFlight: 1 }, { inFlight: 1.5, freeLanes: 2 }]) {
+    rec = recordHeartbeat({ id: 'grimm', escalation: bad }, env, T0);
+    assert.equal('escalation' in rec || 'escalationFree' in rec, false, JSON.stringify(bad));
+    assert.equal('escalationFree' in loadNodes(env).grimm, false);
+  }
+  const { env: env2 } = setup();
+  registerNode(spec({ concurrencyCap: undefined }), env2);
+  assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4 } }, env2, T0).escalationFree, 0, 'no cap, no room');
+});
