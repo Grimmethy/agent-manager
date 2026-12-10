@@ -27,14 +27,16 @@ function getRepoApplyHold(repo) {
 }
 
 // Records a hold for the repo. If a hold already exists it is returned unchanged and no
-// write is performed.
-function setRepoApplyHold(repo, { reason, files, at } = {}) {
+// write is performed. The `lastWriter` field (optional) is a map of file path -> writer
+// identity (process name or session id); it is stored per-file for traceability.
+function setRepoApplyHold(repo, { reason, files, at, lastWriter } = {}) {
   const existing = getRepoApplyHold(repo);
   if (existing) return existing;
   const record = {
     reason,
     files,
     at: at === undefined ? new Date().toISOString() : at,
+    lastWriter: lastWriter || null,
   };
   writeJsonAtomicSync(holdFile(repo), record);
   return record;
