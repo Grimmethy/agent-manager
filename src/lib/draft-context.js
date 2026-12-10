@@ -27,6 +27,13 @@ const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomai
 const { isLeafTask } = require('./task-leaf.js');
 const { shapeBlocksDecompose, stampTaskShape } = require('../task-shape.js');
 
+// ', N turns' (and ', stopped: <reason>') for the implement-done line, from the run's implementTurns (src/local-agentic-write-draft.js); '' when unknown.
+function turnsNote(task) {
+  const t = task && task.implementTurns;
+  if (!t || typeof t.turnsUsed !== 'number') return '';
+  return `, ${t.turnsUsed} turn(s)${t.cap ? ` of ${t.cap}` : ', no cap'}${t.stoppedBy ? `, stopped: ${t.stoppedBy}` : ''}`;
+}
+
 function resolveDraftContext(task, { localCall, withLockFn }) {
   // Resolved here rather than as a static default param: the right backend depends on the
   // task's reasoning tier (model-provider.js's reasoningTierFor()), which isn't known
@@ -481,11 +488,11 @@ async function draftAdhocBranch(task, {
       reason: 'design-decision', openQuestions: task.implementResponse,
       ...(options ? { options } : {}),
     };
-    appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}`);
+    appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}${turnsNote(task)}`);
     appendHistoryEvent(task, 'needs-clarification');
     return { succeeded: true, blocked: false, needsClarification: true };
   }
-  appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}`);
+  appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}${turnsNote(task)}`);
   concludeDraft(task);
   return { succeeded: true, blocked: false };
 }
@@ -524,4 +531,5 @@ module.exports = {
   draftAdhocBranch,
   draftResearchBranch,
   runUiVisibilityFastpath,
+  turnsNote,
 };

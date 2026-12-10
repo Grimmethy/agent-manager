@@ -92,15 +92,30 @@ const LOCAL_AGENTIC_WRITE_MAX_TURNS = Number(process.env.AGENT_MANAGER_LOCAL_AGE
 // scope gate, the split-when-large advice) and one safety instead: the run ends when the model repeats the same read-only call CARRY_REPEAT_STOP times in a row.
 const CARRY_MODEL_RE = /^claude-(sonnet|opus)/i;
 const CARRY_REPEAT_STOP = 3;
+// No turn cap for every Claude model (owner 2026-12-10: "Maybe we should start running haiku without a turn limit. We should absolutely track how many turns
+// it takes though."): a lane on claude-* (Haiku included) runs uncapped with the repeat stop and no turn-budget pressure; the turns each run took are kept on
+// the task (implementTurns) and in the implement-done history line, as well as in model-stats (turns_used). Local models keep the 35-turn cap. The escalation
+// extras (no scope gate, no split advice, the escalation prompt line) stay for Sonnet and Opus carries only.
+const UNCAPPED_MODEL_RE = /^claude-/i;
+function isUncappedRun(env = process.env) {
+  return UNCAPPED_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+}
 // The tool-loop limits of one implement run: a carry gets no turn cap, the repeat stop and none of the nudges; any other run keeps the small-model settings.
-function runLimits(task, carry) {
-  return carry
-    ? { maxTurns: Infinity, repeatStop: CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false }
-    : { maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: leafDecomposeLocked(task) };
+// uncapped (any claude-* lane): no turn cap, the repeat stop, no "stop exploring" nudge. carry (Sonnet/Opus) also drops the leaf push (an escalation implements).
+function runLimits(task, carry, uncapped = carry) {
+  if (!uncapped) return { maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: leafDecomposeLocked(task) };
+  return { maxTurns: Infinity, repeatStop: CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: carry ? false : leafDecomposeLocked(task) };
 }
 
 // The lane's own model decides, never the task: a task keeps a carryModel after its carry is requeued to wok, and a Haiku or local lane that drafts it next
 // must keep its limits (2026-12-10: seen on a requeued carry). task is kept in the signature for callers.
+// What one implement run took, kept on the task for the history line and the dashboard: { turnsUsed, model, cap (null = none), stoppedBy (null, or the
+// forced-summary reason: 'repeat', 'context', 'turns') }.
+function implementTurnsOf(result, cap, env = process.env) {
+  const turnsUsed = result && Number.isFinite(Number(result.turnsUsed)) ? Number(result.turnsUsed) : null;
+  return { turnsUsed, model: String((env && env.LOCAL_MODEL) || '') || null, cap: Number.isFinite(cap) ? cap : null, stoppedBy: result && result.forcedSummary ? (result.forcedSummaryReason || 'summary') : null };
+}
+
 function isCarryRun(task, env = process.env) {
   return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
 }
@@ -535,7 +550,7 @@ function buildWriteAgenticPrompt(task, opts = {}) {
   try { return require('./lib/implement-critique.js').withTestConventions(task, prompt); } catch { return prompt; }
 }
 
-function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT, carry = false } = {}) {
+function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT, carry = false, uncapped = carry } = {}) {
   const ctx = task.promptContext || {};
   const leaf = leafDecomposeLocked(task);
   // decomposeDirective (2026-09-10, agentic-draft-common.js's resolveAgenticDraft): the
@@ -562,9 +577,9 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and time out after ~30 seconds each, so run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
-    'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (carry ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
+    'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
     'Files here can be thousands of lines. read_file returns a WINDOW of lines: check `totalLines` and `nextOffset` in the result and re-call with a higher `offset` to page -- never assume the first window is the whole file. grep_codebase searches this repo\'s configured dirs (or a subpath, or "." for all); it is a literal substring / all-words match, not a regex, and returns matching lines only -- read_file around a hit for context.',
-    carry
+    uncapped
       ? 'NO TURN LIMIT: read whatever you need to understand the code, then make the edits, run the targeted checks and finish with exactly one RESOLUTION: line. The run only ends early if you repeat the same read with the same arguments several times in a row: the results above are real, use them instead of re-reading.'
       : `TURN BUDGET: you have about ${LOCAL_AGENTIC_WRITE_MAX_TURNS} turns total. Spend at most the first ~${orientTurnLimit} on orientation (grep/read/list). By then you MUST have either started editing with edit_file/write_file, or concluded with a RESOLUTION: line. Do not keep exploring past that -- a rough first edit you then fix is far better than running out of turns having changed nothing. ${stillLostAdvice}`,
     ...(budgetBlockEnabled() ? [buildTimeBudgetLine()] : []),
@@ -866,7 +881,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // priorAttemptAnalysisBlock) gets a much shorter orientation window -- see
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
-  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit, carry });
+  const uncapped = carry || isUncappedRun();
+  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped });
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
@@ -897,7 +913,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       orientTurnLimit,
       // maxTurns, repeatStop, nudgeToEditEarly (the "stop exploring, act now" push at orientTurnLimit) and leafMustEdit (a confirmed-atomic leaf's firmer
       // push: edit now or needs-human-decision) come from runLimits: an escalation carry has no turn cap and no nudges, only the repeat stop.
-      ...runLimits(task, carry),
+      ...runLimits(task, carry, uncapped),
     }), usageSink, (partial) => modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
@@ -912,7 +928,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // with the remaining turns and a nudge to continue. At most one resume per pass;
     // if the model tags it again, the pass ends normally.
     let result = firstResult;
-    if (!carry && !resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
+    if (!uncapped && !resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
       resumedThisPass = true;
       const turnsUsed = Number(firstResult.turnsUsed) || 0;
       const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
@@ -949,6 +965,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
       };
     }
+    task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
   });
 
@@ -1006,5 +1023,5 @@ module.exports = {
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
-  isPrematureBudgetExhausted, buildResumePrompt, isCarryRun, runLimits, CARRY_REPEAT_STOP,
+  isPrematureBudgetExhausted, buildResumePrompt, isCarryRun, isUncappedRun, runLimits, implementTurnsOf, CARRY_REPEAT_STOP,
 };
