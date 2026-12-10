@@ -15,6 +15,7 @@ const path = require('path');
 const { ungatedMainPushAllowed, assertMainWriteAllowed } = require('./lib/main-push-policy.js');
 const { healGeneratedDirt, isCandidateCommitPath, buildRuntimeDataHoldText, buildNoOriginHoldText, hasOriginRemote } = require('./lib/apply-clone-dirt.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
+const { notifyDirtyEpisode } = require('./dirty-episode-notify.js');
 const { resolveProject } = require('./chat-projects.js');
 
 // Subject of the single commit that gathers generated candidate docs left dirty in the apply clone.
@@ -467,9 +468,12 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       }
       // If only runtime data files are dirty (no unattributable), offer the one-line fix
       // and set a hold. The hold is deduplicated by setRepoApplyHold (one per repo).
+      // Notify on the first hold only (one per episode).
       if (unattributable.length === 0 && runtimeData.length > 0) {
         const holdText = buildRuntimeDataHoldText(runtimeData, repoRoot);
+        const alreadyHeld = getRepoApplyHold(repoRoot);
         setRepoApplyHold(repoRoot, { reason: 'runtime-data-dirt', files: runtimeData, at: new Date().toISOString() });
+        if (!alreadyHeld) notifyDirtyEpisode(repoRoot, { files: runtimeData, reason: 'runtime-data-dirt' });
         throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} (tracked runtime data: ${runtimeData.join(', ')}) -- ${holdText}`);
       }
       // Check for no-origin remote: if the repo has no 'origin', set a hold and fail.
