@@ -102,9 +102,34 @@ function mtimeOf(file) {
 // The repo a task is worked in. A project whose pipeline dir is not itself a git repo (grillbot-pipeline, cloud-providers-pipeline, agent-manager-pipeline-ops-pipeline) keeps its repo root on the
 // record (generatedForRepoRoot); only agent-manager's pipeline dir IS its repo. Reading the remote from the pipeline dir made every other project's task 'no-remote' for a node (2026-12-05: managed
 // pieces of grillbot and cloud-providers sat unclaimed at the head of the queue). Falls back to the pipeline dir when the record names no repo.
-function repoRootOf(task, pipelineDir) {
+// Second fallback (2026-12-10, escalations to grimm): a record without generatedForRepoRoot in such a pipeline dir (pipeline-ops FF-2 sat stamped for grimm, never offered) takes the
+// repo root of the registered project whose pipelineDir is this dir (projects.json, AGENT_MANAGER_PROJECTS_PATH for tests); only then the pipeline dir itself.
+function repoRootOf(task, pipelineDir, env = process.env) {
   const named = task && typeof task.generatedForRepoRoot === 'string' ? task.generatedForRepoRoot.trim() : '';
-  return named ? path.resolve(named) : pipelineDir;
+  if (named) return path.resolve(named);
+  const registered = registeredRepoRootFor(pipelineDir, env);
+  return registered || pipelineDir;
+}
+
+// projects.json, read once per change of the file (claimNext asks for every candidate on every claim). [] when unreadable.
+const projectsCache = { file: '', mtimeMs: -1, list: [] };
+function registeredProjects(env = process.env) {
+  const { readProjects, PROJECTS_PATH } = require('./pool-projects.js');
+  const file = (env && env.AGENT_MANAGER_PROJECTS_PATH) || PROJECTS_PATH;
+  let mtimeMs = -1;
+  try { mtimeMs = fs.statSync(file).mtimeMs; } catch (e) { return []; }
+  if (projectsCache.file !== file || projectsCache.mtimeMs !== mtimeMs) Object.assign(projectsCache, { file, mtimeMs, list: readProjects(file) });
+  return projectsCache.list;
+}
+
+// The repoRoot of the projects.json entry whose pipelineDir is pipelineDir (compared by real path), or '' when none is registered or the file is unreadable.
+function registeredRepoRootFor(pipelineDir, env = process.env) {
+  if (!pipelineDir) return '';
+  const real = (p) => { try { return fs.realpathSync(p); } catch (e) { return path.resolve(p); } };
+  const list = registeredProjects(env);
+  const want = real(pipelineDir);
+  const hit = list.find((p) => p && typeof p.pipelineDir === 'string' && typeof p.repoRoot === 'string' && p.repoRoot.trim() && real(p.pipelineDir) === want);
+  return hit ? path.resolve(hit.repoRoot) : '';
 }
 
 function taskClassOf(task) {
@@ -182,7 +207,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) { giveBack('hub-blocked'); continue; }
     if (Array.isArray(held) && held.includes(entry.taskId)) { giveBack('node-holds-it'); continue; }
     if (Array.isArray(record.dependsOn) && record.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) { giveBack('dependency-not-merged'); continue; }
-    const repoRoot = repoRootOf(record, pipelineDir);
+    const repoRoot = repoRootOf(record, pipelineDir, env);
     const remoteUrl = readRemote(repoRoot);
     if (requireRemote && !remoteUrl) { giveBack('no-remote'); continue; }
     try {
@@ -312,7 +337,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
     }
     // requireRemote (the registry's /claim sets it): a node cannot clone a repo that has no origin URL, so such a task is skipped
     // BEFORE any lease is taken. Otherwise the claim would lease it, node-pull would refuse it, and the 1 h lease would be wasted.
-    if (requireRemote && !remoteFor(repoRootOf(c.task, c.pipelineDir))) {
+    if (requireRemote && !remoteFor(repoRootOf(c.task, c.pipelineDir, env))) {
       skipped.push({ taskId: c.taskId, reason: 'no-remote' });
       continue;
     }
@@ -341,7 +366,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       skipped.push({ taskId: c.taskId, reason: 'stamp-failed' });
       continue;
     }
-    const repoRoot = repoRootOf(c.task, c.pipelineDir);
+    const repoRoot = repoRootOf(c.task, c.pipelineDir, env);
     const remoteUrl = remoteFor(repoRoot);
     // Handed-out copy only (the wok file above keeps dependsOn). The deps were verified satisfied on wok by the filter
     // above, so their ids are passed as dependsOnResolved, stamped with the same 'now' claimNext already uses.
