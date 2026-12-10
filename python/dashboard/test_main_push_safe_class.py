@@ -195,6 +195,19 @@ class TestCodeChecked(unittest.TestCase):
         self.assertFalse(safe.code_checked_applies({"reasons": []}))
         self.assertFalse(safe.code_checked_applies({}))
 
+    def test_the_follow_up_merge_wording_is_code_checked_too(self):
+        # 2026-12-10: the checker's other merge wording (surviving mutants, a test follow-up filed) was refused at the gate and dropped by the merger.
+        follow_up = f"{safe.CHECKER_PREFIX} (deterministic): code-checked: class other, trial merge clean of new failures, merged with a test follow-up (4 mutant(s) survived (src/a.js:12 || -> &&)) (6 file(s), +816/-8); new polls seen: 0 (enforce)"
+        self.assertTrue(safe.code_checked_applies({"reasons": [follow_up]}))
+
+    def test_shadow_and_needs_work_wordings_are_not_code_checked_merges(self):
+        for first in (
+            f"{safe.CHECKER_PREFIX} (deterministic): would merge (code-checked, shadow): class other, trial merge clean, no new failures, invariants held, every mutant killed (1 file(s), +2/-1)",
+            f"{safe.CHECKER_PREFIX} (deterministic): code-checked: class other, needs work: 2 new test failure(s) (1 file(s), +2/-1)",
+            "code-checked: class other, trial merge clean of new failures, merged with a test follow-up (no checker prefix)",
+        ):
+            self.assertFalse(safe.code_checked_applies({"reasons": [first]}), first)
+
 
 class TestEdge(EdgeBase):
     """The merge route hook reads the diff through the gate's own git calls."""
