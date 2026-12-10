@@ -126,6 +126,18 @@ try {
     db.exec(`ALTER TABLE model_calls ADD COLUMN source TEXT`)
   }
 
+  // call_class (2026-12-07, FF-3/3a: measure the per-call cap for `direct` calls from
+  // model-stats.db). Distinguishes calls by their routing class: "direct" for unlabelled
+  // callers that bypass the arbiter, "pipeline" for calls that went through the arbiter,
+  // "chat" for chat session calls, etc. Needed to answer "what's the p99 hold time for
+  // pipeline calls on this GPU?" which the direct-cap-report.js script uses to set the
+  // AGENT_MANAGER_DIRECT_MAX_HOLD_MS default. Same ALTER-guarded-by-pragma migration
+  // shape as every column above.
+  const hasCallClassColumn = db.prepare(`SELECT COUNT(*) AS c FROM pragma_table_info('model_calls') WHERE name = 'call_class'`).get().c > 0
+  if (!hasCallClassColumn) {
+    db.exec(`ALTER TABLE model_calls ADD COLUMN call_class TEXT`)
+  }
+
   const [event, payloadPath] = process.argv.slice(2)
   const NO_PAYLOAD_EVENTS = new Set(['cost-summary', 'turns-summary'])
   if (!event || (!NO_PAYLOAD_EVENTS.has(event) && !payloadPath)) {
@@ -215,11 +227,11 @@ try {
       INSERT INTO model_calls (
         call_id, task_id, stage, model, candidates, started_at, latency_ms,
         eval_duration_ns, prompt_eval_count, eval_count, attempts, degenerate, call_error, cost_usd, instance_id, hypothetical_cost_usd,
-        hostname, platform, gpu_name, turns_used, source
+        hostname, platform, gpu_name, turns_used, source, call_class
       ) VALUES (
         @callId, @taskId, @stage, @model, @candidates, @startedAt, @latencyMs,
         @evalDurationNs, @promptEvalCount, @evalCount, @attempts, @degenerate, @callError, @costUsd, @instanceId, @hypotheticalCostUsd,
-        @hostname, @platform, @gpuName, @turnsUsed, @source
+        @hostname, @platform, @gpuName, @turnsUsed, @source, @callClass
       )
     `).run({
       callId: payload.callId,
@@ -243,6 +255,7 @@ try {
       gpuName: payload.gpuName != null ? payload.gpuName : null,
       turnsUsed: payload.turnsUsed != null ? payload.turnsUsed : null,
       source: payload.source != null ? payload.source : null,
+      callClass: payload.callClass != null ? payload.callClass : null,
     })
   } else if (event === 'record-outcome') {
     if (!payload.callId) {

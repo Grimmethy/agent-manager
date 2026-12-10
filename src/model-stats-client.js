@@ -67,7 +67,7 @@ function runEvent(event, payload) {
 // had this column (the PowerShell reference always populated it), it just had no way to
 // reach it through this JS wrapper until ab-model-select.js gave local-draft.js a real
 // selection to record.
-function recordCall({ taskId, stage = 'implement', model, candidates = null, startedAt, latencyMs, result, source = null }) {
+function recordCall({ taskId, stage = 'implement', model, candidates = null, startedAt, latencyMs, result, source = null, callClass = null }) {
   const callId = require('crypto').randomUUID();
   runEvent('record-call', {
     callId,
@@ -85,6 +85,13 @@ function recordCall({ taskId, stage = 'implement', model, candidates = null, sta
     // them, matching costUsd's own "null means doesn't apply" convention just above.
     turnsUsed: result && result.turnsUsed != null ? result.turnsUsed : null,
     source,
+    // callClass (2026-12-07, FF-3/3a: measure the per-call cap for `direct` calls from
+    // model-stats.db). Distinguishes calls by routing class: "direct" for unlabelled
+    // callers that bypass the arbiter, "pipeline" for calls that went through the arbiter,
+    // "chat" for chat session calls. The direct-cap-report.js script groups by this column
+    // to compute p50/p95/p99/max per class, then picks the p99 of "pipeline" calls as the
+    // safe cap for "direct" calls (so no legitimate pipeline-length call gets cut).
+    callClass,
     evalDurationNs: result && result.eval_duration != null ? result.eval_duration : null,
     promptEvalCount: result && result.prompt_eval_count != null ? result.prompt_eval_count : null,
     evalCount: result && result.eval_count != null ? result.eval_count : null,
