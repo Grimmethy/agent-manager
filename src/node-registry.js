@@ -15,6 +15,11 @@
 // earns ONE summary notice per episode (src/node-registry-server.js); behindNotified on the record holds the stamp already noticed, so the same episode is not
 // announced again, and it is what a later recovery notice checks. Neither runs on a timer: the heartbeat is the trigger.
 //
+// Skills sha (owner 2026-12-09, Q14: skills are the same on every owned node, GitHub is the source): skills.json in the nodes directory holds {sha, at, by}, the
+// skills-repo commit a session pushed last (recordSkillsSha: POST /skills-sha from a node, or the CLI on this machine). The heartbeat reply carries it, the node pulls
+// its skills checkout when it differs, and its heartbeat reports the sha it has (skillsSha). skillsBehindSince / skillsBehindNotified work exactly like behindSince /
+// behindNotified for code: set on the first mismatch, deleted on a match, left alone when either sha is unknown, one notice per episode. No polling of GitHub.
+//
 // A heartbeat (recordHeartbeat) refreshes lastSeen and the reported state. The status of a node is computed, never stored:
 //   stale   no heartbeat for AGENT_MANAGER_NODE_STALE_MIN minutes (default 5), or never one
 //   off     the node reported state "off" (an operator turned it off on purpose)
@@ -27,6 +32,7 @@
 // CLI (the dashboard's GET /api/nodes shells out to `list`):
 //   node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers <a,b>] [--cap <n>] [--rotate]
 //   node src/node-registry.js list
+//   node src/node-registry.js skills-sha <40-hex sha> [--by <who>]     record the skills sha pushed on this machine (a node uses POST /skills-sha)
 
 const fs = require('fs');
 const os = require('os');
@@ -161,6 +167,21 @@ function escalationFields(report, cap) {
   return { escalation: { inFlight, freeLanes }, escalationFree: Math.min(room, freeLanes) };
 }
 
+const skillsFile = (env) => path.join(nodesDir(env), 'skills.json');
+
+// Records the skills-repo sha a session pushed last. Throws on a sha that is not 40 lowercase hex characters. -> {sha, at, by}
+function recordSkillsSha(sha, by, env = process.env, now = Date.now()) {
+  if (!codeShaOrNull(sha)) throw new Error('sha must be 40 lowercase hex characters');
+  const entry = { sha, at: new Date(now).toISOString(), by: String(by || 'unknown').slice(0, 64) };
+  writeJsonAtomicSync(skillsFile(env), entry);
+  return entry;
+}
+
+// The skills sha recorded last, or null (never throws).
+function readSkillsSha(env = process.env) {
+  try { return codeShaOrNull(JSON.parse(fs.readFileSync(skillsFile(env), 'utf8')).sha); } catch (e) { return null; }
+}
+
 // Records a heartbeat for a registered node and returns its record plus previousBehindSince (the stamp before this heartbeat, or null; not stored). Throws on an unknown node, an unusable state or a non-boolean paused.
 function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   const nodes = loadNodes(env);
@@ -184,17 +205,23 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     // Escalation lanes (owner 2026-12-09): what the node reported (carry pins in flight, cloud lanes free) and, from it and this record's concurrencyCap, how many more
     // carries fit now (escalationFree). A heartbeat without the report drops all three, so a stale count never outlives the heartbeat that sent it.
     ...escalationFields(payload.escalation, record.concurrencyCap),
+    skillsSha: codeShaOrNull(payload.skillsSha),
   };
   const wokSha = publishedSha(env);
   if (wokSha && updated.codeSha) {
     if (updated.codeSha === wokSha) delete updated.behindSince;
     else if (!updated.behindSince) updated.behindSince = updated.lastSeen;
   }
+  const skillsSha = readSkillsSha(env);
+  if (skillsSha && updated.skillsSha) {
+    if (updated.skillsSha === skillsSha) delete updated.skillsBehindSince;
+    else if (!updated.skillsBehindSince) updated.skillsBehindSince = updated.lastSeen;
+  }
   if (updated.pausedSince === undefined) delete updated.pausedSince;
   if (updated.escalation === undefined) { delete updated.escalation; delete updated.escalationFree; }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
-  return { ...updated, previousBehindSince: record.behindSince || null };
+  return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };
 }
 
 const DEFAULT_BEHIND_MIN = 30;
@@ -210,11 +237,13 @@ function behindTooLong(behindSince, now, env = process.env) {
 }
 
 // Records (or, with null, clears) the behindSince stamp already noticed for a node. Returns true when the record was written.
-function markBehindNotified(id, stamp, env = process.env) {
+// field: 'behindNotified' (code, the default) or 'skillsBehindNotified' (skills).
+function markBehindNotified(id, stamp, env = process.env, field = 'behindNotified') {
+  if (field !== 'behindNotified' && field !== 'skillsBehindNotified') throw new Error(`unknown field ${field}`);
   const nodes = loadNodes(env);
   if (!nodes[id]) return false;
-  if (stamp === null) delete nodes[id].behindNotified;
-  else nodes[id].behindNotified = stamp;
+  if (stamp === null) delete nodes[id][field];
+  else nodes[id][field] = stamp;
   saveNodes(nodes, env);
   return true;
 }
@@ -264,7 +293,12 @@ function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n
     log(JSON.stringify({ record, token }));
     return 0;
   }
-  process.stderr.write('usage: node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers a,b] [--cap <n>] [--rotate] | list\n');
+  if (cmd === 'skills-sha') {
+    const f = flags(rest);
+    log(JSON.stringify(recordSkillsSha(id, typeof f.by === 'string' ? f.by : 'cli', env)));
+    return 0;
+  }
+  process.stderr.write('usage: node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers a,b] [--cap <n>] [--rotate] | list | skills-sha <sha> [--by <who>]\n');
   return 2;
 }
 
@@ -277,4 +311,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, main };

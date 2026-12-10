@@ -11,6 +11,9 @@
 //                      A node whose behindSince (its codeSha differs from wok's published sha) is older than AGENT_MANAGER_NODE_BEHIND_MIN minutes (default 30) gets ONE
 //                      summary notice per episode (key node-behind:<id>:<stamp>), and one recovered notice (node-behind-recovered:<id>:<stamp>) when it matches again after
 //                      such a notice. Notices are best effort: a failing notifier never changes the reply.
+//                      The reply also carries skillsSha (the skills-repo sha recorded last, src/node-registry.js recordSkillsSha, or null); a node whose skillsSha differs
+//                      for AGENT_MANAGER_NODE_BEHIND_MIN minutes gets one notice per episode too (keys node-skills-behind:<id>:<stamp>, node-skills-recovered:<id>:<stamp>).
+//   POST /skills-sha   JSON {id, sha} -> 200 {ok: true, sha, at, by: id}: a session on that node pushed the skills repo; 400 for a sha that is not 40 hex characters
 //   POST /claim        JSON {id, held?, classes?} -> 200 {ok: true, task, lease, repo} | 200 {ok: true, task: null, retryAfterSec: 60}
 //                      (a paused node always gets the retryAfterSec answer)
 //   POST /event        JSON {id, taskId, event} -> 200 {ok: true}; 400 on an event outside drafted/reviewed/applied/merged/blocked/failed;
@@ -28,7 +31,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behindTooLong, markBehindNotified } = require('./node-registry.js');
+const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha } = require('./node-registry.js');
 const { notify } = require('./notify.js');
 const { readPause } = require('./worker-switch.js');
 const { claimNext } = require('./node-claim.js');
@@ -140,7 +143,7 @@ function createServer({
 } = {}) {
   const settleAskNode = settleAskNodeOpt ?? makeAskNode({env});
   // One summary notice per behind episode and one on recovery. Never throws; a failed send is retried by the next heartbeat (nothing is marked).
-  const sendBehindNotices = async (rec) => {
+  const codeNotice = async (rec) => {
     try {
       const stamp = rec.behindSince;
       const short = (sha) => String(sha || 'unknown').slice(0, 8);
@@ -155,6 +158,23 @@ function createServer({
       }
     } catch (e) { console.error(`notify: behind notice for ${rec && rec.id} failed`, e); }
   };
+  // The same, for the skills checkout (skillsBehindSince / skillsBehindNotified).
+  const skillsNotice = async (rec) => {
+    try {
+      const stamp = rec.skillsBehindSince;
+      const short = (sha) => String(sha || 'unknown').slice(0, 8);
+      if (stamp) {
+        const minutes = behindTooLong(stamp, now(), env);
+        if (minutes === null || rec.skillsBehindNotified === stamp) return;
+        await sendNotice({ level: 'summary', key: `node-skills-behind:${rec.id}:${stamp}`, title: `${rec.id} is behind the skills repo`, text: `${rec.id} has skills ${short(rec.skillsSha)} while ${short(readSkillsSha(env))} was pushed, for ${minutes} minutes.` }, { env, now });
+        markBehindNotified(rec.id, stamp, env, 'skillsBehindNotified');
+      } else if (rec.previousSkillsBehindSince && rec.skillsBehindNotified === rec.previousSkillsBehindSince) {
+        await sendNotice({ level: 'summary', key: `node-skills-recovered:${rec.id}:${rec.previousSkillsBehindSince}`, title: `${rec.id} caught up with the skills repo`, text: `${rec.id} has skills ${short(rec.skillsSha)} again, the sha pushed last.` }, { env, now });
+        markBehindNotified(rec.id, null, env, 'skillsBehindNotified');
+      }
+    } catch (e) { console.error(`notify: skills behind notice for ${rec && rec.id} failed`, e); }
+  };
+  const sendBehindNotices = async (rec) => { await codeNotice(rec); await skillsNotice(rec); };
   const handleHeartbeat = async (res, payload) => {
     let rec;
     try {
@@ -168,7 +188,17 @@ function createServer({
     } catch (e) { console.error('sweep: stale-node sweep failed', e); }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
-    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null });
+    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env) });
+  };
+
+  const handleSkillsSha = async (res, payload) => {
+    let entry;
+    try {
+      entry = recordSkillsSha(payload.sha, payload.id, env, now());
+    } catch (e) {
+      return send(res, 400, { ok: false, error: e.message });
+    }
+    return send(res, 200, { ok: true, ...entry });
   };
 
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
@@ -285,6 +315,7 @@ function createServer({
     '/claim': handleClaim,
     '/event': handleEvent,
     '/release': handleRelease,
+    '/skills-sha': handleSkillsSha,
   };
 
   const server = http.createServer(async (req, res) => {

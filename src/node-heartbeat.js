@@ -11,6 +11,10 @@
 //   AGENT_MANAGER_NODE_ADDRESS     optional, the address to report (the intake also checks the address the request really came from)
 //   AGENT_MANAGER_NODE_TIMEOUT_MS  POST timeout, default 5000
 //
+// Skills (owner 2026-12-09, Q14): with AGENT_MANAGER_SKILLS_DIR set (this machine's checkout of the skills repo) the payload carries skillsSha, its HEAD; with
+// AGENT_MANAGER_SKILLS_PULL exactly 'on' too, a reply whose skillsSha differs from that HEAD runs git pull --ff-only there once (skillsAfterHeartbeat), and the next
+// heartbeat reports the sha it then has. No polling of GitHub: the push recorded on wok's registry is the trigger.
+//
 // Payload {id, address?, state: "up", load (1 minute load average), freeRamGb (MemAvailable from /proc/meminfo, else os.freemem), paused (the node pause marker is
 // active), at}. State "off" is not sent from here: a machine that is off sends nothing and goes stale.
 //
@@ -101,6 +105,9 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   if (env.AGENT_MANAGER_LANE_FEED === 'on') {
     try { escalation = (deps.escalationCounts || require('./node-lane-feed.js').escalationCounts)({ env }); } catch (e) { escalation = null; }
   }
+  const skillsDir = String(env.AGENT_MANAGER_SKILLS_DIR || '').trim();
+  let skillsSha = null;
+  if (skillsDir) { try { skillsSha = readCodeSha(skillsDir, deps); } catch (e) { skillsSha = null; } }
   const payload = {
     id: cfg.id,
     state: 'up',
@@ -114,6 +121,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     held_counted,
     duplicates_ignored,
     escalation,
+    skillsSha,
   };
   if (cfg.address) payload.address = cfg.address;
   return payload;
@@ -177,7 +185,8 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
     return { sent: true, applied: 'none', status: answer.status, reason: 'the reply was not JSON' };
   }
   const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap };
+  const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
+  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
@@ -229,6 +238,24 @@ async function handBackAfterHeartbeat(result, env, err, handBack) {
     err(`lease hand-back: ${String((e && e.message) || e).slice(0, 200)}`);
   }
 }
+// Skills pull: only when AGENT_MANAGER_SKILLS_PULL is exactly 'on', AGENT_MANAGER_SKILLS_DIR is set and the registry answered with a skillsSha that differs from that
+// checkout's HEAD. One git pull --ff-only (60 s bound); a checkout that cannot fast-forward (local commits, local edits) stays as it is and the failure is one stderr
+// line, so the registry's behind notice tells the owner. Never changes the exit code or the printed line. git is injectable for tests.
+async function skillsAfterHeartbeat(result, env, err, deps = {}) {
+  if (env.AGENT_MANAGER_SKILLS_PULL !== 'on') return;
+  const dir = String(env.AGENT_MANAGER_SKILLS_DIR || '').trim();
+  if (!dir || !result || result.sent !== true || !result.skillsSha) return;
+  try {
+    const before = readCodeSha(dir, deps);
+    if (before === result.skillsSha) return;
+    const execGit = deps.execGit || ((args) => childProcess.execFileSync('git', args, { timeout: 60000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+    execGit(['-C', dir, 'pull', '--ff-only', '-q']);
+    const after = readCodeSha(dir, deps);
+    err(`skills: ${String(before).slice(0, 8)} -> ${String(after).slice(0, 8)} (pushed ${result.skillsSha.slice(0, 8)})`);
+  } catch (e) {
+    err(`skills pull: ${String((e && (e.stderr || e.message)) || e).trim().slice(0, 200)}`);
+  }
+}
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
   const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
@@ -239,6 +266,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
   await feedAfterHeartbeat(env, err, deps.feedLanes, result);
   await handBackAfterHeartbeat(result, env, err, deps.handBack);
+  await skillsAfterHeartbeat(result, env, err, deps.skills || {});
   return 0;
 }
 
@@ -246,4 +274,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, skillsAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
