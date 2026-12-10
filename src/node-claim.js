@@ -20,6 +20,9 @@
 // `held` (array of task ids, default []) is a client-provided set of task ids this node already holds elsewhere. Tasks whose id is in `held` are skipped before
 // lendLease and recorded in skipped as {taskId, reason: 'node-holds-it'}; the counter is `heldSkips` in the return object. The 500-id cap on the request body
 // (src/node-pull.js) is enforced upstream; claimNext trusts the payload. Held ids are NOT filtered by node eligibility or by the protected queue/node dirs.
+// Exception (owner 2026-12-10, escalations to grimm): a task stamped for this claimant (pinnedWorker equals the claimant, src/node-stamp-task.js) is offered even when
+// the node holds it. The primary sends a task to a node on purpose, usually BECAUSE earlier drafts failed (often on that node), so the held rule would block exactly
+// the escalations; the node archives its old copies when it takes the claim (src/node-pull.js, archiveTerminalCopies in src/node-stale-copies.js).
 
 const fs = require('fs');
 const path = require('path');
@@ -313,7 +316,7 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       skipped.push({ taskId: c.taskId, reason: 'no-remote' });
       continue;
     }
-    if (held.includes(c.taskId)) {
+    if (held.includes(c.taskId) && !c.stamped) { // a task stamped for this node is offered anyway (see the header)
       skipped.push({ taskId: c.taskId, reason: 'node-holds-it' });
       heldSkips++;
       continue;

@@ -392,3 +392,29 @@ test('requireRemote reads each project dir once per claim', () => {
   claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: () => { calls += 1; return ''; } });
   assert.strictEqual(calls, 1);
 });
+
+// Held ids and stamped escalations (owner 2026-12-10: escalations to grimm were never claimed because grimm held an old copy).
+test('a held task is skipped as node-holds-it when it is not stamped for the claimant', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'old-work', {}, 100);
+  const skipped = [];
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['old-work'], skipped });
+  assert.strictEqual(r, null);
+  assert.deepEqual(skipped.filter((s) => s.taskId === 'old-work').map((s) => s.reason), ['node-holds-it']);
+});
+
+test('a task stamped for the claimant is offered even when the node holds it (escalation)', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'escalated', { pinnedWorker: 'node-a' }, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['escalated'] });
+  assert.ok(r, 'the stamped task must be offered');
+  assert.strictEqual(r.task.id, 'escalated');
+  assert.strictEqual(r.lease.nodeId, 'node-a');
+});
+
+test('a held task stamped for another node is still not offered', () => {
+  const { pipe, pending, env } = setup();
+  writeTask(pending, 'theirs', { pinnedWorker: 'node-b' }, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['theirs'] });
+  assert.strictEqual(r, null);
+});
