@@ -87,6 +87,22 @@ const MAX_AUTO_DECOMPOSE = Number(process.env.AGENT_MANAGER_MAX_AUTO_DECOMPOSE) 
 // comfortably inside dead-process-check.js's 1680s (28 min) zombie threshold. Env
 // override still wins.
 const LOCAL_AGENTIC_WRITE_MAX_TURNS = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+// Escalation carries (owner 2026-12-10: "remove the turn limit for sonnet and opus in regards to these carries rather than trying to find a cap that fits"):
+// a draft whose lane runs claude-sonnet-* or claude-opus-* (LOCAL_MODEL, the lane's effective model: a carry switches the lane to it), or whose task names such
+// a carryModel, gets no turn limit, none of the small-model pressure (the turn-budget line, the "stop exploring" and leaf nudges, the pre-implementation
+// scope gate, the split-when-large advice) and one safety instead: the run ends when the model repeats the same read-only call CARRY_REPEAT_STOP times in a row.
+const CARRY_MODEL_RE = /^claude-(sonnet|opus)/i;
+const CARRY_REPEAT_STOP = 3;
+// The tool-loop limits of one implement run: a carry gets no turn cap, the repeat stop and none of the nudges; any other run keeps the small-model settings.
+function runLimits(task, carry) {
+  return carry
+    ? { maxTurns: Infinity, repeatStop: CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false }
+    : { maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: leafDecomposeLocked(task) };
+}
+
+function isCarryRun(task, env = process.env) {
+  return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim()) || !!(task && typeof task.carryModel === 'string' && CARRY_MODEL_RE.test(task.carryModel.trim()));
+}
 
 // Threshold for "premature" budget exhaustion: a pass that burns its budget but used
 // fewer than this fraction of its turns is considered to have ended early enough that a
@@ -518,7 +534,7 @@ function buildWriteAgenticPrompt(task, opts = {}) {
   try { return require('./lib/implement-critique.js').withTestConventions(task, prompt); } catch { return prompt; }
 }
 
-function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT } = {}) {
+function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT, carry = false } = {}) {
   const ctx = task.promptContext || {};
   const leaf = leafDecomposeLocked(task);
   // decomposeDirective (2026-09-10, agentic-draft-common.js's resolveAgenticDraft): the
@@ -538,14 +554,18 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     ? 'The prior pass on this task was a rejected refusal / no-changes-needed claim: the ask is too broad for one implement pass. Do NOT attempt a full implementation in this pass and do NOT make any code changes. This pass MUST answer RESOLUTION: decompose with a JSON array of 2-6 {title, rawText} sub-tasks covering the feature.'
     : leaf
       ? 'This task has already been scoped by a prior decompose pass to be implementable in ONE pass. If you genuinely cannot, answer RESOLUTION: needs-human-decision with the specific blocker -- do not answer RESOLUTION: decompose and do not leave a partial edit.'
-      : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
+      : carry
+        ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
+        : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
     'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and time out after ~30 seconds each, so run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
-    'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out, and your turn budget is limited. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
+    'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (carry ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
     'Files here can be thousands of lines. read_file returns a WINDOW of lines: check `totalLines` and `nextOffset` in the result and re-call with a higher `offset` to page -- never assume the first window is the whole file. grep_codebase searches this repo\'s configured dirs (or a subpath, or "." for all); it is a literal substring / all-words match, not a regex, and returns matching lines only -- read_file around a hit for context.',
-    `TURN BUDGET: you have about ${LOCAL_AGENTIC_WRITE_MAX_TURNS} turns total. Spend at most the first ~${orientTurnLimit} on orientation (grep/read/list). By then you MUST have either started editing with edit_file/write_file, or concluded with a RESOLUTION: line. Do not keep exploring past that -- a rough first edit you then fix is far better than running out of turns having changed nothing. ${stillLostAdvice}`,
+    carry
+      ? 'NO TURN LIMIT: read whatever you need to understand the code, then make the edits, run the targeted checks and finish with exactly one RESOLUTION: line. The run only ends early if you repeat the same read with the same arguments several times in a row: the results above are real, use them instead of re-reading.'
+      : `TURN BUDGET: you have about ${LOCAL_AGENTIC_WRITE_MAX_TURNS} turns total. Spend at most the first ~${orientTurnLimit} on orientation (grep/read/list). By then you MUST have either started editing with edit_file/write_file, or concluded with a RESOLUTION: line. Do not keep exploring past that -- a rough first edit you then fix is far better than running out of turns having changed nothing. ${stillLostAdvice}`,
     ...(budgetBlockEnabled() ? [buildTimeBudgetLine()] : []),
     '',
     `Title: ${task.title || ''}`,
@@ -818,7 +838,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // isEnabled(): opt out by setting the env var in the check below to the string 'false'.
   // Shape (task-shape.js): classified once per pass, before any decompose decision, and recorded on the task as task.shape = { class, reasons }.
   stampTaskShape(task);
-  if (process.env.AGENT_MANAGER_SCOPE_GATE !== 'false') {
+  const carry = isCarryRun(task);
+  if (process.env.AGENT_MANAGER_SCOPE_GATE !== 'false' && !carry) {
     const gateVerdict = scopeComplexityGate(task);
     const decision = preliminaryDecomposeDecision(task, gateVerdict);
     if (decision.suppressedDetail) appendHistoryEvent(task, 'advisory', decision.suppressedDetail);
@@ -844,7 +865,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // priorAttemptAnalysisBlock) gets a much shorter orientation window -- see
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
-  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit });
+  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit, carry });
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
@@ -857,7 +878,6 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // paid for: recordIfThrows records those turns and lets the error go on exactly as before.
     const firstResult = await recordIfThrows(runPlan({
       prompt: runPrompt,
-      maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       source: task.source,
       taskId: task.id,
       stage: 'agentic-write',
@@ -873,12 +893,10 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       // it has repeatedly burned its entire budget on read-only orientation. If it hasn't
       // edited anything by orientTurnLimit turns, runPlanWithTools pushes one firm
       // "stop exploring, act now" message.
-      nudgeToEditEarly: true,
       orientTurnLimit,
-      // A confirmed-atomic leaf (decomposedFrom / rescopedFromDecompose) that still hasn't
-      // edited a few turns after the soft nudge gets one firmer push: edit now or conclude
-      // needs-human-decision -- decompose is off the table for a leaf.
-      leafMustEdit: leafDecomposeLocked(task),
+      // maxTurns, repeatStop, nudgeToEditEarly (the "stop exploring, act now" push at orientTurnLimit) and leafMustEdit (a confirmed-atomic leaf's firmer
+      // push: edit now or needs-human-decision) come from runLimits: an escalation carry has no turn cap and no nudges, only the repeat stop.
+      ...runLimits(task, carry),
     }), usageSink, (partial) => modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
@@ -893,7 +911,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // with the remaining turns and a nudge to continue. At most one resume per pass;
     // if the model tags it again, the pass ends normally.
     let result = firstResult;
-    if (!resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
+    if (!carry && !resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
       resumedThisPass = true;
       const turnsUsed = Number(firstResult.turnsUsed) || 0;
       const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
@@ -987,5 +1005,5 @@ module.exports = {
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
-  isPrematureBudgetExhausted, buildResumePrompt,
+  isPrematureBudgetExhausted, buildResumePrompt, isCarryRun, runLimits, CARRY_REPEAT_STOP,
 };

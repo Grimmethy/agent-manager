@@ -1090,3 +1090,34 @@ test('HUB0959-02: a structured acceptance field is part of the scope', () => {
   const task = { title: 'Ship it', promptContext: { rawText: 'SAW: nothing external here.\nWANTED: tidy src/a.js.', acceptance: ['git push origin main after the tests pass'] } };
   assert.equal(detectExternalDependency(task, { mode: 'advisory' }), 'a git remote operation');
 });
+
+// Escalation carries (owner 2026-12-10: no turn limit for Sonnet and Opus carries).
+test('a carry run (the lane on claude-sonnet-*/claude-opus-*, or a task naming such a carryModel) has no turn cap, the repeat stop and no nudges; every other run is unchanged', () => {
+  const m = freshModule();
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-sonnet-5-5' }), true);
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-opus-5-5' }), true);
+  assert.equal(m.isCarryRun({ carryModel: 'claude-opus-5-5' }, { LOCAL_MODEL: 'claude-haiku-5-5' }), true);
+  for (const model of ['claude-haiku-5-5', 'ornith:35b', '', undefined]) assert.equal(m.isCarryRun({}, { LOCAL_MODEL: model }), false, String(model));
+  assert.equal(m.isCarryRun({ carryModel: 'claude-haiku-5-5' }, {}), false);
+  assert.deepEqual(m.runLimits({}, true), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+  assert.equal(m.CARRY_REPEAT_STOP, 3);
+  assert.deepEqual(m.runLimits({ promptContext: {} }, false), { maxTurns: m.LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: false });
+  const src = fs.readFileSync(path.join(__dirname, 'local-agentic-write-draft.js'), 'utf8');
+  assert.match(src, /const carry = isCarryRun\(task\);\n  if \(process\.env\.AGENT_MANAGER_SCOPE_GATE !== 'false' && !carry\)/, 'no pre-implementation scope gate for a carry');
+  assert.match(src, /\.\.\.runLimits\(task, carry\),/, 'the implement run takes its limits from runLimits');
+  assert.match(src, /if \(!carry && !resumedThisPass && isPrematureBudgetExhausted/, 'no budget resume for a carry');
+});
+
+test('a carry prompt says there is no turn limit and asks for the whole implementation; the normal prompt keeps the turn budget and the split advice', () => {
+  const m = freshModule();
+  const task = { title: 'T', promptContext: { rawText: 'do x' } };
+  const carry = m.buildWriteAgenticPrompt(task, { carry: true });
+  assert.match(carry, /NO TURN LIMIT/);
+  assert.match(carry, /This is an escalation/);
+  assert.doesNotMatch(carry, /TURN BUDGET|turn budget is limited|TOO LARGE/);
+  const normal = m.buildWriteAgenticPrompt(task, {});
+  assert.match(normal, /TURN BUDGET: you have about 35 turns/);
+  assert.match(normal, /turn budget is limited/);
+  assert.match(normal, /TOO LARGE/);
+  assert.doesNotMatch(normal, /NO TURN LIMIT|This is an escalation/);
+});
