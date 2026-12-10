@@ -240,7 +240,10 @@ function createServer({
         console.error('settle: reclaimExpired failed', e);
       }
     }
-    try {
+    // The orphan report reads every task record of every pipeline (about 33,000 files on wok, 20,000 of them in agent-manager's done/) and only logs. On the claim
+    // path it held each claim for ~65 s on wok's loaded disk (2026-12-10), past the node's 30 s bound, while wok still lent the task: three carries ended up leased to
+    // a node that never received them. It runs on the settle timer only; a claim reads no task files for it.
+    if (via !== 'claim') try {
       for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
         console.log(`settle: orphan leasedTo taskId=${o.taskId} node=${o.node}`);
       }
