@@ -274,6 +274,78 @@ while :; do
     else conflict_readmit_result="$(node "${PACKAGE_SRC_DIR}/branch-conflict-readmit-sweep.js" 2>>"${HOME_LOGS}/branch-conflict-readmit-sweep.log")"; fi
     printf '[watchdog] branch-conflict-readmit-sweep: %s\n' "$conflict_readmit_result" >&2
 
+    # Live-checkout sync (FF-3/3a, FF-3/3b, FF-3/3c): event path plus one slow reconcile as a safety net.
+    # Event path: onBranchMerged drains the queue-events journal for branch_merged events and runs syncLiveCheckout only when one exists (no git on idle ticks).
+    # Pending-drain guard: drainStep runs only when live-sync-pending.json exists (a fast-forward touched pipeline code and the pipeline needs restarting).
+    # Slow reconcile (1a): runs syncLiveCheckout once per AGENT_MANAGER_LIVE_SYNC_RECONCILE_MINUTES (default 30) as a safety net for missed events;
+    #   the journal is the source of truth, this catches direct pushes that forgot to emit. Idle cost: one stat + one small JSON read, no git.
+    #   Last-run state lives in <pipelineDir>/instances/live-sync-last-reconcile.json with { at, checked, found } written atomically.
+    #   found = drift that needed repair (action 'ff' or 'would-ff' means one branch was behind and addressed).
+    #   No event exists for this pass because a direct push to origin/ does not announce; measured idle cost is one stat + one read.
+    _live_sync_last_reconcile_file="$PIPELINE_DIR/instances/live-sync-last-reconcile.json"
+    _live_sync_reconcile_min="${AGENT_MANAGER_LIVE_SYNC_RECONCILE_MINUTES:-30}"
+    # Keep _live_sync_reconcile_min at least 1 (anything non-positive keeps 30 via the default above; this is a safety net).
+    if ! [[ "$_live_sync_reconcile_min" =~ ^[0-9]+$ ]] || [[ "$_live_sync_reconcile_min" -lt 1 ]]; then
+      _live_sync_reconcile_min=30
+    fi
+    _live_sync_reconcile_due=false
+    if [[ ! -f "$_live_sync_last_reconcile_file" ]]; then
+      _live_sync_reconcile_due=true
+    else
+      _last_at="$(node -e 'try{const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(d&&d.at||"")}' "$_live_sync_last_reconcile_file" 2>/dev/null)"
+      if [[ -n "$_last_at" && "$_last_at" != "" ]]; then
+        _now_ms="$(date +%s%N 2>/dev/null || echo 0)"
+        _last_ms="$(node -e "console.log(Date.parse('${_last_at}'))" 2>/dev/null || echo 0)"
+        if [[ "$_now_ms" != "0" && "$_last_ms" != "0" && "$_last_ms" != "NaN" ]]; then
+          _diff_sec=$(( (_now_ms - _last_ms) / 1000 ))
+          _threshold_sec=$(( _live_sync_reconcile_min * 60 ))
+          if [[ "$_diff_sec" -ge "$_threshold_sec" ]]; then
+            _live_sync_reconcile_due=true
+          fi
+        else
+          _live_sync_reconcile_due=true
+        fi
+      else
+        _live_sync_reconcile_due=true
+      fi
+    fi
+    # poll-ok: slow reconcile runs here on the watchdog clock when the interval has elapsed
+    if "$_live_sync_reconcile_due"; then
+      _reconcile_result="$(node "${PACKAGE_SRC_DIR}/live-checkout-sync.js" "$PIPELINE_DIR" --pipeline-dir "$PIPELINE_DIR" 2>>"${HOME_LOGS}/live-checkout-reconcile.log")"
+      _reconcile_action="$(echo "$_reconcile_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o&&o.action||"")}' 2>/dev/null || echo "")"
+      _reconcile_checked=false
+      _reconcile_found=0
+      case "$_reconcile_action" in
+        ff|would-ff) _reconcile_checked=true; _reconcile_found=1 ;;
+        current|skipped|error|refused) _reconcile_checked=true ;;
+        *) _reconcile_checked=false; _reconcile_found=0 ;;
+      esac
+      _now_iso="$(date -u '+%FT%T.%NZ' 2>/dev/null || date -u '+%FT%TZ')"
+      mkdir -p "$PIPELINE_DIR/instances" 2>/dev/null
+      node -e "
+        const fs = require('fs');
+        const path = '${_live_sync_last_reconcile_file}';
+        const data = { at: '${_now_iso}', checked: ${_reconcile_checked}, found: ${_reconcile_found} };
+        fs.writeFileSync(path + '.tmp', JSON.stringify(data, null, 2) + '\\n');
+        fs.renameSync(path + '.tmp', path);
+      " 2>/dev/null || true
+      printf '[watchdog] live-checkout-reconcile: %s (checked=%s found=%s)\n' "$_reconcile_result" "$_reconcile_checked" "$_reconcile_found" >&2
+    else
+      printf '[watchdog] live-checkout-reconcile: skipped (interval not elapsed, last run %s)\n' "${_last_at:-never}" >&2
+    fi
+
+    # Pending-drain guard (FF-3/3c): drainStep checks the live-sync-pending.json record and takes one step toward restarting the pipeline if the record exists.
+    # With no record it returns 'none' at once (idle cost: one stat call). Gated on the file's existence so an idle tick costs nothing.
+    if [[ -f "$PIPELINE_DIR/instances/live-sync-pending.json" ]]; then
+      drain_step_result="$(node "${PACKAGE_SRC_DIR}/live-checkout-drain.js" --pipeline-dir "$PIPELINE_DIR" 2>>"${HOME_LOGS}/live-checkout-drain.log")"
+      printf '[watchdog] live-checkout-drain-step: %s\n' "$drain_step_result" >&2
+    fi
+
+    # onBranchMerged (FF-3/3a event path): drains the queue-events journal for branch_merged events and runs syncLiveCheckout only when one exists.
+    # Gated internally by onBranchMerged (returns { action: 'idle' } if no branch_merged event), so no git on idle ticks.
+    on_branch_merged_result="$(node "${PACKAGE_SRC_DIR}/live-checkout-sync.js" --pipeline-dir "$PIPELINE_DIR" 2>>"${HOME_LOGS}/live-checkout-sync.log")"
+    printf '[watchdog] on-branch-merged: %s\n' "$on_branch_merged_result" >&2
+
     # Branch-defect re-admission (2026-10-24): the paired sweep for a defect verdict. A single-task agent/* branch whose task carries a CURRENT chat/manual
     # needs-work verdict (priorVerdict.sha == the branch head, seen on two runs >= 10 min apart) gets ONE redraft with the reviewer's reasons; a second
     # needs-work after that is left for a human. Same exclusions as the conflict sweep (hub children, stacked, shared branches, human-prioritised tasks).
