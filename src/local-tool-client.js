@@ -90,6 +90,7 @@ const { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionTex
 const { findHubByLabel } = require('./hub-label-lookup.js');
 const { withToolTimeout } = require('./tool-timeout-log.js');
 const { searchSearxng } = require('./search/searxng-client.js');
+const { fetchWeb } = require('./web-fetch.js');
 
 // nextOffset = returnedThrough + 1, so paging visits every line exactly once. A first line that alone exceeds the ceiling is shown as a prefix and paging continues with the NEXT line.
 // -> { slice, truncated, returnedThrough }
@@ -654,6 +655,23 @@ const TOOLS = [
       },
     },
   },
+  // 2026-10-30 (FF-3, web_fetch): fetch a URL and return its content. Read-only, no caching.
+  // Goes in TOOLS (not CHAT_TOOLS) because every worker may need it for investigation.
+  // Strips HTML tags for text/html responses to provide cleaner output.
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description: 'Fetch the content of a URL. Returns the response body as text (with HTML tags stripped if content-type is text/html). Handles network errors, timeouts, and non-2xx responses gracefully. Use for reading documentation, fetching API responses, or retrieving web content.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'The URL to fetch (must be a valid HTTP/HTTPS URL).' },
+        },
+        required: ['url'],
+      },
+    },
+  },
 ];
 
 // Handler sets are built PER CALL as closures over that call's allowedRoots (the
@@ -707,6 +725,7 @@ function buildToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
       const t = pipelineFor(args.project, { pipelineDir });
       return t.error ? { error: t.error } : searchTasksTool(t.pipelineDir, search);
     },
+    web_fetch: (args) => fetchWeb(args.url),
   };
 }
 

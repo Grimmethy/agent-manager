@@ -259,10 +259,10 @@ test('listDirectoryTool returns a clear error string (not a throw) for a nonexis
   });
 });
 
-test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks) -- no write/edit/bash tool', () => {
+test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks, web_fetch) -- no write/edit/bash tool', () => {
   withFixtureRepo((mod) => {
     const names = mod.TOOLS.map((t) => t.function.name).sort();
-    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks']);
+    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks', 'web_fetch']);
   });
 });
 
@@ -731,7 +731,7 @@ test('chat_status is NOT in shared TOOLS (only in CHAT_TOOLS)', () => {
   withFixtureRepo((mod) => {
     const toolNames = mod.TOOLS.map((t) => t.function.name);
     assert.ok(!toolNames.includes('chat_status'), 'chat_status must not be in shared TOOLS (it is a chat-only tool)');
-    assert.equal(mod.TOOLS.length, 6, 'shared TOOLS must have exactly 6 entries (not 7 with chat_status)');
+    assert.equal(mod.TOOLS.length, 7, 'shared TOOLS must have exactly 7 entries (6 original + web_fetch)');
     const chatToolNames = mod.CHAT_TOOLS.map((t) => t.function.name);
     assert.ok(chatToolNames.includes('chat_status'), 'chat_status must be in CHAT_TOOLS');
   });
@@ -757,8 +757,8 @@ test('chat_status handler reports the union of TOOLS + CHAT_TOOLS (not just TOOL
     // Must include chat_status itself
     assert.ok(toolNames.includes('chat_status'), 'must include chat_status');
     assert.ok(toolNames.includes('github_search_repos'), 'must include the GitHub tools registered in CHAT_TOOLS');
-    // Total: 6 (TOOLS) + 20 (CHAT_TOOLS: 14 + 6 read-only GitHub tools) = 26
-    assert.equal(result.tools.length, 26, 'must report all 26 tools (6 shared + 20 chat)');
+    // Total: 7 (TOOLS: 6 + web_fetch) + 20 (CHAT_TOOLS: 14 + 6 read-only GitHub tools) = 27
+    assert.equal(result.tools.length, 27, 'must report all 27 tools (7 shared + 20 chat)');
   });
 });
 
