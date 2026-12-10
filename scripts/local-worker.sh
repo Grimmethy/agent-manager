@@ -125,6 +125,18 @@ process_drafting_file() {
   name="$(basename "$wpath")"
   task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$wpath" 2>/dev/null)"
 
+  # On a node (src/node-pull.js), the record names the node's own checkout of the task's repo (nodeRepoPath, cloned or fetched at the claim). Draft THAT repo for this task:
+  # the lane's fixed AGENT_MANAGER_REPO_ROOT is one repo, so a task of another repo was drafted with its real repo read-only, and from a stale base (2026-12-10, grimm).
+  # local -x keeps the override to this function and the processes it starts; a missing or non-git path, or a worker that is not a node (no AGENT_MANAGER_NODE_ID: wok also
+  # holds records a node shipped back, whose nodeRepoPath is a path on that node), leaves the lane's root unchanged.
+  local node_repo_path
+  node_repo_path="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(typeof o.nodeRepoPath==="string"?o.nodeRepoPath:"")}catch(e){}' "$wpath" 2>/dev/null)"
+  if [[ -n "${AGENT_MANAGER_NODE_ID:-}" && -n "$node_repo_path" && "$node_repo_path" != "$AGENT_MANAGER_REPO_ROOT" ]] && git -C "$node_repo_path" rev-parse --git-dir >/dev/null 2>&1; then
+    printf '%s [worker-%s] task %s: drafting in the node checkout %s (lane root %s)\n' "$(date -u +%FT%TZ)" "$INSTANCE_ID" "$task_id" "$node_repo_path" "$AGENT_MANAGER_REPO_ROOT" >> "$LOG_FILE"
+    local -x AGENT_MANAGER_REPO_ROOT="$node_repo_path"
+  fi
+  # (end of the node checkout override)
+
   # Heartbeat's OWN displayed model -- deliberately NOT the same value as draft_label
   # above. Grimmethy, 2026-08-22, after being surprised Claude was rate-limited despite
   # every lane's dashboard override showing a local model: "How is claude getting rate
