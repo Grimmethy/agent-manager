@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { feedLanes, LOG_FILE } = require('./node-lane-feed');
+const { feedLanes, escalationCounts, LOG_FILE } = require('./node-lane-feed');
 
 function setup(lanes = ['worker-cloud', 'worker-cloud4']) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-lane-feed-'));
@@ -18,9 +18,11 @@ function setup(lanes = ['worker-cloud', 'worker-cloud4']) {
     fs.utimesSync(file, t, t);
   };
   const stamped = (folder, id, secsAgo = 0) => write(folder, id, { leasedTo: 'grimm', pinnedWorker: 'grimm' }, secsAgo);
-  const state = { off: new Set([...lanes, 'worker-3090']), pins: new Set(), pinCalls: [], settles: 0, refuse: new Set(), asked: [], gatewayDown: false };
+  const state = { off: new Set([...lanes, 'worker-3090']), pins: new Set(), pinCalls: [], settles: 0, refuse: new Set(), asked: [], gatewayDown: false, carryLanes: new Set() };
   const deps = {
     env: { AGENT_MANAGER_NODE_ID: 'grimm' },
+    escalationCap: 3,
+    listPins: () => [...state.pins].map((laneId) => ({ laneId, ...(state.carryLanes.has(laneId) ? { modelOverride: { model: 'm' } } : {}) })),
     pipelineDir: pipe,
     now: () => Date.parse('2026-12-03T10:00:00Z'),
     settle: () => { state.settles += 1; },
@@ -32,6 +34,7 @@ function setup(lanes = ['worker-cloud', 'worker-cloud4']) {
       state.pinCalls.push({ taskId, laneId, queueDir: o.queueDir, model: o.model });
       if (state.refuse.has(taskId)) throw new Error(`'${taskId}' is refused`);
       state.pins.add(laneId);
+      if (o.model) state.carryLanes.add(laneId);
       state.off.delete(laneId);
     },
   };
@@ -136,6 +139,42 @@ test('a carryModel the gateway does not list, a gateway that does not answer, or
   assert.deepEqual(r2.fed, []);
   assert.match(r2.skipped[0].reason, /did not list its models \(connect ECONNREFUSED\); the pin is refused/);
   assert.equal(w.state.pinCalls.length, 0);
+  w.cleanup();
+});
+
+test('one lane per carry up to the cap: with the cap reached a carry is held and its lane goes to the next plain task; an unknown cap holds every carry', async () => {
+  const w = setup(['worker-cloud', 'worker-cloud4', 'worker-cloud5']);
+  const carry = (id, secsAgo) => w.write('pending', id, { leasedTo: 'grimm', pinnedWorker: 'grimm', carryModel: 'claude-sonnet-5-5' }, secsAgo);
+  carry('t-c1', 500); carry('t-c2', 400); carry('t-c3', 300);
+  w.stamped('pending', 't-plain', 100);
+  const r = await feedLanes({ ...w.deps, escalationCap: 2 });
+  assert.deepEqual(r.fed.map((f) => [f.taskId, f.laneId]), [['t-c1', 'worker-cloud'], ['t-c2', 'worker-cloud4'], ['t-plain', 'worker-cloud5']]);
+  assert.deepEqual(r.skipped, [{ taskId: 't-c3', reason: "2 carries in flight, the node's concurrencyCap is 2; it waits for one to finish" }]);
+  assert.match(w.log(), /held t-c3: 2 of 2 carries in flight/);
+  // carries already in flight from an earlier heartbeat count too
+  const w2 = setup(['worker-cloud', 'worker-cloud4']);
+  w2.state.pins.add('worker-cloud5'); w2.state.carryLanes.add('worker-cloud5');
+  w2.write('pending', 't-c', { leasedTo: 'grimm', pinnedWorker: 'grimm', carryModel: 'claude-sonnet-5-5' });
+  assert.deepEqual((await feedLanes({ ...w2.deps, escalationCap: 1 })).fed, []);
+  assert.equal((await feedLanes({ ...w2.deps, escalationCap: 2 })).fed.length, 1);
+  // no registry reply this heartbeat: carries wait, plain stamps still go
+  const w3 = setup();
+  w3.write('pending', 't-c', { leasedTo: 'grimm', pinnedWorker: 'grimm', carryModel: 'claude-sonnet-5-5' }, 300);
+  w3.stamped('pending', 't-plain', 100);
+  for (const cap of [null, undefined, 0, 'x']) {
+    const r3 = await feedLanes({ ...w3.deps, escalationCap: cap });
+    assert.match(r3.skipped[0].reason, /concurrencyCap is unknown/);
+    w3.state.pins.clear(); w3.state.off.add('worker-cloud');
+  }
+  assert.deepEqual(w3.state.pinCalls.map((c) => c.taskId), ['t-plain', 't-plain', 't-plain', 't-plain']);
+  w.cleanup(); w2.cleanup(); w3.cleanup();
+});
+
+test('escalationCounts reports the carry pins in flight and the cloud lanes that are off and unpinned', () => {
+  const w = setup(['worker-cloud', 'worker-cloud4', 'worker-cloud5']);
+  w.state.pins.add('worker-cloud'); w.state.carryLanes.add('worker-cloud'); w.state.off.delete('worker-cloud');
+  w.state.pins.add('worker-cloud4');
+  assert.deepEqual(escalationCounts(w.deps), { inFlight: 1, freeLanes: 1 });
   w.cleanup();
 });
 

@@ -7,7 +7,7 @@
 // server accepts nothing but these node routes.
 //
 //   POST /heartbeat    Authorization: Bearer <that node's token>, JSON {id, address?, state, load, freeRamGb, paused, at}
-//                      -> 200 {ok: true, globalPause: bool, serverTime: ISO}
+//                      -> 200 {ok: true, globalPause: bool, serverTime: ISO, concurrencyCap: int|null (the node's record)}
 //                      A node whose behindSince (its codeSha differs from wok's published sha) is older than AGENT_MANAGER_NODE_BEHIND_MIN minutes (default 30) gets ONE
 //                      summary notice per episode (key node-behind:<id>:<stamp>), and one recovered notice (node-behind-recovered:<id>:<stamp>) when it matches again after
 //                      such a notice. Notices are best effort: a failing notifier never changes the reply.
@@ -167,7 +167,8 @@ function createServer({
       await sweep(env, now());
     } catch (e) { console.error('sweep: stale-node sweep failed', e); }
     const pause = readPause('global', env, now());
-    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString() });
+    // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
+    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null });
   };
 
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.

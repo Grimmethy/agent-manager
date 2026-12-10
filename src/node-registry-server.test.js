@@ -38,7 +38,7 @@ test('a valid heartbeat is recorded and answered with ok, globalPause false and 
   try {
     const r = await s.post({ id: 'grimm', state: 'up', load: 0.5, freeRamGb: 11, paused: false }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z' });
+    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null });
     const rec = loadNodes(s.env).grimm;
     assert.equal(rec.lastSeen, '2026-11-11T12:00:00.000Z');
     assert.equal(rec.freeRamGb, 11);
@@ -395,4 +395,19 @@ test('a failing reconcile never stops the claim', async () => {
   const w = await reconcileWorld({ body: { inflight: [] }, throwOnReconcile: true });
   assert.equal(w.r.status, 200);
   assert.equal(w.calls.claim, 1);
+});
+
+test('the heartbeat reply carries the node record\'s concurrencyCap', async () => {
+  const s = await start();
+  try {
+    const nodes = loadNodes(s.env);
+    nodes.grimm.concurrencyCap = 3;
+    fs.writeFileSync(path.join(s.env.AGENT_MANAGER_NODES_DIR, 'nodes.json'), JSON.stringify(nodes));
+    const r = await s.post({ id: 'grimm', state: 'up', escalation: { inFlight: 1, freeLanes: 2 } }, s.auth);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.concurrencyCap, 3);
+    assert.equal(loadNodes(s.env).grimm.escalationFree, 2);
+  } finally {
+    await s.close();
+  }
 });

@@ -95,6 +95,12 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
       duplicates_ignored = result.duplicates_ignored;
     }
   } catch (e) { /* report-only: keep counts null */ }
+  // Escalation lanes (owner 2026-12-09): a node that feeds its lanes (AGENT_MANAGER_LANE_FEED on) reports the carry pins in flight and the cloud lanes free for one, so the
+  // registry can tell wok whether a carry fits (src/node-lane-feed.js escalationCounts). Report-only: anything else, or any failure, sends null.
+  let escalation = null;
+  if (env.AGENT_MANAGER_LANE_FEED === 'on') {
+    try { escalation = (deps.escalationCounts || require('./node-lane-feed.js').escalationCounts)({ env }); } catch (e) { escalation = null; }
+  }
   const payload = {
     id: cfg.id,
     state: 'up',
@@ -107,6 +113,7 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     held_total,
     held_counted,
     duplicates_ignored,
+    escalation,
   };
   if (cfg.address) payload.address = cfg.address;
   return payload;
@@ -169,7 +176,8 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   } catch (e) {
     return { sent: true, applied: 'none', status: answer.status, reason: 'the reply was not JSON' };
   }
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null };
+  const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
+  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
@@ -199,11 +207,12 @@ async function syncAfterHeartbeat(result, env, err, syncCode, restartStep) {
 }
 // Node lane feed (node lane feeder 3/3): only when AGENT_MANAGER_LANE_FEED is exactly 'on' (default off), after the sync step and the result line, src/node-lane-feed.js feedLanes pins each task
 // stamped for this node to a free cloud lane. Anything else returns before the module is loaded. Never changes the exit code or the printed line; a failure is one stderr line.
-async function feedAfterHeartbeat(env, err, feed) {
+// The node's concurrencyCap from this heartbeat's registry reply (null when wok did not answer) is the feed's escalationCap: one lane per carry, up to it.
+async function feedAfterHeartbeat(env, err, feed, result) {
   if (env.AGENT_MANAGER_LANE_FEED !== 'on') return;
   try {
     const run = feed || require('./node-lane-feed.js').feedLanes;
-    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR, escalationCap: result && result.concurrencyCap ? result.concurrencyCap : null });
   } catch (e) {
     err(`lane feed: ${String((e && e.message) || e).slice(0, 200)}`);
   }
@@ -228,7 +237,7 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   }
   out(JSON.stringify(result));
   await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
-  await feedAfterHeartbeat(env, err, deps.feedLanes);
+  await feedAfterHeartbeat(env, err, deps.feedLanes, result);
   await handBackAfterHeartbeat(result, env, err, deps.handBack);
   return 0;
 }
