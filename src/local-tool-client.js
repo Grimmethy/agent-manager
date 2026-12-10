@@ -1307,7 +1307,17 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
 // to (a compliance gap no amount of prompt wording reliably closes), so shrinking the
 // window before the "stop exploring, edit now" nudge fires structurally bounds how much
 // re-verification a retry can do, rather than trying to argue the model out of doing it.
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT }) {
+// True when the last n entries of a tool call log are one and the same read-only call (same tool, same arguments): a model stuck re-asking.
+function repeatedCallTail(log, n) {
+  if (!Array.isArray(log) || n < 2 || log.length < n) return false;
+  const tail = log.slice(-n);
+  const key = (e) => `${e && e.tool}\u0000${JSON.stringify(e && e.args)}`;
+  const first = key(tail[0]);
+  // an edit or a write is work, never a stuck read (the same rule as editToolCallCount in runPlanWithTools)
+  return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
+}
+
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0 }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1742,6 +1752,11 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
     if (contextWillTrigger) {
       return runForcedSummaryTurn('context');
     }
+    // repeatStop (escalation carries, owner 2026-12-10: no turn limit for Sonnet/Opus, only a loop detector): the last repeatStop tool calls are the same
+    // read-only call with the same arguments, so the model is stuck, not working. End with the forced summary (reason 'repeat') instead of a turn cap.
+    if (repeatStop > 0 && repeatedCallTail(toolCallLog, repeatStop)) {
+      return runForcedSummaryTurn('repeat');
+    }
     turnsUsed = turn + 1;
 
     turnStartLengths.push(messages.length);
@@ -1946,7 +1961,7 @@ module.exports = {
   capBashOutput, MAX_BASH_OUTPUT_CHARS,
   estimateMessagesTokens, estimateContextTokens, RESERVED_RESPONSE_TOKENS, logContextAudit,
   IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, P40_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS,
-  installStdoutEpipeGuard,
+  installStdoutEpipeGuard, repeatedCallTail,
 };
 
 // CLI: node local-tool-client.js <request.json>
