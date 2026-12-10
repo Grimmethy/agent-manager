@@ -418,3 +418,85 @@ test('a held task stamped for another node is still not offered', () => {
   const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), readRemote: () => '', held: ['theirs'] });
   assert.strictEqual(r, null);
 });
+
+// Which repo a task is claimed for (2026-12-10: pipeline-ops FF-2 had no generatedForRepoRoot, the claim read the remote of the
+// pipeline dir, found none and skipped it silently while it was stamped for grimm).
+function projectsFile(root, entries) {
+  const file = path.join(root, 'projects.json');
+  fs.writeFileSync(file, JSON.stringify(entries));
+  return file;
+}
+
+test('a task without generatedForRepoRoot in a split pipeline dir is claimed for the registered project repo root', () => {
+  const { root, pipe, pending, env } = setup();
+  const repo = path.join(root, 'the-repo');
+  fs.mkdirSync(repo);
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'x', repoRoot: repo, pipelineDir: pipe }]);
+  writeTask(pending, 'split-task', {}, 100);
+  const asked = [];
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => { asked.push(dir); return dir === repo ? 'https://example.invalid/the-repo.git' : ''; } });
+  assert.ok(r, 'the task must be offered');
+  assert.strictEqual(r.task.id, 'split-task');
+  assert.strictEqual(r.repo.root, repo);
+  assert.strictEqual(r.repo.remoteUrl, 'https://example.invalid/the-repo.git');
+  assert.ok(!asked.includes(pipe), 'the pipeline dir is not asked for a remote when a project is registered for it');
+});
+
+test('generatedForRepoRoot still wins over the registered project', () => {
+  const { root, pipe, pending, env } = setup();
+  const named = path.join(root, 'named-repo');
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'x', repoRoot: path.join(root, 'other'), pipelineDir: pipe }]);
+  writeTask(pending, 'named-task', { generatedForRepoRoot: named }, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === named ? 'https://example.invalid/named.git' : '') });
+  assert.ok(r);
+  assert.strictEqual(r.repo.root, named);
+});
+
+test('a pipeline dir no project names falls back to itself, and with no remote the task is skipped as no-remote', () => {
+  const { root, pipe, pending, env } = setup();
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'y', repoRoot: path.join(root, 'y'), pipelineDir: path.join(root, 'y-pipeline') }]);
+  writeTask(pending, 'orphan', {}, 100);
+  const skipped = [];
+  const asked = [];
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, skipped, readRemote: (dir) => { asked.push(dir); return ''; } });
+  assert.strictEqual(r, null);
+  assert.deepEqual(asked, [pipe]);
+  assert.deepEqual(skipped.map((s) => s.reason), ['no-remote']);
+});
+
+test('an unreadable projects file falls back to the pipeline dir', () => {
+  const { root, pipe, pending, env } = setup();
+  env.AGENT_MANAGER_PROJECTS_PATH = path.join(root, 'missing.json');
+  writeTask(pending, 't', {}, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === pipe ? 'https://example.invalid/p.git' : '') });
+  assert.ok(r);
+  assert.strictEqual(r.repo.root, pipe);
+});
+
+test('a changed projects file is read again (the cache follows the file)', () => {
+  const { root, pipe, pending, env } = setup();
+  const repo = path.join(root, 'late-repo');
+  const file = projectsFile(root, []);
+  env.AGENT_MANAGER_PROJECTS_PATH = file;
+  writeTask(pending, 'late', {}, 100);
+  const remote = (dir) => (dir === repo ? 'https://example.invalid/late.git' : '');
+  assert.strictEqual(claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: remote }), null);
+  fs.writeFileSync(file, JSON.stringify([{ label: 'late', repoRoot: repo, pipelineDir: pipe }]));
+  const later = Date.now() / 1000 + 60;
+  fs.utimesSync(file, later, later);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now() + 1000, requireRemote: true, readRemote: remote });
+  assert.ok(r, 'the registration added to the file must be seen');
+  assert.strictEqual(r.repo.root, repo);
+});
+
+test('a project registered under a symlinked pipeline path still matches (projects.json lists some projects under two mount paths)', () => {
+  const { root, pipe, pending, env } = setup();
+  const repo = path.join(root, 'linked-repo');
+  const alias = path.join(root, 'pipe-alias');
+  fs.symlinkSync(pipe, alias);
+  env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'linked', repoRoot: repo, pipelineDir: alias }]);
+  writeTask(pending, 'linked-task', {}, 100);
+  const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === repo ? 'https://example.invalid/linked.git' : '') });
+  assert.ok(r, 'the symlinked registration must match');
+  assert.strictEqual(r.repo.root, repo);
+});
