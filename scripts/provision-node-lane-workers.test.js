@@ -95,3 +95,18 @@ test('a lane the registry does not list (disabled or unknown) exits 78 with the 
   assert.equal(w.run().status, 2);
   assert.equal(w.out(), null, 'no worker ran');
 });
+
+test('the wrapper gives MODEL_URL the launch.sh default, so the real orc-common.sh that local-worker.sh sources does not exit 64 under a unit; a set MODEL_URL is kept', () => {
+  const w = wrapperWorld();
+  fs.copyFileSync(path.join(__dirname, 'orc-common.sh'), path.join(w.dir, 'scripts', 'orc-common.sh'));
+  fs.writeFileSync(path.join(w.dir, 'scripts', 'local-worker.sh'), '#!/usr/bin/env bash\nSCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\nsource "$SCRIPT_DIR/orc-common.sh"\nprintf "%s|%s\\n" "$1" "$MODEL_URL" > "$OUT"\n');
+  const r = w.run('worker-esc');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(w.out(), `worker-esc|${w.dir}/scripts/../model.example\n`);
+  const kept = spawnSync('bash', [path.join(w.dir, 'scripts', 'node-lane-worker.sh'), 'worker-esc'], {
+    encoding: 'utf8', timeout: 30000,
+    env: { PATH: process.env.PATH, HOME: w.dir, AGENT_MANAGER_LANES_PATH: path.join(w.dir, 'lanes.json'), AGENT_MANAGER_INSTANCES_DIR: path.join(w.dir, 'instances'), OUT: path.join(w.dir, 'out'), MODEL_URL: 'http://model.test' },
+  });
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.equal(w.out(), 'worker-esc|http://model.test\n');
+});
