@@ -38,7 +38,7 @@ test('a valid heartbeat is recorded and answered with ok, globalPause false and 
   try {
     const r = await s.post({ id: 'grimm', state: 'up', load: 0.5, freeRamGb: 11, paused: false }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null });
+    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null });
     const rec = loadNodes(s.env).grimm;
     assert.equal(rec.lastSeen, '2026-11-11T12:00:00.000Z');
     assert.equal(rec.freeRamGb, 11);
