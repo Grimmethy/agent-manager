@@ -117,3 +117,42 @@ test('resolveAtRef throws, naming the ref and path, for a nonexistent ref', () =
   const { repoDir } = makeStackedRepo();
   assert.throws(() => resolveAtRef(repoDir, 'agent/no-such-branch', 'stacked-only.js'), /agent\/no-such-branch.*stacked-only\.js/);
 });
+
+// --- every git call goes through git-env.js runGit (AC-124, rebased 2026-12-10) -------------------------------------------------------
+// Load a fresh copy of the module with git-env.js's runGit replaced by a spy (the module destructures runGit at load time).
+function loadWithRunGitSpy(impl) {
+  const gitEnvPath = require.resolve('./git-env.js');
+  const modPath = require.resolve('./stacked-grounding.js');
+  require(gitEnvPath);
+  const gitEnv = require.cache[gitEnvPath].exports;
+  const orig = gitEnv.runGit;
+  const calls = [];
+  gitEnv.runGit = (args, cwd, extra) => { calls.push({ args, cwd, extra }); return impl(args); };
+  delete require.cache[modPath];
+  let mod;
+  try { mod = require('./stacked-grounding.js'); } finally { gitEnv.runGit = orig; }
+  delete require.cache[modPath];
+  return { mod, calls };
+}
+
+test('resolveAtRef runs refExists, refHasBlob and ls-tree through runGit, each passing only the option it needs', () => {
+  const { mod, calls } = loadWithRunGitSpy((args) => {
+    if (args[0] === 'rev-parse') return 'abc\n';
+    if (args[0] === 'cat-file') return args[2].endsWith(':nested/a.js') ? 'blob\n' : (() => { const e = new Error('missing'); e.status = 128; throw e; })();
+    if (args[0] === 'ls-tree') return 'nested/a.js\nother.txt\n';
+    return '';
+  });
+  assert.equal(mod.resolveAtRef('/repo', 'agent/x', 'a.js'), 'nested/a.js');
+  assert.deepEqual(calls.map((c) => c.args[0]), ['rev-parse', 'cat-file', 'ls-tree']);
+  for (const c of calls) assert.equal(c.cwd, '/repo');
+  assert.deepEqual(calls[0].extra, { stdio: ['ignore', 'pipe', 'ignore'] });
+  assert.deepEqual(calls[1].extra, { stdio: ['ignore', 'pipe', 'ignore'] });
+  assert.deepEqual(calls[2].extra, { maxBuffer: 64 * 1024 * 1024 });
+});
+
+test('stacked-grounding.js has no git call of its own: no child_process require and no execFileSync', () => {
+  const src = require('fs').readFileSync(require.resolve('./stacked-grounding.js'), 'utf8');
+  const code = src.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  assert.doesNotMatch(code, /require\(['"]child_process['"]\)/);
+  assert.doesNotMatch(code, /\bexecFileSync\s*\(/);
+});
