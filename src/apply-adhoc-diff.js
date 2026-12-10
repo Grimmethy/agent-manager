@@ -28,6 +28,7 @@ const { validProposalFiles } = require('./proposal-files.js');
 const { targetHintForFailure } = require('./apply-target-hint.js');
 const { inferTestDependsOn, validateTestDependencies } = require('./lib/test-dependencies.js');
 const { mergeTestsOnlyFolds, foldedText, filesWithFolded } = require('./lib/tests-only-fold.js');
+const { extractFilesToCreate } = require('./decompose/decompose.js');
 const { accountProposals } = require('./lib/proposal-accounting.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
@@ -299,6 +300,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
     return mapped === undefined ? rest : { ...rest, after: mapped };
   });
   const subTasks = inferMissingAfterLinks(remappedRaw);
+  // Extract files planned for creation from sub-task descriptions (src/decompose/decompose.js).
+  // Populates the filesToCreate field on each record, used by the staleness check to suppress
+  // missing-file findings for paths that are expected to be created.
+  const filesToCreate = extractFilesToCreate(subTasks);
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
   fs.mkdirSync(adhocDir, { recursive: true });
   // HUB#### serial (hub-serial.js): every member's id and title carries its hub's label so a member is recognisable as part of a hub.
@@ -415,6 +420,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
       source: 'manual',
       title: memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
       promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: parentTaskId },
+      filesToCreate,
     };
     if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
     if (chained) {
