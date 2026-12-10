@@ -546,3 +546,32 @@ test('without a readable in-flight list nothing about in-flight or blocked is se
   assert.deepEqual(await bodyFor(t, { inFlightIds: () => [1, '', 'ok'], blockedIds: () => { throw new Error('boom'); } }), { id: NODE_ID, inflight: ['ok'] });
   assert.deepEqual(await bodyFor(t, { inFlightIds: () => ['a'], blockedIds: () => [2, '', 'b'] }), { id: NODE_ID, inflight: ['a'], blocked: ['b'] });
 });
+
+// Escalations (owner 2026-12-10): a claim stamped for this node archives the node's old copies before it is written, so it is not a dead duplicate.
+test('a claim stamped for this node archives its old blocked and node-sent copies, then writes the new copy', async (t) => {
+  const { pipelineDir, env } = setup(t);
+  for (const d of ['blocked', 'node-sent']) {
+    fs.mkdirSync(path.join(pipelineDir, 'queue', d), { recursive: true });
+    fs.writeFileSync(path.join(pipelineDir, 'queue', d, 't-esc.json'), JSON.stringify({ id: 't-esc', old: d }));
+  }
+  const server = await claimServer(t, [{ body: { ok: true, task: { id: 't-esc', pinnedWorker: NODE_ID }, repo: { remoteUrl: 'https://example.invalid/r.git' } } }]);
+  const out = await pullOnce({ env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url }, deps: { ensureRepo: async () => {}, log: noLog } });
+  assert.equal(out.task.id, 't-esc');
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'blocked', 't-esc.json')), false);
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'node-sent', 't-esc.json')), false);
+  assert.equal(fs.readdirSync(path.join(pipelineDir, 'held', 'stale-copies')).filter((f) => f.endsWith('-t-esc.json')).length, 2);
+  const written = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'adhoc', 't-esc.json'), 'utf8'));
+  assert.equal(written.leasedTo, NODE_ID);
+  assert.equal(written.old, undefined, 'the new copy is the claimed task, not an old one');
+});
+
+test('an unstamped claim leaves the old copies where they are', async (t) => {
+  const { pipelineDir, env } = setup(t);
+  fs.mkdirSync(path.join(pipelineDir, 'queue', 'blocked'), { recursive: true });
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'blocked', 't-plain.json'), JSON.stringify({ id: 't-plain' }));
+  const server = await claimServer(t, [{ body: { ok: true, task: { id: 't-plain' }, repo: { remoteUrl: 'https://example.invalid/r.git' } } }]);
+  const out = await pullOnce({ env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url }, deps: { ensureRepo: async () => {}, log: noLog } });
+  assert.equal(out.task.id, 't-plain');
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'blocked', 't-plain.json')), true);
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'held')), false);
+});

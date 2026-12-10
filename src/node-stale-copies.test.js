@@ -293,3 +293,52 @@ test('does not log when nothing is moved', () => {
     cleanup(base);
   }
 });
+
+// archiveTerminalCopies: a task stamped for the node again (escalation) must not be shadowed by the node's old copies.
+const { archiveTerminalCopies } = require('./node-stale-copies.js');
+
+function terminalSetup() {
+  const pipe = fs.mkdtempSync(path.join(require('os').tmpdir(), 'node-restamp-'));
+  for (const d of ['blocked', 'node-sent', 'node-refused', 'needs-clarification', 'node-outbox']) fs.mkdirSync(path.join(pipe, 'queue', d), { recursive: true });
+  return pipe;
+}
+
+test('archiveTerminalCopies moves blocked, node-sent, node-refused and needs-clarification copies into held/stale-copies with a history event each', () => {
+  const pipe = terminalSetup();
+  for (const d of ['blocked', 'node-sent', 'node-refused', 'needs-clarification']) fs.writeFileSync(path.join(pipe, 'queue', d, 't1.json'), JSON.stringify({ id: 't1', from: d }));
+  const logs = [];
+  const n = archiveTerminalCopies(pipe, 't1', { log: (m) => logs.push(m) });
+  assert.equal(n, 4);
+  for (const d of ['blocked', 'node-sent', 'node-refused', 'needs-clarification']) assert.equal(fs.existsSync(path.join(pipe, 'queue', d, 't1.json')), false, d);
+  const held = fs.readdirSync(path.join(pipe, 'held', 'stale-copies'));
+  assert.equal(held.filter((f) => f.endsWith('-t1.json')).length, 4);
+  const events = held.filter((f) => f.endsWith('.history.json')).map((f) => JSON.parse(fs.readFileSync(path.join(pipe, 'held', 'stale-copies', f), 'utf8')));
+  assert.equal(events.length, 4);
+  assert.ok(events.every((e) => e.id === 't1' && e.reason && e.from.startsWith('queue') && e.to.startsWith('held')));
+  const kept = held.filter((f) => f.endsWith('-blocked-t1.json')).map((f) => JSON.parse(fs.readFileSync(path.join(pipe, 'held', 'stale-copies', f), 'utf8')));
+  assert.deepEqual(kept, [{ id: 't1', from: 'blocked' }], 'the record is moved unchanged, not rewritten');
+  assert.match(logs.join('\n'), /archived 4 old copies of t1/);
+});
+
+test('archiveTerminalCopies leaves a node-outbox copy (an unshipped draft) and other tasks alone', () => {
+  const pipe = terminalSetup();
+  fs.writeFileSync(path.join(pipe, 'queue', 'node-outbox', 't1.json'), '{}');
+  fs.writeFileSync(path.join(pipe, 'queue', 'blocked', 't2.json'), '{}');
+  assert.equal(archiveTerminalCopies(pipe, 't1', { log: () => {} }), 0);
+  assert.equal(fs.existsSync(path.join(pipe, 'queue', 'node-outbox', 't1.json')), true);
+  assert.equal(fs.existsSync(path.join(pipe, 'queue', 'blocked', 't2.json')), true);
+});
+
+test('archiveTerminalCopies refuses empty or path-like ids and never throws', () => {
+  const pipe = terminalSetup();
+  fs.writeFileSync(path.join(pipe, 'queue', 'blocked', 'x.json'), '{}');
+  // '../x' from queue/blocked/ would reach queue/x.json, and 'a/b' would reach queue/blocked/a/b.json: put real files there so an unguarded id would move them
+  fs.writeFileSync(path.join(pipe, 'queue', 'x.json'), '{}');
+  fs.mkdirSync(path.join(pipe, 'queue', 'blocked', 'a'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'blocked', 'a', 'b.json'), '{}');
+  for (const bad of ['', null, '../x', 'a/b']) assert.equal(archiveTerminalCopies(pipe, bad, { log: () => {} }), 0);
+  assert.equal(fs.existsSync(path.join(pipe, 'queue', 'x.json')), true);
+  assert.equal(fs.existsSync(path.join(pipe, 'queue', 'blocked', 'a', 'b.json')), true);
+  assert.equal(archiveTerminalCopies('', 'x', { log: () => {} }), 0);
+  assert.equal(fs.existsSync(path.join(pipe, 'queue', 'blocked', 'x.json')), true);
+});
