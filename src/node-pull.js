@@ -199,9 +199,13 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
         await releaseLease(d, claimUrl, token, id, body.task.id);
         return failure(d, state, `claim response has no repo.remoteUrl (task ${body.task.id})`);
       }
-      await d.ensureRepo({ remoteUrl });
+      const ensured = await d.ensureRepo({ remoteUrl });
       await ensureTaskTargetRepo(d, body.task, remoteUrl);
       const record = { ...body.task, leasedTo: id };
+      // The node's own checkout of the task's repo, just cloned or fetched (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its agent-manager checkout with the
+      // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
+      if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
+      else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
       // A task the primary stamped for this node (an escalation, src/node-stamp-task.js) may have old copies here from an earlier attempt on this node; they would mark
       // the new copy a dead duplicate, so they are archived first (held/stale-copies, nothing deleted).
       if (body.task.pinnedWorker === id) {
