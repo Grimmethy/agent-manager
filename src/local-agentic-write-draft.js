@@ -88,8 +88,7 @@ const MAX_AUTO_DECOMPOSE = Number(process.env.AGENT_MANAGER_MAX_AUTO_DECOMPOSE) 
 // override still wins.
 const LOCAL_AGENTIC_WRITE_MAX_TURNS = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
 // Escalation carries (owner 2026-12-10: "remove the turn limit for sonnet and opus in regards to these carries rather than trying to find a cap that fits"):
-// a draft whose lane runs claude-sonnet-* or claude-opus-* (LOCAL_MODEL, the lane's effective model: a carry switches the lane to it), or whose task names such
-// a carryModel, gets no turn limit, none of the small-model pressure (the turn-budget line, the "stop exploring" and leaf nudges, the pre-implementation
+// a draft whose lane runs claude-sonnet-* or claude-opus-* (LOCAL_MODEL, the lane's effective model: every carry switches the lane to it) gets no turn limit, none of the small-model pressure (the turn-budget line, the "stop exploring" and leaf nudges, the pre-implementation
 // scope gate, the split-when-large advice) and one safety instead: the run ends when the model repeats the same read-only call CARRY_REPEAT_STOP times in a row.
 const CARRY_MODEL_RE = /^claude-(sonnet|opus)/i;
 const CARRY_REPEAT_STOP = 3;
@@ -100,8 +99,10 @@ function runLimits(task, carry) {
     : { maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: leafDecomposeLocked(task) };
 }
 
+// The lane's own model decides, never the task: a task keeps a carryModel after its carry is requeued to wok, and a Haiku or local lane that drafts it next
+// must keep its limits (2026-12-10: seen on a requeued carry). task is kept in the signature for callers.
 function isCarryRun(task, env = process.env) {
-  return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim()) || !!(task && typeof task.carryModel === 'string' && CARRY_MODEL_RE.test(task.carryModel.trim()));
+  return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
 }
 
 // Threshold for "premature" budget exhaustion: a pass that burns its budget but used

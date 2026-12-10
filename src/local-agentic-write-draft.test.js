@@ -1092,11 +1092,12 @@ test('HUB0959-02: a structured acceptance field is part of the scope', () => {
 });
 
 // Escalation carries (owner 2026-12-10: no turn limit for Sonnet and Opus carries).
-test('a carry run (the lane on claude-sonnet-*/claude-opus-*, or a task naming such a carryModel) has no turn cap, the repeat stop and no nudges; every other run is unchanged', () => {
+test('a carry run (the lane on claude-sonnet-*/claude-opus-*) has no turn cap, the repeat stop and no nudges; every other run is unchanged', () => {
   const m = freshModule();
   assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-sonnet-5-5' }), true);
   assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-opus-5-5' }), true);
-  assert.equal(m.isCarryRun({ carryModel: 'claude-opus-5-5' }, { LOCAL_MODEL: 'claude-haiku-5-5' }), true);
+  assert.equal(m.isCarryRun({ carryModel: 'claude-opus-5-5' }, { LOCAL_MODEL: 'claude-haiku-5-5' }), false, 'a stale carryModel on a requeued task does not lift a Haiku lane\'s limits');
+  assert.equal(m.isCarryRun({ carryModel: 'claude-sonnet-5-5' }, { LOCAL_MODEL: 'ornith:35b' }), false);
   for (const model of ['claude-haiku-5-5', 'ornith:35b', '', undefined]) assert.equal(m.isCarryRun({}, { LOCAL_MODEL: model }), false, String(model));
   assert.equal(m.isCarryRun({ carryModel: 'claude-haiku-5-5' }, {}), false);
   assert.deepEqual(m.runLimits({}, true), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
