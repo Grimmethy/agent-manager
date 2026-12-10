@@ -44,6 +44,7 @@ const { readPublished } = require('./node-code-publish.js');
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const HEARTBEAT_STATES = ['up', 'off'];
+const MAX_HELD_ID_LENGTH = 300;
 
 function nodesDir(env = process.env) {
   const override = String(env.AGENT_MANAGER_NODES_DIR || '').trim();
@@ -222,6 +223,13 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   }
   if (updated.pausedSince === undefined) delete updated.pausedSince;
   if (updated.escalation === undefined) { delete updated.escalation; delete updated.escalationFree; }
+  // FF-2: in-flight and blocked task ids (report-only arrays of strings, dropped when invalid).
+  if (Array.isArray(payload.inFlight) && payload.inFlight.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
+    updated.inFlight = payload.inFlight.slice(0, MAX_HELD_ID_LENGTH);
+  } else { delete updated.inFlight; }
+  if (Array.isArray(payload.blocked) && payload.blocked.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
+    updated.blocked = payload.blocked.slice(0, MAX_HELD_ID_LENGTH);
+  } else { delete updated.blocked; }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
   return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };

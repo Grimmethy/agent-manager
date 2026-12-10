@@ -186,6 +186,21 @@ function createServer({
     try {
       await sweep(env, now());
     } catch (e) { console.error('sweep: stale-node sweep failed', e); }
+    // A node on the dispatch queue reports its in-flight and blocked tasks with every heartbeat: stale claims for tasks it no longer holds are given back (and a blocked one also leaves a 'node-blocked <node>' entry on wok's record). Never throws; each failed step is logged.
+    if (dispatchNodes().includes(payload.id)) {
+      const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
+      const inflight = cleanIds(payload.inFlight, MAX_INFLIGHT_IDS);
+      const blocked = cleanIds(payload.blocked, MAX_BLOCKED_IDS);
+      try {
+        const released = releaseUnheld(payload.id, inflight, { env, now: now() });
+        for (const taskId of released) {
+          if (!blocked.includes(taskId)) clearLeasedTo(taskId, payload.id, pipelineDirs);
+        }
+        for (const taskId of blocked) {
+          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
+        }
+      } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
+    }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
     return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env) });
