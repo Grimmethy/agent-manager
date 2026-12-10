@@ -388,3 +388,15 @@ test('recordHeartbeat stores the escalation report and escalationFree = min(cap 
   registerNode(spec({ concurrencyCap: undefined }), env2);
   assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4 } }, env2, T0).escalationFree, 0, 'no cap, no room');
 });
+
+test('a plan-limit marker in the escalation report leaves no room for a carry and is kept on the record; it clears with the next report without one', () => {
+  const { env } = setup();
+  registerNode(spec(), env);
+  let rec = recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: { window: 'five-hour', resetsAt: '2026-12-10T05:00:00Z', message: 'x'.repeat(500) } } }, env, T0);
+  assert.equal(rec.escalationFree, 0);
+  assert.deepEqual(rec.escalation, { inFlight: 0, freeLanes: 4, planLimit: { window: 'five-hour', resetsAt: '2026-12-10T05:00:00Z' } });
+  rec = recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: null } }, env, T0);
+  assert.equal(rec.escalationFree, 3);
+  assert.deepEqual(rec.escalation, { inFlight: 0, freeLanes: 4 });
+  for (const junk of ['spent', ['x'], 7]) assert.equal(recordHeartbeat({ id: 'grimm', escalation: { inFlight: 0, freeLanes: 4, planLimit: junk } }, env, T0).escalationFree, 3, JSON.stringify(junk));
+});

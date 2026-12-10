@@ -13,6 +13,9 @@
 // the pin records that switched a model (modelOverride); a carry is pinned only while fewer than the cap are in flight, and not at all when the cap is unknown (the registry
 // did not answer). A carry held by the cap keeps its lane free for the next task. escalationCounts() is what the heartbeat reports, so wok can tell whether a carry fits.
 //   escalationCounts({ env, lanes, isOff, readPin, listPins }) -> { inFlight, freeLanes }
+//   gatewaysPlanLimit({ env, lanes, fetchHealth }) -> the first planLimit marker a cloud lane's gateway shows in GET <ollamaUrl>/health ({ window, resetsAt, ... }), else null.
+//     All of a node's gateways share one subscription, so one marker means the plan is spent; wok must not send a carry there (owner 2026-12-09, carries go to grimm first).
+//     A gateway that does not answer counts as no marker (2 s bound each).
 // settle runs first. Tasks are taken oldest first; each pairs with the next free lane. A refused pin skips that task AND drops that lane for this call (a lane-level refusal such as a missing
 // gateway must not be tried again for every task); the next heartbeat tries again. Nothing throws. One audit line per pin or skip goes to <pipelineDir>/instances/lane-feed.log.
 // No timers: the heartbeat is the trigger, and it only calls this when AGENT_MANAGER_LANE_FEED is exactly 'on'.
@@ -74,6 +77,27 @@ function escalationCounts(opts = {}) {
   const inFlight = listPins().filter((p) => p && p.modelOverride).length;
   const freeLanes = (opts.lanes ? opts.lanes() : lanesModule.getLanes(env)).filter((lane) => lane && lane.provider === 'cloud' && isOff(lane.id) && !readPin(lane.id)).length;
   return { inFlight, freeLanes };
+}
+
+const HEALTH_TIMEOUT_MS = 2000;
+async function defaultFetchHealth(url) {
+  const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
+  return res.ok ? res.json() : null;
+}
+
+async function gatewaysPlanLimit(opts = {}) {
+  const env = opts.env || process.env;
+  const fetchHealth = opts.fetchHealth || defaultFetchHealth;
+  const urls = [...new Set((opts.lanes ? opts.lanes() : lanesModule.getLanes(env))
+    .filter((lane) => lane && lane.provider === 'cloud')
+    .map((lane) => String(lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL) || '').replace(/\/+$/, ''))
+    .filter(Boolean))];
+  for (const url of urls) {
+    let body = null;
+    try { body = await fetchHealth(url); } catch (e) { body = null; }
+    if (body && body.planLimit && typeof body.planLimit === 'object') return body.planLimit;
+  }
+  return null;
 }
 
 async function feedLanes(opts = {}) {
@@ -140,4 +164,4 @@ async function feedLanes(opts = {}) {
   return out;
 }
 
-module.exports = { feedLanes, stampedTasks, gatewayModels, escalationCounts, LOG_FILE };
+module.exports = { feedLanes, stampedTasks, gatewayModels, escalationCounts, gatewaysPlanLimit, LOG_FILE };
