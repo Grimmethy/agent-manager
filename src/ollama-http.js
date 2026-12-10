@@ -192,6 +192,16 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
   }
 }
 
+// Bounded retry ceiling for HTTP 429 (rate limit) responses from Ollama. Ollama itself
+// returns 429 when too many concurrent requests hit the model; the pipeline's draft path
+// makes several sequential calls (plan, critique, revision) and a busy machine can
+// easily trigger this. Retrying with exponential backoff recovers from transient
+// throttling without giving up, which is the behaviour the stalled-task worker filed
+// this task to fix. Non-429 errors keep their current behaviour (fail immediately).
+// One-shot setTimeout delays only, never setInterval -- no new poll/timer (ADR-0024).
+const MAX_429_ATTEMPTS = 5;
+const BASE_429_DELAY_MS = 1000;
+
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
@@ -200,10 +210,41 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
-  if (instancesDir) {
-    return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders));
+  const baseCall = () => {
+    if (instancesDir) {
+      return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders));
+    }
+    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders);
+  };
+  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
+}
+
+// Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
+// propagated immediately (no retry). Uses one-shot setTimeout delays only -- no
+// setInterval, no new poll/timer (ADR-0024). The retry count is capped at `maxAttempts`;
+// after that the last 429 error is propagated so the caller sees a real failure instead
+// of a silent fallback. This is the fix for the "fixed number of attempts" failure mode:
+// the draft path no longer marks a task as failed when Ollama is momentarily
+// rate-limiting.
+async function retryOn429(call, maxAttempts, baseDelayMs) {
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
+        lastError = err;
+        const delay = baseDelayMs * Math.pow(2, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        // Continue to next iteration (retry).
+      } else {
+        // Non-429, or last attempt exhausted: propagate the error.
+        throw err;
+      }
+    }
   }
-  return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders);
+  // All attempts exhausted: re-throw the last 429 error.
+  throw lastError;
 }
 
 function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
