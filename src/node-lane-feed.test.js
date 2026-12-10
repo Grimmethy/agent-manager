@@ -201,3 +201,20 @@ test('gatewaysPlanLimit returns the first plan-limit marker a cloud lane gateway
   assert.equal(await gatewaysPlanLimit({ lanes, fetchHealth }), null);
   assert.equal(asked.includes('http://127.0.0.1:11434'), false, 'a local-model lane is not a gateway');
 });
+
+test('gatewaysPlanLimit skips a marker whose resetsAt has passed (the gateway keeps it until its next successful call) and keeps one still ahead or without a time', async () => {
+  const lanes = () => [{ id: 'worker-cloud5', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7454' }, { id: 'worker-cloud6', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7455' }];
+  const now = () => Date.parse('2026-12-10T04:10:00Z');
+  const stale = { window: 'five-hour', resetsAt: '2026-11-26T03:30:00.000Z' };
+  const health = { 'http://127.0.0.1:7454': { ok: true, planLimit: stale }, 'http://127.0.0.1:7455': { ok: true } };
+  const fetchHealth = async (url) => health[url];
+  assert.equal(await gatewaysPlanLimit({ lanes, fetchHealth, now }), null);
+  const ahead = { window: 'weekly', resetsAt: '2026-12-11T00:00:00.000Z' };
+  health['http://127.0.0.1:7455'].planLimit = ahead;
+  assert.deepEqual(await gatewaysPlanLimit({ lanes, fetchHealth, now }), ahead);
+  const untimed = { window: 'unknown', resetsAt: null };
+  health['http://127.0.0.1:7455'].planLimit = untimed;
+  assert.deepEqual(await gatewaysPlanLimit({ lanes, fetchHealth, now }), untimed);
+  health['http://127.0.0.1:7455'].planLimit = { window: 'five-hour', resetsAt: '2026-12-10T04:10:00.000Z' };
+  assert.equal(await gatewaysPlanLimit({ lanes, fetchHealth, now }), null, 'a reset at this very moment is over');
+});
