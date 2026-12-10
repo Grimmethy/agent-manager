@@ -109,3 +109,71 @@ test('mutation check: unpin does not affect other tasks or lanes', () => {
   assert.equal(pl.readPin(LANE, w.env), null, 'no pin record');
   assert.equal(isSwitchedOff(LANE, w.env), true, 'lane still off');
 });
+
+// Escalation lanes (owner 2026-12-09): a pin with opts.model switches the lane's model for that one task and settle switches it back.
+const { readWorkerModelOverrides } = require('./worker-model-override.js');
+
+test('a pin with a model sets the lane override, keeps the one it replaced, and settle puts it back after the lane is off', () => {
+  const w = world();
+  const settings = w.d('dashboard-settings.json');
+  fs.writeFileSync(settings, JSON.stringify({ workerModelOverrides: { [LANE]: 'claude-haiku-5-5', 'worker-other': 'm-other' } }));
+  const env = { ...w.env, AGENT_MANAGER_SETTINGS_PATH: settings };
+  const p = w.task('t-carry');
+  const pin = pl.pinTaskToLane('t-carry', LANE, { env, queueDir: w.queueDir, model: 'claude-sonnet-5-5' });
+  assert.deepEqual(pin.modelOverride, { model: 'claude-sonnet-5-5', previous: 'claude-haiku-5-5' });
+  assert.deepEqual(pl.readPin(LANE, env).modelOverride, { model: 'claude-sonnet-5-5', previous: 'claude-haiku-5-5' });
+  assert.equal(readWorkerModelOverrides(settings)[LANE], 'claude-sonnet-5-5');
+  assert.match(readTask(p).history.at(-1).detail, /on claude-sonnet-5-5/);
+  // still waiting: settle leaves the model alone
+  pl.settlePins({ env });
+  assert.equal(readWorkerModelOverrides(settings)[LANE], 'claude-sonnet-5-5');
+  // the task left the lane: settle switches the lane off and the model back; other lanes are untouched
+  fs.unlinkSync(p);
+  const [r] = pl.settlePins({ env });
+  assert.equal(r.settled, true);
+  assert.equal(isSwitchedOff(LANE, env), true);
+  assert.deepEqual(readWorkerModelOverrides(settings), { [LANE]: 'claude-haiku-5-5', 'worker-other': 'm-other' });
+  assert.equal(pl.readPin(LANE, env), null);
+});
+
+test('a lane with no override before the carry has none after it; a pin without a model never writes the settings file', () => {
+  const w = world();
+  const settings = w.d('dashboard-settings.json');
+  const env = { ...w.env, AGENT_MANAGER_SETTINGS_PATH: settings };
+  const plain = w.task('t-plain');
+  pl.pinTaskToLane('t-plain', LANE, { env, queueDir: w.queueDir });
+  assert.equal(fs.existsSync(settings), false);
+  fs.unlinkSync(plain);
+  pl.settlePins({ env });
+  const p = w.task('t-carry');
+  pl.pinTaskToLane('t-carry', LANE, { env, queueDir: w.queueDir, model: 'claude-opus-5-5' });
+  assert.deepEqual(readWorkerModelOverrides(settings), { [LANE]: 'claude-opus-5-5' });
+  fs.unlinkSync(p);
+  pl.settlePins({ env });
+  assert.deepEqual(readWorkerModelOverrides(settings), {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')).workerModelOverrides, {}, 'the key is removed, not left empty');
+});
+
+test('a settings file that cannot be read refuses the pin and leaves the lane off; a switch-back that fails keeps the pin record for the next settle', () => {
+  const w = world();
+  const settings = w.d('dashboard-settings.json');
+  const env = { ...w.env, AGENT_MANAGER_SETTINGS_PATH: settings };
+  fs.writeFileSync(settings, '{not json');
+  const p = w.task('t-carry');
+  assert.throws(() => pl.pinTaskToLane('t-carry', LANE, { env, queueDir: w.queueDir, model: 'claude-sonnet-5-5' }), /could not switch worker-pintest to claude-sonnet-5-5: .*not readable JSON; the override is not changed; the lane stays off/);
+  assert.equal(isSwitchedOff(LANE, env), true);
+  assert.equal(pl.readPin(LANE, env), null);
+  assert.equal(readTask(p).pinnedWorker, undefined);
+  fs.writeFileSync(settings, '{}');
+  pl.pinTaskToLane('t-carry', LANE, { env, queueDir: w.queueDir, model: 'claude-sonnet-5-5' });
+  fs.unlinkSync(p);
+  fs.writeFileSync(settings, '{broken');
+  const [r] = pl.settlePins({ env });
+  assert.equal(r.settled, false);
+  assert.match(r.error, /model switch-back failed/);
+  assert.equal(isSwitchedOff(LANE, env), true, 'the lane is off even though the model is not back yet');
+  assert.ok(pl.readPin(LANE, env), 'the record stays for the next settle');
+  fs.writeFileSync(settings, JSON.stringify({ workerModelOverrides: { [LANE]: 'claude-sonnet-5-5' } }));
+  assert.equal(pl.settlePins({ env })[0].settled, true);
+  assert.deepEqual(readWorkerModelOverrides(settings), {});
+});
