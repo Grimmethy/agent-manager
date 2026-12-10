@@ -163,8 +163,11 @@ function escalationFields(report, cap) {
   const inFlight = report && typeof report === 'object' ? countOrNull(report.inFlight) : null;
   const freeLanes = report && typeof report === 'object' ? countOrNull(report.freeLanes) : null;
   if (inFlight === null || freeLanes === null) return { escalation: undefined, escalationFree: undefined };
-  const room = Number.isInteger(cap) && cap > 0 ? Math.max(0, cap - inFlight) : 0;
-  return { escalation: { inFlight, freeLanes }, escalationFree: Math.min(room, freeLanes) };
+  // A plan-limit marker on the node's gateways (its subscription is spent): kept on the record so wok can say why, and no carry fits until it clears.
+  const limit = report.planLimit && typeof report.planLimit === 'object' && !Array.isArray(report.planLimit) ? report.planLimit : null;
+  const planLimit = limit ? { window: String(limit.window || 'unknown').slice(0, 40), resetsAt: typeof limit.resetsAt === 'string' ? limit.resetsAt.slice(0, 40) : null } : null;
+  const room = Number.isInteger(cap) && cap > 0 && !planLimit ? Math.max(0, cap - inFlight) : 0;
+  return { escalation: planLimit ? { inFlight, freeLanes, planLimit } : { inFlight, freeLanes }, escalationFree: Math.min(room, freeLanes) };
 }
 
 const skillsFile = (env) => path.join(nodesDir(env), 'skills.json');

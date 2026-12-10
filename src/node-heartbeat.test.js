@@ -364,7 +364,7 @@ test('an invalid intake URL is reported as could not reach wok and changes nothi
 test('with the lane feed on the payload reports the escalation counts; off, or a failing count, reports null', () => {
   const t = setup();
   const counts = { escalationCounts: () => ({ inFlight: 1, freeLanes: 2 }) };
-  assert.deepEqual(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, ...counts }).escalation, { inFlight: 1, freeLanes: 2 });
+  assert.deepEqual(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, ...counts }).escalation, { inFlight: 1, freeLanes: 2, planLimit: null });
   assert.equal(buildPayload(config(t.env), t.env, T0, { ...t.deps, ...counts }).escalation, null);
   assert.equal(buildPayload(config(t.env), { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' }, T0, { ...t.deps, escalationCounts: () => { throw new Error('boom'); } }).escalation, null);
 });
@@ -444,4 +444,19 @@ test('skills pull: a checkout that cannot fast-forward stays as it is and the fa
   assert.equal(errs.length, 1);
   assert.match(errs[0], /^skills pull: /);
   fs.rmSync(r.root, { recursive: true, force: true });
+});
+
+test('with the lane feed on, the run asks the gateways for a plan-limit marker before the payload and reports it in escalation', async () => {
+  const t = setup();
+  const env = { ...t.env, AGENT_MANAGER_LANE_FEED: 'on' };
+  const limit = { window: 'five-hour', resetsAt: '2026-12-10T05:00:00Z', message: 'plan limit reached' };
+  let asked = 0;
+  const deps = { ...t.deps, escalationCounts: () => ({ inFlight: 0, freeLanes: 4 }), gatewaysPlanLimit: async () => { asked += 1; return limit; } };
+  await runOnce({ env, now: () => T0, post: t.post, deps });
+  assert.equal(asked, 1);
+  assert.deepEqual(t.sent.at(-1).body.escalation, { inFlight: 0, freeLanes: 4, planLimit: limit });
+  await runOnce({ env: t.env, now: () => T0, post: t.post, deps });
+  assert.equal(asked, 1, 'lane feed off: the gateways are not asked');
+  await runOnce({ env, now: () => T0, post: t.post, deps: { ...deps, gatewaysPlanLimit: async () => { throw new Error('boom'); } } });
+  assert.equal(t.sent.at(-1).body.escalation.planLimit, null);
 });

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { feedLanes, escalationCounts, LOG_FILE } = require('./node-lane-feed');
+const { feedLanes, escalationCounts, gatewaysPlanLimit, LOG_FILE } = require('./node-lane-feed');
 
 function setup(lanes = ['worker-cloud', 'worker-cloud4']) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-lane-feed-'));
@@ -181,4 +181,23 @@ test('escalationCounts reports the carry pins in flight and the cloud lanes that
 test('the source never switches a lane on itself, has no timer, and writes nothing but its audit line', async () => {
   const src = fs.readFileSync(path.join(__dirname, 'node-lane-feed.js'), 'utf8');
   assert.doesNotMatch(src, /setDisabled|setInterval|setTimeout\(|child_process|unlinkSync|renameSync|--force/);
+});
+
+test('gatewaysPlanLimit returns the first plan-limit marker a cloud lane gateway shows, asks each gateway once, and treats a silent one as no marker', async () => {
+  const lanes = () => [
+    { id: 'worker-cloud4', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7453/' },
+    { id: 'worker-cloud4b', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7453' },
+    { id: 'worker-cloud5', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7454' },
+    { id: 'worker-cloud6', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7455' },
+    { id: 'worker-3090', provider: 'ollama', ollamaUrl: 'http://127.0.0.1:11434' },
+  ];
+  const asked = [];
+  const limit = { window: 'five-hour', resetsAt: null };
+  const health = { 'http://127.0.0.1:7453': { ok: true }, 'http://127.0.0.1:7455': { ok: true, planLimit: limit } };
+  const fetchHealth = async (url) => { asked.push(url); if (url.endsWith('7454')) throw new Error('ECONNREFUSED'); return health[url]; };
+  assert.deepEqual(await gatewaysPlanLimit({ lanes, fetchHealth }), limit);
+  assert.deepEqual(asked, ['http://127.0.0.1:7453', 'http://127.0.0.1:7454', 'http://127.0.0.1:7455']);
+  delete health['http://127.0.0.1:7455'].planLimit;
+  assert.equal(await gatewaysPlanLimit({ lanes, fetchHealth }), null);
+  assert.equal(asked.includes('http://127.0.0.1:11434'), false, 'a local-model lane is not a gateway');
 });

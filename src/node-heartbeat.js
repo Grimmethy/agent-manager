@@ -104,6 +104,8 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   let escalation = null;
   if (env.AGENT_MANAGER_LANE_FEED === 'on') {
     try { escalation = (deps.escalationCounts || require('./node-lane-feed.js').escalationCounts)({ env }); } catch (e) { escalation = null; }
+    // the plan-limit marker its gateways show (runOnce asks them before the payload is built: deps.planLimit), so wok counts no free lane while it is set
+    if (escalation) escalation = { ...escalation, planLimit: deps.planLimit && typeof deps.planLimit === 'object' ? deps.planLimit : null };
   }
   const skillsDir = String(env.AGENT_MANAGER_SKILLS_DIR || '').trim();
   let skillsSha = null;
@@ -173,7 +175,11 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   const at = now();
   let answer;
   try {
-    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, deps)), cfg.timeoutMs);
+    let planLimit = null;
+    if (env.AGENT_MANAGER_LANE_FEED === 'on') {
+      try { planLimit = await (deps.gatewaysPlanLimit || require('./node-lane-feed.js').gatewaysPlanLimit)({ env }); } catch (e) { planLimit = null; }
+    }
+    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit })), cfg.timeoutMs);
   } catch (e) {
     return { sent: false, applied: 'none', reason: `could not reach wok: ${String((e && e.message) || e).slice(0, 120)}` };
   }
