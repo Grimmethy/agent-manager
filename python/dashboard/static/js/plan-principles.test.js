@@ -33,3 +33,10 @@ test('the page loads the script and the three renderers call it', () => {
   assert.match(read('concepts-and-adhoc-tab.js'), /principlesCardHtml\(t\)/);
   assert.match(read('task-detail-modal.js'), /principlesDetailHtml\(task\)/);
 });
+
+test('detail: a P-5 line reads "P-5: shows in <place>" as its own block in one column', () => {
+  const html = principlesDetailHtml({ plan: { principles: [{ id: 'P-5', answer: 'shows in the Lanes tab, one card line' }] } });
+  assert.match(html, /<div[^>]*>P-5: shows in the Lanes tab, one card line<\/div>/);
+  assert.match(html, /flex-direction:column/);
+  assert.doesNotMatch(html, /<table|<td|flex-direction:row|display:grid/);
+});

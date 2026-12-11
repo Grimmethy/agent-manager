@@ -8,8 +8,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { loadPrinciples } = require('./principles.js');
+const { detectInPlan, checkP5 } = require('./visible-state-detector.js');
 
 const MISSING_REASON = 'missing Principles section';
+const P5_REASON = 'missing P-5 visibility answer';
 const SKILL_REL = path.join('skills', 'principles', 'SKILL.md');
 
 // A heading, bold or bare line that opens one principle: '## P-1 Title', '**P-2: Title**'.
@@ -81,6 +83,9 @@ function buildPrinciplesPromptBlock({ principles, draftNote }) {
     '## Principles',
     'P-n: <one-line answer to that plan question>   (one line for each principle that applies to this task)',
     'not applicable: P-a, P-b   (one line naming all the others)',
+    ...(principles.some((p) => p.id === 'P-5')
+      ? ["If the plan adds new state a person would ask about (a state file, a ledger or jsonl, a queue folder, a record field holding a status, count or timestamp), the P-5 line must read 'P-5: shows in <tab, card or strip line, one column at 375 px>' or 'P-5: no person would ask: <reason>'."]
+      : []),
     'Name only the principles above. Do not copy their text into the plan, however large the plan is.',
   ].join('\n');
 }
@@ -121,8 +126,23 @@ function stripPrinciplesSection(planText) {
   return lines.join('\n');
 }
 
-function sendBackPrompt(planPrompt) {
+function sendBackPrompt(planPrompt, problem) {
+  if (problem && problem.reason !== MISSING_REASON) {
+    return `${planPrompt}\n\nYour previous plan was sent back: ${problem.reason}. ${problem.detail} Write the whole plan again, including the '## Principles' section described above.`;
+  }
   return `${planPrompt}\n\nYour previous plan was sent back: ${MISSING_REASON}. Write the whole plan again, including the '## Principles' section described above.`;
+}
+
+// null, or { reason, detail } when the plan's Principles section is missing or its P-5 answer fails.
+// The P-5 check runs only when the loaded skill file has a P-5 entry.
+function planProblem(planText, ids, parsed) {
+  if (!parsed.found) return { reason: MISSING_REASON, detail: MISSING_REASON };
+  if (ids.includes('P-5')) {
+    const p5 = parsed.principles.find((p) => p.id === 'P-5');
+    const r = checkP5(detectInPlan(stripPrinciplesSection(planText)), p5 && p5.answer);
+    if (!r.ok) return { reason: P5_REASON, detail: r.message };
+  }
+  return null;
 }
 
 // Appends the block to a plan prompt. loaded is null when this plan is not checked.
@@ -140,29 +160,39 @@ function preparePlanPrompt(task, planPrompt, { applies, repoRoot, appendHistoryE
 async function enforcePrinciples(task, { loaded, planText, replan, appendHistoryEvent, isThin = () => false }) {
   const ids = loaded.principles.map((p) => p.id);
   let parsed = parsePrinciplesSection(planText, ids);
+  let problem = planProblem(planText, ids, parsed);
   let replacement = null;
-  if (!parsed.found && !task.principlesSendBack) {
+  if (problem && !task.principlesSendBack) {
     task.principlesSendBack = true;
-    appendHistoryEvent(task, 'plan-rejected', MISSING_REASON);
-    const second = await replan();
+    appendHistoryEvent(task, 'plan-rejected', problem.reason);
+    const second = await replan(problem);
     if (second && !second.degenerate) {
-      parsed = parsePrinciplesSection(second.response, ids);
-      if (parsed.found) {
+      const text = second.response;
+      const secondParsed = parsePrinciplesSection(text, ids);
+      let candidate = text;
+      if (secondParsed.found && isThin(text) && !isThin(planText)) {
         // A second answer that is little more than the section must not replace a real first plan.
-        const lines = second.response.split('\n');
-        replacement = isThin(second.response) && !isThin(planText)
-          ? `${planText}\n\n${lines.slice(...sectionRange(lines)).join('\n')}`
-          : second.response;
+        const lines = text.split('\n');
+        candidate = `${stripPrinciplesSection(planText)}\n\n${lines.slice(...sectionRange(lines)).join('\n')}`;
+      }
+      const candidateParsed = parsePrinciplesSection(candidate, ids);
+      const candidateProblem = planProblem(candidate, ids, candidateParsed);
+      if (!candidateProblem) {
+        parsed = candidateParsed;
+        problem = null;
+        replacement = candidate;
+      } else if (candidateParsed.found || problem.reason === MISSING_REASON) {
+        problem = candidateProblem;
       }
     }
   }
   delete task.principlesSendBack;
-  if (!parsed.found) {
-    task.needsClarification = {
-      reason: MISSING_REASON,
-      openQuestions: `${MISSING_REASON}: the planner was sent the plan back once and the next plan still had no '## Principles' section. Answer here to have it planned again.`,
-    };
-    appendHistoryEvent(task, 'needs-clarification', MISSING_REASON);
+  if (problem) {
+    const openQuestions = problem.reason === MISSING_REASON
+      ? `${MISSING_REASON}: the planner was sent the plan back once and the next plan still had no '## Principles' section. Answer here to have it planned again.`
+      : `${problem.reason}: the planner was sent the plan back once and the next plan still failed. ${problem.detail} Answer here to have it planned again.`;
+    task.needsClarification = { reason: problem.reason, openQuestions };
+    appendHistoryEvent(task, 'needs-clarification', problem.reason);
     return { needsClarification: true };
   }
   task.plan = { ...(task.plan || {}), principles: parsed.principles };
