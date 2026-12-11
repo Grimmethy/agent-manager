@@ -115,12 +115,18 @@ function wireBranchCard(card) {
       const midFlight = mergeBtn.dataset.hubMidflight === 'true';
       // mainBranch can be empty: fall back to a neutral phrase rather than hardcoding a branch name.
       const target = mergeBtn.dataset.mainBranch || 'the main branch';
-      const confirmMsg = mergeBtn.dataset.willConflict === 'true'
-        ? `"${branch}" is flagged as WILL CONFLICT with ${target} on: ${mergeBtn.dataset.conflictFiles}.\n\nThe merge will very likely fail and need manual resolution. Attempt it anyway?`
-        : midFlight
-          ? `"${branch}" belongs to a coordinator hub that is NOT finished (${mergeBtn.dataset.hubStatus}).\n\nMerging now ships an incomplete decomposition -- the moved routes will 404 until the wiring task lands. Force the merge anyway?`
-          : `Merge "${branch}" into ${target} and sync the live dashboard?`;
-      if (!confirm(branchConfirmWithProject(confirmMsg, mergeBtn))) return;
+      const willConflict = mergeBtn.dataset.willConflict === 'true';
+      const conflictFiles = mergeBtn.dataset.conflictFiles || 'unknown files';
+      const hubStatus = midFlight ? mergeBtn.dataset.hubStatus : '';
+      const confirmMsg = buildMergeConfirmMessage(branch, target, willConflict, conflictFiles, midFlight, hubStatus);
+      const dialogMsg = addProjectPrefix(confirmMsg, mergeBtn);
+      const danger = willConflict || midFlight;
+      if (!(await confirmDialog({
+        title: willConflict ? 'Will Conflict' : midFlight ? 'Hub Mid-Flight' : 'Confirm Merge',
+        bodyLines: dialogMsg.split('\n'),
+        confirmLabel: 'Merge',
+        danger,
+      }))) return;
       mergeBtn.disabled = true;
       mergeBtn.textContent = 'Merging...';
       try {
@@ -149,7 +155,7 @@ function wireBranchCard(card) {
         const shown = outcome
           ? (notice && notice !== outcome ? outcome + '\n\n' + notice : outcome)
           : (notice || fallback);
-        if (shown) alert(shown);
+        if (shown) notify(shown, 'info');
         // Record the owner's dismissal (alert() returns only on OK). No timer, no poll.
         if (shown) document.dispatchEvent(new CustomEvent('merge-outcome-dismissed', { detail: { synced: result.liveSync ? result.liveSync.synced : undefined, restartTriggered: !!(result.liveSync && result.liveSync.restartTriggered), text: shown } }));
         if (result.liveSync && result.liveSync.restartTriggered) {
@@ -163,7 +169,7 @@ function wireBranchCard(card) {
           await renderBranchesTab();
         }
       } catch (e) {
-        alert('Merge failed: ' + e.message);
+        notify('Merge failed: ' + e.message, 'error');
         await renderBranchesTab();
       }
     };
@@ -179,7 +185,14 @@ function wireBranchCard(card) {
       e.stopPropagation();
       const branch = discardBtn.dataset.discardBranch;
       const project = discardBtn.dataset.project || '';
-      if (!confirm(branchConfirmWithProject(`Discard "${branch}"?\n\nThis PERMANENTLY DELETES the remote branch (not just merging it later) and archives its task as dismissed. This cannot be undone from here.`, discardBtn))) return;
+      const discardMsg = buildDiscardConfirmMessage(branch);
+      const dialogMsg = addProjectPrefix(discardMsg, discardBtn);
+      if (!(await confirmDialog({
+        title: 'Discard Branch',
+        bodyLines: dialogMsg.split('\n'),
+        confirmLabel: 'Discard',
+        danger: true,
+      }))) return;
       discardBtn.disabled = true;
       discardBtn.textContent = 'Discarding...';
       try {
@@ -188,7 +201,7 @@ function wireBranchCard(card) {
         if (!resp.ok || !result.succeeded) throw new Error(result.reason || `HTTP ${resp.status}`);
         await renderBranchesTab();
       } catch (e) {
-        alert('Discard failed: ' + e.message);
+        notify('Discard failed: ' + e.message, 'error');
         await renderBranchesTab();
       }
     };
