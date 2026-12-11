@@ -277,3 +277,32 @@ test('shelveConcept/shipConcept are safe no-ops for an unknown conceptId', () =>
   assert.equal(shipConcept(dir, 'concept-does-not-exist'), null);
   assert.equal(reopenConcept(dir, 'concept-does-not-exist'), null);
 });
+
+// AC-168 (rebased 2026-12-10): one stable-status guard for the forward mutators.
+test('every forward mutator refuses a shelved or shipped concept and writes nothing; reopen still works', () => {
+  const c = require('./concepts.js');
+  for (const park of ['shelve', 'ship']) {
+    const dir = tmpDir();
+    const concept = c.createConcept({ name: 'Guarded ' + park, description: 'd', kind: 'idea' }, dir);
+    if (park === 'shelve') c.shelveConcept(dir, concept.id, { reason: 'parked' }); else c.shipConcept(dir, concept.id);
+    const before = fs.readFileSync(c.conceptsPath(dir), 'utf8');
+    assert.equal(c.recordConceptResearch(dir, concept.id), null, park + ': research');
+    assert.equal(c.recordConceptBuildTally(dir, concept.id, 'scratch'), null, park + ': tally');
+    assert.equal(c.shelveConcept(dir, concept.id, { reason: 'again' }), null, park + ': shelve');
+    assert.equal(c.shipConcept(dir, concept.id), null, park + ': ship');
+    assert.equal(fs.readFileSync(c.conceptsPath(dir), 'utf8'), before, park + ': nothing written');
+    const reopened = c.reopenConcept(dir, concept.id);
+    assert.ok(reopened && !c.isStableConceptStatus(reopened.status), park + ': reopened');
+    assert.ok(c.recordConceptResearch(dir, concept.id), park + ': mutable again after reopen');
+  }
+});
+
+test('isStableConceptStatus matches the exported stable set, and the set is tested in one place in concepts.js', () => {
+  const c = require('./concepts.js');
+  for (const s of ['shelved', 'shipped']) assert.equal(c.isStableConceptStatus(s), true);
+  for (const s of ['open', 'researched', 'in-progress', undefined]) assert.equal(c.isStableConceptStatus(s), false);
+  assert.deepEqual([...c.STABLE_CONCEPT_STATUSES].sort(), ['shelved', 'shipped']);
+  const src = fs.readFileSync(require.resolve('./concepts.js'), 'utf8');
+  assert.equal((src.match(/STABLE_CONCEPT_STATUSES\.has\(/g) || []).length, 1);
+  assert.equal((src.match(/= loadMutableConcept\(pipelineDir, conceptId\)/g) || []).length, 4, "the four forward mutators call the shared guard");
+});

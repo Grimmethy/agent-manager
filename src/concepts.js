@@ -103,11 +103,25 @@ function createConceptUnlocked({ name, description, kind }, pipelineDir, { creat
 // takes priority" must not silently flip it back to 'researched' and erase that decision.
 const STABLE_CONCEPT_STATUSES = new Set(['shelved', 'shipped']);
 
-function recordConceptResearchUnlocked(pipelineDir, conceptId) {
-  if (!conceptId) return null;
+// AC-168 (rebased 2026-12-10): one membership check for the stable set, and one guard for the forward mutators
+// (research, build tally, shelve, ship), instead of the same load/find/stable test repeated in each.
+function isStableConceptStatus(status) {
+  return STABLE_CONCEPT_STATUSES.has(status);
+}
+
+// { data, concept } when the concept exists and is not in a stable state (shelved, shipped); otherwise null.
+function loadMutableConcept(pipelineDir, conceptId) {
   const data = loadConcepts(pipelineDir);
   const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  if (!concept || isStableConceptStatus(concept.status)) return null;
+  return { data, concept };
+}
+
+function recordConceptResearchUnlocked(pipelineDir, conceptId) {
+  if (!conceptId) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   concept.researchForkCount = (concept.researchForkCount || 0) + 1;
   concept.lastResearchedAt = new Date().toISOString();
   if (concept.status === 'open') concept.status = 'researched';
@@ -120,9 +134,9 @@ function recordConceptResearchUnlocked(pipelineDir, conceptId) {
 // tally as such rather than presenting it as fact.
 function recordConceptBuildTallyUnlocked(pipelineDir, conceptId, kind) {
   if (!conceptId || (kind !== 'scratch' && kind !== 'adapted')) return null;
-  const data = loadConcepts(pipelineDir);
-  const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   if (kind === 'scratch') concept.builtFromScratchCount = (concept.builtFromScratchCount || 0) + 1;
   else concept.adaptedFromResourceCount = (concept.adaptedFromResourceCount || 0) + 1;
   if (concept.status === 'researched' || concept.status === 'open') concept.status = 'in-progress';
@@ -144,9 +158,9 @@ function recordConceptBuildTallyUnlocked(pipelineDir, conceptId, kind) {
 // instead of resetting every reopened concept back to a blank slate.
 function shelveConceptUnlocked(pipelineDir, conceptId, { reason, revisitCondition } = {}) {
   if (!conceptId || !reason) return null;
-  const data = loadConcepts(pipelineDir);
-  const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   concept.statusBeforeShelve = concept.status;
   concept.status = 'shelved';
   concept.shelvedAt = new Date().toISOString();
@@ -165,7 +179,7 @@ function reopenConceptUnlocked(pipelineDir, conceptId) {
   if (!conceptId) return null;
   const data = loadConcepts(pipelineDir);
   const concept = findConcept(data, conceptId);
-  if (!concept || !STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  if (!concept || !isStableConceptStatus(concept.status)) return null;
   concept.status = concept.statusBeforeShelve || 'researched';
   delete concept.statusBeforeShelve;
   delete concept.shelvedAt;
@@ -180,9 +194,9 @@ function reopenConceptUnlocked(pipelineDir, conceptId) {
 // stop surfacing a concept as active work.
 function shipConceptUnlocked(pipelineDir, conceptId) {
   if (!conceptId) return null;
-  const data = loadConcepts(pipelineDir);
-  const concept = findConcept(data, conceptId);
-  if (!concept || STABLE_CONCEPT_STATUSES.has(concept.status)) return null;
+  const guarded = loadMutableConcept(pipelineDir, conceptId);
+  if (!guarded) return null;
+  const { data, concept } = guarded;
   concept.status = 'shipped';
   concept.shippedAt = new Date().toISOString();
   writeConcepts(pipelineDir, data);
@@ -377,6 +391,7 @@ module.exports = {
   injectConceptBuildInstruction,
   extractConceptBuildReport,
   STABLE_CONCEPT_STATUSES,
+  isStableConceptStatus,
   shelveConcept,
   reopenConcept,
   shipConcept,
