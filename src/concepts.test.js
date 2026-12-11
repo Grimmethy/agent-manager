@@ -297,12 +297,50 @@ test('every forward mutator refuses a shelved or shipped concept and writes noth
   }
 });
 
-test('isStableConceptStatus matches the exported stable set, and the set is tested in one place in concepts.js', () => {
+test('isStableConceptStatus matches the exported stable set, and the set is tested in one place (concept-state.js)', () => {
   const c = require('./concepts.js');
   for (const s of ['shelved', 'shipped']) assert.equal(c.isStableConceptStatus(s), true);
   for (const s of ['open', 'researched', 'in-progress', undefined]) assert.equal(c.isStableConceptStatus(s), false);
   assert.deepEqual([...c.STABLE_CONCEPT_STATUSES].sort(), ['shelved', 'shipped']);
   const src = fs.readFileSync(require.resolve('./concepts.js'), 'utf8');
-  assert.equal((src.match(/STABLE_CONCEPT_STATUSES\.has\(/g) || []).length, 1);
+  const stateSrc = fs.readFileSync(require.resolve('./concept-state.js'), 'utf8');
+  assert.equal((src.match(/STABLE_CONCEPT_STATUSES\.has\(/g) || []).length, 0, 'concepts.js no longer tests the set itself (AC-173)');
+  assert.equal((stateSrc.match(/STABLE_CONCEPT_STATUSES\.has\(/g) || []).length, 1, 'concept-state.js tests it in one place');
   assert.equal((src.match(/= loadMutableConcept\(pipelineDir, conceptId\)/g) || []).length, 4, "the four forward mutators call the shared guard");
+});
+
+// AC-173 (rebased 2026-12-10): status rules in concept-state.js, the CONCEPT-BUILD marker in concept-build-marker.js; concepts.js re-exports both.
+test('concept-state: the forward transitions as pure functions', () => {
+  const st = require('./concept-state.js');
+  assert.equal(st.nextStatusAfterResearch({ status: 'open' }), 'researched');
+  for (const s of ['researched', 'in-progress', 'shelved', 'shipped']) assert.equal(st.nextStatusAfterResearch({ status: s }), s, s);
+  for (const s of ['open', 'researched']) assert.equal(st.nextStatusAfterBuildTally({ status: s }), 'in-progress', s);
+  for (const s of ['in-progress', 'shelved', 'shipped']) assert.equal(st.nextStatusAfterBuildTally({ status: s }), s, s);
+});
+
+test('concepts.js re-exports the state and marker names as the same functions, and keeps applying the transitions', () => {
+  const c = require('./concepts.js');
+  const st = require('./concept-state.js');
+  const mk = require('./concept-build-marker.js');
+  assert.strictEqual(c.STABLE_CONCEPT_STATUSES, st.STABLE_CONCEPT_STATUSES);
+  assert.strictEqual(c.isStableConceptStatus, st.isStableConceptStatus);
+  assert.strictEqual(c.injectConceptBuildInstruction, mk.injectConceptBuildInstruction);
+  assert.strictEqual(c.extractConceptBuildReport, mk.extractConceptBuildReport);
+  assert.strictEqual(c.CONCEPT_BUILD_INSTRUCTION, mk.CONCEPT_BUILD_INSTRUCTION);
+  const dir = tmpDir();
+  const concept = c.createConcept({ name: 'Transitions', description: 'd', kind: 'idea' }, dir);
+  assert.equal(c.recordConceptResearch(dir, concept.id).status, 'researched');
+  assert.equal(c.recordConceptBuildTally(dir, concept.id, 'adapted').status, 'in-progress');
+  const src = fs.readFileSync(require.resolve('./concepts.js'), 'utf8');
+  assert.doesNotMatch(src, /CONCEPT-BUILD:/, 'the marker text lives in concept-build-marker.js');
+});
+
+test('concept-build-marker: the instruction is added once and a report is read back, a missing marker is null', () => {
+  const mk = require('./concept-build-marker.js');
+  const once = mk.injectConceptBuildInstruction('Do X.');
+  assert.ok(once.includes('CONCEPT-BUILD:'));
+  assert.equal(mk.injectConceptBuildInstruction(once), once);
+  const got = mk.extractConceptBuildReport('done\nCONCEPT-BUILD: adapted | used repo y');
+  assert.ok(got.report && got.report.kind === 'adapted', JSON.stringify(got));
+  assert.equal(mk.extractConceptBuildReport('no marker here').report, null);
 });
