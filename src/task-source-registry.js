@@ -192,7 +192,8 @@ function registerTaskSource(name, config) {
  * @returns {object[]} Array of stored entries.
  */
 function getRegisteredSources() {
-  return Object.values(registry).sort((a, b) => {
+  // applyOnly entries (src/lib/apply-core.js writeArtifact dispatch targets, AC-212) are not real task sources: never enumerate them.
+  return Object.values(registry).filter((s) => !s.applyOnly).sort((a, b) => {
     const pa = a.priority ?? Infinity;
     const pb = b.priority ?? Infinity;
     return pa - pb;
