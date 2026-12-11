@@ -1,0 +1,141 @@
+'use strict';
+
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const {
+  runPrincipleReview,
+  runPrincipleCheck,
+  extractChangedFiles,
+  parsePrinciplesFile,
+  readPrinciples,
+} = require('./review-principles.js');
+
+const SKILL = `---
+name: principles
+---
+# Principles
+
+## P-1 Triggers, not polls
+Rule: Wake on events, not timers.
+Why: Polling wastes cycles.
+Plan question: What event wakes this?
+Review check: no timers
+Source: ADR-0024
+
+## P-2: One source of truth
+Rule: One module owns the data.
+Why: Avoids drift.
+Plan question: Where does this state live?
+Review check: one owner
+Source: ADR-0025
+
+## P-4: Error paths
+Rule: Handle every new error path.
+Why: Silent failures are worse than crashes.
+Plan question: What can fail and how is it handled?
+Review check: handle errors
+Source: ADR-0026
+
+## P-5: State files
+Rule: No new state files without approval.
+Why: State is hard to migrate.
+Plan question: What state does this create?
+Review check: no state files
+Source: ADR-0027
+
+## P-9: Limits
+Rule: No new limits without review.
+Why: Limits change behavior.
+Plan question: What limits does this impose?
+Review check: no new limits
+Source: ADR-0028
+
+## P-12: Model calls
+Rule: No direct model-server calls.
+Why: Route through the provider.
+Plan question: How does this call the model?
+Review check: no direct calls
+Source: ADR-0029
+`;
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-principles-'));
+const skillPath = path.join(dir, 'SKILL.md');
+fs.writeFileSync(skillPath, SKILL);
+process.env.AGENT_MANAGER_PRINCIPLES_PATH = skillPath;
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+test('extractChangedFiles: parses diff header', () => {
+  const diff = 'diff --git a/src/foo.js b/src/foo.js\n+console.log("hello");\ndiff --git a/src/bar.js b/src/bar.js\n+console.log("world");';
+  const files = extractChangedFiles(diff);
+  assert.deepEqual(files, ['src/foo.js', 'src/bar.js']);
+});
+
+test('extractChangedFiles: empty diff returns empty array', () => {
+  assert.deepEqual(extractChangedFiles(''), []);
+});
+
+test('runPrincipleCheck: P-1 fails on poll loop', () => {
+  const check = runPrincipleCheck({ id: 'P-1', reviewCheck: 'no timers' }, 'while(true) { poll(); }', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-1/);
+});
+
+test('runPrincipleCheck: P-1 passes on clean code', () => {
+  const check = runPrincipleCheck({ id: 'P-1', reviewCheck: 'no timers' }, 'console.log("hello");', []);
+  assert.equal(check.passed, true);
+});
+
+test('runPrincipleCheck: P-4 fails on error path', () => {
+  const check = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, 'try { foo(); } catch(e) { bar(); }', []);
+  assert.equal(check.passed, false);
+  assert.match(check.reason, /P-4/);
+});
+
+test('runPrincipleCheck: P-4 passes on clean code', () => {
+  const check = runPrincipleCheck({ id: 'P-4', reviewCheck: 'handle errors' }, 'console.log("hello");', []);
+  assert.equal(check.passed, true);
+});
+
+test('runPrincipleReview: returns findings for failed checks', () => {
+  const task = { plan: { principles: [{ id: 'P-1', answer: 'No poll' }] } };
+  const result = runPrincipleReview({ task, repoRoot: dir, rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+setInterval();' });
+  assert.equal(result.problem, null);
+  assert.equal(result.isDraft, false);
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].passed, false);
+});
+
+test('runPrincipleReview: returns empty findings for clean code', () => {
+  const task = { plan: { principles: [{ id: 'P-1', answer: 'No poll' }] } };
+  const result = runPrincipleReview({ task, repoRoot: dir, rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log("hello");' });
+  assert.equal(result.problem, null);
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].passed, true);
+});
+
+test('runPrincipleReview: returns problem when no principles file', () => {
+  const task = { plan: { principles: [{ id: 'P-1', answer: 'No poll' }] } };
+  const originalEnv = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+  delete process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+  const result = runPrincipleReview({ task, repoRoot: '/tmp/nonexistent', rawDiff: '' });
+  if (originalEnv) process.env.AGENT_MANAGER_PRINCIPLES_PATH = originalEnv;
+  assert.match(result.problem, /no principles skill file/);
+});
+
+test('parsePrinciplesFile: parses review check field', () => {
+  const parsed = parsePrinciplesFile(SKILL);
+  assert.equal(parsed.principles.length, 6);
+  const p1 = parsed.principles.find((p) => p.id === 'P-1');
+  assert.equal(p1.reviewCheck, 'no timers');
+});
+
+test('readPrinciples: returns principles and path', () => {
+  const loaded = readPrinciples({ repoRoot: dir });
+  assert.equal(loaded.problem, undefined);
+  assert.equal(loaded.principles.length, 6);
+  assert.equal(loaded.path, skillPath);
+});
