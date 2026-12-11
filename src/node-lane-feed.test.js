@@ -218,3 +218,24 @@ test('gatewaysPlanLimit skips a marker whose resetsAt has passed (the gateway ke
   health['http://127.0.0.1:7455'].planLimit = { window: 'five-hour', resetsAt: '2026-12-10T04:10:00.000Z' };
   assert.equal(await gatewaysPlanLimit({ lanes, fetchHealth, now }), null, 'a reset at this very moment is over');
 });
+
+// 2026-12-10: a lane release (restart drain, lane switch-off) cleared the node stamp of carries held by the node; the feed skipped them for good.
+test('a carry the node holds whose stamp was cleared (leasedTo this node, no pinnedWorker, carryModel set) is pinned again', async () => {
+  const w = setup();
+  w.write('pending', 't-lost-stamp', { leasedTo: 'grimm', carryModel: 'claude-sonnet-5-5' }, 300);
+  const r = await feedLanes(w.deps);
+  assert.deepEqual(r.fed.map((f) => f.taskId), ['t-lost-stamp']);
+  assert.equal(w.state.pinCalls[0].model, 'claude-sonnet-5-5');
+  w.cleanup();
+});
+
+test('without a carryModel, or pinned to a lane or another worker, a task leased to this node is still not fed', async () => {
+  const w = setup();
+  w.write('pending', 't-plain-claim', { leasedTo: 'grimm' });
+  w.write('pending', 't-on-a-lane', { leasedTo: 'grimm', pinnedWorker: 'worker-cloud4', carryModel: 'claude-sonnet-5-5' });
+  w.write('pending', 't-other-node-carry', { leasedTo: 'other', carryModel: 'claude-sonnet-5-5' });
+  w.write('pending', 't-empty-carry', { leasedTo: 'grimm', carryModel: '  ' });
+  assert.deepEqual(await feedLanes(w.deps), { fed: [], skipped: [] });
+  assert.equal(w.state.pinCalls.length, 0);
+  w.cleanup();
+});
