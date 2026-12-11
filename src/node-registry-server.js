@@ -42,6 +42,7 @@ const { findRecordFile, releaseStaleLeasedTo, reclaimExpired, applyNodeBlock } =
 const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
 const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
@@ -137,11 +138,19 @@ function createServer({
   dispatchRelease: releaseEntry = dispatchRelease,
   releaseUnheldNodeClaims: releaseUnheld = releaseUnheldNodeClaims,
   applyNodeBlock: blockOnWok = applyNodeBlock,
-  pipelineDirs = [],
+  pipelineDirs: pipelineDirsOpt = [],
   settleAskNode: settleAskNodeOpt,
   notify: sendNotice = notify,
 } = {}) {
   const settleAskNode = settleAskNodeOpt ?? makeAskNode({env});
+  // pipelineDirs is an array or a function returning one. A function is called at the start of every claim and settle pass and its answer replaces the
+  // contents of the one array the rest of this server reads, so a project added to projects.json is served without a restart (src/node-pipeline-dirs.js).
+  const pipelineDirs = Array.isArray(pipelineDirsOpt) ? pipelineDirsOpt : [];
+  const refreshPipelineDirs = () => {
+    if (typeof pipelineDirsOpt !== 'function') return;
+    try { const next = pipelineDirsOpt(); if (Array.isArray(next)) pipelineDirs.splice(0, pipelineDirs.length, ...next); } catch (e) { console.error(`node-registry: cannot resolve the pipeline list, keeping the last one: ${e.message}`); }
+  };
+  refreshPipelineDirs();
   // One summary notice per behind episode and one on recovery. Never throws; a failed send is retried by the next heartbeat (nothing is marked).
   const codeNotice = async (rec) => {
     try {
@@ -219,6 +228,7 @@ function createServer({
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
   const onDue = () => { runSettlePass('timer'); };
   const runSettlePass = async (via) => {
+    refreshPipelineDirs();
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
     let settled = null;
     try {
@@ -280,6 +290,7 @@ function createServer({
   const dispatchNodes = () => String(env.AGENT_MANAGER_NODE_DISPATCH || '').split(',').map((id) => id.trim()).filter(Boolean);
 
   const handleClaim = async (res, payload, registered) => {
+    refreshPipelineDirs();
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
     if (registered && registered.paused) return idle();
     await runSettlePass('claim');
@@ -374,7 +385,7 @@ if (require.main === module) {
   // The standalone service records node events on the lease ledger and claims from the pipelines named in AGENT_MANAGER_NODE_PIPELINE_DIRS.
   const server = createServer({
     recordEvent: (e) => require('./lease-ledger.js').recordEvent(e.taskId, e.event),
-    pipelineDirs: parsePipelineDirs(process.env.AGENT_MANAGER_NODE_PIPELINE_DIRS),
+    pipelineDirs: () => resolveNodePipelineDirs({ env: process.env }), // `all` and the deny list: src/node-pipeline-dirs.js; read again on every claim
   });
   server.armExistingLeases();
   server.listen(port, host, () => process.stdout.write(`node registry intake listening on ${host}:${port}\n`));
