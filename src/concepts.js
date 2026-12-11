@@ -22,7 +22,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
-const { extractMarkers, CONCEPT_BUILD_OPTIONS } = require('./marker-extraction.js');
+const { CONCEPT_BUILD_INSTRUCTION, injectConceptBuildInstruction, extractConceptBuildReport } = require('./concept-build-marker.js');
+const { STABLE_CONCEPT_STATUSES, isStableConceptStatus, nextStatusAfterResearch, nextStatusAfterBuildTally } = require('./concept-state.js');
 
 function conceptsPath(pipelineDir) {
   return path.join(pipelineDir, 'concepts.json');
@@ -101,13 +102,7 @@ function createConceptUnlocked({ name, description, kind }, pipelineDir, { creat
 // touch a concept in one of these states until it's explicitly reopened -- e.g. a stray
 // research fork landing after Task Atomization was shelved for "a day of work, backlog
 // takes priority" must not silently flip it back to 'researched' and erase that decision.
-const STABLE_CONCEPT_STATUSES = new Set(['shelved', 'shipped']);
-
-// AC-168 (rebased 2026-12-10): one membership check for the stable set, and one guard for the forward mutators
-// (research, build tally, shelve, ship), instead of the same load/find/stable test repeated in each.
-function isStableConceptStatus(status) {
-  return STABLE_CONCEPT_STATUSES.has(status);
-}
+// The status rules (the stable set and the forward transitions) live in concept-state.js (AC-173, rebased 2026-12-10).
 
 // { data, concept } when the concept exists and is not in a stable state (shelved, shipped); otherwise null.
 function loadMutableConcept(pipelineDir, conceptId) {
@@ -124,7 +119,7 @@ function recordConceptResearchUnlocked(pipelineDir, conceptId) {
   const { data, concept } = guarded;
   concept.researchForkCount = (concept.researchForkCount || 0) + 1;
   concept.lastResearchedAt = new Date().toISOString();
-  if (concept.status === 'open') concept.status = 'researched';
+  concept.status = nextStatusAfterResearch(concept);
   writeConcepts(pipelineDir, data);
   return concept;
 }
@@ -139,7 +134,7 @@ function recordConceptBuildTallyUnlocked(pipelineDir, conceptId, kind) {
   const { data, concept } = guarded;
   if (kind === 'scratch') concept.builtFromScratchCount = (concept.builtFromScratchCount || 0) + 1;
   else concept.adaptedFromResourceCount = (concept.adaptedFromResourceCount || 0) + 1;
-  if (concept.status === 'researched' || concept.status === 'open') concept.status = 'in-progress';
+  concept.status = nextStatusAfterBuildTally(concept);
   writeConcepts(pipelineDir, data);
   return concept;
 }
@@ -246,32 +241,6 @@ function getConceptTimeline(pipelineDir, conceptId, { loadBrainDump, listTaskHis
 
   rows.sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
   return rows;
-}
-
-// Self-reported build-vs-borrow tally (Part 4). Same house style as
-// side-finding.js's SIDE-FINDING: marker (one-line, lenient, strip-and-continue), but
-// gated on the CALLER opting a task into it via conceptId -- unlike side-finding, this
-// is not injected into every prompt, only ones a human/assistant explicitly tied to a
-// concept (see AGENTS.md's "Concept research" section for why this stays manual for v1).
-const CONCEPT_BUILD_INSTRUCTION = (
-  'This task is tied to tracked concept work. When you finish, end your response with '
-  + 'one line: CONCEPT-BUILD: scratch|adapted | <one-sentence detail> -- "scratch" if you '
-  + "wrote this from nothing, \"adapted\" if you drew on a specific researched repo or "
-  + 'design option, naming which one in the detail. This is a self-report for an audit '
-  + 'chart, not graded -- be honest, not impressive.'
-);
-
-function injectConceptBuildInstruction(text) {
-  const base = text || '';
-  if (base.includes('CONCEPT-BUILD:')) return base;
-  return `${base}\n\n${CONCEPT_BUILD_INSTRUCTION}`;
-}
-
-// Returns { cleanText, report: {kind, detail} | null }. Lenient: a missing/malformed
-// marker just means report is null, never thrown -- the real response must never be
-// held hostage by an optional audit tag the model forgot to include.
-function extractConceptBuildReport(text) {
-  return extractMarkers(text, CONCEPT_BUILD_OPTIONS);
 }
 
 const LOCK_MAX_ATTEMPTS = 100000;
