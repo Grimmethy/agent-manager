@@ -4,8 +4,12 @@
 //
 // Two small files in the nodes directory (AGENT_MANAGER_NODES_DIR, default $HOME/.local/state/agent-manager/nodes), both outside any repository:
 //   nodes.json         a map id -> record {id, address, cores, ramGb, gpu, allowedProviders, concurrencyCap, pauseRules, lastSeen, lastAddress, state, load,
-//                      freeRamGb, paused}; written atomically.
+//                      freeRamGb, paused, capabilities}; written atomically.
 //   nodes-tokens.json  a map id -> token string, mode 600. A token is created when a node is registered and printed ONCE; it is never part of a node record.
+//
+// capabilities (FF-5, grimm-as-a-node): an object of boolean capabilities the node asserts it has, e.g. {reviewCapable: true}. The node pulls the full pipeline
+// (draft, review, verify, merge) only when its record says reviewCapable is true; otherwise the draft is shipped to wok via the outbox as before. Set at
+// registration (or updated by a heartbeat) -- see src/node-capabilities.js for the switch that reads it.
 //
 // behindSince (node code sync, piece 5a): the heartbeat time at which a node's codeSha first differed from the sha wok published for agent-manager
 // (latest.json in AGENT_MANAGER_CODE_PUBLISH_DIR, default <AGENT_MANAGER_PIPELINE_DIR>/code-publish). Set on the first mismatch, kept while it lasts,
@@ -93,6 +97,23 @@ function positiveNumber(value, name) {
   return n;
 }
 
+// Known capability keys and their allowed values. Anything else is dropped silently so a future field does not poison an old record.
+const CAPABILITY_KEYS = ['reviewCapable'];
+const CAPABILITY_BOOL_RE = /^(true|false)$/;
+
+// Normalizes a capabilities payload: keeps only known keys, coerces to boolean strings, falls back to previous for any missing key. Returns {} when nothing
+// usable is provided (never returns undefined or null).
+function normalizeCapabilities(next, previous) {
+  const merged = { ...(previous && typeof previous === 'object' ? previous : {}) };
+  if (!next || typeof next !== 'object' || Array.isArray(next)) return Object.keys(merged).length ? merged : {};
+  for (const key of CAPABILITY_KEYS) {
+    if (key in next) {
+      merged[key] = CAPABILITY_BOOL_RE.test(String(next[key])) ? String(next[key]) : merged[key];
+    }
+  }
+  return merged;
+}
+
 // Creates or updates a node and returns {record, token}. The token is returned only when a new one was made (a new node, or rotate true); updating an
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
@@ -101,6 +122,7 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   const tokens = loadTokens(env);
   const previous = nodes[spec.id] || {};
   const providers = Array.isArray(spec.allowedProviders) ? spec.allowedProviders.map(String) : [];
+  const capabilities = normalizeCapabilities(spec.capabilities, previous.capabilities);
   const record = {
     ...previous,
     id: spec.id,
@@ -115,6 +137,7 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
     lanes: Array.isArray(spec.lanes) ? spec.lanes : (previous.lanes || []),
     hourlyPrice: numberOrNull(spec.hourlyPrice),
     startTimeout: positiveNumber(spec.startTimeout, 'startTimeout'),
+    capabilities,
   };
   nodes[spec.id] = record;
   let token = null;
@@ -194,6 +217,8 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   const state = payload.state === undefined ? 'up' : payload.state;
   if (!HEARTBEAT_STATES.includes(state)) throw new Error(`state must be one of ${HEARTBEAT_STATES.join(', ')}`);
   if (payload.paused !== undefined && typeof payload.paused !== 'boolean') throw new Error('paused must be true or false');
+  // FF-5: capabilities can be self-reported on heartbeat so a node can flip its own review capability without a CLI re-register. Unknown keys are dropped.
+  const capabilities = normalizeCapabilities(payload.capabilities, record.capabilities);
   const updated = {
     ...record,
     lastSeen: new Date(now).toISOString(),
@@ -202,6 +227,7 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     load: numberOrNull(payload.load),
     freeRamGb: numberOrNull(payload.freeRamGb),
     paused: payload.paused === true,
+    capabilities,
     // pausedSince (rx580 FF-3): when this pause episode began, so a lane held by it can say since when (src/host-pause.js). Kept while paused, removed on resume.
     pausedSince: payload.paused === true ? (record.paused === true && record.pausedSince ? record.pausedSince : new Date(now).toISOString()) : undefined,
     codeSha: codeShaOrNull(payload.codeSha),
@@ -294,13 +320,30 @@ function flags(argv) {
   return out;
 }
 
+// Parses the --capabilities CLI flag: "reviewCapable:true,reviewCapable:false" or "reviewCapable:true". Unknown keys are dropped. Returns an object of
+// known keys or {} when the flag is missing / empty / unparseable.
+function parseCapabilitiesFlag(value) {
+  if (typeof value !== 'string' || !value.trim()) return {};
+  const out = {};
+  for (const pair of value.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0 || eq >= pair.length - 1) continue;
+    const key = pair.slice(0, eq).trim();
+    const val = pair.slice(eq + 1).trim();
+    if (!CAPABILITY_KEYS.includes(key)) continue;
+    if (CAPABILITY_BOOL_RE.test(val)) out[key] = val;
+  }
+  return out;
+}
+
 function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n`)) {
   const [cmd, id, ...rest] = argv;
   if (cmd === 'list') { log(JSON.stringify(listNodes(env))); return 0; }
   if (cmd === 'register') {
     const f = flags(rest);
     const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const { record, token } = registerNode({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap }, env, { rotate: f.rotate === true });
+    const capabilities = parseCapabilitiesFlag(f.capabilities);
+    const { record, token } = registerNode({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap, capabilities }, env, { rotate: f.rotate === true });
     log(JSON.stringify({ record, token }));
     return 0;
   }
@@ -322,4 +365,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
