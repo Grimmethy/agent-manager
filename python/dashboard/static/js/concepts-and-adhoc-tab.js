@@ -25,7 +25,7 @@ function renderAdhocTasksTable(main, tasks, deps) {
       ? `<div class="meta" style="color:var(--warn)">⏳ depends on: ${t.dependsOn.map((d) => `${deps.escapeHtml(d.id)}${d.satisfied ? ' (merged)' : ' (not yet merged)'}`).join(', ')}</div>`
       : '';
     return `<tr class="${rowClass}" data-id="${deps.escapeAttr(t.id)}">
-      <td>${deps.escapeHtmlBright(t.title)}${excerptHtml}${dependsHtml}</td>
+      <td>${deps.escapeHtmlBright(t.title)}${excerptHtml}${dependsHtml}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}</td>
       <td><span class="badge ${badgeClass}">${deps.escapeHtml(deps.adhocStateLabel(t.state))}</span>${isAwaitingConfirm ? ' <strong>-- needs your review</strong>' : ''}</td>
       <td>${deps.escapeHtml(when)}</td>
     </tr>`;

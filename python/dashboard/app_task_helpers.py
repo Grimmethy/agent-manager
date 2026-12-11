@@ -23,6 +23,8 @@ def task_summary(data: dict, filename: str) -> dict:
         "status": data.get("status"),
         "blockedReason": data.get("blockedReason"),
         "blockedStage": data.get("blockedStage"),
+        # {principles: [{id, answer}]} from the plan pass (src/plan-principles.js); the row shows the ids.
+        "plan": data.get("plan"),
         "branch": data.get("branch"),
         "compareUrl": data.get("compareUrl"),
         "doneMarker": data.get("doneMarker"),

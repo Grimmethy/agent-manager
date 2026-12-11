@@ -351,7 +351,7 @@ async function renderQueueTab(state) {
     return `${familyHeaderRow}
     <tr class="${rowClass}" data-id="${t.id}" data-state="${state}">
       ${hubIdCell}
-      <td>${escapeHtmlBright(t.title || '')}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
+      <td>${escapeHtmlBright(t.title || '')}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
       <td>${t.domain || ''}/${t.source || ''}</td>
       <td>${staleChip}${trimChip}${detailCell}</td>
       ${showArchiveRequeue ? `<td>
