@@ -11,6 +11,7 @@
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
 const test = require('node:test');
+process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');

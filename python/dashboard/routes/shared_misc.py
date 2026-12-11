@@ -529,6 +529,7 @@ def _compute_adhoc_tasks(qdir, include_done):
             "state": state,
             "createdAt": data.get("createdAt"),
             "excerpt": _adhoc_task_excerpt(data),
+            "plan": data.get("plan"),
             "dependsOn": dependency_status(data.get("dependsOn")),
         }
 
