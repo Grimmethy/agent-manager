@@ -376,6 +376,22 @@ const CLASSIFIERS = [
     },
   },
   {
+    // 2026-12-09 (this task): the plan pass output was truncated by the model's context
+    // ceiling (doneReason 'length') before completing. This is a recoverable failure --
+    // a blind retry may succeed because the model's next roll can allocate context
+    // differently, or the task can be re-queued with a reduced evidence bundle. Distinct
+    // from plan-quality (a complete but inadequate plan) which genuinely cannot be fixed
+    // by retry. Classified as faultSide:'model', retryable:true: a retry is the right
+    // recovery, not a human decision.
+    name: 'plan-pass-degenerate-truncated',
+    classify(task) {
+      if (/plan pass degenerate: truncated/i.test(String(task.blockedReason || ''))) {
+        return { category: 'plan-truncated', faultSide: 'model', retryable: true };
+      }
+      return null;
+    },
+  },
+  {
     // 2026-11-22 (HUB0822 · 2/3): the plan pass produced a degenerate/empty/non-actionable
     // output (no actionable steps, empty plan, etc.). This is a plan-quality issue, not an
     // infra-error -- the model failed to produce a useful plan, not a harness/environment

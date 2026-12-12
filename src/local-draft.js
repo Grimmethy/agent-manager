@@ -869,8 +869,43 @@ async function executePlanRolls(callPlan, planLen, { substanceGated, recordModel
 // locals. Call order, arguments, and side effects are exactly what the inline code did;
 // returns { blocked: true, blockedReason, blockedStage: 'plan' } on a degenerate roll,
 // else undefined after handing the (possibly re-rolled) plan to attemptSeedReroll.
+//
+// 2026-12-09 (this task): when the degenerate reason is 'truncated', the model hit its
+// context ceiling (doneReason 'length') before completing the plan. This is recoverable:
+// a blind retry may succeed because the model's next roll can allocate context
+// differently. If the task has not yet exceeded MAX_PLAN_TRUNCATION_RETRIES (default 2),
+// increment the truncation attempt counter and return { retry: true } so the caller
+// re-invokes the plan pass. Once the limit is reached, fall through to the existing
+// degenerate-block path with a message noting the truncation history.
+const MAX_PLAN_TRUNCATION_RETRIES = 2;
 async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRolled, seedPlan, substanceGated, callPlan, recordModelCall, grounding, ruleId, expectedDisposition }) {
   if (planResult.degenerate) {
+    // 2026-12-09 (this task): truncation recovery. Check before the generic degenerate
+    // path so truncated plans get the retry treatment, not the plan-quality block.
+    if (planResult.degenerate === 'truncated') {
+      const truncationAttempts = task.planTruncationAttempts || 0;
+      if (truncationAttempts < MAX_PLAN_TRUNCATION_RETRIES) {
+        task.planTruncationAttempts = truncationAttempts + 1;
+        recordPlan(attempt, { degenerate: planResult.degenerate, attempts: planResult.attempts || 1, truncationAttempt: task.planTruncationAttempts });
+        appendHistoryEvent(task, 'advisory', `Plan pass truncated (attempt ${task.planTruncationAttempts}/${MAX_PLAN_TRUNCATION_RETRIES}), retrying`);
+        return { retry: true, truncationAttempt: task.planTruncationAttempts };
+      }
+      // Limit reached: block with truncation history
+      const blockedReason = `Plan pass degenerate: truncated after ${MAX_PLAN_TRUNCATION_RETRIES} retry attempts -- requires human decision`;
+      recordPlan(attempt, { degenerate: planResult.degenerate, attempts: planResult.attempts || 1, truncationAttemptsExhausted: true });
+      appendHistoryEvent(task, 'blocked', blockedReason);
+      task.blockedStage = 'plan';
+      if (typeof task.blockedReason === 'string') {
+        const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+        task.blockedReason = task.blockedReason
+          .split('\n')
+          .filter(line => !BLOCKER_TYPE_RE.test(line))
+          .join('\n')
+          .replace(/\n+$/, '');
+      }
+      return { blocked: true, blockedReason, blockedStage: 'plan' };
+    }
+
     const blockedReason = `Plan pass degenerate: ${planResult.degenerate}`;
     recordPlan(attempt, { degenerate: planResult.degenerate, attempts: planResult.attempts || 1 });
     appendHistoryEvent(task, 'blocked', blockedReason);
@@ -1166,18 +1201,30 @@ async function runPlanPass(task, {
 
   // Initial roll + recordModelCall bookkeeping (HUB0094 · 2/2): extracted into
   // executePlanRolls above -- same behavior, now a single named unit.
-  const rolls = await executePlanRolls(callPlan, planLen, { substanceGated, recordModelCall, task });
-  let planResult = rolls.planResult;
-  const totalAttempts = rolls.totalAttempts;
-  const reRolled = rolls.reRolled;
+  //
+  // 2026-12-09 (this task): wrap the plan pass in a truncation-retry loop. When
+  // handlePlanResult returns { retry: true }, re-execute the plan pass (fresh roll,
+  // fresh grounding) up to MAX_PLAN_TRUNCATION_RETRIES times. The degenerate guard
+  // inside handlePlanResult tracks the counter and returns { blocked: ... } once the
+  // limit is reached, so this loop has a guaranteed exit.
+  let handled = null;
+  let planResult;
+  let totalAttempts;
+  let reRolled;
+  for (let truncationRound = 0; truncationRound <= MAX_PLAN_TRUNCATION_RETRIES; truncationRound++) {
+    const rolls = await executePlanRolls(callPlan, planLen, { substanceGated, recordModelCall, task });
+    planResult = rolls.planResult;
+    totalAttempts = rolls.totalAttempts;
+    reRolled = rolls.reRolled;
 
-  // Degenerate guard + thin re-roll/seed-fallback dispatch (HUB0094 · 2/2): extracted
-  // into handlePlanResult above -- same behavior, same recordPlan/appendHistoryEvent
-  // order, now a single named unit. Returns { blocked: ... } on a degenerate roll.
-  const handled = await handlePlanResult(task, attempt, {
-    planResult, totalAttempts, reRolled, seedPlan, substanceGated, callPlan, recordModelCall, grounding, ruleId, expectedDisposition,
-  });
-  if (handled && handled.blocked) return handled;
+    handled = await handlePlanResult(task, attempt, {
+      planResult, totalAttempts, reRolled, seedPlan, substanceGated, callPlan, recordModelCall, grounding, ruleId, expectedDisposition,
+    });
+    if (handled && handled.blocked) return handled;
+    if (!(handled && handled.retry)) break; // non-truncation degenerate or success: exit loop
+    // truncation retry: loop back for another roll (grounding is rebuilt fresh each
+    // iteration by executePlanRolls' caller context, which is the same callPlan closure)
+  }
   planResult = handled.planResult;
   const stillThin = handled.stillThin;
   const seededFromPrior = handled.seededFromPrior;
