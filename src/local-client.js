@@ -19,6 +19,7 @@ const gpuCapacity = require('./gpu-capacity.js');
 const gpuGuard = require('./gpu-guard.js');
 const { isSlowEndpoint, isCloudEndpoint } = require('./lanes.js');
 const localThroughput = require('./local-throughput.js');
+const draftQuota = require('./draft-quota.js');
 const { currentDateLine } = require('./current-date-line.js');
 const { injectSideFindingInstruction, extractSideFindings, writeSideFindingInbox } = require('./side-finding.js');
 const { isDraftTruncated } = require('./draft-truncation-guard.js');
@@ -627,6 +628,26 @@ async function callUnrecorded(opts, maxRetries = 2) {
       result = await callOnce(callOpts);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // not a failure: no retry, no hard-failure audit (the lease is still held on every attempt)
+      // 2026-12-12 (draft-grounding-429): HTTP 429 is a TEMPORARY quota condition, not a draft failure.
+      // Classify via draft-quota.js; if classified as 'quota', record the deferral and throw a
+      // distinguishable error so callers can treat it as non-failure. The retry loop below does NOT
+      // increment hardFailures for 429s, so a burst of plan-limit responses cannot burn the failure
+      // budget that sends a task to needs-clarification.
+      if (e.statusCode === 429) {
+        const classification = draftQuota.classify(e.message || String(e), Date.now());
+        if (classification.kind === 'quota') {
+          // Record the deferral on the task (if we have a task path). The worker's existing
+          // deferredCheck() path in scripts/local-worker.sh will skip this task until deferUntil passes.
+          if (opts.taskId && opts.pipelineDir) {
+            const taskPath = require('./task-path.js').resolve(opts.pipelineDir, opts.taskId);
+            draftQuota.recordDeferral(taskPath, classification, Date.now(), e.message);
+          }
+          const quotaError = new Error(`quota-deferred: rate limit (HTTP 429) until ${new Date(classification.resumeAt).toISOString()}`);
+          quotaError.isQuotaDeferred = true;
+          quotaError.resumeAt = classification.resumeAt;
+          throw quotaError;
+        }
+      }
       lastError = e;
       hardFailures += 1;
       priorHardFailures.push({

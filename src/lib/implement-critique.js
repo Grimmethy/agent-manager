@@ -174,7 +174,13 @@ async function runCritiqueAndRevision(task, {
         task.groundingWarnings = [...(Array.isArray(task.groundingWarnings) ? task.groundingWarnings : []), warning].slice(0, 10);
         appendHistoryEvent(task, 'grounding-warning', warning.slice(0, 300));
       } else if (groundingVerdict && groundingVerdict.verdict === 'ungrounded') {
-        const blockedReason = `Ungrounded draft: ${String(groundingVerdict.reason || '(no detail)')}`.slice(0, 500);
+        // 2026-12-12 (draft-grounding-429): include the actual fetched file paths in the blocked
+        // reason so humans can see exactly what the draft was checked against, without guesswork.
+        const fetchedPaths = (task.promptContext && Array.isArray(task.promptContext.files))
+          ? [...new Set(task.promptContext.files.map((f) => f && f.path).filter(Boolean))].sort()
+          : [];
+        const pathsStr = fetchedPaths.length ? `groundingFetchedPaths: [${fetchedPaths.join(', ')}]` : '';
+        const blockedReason = `Ungrounded draft: ${String(groundingVerdict.reason || '(no detail)')}${pathsStr ? `\n${pathsStr}` : ''}`.slice(0, 800);
         task.critiqueOutcome = 'grounding-failed';
         task.blockedStage = 'review';
         task.blockedReason = blockedReason;
