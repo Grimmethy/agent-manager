@@ -39,6 +39,7 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection } = require('./plan-principles.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
@@ -589,6 +590,7 @@ const MIN_PLAN_CHARS = 200;
 
 function planIsThin(text) {
   if (typeof text !== 'string') return true;
+  text = stripPrinciplesSection(text); // principle answers are not plan substance
   if (text.trim().length < MIN_PLAN_CHARS) return true;
   // Count numbered steps whether the model wrote a bare list ("1.", "2)") or hung the
   // number off a markdown heading ("## 1.", "### 2)") -- the latter is a real, structured
@@ -1144,12 +1146,20 @@ async function runPlanPass(task, {
   try { task._hubStatusGrounding = buildHubStatusGrounding(task); } catch { task._hubStatusGrounding = null; }
 
   if (seedPlan) task._seedPlan = seedPlan;
-  const planPrompt = buildPlanPrompt(task);
+  const basePlanPrompt = buildPlanPrompt(task);
   delete task._seedPlan; // transient -- the seed is baked into planPrompt now; never persist it
   delete task._planGrounding; // transient -- baked into planPrompt; planWasGrounded persists
   delete task._hubStatusGrounding; // transient -- baked into planPrompt
 
-  const planNumPredict = computePlanNumPredict(task);
+  // FF-2: code-change plans (adhoc, candidate fixes) get the owner's principles; scanner and verdict "plans" do not.
+  const { loaded: principles, prompt: planPrompt } = preparePlanPrompt(task, basePlanPrompt, {
+    applies: (substanceGated || isCandidateFulfillmentSource(task.source)) && task.domain !== 'research',
+    repoRoot: getConfig().repoRoot, appendHistoryEvent,
+  });
+  delete task.plan; // a fresh plan never keeps an earlier plan's answers
+
+  // Extra output room for the section's lines.
+  const planNumPredict = computePlanNumPredict(task) + (principles ? 60 * principles.principles.length : 0);
   // callPlan closure + planLen (HUB0094 · 2/2): extracted from this function into
   // buildCallPlan above -- same behavior, now a single named unit.
   const { callPlan, planLen } = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan });
@@ -1171,6 +1181,8 @@ async function runPlanPass(task, {
   planResult = handled.planResult;
   const stillThin = handled.stillThin;
   const seededFromPrior = handled.seededFromPrior;
+  // The uncapped text of the accepted roll: the plan cap may cut the Principles section.
+  let acceptedPlanText = seededFromPrior ? seedPlan : planResult.response;
 
   // Import-binding cap (HUB0159 · 2/3): a plan whose wiring step shows no verbatim
   // require/import line -- or that spreads bindings across multiple steps -- is a
@@ -1193,12 +1205,33 @@ async function runPlanPass(task, {
     }
     // A degenerate re-roll carries no usable plan -- keep the previous one.
     if (!reRoll.degenerate) {
+      acceptedPlanText = reRoll.response;
       task.planResponse = capPlanForTask(task, reRoll.response, appendHistoryEvent, ruleId, expectedDisposition);
       // Keep the seed source (lastGoodPlan) consistent with the plan we now accept.
       if (!planIsThin(reRoll.response)) task.lastGoodPlan = reRoll.response;
     }
     if (planImportBindingProblem(task)) {
       appendHistoryEvent(task, 'plan-accepted-after-rejection', `import-binding cap: ${bindingProblem.code}`);
+    }
+  }
+
+  // FF-2: no Principles section -> one send-back, then needs-clarification.
+  if (principles) {
+    const gate = await enforcePrinciples(task, {
+      loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
+      replan: async () => {
+        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt), planNumPredict, researchPlanTools, allowEmptyPlan });
+        const startedAt = new Date().toISOString();
+        const startMs = Date.now();
+        const second = await again.callPlan(RETRY_TEMPERATURE);
+        if (recordModelCall) recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: second, source: task.source, stage: 'plan' });
+        return second;
+      },
+    });
+    if (gate.needsClarification) return { blocked: false, needsClarification: true };
+    if (gate.replacement) {
+      task.planResponse = capPlanForTask(task, gate.replacement, appendHistoryEvent, ruleId, expectedDisposition);
+      if (!planIsThin(gate.replacement)) task.lastGoodPlan = gate.replacement;
     }
   }
 
@@ -2121,6 +2154,7 @@ async function runDraftPasses(task, attempt, {
       const planOutcome = await runPlanPass(task, {
         maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
       });
+      if (planOutcome.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
       if (planOutcome.blocked) {
         // blockedStage must propagate here -- dropping it (the previous behavior) is
         // exactly what made a plan-pass-degenerate block invisible to reject-retry-
@@ -2146,7 +2180,7 @@ async function runDraftPasses(task, attempt, {
         const guardRef = resolveGroundingRef(task, repoRoot);
         const existsAtRef = guardRef ? (p) => !!resolveAtRef(repoRoot, guardRef, p, grepAllowedDirs) : null;
         const revisionCount = typeof task.revisionCount === 'number' ? task.revisionCount : 0;
-        let preImplementGuard = planTargetGuard({ ...task, revisionCount }, task.planResponse, repoRoot, grepAllowedDirs, existsAtRef);
+        let preImplementGuard = planTargetGuard({ ...task, revisionCount }, stripPrinciplesSection(task.planResponse), repoRoot, grepAllowedDirs, existsAtRef);
         if (preImplementGuard.revise) {
           // A revise is NOT a finished draft (it used to return succeeded:true with no implementResponse, which reached review empty).
           // Re-plan in the same attempt with the guard's feedback, then re-check the new plan before implement runs.
@@ -2157,9 +2191,10 @@ async function runDraftPasses(task, attempt, {
             maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn, recordModelCall,
           });
           delete task._planCritiqueFeedback;
+          if (rePlan.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
           if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
           // revisionCount is now 1, so the guard blocks on a still-missing target instead of revising again.
-          preImplementGuard = planTargetGuard({ ...task, revisionCount: task.revisionCount }, task.planResponse, repoRoot, grepAllowedDirs, existsAtRef);
+          preImplementGuard = planTargetGuard({ ...task, revisionCount: task.revisionCount }, stripPrinciplesSection(task.planResponse), repoRoot, grepAllowedDirs, existsAtRef);
           if (preImplementGuard.revise) preImplementGuard = { blocked: true, reason: preImplementGuard.revise.feedback };
         }
         if (preImplementGuard.blocked) {
@@ -2197,7 +2232,8 @@ async function runDraftPasses(task, attempt, {
               maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, orientReuseFn,
             });
             delete task._planCritiqueFeedback;
-            if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
+            if (rePlan.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
+          if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
           }
         } catch (e) {
           if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (it resumes later) -- never degrade to 'skipped'

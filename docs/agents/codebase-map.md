@@ -90,6 +90,7 @@ Registry shape: `{tabs:[{id,name,open,width,lastActivatedAt}], order:[id]}`. Use
 | Needs-clarification flow | `/api/task/needs-clarification/<id>/resolve`, `/answer`, `/done`, `/discuss/*`, `/api/discuss/<session_id>*` | `app.py:3168-3292, 4421-4672` | Human-in-the-loop Q&A thread attached to a blocked task; opened from the Job List task-detail modal, not its own tab. |
 | Model benchmark panel | `/api/benchmark/*` | `app.py:2190-2373` | Launches/polls background model benchmark runs. |
 | Pipeline status/control | `/api/pipeline/status`, `/start`, `/stop` | `app.py:6680-7082, 8097-8148` | Overall daemon status and start/stop controls, surfaced inline on the Project tab rather than as a separate route-driven tab. |
+| Task atomizer attempts page (every attempt per stage: rung, result, reasoning) | `/atomizer`, `/api/atomizer/attempts[?stage=]` | `src/atomizer-attempts.js` (fold), `python/dashboard/routes/capability.py`, `python/dashboard/static/atomizer.html` | Reads the atomizer's ledger and case store (`~/.local/state/pipeline-ops`, formats owned by `agent-manager-pipeline-ops`); read-only, linked from the atomizer card. A CLI failure answers 502; unreadable input is counted in `skipped`. A smaller rung's own replay answers are not stored by the atomizer, so the page cannot show them. |
 | Pipeline-ops workers panel (featuremanager card) | `/api/pipeline-ops-workers`, `/api/pipeline-ops-workers/<name>/enabled` | `python/dashboard/routes/pipeline_ops_workers.py` (`WORKERS` tuple) | Per-worker cards drawn by `pipeline-ops-workers-panel.js` (`poWorkerOrder`); `featuremanager` is the Feature Forge manager worker and its card follows the task atomizer's. A card shows only when the worker is configured; adding a worker means adding its name to `WORKERS` and `poWorkerOrder`. |
 
 ## Section 4 — Core pipeline mechanisms (seed section)
@@ -97,6 +98,9 @@ Registry shape: `{tabs:[{id,name,open,width,lastActivatedAt}], order:[id]}`. Use
 Grouped to match the categories AGENTS.md's own principles already describe — this
 section is meant to answer "where is the code for the thing that principle is talking
 about," verified to still exist as of this writing.
+
+**Plan principles (FF-2)**
+- `src/plan-principles.js` — adhoc and candidate-fix plan prompts get the principles skill's id, title and plan question; a plan with no `## Principles` section is sent back once, then goes to needs-clarification (`missing Principles section`). Answers are stored in `task.plan.principles`, shown by `python/dashboard/static/js/plan-principles.js`. The skill file is `AGENT_MANAGER_PRINCIPLES_PATH`, else `skills/principles/SKILL.md` under `.claude/` or `docs/agents/` (target repo, then agent-manager), else `~/.claude/`. `AGENT_MANAGER_PRINCIPLES=false` turns it off.
 
 **Lanes (one worker per GPU endpoint)**
 - `src/lanes.js` — the single definition of every worker lane: host GPU lane + legacy `worker-p40` + the lanes registry file (lanes.json at the repo root, untracked/gitignored; `AGENT_MANAGER_LANES_PATH` overrides; example `lanes.example.json`). Adding a GPU is one registry entry, no code (`docs/agents/lanes.md`). Per-lane `taskClasses` allowlist enforced in `src/next-claimable-task.js` (`pickClaimableTasks`), `preempt` read by `python/dashboard/chat_preempt.py` via `app.worker_lane_defs()`, `slow` read by `src/local-client.js` / `src/local-tool-client.js` (per-call ceiling) and `src/dead-process-check.js` (zombie threshold), remote lane endpoints guarded from the chat takeover by `remoteLaneLockKeys()` in `src/lib/ollama-lock-key.js`.

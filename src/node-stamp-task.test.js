@@ -137,3 +137,38 @@ test('the source moves nothing and has no timer, no network and no git', () => {
   const src = fs.readFileSync(path.join(__dirname, 'node-stamp-task.js'), 'utf8');
   assert.doesNotMatch(src, /setInterval|setTimeout\(|child_process|require\('http|unlinkSync/);
 });
+
+// Escalation lanes (owner 2026-12-09): a carry sent to a node carries its model in the same write as the stamp, and the claim hands it over.
+test('a stamp with a carryModel writes both in one record, the claim hands the model to the node, and unstamp takes both back', () => {
+  const w = setup();
+  const f = w.write('pending', 't-carry');
+  assert.deepEqual(stampTaskForNode(w.args('t-carry', 'grimm', { carryModel: 'claude-sonnet-5-5' })), { taskId: 't-carry', nodeId: 'grimm', folder: 'pending', stampedAt: '2026-12-03T10:00:00.000Z', carryModel: 'claude-sonnet-5-5' });
+  assert.equal(w.read(f).pinnedWorker, 'grimm');
+  assert.equal(w.read(f).carryModel, 'claude-sonnet-5-5');
+  assert.match(w.read(f).history.at(-1).detail, /a carry on claude-sonnet-5-5/);
+  const claimed = claimNext({ claimant: 'grimm', pipelineDirs: [w.pipe], env: w.env, readRemote: () => '' });
+  assert.equal(claimed.task.carryModel, 'claude-sonnet-5-5');
+  const g = w.write('pending', 't-back');
+  stampTaskForNode(w.args('t-back', 'grimm', { carryModel: 'claude-opus-5-5' }));
+  unstampTask(w.args('t-back'));
+  assert.equal(w.read(g).pinnedWorker, undefined);
+  assert.equal('carryModel' in w.read(g), false);
+  assert.match(w.read(g).history.at(-1).detail, /carry on claude-opus-5-5 taken back/);
+  w.cleanup();
+});
+
+test('a bad carryModel is refused and nothing is written; a plain stamp writes no carryModel; the CLI takes --carry-model', () => {
+  const w = setup();
+  const f = w.write('pending', 't-x');
+  const before = fs.readFileSync(f, 'utf8');
+  for (const bad of ['x; rm -rf /', '', 42, 'a b']) assert.throws(() => stampTaskForNode(w.args('t-x', 'grimm', { carryModel: bad })), /is not a model name/);
+  assert.equal(fs.readFileSync(f, 'utf8'), before);
+  stampTaskForNode(w.args('t-x'));
+  assert.equal('carryModel' in w.read(f), false);
+  w.write('pending', 't-cli2');
+  const r = spawnSync(process.execPath, [path.join(__dirname, 'node-stamp-task.js'), 't-cli2', 'grimm', '--pipeline-dir', w.pipe, '--carry-model', 'claude-sonnet-5-5'], { encoding: 'utf8', env: { ...process.env, ...w.env } });
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(JSON.parse(r.stdout).carryModel, 'claude-sonnet-5-5');
+  assert.equal(w.read(path.join(w.pipe, 'queue', 'pending', 't-cli2.json')).carryModel, 'claude-sonnet-5-5');
+  w.cleanup();
+});

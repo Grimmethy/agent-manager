@@ -1697,3 +1697,151 @@ test('NO_TOOLS_CLAIM_RE matches the three phrasings seen live on 2026-12-03 and 
     assert.doesNotMatch(s, NO_TOOLS_CLAIM_RE, s);
   }
 });
+
+test('infra-error with tool call: captures infraErrorDetail with trimmed fields and appends to blocked history', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-capture-1' };
+    const longArgs = 'x'.repeat(500);
+    const longError = 'y'.repeat(800);
+    const longFinalText = 'z'.repeat(800);
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nTool failed: ' + longError,
+        toolCallLog: [
+          { tool: 'read_file', args: { path: 'small.js' }, result: 'ok' },
+          { tool: 'edit_file', args: longArgs, result: { error: longError } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.ok(task.infraErrorDetail, 'infraErrorDetail must be set');
+    const detail = task.infraErrorDetail;
+    assert.equal(detail.tool, 'edit_file', 'must take the LAST tool call');
+    assert.equal(detail.args.length, 300, 'args must be trimmed to 300 chars');
+    assert.equal(detail.error.length, 600, 'error must be trimmed to 600 chars');
+    assert.equal(detail.finalText.length, 600, 'finalText must be trimmed to 600 chars');
+    // Check that the history event contains the detail
+    const blockedEvents = (task.history || []).filter(e => e.stage === 'blocked');
+    assert.ok(blockedEvents.length > 0, 'must have a blocked history event');
+    const lastBlocked = blockedEvents[blockedEvents.length - 1];
+    assert.ok(lastBlocked.detail.includes('infraErrorDetail:'), 'blocked detail must include infraErrorDetail');
+    assert.ok(lastBlocked.detail.length <= 2000, 'blocked detail must be trimmed to 2000 chars');
+  });
+});
+
+test('infra-error with no tool call: records null tool and note', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-capture-no-tool-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nNo tools available',
+        toolCallLog: [],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.ok(task.infraErrorDetail, 'infraErrorDetail must be set');
+    assert.equal(task.infraErrorDetail.tool, null);
+    assert.equal(task.infraErrorDetail.note, 'no tool call in transcript');
+  });
+});
+
+test('design-question pass does NOT get infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'design-no-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nNeed clarification on the API shape',
+        toolCallLog: [{ tool: 'read_file', args: {}, result: '' }],
+      },
+      worktreeDir: wt,
+    });
+    // design-question goes to needs-clarification, not blocked
+    assert.equal(task.infraErrorDetail, undefined, 'design-question must NOT set infraErrorDetail');
+  });
+});
+
+test('budget-exhausted pass does NOT get infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'budget-no-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nRan out of turns',
+        toolCallLog: [{ tool: 'read_file', args: {}, result: '' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.infraErrorDetail, undefined, 'budget-exhausted must NOT set infraErrorDetail');
+  });
+});
+
+test('infra-error missing target does NOT get infraErrorDetail (reclassified)', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-misdirected-no-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe requested branch "feature-x" does not exist in this repository',
+        toolCallLog: [{ tool: 'read_file', args: {}, result: '' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true, 'must be reclassified to needs-clarification');
+    assert.equal(task.infraErrorDetail, undefined, 'misdirected must NOT set infraErrorDetail');
+  });
+});
+
+test('infraErrorDetail trimming boundaries: exact 300/600 chars not trimmed, over-limit trimmed', () => {
+  withRealRepo((wt) => {
+    const exact300 = 'a'.repeat(300);
+    const exact600 = 'b'.repeat(600);
+    const over300 = 'c'.repeat(301);
+    const over600 = 'd'.repeat(601);
+    const task = { id: 'infra-trim-boundary-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\n' + over600,
+        toolCallLog: [
+          { tool: 'test_tool', args: over300, result: { error: over600 } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    const detail = task.infraErrorDetail;
+    // over300 (301 chars) gets trimmed to 300
+    assert.equal(detail.args.length, 300, 'over 300 must be trimmed to 300');
+    assert.equal(detail.args, 'c'.repeat(300), 'trimmed args must be 300 c\'s');
+    // over600 (601 chars) gets trimmed to 600 (error comes from result.error)
+    assert.equal(detail.error.length, 600, 'over 600 must be trimmed to 600');
+    assert.equal(detail.error, 'd'.repeat(600), 'trimmed error must be 600 d\'s');
+    // finalText (over 600) gets trimmed to 600
+    assert.equal(detail.finalText.length, 600, 'over 600 must be trimmed to 600');
+  });
+});
+
+test('infra-error continuation (partial work) also captures infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    // Create a file to generate a diff
+    fs.writeFileSync(path.join(wt, 'existing.js'), 'const x = 1;\n');
+    const task = { id: 'infra-continuation-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nGot partial work done then failed',
+        toolCallLog: [
+          { tool: 'write_file', args: { path: 'existing.js' }, result: 'ok' },
+          { tool: 'run_bash', args: { cmd: 'ls' }, result: { error: 'command not found' } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.ok(task.infraErrorDetail, 'continuation must also capture infraErrorDetail');
+    assert.equal(task.infraErrorDetail.tool, 'run_bash', 'must take the LAST tool call');
+    assert.equal(task.isAgenticContinuation, true, 'must be treated as continuation');
+    assert.ok(task.priorPartialDiff, 'must have priorPartialDiff');
+  });
+});
+

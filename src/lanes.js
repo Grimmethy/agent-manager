@@ -230,6 +230,14 @@ function laneFromEntry(raw, index) {
   }
   if (raw.reviews !== undefined && typeof raw.reviews !== 'boolean') { warnOnce(`${where} (${id}) reviews must be true or false; skipped`); return null; }
   const reviews = cloud ? (raw.reviews === undefined ? true : raw.reviews) : undefined;
+  // node (rx580 FF-3): the registered node (src/node-registry.js) whose machine serves this lane's model. While that node reports its pause the lane claims
+  // nothing and stops a call in flight (src/host-pause.js). Optional; must be a valid node id.
+  let node = null;
+  if (raw.node !== undefined && raw.node !== null) {
+    if (typeof raw.node !== 'string' || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(raw.node.trim())) { warnOnce(`${where} (${id}) node must be a node id (lowercase letters, digits, dashes); skipped`); return null; }
+    if (bounded) { warnOnce(`${where} (${id}) a ${provider} lane has no model host, so it cannot name a node; skipped`); return null; }
+    node = raw.node.trim();
+  }
   return {
     id,
     gpu,
@@ -239,6 +247,7 @@ function laneFromEntry(raw, index) {
       ...(numCtx ? { AGENT_MANAGER_LANE_NUM_CTX: String(numCtx) } : {}),
       ...(contextTokens ? { AGENT_MANAGER_LANE_NUM_CTX: String(contextTokens) } : {}),
       ...(numBatch ? { AGENT_MANAGER_LANE_NUM_BATCH: String(numBatch) } : {}),
+      ...(node ? { AGENT_MANAGER_LANE_NODE: node } : {}),
     },
     local: false,
     slow: raw.slow === true,
@@ -253,6 +262,7 @@ function laneFromEntry(raw, index) {
     model,
     tier,
     reserve,
+    ...(node ? { node } : {}),
     ...(cloud ? { provider: 'cloud', cloud: true, reviews, contextTokens } : {}),
     ...(script ? { provider: 'script', script: true } : {}),
   };

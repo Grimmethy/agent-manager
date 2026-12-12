@@ -148,7 +148,9 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
-    + head + meta + holds + toggle + detail + '</div>';
+    + head + meta + holds + toggle + detail
+    // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
+    + (name === 'atomizer' ? '<div class="meta"><a href="/atomizer" onclick="event.stopPropagation()">All attempts per stage →</a></div>' : '') + '</div>';
 }
 
 // What renderWorkers() appends: one card per configured worker, in poWorkerOrder; nothing at all unless a worker has left a trace (ledger, trigger state or a switched-off marker).

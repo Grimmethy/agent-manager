@@ -60,6 +60,44 @@ const BROAD_CREATE_DIRECT_RE = /\b(?:make|makes|making|generate|generates|genera
 const NEW_FILE_NOUN_PHRASE_RE = /\b(?:the|a|an|this|that|our|my|its)\s+new\s+file[\s,:;(`'\"*_-]*$/i;
 const isCreateVerbBefore = (before) => CREATE_FILE_VERBS_RE.test(before) || WRITE_FILE_PHRASE_RE.test(before) || BROAD_CREATE_DIRECT_RE.test(before) || NEW_FILE_NOUN_PHRASE_RE.test(before);
 
+// Explicit create marking: a plan can say "create <path>" or "mark <path> as create" to
+// declare that a non-existent target is intended to be created, not edited. This is the
+// structured form of the same signal that isCreateVerbBefore / isExistenceAck provide as
+// heuristics: the author is telling the guard directly. Recognized at every mention so a
+// plan like "create src/a.js, create src/b.js" exempts both, and a plan like "mark
+// src/x.md as create" exempts just x.md. The path is extracted by stripping surrounding
+// punctuation/backticks/quotes and normalizing whitespace -- same shape as extractDeclaredTargets'
+// path extraction, not a new convention.
+//
+// 2026-12-09 (this task: prior-art-writer.js blocked as missing-file despite plan saying
+// "create prior-art-writer.js"): the guard must consult this set before the existence
+// check so a legitimately new file is not rejected as a missing-file error.
+const EXPLICIT_CREATE_RE = /\b(?:create|mark)\s+[`'"\*_-]*([a-zA-Z0-9_./][a-zA-Z0-9_./\-]*)[`'"\*_-]*\s*(?:as\s+create)?/gi;
+const EXPLICIT_CREATE_AS_CREATE_RE = /\bmark\s+[`'"\*_-]*([a-zA-Z0-9_./][a-zA-Z0-9_./\-]*)[`'"\*_-]*\s+as\s+create/i;
+
+function extractExplicitCreates(planText) {
+  const creates = new Set();
+  if (!planText) return creates;
+  // First pass: "mark <path> as create" -- full phrase match
+  let m;
+  const asCreateRe = new RegExp(EXPLICIT_CREATE_AS_CREATE_RE.source, 'gi');
+  while ((m = asCreateRe.exec(planText)) !== null) {
+    creates.add(m[1]);
+  }
+  // Second pass: "create <path>" -- broader, catches "create src/x.js", "create `src/x.js`",
+  // "create src/x.js as create" (idempotent with the first pass). We exclude matches that
+  // already landed via the "mark ... as create" pass to avoid double-counting, but since
+  // this is a Set that is harmless either way.
+  const createRe = new RegExp(EXPLICIT_CREATE_RE.source, 'gi');
+  while ((m = createRe.exec(planText)) !== null) {
+    // Skip if this match is part of a "mark X as create" phrase (the "mark" word precedes)
+    const before = planText.slice(Math.max(0, m.index - 10), m.index);
+    if (/\bmark\b/.test(before)) continue;
+    creates.add(m[1]);
+  }
+  return creates;
+}
+
 // every occurrence of needle in text, as start indexes (the guard used to look at the first only: 2026-10-15, a plan that quoted the task's "write ONE file" first and said
 // "one file to create" later was blocked because only the first mention was examined)
 function mentionIndexes(text, needle) {
@@ -296,11 +334,18 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   }
   
   // 2026-11-08: filter out create targets from missing check; they don't need to exist
+  // 2026-12-09 (this task): also exempt targets the plan explicitly declared as creates
+  // via "create <path>" or "mark <path> as create" syntax -- the structured form of the
+  // same signal. These are parsed once and consulted for every target, so the check is O(1)
+  // per target and does not repeat regex work.
+  const explicitCreates = extractExplicitCreates(planText);
   const missing = checked.filter((entry) => {
     if (entry.exists !== false) return false;
     if (existsOnBranch(existsAtRef, entry.claimedPath)) return false;
     // Explicit type 'create' exempts the target
     if (explicitTypes.get(entry.claimedPath) === 'create') return false;
+    // Explicit "create / mark-as-create" syntax exempts the target
+    if (explicitCreates.has(entry.claimedPath)) return false;
     // Heuristic fallback: isDeclaredCreateTarget for backward compatibility
     if (isCreateIntent(planText, entry.claimedPath, taskTextOf(task))) return false;
     return true;

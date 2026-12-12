@@ -622,6 +622,9 @@ function archImportImplementPrompt(task, planText) {
   const filesText = files.length > 0
     ? formatFileContents(files)
     : '(no file content fetched)';
+  const fileList = files.length > 0
+    ? files.map((f) => f.path).join(', ')
+    : '(none)';
   return [
     `Earlier you proposed search terms to find where this deep-dive finding applies in ${P}'s own code:`,
     '',
@@ -633,11 +636,15 @@ function archImportImplementPrompt(task, planText) {
     '',
     hitsText,
     '',
+    'FILES YOU MAY REFERENCE (these are the ONLY file paths you may cite, create, or import -- nothing else):',
+    '',
+    fileList,
+    '',
     'Full content of the matched file(s):',
     '',
     filesText,
     '',
-    `Now write ONE architecture-import candidate grounded in the REAL ${P} files above. HARD RULE: you MUST NOT name, reference, create, or import any file path that does not appear verbatim in the Real matches file list above -- the files listed there are the ONLY files you may reference, and naming a file outside that list is a hard violation that will be rejected outright. If no file in that list is a valid adaptation target for this finding, respond with exactly the single line:`,
+    `Now write ONE architecture-import candidate grounded in the REAL ${P} files above. HARD RULE: you MUST NOT name, reference, create, or import any file path that does not appear verbatim in the FILES YOU MAY REFERENCE list above -- those files are the ONLY files you may reference, and citing a file outside that list is a hard violation that will be rejected outright. If no file in that list is a valid adaptation target for this finding, respond with exactly the single line:`,
     'no real file to adapt',
     'and nothing else -- no other text, no partial implementation, no placeholder path, no fabricated filename. That line is a terminal, successful no-op: do not force a candidate onto files that do not actually fit.',
     '',

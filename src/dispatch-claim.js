@@ -156,11 +156,15 @@ function lookupLane(instanceId, opts) {
 // Returns the claimed entry, or null when no entry is eligible. Throws if the lock is busy.
 // A claimant lane that cannot work dispatch entries (cannotWorkDispatch) gets null at once: no lock taken, the queue untouched.
 // opts.laneLookup(id) replaces the lanes-registry lookup in tests.
+// A lane whose model host is paused (src/host-pause.js) gets null at once as well.
 function dispatchClaimNext(instanceId, laneType, opts = {}) {
   if (!instanceId || typeof instanceId !== 'string') throw new TypeError('dispatchClaimNext: instanceId required');
   if (!laneType || typeof laneType !== 'string') throw new TypeError('dispatchClaimNext: laneType required');
   const lane = lookupLane(instanceId, opts);
   if (cannotWorkDispatch(lane)) return null;
+  // rx580 FF-3: a lane whose model host (lanes.json "node") reports its site in use claims nothing: no lock taken, the queue untouched.
+  // opts.hostPause(nodeId) replaces the registry read in tests.
+  if (lane && lane.node && (typeof opts.hostPause === 'function' ? opts.hostPause(lane.node) : require('./host-pause').hostPause(lane.node, opts.env || process.env))) return null;
 
   const stateDir = stateDirFor(opts);
   const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);

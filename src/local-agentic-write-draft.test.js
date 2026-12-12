@@ -1090,3 +1090,70 @@ test('HUB0959-02: a structured acceptance field is part of the scope', () => {
   const task = { title: 'Ship it', promptContext: { rawText: 'SAW: nothing external here.\nWANTED: tidy src/a.js.', acceptance: ['git push origin main after the tests pass'] } };
   assert.equal(detectExternalDependency(task, { mode: 'advisory' }), 'a git remote operation');
 });
+
+// Escalation carries (owner 2026-12-10: no turn limit for Sonnet and Opus carries).
+test('a carry run (the lane on claude-sonnet-*/claude-opus-*) has no turn cap, the repeat stop and no nudges; every other run is unchanged', () => {
+  const m = freshModule();
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-sonnet-5-5' }), true);
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-opus-5-5' }), true);
+  assert.equal(m.isCarryRun({ carryModel: 'claude-opus-5-5' }, { LOCAL_MODEL: 'claude-haiku-5-5' }), false, 'a stale carryModel on a requeued task does not lift a Haiku lane\'s limits');
+  assert.equal(m.isCarryRun({ carryModel: 'claude-sonnet-5-5' }, { LOCAL_MODEL: 'ornith:35b' }), false);
+  for (const model of ['claude-haiku-5-5', 'ornith:35b', '', undefined]) assert.equal(m.isCarryRun({}, { LOCAL_MODEL: model }), false, String(model));
+  assert.equal(m.isCarryRun({ carryModel: 'claude-haiku-5-5' }, {}), false);
+  assert.deepEqual(m.runLimits({}, true), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+  assert.equal(m.CARRY_REPEAT_STOP, 3);
+  assert.deepEqual(m.runLimits({ promptContext: {} }, false), { maxTurns: m.LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: false });
+  const src = fs.readFileSync(path.join(__dirname, 'local-agentic-write-draft.js'), 'utf8');
+  assert.match(src, /const carry = isCarryRun\(task\);\n  if \(process\.env\.AGENT_MANAGER_SCOPE_GATE !== 'false' && !carry\)/, 'no pre-implementation scope gate for a carry');
+  assert.match(src, /\.\.\.runLimits\(task, carry, uncapped\),/, 'the implement run takes its limits from runLimits');
+  assert.match(src, /if \(!uncapped && !resumedThisPass && isPrematureBudgetExhausted/, 'no budget resume for an uncapped run (every carry is one)');
+  assert.match(src, /const uncapped = carry \|\| isUncappedRun\(\);/);
+});
+
+test('a carry prompt says there is no turn limit and asks for the whole implementation; the normal prompt keeps the turn budget and the split advice', () => {
+  const m = freshModule();
+  const task = { title: 'T', promptContext: { rawText: 'do x' } };
+  const carry = m.buildWriteAgenticPrompt(task, { carry: true });
+  assert.match(carry, /NO TURN LIMIT/);
+  assert.match(carry, /This is an escalation/);
+  assert.doesNotMatch(carry, /TURN BUDGET|turn budget is limited|TOO LARGE/);
+  const normal = m.buildWriteAgenticPrompt(task, {});
+  assert.match(normal, /TURN BUDGET: you have about 35 turns/);
+  assert.match(normal, /turn budget is limited/);
+  assert.match(normal, /TOO LARGE/);
+  assert.doesNotMatch(normal, /NO TURN LIMIT|This is an escalation/);
+});
+
+// Owner 2026-12-10: "Maybe we should start running haiku without a turn limit. We should absolutely track how many turns it takes though."
+test('every claude-* lane (Haiku too) runs uncapped with the repeat stop and no turn nudges; local models keep the cap; only Sonnet/Opus get the escalation extras', () => {
+  const m = freshModule();
+  for (const model of ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5']) assert.equal(m.isUncappedRun({ LOCAL_MODEL: model }), true, model);
+  for (const model of ['ornith:35b', 'ornith-p40:35b', 'qwen3-vl:8b-instruct', '', undefined]) assert.equal(m.isUncappedRun({ LOCAL_MODEL: model }), false, String(model));
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-haiku-5-5' }), false, 'Haiku is uncapped but not an escalation');
+  assert.deepEqual(m.runLimits({ promptContext: {} }, false, true), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+  const leaf = { promptContext: { decomposedFrom: 'p' }, rescopedFromDecompose: true };
+  assert.equal(m.runLimits(leaf, false, true).leafMustEdit, m.runLimits(leaf, false, false).leafMustEdit, 'a Haiku leaf keeps its leaf push');
+  assert.equal(m.runLimits(leaf, true, true).leafMustEdit, false, 'a carry does not');
+  const task = { title: 'T', promptContext: { rawText: 'do x' } };
+  const haiku = m.buildWriteAgenticPrompt(task, { uncapped: true });
+  assert.match(haiku, /NO TURN LIMIT/);
+  assert.doesNotMatch(haiku, /TURN BUDGET|turn budget is limited|This is an escalation/);
+  assert.match(haiku, /TOO LARGE/, 'the split advice stays for Haiku');
+});
+
+test('implementTurnsOf records turns, model, cap and what stopped the run; the implement-done line shows it', () => {
+  const m = freshModule();
+  assert.deepEqual(m.implementTurnsOf({ turnsUsed: 13 }, null, { LOCAL_MODEL: 'claude-haiku-5-5' }), { turnsUsed: 13, model: 'claude-haiku-5-5', cap: null, stoppedBy: null });
+  assert.deepEqual(m.implementTurnsOf({ turnsUsed: 36, forcedSummary: true, forcedSummaryReason: 'turns' }, 35, { LOCAL_MODEL: 'ornith:35b' }), { turnsUsed: 36, model: 'ornith:35b', cap: 35, stoppedBy: 'turns' });
+  assert.deepEqual(m.implementTurnsOf({ turnsUsed: 4, forcedSummary: true, forcedSummaryReason: 'repeat' }, null, {}), { turnsUsed: 4, model: null, cap: null, stoppedBy: 'repeat' });
+  assert.equal(m.implementTurnsOf(null, null, {}).turnsUsed, null);
+  const { turnsNote } = require('./lib/draft-context.js');
+  assert.equal(turnsNote({ implementTurns: { turnsUsed: 13, cap: null, stoppedBy: null } }), ', 13 turn(s), no cap');
+  assert.equal(turnsNote({ implementTurns: { turnsUsed: 35, cap: 35, stoppedBy: 'turns' } }), ', 35 turn(s) of 35, stopped: turns');
+  assert.equal(turnsNote({ implementTurns: { turnsUsed: null } }), '');
+  assert.equal(turnsNote({}), '');
+  const src = fs.readFileSync(path.join(__dirname, 'local-agentic-write-draft.js'), 'utf8');
+  assert.match(src, /task\.implementTurns = implementTurnsOf\(result, uncapped \? null : LOCAL_AGENTIC_WRITE_MAX_TURNS\);\n    return result;/);
+  const dc = fs.readFileSync(path.join(__dirname, 'lib', 'draft-context.js'), 'utf8');
+  assert.equal((dc.match(/resolution=\$\{task\.adhocResolution\}\$\{turnsNote\(task\)\}/g) || []).length, 2);
+});
