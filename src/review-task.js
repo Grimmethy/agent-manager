@@ -68,6 +68,7 @@ const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
 const { runVoteAndDecide } = require('./review-vote-decision.js');
 const { discountReason } = require('./review-vote-discount.js');
+const { renderFailureText } = require('./lib/verification-failure-text.js');
 // script-extract.js stays in core (also required directly by scripts/extract-core-ui.js,
 // a standalone dev CLI that can't depend on an optional plugin) -- this require reaches
 // its registerDeterministicReview('script-extract', ...) side effect normally, same as any
@@ -249,9 +250,9 @@ function formatExecutedVerificationSection(ev) {
   }
   if (Array.isArray(tests.timedOutFiles) && tests.timedOutFiles.length) out.push(`- Covering test files that did NOT finish within the review's per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: ${evList(tests.timedOutFiles, EV_MAX_FILES)}.`);
   if (Array.isArray(tests.dependentsUnverified) && tests.dependentsUnverified.length) out.push(`- Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: ${evList(tests.dependentsUnverified, EV_MAX_FILES)}.`);
-  if (Array.isArray(tests.failures) && tests.failures.length) out.push(`- Failing tests the diff introduced: ${evList(tests.failures.map((f) => String(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
+  if (Array.isArray(tests.failures) && tests.failures.length) out.push(`- Failing tests the diff introduced: ${evList(tests.failures.map((f) => renderFailureText(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
   if (Array.isArray(tests.preexisting) && tests.preexisting.length) {
-    out.push(`- Tests that ALREADY fail on the base branch in this sandbox (not caused by the diff, so not counted against it): ${evList(tests.preexisting.map((f) => String(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
+    out.push(`- Tests that ALREADY fail on the base branch in this sandbox (not caused by the diff, so not counted against it): ${evList(tests.preexisting.map((f) => renderFailureText(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
   }
   const cmds = Array.isArray(ev.commands) ? ev.commands : [];
   const confirmed = cmds.filter((c) => c.outcome === 'confirmed').map((c) => `\`${String(c.command).slice(0, 100)}\``);

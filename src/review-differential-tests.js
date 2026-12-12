@@ -44,6 +44,15 @@ function classifyCoveringFailures(args) {
 function formatTestName(record) {
   if (typeof record === 'string') return record;
   if (record && typeof record === 'object') {
+    // Handle Error objects and objects with a message field
+    if (typeof record.message === 'string' && record.message.length > 0) {
+      const hasName = typeof record.name === 'string' && record.name.length > 0;
+      const hasFile = typeof record.file === 'string' && record.file.length > 0;
+      if (hasName && hasFile) return record.file + ' \u203A ' + record.name + ': ' + record.message;
+      if (hasName) return record.name + ': ' + record.message;
+      if (hasFile) return record.file + ': ' + record.message;
+      return record.message;
+    }
     const hasName = typeof record.name === 'string' && record.name.length > 0;
     const hasFile = typeof record.file === 'string' && record.file.length > 0;
     if (hasName && hasFile) return record.file + ' \u203A ' + record.name;
