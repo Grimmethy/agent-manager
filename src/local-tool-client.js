@@ -1904,6 +1904,11 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (contextLogSessionId && !contextLogNudgeFired && turn < maxTurns - 1
           && !content.includes('CONTEXT-LOG:')) {
         contextLogNudgeFired = true;
+        // Preserve the first reply so the retry builds on the original answer instead
+        // of discarding it -- the model already produced real work, keep it in context.
+        if (content.trim()) {
+          messages.push({ role: 'assistant', content });
+        }
         messages.push({ role: 'user', content: CONTEXT_LOG_NUDGE_MESSAGE });
         continue;
       }
