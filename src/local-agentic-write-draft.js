@@ -161,6 +161,32 @@ function buildTimeBudgetLine(timeoutMs = REQUEST_TIMEOUT_MS) {
 // instruction ("confirm them quickly, then GO EDIT").
 const RETRY_ORIENT_TURN_LIMIT = Number(process.env.AGENT_MANAGER_AGENTIC_RETRY_ORIENT_TURNS) || 3;
 
+// Tool-session telemetry (HUB1288): records whether any tool results were received during
+// the agentic pass. Fields:
+//   toolsEnabled           - was the tier allowed to use tools? (false on kill-switch)
+//   toolClientInitialized  - did runPlanWithTools start with a working tool client?
+//   toolCallCount          - total tool calls the model made
+//   toolResultCount        - tool calls that returned a result (non-null)
+//   toolFailureReason      - null | 'no-tool-results' (tools enabled + initialized but
+//                            zero results came back)
+// This is the data layer read by src/infra-fault-detector.js's classifySession() and
+// src/tool-loop-audit.js's worker-infra-fault BLOCKER-TYPE tag.
+function buildToolSessionTelemetry({ toolsEnabled, toolCallLog, toolClientInitialized }) {
+  const toolCalls = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const toolCallCount = toolCalls.length;
+  const toolResultCount = toolCalls.filter((c) => c && c.result != null).length;
+  const toolFailureReason = (toolsEnabled && toolClientInitialized && toolCallCount > 0 && toolResultCount === 0)
+    ? 'no-tool-results'
+    : null;
+  return {
+    toolsEnabled: !!toolsEnabled,
+    toolClientInitialized: !!toolClientInitialized,
+    toolCallCount,
+    toolResultCount,
+    toolFailureReason,
+  };
+}
+
 function isEnabled() {
   return process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE !== 'false';
 }
@@ -778,7 +804,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     return { succeeded: true, blocked: true, blockedReason: 'local write-agentic adhoc tier is disabled (AGENT_MANAGER_LOCAL_AGENTIC_WRITE=false) and the cheaper local tiers could not complete this task -- needs a human.' };
   }
   if (writeToolsDisabled()) {
-    return { succeeded: true, blocked: true, blockedReason: 'local write-agentic adhoc tier is disabled (queue/.chat-write-tools-disabled kill switch) and the cheaper local tiers could not complete this task -- needs a human.' };
+    return {
+      succeeded: true,
+      blocked: true,
+      blockedReason: 'local write-agentic adhoc tier is disabled (queue/.chat-write-tools-disabled kill switch) and the cheaper local tiers could not complete this task -- needs a human.',
+      toolSessionTelemetry: {
+        toolsEnabled: false,
+        toolClientInitialized: false,
+        toolCallCount: 0,
+        toolResultCount: 0,
+        toolFailureReason: null,
+      },
+    };
   }
 
   // AC-13a: bail before spending a single turn on a task that's structurally impossible
@@ -918,6 +955,12 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
     }));
+    // Attach tool-session telemetry to the first pass result (HUB1288).
+    firstResult.toolSessionTelemetry = buildToolSessionTelemetry({
+      toolsEnabled: true,
+      toolCallLog: firstResult.toolCallLog,
+      toolClientInitialized: true,
+    });
     modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
@@ -957,12 +1000,18 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started,
         result: resumed, source: task.source,
       });
-      // Merge: total turns used across both calls, combined tool call log.
+      // Merge: total turns used across both calls, combined tool call log, combined telemetry.
       const resumedTurnsUsed = Number(resumed.turnsUsed) || 0;
+      const mergedToolCallLog = [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])];
       result = {
         ...resumed,
         turnsUsed: turnsUsed + resumedTurnsUsed,
-        toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
+        toolCallLog: mergedToolCallLog,
+        toolSessionTelemetry: buildToolSessionTelemetry({
+          toolsEnabled: true,
+          toolCallLog: mergedToolCallLog,
+          toolClientInitialized: true,
+        }),
       };
     }
     task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
@@ -975,12 +1024,26 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
+    // Ensure telemetry is on the verdict (doRun attaches it, but be defensive).
+    if (!verdict.toolSessionTelemetry) {
+      verdict.toolSessionTelemetry = buildToolSessionTelemetry({
+        toolsEnabled: true,
+        toolCallLog: verdict.toolCallLog || [],
+        toolClientInitialized: true,
+      });
+    }
     const giveUp = await runGiveUpSplit(task, verdict);
     if (giveUp) return giveUp;
     return verdict;
   } catch (e) {
     if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft (local-draft.js, local-worker.sh) -- never turn it into a failed attempt
-    return { succeeded: false, reason: `local write-agentic draft failed: ${e.message}` };
+    return { succeeded: false, reason: `local write-agentic draft failed: ${e.message}`, toolSessionTelemetry: {
+      toolsEnabled: true,
+      toolClientInitialized: false,
+      toolCallCount: 0,
+      toolResultCount: 0,
+      toolFailureReason: 'tool-client-failed',
+    } };
   }
 }
 
