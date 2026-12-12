@@ -184,7 +184,7 @@ function extractChangedFiles(rawDiff) {
 }
 
 // Main entry point: run principle review checks.
-// Returns { findings: [{principle, passed, reason}], isDraft, problem } or null if principles are disabled.
+// Returns { findings: [{principle, passed, reason, cited}], checked: [P-n], isDraft, problem } or null if principles are disabled.
 // env and homeDir default to the process's own; a test passes its own so it does not depend on this machine's home folder.
 function runPrincipleReview({ task, repoRoot, rawDiff, env = process.env, homeDir = os.homedir() }) {
   const loaded = readPrinciples({ repoRoot, env, homeDir });
@@ -192,20 +192,72 @@ function runPrincipleReview({ task, repoRoot, rawDiff, env = process.env, homeDi
   if (loaded.problem) return { findings: [], isDraft: false, problem: loaded.problem };
 
   const citedPrinciples = (task.plan && task.plan.principles) || [];
-  if (!citedPrinciples.length) return { findings: [], isDraft: loaded.isDraft, problem: null };
-
   const changedFiles = extractChangedFiles(rawDiff);
+  const touched = touchedPrincipleIds(rawDiff, loaded.principles);
+  if (!citedPrinciples.length && !touched.length) return { findings: [], checked: [], isDraft: loaded.isDraft, problem: null };
+
   const findings = [];
+  const seen = new Set();
 
   for (const cited of citedPrinciples) {
+    if (seen.has(cited.id)) continue;
     const principle = loaded.principles.find((p) => p.id === cited.id);
     if (!principle) continue; // Principle not in file, skip
-
+    seen.add(cited.id);
     const check = runPrincipleCheck(principle, rawDiff, changedFiles);
-    findings.push(check);
+    findings.push({ ...check, principle: cited.id, cited: true });
   }
 
-  return { findings, isDraft: loaded.isDraft, problem: null };
+  // A principle the diff plainly touches is checked even when the plan did not cite it; a failure then says so.
+  for (const id of touched) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const principle = loaded.principles.find((p) => p.id === id);
+    const check = runPrincipleCheck(principle, addedNonTestText(rawDiff), newNonTestFiles(rawDiff));
+    findings.push({ passed: false, principle: id, cited: false, reason: `${check.reason} (the plan did not cite ${id})` });
+  }
+
+  return { findings, checked: findings.map((f) => f.principle), isDraft: loaded.isDraft, problem: null };
+}
+
+function isTestFile(file) {
+  return /(^|\/)[^/]*\.test\.[a-z]+$|(^|\/)tests?\//.test(file);
+}
+
+// The '+' lines of the non-test files in a unified diff: what the change newly adds. Context, removed lines and test fixtures do not count as touching a principle.
+function addedNonTestText(rawDiff) {
+  const out = [];
+  let skip = false;
+  for (const line of String(rawDiff || '').split('\n')) {
+    const h = line.match(/^diff --git a\/(.+?) b\/(.+?)$/);
+    if (h) { skip = isTestFile(h[2]); continue; }
+    if (!skip && /^\+(?!\+\+)/.test(line)) out.push(line.slice(1));
+  }
+  return out.join('\n');
+}
+
+// Files the diff creates (a state-file or module principle is touched by a new file, not by editing package-lock.json), tests left out.
+function newNonTestFiles(rawDiff) {
+  const out = [];
+  let file = null;
+  for (const line of String(rawDiff || '').split('\n')) {
+    const h = line.match(/^diff --git a\/(.+?) b\/(.+?)$/);
+    if (h) file = h[2];
+    else if (file && /^new file mode/.test(line) && !isTestFile(file)) out.push(file);
+  }
+  return out;
+}
+
+// The deterministic principles (in file order of DETERMINISTIC_PRINCIPLES) whose detector fires on what the diff adds outside tests.
+function touchedPrincipleIds(rawDiff, principles) {
+  const text = addedNonTestText(rawDiff);
+  const files = newNonTestFiles(rawDiff);
+  const ids = [];
+  for (const id of DETERMINISTIC_PRINCIPLES) {
+    const principle = principles.find((p) => p.id === id);
+    if (principle && !runPrincipleCheck(principle, text, files).passed) ids.push(id);
+  }
+  return ids;
 }
 
 module.exports = {

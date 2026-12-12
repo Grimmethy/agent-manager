@@ -157,3 +157,63 @@ test('readPrinciples: returns principles and path', () => {
   assert.equal(loaded.principles.length, 6);
   assert.equal(loaded.path, skillPath);
 });
+
+// Fixture diffs for the touched-but-uncited rule. Built from parts so this file does not itself read as a poll loop.
+const POLL = 'diff --git a/src/foo.js b/src/foo.js\n+' + 'set' + 'Interval(() => tick(), 5000);';
+const CLEAN = 'diff --git a/src/foo.js b/src/foo.js\n+const x = 1;';
+const cite = (...ids) => ({ plan: { principles: ids.map((id) => ({ id, answer: 'a' })) } });
+
+test('runPrincipleReview: a poll loop with a plan citing nothing fails P-1 and says the plan did not cite it', () => {
+  const r = runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: POLL });
+  const f = r.findings.find((x) => x.principle === 'P-1');
+  assert.equal(f.passed, false);
+  assert.equal(f.cited, false);
+  assert.match(f.reason, /^P-1 /);
+  assert.match(f.reason, /plan did not cite P-1/);
+});
+
+test('runPrincipleReview: a clean diff with no citations passes and checks nothing', () => {
+  const r = runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: CLEAN });
+  assert.deepEqual(r.findings, []);
+  assert.deepEqual(r.checked, []);
+});
+
+test('runPrincipleReview: a principle both cited and touched is listed once, as cited', () => {
+  const r = runPrincipleReview({ task: cite('P-1', 'P-1'), repoRoot: dir, rawDiff: POLL });
+  assert.deepEqual(r.checked, ['P-1']);
+  assert.equal(r.findings.length, 1);
+  assert.equal(r.findings[0].cited, true);
+  assert.doesNotMatch(r.findings[0].reason, /did not cite/);
+});
+
+test('runPrincipleReview: cited-and-clean plus touched-uncited are both listed, cited first', () => {
+  const r = runPrincipleReview({ task: cite('P-9'), repoRoot: dir, rawDiff: POLL });
+  assert.deepEqual(r.checked, ['P-9', 'P-1']);
+  assert.equal(r.findings[0].passed, true);
+  assert.equal(r.findings[1].passed, false);
+});
+
+test('runPrincipleReview: only added lines outside test files count as touching a principle', () => {
+  const removed = 'diff --git a/src/foo.js b/src/foo.js\n-' + 'set' + 'Interval(tick, 5);\n context';
+  assert.deepEqual(runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: removed }).checked, []);
+  const inTest = 'diff --git a/src/foo.test.js b/src/foo.test.js\n+' + 'set' + 'Interval(tick, 5);';
+  assert.deepEqual(runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: inTest }).checked, []);
+});
+
+test('runPrincipleReview: a touched principle missing from the principles file is not checked', () => {
+  const only = fs.mkdtempSync(path.join(os.tmpdir(), 'review-principles-only-'));
+  const f = path.join(only, 'SKILL.md');
+  fs.writeFileSync(f, SKILL.replace(/## P-1 [\s\S]*?(?=## P-2)/, ''));
+  const r = runPrincipleReview({ task: cite(), repoRoot: only, rawDiff: POLL, env: { AGENT_MANAGER_PRINCIPLES_PATH: f }, homeDir: only });
+  fs.rmSync(only, { recursive: true, force: true });
+  assert.deepEqual(r.checked, []);
+});
+
+test('runPrincipleReview: editing an existing json or lock file does not touch P-5, creating a ledger file does', () => {
+  const edit = 'diff --git a/package-lock.json b/package-lock.json\n+  "x": 1';
+  assert.deepEqual(runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: edit }).checked, []);
+  const create = 'diff --git a/src/run-ledger.json b/src/run-ledger.json\nnew file mode 100644\n+{}';
+  const r = runPrincipleReview({ task: cite(), repoRoot: dir, rawDiff: create });
+  assert.deepEqual(r.checked, ['P-5']);
+  assert.match(r.findings[0].reason, /plan did not cite P-5/);
+});
