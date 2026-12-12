@@ -26,6 +26,7 @@ const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
+const { missingReferencedPaths, decideMissingFileRepair, LIMIT: MISSING_FILE_LIMIT } = require('./missing-file-repair.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -1297,6 +1298,43 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   if (resolution === 'implemented') {
     fileSelfDeclaredPartialScopeFollowUp(task, summary);
   }
+
+  // Missing-file repair gate (2026-12-09, stalled-task bucket fix): after the agent
+  // claims implementation is done, check whether its own tool-call log referenced a
+  // file that does not exist in the repo. If so, the agent gets one more chance to
+  // verify or create it; if not, the task advances to review.
+  if (resolution === 'implemented' || resolution === 'no-changes-needed') {
+    const missingPaths = missingReferencedPaths(result.toolCallLog, worktreeDir);
+    if (missingPaths.length > 0) {
+      const attempts = Number(task.missingFileAttempts) || 0;
+      const decision = decideMissingFileRepair({ missingPaths, attempts, limit: MISSING_FILE_LIMIT });
+      if (decision.action === 'verify') {
+        // Increment attempt count, persist, and return a repair prompt
+        task.missingFileAttempts = attempts + 1;
+        const repairPrompt = `HARD CONSTRAINT -- your previous pass cited a file that does not exist in the repo: ${missingPaths.join(', ')}. You MUST either: (1) verify the reference by reading or listing the directory to confirm the path is correct, then correct it; or (2) create the file with write_file if it was supposed to be new. Do not proceed without resolving this.`;
+        return {
+          succeeded: true,
+          blocked: false,
+          needsMissingFileRepair: true,
+          missingFileRepairPrompt: repairPrompt,
+          missingFileAttempts: attempts + 1,
+          ...meta,
+        };
+      } else if (decision.action === 'block') {
+        // Block the task with a reason that includes the path and attempt count
+        const reason = `Agentic implement pass cited ${missingPaths.length} file(s) that do not exist in the repo and the agent failed to verify or create them after ${decision.attempts} attempt(s): ${missingPaths.join(', ')}. The stalled-task worker classifies this as 'missing-file'.`;
+        task.retryableDraftBlock = true;
+        return {
+          succeeded: true,
+          blocked: true,
+          blockedReason: reason,
+          ...meta,
+        };
+      }
+      // 'advance': no missing paths (should not reach here, but be safe)
+    }
+  }
+
   return { succeeded: true, blocked: false, ...meta };
 }
 

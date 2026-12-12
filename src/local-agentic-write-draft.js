@@ -970,11 +970,73 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   });
 
   try {
-    const verdict = await runAgenticDraftInWorktree(task, {
+    let verdict = await runAgenticDraftInWorktree(task, {
       runInWorktree: doRun,
       maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       modelLabel: localDraftModelLabel(),
     });
+    
+    // Missing-file repair loop: if the agent cited a file that doesn't exist, give it
+    // a chance to verify or create it before blocking. The repair prompt is appended to
+    // the original prompt, and the previous edits are carried via priorPartialDiff so the
+    // agent doesn't have to redo its work.
+    if (verdict.needsMissingFileRepair) {
+      const repairPrompt = verdict.missingFileRepairPrompt;
+      const missingFileAttempts = verdict.missingFileAttempts;
+      
+      // Build a new prompt that includes the repair instruction
+      const repairedPrompt = `${prompt}\n\n${repairPrompt}`;
+      
+      // Carry the previous edits so the agent doesn't have to redo them
+      if (task.rawDiff) {
+        task.priorPartialDiff = task.rawDiff;
+      }
+      
+      // Re-run with the modified prompt
+      const secondVerdict = await runAgenticDraftInWorktree(task, {
+        runInWorktree: async (worktreeDir, info) => {
+          // Re-use the same doRun logic but with the modified prompt
+          const runPrompt = partialDiffFallbackPrompt(repairedPrompt, task, info);
+          const usageSink = {};
+          const result = await recordIfThrows(runPlan({
+            prompt: runPrompt,
+            source: task.source,
+            taskId: task.id,
+            stage: 'agentic-write',
+            allowWrite: true,
+            usageSink,
+            primaryRoot: worktreeDir,
+            readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
+            forceSummaryOnCap: true,
+            orientTurnLimit,
+            ...runLimits(task, carry, uncapped),
+          }), usageSink, (partial) => modelStatsSafe(recordModelCall, {
+            taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+            startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+          }));
+          return result;
+        },
+        maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
+        modelLabel: localDraftModelLabel(),
+      });
+      
+      // Merge results: combine tool call logs, use the second verdict's state
+      const mergedToolCallLog = [
+        ...(verdict.toolCallLog || []),
+        ...(secondVerdict.toolCallLog || []),
+      ];
+      const mergedTurnsUsed = (Number(verdict.turnsUsed) || 0) + (Number(secondVerdict.turnsUsed) || 0);
+      
+      verdict = {
+        ...secondVerdict,
+        toolCallLog: mergedToolCallLog.length ? mergedToolCallLog : undefined,
+        turnsUsed: mergedTurnsUsed,
+      };
+      
+      // Clear the carried partial diff since we've now used it
+      delete task.priorPartialDiff;
+    }
+    
     const giveUp = await runGiveUpSplit(task, verdict);
     if (giveUp) return giveUp;
     return verdict;
