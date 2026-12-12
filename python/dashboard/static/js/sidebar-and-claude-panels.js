@@ -363,7 +363,7 @@ async function openNewTaskModal() {
       });
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
-        throw new Error(err.description || err.detail || ('HTTP ' + r.status));
+        throw new Error(err.message || err.description || err.detail || ('HTTP ' + r.status));
       }
       const result = await r.json();
       const task = result.task || result;
