@@ -191,6 +191,52 @@ function detectPrerequisiteStop(text) {
 // local-agentic-write-draft.js's own prompt contract now requires immediately after
 // `RESOLUTION: needs-human-decision`. When present, it is AUTHORITATIVE -- it wins over
 // both regex/structural heuristics below rather than needing to also satisfy them.
+// Capture helper: extract the last tool call from an implement pass transcript plus
+// the model's final text, lane/sandbox state. Used when a pass is classified
+// BLOCKER-TYPE: infra-error so the evidence (failing tool, error tail, final text) is
+// kept on the task instead of lost -- without this, ~16% of cloud-lane drafts failed
+// with a content-free "infra-error" line and no way to find the recurring cause.
+// Fields are trimmed to the limits requested by the task (300 args, 600 error/finalText,
+// 2000 history-detail). `finalText` is the model's last text response (or empty string
+// if none); `lane` is the worker/lane id; `sandbox` is the sandbox state line.
+function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
+  const trim = (s, max) => {
+    if (s == null) return '';
+    const str = String(s);
+    return str.length <= max ? str : str.slice(0, max);
+  };
+  const log = Array.isArray(toolCallLog) ? toolCallLog : [];
+  if (log.length === 0) {
+    return { tool: null, note: 'no tool call in transcript' };
+  }
+  const last = log[log.length - 1];
+  const toolName = last && last.tool ? String(last.tool) : null;
+  const argsRaw = last && last.args != null ? last.args : '';
+  const argsStr = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw);
+  const resultRaw = last && (last.error || last.result || last.output);
+  let errorTail = '';
+  if (resultRaw != null) {
+    if (typeof resultRaw === 'string') {
+      errorTail = resultRaw;
+    } else if (resultRaw.message) {
+      errorTail = String(resultRaw.message);
+    } else if (resultRaw.error) {
+      errorTail = typeof resultRaw.error === 'string' ? resultRaw.error : String(resultRaw.error);
+    } else {
+      errorTail = JSON.stringify(resultRaw);
+    }
+  }
+  const finalTextTrimmed = trim(finalText == null ? '' : finalText, 600);
+  return {
+    tool: toolName,
+    args: trim(argsStr, 300),
+    error: trim(errorTail, 600),
+    finalText: finalTextTrimmed,
+    lane: lane == null ? null : String(lane),
+    sandbox: sandbox == null ? null : String(sandbox),
+  };
+}
+
 const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
@@ -921,6 +967,11 @@ function resolveNeedsHuman(ctx) {
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
+      const detail = buildInfraErrorDetail({ toolCallLog: (result && result.toolCallLog) || [], finalText: summary, lane: null, sandbox: null });
+      task.infraErrorDetail = detail;
+      const logLine = `[infra-error] ${task.id}: ${detail.tool || 'null'} -> ${detail.error || detail.note || 'no tool call'}`;
+      console.error(logLine);
+      appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS} — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
       return {
         succeeded: true,
         blocked: true,
@@ -933,6 +984,11 @@ function resolveNeedsHuman(ctx) {
     task.infraErrorBefore = true;
     task.infraErrorNote = summary;
     task.retryableDraftBlock = true;
+    const detail = buildInfraErrorDetail({ toolCallLog: (result && result.toolCallLog) || [], finalText: summary, lane: null, sandbox: null });
+    task.infraErrorDetail = detail;
+    const logLine = `[infra-error] ${task.id}: ${detail.tool || 'null'} -> ${detail.error || detail.note || 'no tool call'}`;
+    console.error(logLine);
+    appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- a tool/environment failure, not a design question, requeued for a clean retry — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
     return {
       succeeded: true,
       blocked: true,
