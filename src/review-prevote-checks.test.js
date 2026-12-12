@@ -161,11 +161,26 @@ test('principleReviewGate: a DRAFT principles file only records an advisory note
   assert.equal(draft.ctx.outcomes.length, 0);
   const clean = principleCtx(PRINCIPLES_FILE(false), { rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
   assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', clean.file, () => prevote.principleReviewGate(clean.ctx)), null);
-  const uncited = principleCtx(PRINCIPLES_FILE(false), { cited: false });
+  const uncited = principleCtx(PRINCIPLES_FILE(false), { cited: false, rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
   assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', uncited.file, () => prevote.principleReviewGate(uncited.ctx)), null);
   const off = principleCtx(PRINCIPLES_FILE(false));
   Fx.withEnv('AGENT_MANAGER_PRINCIPLES', 'false', () => Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', off.file, () => assert.equal(prevote.principleReviewGate(off.ctx), null)));
   assert.equal(off.ctx.task.history.length, 0);
+});
+
+test('principleReviewGate: records one line on every review, P-number first (ok, none apply, and a failure)', () => {
+  const lines = (c) => c.ctx.task.history.filter((h) => /^principles checked:/.test(h.detail)).map((h) => h.detail);
+  const clean = principleCtx(PRINCIPLES_FILE(false), { rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
+  Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', clean.file, () => prevote.principleReviewGate(clean.ctx));
+  assert.deepEqual(lines(clean), ['principles checked: P-1 ok']);
+  const none = principleCtx(PRINCIPLES_FILE(false), { cited: false, rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
+  Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', none.file, () => prevote.principleReviewGate(none.ctx));
+  assert.deepEqual(lines(none), ['principles checked: none apply']);
+  const bad = principleCtx(PRINCIPLES_FILE(false), { cited: false });
+  const r = Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', bad.file, () => prevote.principleReviewGate(bad.ctx));
+  assert.deepEqual(lines(bad), ['principles checked: P-1 FAIL']);
+  assert.equal(r.verdict, 'needs-work');
+  assert.match(r.blockedReason, /P-1.*plan did not cite P-1/);
 });
 
 test('principleReviewGate: an unreadable principles file lets the review go on and records that principles were not checked', () => {

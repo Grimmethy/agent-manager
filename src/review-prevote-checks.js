@@ -121,6 +121,11 @@ function principleReviewGate(ctx) {
       appendHistoryEvent(task, 'advisory', `principles not checked: ${result.problem}`.slice(0, 400));
       return null;
     }
+    // One short line on every review, P-number first, so the card shows what was checked (or that nothing applied).
+    const checkedLine = result.findings.length
+      ? `principles checked: ${result.findings.map((f) => `${f.principle} ${f.passed ? 'ok' : 'FAIL'}`).join(', ')}`
+      : 'principles checked: none apply';
+    appendHistoryEvent(task, 'advisory', checkedLine.slice(0, 400));
     const failed = result.findings.filter((f) => !f.passed);
     if (!failed.length) return null;
     if (result.isDraft) {
