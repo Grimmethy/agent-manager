@@ -1219,8 +1219,8 @@ async function runPlanPass(task, {
   if (principles) {
     const gate = await enforcePrinciples(task, {
       loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
-      replan: async () => {
-        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt), planNumPredict, researchPlanTools, allowEmptyPlan });
+      replan: async (problem) => {
+        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan });
         const startedAt = new Date().toISOString();
         const startMs = Date.now();
         const second = await again.callPlan(RETRY_TEMPERATURE);
