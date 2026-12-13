@@ -134,11 +134,11 @@ Review check: no timers
 Source: ADR-0024
 `;
 
-function principleCtx(skillText, { cited = true, rawDiff = 'diff --git a/src/foo.js b/src/foo.js\n+setInterval(tick);' } = {}) {
+function principleCtx(skillText, { cited = true, answer = '', rawDiff = 'diff --git a/src/foo.js b/src/foo.js\n+setInterval(tick);' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pv-principles-'));
   const file = path.join(dir, 'SKILL.md');
   if (skillText !== null) fs.writeFileSync(file, skillText);
-  const task = Fx.task({ rawDiff, plan: { principles: cited ? [{ id: 'P-1', answer: 'No poll' }] : [] } });
+  const task = Fx.task({ rawDiff, plan: { principles: cited ? [{ id: 'P-1', answer: answer }] : [] } });
   return { file, ctx: Fx.ctx({ task }) };
 }
 
@@ -300,4 +300,14 @@ test('unnamedDeletionGate: a diff adding 1 file and deleting 2 unnamed files is 
   const r = prevote.unnamedDeletionGate(ctx);
   assert.equal(r.verdict, 'blocked');
   assert.match(r.blockedReason, /deletes 2 file\(s\) the task text does not name: src\/first-gone\.js, lib\/second-gone\.py\./);
+});
+
+test('principleReviewGate: a failing check on a cited principle with a plan answer passes, and the history line carries the answer as the response (a cited principle with no answer still blocks)', () => {
+  const answered = principleCtx(PRINCIPLES_FILE(false), { answer: 'tick is called by the watcher event, no timer of ours' });
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', answered.file, () => prevote.principleReviewGate(answered.ctx)), null);
+  assert.deepEqual(answered.ctx.task.history.filter((h) => /^principles checked:/.test(h.detail)).map((h) => h.detail),
+    ['principles checked: P-1 ok (response: tick is called by the watcher event, no timer of ours)']);
+  assert.equal(answered.ctx.outcomes.length, 0);
+  const blank = principleCtx(PRINCIPLES_FILE(false), { answer: '  ' });
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', blank.file, () => prevote.principleReviewGate(blank.ctx)).verdict, 'needs-work');
 });
