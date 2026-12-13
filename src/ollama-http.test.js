@@ -259,3 +259,67 @@ test('postJson and postJsonStream: a switched-off cloud lane sends nothing; swit
     }
   });
 });
+
+// --- HTTP 429: rate-limit vs plan-limit, bounded retry (no real waits: sleep is injected) ---
+const { retryOn429, MAX_RATE_LIMIT_RETRIES, RATE_LIMIT_WAIT_MS, PLAN_LIMIT_PATTERN } = require('./ollama-http.js');
+
+function http429(limitKind) {
+  const e = new Error('Ollama HTTP 429');
+  e.statusCode = 429;
+  e.limitKind = limitKind;
+  return e;
+}
+
+test('retryOn429: generic 429 makes 3 attempts with 2000ms waits, then rejects as rate-limit', async () => {
+  let calls = 0;
+  const waits = [];
+  await assert.rejects(
+    retryOn429(async () => { calls += 1; throw http429('rate-limit'); }, { sleep: async (ms) => { waits.push(ms); } }),
+    (e) => e.statusCode === 429 && e.limitKind === 'rate-limit',
+  );
+  assert.equal(MAX_RATE_LIMIT_RETRIES, 3);
+  assert.equal(RATE_LIMIT_WAIT_MS, 2000);
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [2000, 2000]);
+});
+
+test('retryOn429: plan-limit 429 is bounded and rejects with limitKind plan-limit', async () => {
+  let calls = 0;
+  const waits = [];
+  await assert.rejects(
+    retryOn429(async () => { calls += 1; throw http429('plan-limit'); }, { sleep: async (ms) => { waits.push(ms); } }),
+    (e) => e.statusCode === 429 && e.limitKind === 'plan-limit',
+  );
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [2000, 2000]);
+});
+
+test('retryOn429: a 429 followed by success resolves with the success', async () => {
+  let calls = 0;
+  const waits = [];
+  const v = await retryOn429(async () => {
+    calls += 1;
+    if (calls === 1) throw http429('rate-limit');
+    return { ok: true };
+  }, { sleep: async (ms) => { waits.push(ms); } });
+  assert.deepEqual(v, { ok: true });
+  assert.equal(calls, 2);
+  assert.deepEqual(waits, [2000]);
+});
+
+test('retryOn429: a non-429 error is rethrown immediately with no retry', async () => {
+  let calls = 0;
+  const waits = [];
+  const boom = Object.assign(new Error('bad'), { statusCode: 503 });
+  await assert.rejects(
+    retryOn429(async () => { calls += 1; throw boom; }, { sleep: async (ms) => { waits.push(ms); } }),
+    (e) => e === boom,
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(waits, []);
+});
+
+test('PLAN_LIMIT_PATTERN separates a plan-limit body from a generic throttle body', () => {
+  assert.ok(PLAN_LIMIT_PATTERN.test('{"error":"You have reached your plan limit for this period"}'));
+  assert.ok(!PLAN_LIMIT_PATTERN.test('{"error":"too many requests, slow down"}'));
+});

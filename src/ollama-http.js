@@ -198,9 +198,14 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
 // easily trigger this. Retrying with exponential backoff recovers from transient
 // throttling without giving up, which is the behaviour the stalled-task worker filed
 // this task to fix. Non-429 errors keep their current behaviour (fail immediately).
-// One-shot setTimeout delays only, never setInterval -- no new poll/timer (ADR-0024).
-const MAX_429_ATTEMPTS = 5;
-const BASE_429_DELAY_MS = 1000;
+// HTTP 429 handling. Each 429 is classed 'rate-limit' or 'plan-limit' from the error body
+// (PLAN_LIMIT_PATTERN). Both classes get MAX_RATE_LIMIT_RETRIES total attempts with a fixed
+// RATE_LIMIT_WAIT_MS wait between them (plan-limit reuses the bound; owner to confirm). An
+// exhausted rejection carries limitKind so the caller can defer a plan-limited task instead of
+// failing it. One-shot setTimeout delays only, never setInterval (ADR-0024).
+const MAX_RATE_LIMIT_RETRIES = 3;
+const RATE_LIMIT_WAIT_MS = 2000;
+const PLAN_LIMIT_PATTERN = /plan limit/i;
 
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
@@ -216,7 +221,7 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
     }
     return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders);
   };
-  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
+  return retryOn429(baseCall, { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || null, taskId: (opts && opts.taskId) || null });
 }
 
 // Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
@@ -226,25 +231,29 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
 // of a silent fallback. This is the fix for the "fixed number of attempts" failure mode:
 // the draft path no longer marks a task as failed when Ollama is momentarily
 // rate-limiting.
-async function retryOn429(call, maxAttempts, baseDelayMs) {
-  let lastError = null;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+async function retryOn429(call, opts) {
+  // Each attempt goes through withGpu (inside call), so the GPU lease is never held across
+  // the wait. opts.sleep is injectable for tests; the default is a one-shot setTimeout.
+  const sleep = (opts && opts.sleep) || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const pipelineDir = (opts && opts.pipelineDir) || null;
+  const taskId = (opts && opts.taskId) || null;
+  const { logPipelineEvent } = require('./pipeline-history.js');
+  let attempt = 0;
+  for (;;) {
     try {
       return await call();
     } catch (err) {
-      if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
-        lastError = err;
-        const delay = baseDelayMs * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        // Continue to next iteration (retry).
-      } else {
-        // Non-429, or last attempt exhausted: propagate the error.
+      if (!err || err.statusCode !== 429) throw err;
+      attempt += 1;
+      const limitKind = err.limitKind === 'plan-limit' ? 'plan-limit' : 'rate-limit';
+      if (attempt >= MAX_RATE_LIMIT_RETRIES) {
+        logPipelineEvent(pipelineDir, 'ollama-429-exhausted', { taskId, statusCode: 429, limitKind, attempt });
         throw err;
       }
+      logPipelineEvent(pipelineDir, 'ollama-429-retry', { taskId, statusCode: 429, limitKind, attempt, waitMs: RATE_LIMIT_WAIT_MS });
+      await sleep(RATE_LIMIT_WAIT_MS);
     }
   }
-  // All attempts exhausted: re-throw the last 429 error.
-  throw lastError;
 }
 
 function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
@@ -289,7 +298,8 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
       res.on('data', (c) => { data += c; });
       res.on('end', () => {
         if (res.statusCode !== 200) {
-          reject(taggedError(`Ollama HTTP ${res.statusCode}: ${data.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode }));
+          const limitKind = res.statusCode === 429 ? (PLAN_LIMIT_PATTERN.test(data) ? 'plan-limit' : 'rate-limit') : undefined;
+          reject(taggedError(`Ollama HTTP ${res.statusCode}: ${data.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode, limitKind }));
           return;
         }
         try { resolve(JSON.parse(data)); } catch (e) { reject(taggedError(`Ollama returned unparseable JSON: ${e.message}`, OLLAMA_ERROR_CODES.BAD_JSON)); }
@@ -398,4 +408,4 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
+module.exports = { postJson, retryOn429, MAX_RATE_LIMIT_RETRIES, RATE_LIMIT_WAIT_MS, PLAN_LIMIT_PATTERN, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
