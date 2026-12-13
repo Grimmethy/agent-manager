@@ -157,11 +157,11 @@ function checkFabricatedSymbols(task, implementResponse) {
   const combined = files.map((f) => f.content).join('\n');
   const seen = new Set();
   const contradictions = [];
-  const flag = (kind, symbol, detail) => {
+  const flag = (kind, symbol, detail, extra = {}) => {
     const key = `${kind}:${symbol}`;
     if (seen.has(key)) return;
     seen.add(key);
-    contradictions.push({ kind, detail });
+    contradictions.push({ kind, detail, ...extra });
   };
 
   let m;
@@ -197,7 +197,7 @@ function checkFabricatedSymbols(task, implementResponse) {
       if (isPlausibleProjectPath(symbol, files)) {
         continue;
       }
-      flag('import', symbol, `the draft cites \`${symbol}\`, but neither that path nor its final segment (\`${finalSegment}\`) appears anywhere in the real fetched content of any file in this community`);
+      flag('import', symbol, `the draft cites \`${symbol}\`, but neither that path nor its final segment (\`${finalSegment}\`) appears anywhere in the real fetched content of any file in this community`, { regroundable: true, regroundSegment: finalSegment });
     }
   }
 
@@ -366,7 +366,14 @@ async function runGroundingCheck(task, implementResponse = (task && (task.implem
   if (!text.trim()) return { verdict: 'ok' }; // a legitimate "found nothing" empty draft -- nothing to check
 
   const fabricated = checkFabricatedSymbols(task, text);
-  if (fabricated.length) return { verdict: 'ungrounded', reason: fabricated[0].detail, ungrounded: fabricated };
+  if (fabricated.length) {
+    // A missing path (kind 'import') is regroundable: the caller may re-issue once. A fabricated
+    // class name stays terminal -- re-issuing with a path cannot fix it.
+    if (fabricated.every((f) => f.regroundable)) {
+      return { verdict: 'ungrounded', regroundable: true, regroundSegment: fabricated[0].regroundSegment, reason: fabricated[0].detail, ungrounded: fabricated };
+    }
+    return { verdict: 'ungrounded', reason: fabricated[0].detail, ungrounded: fabricated };
+  }
 
   // Check 1.5 (deterministic, free): a REAL symbol cited with the wrong declared kind.
   // Same short-circuit shape as Check 1 -- never pays for the Check 2 model call on a hit.

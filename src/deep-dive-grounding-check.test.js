@@ -202,6 +202,21 @@ test('runGroundingCheck skips the model call when the task has no real files fet
   assert.equal(calls, 0);
 });
 
+// --- regroundable flag: a missing PATH is re-groundable, not terminal ---
+
+test('runGroundingCheck flags a nonexistent file path as regroundable, not terminal', async () => {
+  const r = await runGroundingCheck(task(), 'The entry point is `api.py` in this package.', { call: async () => ({ response: 'GROUNDED' }) });
+  assert.equal(r.verdict, 'ungrounded');
+  assert.equal(r.regroundable, true);
+  assert.equal(r.regroundSegment, 'api');
+});
+
+test('runGroundingCheck sets no regroundable flag when the cited path really matches', async () => {
+  const r = await runGroundingCheck(task(), 'Imported via `haystack.converters.TextFileToDocument`.', { call: async () => ({ response: 'GROUNDED' }) });
+  assert.deepEqual(r, { verdict: 'ok' });
+  assert.equal('regroundable' in r, false);
+});
+
 // --- AC-75: real path-shaped citations that can never be in a community's file subset ---
 // Shapes measured on real done/ deep_dive tasks (omnigent-ai/omnigent 53, 94, 133).
 
