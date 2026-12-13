@@ -35,6 +35,7 @@ const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js
 // some of these built-ins (e.g. attaching a custom `apply` to arch_discovery), which
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
+const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
 const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
@@ -410,6 +411,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // internal rollback of its already-applied items (see apply-group-b.js) by the time
       // it reaches here -- this block is not, and was never sufficient as, the only
       // guarantee against a partial multi-file write surviving a mid-batch failure.
+      // A failed apply rolls its partial writes into a labelled stash first, so the next apply starts clean and nothing is deleted.
+      quarantinePartialWrites({ gitRunner, task });
       if (branchName) {
         abandonBranch();
         // abandonBranch() only moves the branch pointer -- the partial write is still uncommitted in the working tree. Left there it
@@ -520,6 +523,13 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // HUB0280-04: stamp the task's recorded model compute (tokens, model time) on the log; a missing database or any failure just leaves it off.
     writeTaskLogFile(repoRoot, task, { compute: taskComputeForLog(pipelineDir, task.id) });
     gitRunner.add(filesToAdd);
+    // The commit takes the whole index, so anything already staged beside the reviewed files would ride into the pushed branch unreviewed
+    // (2026-12-13: a branch carried two files the review never saw). Quarantine them in a labelled stash and fail, naming them.
+    const refused = refuseUnreviewedStaged({ gitRunner, filesToAdd, task });
+    if (refused) {
+      abandonBranch();
+      return { succeeded: false, reason: refused.reason };
+    }
 
     const msgPath = path.join(require('os').tmpdir(), `apply-commit-msg-${task.id}.txt`);
     const commitMessage = [
