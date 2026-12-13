@@ -2,24 +2,69 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Failures</title>
 <style>
   table { border-collapse: collapse; }
   th, td { border: 1px solid #ccc; padding: 4px 8px; vertical-align: top; }
   .bar { display: inline-block; width: 8px; margin-right: 2px; background: #4a7; vertical-align: bottom; }
   .error { color: #b00; }
+  /* Drafting model grouping (FF-5): one column of cards, no table, so a 375 px phone never scrolls sideways */
+  body { overflow-wrap: anywhere; }
+  .dm-filter, .dm-card { box-sizing: border-box; max-width: 100%; border: 1px solid #ccc; padding: 8px; margin: 8px 0; }
+  .dm-filter label { display: block; margin: 4px 0; }
+  .dm-filter input, .dm-filter button, .dm-filter a.preset { box-sizing: border-box; width: 100%; min-height: 44px; font-size: 16px; display: block; margin: 4px 0; }
+  .dm-card h2 { margin: 0 0 4px; font-size: 1.1em; }
+  .dm-card dl { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+  .dm-card dt { margin: 0; }
+  .dm-card dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
-<h1>Failures, last {{ days }} days</h1>
+<h1>{% if group == 'drafting-model' %}Failures by Drafting model{% else %}Failures, last {{ days }} days{% endif %}</h1>
 {% set rows = rows or [] %}
 {% set resolved = resolved or {} %}
 {% set status = status or ('error' if error else 'ok') %}
-{% if status == 'error' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
-{% if ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
-{% if status != 'error' %}
+{% if status == 'error' and group != 'drafting-model' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
+{% if group != 'drafting-model' and ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
+{% if group == 'drafting-model' %}
+<p>Grouped by Drafting model (the lane model that drafted each piece, first implement run) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a> | <a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a></p>
+<form class="dm-filter" id="drafting-filter" method="get" action="{{ url_for('failures-bp.failures_page') }}">
+  <input type="hidden" name="group" value="drafting-model">
+  <label>From (UTC day)<input type="date" name="from" value="{{ dateFrom or '' }}"></label>
+  <label>To (UTC day)<input type="date" name="to" value="{{ dateTo or '' }}"></label>
+  <button type="submit">Show</button>
+  <a class="preset" href="{{ url_for('failures-bp.failures_page', group='drafting-model', to='2026-12-09') }}">Before 2026-12-10</a>
+  <a class="preset" href="{{ url_for('failures-bp.failures_page', group='drafting-model', **{'from': '2026-12-10'}) }}">From 2026-12-10</a>
+</form>
+{% if status == 'error' %}<p class="error" id="drafting-error">Could not read the drafting model figures: {{ message or 'unknown error' }}</p>{% endif %}
+{% if status == 'refreshing' %}<p id="drafting-refreshing">{{ message or 'refreshing' }}: reload in a minute.</p>{% endif %}
+{% if status == 'ok' %}
+<p>{{ drafting['from'] }} to {{ drafting['to'] }}, computed {{ ageMinutes|round|int }} minutes ago.</p>
+{% if drafting.turnsError %}<p class="error" id="drafting-turns-error">Turns are not from model-stats.db: {{ drafting.turnsError }}. Showing the last run kept on each task instead.</p>{% endif %}
+{% for g in drafting.models %}
+<section class="dm-card" id="drafting-{{ loop.index }}">
+  <h2>{{ g.model }}</h2>
+  <dl>
+    <dt>Pieces drafted</dt><dd>{{ g.pieces }}</dd>
+    <dt>Clean first passes</dt><dd>{{ g.cleanFirstPass }}</dd>
+    <dt>Failed then passed</dt><dd>{{ g.failedThenPassed }}</dd>
+    <dt>Carried by hand</dt><dd>{{ g.carriedByHand }}</dd>
+    <dt>Carried by Sonnet</dt><dd>{{ g.carriedBySonnet }}</dd>
+    <dt>Carried by Opus</dt><dd>{{ g.carriedByOpus }}</dd>
+    <dt>Not yet built</dt><dd>{{ g.notYetBuilt }}</dd>
+    <dt>Implement runs</dt><dd>{{ g.runs }}</dd>
+    <dt>Median turns per run</dt><dd>{{ g.medianTurns if g.medianTurns is not none else 'n/a' }}</dd>
+    <dt>Max turns per run</dt><dd>{{ g.maxTurns if g.maxTurns is not none else 'n/a' }}</dd>
+  </dl>
+</section>
+{% else %}
+<p>No drafted pieces or implement runs in this range.</p>
+{% endfor %}
+{% endif %}
+{% elif status != 'error' %}
 {% if group == 'grill-model' %}
-<p>Grouped by Grill model (the model that ran the Feature Forge Grill of each piece's feature) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a></p>
+<p>Grouped by Grill model (the model that ran the Feature Forge Grill of each piece's feature) | <a href="{{ url_for('failures-bp.failures_page') }}">group by cause</a> | <a href="{{ url_for('failures-bp.failures_page', group='drafting-model') }}">group by Drafting model</a></p>
 <table id="grill-model-table">
   <tr>
     <th>Grill model</th><th>Pieces</th><th>Clean first passes</th><th>Failed then passed</th><th>Carried by hand</th>
@@ -42,7 +87,7 @@
   {% endfor %}
 </table>
 {% else %}
-<p><a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a></p>
+<p><a href="{{ url_for('failures-bp.failures_page', group='grill-model') }}">group by Grill model</a> | <a href="{{ url_for('failures-bp.failures_page', group='drafting-model') }}">group by Drafting model</a></p>
 <table>
   <tr>
     <th>Cause</th><th>Failures</th><th>Tasks</th><th>First failures</th><th>Resolved</th>

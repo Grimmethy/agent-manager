@@ -9,6 +9,7 @@ requests coordinate with an O_CREAT|O_EXCL lock file (failures-cache.lock).
 """
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from subprocess import DEVNULL, Popen
@@ -70,25 +71,26 @@ def _trend(row):
     return days
 
 
-def _acquire_lock():
+def _acquire_lock(lock_file=None):
     """Try to create the lock file with O_CREAT|O_EXCL.
 
     If the existing lock is stale (>1800 s), remove it once and retry.
     Returns True on success, False if another process holds a fresh lock.
     """
+    lock_file = lock_file or _LOCK_FILE
     try:
-        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         os.close(fd)
         return True
     except FileExistsError:
         pass
     # Existing lock: check staleness
     try:
-        mtime = os.path.getmtime(_LOCK_FILE)
+        mtime = os.path.getmtime(lock_file)
         if (datetime.now(timezone.utc).timestamp() - mtime) > _LOCK_STALE_S:
-            os.remove(_LOCK_FILE)
+            os.remove(lock_file)
             # One retry: try again with O_CREAT|O_EXCL
-            fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             os.close(fd)
             return True
     except OSError:
@@ -96,10 +98,10 @@ def _acquire_lock():
     return False
 
 
-def _remove_lock():
+def _remove_lock(lock_file=None):
     """Best-effort removal of the lock file."""
     try:
-        os.remove(_LOCK_FILE)
+        os.remove(lock_file or _LOCK_FILE)
     except OSError:
         pass
 
@@ -194,12 +196,86 @@ def _serve_from_cache():
     )
 
 
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DRAFTING_GROUP = "drafting-model"
+
+
+def _valid_day(text):
+    """True for an empty filter or a real YYYY-MM-DD date."""
+    if not text:
+        return True
+    if not _DAY_RE.match(text):
+        return False
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _drafting_paths(frm, to):
+    key = f"{frm or 'recent'}_{to or 'now'}"
+    base = os.path.join(_CACHE_DIR, f"failures-drafting-{key}")
+    return base + ".json", base + ".lock"
+
+
+def _serve_drafting(frm, to):
+    """The Drafting model grouping (FF-5), cached per date range like the cause rows.
+
+    Returns (body, status). body: status ok | refreshing | error, models, turnsSource, turnsError, from, to, message.
+    A model-stats.db that cannot be read is not an error here: the body carries turnsError and the pieces still show.
+    """
+    empty = {"models": [], "turnsSource": None, "turnsError": None, "from": frm, "to": to, "computedAt": None, "ageMinutes": None}
+    if not _valid_day(frm) or not _valid_day(to):
+        return dict(empty, status="error", message="Dates must be real days written YYYY-MM-DD."), 400
+    cache_file, lock_file = _drafting_paths(frm, to)
+    try:
+        age = datetime.now(timezone.utc).timestamp() - os.path.getmtime(cache_file)
+        if age < _FRESHNESS_S:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("error"):
+                return dict(empty, status="error", message=data["error"]), 200
+            return dict(empty, status="ok", models=data.get("models") or [], turnsSource=data.get("turnsSource"),
+                        turnsError=data.get("turnsError"), computedAt=data.get("computedAt"),
+                        ageMinutes=round(age / 60), **{"from": data.get("from") or frm, "to": data.get("to") or to}), 200
+    except (OSError, ValueError):
+        pass
+    if not _acquire_lock(lock_file):
+        try:
+            running = round((datetime.now(timezone.utc).timestamp() - os.path.getmtime(lock_file)) / 60)
+        except OSError:
+            running = 0
+        message = f"Refresh in progress, started {running} minutes ago. A refresh that died is retried by the first page load after {_LOCK_STALE_S // 60} minutes."
+        return dict(empty, status="refreshing", message=message), 200
+    args = ["node", _CLI, "--drafting-model", "--cache", cache_file, "--lock", lock_file]
+    if frm:
+        args += ["--from", frm]
+    if to:
+        args += ["--to", to]
+    try:
+        Popen(args, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
+    except OSError as exc:
+        _remove_lock(lock_file)
+        return dict(empty, status="error", message=str(exc)), 200
+    return dict(empty, status="refreshing", message="Refreshing in background"), 200
+
+
 @failures_bp.route("/failures")
 def failures_page():
     """The Failures page (the dashboard's Failures tab shows it): the cached rows, each with its 7-day trend.
 
     ?group=grill-model shows the Feature Forge pieces grouped by the model that grilled their feature (FF-3) instead.
     """
+    if request.args.get("group", "") == _DRAFTING_GROUP:
+        frm, to = request.args.get("from", "").strip(), request.args.get("to", "").strip()
+        body, status = _serve_drafting(frm, to)
+        return render_template(
+            "failures.html",
+            rows=[], resolved={}, days=_TREND_DAYS, group=_DRAFTING_GROUP, grillModels=[],
+            drafting=body, dateFrom=frm, dateTo=to,
+            status=body.get("status"), ageMinutes=body.get("ageMinutes"), message=body.get("message"),
+        ), status
     body, status = _serve_from_cache()
     rows = [dict(r, trend=_trend(r)) for r in (body.get("rows") or [])]
     return render_template(
@@ -213,6 +289,13 @@ def failures_page():
         ageMinutes=body.get("ageMinutes"),
         message=body.get("message"),
     ), status
+
+
+@failures_bp.route("/failures/drafting-model.json")
+def failures_drafting_json():
+    """The Drafting model grouping as JSON (?from=YYYY-MM-DD&to=YYYY-MM-DD, both optional)."""
+    body, status = _serve_drafting(request.args.get("from", "").strip(), request.args.get("to", "").strip())
+    return jsonify(body), status
 
 
 @failures_bp.route("/failures.json")
