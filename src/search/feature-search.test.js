@@ -94,7 +94,7 @@ function makeModel({ queries, labelFor = () => ({ label: 'learn', reason: 'ideas
     const labels = [];
     for (const m of prompt.matchAll(/^\[(\d+)\] (\S+) /gm)) {
       const l = labelFor(m[2]);
-      if (l) labels.push({ i: Number(m[1]), ...l });
+      if (l) labels.push({ i: Number(m[1]), name: m[2], ...l });
     }
     return JSON.stringify({ labels });
   };
@@ -536,7 +536,7 @@ function makeBusyModel({ queries, labelAnswers = [], queryError = null, prompts 
     }
     const a = labelAnswers[labelCall++];
     if (a instanceof Error) throw a;
-    const labels = [...prompt.matchAll(/^\[(\d+)\] (\S+) /gm)].map((m) => ({ i: Number(m[1]), label: 'learn', reason: 'ideas only' }));
+    const labels = [...prompt.matchAll(/^\[(\d+)\] (\S+) /gm)].map((m) => ({ i: Number(m[1]), name: m[2], label: 'learn', reason: 'ideas only' }));
     return JSON.stringify({ labels });
   };
 }
@@ -701,4 +701,131 @@ test('short github queries that all return zero give nothing-found', async () =>
     callModel: makeModel({ queries: [{ source: 'github-repos', text: 'one two three' }] }),
   }));
   assert.equal(r.status, 'nothing-found');
+});
+
+// ---------- label numbering and name check (prior-art labels landed on the wrong rows) ----------
+
+// Model stub for the label step. answer(items, call) gets the rows shown in that prompt as [{ k, name }] (k = the number in the
+// brackets) and returns the label entries; every entry it builds carries reason = the row name so a misplaced label shows.
+function makeLabelModel({ queries, answer, prompts = [] }) {
+  let call = 0;
+  return async (prompt, meta) => {
+    prompts.push({ prompt, meta });
+    if (meta.phase === 'queries') return JSON.stringify({ queries });
+    const items = [...prompt.matchAll(/^\[(\d+)\] (\S+) /gm)].map((m) => ({ k: Number(m[1]), name: m[2] }));
+    const r = await answer(items, call++);
+    return JSON.stringify({ labels: r });
+  };
+}
+const good = (it, over = {}) => ({ i: it.k, name: it.name, label: 'learn', reason: it.name, ...over });
+const manyRows = (n) => Array.from({ length: n }, (_, i) => ({ name: `acme/r${i}`, description: 'x'.repeat(150) }));
+const labelPrompts = (prompts) => prompts.filter((p) => p.meta.phase === 'label');
+const Q = [{ source: 'github-repos', text: 'q' }];
+
+describe('label numbering and name check', () => {
+  test('real failure shape: every batch is numbered from 0 in its prompt, answers from 0 label the right rows', async () => {
+    const f = makeFeature();
+    const prompts = [];
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: manyRows(160) } }),
+      callModel: makeLabelModel({ queries: Q, prompts, answer: (items) => items.map((it) => good(it)) }),
+    }));
+    const lp = labelPrompts(prompts);
+    assert.ok(lp.length >= 3, `160 rows need several batches (got ${lp.length})`);
+    const later = lp[lp.length - 1].prompt;
+    assert.match(later, /^\[0\] acme\/r\d+ /m, 'a later batch starts again at [0]');
+    assert.equal(r.status, 'done');
+    assert.equal(lp.length, prompts.filter((p) => p.meta.phase === 'label').length);
+    assert.equal(r.rows.length, 160);
+    for (const row of r.rows) assert.equal(row.reason, row.name, `${row.name} got another row's label`);
+    assert.doesNotMatch(fs.readFileSync(f.file, 'utf8'), /\(failed:/);
+  });
+
+  test('a correct answer labels everything with one call per batch and no re-ask', async () => {
+    const f = makeFeature();
+    const prompts = [];
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }, { name: 'acme/c' }] } }),
+      callModel: makeLabelModel({ queries: Q, prompts, answer: (items) => items.map((it) => good(it)) }),
+    }));
+    assert.equal(r.status, 'done');
+    assert.equal(labelPrompts(prompts).length, 1);
+    assert.deepEqual(r.rows.map((x) => x.reason).sort(), ['acme/a', 'acme/b', 'acme/c']);
+  });
+
+  test('a batch that skips one row: that row is asked again once, alone, and labelled', async () => {
+    const f = makeFeature();
+    const prompts = [];
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }, { name: 'acme/c' }] } }),
+      callModel: makeLabelModel({ queries: Q, prompts, answer: (items, call) => items.filter((it) => !(call === 0 && it.name === 'acme/b')).map((it) => good(it)) }),
+    }));
+    const lp = labelPrompts(prompts);
+    assert.equal(lp.length, 2);
+    assert.match(lp[1].prompt, /^\[0\] acme\/b /m);
+    assert.doesNotMatch(lp[1].prompt, /acme\/a|acme\/c/);
+    assert.equal(r.status, 'done');
+    assert.deepEqual(r.rows.map((x) => x.reason).sort(), ['acme/a', 'acme/b', 'acme/c']);
+  });
+
+  test('a row skipped twice is re-asked only once and the search is failed with the unlabelled count', async () => {
+    const f = makeFeature();
+    const prompts = [];
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
+      callModel: makeLabelModel({ queries: Q, prompts, answer: (items) => items.filter((it) => it.name !== 'acme/b').map((it) => good(it)) }),
+    }));
+    assert.equal(labelPrompts(prompts).length, 2);
+    assert.equal(r.status, 'failed');
+    assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: labelling \(failed: the model left 1 result\(s\) unlabelled\)$/m);
+  });
+
+  test('a stub that echoes the wrong name leaves the row unlabelled, never mislabelled', async () => {
+    const f = makeFeature();
+    const prompts = [];
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }, { name: 'acme/c' }] } }),
+      // the number is right but the name belongs to the next row: the answer for acme/b is for another row
+      callModel: makeLabelModel({ queries: Q, prompts, answer: (items) => items.map((it) => good(it, it.name === 'acme/b' ? { name: 'acme/c', reason: 'wrong' } : {}))}),
+    }));
+    assert.equal(r.status, 'failed');
+    const b = r.rows.find((x) => x.name === 'acme/b');
+    assert.equal(b.label, null);
+    assert.match(fs.readFileSync(f.file, 'utf8'), /^- acme\/b .*\| reason: not labelled$/m);
+    assert.ok(!r.rows.some((x) => x.reason === 'wrong'));
+    assert.match(fs.readFileSync(f.file, 'utf8'), /left 1 result\(s\) unlabelled/);
+  });
+
+  test('an answer without a name, or numbered by global row index, labels nothing', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: manyRows(70) } }),
+      callModel: makeLabelModel({ queries: Q, answer: (items) => items.map((it) => ({ i: it.k + 1000, name: it.name, label: 'use', reason: 'x' })).concat(items.map((it) => ({ i: it.k, label: 'use', reason: 'no name' }))) }),
+    }));
+    assert.equal(r.status, 'failed');
+    assert.match(fs.readFileSync(f.file, 'utf8'), /left 70 result\(s\) unlabelled/);
+  });
+
+  test('a negative number is ignored and a name that differs only in case or spaces still matches', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
+      callModel: makeLabelModel({ queries: Q, answer: (items) => [{ i: -1, name: 'acme/a', label: 'use', reason: 'neg' }, ...items.map((it) => good(it, { name: ` ${it.name.toUpperCase()} ` }))] }),
+    }));
+    assert.equal(r.status, 'done');
+    assert.deepEqual(r.rows.map((x) => x.reason).sort(), ['acme/a', 'acme/b']);
+  });
+
+  test('the GPU going busy during the re-ask keeps the labels already made and says pending', async () => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
+      callModel: makeLabelModel({ queries: Q, answer: (items, call) => { if (call === 1) throw arbiterCancelled(); return items.filter((it) => it.name !== 'acme/b').map((it) => good(it)); } }),
+    }));
+    assert.equal(r.status, 'done');
+    const text = fs.readFileSync(f.file, 'utf8');
+    assert.match(text, /^- model: labels: pending \(GPU busy\), 1 of 2 result\(s\) not labelled yet$/m);
+    assert.match(text, /^- acme\/a .*\| reason: acme\/a$/m);
+    assert.match(text, /^- acme\/b .*\| reason: not labelled yet \(GPU busy\)$/m);
+  });
 });

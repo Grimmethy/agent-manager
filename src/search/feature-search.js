@@ -233,8 +233,9 @@ function buildLabelPrompt(featureText, described) {
     'Label each search result for the feature below.',
     'use = it already does the feature, adopt it instead of building; adapt = a good base to change;',
     'learn = worth reading for ideas only; ignore = not relevant.',
-    'Give one short line of reason for each. Label every result, by its number.',
-    'Answer with JSON only: {"labels":[{"i":0,"label":"learn","reason":"..."}]}',
+    'Give one short line of reason for each. Label every result, by the number in its [brackets]; the first one below is [0].',
+    'Copy each result\'s name exactly into "name": an answer whose name does not match its number is thrown away.',
+    'Answer with JSON only: {"labels":[{"i":0,"name":"<name of result [0]>","label":"learn","reason":"..."}]}',
     '',
     '== feature ==',
     featureText.slice(0, FEATURE_TEXT_BUDGET_CHARS / 3),
@@ -597,11 +598,16 @@ function passingResult(file) {
   return m ? m[1] : null;
 }
 
+// Each batch is numbered locally 0..n-1 (the model once answered a batch of rows 114-152 with i=0..38 and every label was
+// thrown away as "not in the batch"); a label is kept only when its number is a row of the batch AND the echoed name is that
+// row's name, so a slipped number leaves a row unlabelled, never mislabelled. Rows a batch left unlabelled are asked once more.
+const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+
 async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
   const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
+  const batches = [];
   let batch = [];
   let size = 0;
-  const batches = [];
   rows.forEach((row, i) => {
     const d = describeRow(i, row);
     if (batch.length && size + d.length > LABEL_BATCH_BUDGET_CHARS) {
@@ -609,31 +615,36 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
       batch = [];
       size = 0;
     }
-    batch.push([i, d]);
+    batch.push(i);
     size += d.length;
   });
   if (batch.length) batches.push(batch);
-  let gpuBusy = false;
-  for (const b of batches) {
+  // Asks the model about the rows at `idx` (global row indexes), numbered 0..n-1 in the prompt. Returns false when the queue is busy.
+  const ask = async (idx) => {
     let raw;
     try {
-      raw = await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' });
+      raw = await callModel(buildLabelPrompt(featureText, idx.map((g, k) => describeRow(k, rows[g]))), { phase: 'label' });
     } catch (err) {
       if (!isArbiterWait(err)) throw err;
-      gpuBusy = true; // the queue is busy: keep the labels written so far, leave the rest unlabelled
-      break;
+      return false; // the queue is busy: keep the labels written so far, leave the rest unlabelled
     }
     writeRawLog(featuresRoot, slug, 'label', raw);
     const out = parseJsonObject(raw);
     const list = out && Array.isArray(out.labels) ? out.labels : [];
-    const inBatch = new Set(b.map(([i]) => i));
     for (const l of list) {
-      const i = Number(l && l.i);
+      const k = Number(l && l.i);
       const label = String((l && l.label) || '').trim().toLowerCase();
-      if (!inBatch.has(i) || !LABELS.includes(label)) continue;
-      labelled[i].label = label;
-      labelled[i].reason = oneLine(l.reason) || 'no reason given';
+      if (!Number.isInteger(k) || k < 0 || k >= idx.length || !LABELS.includes(label) || !sameName(l.name, rows[idx[k]].name)) continue;
+      labelled[idx[k]].label = label;
+      labelled[idx[k]].reason = oneLine(l.reason) || 'no reason given';
     }
+    return true;
+  };
+  let gpuBusy = false;
+  for (const b of batches) {
+    if (!(await ask(b))) { gpuBusy = true; break; }
+    const left = b.filter((g) => !labelled[g].label);
+    if (left.length && !(await ask(left))) { gpuBusy = true; break; } // one more try for what the batch skipped or got wrong
   }
   const missing = labelled.filter((r) => !r.label).length;
   return { labelled, missing, gpuBusy };

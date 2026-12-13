@@ -105,7 +105,7 @@ test('end to end: a busy local GPU for both steps -> done, rows labelled by Haik
   const overflowPrompts = [];
   const callModel = fsearch.defaultCallModel({
     call: async () => { throw new Error(ARBITER_BUSY); },
-    overflow: async (o) => { overflowPrompts.push(o.prompt); return overflowPrompts.length === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"label":"learn","reason":"close match"}]}' }; },
+    overflow: async (o) => { overflowPrompts.push(o.prompt); return overflowPrompts.length === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"name":"acme/queue","label":"learn","reason":"close match"}]}' }; },
   });
   const r = await fsearch.runFeatureSearch(runOpts(f, callModel));
   assert.equal(r.status, 'done');
@@ -132,7 +132,7 @@ test('end to end: the local model answers -> no overflow and no overflow line', 
   let overflowCalls = 0;
   let n = 0;
   const callModel = fsearch.defaultCallModel({
-    call: async () => { n += 1; return n === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"label":"learn","reason":"ok"}]}' }; },
+    call: async () => { n += 1; return n === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"name":"acme/queue","label":"learn","reason":"ok"}]}' }; },
     overflow: async () => { overflowCalls += 1; return { response: '{}' }; },
   });
   const r = await fsearch.runFeatureSearch(runOpts(f, callModel));
