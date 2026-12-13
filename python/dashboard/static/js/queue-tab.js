@@ -308,6 +308,7 @@ async function renderQueueTab(state) {
       <td>${t.domain || ''}/${t.source || ''}</td>
       <td>${staleChip}${trimChip}${detailCell}</td>
       ${showArchiveRequeue ? `<td>
+        ${state === 'blocked' ? `<div class="task-answer-row" style="display:flex;gap:4px;margin-bottom:4px"><input type="text" class="task-answer-input" placeholder="Answer for the blocker" style="min-width:160px"><button type="button" class="secondary task-answer-btn" data-id="${escapeAttr(t.id)}">Answer and requeue</button></div>` : ''}
         <button type="button" class="secondary task-archive-btn" data-id="${escapeAttr(t.id)}">Archive</button>
         <button type="button" class="secondary task-requeue-btn" data-id="${escapeAttr(t.id)}">Requeue</button>
         ${rereviewBtn}
@@ -361,6 +362,25 @@ async function renderQueueTab(state) {
               : `Deny the delete in '${btn.dataset.id}'? This gives up on the batch entirely -- nothing in it (including any non-delete items in the same batch) will be applied.`)
         : `Archive '${btn.dataset.id}'? This frees up its underlying item for reconsideration but does not apply anything.`;
     btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'archive', msg); };
+  });
+  // Answer and requeue (blocked rows only): the answer text is trimmed and empty input is
+  // rejected client-side, so no request goes out. The POST goes through postTaskAction, so
+  // a 200 re-renders this tab and a 400/404 alerts and leaves the row untouched. Clicks stop
+  // propagating so the row's own open-detail handler does not fire.
+  main.querySelectorAll('.task-answer-input').forEach((input) => {
+    input.onclick = (e) => e.stopPropagation();
+  });
+  main.querySelectorAll('.task-answer-btn').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const input = btn.parentElement.querySelector('.task-answer-input');
+      const text = (input ? input.value : '').trim();
+      if (!text) {
+        showToast('Enter an answer before requeueing.', 'error');
+        return;
+      }
+      postTaskAction(state, btn.dataset.id, 'answer', null, { answer: text });
+    };
   });
   main.querySelectorAll('.task-done-btn').forEach((btn) => {
     btn.onclick = (e) => {
