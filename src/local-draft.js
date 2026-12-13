@@ -1219,6 +1219,7 @@ async function runPlanPass(task, {
   if (principles) {
     const gate = await enforcePrinciples(task, {
       loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
+      repoRoot: task.generatedForRepoRoot || getConfig().repoRoot,
       replan: async (problem) => {
         const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan });
         const startedAt = new Date().toISOString();
