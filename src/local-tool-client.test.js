@@ -2379,6 +2379,31 @@ test('read-only sibling: write_file and edit_file refuse it (file unchanged) whi
   });
 });
 
+test('read-only sibling: a root resolved from a NON-core task (registry sibling) is listed readOnly and every write tool refuses it', () => {
+  siblingFixture((mod, dir, sib) => {
+    const regPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ltc-reg-')), 'projects.json');
+    fs.writeFileSync(regPath, JSON.stringify([{ repoRoot: sib, label: 'sib' }, { repoRoot: dir, label: 'own' }]));
+    const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+    try {
+      const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
+      const ro = resolveReadOnlySiblingRoots({ repoRoot: dir, worktreeDir: dir });
+      assert.deepEqual(ro, [sib]);
+      const h = mod.buildToolHandlers([dir, ...ro], dir, ro);
+      assert.equal(h.list_roots().roots.find((r) => r.path === sib).readOnly, true);
+      const w = mod.buildWriteToolHandlers([dir], dir, ro);
+      const target = path.join(sib, 'server', 'core', 'gpu.py');
+      const before = fs.readFileSync(target, 'utf8');
+      assert.match(w.write_file({ path: target, content: 'pwned' }).error, /read-only sibling repo/);
+      assert.match(w.edit_file({ path: target, find: 'acquire', replace: 'x' }).error, /read-only sibling repo/);
+      assert.equal(fs.readFileSync(target, 'utf8'), before);
+      assert.match(h.read_file({ path: path.join(sib, '.env') }).error, /credential-looking file/);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+    }
+  });
+});
+
 test('read-only sibling: run_bash can read it but a write into it fails, while writing in the primary repo works', () => {
   siblingFixture((mod, dir, sib) => {
     const w = mod.buildWriteToolHandlers([dir], dir, [sib]);
