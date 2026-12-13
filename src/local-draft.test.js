@@ -3178,6 +3178,25 @@ test('draftTask does NOT retry when a candidate-fulfillment implement response i
   });
 });
 
+test('draftTask: a decompose split that drops a named failure state is blocked once and the task is marked sent back (decompose coverage)', async () => {
+  await withFixtureRepo(async (draftTask) => {
+    const task = {
+      id: 'obs-fix-decompose-coverage', domain: 'default', source: 'observability_fix', title: 'test',
+      promptContext: {
+        candidateId: 'AC-1', title: 'x', files: ['src/x.js'],
+        fetchedFiles: [{ path: 'src/x.js', content: 'function real() {\n  return 1;\n}\n' }],
+        body: 'Files: src/x.js',
+        rawText: 'Failure states: the route refuses the write; the sync to the dashboard fails.',
+      },
+    };
+    const split = [{ title: 'a', rawText: 'Handle the case where the route refuses the write.' }, { title: 'b', rawText: 'Add the file src/y.js.' }];
+    const localCall = async () => ({ response: `plan text RESOLUTION: decompose\n\`\`\`json\n${JSON.stringify(split)}\n\`\`\``, degenerate: null, attempts: 1 });
+    await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn() });
+    assert.equal(task.decomposeCoverageSentBack, true);
+    assert.match(String(task.blockedReason), /Decompose coverage:.*sync to the dashboard fails/);
+  });
+});
+
 test('draftTask does NOT retry an advisoryProse source\'s normal candidate write-up (not a JSON/FALSE-POSITIVE shape by design)', async () => {
   await withFixtureRepo(async (draftTask) => {
     const { updateTaskSource } = require('./task-source-registry.js');

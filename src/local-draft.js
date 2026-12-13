@@ -1706,6 +1706,7 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
     for (const note of decomposeGate.advisories) appendHistoryEvent(task, 'advisory', String(note).slice(0, 500));   // report mode of the piece contract check: noted, never blocking
   }
   if (decomposeGate && decomposeGate.verdict === 'blocked') {
+    if (decomposeGate.markCoverageSentBack) task.decomposeCoverageSentBack = true;   // decompose-coverage: sent back once, the next split passes with an advisory
     const blockedReason = String(decomposeGate.reason || '(no detail)').slice(0, 500);
     recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
     appendHistoryEvent(task, 'blocked', blockedReason);

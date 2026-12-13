@@ -18,6 +18,7 @@
 
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
+const { checkDecomposeCoverage } = require('./decompose-coverage.js');
 
 const HUB_PIECE_PREFIX = 'A piece of a hub is never split into a hub of its own.';
 const REQUIRED_PREFIX = 'Missing required sub-task JSON array of {title, rawText} objects for resolution=decompose.';
@@ -302,6 +303,12 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
   if (problem) {
     return { verdict: 'blocked', reason: `${REQUIRED_PREFIX} Invalid array: ${problem}.`, excerpt };
   }
+  // Coverage (src/decompose-coverage.js): every failure state and the live check the request names is in some piece, else sent back once.
+  const coverage = checkDecomposeCoverage(task, arr);
+  if (coverage && coverage.verdict === 'blocked') {
+    return { verdict: 'blocked', reason: coverage.reason, excerpt, markCoverageSentBack: true };
+  }
+  const coverageNotes = coverage && Array.isArray(coverage.advisories) ? coverage.advisories : [];
   const mode = pieceContractMode();
   if (mode !== 'off') {
     const findings = pieceContractFindings(arr);
@@ -311,7 +318,7 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       if (mode === 'refuse') {
         return { verdict: 'blocked', reason: `A piece's text contradicts its own contract: ${detail}. Rewrite the piece so the instruction and the contract agree.`, excerpt };
       }
-      return { verdict: 'pass', advisories: [`piece-contract check (report mode, nothing refused): ${detail}${findings.length > 1 ? `; ${findings.length - 1} more piece(s) flagged` : ''}`], excerpt };
+      return { verdict: 'pass', advisories: [...coverageNotes, `piece-contract check (report mode, nothing refused): ${detail}${findings.length > 1 ? `; ${findings.length - 1} more piece(s) flagged` : ''}`], excerpt };
     }
   }
   // Language / cross-repo validation (only when a repo profile is supplied).
@@ -326,6 +333,7 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
       excerpt,
     };
   }
+  if (coverageNotes.length) return { verdict: 'pass', advisories: coverageNotes, excerpt };
   return null;
 }
 
