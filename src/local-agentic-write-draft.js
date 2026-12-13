@@ -190,11 +190,13 @@ function isEnabled() {
 // exactly the ambiguous case a Literal type would forbid, so it's now qualified the same
 // way "api[\s_-]?keys?" already was (never a bare "key").
 const EXTERNAL_DEP_MARKERS = [
-  { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(a\s+)?(new\s+)?(git\s+)?repo(sitory)?\b/i },
+  // 2026-12-13: all 5 records this gate had stopped were false positives. A repo ask needs an article or 'new' (bare 'Create repo' is a button name), and
+  // a git-remote ask needs a command ('the git remote cannot be reached' describes a condition).
+  { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(?:(?:a|an|the)\s+(?:new\s+)?|new\s+)(git\s+)?repo(sitory)?\b/i },
   { label: 'hosting/deploying/publishing', severity: 'hard', re: /\b(host|deploy|publish)\s+(at|to)\s+\S/i },
   // HUB0959-02: a git-remote hit also needs an imperative action form in the scoped text (isGitRemoteAction), so a bare mention of the remote
   // ('the origin remote', 'git remote -v output') no longer blocks.
-  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(remote|push|clone)\b/i, confirm: isGitRemoteAction },
+  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(push|clone|remote\s+(add|set-url))\b/i, confirm: isGitRemoteAction },
   { label: 'credentials/API keys/tokens/secrets', severity: 'soft', re: /\b(credentials?|api[\s_-]?keys?|secrets?|(?:api|auth(?:entication)?|access|bearer|session|oauth|personal[\s_-]access)[\s_-]?tokens?)\b/i },
   // 2026-09-11 (screaminggoatclubmt, from two real blocked hub-children -- adhoc-add-
   // node-test-coverage-for-scopecomplexitygate-1789097760618-2 and adhoc-exclude-turn-
@@ -285,8 +287,20 @@ function isResultHandlingMention(text, matchIndex, matchLength) {
   return RESULT_NOUN_RE.test(text.slice(matchIndex + matchLength, matchIndex + matchLength + 80));
 }
 
+// A hit inside double quotes on its own line is a phrase being talked about ('was read as "create a repo"'), not a request. Seen 2026-12-13: a task
+// to add filing checks was blocked by the very false positive it quoted. Only double quotes: apostrophes are ordinary prose.
+function isQuotedMention(text, matchIndex, matchLength) {
+  const lineStart = text.lastIndexOf('\n', matchIndex) + 1;
+  const lineEnd = text.indexOf('\n', matchIndex);
+  const before = text.slice(lineStart, matchIndex);
+  const after = text.slice(matchIndex + matchLength, lineEnd === -1 ? text.length : lineEnd);
+  const inStraight = (before.split('"').length - 1) % 2 === 1 && after.includes('"');
+  const inCurly = before.lastIndexOf('\u201c') > before.lastIndexOf('\u201d') && after.includes('\u201d');
+  return inStraight || inCurly;
+}
+
 function isIgnorableMention(text, m) {
-  return isDocContentMention(text, m.index) || isResultHandlingMention(text, m.index, m[0].length);
+  return isDocContentMention(text, m.index) || isResultHandlingMention(text, m.index, m[0].length) || isQuotedMention(text, m.index, m[0].length);
 }
 
 function firstGenuineMatch(marker, text) {

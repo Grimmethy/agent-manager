@@ -1157,3 +1157,25 @@ test('implementTurnsOf records turns, model, cap and what stopped the run; the i
   const dc = fs.readFileSync(path.join(__dirname, 'lib', 'draft-context.js'), 'utf8');
   assert.equal((dc.match(/resolution=\$\{task\.adhocResolution\}\$\{turnsNote\(task\)\}/g) || []).length, 2);
 });
+
+test('external-state gate: a phrase quoted in double quotes is a mention, not a request', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'add filing checks', promptContext: { rawText } });
+  assert.equal(of('1 was read as "create a repo" when it meant the Create button.'), null);
+  assert.equal(of('1 was read as “create a repo” when it meant the Create button.'), null);
+  // a real request still blocks: unquoted, after a closed quote, or with an unpaired quote before it
+  assert.equal(of('Then create a new repo for the plugin.').severity, 'hard');
+  assert.equal(of('Press "Save", then create a repo, then "Done".').severity, 'hard');
+  assert.equal(of('A 12" board. Then create a repo for it.').severity, 'hard');
+  assert.equal(of('He said "create a repo" twice. Now create a repo for real.').severity, 'hard');
+});
+
+test('external-state gate: a button named "Create repo" and "git remote" as a noun are not requests', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'fix a screen', promptContext: { rawText } });
+  assert.equal(of('I used Repo -> Create repo -> Create now.'), null);
+  assert.equal(of('Create repo cannot make a public repo.'), null);
+  assert.equal(of('When the git remote cannot be reached, run git fetch again later.'), null);
+  for (const real of ['create a repo', 'Create the new repository', 'create new repo', 'git init repo then init a git repo']) assert.equal(of(real).severity, 'hard', real);
+  for (const real of ['git push origin main', 'git remote add origin /tmp/x', 'git remote set-url origin /tmp/x']) assert.equal(of(real).label, 'a git remote operation', real);
+});
