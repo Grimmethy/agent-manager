@@ -92,7 +92,7 @@ const READMIT_CLEAN_SLATE_FIELDS = [
   // share one counter).
   'needsClarification', 'localRejectCount', 'ncTriageAttempts', 'ncTriageBucketAttempts', 'ncTriageDecision', 'ncTriageReviewedAt',
   'retryableDraftBlock', 'turnBudgetExhausted', 'turnBudgetExhaustedBefore',
-  'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals',
+  'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals', 'redoSplit',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage', 'claimedAt',
   'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff',
   'adhocDiffSubstanceFeedback', 'adhocNoChangesClaimFeedback', 'premiseReadmitCount',
@@ -824,6 +824,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
           task.priorRejectionFeedback = rejectionReasons;
         }
         task.localRejectCount = retryCount + 1;
+        task.redoSplit = true; // the preliminary size check splits again with these reasons (lib/draft-context.js)
         task.blockedStage = 'queue';
         task.blockedReason = '';
         appendHistoryEvent(task, 'requeued', `decompose plan rejected (attempt ${task.localRejectCount}/${MAX_LOCAL_REJECT_RETRIES}) -- requeued for redraft`);
