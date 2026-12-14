@@ -318,16 +318,26 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- leaf-lock (${task.id})`);
     return false;
   }
-  const isFreshAdhoc = !task.localRejectCount
+  // A split that review rejected is redone once with the reviewers' reasons (reject-retry-check sets redoSplit), instead of building the
+  // whole task just because it now carries a reject count. Consumed here: a later rejection sets it again, under the same retry limit.
+  const redoSplit = task.redoSplit === true;
+  delete task.redoSplit;
+  const neverRejected = !task.localRejectCount
     && !(Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length)
+    && task.adhocResolution !== 'decompose';
+  const isFreshAdhoc = (redoSplit || neverRejected)
     && !task.rescopedFromDecompose
     && !task.autoDecomposeCount
     && !task.atomic // a file-decompose child IS the output of a decomposition -- re-splitting it loops
     && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
     && !isFeatureForgeTask(task) // a Feature Forge piece (promptContext.raisedFrom) is already a decomposition leaf -- never split it again here
-    && !shapeBlocksDecompose(task) // a one-file-fix (task-shape.js) is off the table for the preliminary split
-    && task.adhocResolution !== 'decompose';
+    && !shapeBlocksDecompose(task); // a one-file-fix (task-shape.js) is off the table for the preliminary split
   if (preliminaryDecomposeEnabled && isFreshAdhoc) {
+    if (redoSplit) {
+      const reasons = (Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : []).map((r) => `- ${r}`);
+      task._decomposeHint = [task._decomposeHint, 'A previous split of this task was rejected by review. Make a new split that fixes every reason:', ...reasons]
+        .filter(Boolean).join('\n');
+    }
     const split = await ctx.maybeLocked(ctx.resolvedCallIsLocal !== false, () => runDecomposePassIfAvailable(task, { mode: 'preliminary', call: ctx.resolvedLocalCall }), 'decompose-check');
     delete task._decomposeHint; // transient -- consumed by preliminaryPrompt above; never persist
     if (split && split.subTasks.length >= 2) {
@@ -338,6 +348,9 @@ async function runPreliminaryDecomposeGate(task, ctx) {
       task.implementResponse = `Preliminary size check: this task spans ${split.subTasks.length} independent pieces, so it was decomposed before any implementation attempt.\n\n${formatSubTaskProposalsForReview(split.subTasks)}`;
       concludeDraft(task);
       return true;
+    }
+    if (redoSplit) {
+      appendHistoryEvent(task, 'implement-started', 'adhoc: redo of the rejected split produced no split -- building the whole task');
     }
   }
   return false;
