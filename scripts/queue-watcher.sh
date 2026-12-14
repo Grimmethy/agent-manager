@@ -43,6 +43,7 @@ PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
 BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
+REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
 
 # HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
 HOME_LOGS="${AGENT_MANAGER_WATCHDOG_LOG_DIR:-${HOME}/.local/state/agent-manager/watchdog-logs}"
@@ -594,6 +595,10 @@ while :; do
     if [[ -n "$done_archive_output" ]]; then
       printf '[watchdog] %s\n' "$done_archive_output" >&2
     fi
+
+    # Repository upkeep (src/repo-upkeep.js): a full `git gc` for a registered repo whose automatic gc is stuck or has too many loose objects. Detached and
+    # single-instance at idle priority (a run can take minutes). Off until `touch ~/.local/state/agent-manager/repo-upkeep/enabled`.
+    start_singleton_bg "$REPO_UPKEEP_LOCK" "${HOME_LOGS}/repo-upkeep.log" node "${PACKAGE_SRC_DIR}/repo-upkeep.js"
 
     # Daily project-graph rebuild (Grimmethy, 2026-08-19: "This should be a daily task so
     # that the review steps keep up with the project" -- graph.json/community-coverage.json
