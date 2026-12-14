@@ -48,13 +48,34 @@ def api_new_task():
     if not repo:
         abort(400, description="repo must name a registered project")
 
-    matches = [
+    # Match by repoRoot first (primary key). If that uniquely identifies a project, use it.
+    # Otherwise fall back to matching by label. If the label is ambiguous (shared by
+    # multiple entries), refuse with a 400 that lists both repoRoots so the caller can
+    # disambiguate by sending the actual repoRoot instead.
+    matches_by_root = [
         e for e in read_project_registry()
-        if isinstance(e, dict) and e.get("label") == repo and e.get("repoRoot") and e.get("pipelineDir")
+        if isinstance(e, dict) and e.get("repoRoot") == repo and e.get("pipelineDir")
     ]
-    if len(matches) != 1:
-        abort(400, description="repo must be exactly one registered project label")
-    entry = matches[0]
+    if len(matches_by_root) == 1:
+        entry = matches_by_root[0]
+    else:
+        matches_by_label = [
+            e for e in read_project_registry()
+            if isinstance(e, dict) and e.get("label") == repo and e.get("repoRoot") and e.get("pipelineDir")
+        ]
+        if len(matches_by_label) == 1:
+            entry = matches_by_label[0]
+        elif len(matches_by_label) > 1:
+            roots = [e["repoRoot"] for e in matches_by_label]
+            return (
+                jsonify({"message": f"Label '{repo}' matches multiple registered projects: {', '.join(roots)}"}),
+                400,
+            )
+        else:
+            return (
+                jsonify({"message": "repo must be exactly one registered project label"}),
+                400,
+            )
 
     if _same_dir(entry["repoRoot"], get_active_repo_root()):
         abort(400, description="the active project is not a valid target for a new task")
