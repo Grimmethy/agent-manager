@@ -6,7 +6,25 @@ const {
   classifyBlockedTask, categorizeBlockedReason, hasZeroHitHarnessSearch, hasUnreliableGrounding,
   hasInvalidPremise, hasFabricatedFilePath, hasFabricatedSymbolCitation, hasNoContextFiles, signatureForTask,
   findClassifier, REASON_CATEGORIES, isInfraError,
+  formatUngroundedPathMessage, UNGROUNDED_PATH_TEMPLATE,
 } = require('./blocked-task-classifiers.js');
+
+// HUB0957 · 2/2: the ungrounded-path message keeps its exact contract wording.
+test('formatUngroundedPathMessage fills <path> in the exact contract string', () => {
+  assert.equal(
+    formatUngroundedPathMessage('src/x.js'),
+    'Ungrounded draft: the draft cites `src/x.js` as a real file, but that path is not among the files the harness search actually found',
+  );
+  assert.equal(UNGROUNDED_PATH_TEMPLATE.split('<path>').length, 2);
+});
+
+test('formatUngroundedPathMessage inserts a path containing $& literally', () => {
+  assert.match(formatUngroundedPathMessage('a$&b.js'), /cites `a\$&b\.js` as a real file/);
+});
+
+test('formatUngroundedPathMessage throws TypeError for a non-string path', () => {
+  assert.throws(() => formatUngroundedPathMessage(5), TypeError);
+});
 
 test('classifyBlockedTask recognizes a pre-stamped external-dependency task as environment-side, non-retryable', () => {
   const task = { needsClarification: { reason: 'external-dependency', openQuestions: ['x'] } };
