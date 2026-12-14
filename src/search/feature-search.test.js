@@ -207,15 +207,17 @@ test('failed: the model wrote no usable queries, or the model call threw', async
   assert.match(fs.readFileSync(f.file, 'utf8'), /\(failed: model down in queries\)$/m);
 });
 
-test('failed: a result the model did not label makes the search failed', async () => {
+test('a result the model did not label stays unlabelled; the labelled ones are kept and the search is done', async () => {
   const f = makeFeature();
   const r = await runFeatureSearch(base(f, {
     gh: makeGh({ repos: { q: [{ name: 'acme/a' }, { name: 'acme/b' }] } }),
     callModel: makeModel({ queries: [{ source: 'github-repos', text: 'q' }], labelFor: (name) => (name === 'acme/a' ? { label: 'learn', reason: 'ok' } : null) }),
   }));
-  assert.equal(r.status, 'failed');
+  assert.equal(r.status, 'done');
   const text = fs.readFileSync(f.file, 'utf8');
-  assert.match(text, /^- model: labelling \(failed: the model left 1 result\(s\) unlabelled\)$/m);
+  assert.match(text, /^- model: labels: 1 of 2 result\(s\) not labelled, the model skipped them$/m);
+  assert.doesNotMatch(text, /\(failed:/);
+  assert.match(text, /^- acme\/a .*\| reason: ok$/m);
   assert.match(text, /^- acme\/b .*\| label: learn \|.*\| reason: not labelled$/m);
 });
 
@@ -768,7 +770,7 @@ describe('label numbering and name check', () => {
     assert.deepEqual(r.rows.map((x) => x.reason).sort(), ['acme/a', 'acme/b', 'acme/c']);
   });
 
-  test('a row skipped twice is re-asked only once and the search is failed with the unlabelled count', async () => {
+  test('a row skipped twice is not asked a third time; the search is done and says how many are unlabelled', async () => {
     const f = makeFeature();
     const prompts = [];
     const r = await runFeatureSearch(base(f, {
@@ -776,8 +778,8 @@ describe('label numbering and name check', () => {
       callModel: makeLabelModel({ queries: Q, prompts, answer: (items) => items.filter((it) => it.name !== 'acme/b').map((it) => good(it)) }),
     }));
     assert.equal(labelPrompts(prompts).length, 2);
-    assert.equal(r.status, 'failed');
-    assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: labelling \(failed: the model left 1 result\(s\) unlabelled\)$/m);
+    assert.equal(r.status, 'done');
+    assert.match(fs.readFileSync(f.file, 'utf8'), /^- model: labels: 1 of 2 result\(s\) not labelled, the model skipped them$/m);
   });
 
   test('a stub that echoes the wrong name leaves the row unlabelled, never mislabelled', async () => {
@@ -788,12 +790,12 @@ describe('label numbering and name check', () => {
       // the number is right but the name belongs to the next row: the answer for acme/b is for another row
       callModel: makeLabelModel({ queries: Q, prompts, answer: (items) => items.map((it) => good(it, it.name === 'acme/b' ? { name: 'acme/c', reason: 'wrong' } : {}))}),
     }));
-    assert.equal(r.status, 'failed');
+    assert.equal(r.status, 'done');
     const b = r.rows.find((x) => x.name === 'acme/b');
     assert.equal(b.label, null);
     assert.match(fs.readFileSync(f.file, 'utf8'), /^- acme\/b .*\| reason: not labelled$/m);
     assert.ok(!r.rows.some((x) => x.reason === 'wrong'));
-    assert.match(fs.readFileSync(f.file, 'utf8'), /left 1 result\(s\) unlabelled/);
+    assert.match(fs.readFileSync(f.file, 'utf8'), /labels: 1 of 3 result\(s\) not labelled/);
   });
 
   test('an answer without a name, or numbered by global row index, labels nothing', async () => {
@@ -827,5 +829,95 @@ describe('label numbering and name check', () => {
     assert.match(text, /^- model: labels: pending \(GPU busy\), 1 of 2 result\(s\) not labelled yet$/m);
     assert.match(text, /^- acme\/a .*\| reason: acme\/a$/m);
     assert.match(text, /^- acme\/b .*\| reason: not labelled yet \(GPU busy\)$/m);
+  });
+});
+
+// The live model writes its answer through `format` as a grammar: a property the schema does not declare cannot appear in it,
+// and one it does not require may be left out. This stub answers the same way (required, declared properties only), so a schema that forgets a property the label step reads fails here as it did live
+// (2026-12-13: 102 results, every label thrown away for the missing name). No model is called.
+function grammarCall({ prompts = [], perAnswer = Infinity, skip = () => false, cut = null, throwAt = 0 } = {}) {
+  let labelCalls = 0;
+  return async ({ prompt, format }) => {
+    if (format.properties.queries) return { response: JSON.stringify({ queries: [{ source: 'github-repos', text: 'q' }] }) };
+    labelCalls += 1;
+    prompts.push(prompt);
+    if (labelCalls === throwAt) throw new Error('HTTP 500 from the model server');
+    const { properties, required } = format.properties.labels.items;
+    const declared = required.filter((k) => k in properties);
+    const labels = [...prompt.matchAll(/^\[(\d+)\] (\S+) /gm)]
+      .filter((m) => !skip(m[2]))
+      .slice(0, perAnswer)
+      .map((m) => {
+        const all = { i: Number(m[1]), name: m[2], label: 'adapt', reason: 'close fit' };
+        return Object.fromEntries(declared.map((k) => [k, all[k]]));
+      });
+    const response = JSON.stringify({ labels });
+    return { response: cut ? response.slice(0, cut) : response };
+  };
+}
+
+describe('labelling a large result set', () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => `acme/r${i}`);
+  const askedIn = (prompt) => [...prompt.matchAll(/^\[\d+\] (\S+) /gm)].map((m) => m[1]);
+  const search = async (n, stub) => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: names(n).map((name) => ({ name, license: 'mit', description: 'x'.repeat(150) })) } }),
+      callModel: fsearch.defaultCallModel({ call: grammarCall(stub) }),
+    }));
+    return { r, text: fs.readFileSync(f.file, 'utf8') };
+  };
+
+  test('120 results are labelled in several batch-sized prompts and the search is done', async () => {
+    const prompts = [];
+    const { r, text } = await search(120, { prompts });
+    assert.ok(prompts.length > 1, 'more than one batch');
+    assert.ok(prompts.every((p) => p.length < 20000), 'every prompt stays batch-sized');
+    assert.equal(r.status, 'done');
+    assert.equal(r.rows.filter((row) => row.label === 'adapt').length, 120);
+    assert.doesNotMatch(text, /not labelled|\(failed:/);
+  });
+
+  test('an answer that covers only some rows: only the missing ones are asked again, until all are labelled', async () => {
+    const prompts = [];
+    const { r } = await search(120, { prompts, perAnswer: 7 });
+    assert.equal(r.status, 'done');
+    assert.equal(r.rows.filter((row) => row.label === 'adapt').length, 120);
+    const first = askedIn(prompts[0]);
+    assert.ok(first.length > 14, 'the batch needs more than two answers');
+    assert.deepEqual(askedIn(prompts[1]), first.slice(7));
+    assert.deepEqual(askedIn(prompts[2]), first.slice(14));
+  });
+
+  test('an answer cut off at the token limit keeps its complete labels and the rest are asked again', async () => {
+    const { r } = await search(40, { cut: 600 });
+    assert.equal(r.status, 'done');
+    assert.equal(r.rows.filter((row) => row.label === 'adapt').length, 40);
+  });
+
+  test('rows the model never labels: the others keep their labels, done, the count is written', async () => {
+    const { r, text } = await search(120, { skip: (name) => name === 'acme/r3' || name === 'acme/r90' });
+    assert.equal(r.status, 'done');
+    assert.equal(r.rows.filter((row) => row.label === 'adapt').length, 118);
+    assert.match(text, /^- model: labels: 2 of 120 result\(s\) not labelled, the model skipped them$/m);
+    assert.match(text, /^- acme\/r3 .*\| reason: not labelled$/m);
+  });
+
+  test('no label at all is a failed search, not a done one', async () => {
+    const prompts = [];
+    const { r, text } = await search(3, { prompts, skip: () => true });
+    assert.equal(prompts.length, 2, 'one batch and one retry, then it stops');
+    assert.equal(r.status, 'failed');
+    assert.match(text, /^- model: labelling \(failed: the model left 3 result\(s\) unlabelled\)$/m);
+  });
+
+  test('a model error in a later batch is still failed, and the earlier labels stay in the file', async () => {
+    const prompts = [];
+    const { r, text } = await search(120, { prompts, throwAt: 2 });
+    const kept = askedIn(prompts[0]).length;
+    assert.equal(r.status, 'failed');
+    assert.equal(r.rows.filter((row) => row.label === 'adapt').length, kept);
+    assert.match(text, /^- model: labelling \(failed: HTTP 500 from the model server\)$/m);
+    assert.match(text, /^- acme\/r0 .*\| label: adapt \|/m);
   });
 });

@@ -296,8 +296,10 @@ const LABEL_SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        properties: { i: { type: 'integer' }, label: { type: 'string', enum: LABELS }, reason: { type: 'string' } },
-        required: ['i', 'label', 'reason'],
+        // `name` must be here: the schema is the model's output grammar, so a property it does not declare cannot be written,
+        // and labelRows throws away a label without the echoed name (every label of a 102-result search, 2026-12-13).
+        properties: { i: { type: 'integer' }, name: { type: 'string' }, label: { type: 'string', enum: LABELS }, reason: { type: 'string' } },
+        required: ['i', 'name', 'label', 'reason'],
       },
     },
   },
@@ -600,8 +602,17 @@ function passingResult(file) {
 
 // Each batch is numbered locally 0..n-1 (the model once answered a batch of rows 114-152 with i=0..38 and every label was
 // thrown away as "not in the batch"); a label is kept only when its number is a row of the batch AND the echoed name is that
-// row's name, so a slipped number leaves a row unlabelled, never mislabelled. Rows a batch left unlabelled are asked once more.
+// row's name, so a slipped number leaves a row unlabelled, never mislabelled. Rows a batch left unlabelled are asked again, only
+// those, once and then for as long as each new answer labels at least one more. Labels already given are kept whatever happens later.
 const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+
+// The label entries of one answer. An answer cut off at the token limit is not valid JSON; its complete entries are still read
+// (the rows after the cut are asked again).
+function parseLabelList(raw) {
+  const out = parseJsonObject(raw);
+  if (out && Array.isArray(out.labels)) return out.labels;
+  return (String(raw || '').match(/\{[^{}]*\}/g) || []).map(parseJsonObject).filter(Boolean);
+}
 
 async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
   const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
@@ -629,9 +640,7 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
       return false; // the queue is busy: keep the labels written so far, leave the rest unlabelled
     }
     writeRawLog(featuresRoot, slug, 'label', raw);
-    const out = parseJsonObject(raw);
-    const list = out && Array.isArray(out.labels) ? out.labels : [];
-    for (const l of list) {
+    for (const l of parseLabelList(raw)) {
       const k = Number(l && l.i);
       const label = String((l && l.label) || '').trim().toLowerCase();
       if (!Number.isInteger(k) || k < 0 || k >= idx.length || !LABELS.includes(label) || !sameName(l.name, rows[idx[k]].name)) continue;
@@ -640,14 +649,26 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
     }
     return true;
   };
+  const unlabelled = (idx) => idx.filter((g) => !labelled[g].label);
   let gpuBusy = false;
-  for (const b of batches) {
-    if (!(await ask(b))) { gpuBusy = true; break; }
-    const left = b.filter((g) => !labelled[g].label);
-    if (left.length && !(await ask(left))) { gpuBusy = true; break; } // one more try for what the batch skipped or got wrong
+  let error = null;
+  try {
+    for (const b of batches) {
+      if (!(await ask(b))) { gpuBusy = true; break; }
+      let left = unlabelled(b);
+      while (left.length) {
+        if (!(await ask(left))) { gpuBusy = true; break; }
+        const still = unlabelled(left);
+        if (still.length === left.length) break; // no progress: the model will not label these
+        left = still;
+      }
+      if (gpuBusy) break;
+    }
+  } catch (err) {
+    error = err; // the caller records it; the labels of the earlier answers stay
   }
   const missing = labelled.filter((r) => !r.label).length;
-  return { labelled, missing, gpuBusy };
+  return { labelled, missing, gpuBusy, error };
 }
 
 function toWriterRow(row) {
@@ -760,10 +781,14 @@ async function runFeatureSearch(opts) {
     if (rows.length) {
       await addReadmes(rows, execGh);
       try {
-        const { labelled, missing, gpuBusy } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
+        const { labelled, missing, gpuBusy, error } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
         rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : (gpuBusy ? { ...r, reason: 'not labelled yet (GPU busy)' } : r)));
-        if (gpuBusy) ran.push({ source: 'model', text: `labels: pending (GPU busy), ${missing} of ${rows.length} result(s) not labelled yet` });
-        else if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
+        // Some rows the model skipped do not fail a partly labelled search (it would search and label everything again);
+        // a search with no label at all, or a model call that threw, is still failed.
+        if (error) ran.push({ source: 'model', text: 'labelling', error: oneLine(error.message).slice(0, 300) || 'error' });
+        else if (gpuBusy) ran.push({ source: 'model', text: `labels: pending (GPU busy), ${missing} of ${rows.length} result(s) not labelled yet` });
+        else if (missing === rows.length) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
+        else if (missing) ran.push({ source: 'model', text: `labels: ${missing} of ${rows.length} result(s) not labelled, the model skipped them` });
       } catch (err) {
         ran.push({ source: 'model', text: 'labelling', error: oneLine(err && err.message).slice(0, 300) || 'error' });
       }
