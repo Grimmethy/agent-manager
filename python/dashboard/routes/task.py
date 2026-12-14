@@ -402,6 +402,7 @@ def api_task_archive(state, task_id):
     out = {"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None}
     if moved["to"]:                                   # only a re-file adds the key: a plain archive answers exactly as before
         out["dependentsMoved"] = moved
+        out["held"] = moved["held"]
     return jsonify(out)
 
 
@@ -514,6 +515,7 @@ def api_hub_retire(hub_id):
     out = {"hub": hub_id, "archived": archived, "left": left}
     if moved["to"]:                                   # only a re-file adds the key: a plain retire answers exactly as before
         out["dependentsMoved"] = moved
+        out["held"] = moved["held"]
     return jsonify(out)
 
 
