@@ -293,6 +293,24 @@ function openGlobalBrainDumpModal() {
   input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
 }
 
+// Text for the new-task dialog when /api/new-task answers 400. Reads the body once as text (never r.json(), which drops a non-JSON
+// body): a JSON message field, else the first paragraph's text, else the tag-stripped text, else 'HTTP <status>'.
+async function newTaskErrorText(response) {
+  const raw = await response.text();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.message === 'string' && parsed.message) return parsed.message;
+  } catch (e) {
+    // not JSON -- fall through to the HTML/text paths
+  }
+  const stripped = (s) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const para = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(raw);
+  if (para && stripped(para[1])) return stripped(para[1]);
+  const all = stripped(raw);
+  if (all) return all;
+  return 'HTTP ' + response.status;
+}
+
 // Mirror of openGlobalBrainDumpModal for filing a new task into a chosen repo. Shares the
 // same modal-backdrop / modal-content pair, so it reuses the close() flow. The dialog has a
 // title input, a repo select populated from /api/projects/history (paths escaped), a
@@ -362,6 +380,7 @@ async function openNewTaskModal() {
         body: JSON.stringify(body),
       });
       if (!r.ok) {
+        if (r.status === 400) throw new Error(await newTaskErrorText(r));
         const err = await r.json().catch(() => ({}));
         throw new Error(err.description || err.detail || ('HTTP ' + r.status));
       }
