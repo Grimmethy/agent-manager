@@ -2,6 +2,7 @@
 
 // draft-context.js -- extracted from src/local-draft.js ([[hub-task-integration]] node-module decompose).
 
+const { parsePlanUnits } = require('../plan-units.js');
 const path = require('path');
 const { sharedInstancesDir } = require('../instances-dir.js');
 const { buildPlanGrounding } = require('../plan-grounding.js');
@@ -338,10 +339,12 @@ async function runPreliminaryDecomposeGate(task, ctx) {
       task._decomposeHint = [task._decomposeHint, 'A previous split of this task was rejected by review. Make a new split that fixes every reason:', ...reasons]
         .filter(Boolean).join('\n');
     }
-    const split = await ctx.maybeLocked(ctx.resolvedCallIsLocal !== false, () => runDecomposePassIfAvailable(task, { mode: 'preliminary', call: ctx.resolvedLocalCall }), 'decompose-check');
+    // The plan's own UNITS block is the split when it is complete (plan-units.js). A redo goes to the model, which gets the review reasons.
+    const units = redoSplit ? null : parsePlanUnits(task.planResponse, { title: task.title });
+    const split = units ? { subTasks: units } : await ctx.maybeLocked(ctx.resolvedCallIsLocal !== false, () => runDecomposePassIfAvailable(task, { mode: 'preliminary', call: ctx.resolvedLocalCall }), 'decompose-check');
     delete task._decomposeHint; // transient -- consumed by preliminaryPrompt above; never persist
     if (split && split.subTasks.length >= 2) {
-      appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${split.subTasks.length} pieces)`);
+      appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${split.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
       task.adhocResolution = 'decompose';
       task.subTaskProposals = split.subTasks;
       task.rawDiff = '';
