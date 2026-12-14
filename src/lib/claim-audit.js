@@ -55,18 +55,24 @@ function recordFeatureRankAudit(rankable, instancesDir, withoutRank) {
   } catch (_) { /* audit is best-effort */ }
 }
 
-// One line in cloud-pass-cap-audit.log (instances dir) when a cloud lane leaves a task because of the pass cap; the same task and lane as the last line is
-// not written again, so a lane that keeps seeing the task on idle ticks does not grow the log. Best-effort: never affects claiming.
+// One line in cloud-pass-cap-audit.log (instances dir) when a cloud lane leaves a task because of the pass cap: once per task, lane and pass count, so a lane
+// that keeps seeing the same tasks on idle ticks does not grow the log. What a lane has already recorded is in <instances>/cloud-cap-seen/<lane>.json (one
+// file per lane, so lanes do not overwrite each other). The log itself is never read back: the old "same as the last line" check read all of it once per
+// capped task, and with more than one capped task never matched, so every tick added a line per task (2026-12-13: 41 MB log, 135 capped tasks, 16-18 s for
+// one claim check). Best-effort: never affects claiming.
 function recordCloudCapAudit(instancesDir, entry) {
   try {
-    const file = path.join(instancesDir, 'cloud-pass-cap-audit.log');
-    try {
-      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
-      const last = JSON.parse(lines[lines.length - 1]);
-      if (last.taskId === entry.taskId && last.lane === entry.lane) return;
-    } catch (_) { /* no log yet / unreadable last line -- write */ }
-    fs.mkdirSync(instancesDir, { recursive: true });
-    fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
+    const seenDir = path.join(instancesDir, 'cloud-cap-seen');
+    const seenFile = path.join(seenDir, `${entry.lane}.json`);
+    let seen = {};
+    try { seen = JSON.parse(fs.readFileSync(seenFile, 'utf8')) || {}; } catch (_) { /* none yet / unreadable -- record again */ }
+    if (seen[entry.taskId] === entry.passes) return;
+    seen[entry.taskId] = entry.passes;
+    fs.mkdirSync(seenDir, { recursive: true });
+    fs.appendFileSync(path.join(instancesDir, 'cloud-pass-cap-audit.log'), JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n');
+    const tmp = `${seenFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(seen));
+    fs.renameSync(tmp, seenFile);
   } catch (_) { /* audit is best-effort */ }
 }
 

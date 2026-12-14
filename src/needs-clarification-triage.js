@@ -356,7 +356,7 @@ const FALSE_CLAIM_RE = /\bclaims? (?:to have )?"?(?:implement|creat|verif)\w*\b|
 
 const REQUEUE_STRIP_FIELDS = [
   'needsClarification', 'localRejectCount', 'retryableDraftBlock', 'turnBudgetExhausted',
-  'turnBudgetExhaustedBefore', 'adhocResolution', 'subTaskProposals', 'preDrafted',
+  'turnBudgetExhaustedBefore', 'adhocResolution', 'redoSplit', 'subTaskProposals', 'preDrafted',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage',
   'claimedAt', 'forcedSummaryNonCompliant',
   // Kept in sync with reject-retry-check.js's READMIT_CLEAN_SLATE_FIELDS (see that list's

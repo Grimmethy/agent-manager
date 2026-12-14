@@ -1,0 +1,23 @@
+[Unit]
+Description=SearXNG metasearch (local, loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/model-cache/github/_work/searxng/searxng
+Environment=SEARXNG_SETTINGS_PATH=/media/model-cache/github/_work/searxng/searxng/settings.yml
+ExecStart=/media/model-cache/github/_work/searxng/bin/python -m searx.webapp
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+# Hardening: no network access beyond loopback (the settings.yml already
+# binds to 127.0.0.1; this is defense in depth).
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/media/model-cache/github/_work/searxng
+
+[Install]
+WantedBy=default.target

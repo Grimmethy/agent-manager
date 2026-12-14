@@ -110,3 +110,70 @@ test('maybeLocked: local-agentic-write runs without a whole-pass lock but still 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const rejectedSplit = () => ({
+  promptContext: { raisedFrom: 'adhoc:human-filed-task' },
+  adhocResolution: 'decompose',
+  localRejectCount: 1,
+  priorRejectionFeedback: ['deliverable 3 is not covered by any piece'],
+  redoSplit: true,
+});
+
+test('a rejected split is split again with the review reasons in the hint', async () => {
+  const task = rejectedSplit();
+  let hint = null;
+  const ctx = makeMockCtx();
+  ctx.maybeLocked = async (_isLocal, fn) => { hint = task._decomposeHint; ctx.calls.push(1); await fn(); return null; };
+  assert.equal(await runPreliminaryDecomposeGate(task, ctx), false);
+  assert.equal(ctx.calls.length, 1, 'decompose pass must run again');
+  assert.match(hint, /rejected by review/);
+  assert.match(hint, /deliverable 3 is not covered/);
+  assert.equal(task.redoSplit, undefined, 'the redo is consumed');
+  assert.equal(task._decomposeHint, undefined, 'the hint is never persisted');
+  assert.match(task.history.at(-1).detail, /produced no split -- building the whole task/);
+});
+
+test('a rejected split that now yields two pieces concludes as a decompose', async () => {
+  const task = rejectedSplit();
+  const ctx = makeMockCtx();
+  ctx.maybeLocked = async () => ({ subTasks: [{ title: 'a', rawText: 'a' }, { title: 'b', rawText: 'b' }] });
+  assert.equal(await runPreliminaryDecomposeGate(task, ctx), true);
+  assert.equal(task.subTaskProposals.length, 2);
+});
+
+test('a rejected ordinary diff still skips the gate', async () => {
+  const task = rejectedSplit();
+  delete task.redoSplit;
+  delete task.adhocResolution;
+  const ctx = makeMockCtx();
+  assert.equal(await runPreliminaryDecomposeGate(task, ctx), false);
+  assert.equal(ctx.calls.length, 0);
+});
+
+const unitsPlan = 'UNITS:\nUNIT 1: a\nFiles: `src/a.js`\nAfter: none\nbody a\nUNIT 2: b\nFiles: `src/b.js`\nAfter: 1\nbody b\nEND UNITS\n';
+
+test('a plan with units is split from them with no model call', async () => {
+  const task = { title: 'big', promptContext: {}, planResponse: unitsPlan };
+  const ctx = makeMockCtx();
+  assert.equal(await runPreliminaryDecomposeGate(task, ctx), true);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(task.subTaskProposals.length, 2);
+  assert.equal(task.subTaskProposals[1].after, 0);
+  assert.ok(task.history.some((e) => /from the plan units/.test(e.detail || '')));
+});
+
+test('a redo of a rejected split ignores the plan units and asks the model', async () => {
+  const task = { ...rejectedSplit(), planResponse: unitsPlan };
+  const ctx = makeMockCtx();
+  await runPreliminaryDecomposeGate(task, ctx);
+  assert.equal(ctx.calls.length, 1);
+});
+
+test('a task naming a large file puts its size in the split hint', async () => {
+  const task = { title: 'edit src/local-draft.js, src/prompts.js and src/reject-retry-check.js', promptContext: {} };
+  let hint = null;
+  const ctx = makeMockCtx();
+  ctx.maybeLocked = async () => { hint = task._decomposeHint; return null; };
+  await runPreliminaryDecomposeGate(task, ctx);
+  assert.match(hint, /Size facts[\s\S]*src\/local-draft\.js: \d+ lines/);
+});
