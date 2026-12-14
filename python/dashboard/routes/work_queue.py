@@ -4,11 +4,16 @@ GET /api/work-queue?page=1&pageSize=50&kinds=feature,fix&severity=red answers {o
 status, rank (the order file's shared number), severity, kind, featureSlug and blocks, plus the display fields of the work-queue module. /counts answers
 {ok, counts} only, for the filter buttons. A missing or corrupted order file is 500 with a message; a page out of bounds or a bad argument is 400.
 
+GET and POST /api/work-queue/feature-order read and save Feature Forge's own feature order (the featureforge plugin's /api/features/order, on the address the
+plugin manifest names), for the page's drag: Feature Forge stays the one owner of that order. A Feature Forge that cannot be reached is 502 with a message.
+
 The join lives in src/work-queue-data.js only: the route runs it with the arguments on stdin. Nothing is written and nothing is kept between requests.
 """
 import json
 import os
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request
@@ -17,6 +22,7 @@ work_queue_bp = Blueprint("work-queue-bp", __name__)
 
 DATA_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "work-queue-data.js"
 NODE_TIMEOUT_S = 15  # as routes/feature_rank.py
+FORGE_TIMEOUT_S = 30  # as the plugin proxy's default read timeout
 
 
 def _run_node(stdin_text):
@@ -64,3 +70,49 @@ def api_work_queue():
 @work_queue_bp.route("/api/work-queue/counts", methods=["GET"])
 def api_work_queue_counts():
     return _respond(dict(_query_args(("kinds",)), countsOnly=True))
+
+
+def _forge_url():
+    from app import _read_plugins_manifest
+
+    entry = next((p for p in _read_plugins_manifest() if isinstance(p, dict) and p.get("name") == "featureforge" and p.get("url")), None)
+    return entry["url"].rstrip("/") + "/api/features/order" if entry else None
+
+
+def feature_order(order=None, url=None, opener=None):
+    """(payload, http status): Feature Forge's order, read, or replaced by `order` when given. Never raises."""
+    url = url or _forge_url()
+    if not url:
+        return {"ok": False, "error": "Feature Forge is not in the plugin list, so its order cannot be read or saved"}, 502
+    body = None if order is None else json.dumps({"order": order}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="GET" if body is None else "POST", headers={"Content-Type": "application/json"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=FORGE_TIMEOUT_S) as res:
+            data = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            said = json.loads(exc.read().decode("utf-8"))
+            reason = said.get("error") or said.get("message") or str(exc)
+        except (ValueError, AttributeError):
+            reason = str(exc)
+        return {"ok": False, "error": ("Feature Forge refused the order: %s" % reason)[:300]}, exc.code
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"ok": False, "error": ("Feature Forge cannot be reached (it starts when its tab is opened): %s" % exc)[:300]}, 502
+    if not isinstance(data, dict) or not isinstance(data.get("order"), list):
+        return {"ok": False, "error": "Feature Forge answered without an order"}, 502
+    return {"ok": True, "order": data["order"]}, 200
+
+
+@work_queue_bp.route("/api/work-queue/feature-order", methods=["GET"])
+def api_work_queue_feature_order():
+    payload, code = feature_order()
+    return jsonify(payload), code
+
+
+@work_queue_bp.route("/api/work-queue/feature-order", methods=["POST"])
+def api_work_queue_save_feature_order():
+    order = (request.get_json(silent=True) or {}).get("order")
+    if not isinstance(order, list) or not all(isinstance(s, str) and s for s in order):
+        return jsonify({"ok": False, "error": "order must be a list of feature slugs"}), 400
+    payload, code = feature_order(order)
+    return jsonify(payload), code
