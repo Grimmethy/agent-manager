@@ -92,9 +92,11 @@ test('a task whose only attempt was the stopped one keeps no draftAttempts at al
 test('every other failed draft is counted exactly as before', () => {
   for (const reason of ['local write-agentic draft failed: boom', 'lane host grimm is paused: something else', 'lane host GRIMM is paused (site in use): model call stopped']) {
     const { where, task } = run({ reason });
-    assert.deepEqual(where.pending, [], reason);
+    // The harness runs --once: that lane has no next tick here, so the counted item is handed back to pending/ for another tick to pick up.
+    assert.deepEqual(where.pending, ['t-1.json'], reason);
+    assert.deepEqual(where.drafting, [], reason);
     assert.equal(task.draftFailureCount, 1, reason);
-    assert.ok(!task.history.some((h) => /site in use/.test(String(h.detail))), reason);
+    assert.ok(!task.history.some((h) => h.stage === 'requeued' && /site in use/.test(String(h.detail))), reason);
   }
 });
 

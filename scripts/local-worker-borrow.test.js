@@ -343,7 +343,9 @@ const task = (id, premium) => JSON.stringify({ id, domain: 'default', source: 't
 const put = (dir, id, premium) => fs.writeFileSync(path.join(dir, 'queue', 'pending', `${id}.json`), task(id, premium));
 const homeEnv = (sb, extra = {}) => ({ ...sb.env, AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json'), ...extra });
 const premiumEvents = (sb) => { try { return fs.readFileSync(path.join(sb.A, 'instances', 'pipeline-history.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === 'premium-borrow'); } catch { return []; } };
-const claimedIn = (dir, id) => fs.existsSync(path.join(dir, 'queue', 'drafting', 'worker-x', `${id}.json`)) || !fs.existsSync(path.join(dir, 'queue', 'pending', `${id}.json`));
+// The model in these sandboxes is a closed port, so a claimed task's draft fails: a --once tick then hands it back to pending/ with a 'released' history line.
+const releasedIn = (dir, id) => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'queue', 'pending', `${id}.json`), 'utf8')).history.some((h) => h.stage === 'released'); } catch { return false; } };
+const claimedIn = (dir, id) => fs.existsSync(path.join(dir, 'queue', 'drafting', 'worker-x', `${id}.json`)) || !fs.existsSync(path.join(dir, 'queue', 'pending', `${id}.json`)) || releasedIn(dir, id);
 const spawnLane = (env) => spawn('bash', [SCRIPT, 'worker-x'], { detached: true, stdio: 'ignore', env });
 const stop = (child) => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
 
@@ -357,6 +359,7 @@ test('premium reach: a lane with REGULAR home work takes a NON-pool project\'s p
     assert.ok(events, 'premium-borrow events were written to the HOME pipeline history');
     assert.ok(claimedIn(sb.C, 'c-premium'), 'the non-pool project\'s premium task was claimed in its own project');
     assert.ok(fs.existsSync(path.join(sb.A, 'queue', 'pending', 'home-regular.json')), 'the home REGULAR task waited');
+    assert.ok(!releasedIn(sb.A, 'home-regular'), 'the home REGULAR task was never claimed');
     assert.ok(!fs.existsSync(path.join(sb.A, 'queue', 'drafting', 'worker-x')), 'nothing was claimed at home');
     assert.equal(events[0].role, 'worker');
     assert.equal(events[0].lane, 'worker-x');
@@ -390,6 +393,7 @@ test('premium reach: a premium-only borrowed tick never takes the other project\
     assert.ok(claimedIn(sb.C, 'c-premium'), 'C\'s premium task was claimed');
     assert.ok(fs.existsSync(path.join(sb.C, 'queue', 'pending', 'c-regular.json')), 'C\'s regular task was left alone');
     assert.ok(!fs.existsSync(path.join(sb.C, 'queue', 'drafting', 'worker-x', 'c-regular.json')));
+    assert.ok(!releasedIn(sb.C, 'c-regular'), 'C\'s regular task was never claimed');
   } finally { stop(child); }
 });
 
@@ -433,8 +437,9 @@ test('premium reach: a premium task waiting in another project\'s adhoc/ is gene
   try {
     const events = await waitFor(() => (premiumEvents(sb).length >= 1 ? premiumEvents(sb) : null), 90000);
     assert.ok(events, 'a premium tick was borrowed from C');
-    assert.ok(fs.existsSync(path.join(sb.C, 'queue', 'drafting', 'worker-x', 'c-premium-adhoc.json')), 'seeded from adhoc/ and claimed in C (premium generation runs ahead of the source allowlist)');
+    assert.ok(fs.existsSync(path.join(sb.C, 'queue', 'drafting', 'worker-x', 'c-premium-adhoc.json')) || releasedIn(sb.C, 'c-premium-adhoc'), 'seeded from adhoc/ and claimed in C (premium generation runs ahead of the source allowlist)');
     assert.ok(fs.existsSync(path.join(sb.C, 'queue', 'pending', 'c-regular.json')), 'C\'s regular task waited');
+    assert.ok(!releasedIn(sb.C, 'c-regular'), 'C\'s regular task was never claimed');
     assert.ok(fs.existsSync(path.join(sb.A, 'queue', 'pending', 'home-regular.json')), 'the home regular task waited');
   } finally { stop(child); }
 });
