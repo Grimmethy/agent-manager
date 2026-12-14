@@ -122,6 +122,7 @@ LOG_FILE="${HOME_LOGS}/local-worker-${INSTANCE_ID}.log"          # per-instance 
 process_drafting_file() {
   local wpath="$1"
   local name task_id draft_result draft_succeeded draft_blocked draft_display_model
+  local resume_later=false   # set by the branches that leave the item in drafting/ for a later tick of this lane to resume
   name="$(basename "$wpath")"
   task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$wpath" 2>/dev/null)"
 
@@ -309,6 +310,7 @@ rm -f "$draft_out"
     # The pattern is the FORGE_PAUSE_MESSAGE text (pinned by src/local-client-forge-pause.test.js so the copies cannot drift).
     printf '[worker-%s] draft paused for a Forge GPU session -- not counted as a failure; %s stays in drafting/ and resumes when the lease clears\n' "$INSTANCE_ID" "$task_id" >&2
     TICK_HAD_INFRA_FAILURE=true
+    resume_later=true
   elif grep -qE "cloud lane [A-Za-z0-9._-]+ is switched off: no cloud call was made" <<< "$draft_result"; then
     # Cloud lane switched off while it held this task (a pin settling, the Workers-tab switch; src/ollama-http.js cloudLaneOffError makes no call and says so).
     # That is the LANE going away, not a failure of the task and not an outage: no draftFailureCount increment, no infra-requeue round, no block, no
@@ -376,6 +378,7 @@ rm -f "$draft_out"
     # nothing else to do) the whole time, with no error anywhere that looked like the
     # real cause.
     printf '[worker-%s] draft call failed for %s: %s\n' "$INSTANCE_ID" "$task_id" "$draft_result" >&2
+    resume_later=true   # a give-up or infra requeue below moves the file, so nothing is left to release then
 
     # Worker-level infra-failure backoff signal (2026-08-25, Grimmethy: "boost throughput"
     # -- see nullboiler's retry_base_delay_ms/retry_max_delay_ms/retry_jitter_ms for the
@@ -609,6 +612,30 @@ rm -f "$draft_out"
         printf '[worker-%s] giving up on %s after %s failed draft attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$failure_count" >&2
       fi
     fi
+  fi
+  # A --once tick (borrowed, dispatch queue, pinned, critical, premium) is the only tick this lane runs in this project: no later tick resumes drafting/<lane>/
+  # there, so a draft that only failed or was paused goes back to pending/ as this tick ends (2026-12-14: HUB0001-06 sat 36 minutes until taken by hand).
+  # draftFailureCount stays on the record, so the retry limit and the infra requeue bounds still apply. A daemon's own home tick keeps the item in drafting/
+  # and resumes it itself. A rate-limit deferral does not set resume_later: it waits for its stated reset.
+  # This lane's pinned task is the exception: the next pinned tick resumes it, and in pending/ it would read as having left the lane (the pin settles and the lane is switched off).
+  local pinned_id=''
+  if "$resume_later" && "$ONCE"; then
+    pinned_id="$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).taskId||"")}catch(e){}' "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${INSTANCE_ID}.json" 2>/dev/null)"
+  fi
+  if "$resume_later" && "$ONCE" && [[ "$pinned_id" != "$task_id" && -f "$wpath" && ! -e "${QUEUE_DIR}/pending/${name}" ]]; then
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        o.history = o.history || [];
+        o.history.push({ stage: "released", at: new Date().toISOString(), detail: "released: the one-off tick of " + process.argv[2] + " ended with the draft not finished -- no later tick of that lane runs in this project to resume it. Draft result: " + (process.argv[3].trim() || "none (local-draft.js printed no result)") });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$INSTANCE_ID" "$draft_result"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] one-off tick ended with %s not finished -- released back to pending/\n' "$INSTANCE_ID" "$task_id" >&2
   fi
   write_heartbeat_file "$INSTANCE_ID" "idle" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT"
 }
