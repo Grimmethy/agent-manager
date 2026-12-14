@@ -1845,3 +1845,20 @@ test('infra-error continuation (partial work) also captures infraErrorDetail', (
   });
 });
 
+
+test('resolveAgenticDraft: a non-compliant final turn with text and a partial diff continues; without a diff it still goes to a human', () => {
+  withRealRepo((wt) => {
+    const res = { response: 'Let me check one more file', forcedSummary: true, forcedSummaryNonCompliant: true, turnsUsed: 35, toolCallLog: [{ tool: 'edit_file' }] };
+    const none = { id: 'oot-5' };
+    assert.equal(resolveAgenticDraft(none, { result: res, worktreeDir: wt }).needsClarification, true);
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    const task = { id: 'oot-6' };
+    const out = resolveAgenticDraft(task, { result: res, worktreeDir: wt });
+    assert.equal(out.needsClarification, undefined);
+    assert.match(out.blockedReason, /continuation 1\/2/);
+    assert.match(task.priorPartialDiff, /a\.txt/);
+    const capped = { id: 'oot-7', agenticContinuationCount: 2 };
+    assert.equal(resolveAgenticDraft(capped, { result: res, worktreeDir: wt }).needsClarification, undefined);
+    assert.equal(capped.turnBudgetExhaustedBefore, true);
+  });
+});
