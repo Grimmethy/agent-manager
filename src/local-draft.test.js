@@ -2326,7 +2326,8 @@ test('end to end: an oversized candidate is drafted as a hub-routed split and ap
       const queued = fs.readdirSync(path.join(dir, 'queue', 'adhoc')).map((f) => JSON.parse(fs.readFileSync(path.join(dir, 'queue', 'adhoc', f), 'utf8')));
       assert.equal(queued.length, 2);
       assert.ok(queued.every((k) => k.promptContext.decomposedFrom === 'forensics-fix-e2e-hub-1'));
-      const second = queued.find((k) => k.stacked.seq === 2);
+      assert.ok(queued.every((k) => k.stacked === undefined), 'separate tasks, no shared branch');
+      const second = queued.find((k) => k.dependsOn);
       assert.match(second.promptContext.rawText, /Part 2 of 2/);
       assert.ok(second.dependsOn && second.dependsOn.length === 1);
     });
