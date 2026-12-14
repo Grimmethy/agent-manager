@@ -317,15 +317,15 @@ function hookWorld(t, { watchdog = true, stopped = false } = {}) {
   if (stopped) fs.writeFileSync(path.join(state, 'pipeline-stopped'), '');
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir };
   const run = (script, extra = {}) => spawnSync('bash', [path.join(REPO, 'scripts', script)], { env: { ...env, ...extra }, encoding: 'utf8', timeout: 30000 });
-  const started = () => (fs.existsSync(seen) ? fs.readFileSync(seen, 'utf8') : '').split('\n').filter((l) => /src\/scheduler\.js$/.test(l));
-  return { run, started };
+  const ran = (re) => (fs.existsSync(seen) ? fs.readFileSync(seen, 'utf8') : '').split('\n').filter((l) => re.test(l));
+  return { run, started: () => ran(/src\/scheduler\.js$/), watched: () => ran(/src\/schedule-watch\.js$/) };
 }
 
 test('the watchdog helper starts src/scheduler.js when a pipeline is running', async (t) => {
   const w = hookWorld(t);
   const r = w.run('run-plugin-watchdog-scripts.sh', { AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS: 'off' });
   assert.equal(r.status, 0);
-  await until(() => w.started().length === 1);
+  await until(() => w.started().length === 1 && w.watched().length === 1);
   assert.equal(r.stderr, '');
 });
 
@@ -334,6 +334,6 @@ test('the start hook starts nothing without a running watchdog, while stopped, o
     const w = hookWorld(t, world);
     assert.equal(w.run('scheduler-ensure.sh', extra).status, 0, name);
     await new Promise((r) => setTimeout(r, 500));
-    assert.deepEqual(w.started(), [], name);
+    assert.deepEqual([w.started(), w.watched()], [[], []], name);
   }
 });

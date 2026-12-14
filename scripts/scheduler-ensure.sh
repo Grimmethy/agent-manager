@@ -19,4 +19,6 @@ watchdog_pid="$(cat "${PID_DIR}/queue-watchdog.pid" 2>/dev/null || true)"
 mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
 . "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
 start_singleton_bg "${PID_DIR}/scheduler.lock" "${LOG_DIR}/scheduler.log" node "${SCRIPT_DIR}/../src/scheduler.js"
+# Then the watchdog's own look at it: overdue and twice-failed jobs, refused entries, a scheduler that stays down (src/schedule-watch.js).
+start_singleton_bg "${PID_DIR}/schedule-watch.lock" "${LOG_DIR}/watch.log" node "${SCRIPT_DIR}/../src/schedule-watch.js"
 exit 0
