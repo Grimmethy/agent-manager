@@ -82,12 +82,13 @@ function createLedger({ file = defaultLedgerPath(), now = Date.now, startOf = pr
     file,
     read,
     ensure: (id) => update(id, (rec) => ({ ...rec })),
-    // true = the caller may run it now. false = it is still running: the occurrence is recorded as skipped and will not be run later.
-    markStarted(id, { missedCount = 0 } = {}) {
+    // true = the caller may run it now. false = it is still running (its process is alive, or the caller says it still holds it): the
+    // occurrence is recorded as skipped and will not be run later.
+    markStarted(id, { missedCount = 0, heldByCaller = false } = {}) {
       return update(id, (rec) => {
         const at = iso();
         rec.scheduledFrom = at;
-        if (stillRunning(rec)) {
+        if (heldByCaller || stillRunning(rec)) {
           rec.skippedAt = at;
           rec.skippedCount = (rec.skippedCount || 0) + 1;
           return false;
