@@ -530,24 +530,19 @@ def _compute_adhoc_tasks(qdir, include_done):
         return data.get("domain") == "adhoc" or task_id.startswith("adhoc-")
 
     # dependsOn visibility (2026-08-22, Grimmethy: "systematic way to prioritize what
-    # order adhoc tasks get completed in") -- mirrors task-sources.js's own
-    # isDependencySatisfied() exactly (satisfied only once mergedAt is stamped on the
-    # dependency's queue/done/ record, not just done -- see that function's comment for
-    # why reaching done/ alone isn't enough), so a human looking at this list sees the
-    # SAME "is this actually unblocked" answer the claim logic itself uses.
-    def dependency_status(depends_on):
-        if not depends_on:
-            return None
-        out = []
-        for dep_id in depends_on:
-            satisfied = False
-            for candidate in (qdir / "done" / f"{dep_id}.json", qdir / "done" / "_archived_no_action" / f"{dep_id}.json"):
-                dep_data = read_json_safe(candidate)
-                if dep_data and dep_data.get("mergedAt"):
-                    satisfied = True
-                    break
-            out.append({"id": dep_id, "satisfied": satisfied})
-        return out
+    # order adhoc tasks get completed in") -- answered by the lanes' own rule
+    # (src/dependency-release.js), so a human looking at this list sees the SAME "is this
+    # actually unblocked" answer the claim logic itself uses. Asked once for all rows.
+    def fill_dependency_status(rows):
+        import dependency_rule
+        try:
+            answers = dependency_rule.released(qdir.parent, [e["id"] for row in rows for e in row["dependsOn"] or []])
+        except RuntimeError as e:
+            logger.warning("adhoc tasks: cannot check dependencies, shown as not satisfied: %s", e)
+            return
+        for row in rows:
+            for entry in row["dependsOn"] or []:
+                entry["satisfied"] = bool(answers.get(entry["id"]))
 
     def task_row(data, task_id, state):
         return {
@@ -557,7 +552,7 @@ def _compute_adhoc_tasks(qdir, include_done):
             "createdAt": data.get("createdAt"),
             "excerpt": _adhoc_task_excerpt(data),
             "plan": data.get("plan"),
-            "dependsOn": dependency_status(data.get("dependsOn")),
+            "dependsOn": [{"id": str(d), "satisfied": False} for d in data.get("dependsOn") or []] or None,
         }
 
     tasks = []
@@ -596,6 +591,7 @@ def _compute_adhoc_tasks(qdir, include_done):
                 continue
             tasks.append(task_row(data, task_id, state))
 
+    fill_dependency_status(tasks)
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
     return tasks
 

@@ -29,6 +29,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { openQueueCache, readTaskCached } = require('./queue-cache.js');   // node built-ins only: safe to load from the bash-called CLI too
 const { unmetPrerequisiteHubs } = require('./hub-prerequisites.js');   // fs + path only: safe to load from the bash-called CLI
+const { dependencyReleased } = require('./dependency-release.js');   // built-ins and leaf modules only: safe to load from the bash-called CLI
 
 const PROJECTS_PATH = process.env.AGENT_MANAGER_PROJECTS_PATH || path.join(__dirname, '..', 'projects.json');
 
@@ -218,23 +219,13 @@ function premiumStageDirs(role, lane) {
 // home queue's adhoc/ were each held by an unmet dependsOn (their dependency sat in needs-clarification, blocked, coordinating or adhoc for 66-69 h), yet
 // hasPremium counted them, so every lane answered "home has premium work", never borrowed another repo's premium task, and last did so on 2026-10-22.
 // These helpers mirror the gates nextAdhocLikeTask (task-sources.js) applies to adhoc/ and derived/ candidates, WITHOUT loading config, the source
-// registry or git (hasPremium is called from bash on every tick). Deliberate gaps, all in the fail-closed direction or the old behaviour: no git
-// reconcile fallback (a done record that is neither stamped nor stacked reads as unreleased), no per-source dependencyRelease override, and not
-// hubOrder.siblingHolds or the derived hold (a premium task held only by those still counts, as before).
-const NO_CODE_COMING_DISPOSITIONS = new Set(['noop', 'dismissed', 'filed', 'abandoned', 'superseded', 'aged-out']);
-const NESTED_HUB_PIECE_DONE = new Set(['pending-merge', 'done', 'merged', 'applied-direct', 'gone', ...NO_CODE_COMING_DISPOSITIONS]);
+// registry (hasPremium is called from bash on every tick). dependsOn is answered by the lanes' own rule (dependency-release.js, read-only; git is
+// asked only for a done record nothing else releases). Deliberate gaps, both the old behaviour: not hubOrder.siblingHolds or the derived hold (a
+// premium task held only by those still counts, as before).
 const GATED_PREMIUM_STAGES = new Set(['adhoc', 'derived']);   // the only stages whose claim path gates on dependsOn/softDependsOn/prerequisiteHubs
 
 function readJsonSafe(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-
-// task-sources.js nestedHubBuilt: a coordinating record with a stacked branch whose pieces are all finished releases its dependents.
-function nestedHubBuilt(pipelineDir, depId) {
-  const rec = readJsonSafe(path.join(pipelineDir, 'queue', 'coordinating', `${depId}.json`));
-  if (!rec || !rec.stacked || !rec.stacked.branch) return false;
-  const subs = Array.isArray(rec.subTasks) ? rec.subTasks : [];
-  return subs.length > 0 && subs.every((sub) => sub && typeof sub.status === 'string' && NESTED_HUB_PIECE_DONE.has(sub.status));
 }
 
 const DONE_DIRS = [['done'], ['done', '_archived_no_action']];
@@ -246,21 +237,6 @@ function doneRecord(pipelineDir, depId) {
   return null;
 }
 
-// task-sources.js isDependencySatisfied + defaultReleaseSignals (minus the git fallback and the per-source override).
-function dependencyReleased(pipelineDir, depId) {
-  const id = String(depId || '').trim();
-  if (!id) return true;   // a blank or malformed entry blocks nothing
-  if (nestedHubBuilt(pipelineDir, id)) return true;
-  for (const parts of DONE_DIRS) {
-    const rec = readJsonSafe(path.join(pipelineDir, 'queue', ...parts, `${id}.json`));
-    if (!rec) continue;
-    if (rec.mergedAt || rec.terminalDisposition === 'applied-direct') return true;
-    if (NO_CODE_COMING_DISPOSITIONS.has(rec.terminalDisposition)) return true;
-    if (rec.stacked && rec.stacked.branch) return true;   // a stacked child reaching done/ is committed on the shared branch
-  }
-  return false;
-}
-
 // task-sources.js isSoftDependencySatisfied: reaching done/ at all is the signal.
 function softDependencyReleased(pipelineDir, depId) {
   const id = String(depId || '').trim();
@@ -268,9 +244,9 @@ function softDependencyReleased(pipelineDir, depId) {
 }
 
 // False when a lane could not claim this adhoc/derived premium task right now. Any unexpected error counts the task (the pre-fix behaviour).
-function premiumTaskClaimable(pipelineDir, task) {
+function premiumTaskClaimable(pipelineDir, task, cache) {   // cache: one Map per pass over a stage (dependency-release.js)
   try {
-    if (Array.isArray(task.dependsOn) && task.dependsOn.some((id) => !dependencyReleased(pipelineDir, id))) return false;
+    if (Array.isArray(task.dependsOn) && task.dependsOn.some((id) => !dependencyReleased(pipelineDir, id, { cache }))) return false;
     if (Array.isArray(task.softDependsOn) && task.softDependsOn.some((id) => !softDependencyReleased(pipelineDir, id))) return false;
     if (unmetPrerequisiteHubs(pipelineDir, task).length > 0) return false;
   } catch { return true; }
@@ -280,10 +256,11 @@ function premiumTaskClaimable(pipelineDir, task) {
 // Is there a task in `dir` (one stage directory) with a top-level premiumPriority === true that a lane could claim? `names` are its .json files and `read`
 // turns a full path into { task }: the cached reader normally, a direct read when the cache layer itself broke.
 function stageHasPremium(pipelineDir, stage, dir, names, read) {
+  const cache = new Map();
   for (const name of names) {
     const { task } = read(path.join(dir, name));
     if (!task || task.premiumPriority !== true) continue;
-    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task)) continue;   // gated premium work does not hold the tie
+    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;   // gated premium work does not hold the tie
     return true;
   }
   return false;

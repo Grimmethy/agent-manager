@@ -120,7 +120,7 @@ test('CLI: --list prints the pool as JSON, --env-args prints one env token per l
   const dir = path.join(fx.root, 'pkg');
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   fs.copyFileSync(script, path.join(dir, 'src', 'pool-projects.js'));
-  fs.copyFileSync(path.join(__dirname, 'hub-prerequisites.js'), path.join(dir, 'src', 'hub-prerequisites.js'));   // pool-projects.js requires it
+  for (const f of ['hub-prerequisites.js', 'dependency-release.js', 'silent-noop.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));   // pool-projects.js requires them
   fs.copyFileSync(path.join(__dirname, 'queue-cache.js'), path.join(dir, 'src', 'queue-cache.js'));   // and so does hasPremium's cache
   fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
   const run = (...args) => execFileSync('node', [path.join(dir, 'src', 'pool-projects.js'), ...args], { env, encoding: 'utf8' });
@@ -264,7 +264,7 @@ test('CLI: --env-args resolves a non-pool project, --has-premium exits 0/1, --pr
   delete env.AGENT_MANAGER_PREMIUM_REACH;
   const dir = path.join(fx.root, 'pkg');
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
   fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
   const cli = path.join(dir, 'src', 'pool-projects.js');
   const run = (...args) => execFileSync('node', [cli, ...args], { env, encoding: 'utf8' });
