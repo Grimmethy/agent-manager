@@ -439,22 +439,22 @@ while :; do
 
       if [[ "${review_failure_count:-1}" -ge "${REVIEW_FAILURE_RETRY_LIMIT:-5}" ]]; then
         # 2026-12-08, FF-4/4a: migrated from inline fs.readFileSync/fs.writeFileSync to queue-owner.find/update() -- the write is now atomic (writeJsonAtomic: tmp + rename) and the record's current location is resolved by scanning every queue folder, never trusted from a passed path.
-        # 2026-12-08, review-error-classifier: classify the failure before deciding what to do. The classifier returns JSON with classification, cause, message, isRetriable.
-        # We never show an empty "most recent" field -- the classifier always produces a non-empty message.
+        # 2026-12-13, review-error-classifier: classify the failure before deciding what to do. The classifier returns JSON with classification, cause, detail (never empty).
+        # classification is one of: transient-infra-outage, non-transient-error, unknown.
+        # transient-infra-outage gets backoff + health check; the others get immediate block with the real error text.
         classified="$(node "${PACKAGE_SRC_DIR}/review-error-classifier.js" classify \
-          --status-code "${review_status_code:-}" \
-          --error-message "${review_result}" \
-          --response-body "${review_response_body:-}" \
-          --timed-out "${review_timed_out:-false}" 2>/dev/null)" || classified='{"classification":"unknown","cause":"unclassified","message":"review call failed with unclassified error","isRetriable":false}'
+          --status "${review_status_code:-}" \
+          --error "${review_result}" \
+          --body "${review_response_body:-}" \
+          --timed-out "${review_timed_out:-false}" 2>/dev/null)" || classified='{"classification":"unknown","cause":"unclassified","detail":"review call failed with unclassified error"}'
         
         # Parse the classification
         classification="$(printf '%s' "$classified" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.classification||"unknown")}catch(e){console.log("unknown")}')"
         cause="$(printf '%s' "$classified" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.cause||"unclassified")}catch(e){console.log("unclassified")}')"
-        message="$(printf '%s' "$classified" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.message||"review call failed")}catch(e){console.log("review call failed")}')"
-        isRetriable="$(printf '%s' "$classified" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.isRetriable?"true":"false")}catch(e){console.log("false")}')"
+        detail="$(printf '%s' "$classified" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.detail||"review call failed")}catch(e){console.log("review call failed")}')"
         
         # For infra-outage and timeout: wait with backoff and check health before retry
-        if [[ "$isRetriable" == "true" ]]; then
+        if [[ "$classification" == "transient-infra-outage" ]]; then
           infraRequeueCount="${REVIEW_INFRA_REQUEUE_LIMIT:-3}"
           # Backoff schedule: 30s, 60s, 120s (exponential-ish)
           backoff_delays=(30 60 120)
@@ -475,7 +475,7 @@ while :; do
               const failureCount = process.argv[4];
               const infraRequeueLimit = parseInt(process.argv[5], 10) || 3;
               const cause = process.argv[6];
-              const message = process.argv[7];
+              const detail = process.argv[7];
               const loc = qo.find(taskId, {pipelineDir});
               if (!loc) { console.log("block"); process.exit(0); }
               const o = loc.data;
@@ -487,12 +487,12 @@ while :; do
                 o.history.push({
                   stage: "requeued",
                   at: new Date().toISOString(),
-                  detail: `review call failed ${failureCount} times in a row on ${cause}: ${message} -- staying in review/ for another round (survived outage round ${o.reviewInfraRequeueCount}/${infraRequeueLimit}) with backoff`,
+                  detail: `review call failed ${failureCount} times in a row on ${cause}: ${detail} -- staying in review/ for another round (survived outage round ${o.reviewInfraRequeueCount}/${infraRequeueLimit}) with backoff`,
                 });
                 qo.update(taskId, { reviewInfraRequeueCount: o.reviewInfraRequeueCount, reviewFailureCount: 0, history: o.history }, { pipelineDir });
                 console.log("continue");
               } else {
-                const reason = `review call failed on ${cause}: ${message} -- did not clear even after ${infraRequeueCount} requeue round(s) with backoff (most recent: ${message})`;
+                const reason = `review call failed on ${cause}: ${detail} -- did not clear even after ${infraRequeueCount} requeue round(s) with backoff (most recent: ${detail})`;
                 o.blockedStage = "review";
                 o.blockedReason = reason;
                 o.reviewExhaustedAt = new Date().toISOString();
@@ -500,7 +500,7 @@ while :; do
                 qo.update(taskId, { blockedStage: "review", blockedReason: reason, reviewExhaustedAt: o.reviewExhaustedAt, history: o.history }, { pipelineDir });
                 console.log("block");
               }
-            ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_failure_count" "$infraRequeueCount" "$cause" "$message")"
+            ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_failure_count" "$infraRequeueCount" "$cause" "$detail")"
           else
             # Service still down, block with reviewExhaustedAt marker so it can be resumed
             action="$(node -e '
@@ -510,18 +510,18 @@ while :; do
               const failureCount = process.argv[4];
               const infraRequeueLimit = parseInt(process.argv[5], 10) || 3;
               const cause = process.argv[6];
-              const message = process.argv[7];
+              const detail = process.argv[7];
               const loc = qo.find(taskId, {pipelineDir});
               if (!loc) { console.log("block"); process.exit(0); }
               const o = loc.data;
-              const reason = `review call failed on ${cause}: ${message} -- service unreachable, ${infraRequeueLimit} requeue round(s) exhausted (most recent: ${message})`;
+              const reason = `review call failed on ${cause}: ${detail} -- service unreachable, ${infraRequeueLimit} requeue round(s) exhausted (most recent: ${detail})`;
               o.blockedStage = "review";
               o.blockedReason = reason;
               o.reviewExhaustedAt = new Date().toISOString();
               o.history.push({ stage: "blocked", at: new Date().toISOString(), detail: reason });
               qo.update(taskId, { blockedStage: "review", blockedReason: reason, reviewExhaustedAt: o.reviewExhaustedAt, history: o.history }, { pipelineDir });
               console.log("block");
-            ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_failure_count" "$infraRequeueCount" "$cause" "$message")"
+            ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_failure_count" "$infraRequeueCount" "$cause" "$detail")"
           fi
         else
           # Non-retriable failure: record distinct cause, do not requeue as outage
@@ -531,17 +531,17 @@ while :; do
             const pipelineDir = process.argv[3];
             const failureCount = process.argv[4];
             const cause = process.argv[5];
-            const message = process.argv[6];
+            const detail = process.argv[6];
             const loc = qo.find(taskId, {pipelineDir});
             if (!loc) { console.log("block"); process.exit(0); }
             const o = loc.data;
-            const reason = `review call failed ${failureCount} times in a row on ${cause}: ${message} -- giving up (non-transient failure)`;
+            const reason = `review call failed ${failureCount} times in a row on ${cause}: ${detail} -- giving up (non-transient failure)`;
             o.blockedStage = "review";
             o.blockedReason = reason;
             o.history.push({ stage: "blocked", at: new Date().toISOString(), detail: reason });
             qo.update(taskId, { blockedStage: "review", blockedReason: reason, history: o.history }, { pipelineDir });
             console.log("block");
-          ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_failure_count" "$cause" "$message")"
+          ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_failure_count" "$cause" "$detail")"
         fi
 
         if [[ "$action" == "block" ]]; then
