@@ -87,6 +87,38 @@ const MAX_AUTO_DECOMPOSE = Number(process.env.AGENT_MANAGER_MAX_AUTO_DECOMPOSE) 
 // comfortably inside dead-process-check.js's 1680s (28 min) zombie threshold. Env
 // override still wins.
 const LOCAL_AGENTIC_WRITE_MAX_TURNS = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+// Escalation carries (owner 2026-12-10: "remove the turn limit for sonnet and opus in regards to these carries rather than trying to find a cap that fits"):
+// a draft whose lane runs claude-sonnet-* or claude-opus-* (LOCAL_MODEL, the lane's effective model: every carry switches the lane to it) gets no turn limit, none of the small-model pressure (the turn-budget line, the "stop exploring" and leaf nudges, the pre-implementation
+// scope gate, the split-when-large advice) and one safety instead: the run ends when the model repeats the same read-only call CARRY_REPEAT_STOP times in a row.
+const CARRY_MODEL_RE = /^claude-(sonnet|opus)/i;
+const CARRY_REPEAT_STOP = 3;
+// No turn cap for every Claude model (owner 2026-12-10: "Maybe we should start running haiku without a turn limit. We should absolutely track how many turns
+// it takes though."): a lane on claude-* (Haiku included) runs uncapped with the repeat stop and no turn-budget pressure; the turns each run took are kept on
+// the task (implementTurns) and in the implement-done history line, as well as in model-stats (turns_used). Local models keep the 35-turn cap. The escalation
+// extras (no scope gate, no split advice, the escalation prompt line) stay for Sonnet and Opus carries only.
+const UNCAPPED_MODEL_RE = /^claude-/i;
+function isUncappedRun(env = process.env) {
+  return UNCAPPED_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+}
+// The tool-loop limits of one implement run: a carry gets no turn cap, the repeat stop and none of the nudges; any other run keeps the small-model settings.
+// uncapped (any claude-* lane): no turn cap, the repeat stop, no "stop exploring" nudge. carry (Sonnet/Opus) also drops the leaf push (an escalation implements).
+function runLimits(task, carry, uncapped = carry) {
+  if (!uncapped) return { maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: leafDecomposeLocked(task) };
+  return { maxTurns: Infinity, repeatStop: CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: carry ? false : leafDecomposeLocked(task) };
+}
+
+// The lane's own model decides, never the task: a task keeps a carryModel after its carry is requeued to wok, and a Haiku or local lane that drafts it next
+// must keep its limits (2026-12-10: seen on a requeued carry). task is kept in the signature for callers.
+// What one implement run took, kept on the task for the history line and the dashboard: { turnsUsed, model, cap (null = none), stoppedBy (null, or the
+// forced-summary reason: 'repeat', 'context', 'turns') }.
+function implementTurnsOf(result, cap, env = process.env) {
+  const turnsUsed = result && Number.isFinite(Number(result.turnsUsed)) ? Number(result.turnsUsed) : null;
+  return { turnsUsed, model: String((env && env.LOCAL_MODEL) || '') || null, cap: Number.isFinite(cap) ? cap : null, stoppedBy: result && result.forcedSummary ? (result.forcedSummaryReason || 'summary') : null };
+}
+
+function isCarryRun(task, env = process.env) {
+  return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
+}
 
 // Threshold for "premature" budget exhaustion: a pass that burns its budget but used
 // fewer than this fraction of its turns is considered to have ended early enough that a
@@ -158,11 +190,13 @@ function isEnabled() {
 // exactly the ambiguous case a Literal type would forbid, so it's now qualified the same
 // way "api[\s_-]?keys?" already was (never a bare "key").
 const EXTERNAL_DEP_MARKERS = [
-  { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(a\s+)?(new\s+)?(git\s+)?repo(sitory)?\b/i },
+  // 2026-12-13: all 5 records this gate had stopped were false positives. A repo ask needs an article or 'new' (bare 'Create repo' is a button name), and
+  // a git-remote ask needs a command ('the git remote cannot be reached' describes a condition).
+  { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(?:(?:a|an|the)\s+(?:new\s+)?|new\s+)(git\s+)?repo(sitory)?\b/i },
   { label: 'hosting/deploying/publishing', severity: 'hard', re: /\b(host|deploy|publish)\s+(at|to)\s+\S/i },
   // HUB0959-02: a git-remote hit also needs an imperative action form in the scoped text (isGitRemoteAction), so a bare mention of the remote
   // ('the origin remote', 'git remote -v output') no longer blocks.
-  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(remote|push|clone)\b/i, confirm: isGitRemoteAction },
+  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(push|clone|remote\s+(add|set-url))\b/i, confirm: isGitRemoteAction },
   { label: 'credentials/API keys/tokens/secrets', severity: 'soft', re: /\b(credentials?|api[\s_-]?keys?|secrets?|(?:api|auth(?:entication)?|access|bearer|session|oauth|personal[\s_-]access)[\s_-]?tokens?)\b/i },
   // 2026-09-11 (screaminggoatclubmt, from two real blocked hub-children -- adhoc-add-
   // node-test-coverage-for-scopecomplexitygate-1789097760618-2 and adhoc-exclude-turn-
@@ -253,8 +287,20 @@ function isResultHandlingMention(text, matchIndex, matchLength) {
   return RESULT_NOUN_RE.test(text.slice(matchIndex + matchLength, matchIndex + matchLength + 80));
 }
 
+// A hit inside double quotes on its own line is a phrase being talked about ('was read as "create a repo"'), not a request. Seen 2026-12-13: a task
+// to add filing checks was blocked by the very false positive it quoted. Only double quotes: apostrophes are ordinary prose.
+function isQuotedMention(text, matchIndex, matchLength) {
+  const lineStart = text.lastIndexOf('\n', matchIndex) + 1;
+  const lineEnd = text.indexOf('\n', matchIndex);
+  const before = text.slice(lineStart, matchIndex);
+  const after = text.slice(matchIndex + matchLength, lineEnd === -1 ? text.length : lineEnd);
+  const inStraight = (before.split('"').length - 1) % 2 === 1 && after.includes('"');
+  const inCurly = before.lastIndexOf('\u201c') > before.lastIndexOf('\u201d') && after.includes('\u201d');
+  return inStraight || inCurly;
+}
+
 function isIgnorableMention(text, m) {
-  return isDocContentMention(text, m.index) || isResultHandlingMention(text, m.index, m[0].length);
+  return isDocContentMention(text, m.index) || isResultHandlingMention(text, m.index, m[0].length) || isQuotedMention(text, m.index, m[0].length);
 }
 
 function firstGenuineMatch(marker, text) {
@@ -518,7 +564,7 @@ function buildWriteAgenticPrompt(task, opts = {}) {
   try { return require('./lib/implement-critique.js').withTestConventions(task, prompt); } catch { return prompt; }
 }
 
-function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT } = {}) {
+function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT, carry = false, uncapped = carry } = {}) {
   const ctx = task.promptContext || {};
   const leaf = leafDecomposeLocked(task);
   // decomposeDirective (2026-09-10, agentic-draft-common.js's resolveAgenticDraft): the
@@ -538,14 +584,18 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     ? 'The prior pass on this task was a rejected refusal / no-changes-needed claim: the ask is too broad for one implement pass. Do NOT attempt a full implementation in this pass and do NOT make any code changes. This pass MUST answer RESOLUTION: decompose with a JSON array of 2-6 {title, rawText} sub-tasks covering the feature.'
     : leaf
       ? 'This task has already been scoped by a prior decompose pass to be implementable in ONE pass. If you genuinely cannot, answer RESOLUTION: needs-human-decision with the specific blocker -- do not answer RESOLUTION: decompose and do not leave a partial edit.'
-      : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
+      : carry
+        ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
+        : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
     'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and time out after ~30 seconds each, so run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
-    'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out, and your turn budget is limited. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
+    'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
     'Files here can be thousands of lines. read_file returns a WINDOW of lines: check `totalLines` and `nextOffset` in the result and re-call with a higher `offset` to page -- never assume the first window is the whole file. grep_codebase searches this repo\'s configured dirs (or a subpath, or "." for all); it is a literal substring / all-words match, not a regex, and returns matching lines only -- read_file around a hit for context.',
-    `TURN BUDGET: you have about ${LOCAL_AGENTIC_WRITE_MAX_TURNS} turns total. Spend at most the first ~${orientTurnLimit} on orientation (grep/read/list). By then you MUST have either started editing with edit_file/write_file, or concluded with a RESOLUTION: line. Do not keep exploring past that -- a rough first edit you then fix is far better than running out of turns having changed nothing. ${stillLostAdvice}`,
+    uncapped
+      ? 'NO TURN LIMIT: read whatever you need to understand the code, then make the edits, run the targeted checks and finish with exactly one RESOLUTION: line. The run only ends early if you repeat the same read with the same arguments several times in a row: the results above are real, use them instead of re-reading.'
+      : `TURN BUDGET: you have about ${LOCAL_AGENTIC_WRITE_MAX_TURNS} turns total. Spend at most the first ~${orientTurnLimit} on orientation (grep/read/list). By then you MUST have either started editing with edit_file/write_file, or concluded with a RESOLUTION: line. Do not keep exploring past that -- a rough first edit you then fix is far better than running out of turns having changed nothing. ${stillLostAdvice}`,
     ...(budgetBlockEnabled() ? [buildTimeBudgetLine()] : []),
     '',
     `Title: ${task.title || ''}`,
@@ -818,7 +868,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // isEnabled(): opt out by setting the env var in the check below to the string 'false'.
   // Shape (task-shape.js): classified once per pass, before any decompose decision, and recorded on the task as task.shape = { class, reasons }.
   stampTaskShape(task);
-  if (process.env.AGENT_MANAGER_SCOPE_GATE !== 'false') {
+  const carry = isCarryRun(task);
+  if (process.env.AGENT_MANAGER_SCOPE_GATE !== 'false' && !carry) {
     const gateVerdict = scopeComplexityGate(task);
     const decision = preliminaryDecomposeDecision(task, gateVerdict);
     if (decision.suppressedDetail) appendHistoryEvent(task, 'advisory', decision.suppressedDetail);
@@ -844,7 +895,8 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // priorAttemptAnalysisBlock) gets a much shorter orientation window -- see
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
-  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit });
+  const uncapped = carry || isUncappedRun();
+  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped });
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
@@ -857,7 +909,6 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // paid for: recordIfThrows records those turns and lets the error go on exactly as before.
     const firstResult = await recordIfThrows(runPlan({
       prompt: runPrompt,
-      maxTurns: LOCAL_AGENTIC_WRITE_MAX_TURNS,
       source: task.source,
       taskId: task.id,
       stage: 'agentic-write',
@@ -873,12 +924,10 @@ async function draftAdhocViaLocalAgenticWrite(task, {
       // it has repeatedly burned its entire budget on read-only orientation. If it hasn't
       // edited anything by orientTurnLimit turns, runPlanWithTools pushes one firm
       // "stop exploring, act now" message.
-      nudgeToEditEarly: true,
       orientTurnLimit,
-      // A confirmed-atomic leaf (decomposedFrom / rescopedFromDecompose) that still hasn't
-      // edited a few turns after the soft nudge gets one firmer push: edit now or conclude
-      // needs-human-decision -- decompose is off the table for a leaf.
-      leafMustEdit: leafDecomposeLocked(task),
+      // maxTurns, repeatStop, nudgeToEditEarly (the "stop exploring, act now" push at orientTurnLimit) and leafMustEdit (a confirmed-atomic leaf's firmer
+      // push: edit now or needs-human-decision) come from runLimits: an escalation carry has no turn cap and no nudges, only the repeat stop.
+      ...runLimits(task, carry, uncapped),
     }), usageSink, (partial) => modelStatsSafe(recordModelCall, {
       taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
       startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
@@ -893,7 +942,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // with the remaining turns and a nudge to continue. At most one resume per pass;
     // if the model tags it again, the pass ends normally.
     let result = firstResult;
-    if (!resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
+    if (!uncapped && !resumedThisPass && isPrematureBudgetExhausted(firstResult, LOCAL_AGENTIC_WRITE_MAX_TURNS)) {
       resumedThisPass = true;
       const turnsUsed = Number(firstResult.turnsUsed) || 0;
       const turnsLeft = Math.max(1, LOCAL_AGENTIC_WRITE_MAX_TURNS - turnsUsed);
@@ -930,6 +979,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
       };
     }
+    task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
   });
 
@@ -987,5 +1037,5 @@ module.exports = {
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
-  isPrematureBudgetExhausted, buildResumePrompt,
+  isPrematureBudgetExhausted, buildResumePrompt, isCarryRun, isUncappedRun, runLimits, implementTurnsOf, CARRY_REPEAT_STOP,
 };

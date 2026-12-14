@@ -15,6 +15,7 @@ const path = require('path');
 const { ungatedMainPushAllowed, assertMainWriteAllowed } = require('./lib/main-push-policy.js');
 const { healGeneratedDirt, isCandidateCommitPath, buildRuntimeDataHoldText, buildNoOriginHoldText, hasOriginRemote } = require('./lib/apply-clone-dirt.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
+const { notifyDirtyEpisode } = require('./dirty-episode-notify.js');
 const { resolveProject } = require('./chat-projects.js');
 
 // Subject of the single commit that gathers generated candidate docs left dirty in the apply clone.
@@ -387,6 +388,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // old never-popped behavior, only better.
     const stashCreated = stashTip() !== '' && stashTip() !== stashBefore;
     if (dedicatedApplyClone && stashCreated && quarantineStash()) return;
+    // Pop only the stash THIS reset created. Popping the tip unconditionally brought back an OLDER labelled quarantine stash (the apply.sh
+    // dirty-clone quarantine, a failed-apply quarantine) onto the clean tree on every later reset, which is how quarantined files kept
+    // reappearing in the apply copy and could be staged into the next apply (2026-12-13).
+    if (!stashCreated) return;
     try {
       run(['stash', 'pop']);
     } catch (e) {
@@ -398,7 +403,7 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
   }
   return {
     mainBranch,
-    fetchMain: () => run(['fetch', 'origin', mainBranch]),
+    fetchMain: () => run(['fetch', '--prune', 'origin', mainBranch]),
     // Auto-stash before the hard reset instead of silently destroying uncommitted work --
     // this exact `git reset --hard` wiped real, unrecoverable work TWICE in one session
     // (see docs/pipeline-incident-2026-07-19.md and its 2026-07-21 repeat) because this
@@ -467,9 +472,12 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       }
       // If only runtime data files are dirty (no unattributable), offer the one-line fix
       // and set a hold. The hold is deduplicated by setRepoApplyHold (one per repo).
+      // Notify on the first hold only (one per episode).
       if (unattributable.length === 0 && runtimeData.length > 0) {
         const holdText = buildRuntimeDataHoldText(runtimeData, repoRoot);
+        const alreadyHeld = getRepoApplyHold(repoRoot);
         setRepoApplyHold(repoRoot, { reason: 'runtime-data-dirt', files: runtimeData, at: new Date().toISOString() });
+        if (!alreadyHeld) notifyDirtyEpisode(repoRoot, { files: runtimeData, reason: 'runtime-data-dirt' });
         throw new Error(`${DIRTY_CLONE_ERROR_PREFIX} (tracked runtime data: ${runtimeData.join(', ')}) -- ${holdText}`);
       }
       // Check for no-origin remote: if the repo has no 'origin', set a hold and fail.
@@ -686,6 +694,21 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // with the next batch). Paired repair for the merge driver's old ignore-deletions bug -- see src/lib/prune-retracted-candidates.js. Never throws.
     pruneRetractedCandidates: () => require('./lib/prune-retracted-candidates.js').pruneRetractedCandidates({ repoRoot, git: run, mainRef: `origin/${mainBranch}` }),
     add: (files) => run(['add', ...files]),
+    // Every path in the index that differs from HEAD, one per entry (no rename pairing, so a rename lists both names).
+    stagedFiles: () => String(run(['diff', '--cached', '--name-only', '--no-renames', '-z'])).split('\0').filter(Boolean),
+    // Moves exactly these paths (staged or not, tracked or untracked) into a labelled stash. Never deletes: `git stash list` shows it.
+    quarantinePaths: (paths, label) => {
+      run(['stash', 'push', '-u', '-m', label, '--', ...paths]);
+      return label;
+    },
+    // Moves everything uncommitted (untracked included) into one labelled stash; null when the tree was already clean.
+    quarantineWorkingTree: (label) => {
+      if (!dedicatedApplyClone) return null; // a shared checkout's uncommitted work is the operator's: only the dedicated apply clone is emptied
+      const dirty = String(run(['status', '--porcelain', '--untracked-files=normal'])).trim();
+      if (!dirty) return null;
+      run(['stash', 'push', '-u', '-m', label]);
+      return label;
+    },
     commit: (messageFilePath) => run(['commit', '-F', messageFilePath]),
     push: (branchName) => (branchName === mainBranch ? pushMainGated() : pushBranch(branchName)),
     // 2026-09-24: closes the specific gap that produced two real incidents (a human
@@ -815,6 +838,10 @@ function createFakeGitRunner(opts = {}) {
     },
     pruneRetractedCandidates: () => { record('pruneRetractedCandidates'); return { pruned: [], committed: false }; },
     add: (files) => record('add', files),
+    // opts.stagedFiles: what the fake index holds after add (null = report exactly what was added, so existing call-order tests are unchanged).
+    stagedFiles: () => (Array.isArray(opts.stagedFiles) ? opts.stagedFiles : null),
+    quarantinePaths: (paths, label) => { record('quarantinePaths', paths, label); return label; },
+    quarantineWorkingTree: (label) => { if (opts.recordQuarantine) record('quarantineWorkingTree', label); return label; },
     commit: (messageFilePath) => record('commit', messageFilePath),
     push: (branchName) => record('push', branchName),
     // Mirrors the real adapter's retryPushAfterRebase (2026-09-24). Defaults to "the retry

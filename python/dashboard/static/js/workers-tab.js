@@ -419,11 +419,19 @@ async function renderWorkers(isPoll) {
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
         ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId), assignableLoadingIds.has(inst.instanceId)) : ''}
         <div class="badge-col">
-          <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
-          ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
-          <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
-          ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
-          ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
+          ${sitePauseInfo(inst) ? `
+            <span class="badge site-paused" title="Paused: property forager website in use">paused: site in use</span>
+            <span class="site-pause-info">
+              <span class="since">since ${sitePauseInfo(inst).since}</span>
+              <span class="resumes">${sitePauseInfo(inst).resumeText}</span>
+            </span>
+          ` : `
+            <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
+            ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
+            <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
+            ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
+            ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
+          `}
         </div>
       </div>
       <div class="meta">

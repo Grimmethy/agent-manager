@@ -18,12 +18,14 @@
 //   readFailures({ days = 7, projectsPath, frictionLedgerPath, now }) -> Promise of [{ cause, failureCount, tasksHit, firstFailures, firstFailureAt, resolvedCount,
 //                   carries: { byHand, sonnet, opus }, taskIds, examples, perDay: { 'YYYY-MM-DD': { events, carries } } }], most failures first
 //   readFailureReport(same options, featuresDir) -> Promise of { rows: the rows above, each with grillModels, grillModels: pieces per Grill model } (FF-3)
+//   readDraftingReport({ from, to, dbPath, ... }) -> { from, to, models: pieces per drafting model with outcomes and turns, turnsSource, turnsError } (FF-5, src/lib/drafting-model.js)
 //   classify(detail, rec) -> cause name (rec: the record, read only when the event has no detail); CATEGORIES is the ordered rule list (first match wins); anything else is 'unclassified' (with up to 5 example task ids).
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { grillModelLookup, groupByGrillModel } = require('./grill-model');
+const { readImplementCalls, groupByDraftingModel } = require('./drafting-model');
 
 const FAIL_STAGES = new Set(['blocked', 'needs-clarification', 'apply-failed', 'plan-rejected']);
 const DONE_SUBDIRS = ['_archived_no_action', '_superseded'];
@@ -273,4 +275,41 @@ async function readFailureReport(opts = {}) {
   return { rows, grillModels };
 }
 
-module.exports = { readFailures, readFailureReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };
+// 'YYYY-MM-DD' (UTC) -> the day's start in ms, or null for anything else (a date that does not exist counts as invalid).
+function dayStart(text) {
+  if (typeof text !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;
+  const t = Date.parse(`${text}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === text ? t : null;
+}
+
+// FF-5: pieces grouped by the lane model that drafted them, with each outcome and the turns per implement run. from/to: 'YYYY-MM-DD' (UTC, both days
+// included), either may be empty (no from = days back from now, default 7; no to = now). An invalid date throws an Error naming it. A model-stats.db that
+// cannot be read does not throw: turnsError says why and the turns come from the task records.
+async function readDraftingReport(opts = {}) {
+  const { nowMs, since: defaultSince, pPath, lPath } = windowOf(opts);
+  let since = defaultSince;
+  let until = nowMs;
+  if (opts.from) { since = dayStart(opts.from); if (since === null) throw new Error(`invalid from date '${opts.from}' (use YYYY-MM-DD)`); }
+  if (opts.to) { const t = dayStart(opts.to); if (t === null) throw new Error(`invalid to date '${opts.to}' (use YYYY-MM-DD)`); until = t + DAY_MS - 1; }
+  if (since > until) throw new Error(`from ${opts.from} is after to ${opts.to}`);
+  const records = loadRecords(pPath);
+  const carryTexts = handCarryTexts(records);
+  const ledger = new Map();
+  for (const c of carryRows(lPath)) {
+    const t = ms(c.at);
+    const id = String(c.task || c.taskId || '');
+    if (!id || t === null) continue;
+    const model = String(c.carryModel || '').toLowerCase();
+    const which = model.includes('opus') ? 'opus' : model.includes('sonnet') ? 'sonnet' : null;
+    if (which && ledger.get(id) !== 'opus') ledger.set(id, which);
+  }
+  const dbPath = opts.dbPath || process.env.AGENT_MANAGER_MODEL_STATS_DB_PATH || path.join(coreRoot(), 'model-stats.db');
+  const grouped = groupByDraftingModel({
+    records, db: readImplementCalls(dbPath), since, until, failStages: FAIL_STAGES,
+    isCarriedByHand: (id) => carryTexts.some((t) => t.includes(id)),
+    ledgerModel: (id) => ledger.get(id) || null,
+  });
+  return { from: new Date(since).toISOString().slice(0, 10), to: new Date(until).toISOString().slice(0, 10), ...grouped };
+}
+
+module.exports = { readFailures, readFailureReport, readDraftingReport, classify, CATEGORIES, FAIL_STAGES, NO_REASON };

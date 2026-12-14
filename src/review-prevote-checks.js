@@ -9,6 +9,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { runExecutedVerificationStage } = require('./review-executed-verification.js');
 const { runAdvisoryChecks } = require('./review-advisory-checks.js');
 const { applyUnknownHunkGate } = require('./plan-truncation-gate.js');
+const { runPrincipleReview } = require('./review-principles.js');
 
 // ctx: { task, repoRoot, factCheckVerdict, recordModelOutcome, trimmedImplResponse }
 function editSetSyntaxGate(ctx) {
@@ -104,6 +105,49 @@ function unnamedDeletionGate(ctx) {
   }
 }
 
+// ctx: { task, repoRoot, factCheckVerdict, recordModelOutcome }
+function principleReviewGate(ctx) {
+  const { task, repoRoot, factCheckVerdict, recordModelOutcome } = ctx;
+  // FF-3: principle review gate. Applies each cited principle's review check to the diff.
+  // A failed check is a needs-work verdict naming the P-number and quoting the check.
+  // While the principles file is DRAFT, findings are recorded as notes (FF-1) and do
+  // not change the verdict. Principles unreadable -> review runs as today and the
+  // verdict says 'principles not checked (unreadable)'.
+  try {
+    const rawDiff = task.rawDiff || '';
+    const result = runPrincipleReview({ task, repoRoot, rawDiff });
+    if (!result) return null; // Principles disabled
+    if (result.problem) {
+      appendHistoryEvent(task, 'advisory', `principles not checked: ${result.problem}`.slice(0, 400));
+      return null;
+    }
+    // One short line on every review, P-number first, so the card shows what was checked (or that nothing applied).
+    const checkedLine = result.findings.length
+      ? `principles checked: ${result.findings.map((f) => `${f.principle} ${f.passed ? 'ok' : 'FAIL'}${f.response ? ` (response: ${String(f.response).replace(/\s+/g, ' ').slice(0, 60)})` : ''}`).join(', ')}`
+      : 'principles checked: none apply';
+    appendHistoryEvent(task, 'advisory', checkedLine.slice(0, 400));
+    const failed = result.findings.filter((f) => !f.passed);
+    if (!failed.length) return null;
+    if (result.isDraft) {
+      // DRAFT mode: record findings as notes, do not change verdict
+      for (const f of failed) {
+        appendHistoryEvent(task, 'advisory', `${f.reason}`.slice(0, 400));
+      }
+      return null;
+    }
+    // Live mode: needs-work verdict naming the first failed P-number
+    const firstFailed = failed[0];
+    const reason = `Principle review: ${firstFailed.reason}`;
+    task.reviewProvider = 'principle-review';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+    appendHistoryEvent(task, 'needs-work', reason);
+    return { succeeded: true, verdict: 'needs-work', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+  } catch (e) {
+    console.error(`[review] principle review gate errored for ${task && task.id} (non-fatal, continuing): ${e && e.message}`);
+    return null;
+  }
+}
+
 // base: { task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn,
 // findUndefinedFn, findSkipPathsFn } -> a final review result, or null when the draft goes on to the vote.
 function runPreVoteChecks(base) {
@@ -132,7 +176,10 @@ function runPreVoteChecks(base) {
   const advisoryBlock = runAdvisoryChecks({ task, repoRoot, factCheckVerdict, recordModelOutcome, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (advisoryBlock) return advisoryBlock;
 
+  const principleBlock = principleReviewGate(base);
+  if (principleBlock) return principleBlock;
+
   return hitCountGate(base);
 }
 
-module.exports = { editSetSyntaxGate, hitCountGate, unnamedDeletionGate, runPreVoteChecks };
+module.exports = { editSetSyntaxGate, hitCountGate, unnamedDeletionGate, principleReviewGate, runPreVoteChecks };

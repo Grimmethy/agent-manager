@@ -9,8 +9,10 @@ const path = require('path');
 // PLUGINS_MANIFEST_PATH (plugins-manifest.js) is resolved from AGENT_MANAGER_PLUGINS_MANIFEST
 // at module load -- same pattern plugins-manifest.test.js uses: point the env var at a fresh
 // temp file and re-require both modules fresh.
-function loadWith(manifestPath) {
+function loadWith(manifestPath, registryPath) {
   process.env.AGENT_MANAGER_PLUGINS_MANIFEST = manifestPath;
+  // Never the real projects.json: a missing registry unless the test passes one.
+  process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = registryPath || path.join(os.tmpdir(), 'no-registry-' + Date.now(), 'projects.json');
   delete require.cache[require.resolve('./plugins-manifest.js')];
   delete require.cache[require.resolve('./accessible-roots.js')];
   return require('./accessible-roots.js');
@@ -124,15 +126,63 @@ test('resolveReadOnlySiblingRoots: plugin repos only -- never the worktree, the 
   assert.deepEqual(roots, [fs.realpathSync(sibling)]);
 });
 
-test('resolveReadOnlySiblingRoots: a non-core active project gets no siblings, and a missing manifest is []', () => {
+function tmpRegistry(roots) {
+  const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'accessible-roots-reg-')), 'projects.json');
+  fs.writeFileSync(p, JSON.stringify(roots.map((r, i) => ({ repoRoot: r, label: 'p' + i }))));
+  return p;
+}
+
+test('resolveReadOnlySiblingRoots: a missing manifest and registry give [] for the core repo', () => {
+  const coreRepo = makeRepoDir();
+  process.env.AGENT_MANAGER_CORE_REPO_ROOT = coreRepo;
+  const noManifest = loadWith(path.join(os.tmpdir(), 'definitely-missing-' + Date.now(), 'plugins.json'));
+  assert.deepEqual(noManifest.resolveReadOnlySiblingRoots({ repoRoot: coreRepo, worktreeDir: makeRepoDir() }), []);
+});
+
+test('resolveReadOnlySiblingRoots: a NON-core task lists the plugin repos and every registered project, minus its own worktree, live checkout, core and apply clone', () => {
   const coreRepo = makeRepoDir();
   process.env.AGENT_MANAGER_CORE_REPO_ROOT = coreRepo;
   const other = makeRepoDir();
-  const sibling = makeRepoDir();
-  const withManifest = loadWith(tmpManifest(JSON.stringify([{ name: 's', registerPath: path.join(sibling, 'register.js'), enabled: true }])));
-  assert.deepEqual(withManifest.resolveReadOnlySiblingRoots({ repoRoot: other, worktreeDir: makeRepoDir() }), []);
-  const noManifest = loadWith(path.join(os.tmpdir(), 'definitely-missing-' + Date.now(), 'plugins.json'));
-  assert.deepEqual(noManifest.resolveReadOnlySiblingRoots({ repoRoot: coreRepo, worktreeDir: makeRepoDir() }), []);
+  const worktree = makeRepoDir();
+  const applyClone = makeRepoDir();
+  const plugin = makeRepoDir();
+  const projA = makeRepoDir();
+  const projB = makeRepoDir();
+  const manifest = tmpManifest(JSON.stringify([{ name: 's', registerPath: path.join(plugin, 'register.js'), enabled: true }]));
+  const registry = tmpRegistry([other, coreRepo, worktree, applyClone, projA, projB, projA]);
+  const { resolveReadOnlySiblingRoots } = loadWith(manifest, registry);
+  const roots = resolveReadOnlySiblingRoots({ repoRoot: other, worktreeDir: worktree, applyRepoRoot: applyClone });
+  assert.deepEqual(roots.sort(), [plugin, projA, projB].map((p) => fs.realpathSync(p)).sort());
+});
+
+test('resolveReadOnlySiblingRoots: a registered project whose directory is missing is skipped, and so is a file', () => {
+  const other = makeRepoDir();
+  const proj = makeRepoDir();
+  const aFile = path.join(makeRepoDir(), 'afile');
+  fs.writeFileSync(aFile, 'x');
+  const registry = tmpRegistry([path.join(os.tmpdir(), 'gone-' + Date.now()), aFile, proj]);
+  const { resolveReadOnlySiblingRoots } = loadWith(path.join(os.tmpdir(), 'definitely-missing-' + Date.now(), 'plugins.json'), registry);
+  assert.deepEqual(resolveReadOnlySiblingRoots({ repoRoot: other, worktreeDir: makeRepoDir() }), [fs.realpathSync(proj)]);
+});
+
+test('resolveReadOnlySiblingRoots: a repo that is both an enabled plugin and a registered project is listed once', () => {
+  const other = makeRepoDir();
+  const both = makeRepoDir();
+  const manifest = tmpManifest(JSON.stringify([{ name: 'b', registerPath: path.join(both, 'register.js'), enabled: true }]));
+  const { resolveReadOnlySiblingRoots } = loadWith(manifest, tmpRegistry([both]));
+  assert.deepEqual(resolveReadOnlySiblingRoots({ repoRoot: other, worktreeDir: makeRepoDir() }), [fs.realpathSync(both)]);
+});
+
+test('resolveReadOnlySiblingRoots: a project nested inside the worktree or containing the live checkout is excluded (overlap)', () => {
+  const live = makeRepoDir();
+  const worktree = makeRepoDir();
+  const inner = path.join(worktree, 'inner');
+  fs.mkdirSync(inner);
+  const outer = path.dirname(live);
+  const fine = makeRepoDir();
+  const registry = tmpRegistry([inner, outer, fine]);
+  const { resolveReadOnlySiblingRoots } = loadWith(path.join(os.tmpdir(), 'definitely-missing-' + Date.now(), 'plugins.json'), registry);
+  assert.deepEqual(resolveReadOnlySiblingRoots({ repoRoot: live, worktreeDir: worktree, applyRepoRoot: makeRepoDir() }).filter((r) => r === fs.realpathSync(fine) || r === fs.realpathSync(inner) || r === fs.realpathSync(outer)), [fs.realpathSync(fine)]);
 });
 
 test('resolveAccessibleRoots: cloud-lane worktree of the core repo gets the enabled plugin repos', () => {

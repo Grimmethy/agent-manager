@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -193,6 +194,139 @@ class FailuresRoutesTest(unittest.TestCase):
         self.assertIn("<td>4</td>", html)
         self.assertIn("plan-missing-file: 2", html)
         self.assertNotIn(ROW["cause"], html)
+
+    # ---- FF-5: the Drafting model grouping ----
+
+    DRAFT = {
+        "model": "Haiku",
+        "pieces": 6,
+        "cleanFirstPass": 3,
+        "failedThenPassed": 1,
+        "carriedByHand": 1,
+        "carriedBySonnet": 0,
+        "carriedByOpus": 0,
+        "notYetBuilt": 1,
+        "runs": 5,
+        "medianTurns": 8,
+        "maxTurns": 16,
+        "taskIds": ["a"],
+    }
+
+    def _draft_cache(self, tmpdir, frm="2026-12-10", to="", **extra):
+        """Write a fresh drafting cache file for the range into tmpdir and return its path."""
+        with mock.patch.object(failures_mod, "_CACHE_DIR", tmpdir):
+            cache_file, _ = failures_mod._drafting_paths(frm, to)
+        body = {"computedAt": "2026-12-12T00:00:00Z", "from": frm or "2026-12-05", "to": to or "2026-12-12",
+                "models": [self.DRAFT], "turnsSource": "model-stats.db", "turnsError": None}
+        body.update(extra)
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+        return cache_file
+
+    def test_drafting_page_from_a_fresh_cache_shows_one_card_per_model_with_turns(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._draft_cache(d)
+            with mock.patch.object(failures_mod, "_CACHE_DIR", d), mock.patch.object(failures_mod, "Popen") as popen:
+                resp = self.client.get("/failures?group=drafting-model&from=2026-12-10")
+            html = resp.get_data(as_text=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('class="dm-card"', html)
+        self.assertIn("<h2>Haiku</h2>", html)
+        self.assertIn("<dt>Clean first passes</dt><dd>3</dd>", html)
+        self.assertIn("<dt>Median turns per run</dt><dd>8</dd>", html)
+        self.assertIn("<dt>Max turns per run</dt><dd>16</dd>", html)
+        self.assertIn('value="2026-12-10"', html)           # the date filter keeps the chosen day
+        self.assertIn("to=2026-12-09", html)                # the before-2026-12-10 preset
+        self.assertNotIn("drafting-turns-error", html)
+        self.assertNotIn("<table", html)                    # cards, not a table: no sideways scroll on a phone
+        self.assertIn('name="viewport"', html)
+        popen.assert_not_called()
+
+    def test_drafting_page_with_no_cache_starts_one_refresh_for_that_range(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
+            with mock.patch.object(failures_mod, "Popen") as popen:
+                resp = self.client.get("/failures?group=drafting-model&from=2026-12-10&to=2026-12-12")
+            html = resp.get_data(as_text=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("drafting-refreshing", html)
+        self.assertEqual(popen.call_count, 1)
+        args = popen.call_args[0][0]
+        self.assertEqual(args[:3], ["node", failures_mod._CLI, "--drafting-model"])
+        self.assertEqual(args[args.index("--from") + 1], "2026-12-10")
+        self.assertEqual(args[args.index("--to") + 1], "2026-12-12")
+        self.assertIn("--cache", args)
+        self.assertIn("--lock", args)
+
+    def test_drafting_page_does_not_start_the_cause_rows_refresh(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
+            with mock.patch.object(failures_mod, "Popen") as popen, mock.patch.object(failures_mod, "_serve_from_cache") as causes:
+                self.client.get("/failures?group=drafting-model")
+        causes.assert_not_called()
+        self.assertEqual(popen.call_count, 1)
+        self.assertNotIn("--refresh", popen.call_args[0][0])
+
+    def test_drafting_page_with_a_lock_held_says_refreshing_and_spawns_nothing(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
+            with mock.patch.object(failures_mod, "_acquire_lock", return_value=False), mock.patch.object(failures_mod, "Popen") as popen:
+                html = self.client.get("/failures?group=drafting-model").get_data(as_text=True)
+        self.assertIn("drafting-refreshing", html)
+        popen.assert_not_called()
+
+    def test_drafting_page_with_a_running_refresh_says_how_long_and_when_it_is_retried(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(failures_mod, "_CACHE_DIR", d):
+            _, lock_file = failures_mod._drafting_paths("", "")
+            with open(lock_file, "w", encoding="utf-8"):
+                pass
+            old = os.path.getmtime(lock_file) - 7 * 60
+            os.utime(lock_file, (old, old))
+            with mock.patch.object(failures_mod, "Popen") as popen:
+                html = self.client.get("/failures?group=drafting-model").get_data(as_text=True)
+        self.assertIn("started 7 minutes ago", html)
+        self.assertIn("retried by the first page load after 30 minutes", html)
+        popen.assert_not_called()
+
+    def test_drafting_page_unreadable_model_stats_shows_the_reason_and_still_the_cards(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._draft_cache(d, turnsSource="task records", turnsError="model-stats.db not found at /x/model-stats.db")
+            with mock.patch.object(failures_mod, "_CACHE_DIR", d):
+                html = self.client.get("/failures?group=drafting-model&from=2026-12-10").get_data(as_text=True)
+        self.assertIn('id="drafting-turns-error"', html)
+        self.assertIn("model-stats.db not found at /x/model-stats.db", html)
+        self.assertIn("<h2>Haiku</h2>", html)
+
+    def test_drafting_page_a_failed_refresh_shows_its_error_and_the_filter_form(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache_file = self._draft_cache(d)
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"computedAt": "2026-12-12T00:00:00Z", "error": "ENOENT: projects.json"}, f)
+            with mock.patch.object(failures_mod, "_CACHE_DIR", d):
+                resp = self.client.get("/failures?group=drafting-model&from=2026-12-10")
+            html = resp.get_data(as_text=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('id="drafting-error"', html)
+        self.assertIn("ENOENT: projects.json", html)
+        self.assertIn('id="drafting-filter"', html)
+
+    def test_drafting_page_rejects_a_bad_date_without_running_anything(self):
+        with mock.patch.object(failures_mod, "Popen") as popen:
+            resp = self.client.get("/failures?group=drafting-model&from=2026-13-45")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("YYYY-MM-DD", resp.get_data(as_text=True))
+        popen.assert_not_called()
+
+    def test_drafting_json_serves_the_models_of_the_range(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._draft_cache(d, frm="2026-12-01", to="2026-12-09")
+            with mock.patch.object(failures_mod, "_CACHE_DIR", d):
+                body = self.client.get("/failures/drafting-model.json?from=2026-12-01&to=2026-12-09").get_json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["models"], [self.DRAFT])
+        self.assertEqual(body["turnsSource"], "model-stats.db")
+
+    def test_the_other_views_link_to_the_drafting_grouping(self):
+        with mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 1)):
+            for url in ("/failures", "/failures?group=grill-model"):
+                self.assertIn("group=drafting-model", self.client.get(url).get_data(as_text=True))
 
     # ---- POST /failures/<cause>/resolved (existing behavior) ----
 

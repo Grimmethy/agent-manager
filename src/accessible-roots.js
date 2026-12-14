@@ -131,16 +131,29 @@ function findPluginRootForPaths(citedPaths, pluginRoots) {
 }
 
 // Sibling repos the implement pass may READ but never write (2026-10-16: the GPU broker verification tasks could not see /media/model-cache/github/videoforge
-// or promptforge-manual -- their worktree was the only root -- and concluded the repos were not on this machine). Same plugin set as resolveAccessibleRoots,
-// minus every root the pass must not touch or read: its own worktree, the live checkout, the core package root and the apply clone. A non-core active project
-// yields [] (resolveAccessibleRoots only adds plugins for the core repo). Never throws.
+// or promptforge-manual -- their worktree was the only root -- and concluded the repos were not on this machine). 2026-12-13: for a task in ANY repo the list is
+// every enabled plugin repo plus every repo registered in projects.json (a lane working a pipeline-ops task could not see the Feature Forge repo and stalled or
+// decomposed; 174 stuck records said the needed repo was not visible). Minus every root the pass must not touch or read: its own worktree, the live checkout,
+// the core package root and the apply clone. Directories missing on disk are skipped, entries are realpath-deduped. Never throws.
 function resolveReadOnlySiblingRoots({ repoRoot, worktreeDir, applyRepoRoot } = {}) {
-  let candidates;
-  try { candidates = resolveAccessibleRoots({ repoRoot }).slice(1); } catch { return []; }
+  const raw = [];
+  try { raw.push(...enabledRegisterPaths(readPluginsManifest()).map((rp) => path.dirname(rp))); } catch { /* no manifest: no plugin roots */ }
+  try { raw.push(...require('./chat-projects.js').listProjects({ activeRepoRoot: repoRoot }).map((p) => p.repoRoot)); } catch { /* no registry: no project roots */ }
   const apply = applyRepoRoot || process.env.AGENT_MANAGER_APPLY_REPO_ROOT;
   const forbidden = [worktreeDir, repoRoot, PACKAGE_ROOT, process.env.AGENT_MANAGER_CORE_REPO_ROOT, apply].filter(Boolean).map(realOrResolved);
   const overlaps = (a, b) => a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
-  return candidates.filter((c) => !forbidden.some((f) => overlaps(realOrResolved(c), f)));
+  const seen = new Set();
+  const out = [];
+  for (const c of raw) {
+    let real;
+    try { real = fs.realpathSync(c); } catch { continue; }
+    let isDir = false;
+    try { isDir = fs.statSync(real).isDirectory(); } catch { /* not a dir */ }
+    if (!isDir || seen.has(real) || forbidden.some((f) => overlaps(real, f))) continue;
+    seen.add(real);
+    out.push(real);
+  }
+  return out;
 }
 
 // isSecretLookingPath is a filename and path heuristic only: it matches the fixed basename regex below and .ssh/.gnupg path segments.

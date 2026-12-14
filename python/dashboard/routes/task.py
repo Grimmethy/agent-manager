@@ -1011,69 +1011,16 @@ def api_task_requeue(state, task_id):
     if state == "pending" and data.get("pinnedWorker"):
         abort(409, description=f"'{task_id}' is pinned to {data.get('pinnedWorker')}; unpin it before requeueing")
     if state == "adhoc":
-        # An adhoc piece moves to pending/ only when every dependsOn is merged (in done/, found anywhere under it). Otherwise the feedback is stored
-        # in place and the task stays in adhoc/ with a requeue-held history event naming the unmet dependencies.
-        # Mirrors src/task-sources.js:isDependencySatisfied -- the JS function checks mergedAt, applied-direct, a set of
-        # NO_CODE_COMING_DISPOSITIONS (noop/dismissed/filed/abandoned/superseded/aged-out/recorded), stacked.branch, and the archived-as-replaced
-        # case (dep record archived with replacedBy pointing at a task that itself has mergedAt or an applied-direct disposition). A bare file-existence
-        # check is too weak: an archived-but-not-merged dependency would otherwise count as resolved.
-        NO_CODE_COMING_DISPOSITIONS = {"noop", "dismissed", "filed", "abandoned", "superseded", "aged-out", "recorded"}
-        NESTED_HUB_PIECE_DONE = {"pending-merge", "done", "merged", "applied-direct", "gone", *NO_CODE_COMING_DISPOSITIONS}
-
-        def _read_dep_record(dep_id):
-            """Read a dependency's record from done/, done/_archived/, or done/_archived/<YYYY-MM>/."""
-            done_root = qdir / "done"
-            direct = done_root / f"{dep_id}.json"
-            if direct.is_file():
-                return json.loads(direct.read_text("utf-8"))
-            if done_root.is_dir():
-                for candidate in done_root.rglob(f"{dep_id}.json"):
-                    rec = json.loads(candidate.read_text("utf-8"))
-                    if rec:
-                        return rec
-            return None
-
-        def _dep_merged(dep):
-            rec = _read_dep_record(dep)
-            if rec is None:
-                return False
-            # mergedAt stamp or applied-direct disposition means the code is on main.
-            if rec.get("mergedAt") or rec.get("terminalDisposition") == "applied-direct":
-                return True
-            # A terminal disposition that signals "no code is ever coming" (noop, dismissed, filed, abandoned, superseded, aged-out, recorded).
-            if rec.get("terminalDisposition") in NO_CODE_COMING_DISPOSITIONS:
-                return True
-            # Stacked file-decompose child: the shared branch is the release signal.
-            stacked = rec.get("stacked")
-            if isinstance(stacked, dict) and stacked.get("branch"):
-                return True
-            # Archived-as-replaced: the dep was archived, but replacedBy points at a task that IS resolved.
-            replaced_by = rec.get("replacedBy")
-            if isinstance(replaced_by, str) and replaced_by:
-                replacement_rec = _read_dep_record(replaced_by)
-                if replacement_rec is not None:
-                    if replacement_rec.get("mergedAt") or replacement_rec.get("terminalDisposition") == "applied-direct":
-                        return True
-                    if replacement_rec.get("terminalDisposition") in NO_CODE_COMING_DISPOSITIONS:
-                        return True
-                    rep_stacked = replacement_rec.get("stacked")
-                    if isinstance(rep_stacked, dict) and rep_stacked.get("branch"):
-                        return True
-            # Nested hub (coordinating/): all subTasks must have a done-ish status.
-            if (qdir / "coordinating" / f"{dep}.json").is_file():
-                try:
-                    hub_rec = json.loads((qdir / "coordinating" / f"{dep}.json").read_text("utf-8"))
-                    subs = hub_rec.get("subTasks") if isinstance(hub_rec, dict) else None
-                    if isinstance(subs, list) and subs:
-                        return all(
-                            isinstance(s, dict) and isinstance(s.get("status"), str) and s["status"] in NESTED_HUB_PIECE_DONE
-                            for s in subs
-                        )
-                except Exception:
-                    pass
-            return False
-
-        unmet = [d for d in (data.get("dependsOn") or []) if not _dep_merged(d)]
+        # An adhoc piece moves to pending/ only when every dependsOn is finished by the lanes' own rule (src/dependency-release.js). Otherwise the
+        # feedback is stored in place and the task stays in adhoc/ with a requeue-held history event naming the unmet dependencies.
+        import dependency_rule
+        deps = [str(d) for d in (data.get("dependsOn") or [])]
+        try:
+            answers = dependency_rule.released(qdir.parent, deps, scope["repoRoot"] if scope else get_active_repo_root())
+        except RuntimeError as e:
+            logger.warning("requeue of %r: cannot check dependencies: %s", task_id, e)
+            abort(503, description=f"cannot check dependencies, nothing was changed: {e}")
+        unmet = [d for d in deps if not answers.get(d)]
         if unmet:
             if requeue_feedback is not None:
                 prior = data.get("priorRejectionFeedback")

@@ -192,21 +192,64 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
   }
 }
 
-function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
+// Bounded retry ceiling for HTTP 429 (rate limit) responses from Ollama. Ollama itself
+// returns 429 when too many concurrent requests hit the model; the pipeline's draft path
+// makes several sequential calls (plan, critique, revision) and a busy machine can
+// easily trigger this. Retrying with exponential backoff recovers from transient
+// throttling without giving up, which is the behaviour the stalled-task worker filed
+// this task to fix. Non-429 errors keep their current behaviour (fail immediately).
+// One-shot setTimeout delays only, never setInterval -- no new poll/timer (ADR-0024).
+const MAX_429_ATTEMPTS = 5;
+const BASE_429_DELAY_MS = 1000;
+
+function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, cls) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
-  const cls = (opts && opts.cls) || 'direct';
+  // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
+  // headers are merged into the request AFTER extraHeaders so callers can override.
+  const leaseCls = (opts && opts.cls) || 'direct';
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
-  if (instancesDir) {
-    return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders));
-  }
-  return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders);
+  const baseCall = () => {
+    if (instancesDir) {
+      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls));
+    }
+    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls);
+  };
+  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
 }
 
-function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
+// Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
+// propagated immediately (no retry). Uses one-shot setTimeout delays only -- no
+// setInterval, no new poll/timer (ADR-0024). The retry count is capped at `maxAttempts`;
+// after that the last 429 error is propagated so the caller sees a real failure instead
+// of a silent fallback. This is the fix for the "fixed number of attempts" failure mode:
+// the draft path no longer marks a task as failed when Ollama is momentarily
+// rate-limiting.
+async function retryOn429(call, maxAttempts, baseDelayMs) {
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
+        lastError = err;
+        const delay = baseDelayMs * Math.pow(2, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        // Continue to next iteration (retry).
+      } else {
+        // Non-429, or last attempt exhausted: propagate the error.
+        throw err;
+      }
+    }
+  }
+  // All attempts exhausted: re-throw the last 429 error.
+  throw lastError;
+}
+
+function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
@@ -214,16 +257,21 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
   let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(bodyObj);
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    extraHeaders || {}
+  );
+  if (ticketId && cls) {
+    headers['X-Arbiter-Ticket'] = ticketId;
+    headers['X-Arbiter-Class'] = cls;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
       method: 'POST',
-      headers: Object.assign(
-        { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-        extraHeaders || {}
-      ),
+      headers,
       timeout: timeoutMs,
       // agent: false -- confirmed live 2026-08-22: Node's http.globalAgent defaults to
       // keepAlive:true (as of this Node version), pooling TCP connections across calls
@@ -286,21 +334,23 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
  * failure the proxy already turned into an {error, done_reason:"error"} NDJSON frame is
  * left for the caller to notice via onLine, same as any other line.
  */
-function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts) {
+function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts, ticketId, cls) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
-  const cls = (opts && opts.cls) || 'direct';
+  // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
+  // headers are merged into the request AFTER extraHeaders so callers can override.
+  const leaseCls = (opts && opts.cls) || 'direct';
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
   if (instancesDir) {
-    return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine));
+    return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
   }
-  return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine);
+  return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls);
 }
 
-function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
+function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
@@ -308,16 +358,21 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(Object.assign({}, bodyObj, { stream: true }));
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    extraHeaders || {}
+  );
+  if (ticketId && cls) {
+    headers['X-Arbiter-Ticket'] = ticketId;
+    headers['X-Arbiter-Class'] = cls;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
       method: 'POST',
-      headers: Object.assign(
-        { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-        extraHeaders || {}
-      ),
+      headers,
       timeout: timeoutMs,
       agent: false, // same stale-pooled-socket reasoning as postJson above
     }, (res) => {

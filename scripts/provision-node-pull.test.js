@@ -170,7 +170,7 @@ test('node.env carries commented examples and no uncommented setting for the pul
 });
 
 test('the units are written only: plain files, nothing enabled, nothing under the temp HOME', () => {
-  assert.deepEqual(fs.readdirSync(units).sort(), ['am-node-pull.service', 'am-node-retry.path', 'am-node-retry.service', 'am-node-send.path', 'am-node-send.service']);
+  assert.deepEqual(fs.readdirSync(units).sort(), ['am-node-pull.service', 'am-node-retry.path', 'am-node-retry.service', 'am-node-send.path', 'am-node-send.service', 'am-node-worker-cloud.service']);
   for (const f of fs.readdirSync(units)) assert.equal(fs.lstatSync(unit(f)).isFile(), true, f);
   assert.deepEqual(fs.readdirSync(home), []);
   assert.match(run.stdout, /Nothing was started/);
