@@ -1,7 +1,8 @@
 'use strict';
 
 // Node lane feed (node lane feeder 3/3): a node pins each task that wok stamped for it (src/node-stamp-task.js) to a free cloud lane, one task per lane, from the heartbeat event.
-// A task is "stamped for this node" when it sits in <pipelineDir>/queue/pending or queue/adhoc with leasedTo and pinnedWorker both equal to this node's id (the claim copies the stamp
+// A task is "stamped for this node" when it sits in <pipelineDir>/queue/pending or queue/adhoc with leasedTo and pinnedWorker both equal to this node's id, or with leasedTo this node,
+// no pinnedWorker and a carryModel (a carry whose stamp a lane release cleared, 2026-12-10) (the claim copies the stamp
 // along, src/node-claim.js). A lane is free when it is a cloud lane, switched off, and has no pin record. pinTaskToLane (src/pinned-lane.js, which accepts the node's own stamp) switches
 // the lane on for that one task and settlePins switches it off again when the task has left; nothing here switches a lane on by itself, touches a lane that is on or already pinned, or
 // pins a task that is not stamped for this node.
@@ -57,7 +58,11 @@ function stampedTasks(fs, pipelineDir, nodeId) {
       const file = path.join(dir, name);
       try {
         const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (task && task.leasedTo === nodeId && task.pinnedWorker === nodeId) {
+        // An escalation the node holds (leasedTo this node, carryModel set) whose stamp a lane release cleared is still this node's to feed
+        // (2026-12-10: a restart drain and lane switch-offs left carries in pending with no pinnedWorker; the feed skipped them for good while
+        // they held the node's cap, and wok counted them as drafting). A task pinned to anything else (a lane, another worker) is not.
+        const carry = typeof task.carryModel === 'string' && task.carryModel.trim() !== '';
+        if (task && task.leasedTo === nodeId && (task.pinnedWorker === nodeId || (!task.pinnedWorker && carry))) {
           const carryModel = typeof task.carryModel === 'string' ? task.carryModel.trim() : '';
           found.push({ taskId: name.replace(/\.json$/, ''), mtimeMs: fs.statSync(file).mtimeMs, carryModel });
         }

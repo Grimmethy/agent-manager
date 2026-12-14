@@ -9,6 +9,23 @@ const path = require('node:path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { resolveSourceName } = require('./task-source-registry.js');
 
+// The reason one REJECT vote gave. Votes answer in JSON ({"verdict":"REJECT","reasoning":"..."}, VOTE_FORMAT in local-client.js); older and hand-written
+// votes use the plain form "REJECT: reason". Returns '' when the vote gave no reason. Trimmed to a readable length per vote.
+const MAX_VOTE_REASON_CHARS = 2000;
+function rejectReason(response) {
+  const text = typeof response === 'string' ? response : '';
+  let reason = '';
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed.reasoning === 'string') reason = parsed.reasoning;
+  } catch (_) {
+    const m = text.match(/REJECT:\s*(.+)/);
+    if (m) reason = m[1];
+  }
+  reason = reason.replace(/\s+/g, ' ').trim();
+  return reason.length > MAX_VOTE_REASON_CHARS ? `${reason.slice(0, MAX_VOTE_REASON_CHARS - 3)}...` : reason;
+}
+
 // ctx: { task, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome,
 //        waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome }
 async function runVoteAndDecide(ctx) {
@@ -106,9 +123,9 @@ async function runVoteAndDecide(ctx) {
     return { succeeded: true, verdict: 'approved', factCheckVerdict };
   }
 
-  const sampleVote = voteResult.votes.find((v) => v.verdict === 'REJECT');
-  const match = sampleVote && sampleVote.response.match(/REJECT:\s*(.+)/);
-  const reason = match ? match[1] : `REJECT (${voteSummary})`;
+  // Every rejecting vote's own reason goes into the blocked reason, because it becomes priorRejectionFeedback and tells the redraft what to fix.
+  const reasons = voteResult.votes.filter((v) => v.verdict === 'REJECT').map((v) => rejectReason(v.response)).filter(Boolean);
+  const reason = reasons.length ? [...new Set(reasons)].join('; ') : `REJECT (${voteSummary})`;
   task.reviewProvider = 'local';
   task.localVotes = voteResult.votes;
   task.voteErrors = voteResult.voteErrors;
@@ -117,4 +134,4 @@ async function runVoteAndDecide(ctx) {
   return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
 }
 
-module.exports = { runVoteAndDecide };
+module.exports = { runVoteAndDecide, rejectReason };

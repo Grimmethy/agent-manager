@@ -434,3 +434,18 @@ test('a /claim runs the settle pass without the orphan report; the report stays 
   const src = fs.readFileSync(path.join(__dirname, 'node-registry-server.js'), 'utf8');
   assert.match(src, /if \(via !== 'claim'\) try \{\n\s+for \(const o of withoutLiveDispatchClaims\(findOrphanedLeasedTo\(readPipelineTasks\(pipelineDirs\)/);
 });
+
+test('/claim reads a pipeline list given as a function again on every claim, and keeps the last list when the function throws', async () => {
+  let dirs = ['/p/a'];
+  let broken = false;
+  const seen = [];
+  const s = await start({ server: { pipelineDirs: () => { if (broken) throw new Error('registry unreadable'); return dirs.slice(); }, claimNext: (args) => { seen.push(args.pipelineDirs.slice()); return null; } } });
+  try {
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    dirs = ['/p/a', '/p/b'];
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    broken = true;
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.deepEqual(seen, [['/p/a'], ['/p/a', '/p/b'], ['/p/a', '/p/b']]);
+  } finally { await s.close(); }
+});

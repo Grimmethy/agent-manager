@@ -5,6 +5,7 @@
 // and must leave an 'advisory' history event so the operator can see it.
 
 const test = require('node:test');
+process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 // config.js throws at load unless a repo root is set; point it at this checkout.
 process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || process.cwd();

@@ -114,8 +114,9 @@ function captureGroupBDiffInWorktree({ repoRoot, pipelineDir, implementResponse,
   runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${groundingBranch}`], repoRoot);
 
   try {
-    applyGroupB({ implementResponse, repoRoot: worktreeDir, pipelineDir });
-    stageDraftChanges({ worktreeDir, runGit, task }); // git add -A, minus side-effect files (src/lib/draft-side-effects.js)
+    const written = applyGroupB({ implementResponse, repoRoot: worktreeDir, pipelineDir });
+    // Stage only the files Group B itself wrote (minus side-effect files, src/lib/draft-side-effects.js), never the whole tree.
+    stageDraftChanges({ worktreeDir, runGit, task, onlyPaths: written && written.files });
     // --full-index --binary (2026-09-14, screaminggoatclubmt: "please dig into it" --
     // root-caused live): git diff --cached abbreviates blob SHAs in the index line by
     // default, AND omits the actual binary delta payload (just "Binary files ... differ")

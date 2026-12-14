@@ -69,12 +69,12 @@ function wireQueueSourceFilter(state) {
   };
 }
 
-function wireQueueProjectFilter(state) {
+function wireQueueProjectFilter(state, projects) {
   const container = document.getElementById('queue-project-filter');
   if (!container) return;
   if (typeof renderQueueProjectFilter !== 'function') return;
   renderQueueProjectFilter(container, {
-    projects: [], // populated by sibling task; empty for now
+    projects: projects || [], // the Hub Tasks list answers the registered project names; other states send none
     selected: queueProjectFilter[state] || 'active',
     onChange: (value) => {
       queueProjectFilter[state] = value;
@@ -181,8 +181,10 @@ async function renderQueueTab(state) {
   if (!queueLoadedCount[state]) queueLoadedCount[state] = QUEUE_PAGE_SIZE;
   queueLoadInFlight = true;
   const sourceFilter = queueSourceFilter[state] || '';
+  const isHubs = state === 'coordinating';
+  if (isHubs && queueProjectFilter[state] === undefined) queueProjectFilter[state] = hubInitialProject(window.location.search);
   const projectValue = queueProjectFilter[state] || 'active';
-  const filterQS = queueFilterQuery(sourceFilter, projectValue);   // python/dashboard/static/js/queue-filter.js (pure, tested)
+  const filterQS = queueFilterQuery(sourceFilter, projectValue) + (isHubs ? hubSearchQuery(hubView.query) : '');   // queue-filter.js, hub-rows.js
   // Hub Tasks tab sort (2026-09-09, Grimmethy: "I'd like the hubs to be sortable either
   // alphabetically by name or by priority"). Only the coordinating state honours it;
   // 'priority' (the default) = explicit hubPriority asc, then unranked hubs oldest-first.
@@ -190,11 +192,19 @@ async function renderQueueTab(state) {
     ? (localStorage.getItem('agentManagerHubSort') || 'priority')
     : '';
   const sortQS = hubSort ? `&sort=${encodeURIComponent(hubSort)}` : '';
-  let tasks, total;
+  let tasks, total, projects, unreadable;
   try {
     const resp = await fetchJson(`/api/queue/${state}?limit=${queueLoadedCount[state]}&offset=0${filterQS}${sortQS}`);
     tasks = resp.items;
     total = resp.total;
+    projects = resp.projects;
+    unreadable = resp.unreadable;
+  } catch (e) {
+    // A stale ?project= bookmark (the server answers 400) must not leave the Hub Tasks tab blank with no way back.
+    if (!isHubs || projectValue === 'active' || !String(e.message).endsWith('-> 400')) throw e;
+    queueProjectFilter[state] = 'active';
+    showToast(`Unknown project '${projectValue}' -- showing the active project.`, 'error');
+    return renderQueueTab(state);
   } finally {
     queueLoadInFlight = false;
   }
@@ -211,14 +221,24 @@ async function renderQueueTab(state) {
          <option value="name" ${hubSort === 'name' ? 'selected' : ''}>Name (A–Z)</option>
        </select></label>`
     : '';
-  const filterHtml = `<div class="row" style="margin-bottom:8px"><label class="meta">Task type: <select id="queue-source-filter">${filterOptionsHtml}</select></label>${hubSortHtml}<div id="queue-project-filter"></div></div>`;
+  const filterHtml = `<div class="row" style="margin-bottom:8px"><label class="meta">Task type: <select id="queue-source-filter">${filterOptionsHtml}</select></label>${hubSortHtml}<div id="queue-project-filter"></div></div>`
+    + (isHubs ? hubSearchHtml(hubView, escapeAttr) + hubUnreadableHtml(unreadable, escapeHtml) : '');
 
   if (isStale()) return;
+  const hubDeps = {
+    fetch: (url, opts) => fetch(url, opts),
+    toast: showToast,
+    rerender: () => { if (activeTab === state) renderQueueTab(state); },
+    search: () => { queueLoadedCount[state] = QUEUE_PAGE_SIZE; renderQueueTab(state); },
+  };
   if (tasks.length === 0) {
-    main.innerHTML = filterHtml + `<div class="empty">${sourceFilter ? `No "${escapeHtml(sourceFilter)}" tasks here.` : 'Nothing here.'}</div>`;
+    const nothing = isHubs && hubView.query ? `No hubs match "${escapeHtml(hubView.query)}".` : sourceFilter ? `No "${escapeHtml(sourceFilter)}" tasks here.` : 'Nothing here.';
+    const focus = isHubs ? hubFocusSnapshot(document) : null;
+    main.innerHTML = filterHtml + `<div class="empty">${nothing}</div>`;
     wireQueueSourceFilter(state);
-    wireQueueProjectFilter(state);
+    wireQueueProjectFilter(state, projects);
     wireHubSort(state);
+    if (isHubs) { wireHubRows(document, tasks, hubView, hubDeps); hubRestoreFocus(document, focus); }
     return;
   }
   const showArchiveRequeue = state === 'blocked' || state === 'done';
@@ -337,7 +357,7 @@ async function renderQueueTab(state) {
         + `</div>`
       : '';
     const hubIdCell = state === 'coordinating'
-      ? `<td${t.hubDepth ? ` style="padding-left:${t.hubDepth * 14 + 4}px"` : ''}>${t.hubDepth ? '↳ ' : ''}${t.id}${hubPriorityControl}</td>`
+      ? `<td${t.hubDepth ? ` style="padding-left:${t.hubDepth * 14 + 4}px"` : ''}>${t.hubDepth ? '↳ ' : ''}${t.id}${hubPriorityControl}${hubRowRetireHtml(t, hubView, escapeAttr)}</td>`
       : `<td>${t.id}</td>`;
     let familyHeaderRow = '';
     if (state === 'coordinating' && t.hubFamily && t.hubFamily !== lastHubFamily) {
@@ -351,7 +371,7 @@ async function renderQueueTab(state) {
     return `${familyHeaderRow}
     <tr class="${rowClass}" data-id="${t.id}" data-state="${state}">
       ${hubIdCell}
-      <td>${escapeHtmlBright(t.title || '')}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
+      <td>${escapeHtmlBright(t.title || '')}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
       <td>${t.domain || ''}/${t.source || ''}</td>
       <td>${staleChip}${trimChip}${detailCell}</td>
       ${showArchiveRequeue ? `<td>
@@ -383,10 +403,12 @@ async function renderQueueTab(state) {
   const footer = `<div class="meta" style="padding:12px 4px">Showing ${tasks.length} of ${total}${queueHasMore[state] ? ' -- scroll for more' : ''}</div>`
     + (state === 'needs-clarification' ? '<div class="meta" style="padding:0 4px">Click a row to pick a file path, answer an open design question, or Discuss -- then send it back to drafting.</div>' : '');
   if (isStale()) return;
+  const focus = isHubs ? hubFocusSnapshot(document) : null;
   main.innerHTML = filterHtml + `<div class="table-scroll"><table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table></div>${footer}`;
   wireQueueSourceFilter(state);
-  wireQueueProjectFilter(state);
+  wireQueueProjectFilter(state, projects);
   wireHubSort(state);
+  if (isHubs) { wireHubRows(document, tasks, hubView, hubDeps); hubRestoreFocus(document, focus); }
   main.querySelectorAll('tr.clickable').forEach(row => {
     row.onclick = () => openDetail(row.dataset.state, row.dataset.id);
   });

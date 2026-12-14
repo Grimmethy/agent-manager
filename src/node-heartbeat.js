@@ -32,7 +32,7 @@ const childProcess = require('child_process');
 const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
-const { countHeldTasks } = require('./node-pull-entry.js');
+const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
@@ -110,6 +110,15 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
   const skillsDir = String(env.AGENT_MANAGER_SKILLS_DIR || '').trim();
   let skillsSha = null;
   if (skillsDir) { try { skillsSha = readCodeSha(skillsDir, deps); } catch (e) { skillsSha = null; } }
+  // In-flight and blocked task ids (FF-2): the node's queue of tasks it is working and tasks it ended as blocked. Report-only: any failure leaves them null.
+  let inFlight = null, blocked = null;
+  try {
+    const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+    if (pipelineDir) {
+      inFlight = inFlightTaskIds(pipelineDir);
+      blocked = blockedTaskIds(pipelineDir);
+    }
+  } catch (e) { /* report-only: drop the fields */ }
   const payload = {
     id: cfg.id,
     state: 'up',
@@ -125,6 +134,8 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     escalation,
     skillsSha,
   };
+  if (inFlight !== null) payload.inFlight = inFlight;
+  if (blocked !== null) payload.blocked = blocked;
   if (cfg.address) payload.address = cfg.address;
   return payload;
 }

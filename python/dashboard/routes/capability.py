@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request, send_from_directory
 
 import json
 import subprocess
@@ -32,3 +32,28 @@ def api_capability():
     except (subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         logger.warning("capability scorecard failed: %s", exc)
         return jsonify([])
+
+
+@capability_bp.route("/api/atomizer/attempts")
+def api_atomizer_attempts():
+    """Every task-atomizer attempt per stage (rung, result, reasoning) plus what could not be read, folded by src/atomizer-attempts.js from the atomizer's ledger and
+    case store. Optional ?stage=<loop>/<stage>. Read-only. Unlike the scorecard above it does NOT fail soft: a failure answers 502, so it never looks like "no attempts"."""
+    from app import SRC_DIR, logger
+    command = ["node", str(SRC_DIR / "atomizer-attempts.js")]
+    stage = request.args.get("stage")
+    if stage:
+        command += ["--stage", stage]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        if result.returncode == 0:
+            return jsonify(json.loads(result.stdout))
+        error = result.stderr.strip()[:300] or f"exit code {result.returncode}"
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        error = str(exc)[:300]
+    logger.warning("atomizer attempts failed: %s", error)
+    return jsonify({"error": error}), 502
+
+
+@capability_bp.route("/atomizer")
+def atomizer_page():
+    return send_from_directory(current_app.static_folder, "atomizer.html")
