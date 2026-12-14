@@ -281,12 +281,24 @@ function acquireFlockWithCompat(instancesDir, key, cls, fp) {
   return { flockHandle, compat };
 }
 
+// Acquire the GPU for `model` (or `lockKey` if provided) by registering a ticket,
+// waiting for the queue, then taking the underlying flock. Returns a handle:
+//   {
+//     release(),               // release the flock and unlink the ticket
+//     cancelled: () => boolean,// true once cancelRequested has landed
+//     ticketPath: string,      // absolute path to this ticket's .json file
+//     ticketId: string,        // ticket filename without the .json extension
+//   }
+// The caller MUST call handle.release() (use withGpu() to make that automatic). While
+// holding, a background interval re-touches the ticket and, if cancelRequested lands,
+// invokes onCancel() exactly once -- the caller wires that to abort its model call.
 function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = null, phase = null, onCancel = null } = {}) {
   // lockKey overrides model as the actual serialization key when a caller passes one
   // (see this file's own header) -- model is still carried on the ticket as metadata.
   const key = lockKey || model;
   const ticket = createTicket(instancesDir, { cls, key, model, taskId, phase });
-  const { fp, myRank } = ticket;
+  const { fp, name, myRank } = ticket;
+  const ticketId = name.replace(/\.json$/, '');
 
   // If this pid already holds a place ticket (holdPlace) of equal-or-higher priority for
   // this key, FIFO position is already reserved -- an inner per-turn acquire must not
@@ -330,6 +342,7 @@ function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = n
     },
     cancelled: () => cancelled,
     ticketPath: fp,   // for a caller that wants to WATCH its ticket for cancelRequested (scripts/gpu-arbiter-cli.js lease) and not wait for the refresh above
+    ticketId,        // ticket filename sans .json -- stable across re-touches, useful as a short handle
   };
 }
 
