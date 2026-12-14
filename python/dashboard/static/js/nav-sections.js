@@ -6,14 +6,14 @@
 // and what a closed section summarises. core-ui.js renderNavSections() draws it. The phone layout draws the same sections (only the collapse button and the icon rail are wide-only).
 
 const NAV_SECTIONS = [
-  { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'workers', 'adhoc', 'project'] },
+  { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'concerns', 'workers', 'adhoc', 'project'] },
   {
     key: 'queue', label: 'Queue',
     items: ['joblist', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'],
     badgeKeys: ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating'],
   },
   { key: 'ideas', label: 'Ideas', items: ['brain-dump', 'filed', 'concepts', 'discovery', 'deepdive', 'hygiene'], badgeKeys: ['brain-dump', 'filed'] },
-  { key: 'system', label: 'System', items: ['hardware', 'models', 'plugins', 'gpu-broker', 'triggers', 'concerns', 'failures', 'reports', 'tokenfold'] },
+  { key: 'system', label: 'System', items: ['hardware', 'models', 'plugins', 'gpu-broker', 'triggers', 'failures', 'reports', 'tokenfold'] },
   {
     key: 'forges', label: 'Forges',
     subgroups: [
