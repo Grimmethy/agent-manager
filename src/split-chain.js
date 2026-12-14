@@ -25,4 +25,29 @@ function markSeparate(parentTask) {
   if (parentTask) parentTask.decomposeHub = true;
 }
 
-module.exports = { linkPiece, markSeparate, stepNote };
+// A REQUEST is a task nobody cut out of something else: not a hub piece, not a step of a chain, not a file-decompose parent. A request that is
+// too big leaves no hub at all (owner 2026-12-13): its earlier steps are filed as ordinary tasks and the request's own record becomes the last
+// step, so whoever filed it keeps following one id, and that id is merged only when the whole chain is.
+function isRequest(task) {
+  const ctx = (task && task.promptContext) || {};
+  return !!task && !task.stacked && !task.decomposeHub && !task.mode && !task.rescopedFromDecompose && !ctx.decomposedFrom;
+}
+
+// The fields of the request's record that outlive the cut. Everything a draft or a review wrote is dropped: the last step is drafted fresh.
+const KEPT = ['id', 'domain', 'source', 'title', 'promptContext', 'history', 'premiumPriority', 'featureSlug', 'humanQueued', 'createdAt', 'autoDecomposeCount'];
+
+// Turns the request's record into the last step. `piece` is the record queueSubTasks wrote for that step.
+function becomeLastStep(task, piece) {
+  const request = String((task.promptContext && task.promptContext.rawText) || task.title || '').trim();
+  for (const key of Object.keys(task)) if (!KEPT.includes(key)) delete task[key];
+  task.promptContext = {
+    ...task.promptContext,
+    rawText: `${piece.promptContext.rawText}\n\nThe whole request this chain delivers, for context only (the earlier steps are already merged; do what is left of it):\n${request}`,
+  };
+  if (piece.dependsOn) task.dependsOn = piece.dependsOn;
+  if (piece.acceptanceCriteria) task.acceptanceCriteria = piece.acceptanceCriteria;
+  if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
+  task.rescopedFromDecompose = true; // never split again (lib/task-leaf.js)
+}
+
+module.exports = { becomeLastStep, isRequest, linkPiece, markSeparate, stepNote };
