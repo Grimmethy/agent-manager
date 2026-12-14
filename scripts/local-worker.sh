@@ -947,8 +947,13 @@ dispatch_claim_tick() {
       dispatch_pass_over "$task_id" "is not waiting in $target (already taken or gone)"
       continue
     fi
-    # Claimable by THIS lane in that project right now? The same ranking call the claim loop uses, under that project's env. A task still in
-    # adhoc/ is not yet claimable: that project's own seeding moves it to pending/, and the entry is tried again after the skip window.
+    # A task still in adhoc/ is moved to pending/ by the offer itself, under the gates seeding uses (task-sources.js --promote-adhoc). One that
+    # is not ready stays in adhoc/, its entry is passed over below and tried again after the skip window.
+    if [[ "$stage" == adhoc ]] && env ${env_args[@]+"${env_args[@]}"} node "${PACKAGE_SRC_DIR}/task-sources.js" --promote-adhoc "$task_id" >>"$LOG_FILE" 2>&1; then
+      stage=pending
+      printf '[worker-%s] dispatch queue: %s was ready in adhoc/ of %s -- moved to pending/\n' "$INSTANCE_ID" "$task_id" "$target"
+    fi
+    # Claimable by THIS lane in that project right now? The same ranking call the claim loop uses, under that project's env.
     if [[ "$stage" != pending ]] || ! env ${env_args[@]+"${env_args[@]}"} node "${PACKAGE_SRC_DIR}/next-claimable-task.js" "$target/queue/pending" "$INSTANCE_ID" 2>>"$LOG_FILE" | grep -qxF "${task_id}.json"; then
       dispatch_pass_over "$task_id" "is not claimable by this lane in $target (queue/$stage)"
       continue

@@ -270,7 +270,8 @@ function pendingReadinessMap() {
 // is NOT `alwaysAllowed` in getNextTask() and does NOT preempt every deterministic
 // source the way genuine adhoc does. next-claimable-task.js ranks it at 48, not adhoc's
 // 10 + the bot penalty.
-function nextAdhocLikeTask({ dir, sourceOverride }) {
+// onlyId: consider just that one record (promoteAdhocTask), under every gate below.
+function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
   const { pipelineDir } = getConfig();
   const adhocDir = path.join(pipelineDir, 'queue', dir);
   let entries;
@@ -325,7 +326,7 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
   const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
   const criticalState = readCritical(pipelineDir);   // the critical slot, read once per pick (src/critical-state.js)
   const files = entries
-    .filter((e) => e.isFile() && e.name.endsWith('.json'))
+    .filter((e) => e.isFile() && e.name.endsWith('.json') && (!onlyId || e.name === `${onlyId}.json`))
     .map((e) => {
       const full = path.join(adhocDir, e.name);
       const mtime = fs.statSync(full).mtimeMs;
@@ -441,6 +442,19 @@ function nextAdhocTask() {
 
 function nextDerivedTask() {
   return nextAdhocLikeTask({ dir: 'derived', sourceOverride: 'derived_task' });
+}
+
+// Moves ONE ready task from queue/adhoc/ to queue/pending/ for a lane the dispatch queue offered it to (scripts/local-worker.sh dispatch_claim_tick).
+// Seeding takes one task per run and only for a project a lane happens to tick, so a ready task could wait there for days while lanes turned it away.
+// Same gates and record as seeding (seeding's node lease applies to core-scope sources only, which adhoc is not). Returns the pending file, or
+// null when the record stays where it is (no id, not in adhoc/, not ready, or already queued by another process).
+function promoteAdhocTask(taskId) {
+  if (!taskId) return null;   // without an id the pick below would take whichever task ranks first
+  const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
+  if (!task || taskIdExistsInQueue(task.id)) return null;
+  const file = writeTask(task);
+  fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
+  return file;
 }
 
 // --- Source: research_task (Brain Dump #1 follow-up, 2026-08-17) -- notes brain_dump_sort
@@ -2921,7 +2935,7 @@ function writeTask(task) {
 
 module.exports = {
   getNextTask, writeTask, taskIdExistsInQueue, isBrainDumpEntrySortable,
-  nextTroubleLogTask, nextAdhocTask, nextDerivedTask, nextSecondBrainTask,
+  nextTroubleLogTask, nextAdhocTask, nextDerivedTask, promoteAdhocTask, nextSecondBrainTask,
   nextCandidateFulfillmentTask, windowFetchedFileContent, nextProjectSearchTask,
   nextDeepDiveTask, nextBrainDumpSortTask,
   nextPathPrefetchResolveTask, nextResearchTask,
@@ -2972,6 +2986,14 @@ if (require.main === module) {
     const map = {};
     for (const source of getRegisteredSources()) map[source.name] = source.priority;
     console.log(JSON.stringify(map));
+    return;
+  }
+
+  // `node task-sources.js --promote-adhoc <taskId>`: exit 0 when that one task moved from adhoc/ to pending/ (promoteAdhocTask), 1 when it stays.
+  if (process.argv[2] === '--promote-adhoc') {
+    const file = promoteAdhocTask(process.argv[3]);
+    if (file) console.log(`queued: ${file}`);
+    process.exitCode = file ? 0 : 1;
     return;
   }
 
@@ -3246,6 +3268,9 @@ if (require.main === module) {
       console.log('pending/ already has work queued, not adding another task');
     } else if (!task) {
       console.log('no eligible task found (all registered sources exhausted or malformed)');
+    } else if (task.source === 'manual' && taskIdExistsInQueue(task.id)) {
+      // A lane offered this adhoc task moved it while this run was choosing: writing it again would leave one id in two folders.
+      console.log(`${task.id} is already queued, not writing it again`);
     } else {
       require('./node-generated-lease.js').applyGeneratedLease(task);
       const file = writeTask(task);
