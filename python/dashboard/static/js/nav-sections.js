@@ -9,7 +9,7 @@ const NAV_SECTIONS = [
   { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'concerns', 'workers', 'adhoc', 'project'] },
   {
     key: 'queue', label: 'Queue',
-    items: ['joblist', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'],
+    items: ['joblist', 'workqueue', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'],
     badgeKeys: ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating'],
   },
   { key: 'ideas', label: 'Ideas', items: ['brain-dump', 'filed', 'concepts', 'discovery', 'deepdive', 'hygiene'], badgeKeys: ['brain-dump', 'filed'] },

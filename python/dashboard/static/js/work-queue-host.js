@@ -12,10 +12,16 @@
   var STYLESHEET = '/static/js/work-queue/list-view.css';
   // The module's stylesheet is written for a light page. These are the host's own rules for the dashboard: its text colour on uncoloured rows, and the
   // module's own colours on the coloured ones.
-  var HOST_CSS = ':host{display:block;color:var(--text);font:inherit}.row .row-name,.row .row-number{color:inherit}';
+  // The last rule keeps a long name beside its number, with room for the expand and drag buttons, at phone width.
+  var HOST_CSS = ':host{display:block;color:var(--text);font:inherit}.row .row-name,.row .row-number{color:inherit}.row .row-name{max-width:calc(100% - 8em)}';
 
   function paging() {
     return typeof globalThis.WorkQueueListPaging !== 'undefined' ? globalThis.WorkQueueListPaging : require('./work-queue/list-paging.js');
+  }
+
+  // What a row's line says: its title, then its status (a fix's queue state; open or done for a feature). The module has no status column of its own.
+  function rowLabel(row) {
+    return row.status ? row.name + ' · ' + row.status : row.name;
   }
 
   // deps: { fetch, openTask(id), openFeature(slug), onNote(note) }
@@ -41,7 +47,7 @@
         if (offset % limit !== 0) throw new Error('the offset ' + offset + ' is not the start of a page of ' + limit);
         var body = await call('/api/work-queue?kinds=' + KINDS + '&page=' + (offset / limit + 1) + '&pageSize=' + limit + severityQuery(filter));
         if (deps.onNote) deps.onNote(body.note || null);
-        return { rows: body.rows, counts: body.counts };
+        return { rows: body.rows.map(function (row) { return row.status ? Object.assign({}, row, { name: rowLabel(row) }) : row; }), counts: body.counts };
       },
       fetchCounts: async function () {
         return (await call('/api/work-queue/counts?kinds=' + KINDS)).counts;
