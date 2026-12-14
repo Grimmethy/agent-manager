@@ -38,6 +38,25 @@ def refiled_ids(reason, own_ids=()) -> list[str]:
     return out
 
 
+_CROSS_RE = re.compile(r"(?:replaced by|re-filed as)\s+(" + TASK_ID + r")\s+in\s+([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def cross_project_refiles(reason, own_ids=()) -> list[tuple[str, str]]:
+    """(repo, task id) for each 'replaced by <id> in <repo>' / 're-filed as <id> in <repo>' the reason names, in order, without repeats or own_ids."""
+    out: list[tuple[str, str]] = []
+    for m in _CROSS_RE.finditer(str(reason or "")):
+        tid, repo = m.group(1), m.group(2)
+        if tid not in own_ids and (repo, tid) not in out:
+            out.append((repo, tid))
+    return out
+
+
+def held_on(data) -> list[str]:
+    """The qualified '<repo>/<TASK_ID>' entries in a record's dependsOn: dependencies held for a re-file in another project."""
+    deps = data.get("dependsOn") if isinstance(data, dict) else None
+    return [d for d in deps if isinstance(d, str) and "/" in d] if isinstance(deps, list) else []
+
+
 def edit_depends_on(path: Path, data: dict, remove=(), add=(), detail: str | None = None) -> list:
     """Remove then add task ids in a record's dependsOn (no repeats, never its own id), append one advisory history line, write the file.
     The single edit both the /depends-on route and move_dependents use. Returns the new dependsOn list."""
@@ -62,13 +81,16 @@ def _exists(qdir: Path, tid: str) -> bool:
 
 
 def move_dependents(qdir: Path, old_ids, reason) -> dict:
-    """Point every open dependent of old_ids at the task(s) the reason names as the re-file. Returns {'to': [ids], 'moved': {task id: new dependsOn},
+    """Point every open dependent of old_ids at the task(s) the reason names as the re-file. Returns {'to': [ids], 'moved': {task id: new dependsOn}, 'held': {dependent id: [qualified entries]},
     'skipped': why or None}. Nothing moves when the reason names no re-file or none of its ids is a record in this queue."""
     old = [t for t in old_ids if t]
     new = [t for t in refiled_ids(reason, old) if _exists(qdir, t)]
-    if not new:
-        return {"to": [], "moved": {}, "skipped": "the reason names no re-filed task in this queue"}
+    holds = [(repo, tid) for repo, tid in cross_project_refiles(reason, old) if not _exists(qdir, tid)]
+    entries = [f"{repo}/{tid}" for repo, tid in holds]
+    if not new and not entries:
+        return {"to": [], "moved": {}, "held": {}, "skipped": "the reason names no re-filed task in this queue"}
     moved = {}
+    held = {}
     for state in OPEN_STATES:
         d = qdir / state
         if not d.is_dir():
@@ -85,5 +107,9 @@ def move_dependents(qdir: Path, old_ids, reason) -> dict:
             if own in new:                       # the re-filed task itself never waits on itself (cycle-safe)
                 moved[own] = edit_depends_on(f, data, remove=old, add=(), detail="dependency on the retired " + ", ".join(o for o in old if o in deps) + " dropped (this task is its re-file)")
                 continue
-            moved[own] = edit_depends_on(f, data, remove=old, add=new, detail="dependency moved to re-filed " + ", ".join(new))
-    return {"to": new, "moved": moved, "skipped": None}
+            if new:
+                moved[own] = edit_depends_on(f, data, remove=old, add=new, detail="dependency moved to re-filed " + ", ".join(new))
+            if entries:
+                edit_depends_on(f, data, remove=old, add=entries, detail="dependency held for " + ", ".join(entries) + " (re-filed in another project)")
+                held[own] = list(entries)
+    return {"to": new, "moved": moved, "held": held, "skipped": None}
