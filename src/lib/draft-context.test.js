@@ -97,6 +97,50 @@ test('the draft returns the size check verdict as it is and runs no build pass',
   assert.equal(built, false);
 });
 
+// A split plugin that records the hint each call was given and answers with the next of `answers`.
+async function withAnswers(answers, run) {
+  const { getDecomposePassRunner, setDecomposePassRunner } = require('../decompose-pass-route.js');
+  const saved = getDecomposePassRunner();
+  const hints = [];
+  setDecomposePassRunner({ runDecomposePass: async (task, { call }) => { hints.push(task._mustChoose || ''); try { await call({}); } catch { /* seen by the gate */ } return null; } });
+  const ctx = { maybeLocked: async (_l, fn) => fn(), resolvedCallIsLocal: true, resolvedLocalCall: async () => { const next = answers.shift(); if (next instanceof Error) throw next; return { response: next }; } };
+  try { return { verdict: await run(ctx), hints }; } finally { setDecomposePassRunner(saved); }
+}
+
+for (const question of ['Option A or Option B?', 'Should it be fix 3a or option 3b?', 'Keep `working: true` set?', 'Put it in scout-trigger.json?']) {
+  test(`a how-to-build question is asked once more: ${question}`, async () => {
+    const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+    const { verdict, hints } = await withAnswers([JSON.stringify({ needs_owner: question }), '{"one_pass": true}'], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+    assert.equal(verdict, false, 'the build goes ahead');
+    assert.equal(hints.length, 2);
+    assert.deepEqual(hints, ['', question], 'only the second call is told to choose');
+    assert.equal(task.needsClarification, undefined);
+    assert.equal(task._mustChoose, undefined);
+  });
+}
+
+test('a model that still asks reaches the owner, after one more try only', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const q = '{"needs_owner": "Option A or Option B?"}';
+  const { verdict, hints } = await withAnswers([q, q, q], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict.needsClarification, true);
+  assert.equal(hints.length, 2);
+});
+
+test('a product question is not asked again', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const { verdict, hints } = await withAnswers(['{"needs_owner": "Should buyers see one inbox or two?"}'], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict.needsClarification, true);
+  assert.equal(hints.length, 1);
+});
+
+test('a second call that fails leaves the task waiting', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const { verdict } = await withAnswers(['{"needs_owner": "Option A or B?"}', new Error('no model is free')], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict.succeeded, false);
+  assert.match(verdict.reason, /size check failed/);
+});
+
 test('a size check that says one pass lets the build go ahead', async () => {
   const task = { promptContext: { raisedFrom: 'adhoc:x' } };
   assert.equal(await withPlugin(() => ({ response: '{"one_pass": true}' }), (ctx) => runPreliminaryDecomposeGate(task, ctx)), false);
