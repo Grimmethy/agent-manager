@@ -254,6 +254,8 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cl
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
   if (paused) return Promise.reject(paused);
+  const suspect = require('./model-check.js').refusal(urlString, bodyObj);
+  if (suspect) return Promise.reject(suspect);
   let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(bodyObj);
@@ -355,6 +357,8 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
   if (paused) return Promise.reject(paused);
+  const suspect = require('./model-check.js').refusal(urlString, bodyObj);
+  if (suspect) return Promise.reject(suspect);
   let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(Object.assign({}, bodyObj, { stream: true }));
