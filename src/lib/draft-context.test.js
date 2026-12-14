@@ -168,3 +168,12 @@ test('a redo of a rejected split ignores the plan units and asks the model', asy
   await runPreliminaryDecomposeGate(task, ctx);
   assert.equal(ctx.calls.length, 1);
 });
+
+test('a task naming a large file puts its size in the split hint', async () => {
+  const task = { title: 'edit src/local-draft.js, src/prompts.js and src/reject-retry-check.js', promptContext: {} };
+  let hint = null;
+  const ctx = makeMockCtx();
+  ctx.maybeLocked = async () => { hint = task._decomposeHint; return null; };
+  await runPreliminaryDecomposeGate(task, ctx);
+  assert.match(hint, /Size facts[\s\S]*src\/local-draft\.js: \d+ lines/);
+});
