@@ -133,7 +133,7 @@ function runCli(t, root, args = []) {
   const ledger = path.join(makeRoot(t), 'nested', 'shm-sweep-ledger.jsonl');
   const res = spawnSync(process.execPath, [CLI, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, AGENT_MANAGER_SHM_ROOT: root, AGENT_MANAGER_SHM_LEDGER: ledger },
+    env: { ...process.env, AGENT_MANAGER_SHM_ROOT: root, AGENT_MANAGER_SHM_LEDGER: ledger, AGENT_MANAGER_SCRATCH_ROOTS: '', AGENT_MANAGER_PROJECTS_PATH: '/nonexistent/projects.json' },
   });
   return { res, ledger };
 }
@@ -153,7 +153,7 @@ test('CLI --dry-run appends one ledger line with removed 0 and removes nothing',
 
   const lines = readLedger(ledger);
   assert.equal(lines.length, 1);
-  assert.deepEqual(Object.keys(lines[0]).sort(), ['errors', 'inodesAfter', 'inodesBefore', 'removed', 'timestamp']);
+  assert.deepEqual(Object.keys(lines[0]).sort(), ['errorCount', 'errors', 'inodesAfter', 'inodesBefore', 'removed', 'roots', 'timestamp']);
   assert.equal(lines[0].removed, 0);
   assert.deepEqual(lines[0].errors, []);
   assert.equal(typeof lines[0].timestamp, 'string');
