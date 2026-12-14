@@ -32,7 +32,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { prepareAdhocWorktree, applyPartialDiff, cleanupAdhocWorktree, runGit } = require('./agentic-draft-common.js');
 const { findAffectedTestFiles, parseNodeTestFailures, parsePyTestFailures } = require('./scoped-test-runner.js');
-const { wrapWithSandbox } = require('./sandbox.js');
+const { wrapWithSandbox, isolationFailure } = require('./sandbox.js');
 const { externalDependencyLinks, codeBindPaths, copyPackageNodeModules } = require('./lib/draft-sandbox.js');
 const { partitionJsTests, vitestArgs, parseVitestFailures } = require('./lib/js-test-runner.js');
 const { checkerFor, isModuleFormatAmbiguity, summarizeSyntaxError, resolvePython, checkTypeScript } = require('./lib/syntax-check.js');
@@ -190,6 +190,8 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
     });
     if (!wrapped.available) return { ran: false, reason: 'bwrap sandbox unavailable' };
     const r = spawnSync(wrapped.command, wrapped.args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    const unboxed = isolationFailure(r);
+    if (unboxed) return { ran: false, reason: unboxed };
     const timedOut = (r.error && r.error.code === 'ETIMEDOUT') || r.signal === 'SIGTERM';
     const fullOutput = `${r.stdout || ''}${r.stderr || ''}`;
     // Read from the FULL output: the 4000-char tail can cut the one line that names the missing module.
@@ -968,7 +970,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     if (unattributable.length) return inconclusive(unattributable.join('; '));
     if (sandboxMissing && !anyExecuted) {
       const reasons = [...notRunReasons];
-      const onlySandbox = !reasons.length || reasons.every((x) => /bwrap/i.test(x));
+      const onlySandbox = !reasons.length || reasons.every((x) => x === 'bwrap sandbox unavailable');
       return inconclusive(onlySandbox ? 'the bwrap sandbox is unavailable, so nothing was executed' : `nothing was executed: ${reasons.join('; ')}`);
     }
     if (anyTimeout) {

@@ -460,6 +460,7 @@
 <script src="/static/js/queue-filter.js"></script>
 <script src="{{ url_for('static', filename='js/queue-slow-fetch.js') }}"></script>
 <script src="/static/js/nc-reasons.js"></script>
+<script src="/static/js/hub-rows.js"></script>
 <script src="/static/js/queue-tab.js"></script>
 <script src="/static/js/queue-view.js"></script>
 <script src="/static/js/plugins-tab.js"></script>
@@ -505,9 +506,17 @@
 <script src="/static/js/premium-provenance.js"></script>
 <script src="/static/js/critical-control.js"></script>
 <script src="/static/js/hub-retire.js"></script>
+<script src="/static/js/plan-principles.js"></script>
 <script src="/static/js/task-detail-modal.js"></script>
+<script src="/static/js/work-queue/row-model.js"></script>
+<script src="/static/js/work-queue/list-renderer.js"></script>
+<script src="/static/js/work-queue/list-paging.js"></script>
+<script src="/static/js/work-queue/list-view.js"></script>
+<script src="/static/js/work-queue-host.js"></script>
+<script src="/static/js/work-queue-page.js"></script>
 <script src="/static/js/branch-verdicts.js"></script>
 <script src="/static/js/branch-projects.js"></script>
+<script src="/static/js/branch-confirm-dialog.js"></script>
 <script src="/static/js/branch-pending-list.js"></script>
 <script src="/static/js/skeleton.js"></script>
 <script src="/static/js/merge-error-message.js"></script>
@@ -540,6 +549,7 @@ const CORE_TABS = [
   { key: 'filed', label: '🗂️ Filed Findings', description: 'Every finding a pipeline sweep raised on its own -- side-findings, debrief follow-ups, concept research, review/audit findings -- split out of Brain Dump (2026-09-14) so a human note never gets crowded out by machine-filed volume.' },
   { key: 'hygiene', label: '🧹 Hygiene', description: 'How much hygiene work is waiting for the active project, read-only: scanner flags not yet tasked, candidates (waiting, stuck, awaiting your merge), tasks in flight, and a rough estimate of the model time to clear it. Hygiene findings live in flag files and candidate docs, so the queue alone never shows the pile.' },
   { key: 'concepts', label: '🔬 Concepts', description: 'Track named concepts (e.g. chat-context-trimming) that get research-fork treatment -- a running audit log of research and build work per concept, plus a self-reported (unverified) built-from-scratch vs adapted tally.' },
+  { key: 'concerns', label: '🧭 Profession Concerns', description: 'Profession Concerns: things to break into pieces or hand to a role, one view per role, and the same actions by hand.' },
   { key: 'failures', label: '📉 Failures', description: 'How often each failure cause happens, whether it is resolved, carries by hand and by Sonnet/Opus, the 7-day trend and the tasks hit (Feature Forge Failures tab FF-2).' },
   { key: 'reports', label: '🕒 Time Tracking', description: 'Review how much time the pipeline has spent per job, stage, or project.' },
   { key: 'triggers', label: '⚡ Triggers', description: 'The data trail of host memory pressure: when it hit, how long it lasted, why, and which processes were biggest at the time, so we know what to optimise.' },
@@ -552,6 +562,7 @@ const CORE_TABS = [
   { key: 'branches', label: '🌿 Unmerged Branches', description: 'List branches the pipeline has created that have not yet been merged, so nothing gets lost or forgotten.' },
   { key: 'adhoc', label: '📌 Adhoc Tasks', description: 'Every adhoc task in one place, with which queue state it currently sits in -- cuts across the whole Job Status group instead of checking each state tab by hand.' },
   { group: 'Job Status', children: [
+    { key: 'workqueue', label: '🧾 Work queue', description: 'Features and friction fixes in one numbered list, in the order the overseer works them, coloured by severity.' },
     { key: 'pending', label: '⏳ Pending', description: 'Jobs queued and waiting for an agent to pick them up.' },
     { key: 'drafting', label: '✍️ Drafting', description: 'Jobs where an agent is currently writing the initial implementation.' },
     { key: 'review', label: '👀 Review', description: 'Jobs with a draft implementation waiting on review before they can proceed.' },

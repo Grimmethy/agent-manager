@@ -37,7 +37,7 @@ function parseResetsInSec(text) {
 }
 
 function parseResetsAt(text) {
-  const m = /resetsAt\\?"?\s*[:=]\s*\\?"?([^"\\,}\s]+)/i.exec(text);
+  const m = /resetsAt\\?"?\s*[:=]\s*\\?"?([^"\\,})\s]+)/i.exec(text);
   if (!m) return null;
   const raw = m[1];
   let ms;

@@ -359,7 +359,13 @@ for file in "${other_files[@]}"; do
   # Checked before succeeded/failed: it reports succeeded:false but is neither.
   coordinating="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.coordinating?"true":"false")}catch(e){console.log("false")}')"
 
-  if [[ "$coordinating" == "true" ]]; then
+  # A split request that became the last step of its chain goes back to adhoc/ (it waits there on the step before it).
+  requeue="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.requeue?"true":"false")}catch(e){console.log("false")}')"
+
+  if [[ "$requeue" == "true" ]]; then
+    move_task_file_locked "$task_id" "$file" "${QUEUE_DIR}/adhoc/${task_id}.json"
+    printf '[apply-task] %s: cut into a chain, back in adhoc -> %s\n' "$task_id" "$result"
+  elif [[ "$coordinating" == "true" ]]; then
     move_task_file_locked "$task_id" "$file" "${COORDINATING_DIR}/${task_id}.json"
     printf '[apply-task] %s: coordinating sub-tasks -> %s\n' "$task_id" "$result"
   elif [[ "$needs_confirmation" == "true" ]]; then

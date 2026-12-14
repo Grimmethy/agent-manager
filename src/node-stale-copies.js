@@ -187,4 +187,34 @@ function cleanStaleCopies(pipelineDir, id, attempt, nodeId, { log = console.log 
   return moved;
 }
 
-module.exports = { cleanStaleCopies };
+// The node's own finished copies of a task, from an earlier attempt on this node. A new claim of the same task id would be shadowed by any of them
+// (isDeadDuplicate in src/node-pull-entry.js, promoteLeasedAdhoc in src/node-intake-server.js). node-outbox is NOT listed: a copy there is a draft not yet shipped.
+const RESTAMP_DIRS = ['blocked', 'node-sent', 'node-refused', 'needs-clarification'];
+
+// archiveTerminalCopies(pipelineDir, id, { reason, log }) moves every queue/<dir>/<id>.json of RESTAMP_DIRS into held/stale-copies/ as
+// <iso-stamp>-<dir>-<id>.json with a history event file beside it ({ id, from, to, reason, movedAt }). Nothing is deleted. Used when the primary stamps
+// the task for this node again (an escalation): the old copies would otherwise mark the new claim a dead duplicate. Returns the number moved; never throws.
+function archiveTerminalCopies(pipelineDir, id, { reason = 'restamped for this node', log = console.log } = {}) {
+  if (!pipelineDir || !id || typeof id !== 'string' || id.includes('/') || id.includes('..')) return 0;
+  const dest = heldDir(pipelineDir);
+  let moved = 0;
+  for (const dir of RESTAMP_DIRS) {
+    const from = pipelineQueue(pipelineDir, path.join(dir, `${id}.json`));
+    if (!fs.existsSync(from)) continue;
+    try {
+      fs.mkdirSync(dest, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const name = `${stamp}-${dir}-${id}.json`;
+      const to = path.join(dest, name);
+      fs.renameSync(from, to);
+      writeHistoryEvent(dest, name, {
+        id, from: path.relative(pipelineDir, from), to: path.relative(pipelineDir, to), reason, movedAt: new Date().toISOString(),
+      });
+      moved += 1;
+    } catch (_e) { /* a copy that cannot be moved stays where it is */ }
+  }
+  if (moved > 0) log(`node-stale-copies: archived ${moved} old cop${moved === 1 ? 'y' : 'ies'} of ${id} (${reason})`);
+  return moved;
+}
+
+module.exports = { cleanStaleCopies, archiveTerminalCopies, RESTAMP_DIRS };

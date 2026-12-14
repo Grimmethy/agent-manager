@@ -57,8 +57,11 @@ function sandbox({ lane = {}, runnerExit = 10 } = {}) {
   // Runner invocations, one line per call.
   const calls = () => (fs.existsSync(runnerLog) ? fs.readFileSync(runnerLog, 'utf8').trim().split('\n').filter(Boolean) : []);
   // Claim state: which lane folder holds the draftable task, and whether it is still in pending/.
-  const claimedBy = (lane, name = 't1') => fs.existsSync(path.join(A, 'queue', 'drafting', lane, `${name}.json`));
-  const stillPending = (name = 't1') => fs.existsSync(path.join(A, 'queue', 'pending', `${name}.json`));
+  // The model is a closed port, so the claimed draft fails and this --once tick hands the task back to pending/ with a 'released' history line naming the lane.
+  const releasedBy = (lane, name) => { try { return JSON.parse(fs.readFileSync(path.join(A, 'queue', 'pending', `${name}.json`), 'utf8')).history.some((h) => h.stage === 'released' && h.detail.includes(`tick of ${lane} `)); } catch { return false; } };
+  const claimedBy = (lane, name = 't1') => fs.existsSync(path.join(A, 'queue', 'drafting', lane, `${name}.json`)) || releasedBy(lane, name);
+  // Still pending and never claimed by any lane of this sandbox.
+  const stillPending = (name = 't1') => fs.existsSync(path.join(A, 'queue', 'pending', `${name}.json`)) && !['worker-x', 'worker-cloud', 'worker-cloud2', 'worker-cloud3'].some((l) => releasedBy(l, name));
   const tick = (id, extraEnv = {}) => {
     const r = spawnSync('bash', [SCRIPT, id, '--once'], { encoding: 'utf8', env: { ...env, ...extraEnv }, timeout: 120000 });
     return { status: r.status, stderr: r.stderr };

@@ -203,6 +203,18 @@ def api_tasks_completed():
     return jsonify({"tasks": rows, "nextCursor": next_cursor})
 
 
+def _match_hubs(entries, query, read_json):
+    """The (id, project, path) hub entries whose HUB label, record id or title contains `query`, ignoring case. An entry whose record cannot be read
+    is kept, so it is reported as unreadable instead of looking like it does not match."""
+    needle = query.casefold()
+    matched = []
+    for tid, proj, path in entries:
+        data = read_json(path)
+        if not isinstance(data, dict) or any(needle in str(v or "").casefold() for v in (tid, data.get("hubLabel"), data.get("title"))):
+            matched.append((tid, proj, path))
+    return matched
+
+
 @shared_misc_bp.route("/api/queue/<state>")
 def api_queue_state(state):
     """Returns {items: [...], total: N}. Incremental loading (2026-07-26, Grimmethy:
@@ -234,13 +246,20 @@ def api_queue_state(state):
             # queue_page_index treats the "active" sentinel as the live queue_dir().
             project_slugs = [active_slug if active_slug in registered else "active"]
         elif project_param == "all":
-            project_slugs = [e.get("label") for e in _registry() if e.get("label")]
+            # One label once: the registry can list a project twice (two paths), which listed every one of its rows twice.
+            project_slugs = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
         else:
             project_slugs = [project_param]
         proj_limit = request.args.get("limit", type=int)
         proj_offset = request.args.get("offset", default=0, type=int)
         proj_offset = max(proj_offset or 0, 0)
         entries = sorted(list_state_ids(project_slugs, state))
+        # Hub Tasks: ?q= narrows the hubs before paging, so a match is found wherever it would have been in the list.
+        is_hubs = state == "coordinating"
+        hub_q = (request.args.get("q") or "").strip() if is_hubs else ""
+        if hub_q:
+            entries = _match_hubs(entries, hub_q, read_json_safe)
+        unreadable = []
         total = len(entries)
         page = entries[proj_offset:proj_offset + max(proj_limit, 0)] if proj_limit is not None else entries[proj_offset:]
         index = dependency_index()
@@ -248,6 +267,8 @@ def api_queue_state(state):
         for tid, proj, path in page:
             data = read_json_safe(path)
             if not isinstance(data, dict):
+                if is_hubs:   # said on the page, not silently left out
+                    unreadable.append({"id": tid, "project": proj})
                 continue
             deps = data.get("dependsOn") or []
             piece = {
@@ -264,7 +285,13 @@ def api_queue_state(state):
                 "project": proj,
                 "dependsOn": resolve_page_depends_on(piece, index),
             })
-        return jsonify({"items": proj_items, "total": total})
+            if is_hubs:
+                proj_items[-1].update(hubLabel=data.get("hubLabel"), subTaskCount=len(data.get("subTasks") or []))
+        out = {"items": proj_items, "total": total}
+        if is_hubs:
+            out["projects"] = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
+            out["unreadable"] = unreadable
+        return jsonify(out)
     qdir = queue_dir()
     if not qdir:
         return jsonify({"items": [], "total": 0})
@@ -503,24 +530,19 @@ def _compute_adhoc_tasks(qdir, include_done):
         return data.get("domain") == "adhoc" or task_id.startswith("adhoc-")
 
     # dependsOn visibility (2026-08-22, Grimmethy: "systematic way to prioritize what
-    # order adhoc tasks get completed in") -- mirrors task-sources.js's own
-    # isDependencySatisfied() exactly (satisfied only once mergedAt is stamped on the
-    # dependency's queue/done/ record, not just done -- see that function's comment for
-    # why reaching done/ alone isn't enough), so a human looking at this list sees the
-    # SAME "is this actually unblocked" answer the claim logic itself uses.
-    def dependency_status(depends_on):
-        if not depends_on:
-            return None
-        out = []
-        for dep_id in depends_on:
-            satisfied = False
-            for candidate in (qdir / "done" / f"{dep_id}.json", qdir / "done" / "_archived_no_action" / f"{dep_id}.json"):
-                dep_data = read_json_safe(candidate)
-                if dep_data and dep_data.get("mergedAt"):
-                    satisfied = True
-                    break
-            out.append({"id": dep_id, "satisfied": satisfied})
-        return out
+    # order adhoc tasks get completed in") -- answered by the lanes' own rule
+    # (src/dependency-release.js), so a human looking at this list sees the SAME "is this
+    # actually unblocked" answer the claim logic itself uses. Asked once for all rows.
+    def fill_dependency_status(rows):
+        import dependency_rule
+        try:
+            answers = dependency_rule.released(qdir.parent, [e["id"] for row in rows for e in row["dependsOn"] or []])
+        except RuntimeError as e:
+            logger.warning("adhoc tasks: cannot check dependencies, shown as not satisfied: %s", e)
+            return
+        for row in rows:
+            for entry in row["dependsOn"] or []:
+                entry["satisfied"] = bool(answers.get(entry["id"]))
 
     def task_row(data, task_id, state):
         return {
@@ -529,7 +551,8 @@ def _compute_adhoc_tasks(qdir, include_done):
             "state": state,
             "createdAt": data.get("createdAt"),
             "excerpt": _adhoc_task_excerpt(data),
-            "dependsOn": dependency_status(data.get("dependsOn")),
+            "plan": data.get("plan"),
+            "dependsOn": [{"id": str(d), "satisfied": False} for d in data.get("dependsOn") or []] or None,
         }
 
     tasks = []
@@ -568,6 +591,7 @@ def _compute_adhoc_tasks(qdir, include_done):
                 continue
             tasks.append(task_row(data, task_id, state))
 
+    fill_dependency_status(tasks)
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
     return tasks
 

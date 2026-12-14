@@ -259,10 +259,10 @@ test('listDirectoryTool returns a clear error string (not a throw) for a nonexis
   });
 });
 
-test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks) -- no write/edit/bash tool', () => {
+test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks, web_fetch) -- no write/edit/bash tool', () => {
   withFixtureRepo((mod) => {
     const names = mod.TOOLS.map((t) => t.function.name).sort();
-    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks']);
+    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks', 'web_fetch']);
   });
 });
 
@@ -647,14 +647,14 @@ test('WRITE_TOOLS declares exactly write_file, edit_file, run_bash, and queue_re
 // all for Chat, queue_reviewed_task is the only way to make a real change), not a
 // prompt-level "please prefer queuing" ask.
 
-test('CHAT_TOOLS declares exactly the nineteen chat-safe tools (thirteen plus the six read-only GitHub tools) -- no write_file/edit_file', () => {
+test('CHAT_TOOLS declares exactly the twenty chat-safe tools (fourteen plus the six read-only GitHub tools) -- no write_file/edit_file', () => {
   withFixtureRepo((mod) => {
     const names = mod.CHAT_TOOLS.map((t) => t.function.name).sort();
     assert.deepEqual(names, [
       'answer_task_clarification', 'chat_status', 'check_branch',
       'github_list_contents', 'github_read_file', 'github_recent_commits', 'github_repo_overview', 'github_search_code', 'github_search_repos',
       'list_projects', 'list_unverified_branches', 'mark_task_clarification_done', 'propose_command', 'queue_reviewed_task',
-      'record_branch_verdict', 'requeue_blocked_task', 'resolve_task_clarification', 'run_bash', 'withdraw_task',
+      'record_branch_verdict', 'requeue_blocked_task', 'resolve_task_clarification', 'run_bash', 'web_search', 'withdraw_task',
     ]);
   });
 });
@@ -731,7 +731,7 @@ test('chat_status is NOT in shared TOOLS (only in CHAT_TOOLS)', () => {
   withFixtureRepo((mod) => {
     const toolNames = mod.TOOLS.map((t) => t.function.name);
     assert.ok(!toolNames.includes('chat_status'), 'chat_status must not be in shared TOOLS (it is a chat-only tool)');
-    assert.equal(mod.TOOLS.length, 6, 'shared TOOLS must have exactly 6 entries (not 7 with chat_status)');
+    assert.equal(mod.TOOLS.length, 7, 'shared TOOLS must have exactly 7 entries (6 original + web_fetch)');
     const chatToolNames = mod.CHAT_TOOLS.map((t) => t.function.name);
     assert.ok(chatToolNames.includes('chat_status'), 'chat_status must be in CHAT_TOOLS');
   });
@@ -757,8 +757,8 @@ test('chat_status handler reports the union of TOOLS + CHAT_TOOLS (not just TOOL
     // Must include chat_status itself
     assert.ok(toolNames.includes('chat_status'), 'must include chat_status');
     assert.ok(toolNames.includes('github_search_repos'), 'must include the GitHub tools registered in CHAT_TOOLS');
-    // Total: 6 (TOOLS) + 19 (CHAT_TOOLS: 13 + 6 read-only GitHub tools) = 25
-    assert.equal(result.tools.length, 25, 'must report all 25 tools (6 shared + 19 chat)');
+    // Total: 7 (TOOLS: 6 + web_fetch) + 20 (CHAT_TOOLS: 14 + 6 read-only GitHub tools) = 27
+    assert.equal(result.tools.length, 27, 'must report all 27 tools (7 shared + 20 chat)');
   });
 });
 
@@ -2376,6 +2376,31 @@ test('read-only sibling: write_file and edit_file refuse it (file unchanged) whi
     assert.equal(fs.existsSync(path.join(sib, 'new.txt')), false);
     assert.equal(w.write_file({ path: 'made.txt', content: 'ok' }).written, true);
     assert.equal(w.edit_file({ path: 'mine.js', find: 'const a = 1;', replace: 'const a = 2;' }).edited, true);
+  });
+});
+
+test('read-only sibling: a root resolved from a NON-core task (registry sibling) is listed readOnly and every write tool refuses it', () => {
+  siblingFixture((mod, dir, sib) => {
+    const regPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ltc-reg-')), 'projects.json');
+    fs.writeFileSync(regPath, JSON.stringify([{ repoRoot: sib, label: 'sib' }, { repoRoot: dir, label: 'own' }]));
+    const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+    try {
+      const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
+      const ro = resolveReadOnlySiblingRoots({ repoRoot: dir, worktreeDir: dir });
+      assert.deepEqual(ro, [sib]);
+      const h = mod.buildToolHandlers([dir, ...ro], dir, ro);
+      assert.equal(h.list_roots().roots.find((r) => r.path === sib).readOnly, true);
+      const w = mod.buildWriteToolHandlers([dir], dir, ro);
+      const target = path.join(sib, 'server', 'core', 'gpu.py');
+      const before = fs.readFileSync(target, 'utf8');
+      assert.match(w.write_file({ path: target, content: 'pwned' }).error, /read-only sibling repo/);
+      assert.match(w.edit_file({ path: target, find: 'acquire', replace: 'x' }).error, /read-only sibling repo/);
+      assert.equal(fs.readFileSync(target, 'utf8'), before);
+      assert.match(h.read_file({ path: path.join(sib, '.env') }).error, /credential-looking file/);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+    }
   });
 });
 

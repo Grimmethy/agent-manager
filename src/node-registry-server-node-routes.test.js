@@ -16,7 +16,7 @@ const T0 = Date.UTC(2026, 10, 15, 12, 0, 0);
 
 async function start(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-routes-'));
-  const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch') };
+  const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch'), ...(opts.env || {}) };
   const { token } = registerNode({ id: 'grimm', address: opts.address === undefined ? '127.0.0.1' : opts.address, cores: 4 }, env);
   if (opts.paused) recordHeartbeat({ id: 'grimm', state: 'up', load: 0, freeRamGb: 8, paused: true }, env, T0);
   const server = createServer({ env, now: () => T0, pipelineDirs: ['/pipes/a'], ...(opts.deps || {}) });
@@ -130,4 +130,102 @@ test('every node route keeps the heartbeat checks: 401 bad token, 403 wrong addr
     assert.equal((await s.post('/claimx', { id: 'grimm' }, s.auth)).status, 404);
     assert.equal((await s.post('/__proto__', { id: 'grimm' }, s.auth)).status, 404);
   } finally { await s.close(); await wrongAddress.close(); }
+});
+
+test('dispatch-node heartbeat reconciles unheld claims and records node blocks', async () => {
+  const released = [];
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    deps: {
+      releaseUnheldNodeClaims: (claimant, inFlight, opts) => {
+        released.push({ claimant, inFlight, hasOpts: !!opts });
+        return ['t1', 't2']; // tasks to release
+      },
+      applyNodeBlock: (args) => {
+        blocked.push(args);
+        return [];
+      },
+      claimNext: () => TASK,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/heartbeat', {
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3', 't4'],
+      blocked: ['t1', 't5'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(released, [{ claimant: 'grimm', inFlight: ['t3', 't4'], hasOpts: true }]);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: ['/pipes/a'], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+      { pipelineDirs: ['/pipes/a'], taskId: 't5', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('dispatch-node heartbeat ignores invalid inFlight type', async () => {
+  const released = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    deps: {
+      releaseUnheldNodeClaims: (claimant, inFlight) => {
+        released.push({ claimant, inFlight });
+        return [];
+      },
+      applyNodeBlock: () => {},
+      claimNext: () => TASK,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/heartbeat', {
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: 'not-an-array',
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(released, [{ claimant: 'grimm', inFlight: [] }], 'invalid inFlight is treated as empty');
+  } finally { await s.close(); }
+});
+
+test('dispatch-node heartbeat works without inFlight or blocked', async () => {
+  const released = [];
+  const s = await start({
+    deps: {
+      releaseUnheldNodeClaims: (claimant, inFlight) => {
+        released.push({ claimant, inFlight });
+        return [];
+      },
+      applyNodeBlock: () => {},
+      claimNext: () => TASK,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post('/heartbeat', {
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(released, [], 'no reconcile when fields are missing');
+  } finally { await s.close(); }
 });

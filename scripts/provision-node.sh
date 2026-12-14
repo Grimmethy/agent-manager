@@ -11,6 +11,8 @@
 #   <pipeline-dir>/lanes.json         ONE lane, the cloud lane of lanes.example.json, DISABLED; an existing lanes.json is never overwritten
 #   <pipeline-dir>/node.env           AGENT_MANAGER_NODE_ID, AGENT_MANAGER_PIPELINE_DIR, AGENT_MANAGER_REPO_ROOT, AGENT_MANAGER_DOMAINS_PATH, AGENT_MANAGER_LANES_PATH (rewritten identically; the commented AGENT_MANAGER_CLAIM_URL, AGENT_MANAGER_NODE_TOKEN_FILE and AGENT_MANAGER_NODE_REPOS_DIR lines are appended)
 #   [unit-dir]/am-node-pull.service, am-node-send.path, am-node-send.service, am-node-retry.service, am-node-retry.path (written only, never enabled or started; an existing unit file is kept, never overwritten)
+#   [unit-dir]/am-node-worker-<name>.service, one per cloud lane worker-<name> in <pipeline-dir>/lanes.json (escalation lanes, owner 2026-12-09): runs scripts/node-lane-worker.sh <lane id>; same rules
+#     (written only, kept when present). Once enabled it keeps the lane's worker up across reboots; the worker claims nothing while the lane is switched off.
 #     Both services run <node-repo-dir>/src/... with the absolute node binary found by `command -v node` and read <pipeline-dir>/node.env as an EnvironmentFile. The send service passes
 #     --url ${AGENT_MANAGER_PACKAGE_URL} and --token-file ${AGENT_MANAGER_NODE_TOKEN_FILE} (systemd fills them from node.env once the operator uncomments them), --node-id <node-id> and --outbox <pipeline-dir>/queue/node-outbox.
 # Exit 1 (nothing created) when node is not on PATH as an absolute path. Exit 2 (nothing created) for a missing argument, an extra one, the id 'wok', an id that is not lowercase letters, digits and dashes (1 to 31 characters, not
@@ -207,6 +209,35 @@ Unit=am-node-retry.service
 [Install]
 WantedBy=default.target
 EOF
+
+# One worker unit per cloud lane (escalation lanes, owner 2026-12-09). The lane ids are read from the node's lanes.json as written or kept above (disabled entries too:
+# the unit exits 78 with the reason until the entry is enabled, and RestartPreventExitStatus=78 stops a restart loop).
+mapfile -t CLOUD_LANES < <("$NODE_BIN" -e '
+  const lanes = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  for (const l of Array.isArray(lanes) ? lanes : []) {
+    if (!l || l.provider !== "cloud") continue;
+    const id = l.id === undefined ? `worker-${l.gpu}` : String(l.id).trim().toLowerCase();
+    if (/^worker-[a-z0-9]+$/.test(id)) console.log(id);
+  }
+' "$LANES")
+for lane_id in ${CLOUD_LANES[@]+"${CLOUD_LANES[@]}"}; do
+  write_unit_if_absent "$UNIT_DIR/am-node-${lane_id}.service" <<EOF
+[Unit]
+Description=Agent Manager node lane worker ${lane_id} (claims only while the lane is switched on)
+
+[Service]
+WorkingDirectory=$REPO_DIR
+EnvironmentFile=$PIPELINE_DIR/node.env
+ExecStart=/bin/bash $REPO_DIR/scripts/node-lane-worker.sh ${lane_id}
+Nice=10
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target
+EOF
+done
 
 printf 'AGENT_MANAGER_NODE_ID=%s\nAGENT_MANAGER_PIPELINE_DIR=%s\nAGENT_MANAGER_REPO_ROOT=%s\nAGENT_MANAGER_DOMAINS_PATH=%s\nAGENT_MANAGER_LANES_PATH=%s\n' \
   "$NODE_ID" "$PIPELINE_DIR" "$REPO_DIR" "$PIPELINE_DIR/task-domains.json" "$LANES" > "$PIPELINE_DIR/node.env"

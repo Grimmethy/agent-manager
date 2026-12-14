@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # applied to every daemon; logs [common] ERROR and exits if missing).
 source "${SCRIPT_DIR}/orc-common.sh"
 source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
+source "${SCRIPT_DIR}/lib/plugin-watchdog-loop.sh"
 
 readonly INSTANCE_ID="${1:-watchdog}"    # same naming as PowerShell's $env:InstanceID per-daemon.
 
@@ -43,8 +44,9 @@ BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
 
-# HOME_LOGS: temp dir for watchdog status logs (same shape PS pipeline-doctor.ps1 uses).
-HOME_LOGS="$(mktemp -d)"
+# HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
+HOME_LOGS="${AGENT_MANAGER_WATCHDOG_LOG_DIR:-${HOME}/.local/state/agent-manager/watchdog-logs}"
+mkdir -p "$HOME_LOGS" 2>/dev/null || true
 
 echo '[queue-watcher] loaded env, HOME_LOGS='"$HOME_LOGS" >&2
 echo "[queue-watcher] instance=$INSTANCE_ID waiting ${ORC_TICK_SECS:-60}s for first tick." >&2
@@ -59,6 +61,12 @@ STARTED_AT="$(date -u '+%FT%T.%NZ' 2>/dev/null)"
 resolve_plugin_root() {
   node "${PACKAGE_SRC_DIR}/resolve-plugin-root.js" "$1" 2>/dev/null
 }
+
+# Plugin watchdog scripts (2026-11-02, ADR-0024 interim clock hook): every enabled plugins.json entry that declares "watchdogScripts" gets those scripts run each
+# tick, with a timeout and failure isolation (scripts/run-plugin-watchdog-scripts.sh; AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables). They have their OWN
+# loop since 2026-12-14: behind the sweeps below a slow pass stopped every trigger for over an hour.
+start_plugin_watchdog_loop "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" "$$"
+trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" 2>/dev/null' EXIT
 
 # Infinite polling loop — bash while : form identical to PowerShell's while ($true).
 while :; do
@@ -525,11 +533,6 @@ while :; do
       start_singleton_bg "$PROACTIVE_LOCK" "${HOME_LOGS}/proactive-file-decompose-sweep.log" node "${_hygiene_src}/proactive-file-decompose-sweep.js"
     fi
 
-    # Plugin watchdog scripts (2026-11-02, ADR-0024 interim clock hook): every enabled plugins.json entry that declares "watchdogScripts" gets those scripts run
-    # once per tick, with a timeout and failure isolation, so a new plugin trigger needs no hardcoded block here. See scripts/run-plugin-watchdog-scripts.sh.
-    # AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables.
-    HOME_LOGS="$HOME_LOGS" PACKAGE_SRC_DIR="$PACKAGE_SRC_DIR" bash "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh"
-
     # merged-work-sweep (2026-09-18): wires verify-merged-work.js -- built 2026-09-16,
     # never previously called from anywhere -- into a periodic pass. Cheaply pre-filters
     # queue/done/ tasks claiming terminalDisposition:'merged' down to the ones whose
@@ -673,12 +676,16 @@ while :; do
 
         if [[ "$age" -gt ${ORC_STALE_SECS:-86400} ]]; then
             stale_count=$((stale_count + 1))
-            printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
-                "$(basename "$file")" "$age" >&2
-            # Mirror PowerShell's Out-File to HOME_LOGS/stale/$id_age.txt
+            # One line per task, written (and warned about) only when it is new or the record was replaced. The old code copied the whole record into a new file
+            # named by its age on every tick (176149 files, 6.8 GB, 2026-12-14).
             mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
-            printf '%s\n%s\n' "$age" "$(cat "$file" 2>/dev/null)" \
-                >"$HOME_LOGS/stale/${INSTANCE_ID}_${age}s.txt"
+            _stale_report="$HOME_LOGS/stale/$(basename "$file" .json).txt"
+            _stale_line="created=${_created_at_raw} record=${file}"
+            if [[ "$(cat "$_stale_report" 2>/dev/null)" != "$_stale_line" ]]; then
+                printf '%s\n' "$_stale_line" >"$_stale_report"
+                printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
+                    "$(basename "$file")" "$age" >&2
+            fi
         else
             processed_count=$((processed_count + 1))
             printf '[watchdog] %s: %ds old (ok)\n' "$(basename "$file")" "$age" >&2

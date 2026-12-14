@@ -9,6 +9,8 @@
 //      already pinned to another lane, the lane has a gateway unit;
 //   2. write the pin record  (<state>/pinned-lanes/<lane>.json)  -- so settle can always find what to turn off;
 //   3. start the gateway (unless it already runs); on failure settle (nothing was switched on yet) and throw;
+//   3b. with opts.model (a node's escalation lane, src/node-lane-feed.js): set the lane's model override (dashboard-settings.json workerModelOverrides) and keep the one it
+//      replaced on the pin record; settle restores it after the lane is off;
 //   4. stamp `pinnedWorker` on the pending task (local-draft.js deletes it when the lane claims the task, next-claimable-task.js hands a pinned task only
 //      to that lane);
 //   5. switch the lane ON (src/worker-switch.js setDisabled(lane, false)) -- last, so the lane never sees an unpinned queue.
@@ -27,6 +29,7 @@ const gw = require('./gateway-control.js');
 const { readProjects } = require('./pool-projects.js');
 const { isDependencySatisfied } = require('./task-sources.js');
 const { workerNode, claimableOnNode } = require('./node-affinity.js');
+const { setWorkerModelOverride } = require('./worker-model-override.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -148,9 +151,21 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
     throw new Error(`gateway ${unit} did not start: ${started.error || 'unknown'}; the lane stays off`);
   }
 
+  // opts.model (a carry stamped for this node names its carryModel, src/node-lane-feed.js): the lane runs that model for this one task. The override it replaces is kept
+  // on the pin record, and settlePin puts it back when the task has left (the same switch-back as the overseer's wok carry). The caller checks the gateway lists it.
+  if (opts.model) {
+    try {
+      pin.modelOverride = { model: String(opts.model), previous: setWorkerModelOverride(laneId, opts.model, env) };
+      writeJsonAtomic(pinFile(laneId, env), pin);
+    } catch (e) {
+      settlePin(pin, { env, gateway: g, force: true });
+      throw new Error(`could not switch ${laneId} to ${opts.model}: ${e.message}; the lane stays off`);
+    }
+  }
+
   task.pinnedWorker = laneId;
   task.history = Array.isArray(task.history) ? task.history : [];
-  task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only${stampedForThisNode ? `; replaced the stamp for node ${nodeId}` : ''}` });
+  task.history.push({ stage: 'operator-assigned', at: pin.pinnedAt, detail: `pinned to cloud lane ${laneId} (gateway ${unit}); the lane is on for this task only${pin.modelOverride ? `, on ${pin.modelOverride.model}` : ''}${stampedForThisNode ? `; replaced the stamp for node ${nodeId}` : ''}` });
   try {
     // An adhoc task is moved: the stamped record is written to queue/pending/ and only then is the adhoc file removed.
     // A review task stays in queue/review/: only the stamp is updated.
@@ -174,13 +189,22 @@ function settlePin(pin, { env = process.env, gateway = gw, force = false, onSett
   const position = force ? 'left' : taskPosition(pin);
   if (position !== 'left') return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position };
   // A lane that was already on before the pin (switched on by the dial or the burn manager, not by this one-task pin) stays on and its gateway stays up: it claims its next task.
+  // A pin that switched the lane's model (opts.model) puts the override it replaced back; a restore that fails keeps the record, so the next settle tries again.
+  const restoreModel = () => {
+    if (!pin.modelOverride) return null;
+    try { setWorkerModelOverride(pin.laneId, pin.modelOverride.previous || '', env); return null; } catch (e) { return `model switch-back failed: ${e.message}`; }
+  };
   if (pin.wasOnBeforePin === true) {
+    const restoreError = restoreModel();
+    if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: false, gatewayStopped: false, error: restoreError };
     try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     return { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: false, gatewayStopped: false };
   }
   setDisabled(pin.laneId, true, env);                       // 1. the lane stops claiming
   const stopped = pin.gatewayStartedByPin === false ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
   if (!stopped.ok) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: false, error: stopped.error };
+  const restoreError = restoreModel();                      // 3. the lane's own model again
+  if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: true, error: restoreError };
   try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: true };
   if (typeof onSettled === 'function') onSettled(pin, result);

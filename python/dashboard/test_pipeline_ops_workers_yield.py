@@ -1,0 +1,110 @@
+"""The Workers tab's card for the first-pass report (worker `yield`: routes/pipeline_ops_workers.py, routes/yield_report_card.py).
+
+Everything read lives in a temp HOME: no real ledger, no real report.
+Run: .venv/bin/python -m unittest python.dashboard.test_pipeline_ops_workers_yield -v   (from the repo root)
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import app  # noqa: E402
+from routes import pipeline_ops_workers as po  # noqa: E402
+
+NOW = datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc).timestamp()
+
+
+def stamp(age_s):
+    return datetime.fromtimestamp(NOW - age_s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def report(age_s=60, **over):
+    return {
+        "generatedAt": stamp(age_s),
+        "codeBuilds": {"pass": 12, "decided": 30, "pending": 2, "rate": 0.4},
+        "causes": [{"cause": "b", "count": 2, "taskIds": []}, {"cause": "d", "count": 1}, {"cause": "a", "count": 2}, {"cause": "c", "count": 9}],
+        "gates": [{"id": "g1", "wouldPass": [{"id": "x"}, {"id": "y"}]}, {"id": "g2", "wouldPass": []}, {"id": "g3", "wouldPass": [{"id": "z"}, {"id": "w"}]}],
+        "records": {"read": 40, "unreadable": 4},
+        **over,
+    }
+
+
+class YieldCard(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="po-yield-")
+        self.state = os.path.join(self.home, ".local", "state", "pipeline-ops")
+        os.makedirs(self.state)
+        self.env = {"HOME": self.home}
+        patch = mock.patch.dict(os.environ, self.env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("YIELD_STATE_DIR", None)
+
+    def write(self, value, folder=None):
+        with open(os.path.join(folder or self.state, "yield-report.json"), "w") as f:
+            f.write(value if isinstance(value, str) else json.dumps(value))
+
+    def build(self, env=None, **kw):
+        return po.build_worker("yield", env=env or self.env, now=NOW, **kw)
+
+    def test_it_is_the_last_worker(self):
+        self.assertEqual(po.WORKERS[-1], "yield")
+
+    def test_the_figures_of_a_fresh_report(self):
+        self.write(report())
+        got = self.build()
+        self.assertTrue(got["configured"])
+        self.assertEqual(got["report"], {"state": "ok", "generatedAt": stamp(60), "ageS": 60, "pass": 12, "decided": 30, "pending": 2,
+                                         "topCauses": [{"cause": "c", "count": 9}, {"cause": "a", "count": 2}, {"cause": "b", "count": 2}], "causeCount": 4,
+                                         "wouldPass": 4, "unreadable": 4})
+
+    def test_stale_only_when_older_than_a_day(self):
+        for age, state in ((24 * 3600, "ok"), (24 * 3600 + 1, "stale")):
+            self.write(report(age))
+            self.assertEqual(self.build()["report"]["state"], state, age)
+
+    def test_no_trace_at_all_is_hidden_and_a_trace_without_a_report_says_missing(self):
+        self.assertEqual(self.build(), {"configured": False, "name": "yield"})
+        with open(os.path.join(self.state, "yield-trigger.beat"), "w") as f:
+            f.write(stamp(5))
+        got = self.build()
+        self.assertEqual((got["configured"], got["report"]), (True, {"state": "missing"}))
+
+    def test_a_damaged_report_is_unreadable_and_still_shown(self):
+        bad = ("{torn", "[]", "{}", report(generatedAt="yesterday"), report(records={"unreadable": float("nan")}), report(records={"unreadable": -1}),
+               report(records={"unreadable": True}), report(causes=[{"cause": "a"}]), report(gates=None), report(codeBuilds={"pass": "1", "decided": 2, "pending": 0}))
+        for value in bad:
+            self.write(value)
+            got = self.build()
+            self.assertEqual((got["configured"], got["report"]), (True, {"state": "unreadable"}), value)
+        os.unlink(os.path.join(self.state, "yield-report.json"))
+        os.mkdir(os.path.join(self.state, "yield-report.json"))
+        self.assertEqual(self.build()["report"], {"state": "unreadable"})
+
+    def test_the_state_dir_setting_moves_the_report(self):
+        other = tempfile.mkdtemp(prefix="po-yield-state-")
+        self.write(report(), other)
+        self.assertEqual(self.build(env={**self.env, "YIELD_STATE_DIR": other})["report"]["pass"], 12)
+
+    def test_other_workers_get_no_report(self):
+        self.write(report())
+        self.assertEqual(po.build_worker("scout", env=self.env, now=NOW), {"configured": False, "name": "scout"})
+        os.makedirs(os.path.join(self.state, "x"))
+        got = po.build_worker("scout", env=self.env, now=NOW, read_sw=lambda n, e: {"disabled": True, "disabledAt": None})
+        self.assertNotIn("report", got)
+
+    def test_the_route_serves_it(self):
+        self.write(report())
+        got = app.app.test_client().get("/api/pipeline-ops-workers")
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got.get_json()["workers"]["yield"]["report"]["decided"], 30)
+
+
+if __name__ == "__main__":
+    unittest.main()
