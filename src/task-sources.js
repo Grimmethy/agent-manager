@@ -30,6 +30,7 @@ const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the
 const { dependencyState, defaultReleaseSignals, isEmptyImplementedNoop, findMergedReplacement } = require('./dependency-release.js'); // the one read-only "is this dependency finished" rule
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
+require('./concern-handler.js'); // CEO Concerns: registers the 'ceo_concern' source and its worker (no model-drafted diff)
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
 const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-assembly.js');
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
