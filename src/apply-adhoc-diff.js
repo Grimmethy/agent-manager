@@ -18,7 +18,7 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { linkPiece, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, isRequest, linkPiece, markSeparate } = require('./split-chain.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
 const path = require('path');
@@ -272,7 +272,7 @@ function isVerificationOnlySubTask(sub) {
   return VERIFICATION_LEAD_RE.test(title) && !CODE_CHANGE_VERB_RE.test(title);
 }
 
-function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
+function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { plain = false } = {}) {
   // The parent's Feature Forge feature, copied onto every piece (FF-1/1e part B). Only when the parent has one; the claim order also resolves it
   // from the hub record at claim time (src/feature-rank.js resolveFeatureSlug), so a piece created before this still ranks with its feature.
   const parentSlug = parentTask && typeof parentTask.featureSlug === 'string' && parentTask.featureSlug.trim() ? parentTask.featureSlug.trim() : null;
@@ -303,9 +303,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
   fs.mkdirSync(adhocDir, { recursive: true });
   // HUB#### serial (hub-serial.js): every member's id and title carries its hub's label so a member is recognisable as part of a hub.
-  const hubSerial = allocateHubSerial(pipelineDir);
-  const hubLabel = formatHubLabel(hubSerial);
-  const ids = subTasks.map((sub, i) => memberId(hubLabel, i + 1, slugify(sub.title)));
+  // `plain` (a chain cut from a request): ordinary task ids and titles, no hub serial.
+  const hubSerial = plain ? null : allocateHubSerial(pipelineDir);
+  const hubLabel = plain ? null : formatHubLabel(hubSerial);
+  const stamp = Date.now();
+  const ids = subTasks.map((sub, i) => (plain ? `adhoc-${slugify(sub.title).slice(0, 80)}-${stamp}-${i + 1}` : memberId(hubLabel, i + 1, slugify(sub.title))));
 
   // Fold targets computed BEFORE any file is written, so a surviving sub-task's own
   // record already carries every criterion folded into it. A verification-only proposal
@@ -397,7 +399,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
       id: ids[i],
       domain: 'adhoc',
       source: 'manual',
-      title: memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
+      title: plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
       promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: parentTaskId },
     };
     if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
@@ -418,6 +420,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask) {
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
     const extra = extraCriteria.get(i);
     if (extra && extra.length) record.acceptanceCriteria = extra;
+    // The first step of a plain chain waits for whatever the request itself waited for.
+    if (plain && i === survivingIndices[0]) {
+      if (parentTask.dependsOn && parentTask.dependsOn.length) record.dependsOn = [...parentTask.dependsOn];
+      if (parentTask.prerequisiteHubs) record.prerequisiteHubs = parentTask.prerequisiteHubs;
+    }
     if (parentTask && parentTask.premiumPriority) record.premiumPriority = true;
     // HUB1138-02: a piece inherits its parent's split depth plus one, so a chain of splits stays bounded by
     // src/local-agentic-write-draft.js MAX_AUTO_DECOMPOSE (runGiveUpSplit refuses at autoDecomposeCount >= MAX_AUTO_DECOMPOSE). Before this, every
@@ -501,6 +508,7 @@ function buildDecomposedPlan(task, pipelineDir) {
       reason: `Decompose yielded one piece, building it directly: ${single.title}`,
     };
   }
+  if (isRequest(task)) return cutRequestIntoChain(task, subTasks, pipelineDir);
   const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }
@@ -523,6 +531,22 @@ function buildDecomposedPlan(task, pipelineDir) {
     pieceCount: accounting.pieceCount,
     proposalMismatch: accounting.mismatch,
   };
+}
+
+// Files a split request as a chain with no hub (split-chain.js): every step but the last as a new task, the request itself as the last one.
+function cutRequestIntoChain(task, subTasks, pipelineDir) {
+  const queued = queueSubTasks(subTasks, pipelineDir, task.id, task, { plain: true });
+  // The last step that is code work: a brain-dump disposition piece is its own kind of record and stays as filed.
+  const fileOf = (id) => path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`);
+  const last = [...queued].reverse().find((t) => JSON.parse(fs.readFileSync(fileOf(t.id), 'utf8')).domain === 'adhoc');
+  if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
+  const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
+  fs.rmSync(fileOf(last.id));
+  becomeLastStep(task, piece);
+  // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
+  const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
+  if (ownerGates.length) task.ownerGates = ownerGates;
+  return { requeue: true, reason: `Cut into a chain of ${queued.length} steps, no hub; this task is the last one: ${queued.map((t) => t.title).join('; ')}` };
 }
 
 // A git path as written in a patch header: plain, or C-style quoted ("w\303\251ird.txt") when it holds a quote, a backslash, a control character or a non-ASCII byte.

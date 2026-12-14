@@ -487,6 +487,11 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
       return { succeeded: true, doneMarker: artifact.reason };
     }
+    // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
+    if (artifact && artifact.requeue) {
+      abandonBranch();
+      return { requeue: true, reason: artifact.reason };
+    }
     if (artifact && artifact.coordinating) {
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
@@ -719,6 +724,14 @@ function recordApplyOutcome(task, result) {
     task.transientDeferrals = (task.transientDeferrals || 0) + 1;
     appendHistoryEvent(task, 'apply.deferred', `host=${result.host || 'unknown'} ${result.gitError || result.reason || ''}`.slice(0, 400));
     return 'apply-deferred';
+  }
+  // The request became the last step of a chain: an ordinary queued task again, not done and not failed.
+  if (result.requeue) {
+    delete task.status;
+    delete task.blockedStage;
+    delete task.blockedReason;
+    appendHistoryEvent(task, 'requeued', result.reason);
+    return 'requeue';
   }
   // Precedence matches apply-task.sh's move logic: `coordinating` (a decomposed parent
   // that now tracks its sub-tasks) and `needsConfirmation` (a human hold) are both checked
