@@ -121,3 +121,43 @@ test('readPipelineHistory combines type + taskId + since filters together', () =
   const result = readPipelineHistory(dir, { type: 'degenerate', taskId: 't1', since: '2026-09-05T00:00:00.000Z' });
   assert.equal(result.length, 1);
 });
+
+// The type filter only decodes lines that can match; the answer must be what reading and parsing every line gives.
+function readEveryLine(file, { type, taskId, since } = {}) {
+  const types = type == null ? null : (Array.isArray(type) ? type : [type]);
+  const sinceMs = since ? new Date(since).getTime() : null;
+  return fs.readFileSync(file, 'utf8').split('\n').flatMap((line) => {
+    if (!line.trim()) return [];
+    let e;
+    try { e = JSON.parse(line); } catch { return []; }
+    if (types && !types.includes(e.type)) return [];
+    if (taskId && e.taskId !== taskId) return [];
+    if (sinceMs != null && new Date(e.at).getTime() < sinceMs) return [];
+    return [e];
+  });
+}
+
+test('readPipelineHistory gives the same answer as parsing every line, for every filter, on a varied log', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'instances'), { recursive: true });
+  const file = path.join(dir, 'instances', LOG_FILENAME);
+  const at = (d) => `2026-09-0${d}T00:00:00.000Z`;
+  const rows = [
+    JSON.stringify({ at: at(1), type: 'attempt', taskId: 't1', note: 'first line of the file' }),
+    JSON.stringify({ at: at(2), type: 'degenerate', taskId: 't1', note: 'another type that names "attempt" in a value', was: 'attempt' }),
+    'not json "attempt"',
+    '',
+    '   ',
+    JSON.stringify({ at: at(3), type: 'attempts', taskId: 't2' }),
+    `${JSON.stringify({ at: at(4), type: 'attempt', taskId: 't2', note: 'two bytes é, four bytes \u{1F600}, "attempt" twice', attempt: 'attempt' })}\r`,
+    JSON.stringify({ at: at(5), type: 'say "hi" é', taskId: 't3' }),
+    JSON.stringify({ at: at(6), type: 'hard-failure', taskId: 't1' }),
+    JSON.stringify({ at: at(7), taskId: 'no-type' }),
+    JSON.stringify({ at: at(8), type: 'attempt', taskId: 't1', note: 'last line, no newline after it' }),
+  ];
+  fs.writeFileSync(file, rows.join('\n'));
+  const filters = [{}, { type: 'attempt' }, { type: ['hard-failure', 'attempt'] }, { type: ['attempt', 'attempt'] }, { type: 'say "hi" é' }, { type: 'absent' },
+    { type: [] }, { type: 'attempt', taskId: 't1' }, { type: 'attempt', since: at(4) }, { type: ['degenerate', undefined] }];
+  for (const filter of filters) assert.deepEqual(readPipelineHistory(dir, filter), readEveryLine(file, filter), JSON.stringify(filter));
+  assert.deepEqual(readPipelineHistory(dir, { type: ['hard-failure', 'attempt'] }).map((e) => e.at), [at(1), at(4), at(6), at(8)], 'file order, each line once');
+});

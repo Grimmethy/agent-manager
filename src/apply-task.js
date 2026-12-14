@@ -35,6 +35,7 @@ const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js
 // some of these built-ins (e.g. attaching a custom `apply` to arch_discovery), which
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
+const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
 const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
@@ -410,6 +411,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // internal rollback of its already-applied items (see apply-group-b.js) by the time
       // it reaches here -- this block is not, and was never sufficient as, the only
       // guarantee against a partial multi-file write surviving a mid-batch failure.
+      // A failed apply rolls its partial writes into a labelled stash first, so the next apply starts clean and nothing is deleted.
+      quarantinePartialWrites({ gitRunner, task });
       if (branchName) {
         abandonBranch();
         // abandonBranch() only moves the branch pointer -- the partial write is still uncommitted in the working tree. Left there it
@@ -484,6 +487,11 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
       return { succeeded: true, doneMarker: artifact.reason };
     }
+    // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
+    if (artifact && artifact.requeue) {
+      abandonBranch();
+      return { requeue: true, reason: artifact.reason };
+    }
     if (artifact && artifact.coordinating) {
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
@@ -520,6 +528,13 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // HUB0280-04: stamp the task's recorded model compute (tokens, model time) on the log; a missing database or any failure just leaves it off.
     writeTaskLogFile(repoRoot, task, { compute: taskComputeForLog(pipelineDir, task.id) });
     gitRunner.add(filesToAdd);
+    // The commit takes the whole index, so anything already staged beside the reviewed files would ride into the pushed branch unreviewed
+    // (2026-12-13: a branch carried two files the review never saw). Quarantine them in a labelled stash and fail, naming them.
+    const refused = refuseUnreviewedStaged({ gitRunner, filesToAdd, task });
+    if (refused) {
+      abandonBranch();
+      return { succeeded: false, reason: refused.reason };
+    }
 
     const msgPath = path.join(require('os').tmpdir(), `apply-commit-msg-${task.id}.txt`);
     const commitMessage = [
@@ -709,6 +724,14 @@ function recordApplyOutcome(task, result) {
     task.transientDeferrals = (task.transientDeferrals || 0) + 1;
     appendHistoryEvent(task, 'apply.deferred', `host=${result.host || 'unknown'} ${result.gitError || result.reason || ''}`.slice(0, 400));
     return 'apply-deferred';
+  }
+  // The request became the last step of a chain: an ordinary queued task again, not done and not failed.
+  if (result.requeue) {
+    delete task.status;
+    delete task.blockedStage;
+    delete task.blockedReason;
+    appendHistoryEvent(task, 'requeued', result.reason);
+    return 'requeue';
   }
   // Precedence matches apply-task.sh's move logic: `coordinating` (a decomposed parent
   // that now tracks its sub-tasks) and `needsConfirmation` (a human hold) are both checked

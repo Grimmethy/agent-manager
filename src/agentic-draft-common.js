@@ -670,18 +670,21 @@ function resolveNoResolutionForced(ctx) {
   // the pass spent its turns, the forced final turn produced NO text, and either edits landed that no diff captured or a partial diff exists. That is the same
   // budget exhaustion the explicit BLOCKER-TYPE: budget-exhausted path handles, not a question for a human. Same ladder: a partial diff continues (bounded by
   // MAX_AGENTIC_CONTINUATIONS), otherwise flag the exhaustion (sticky, which also unlocks RESOLUTION: decompose for a leaf) and requeue as a retryable block.
-  if (!String(summary || '').trim()) {
+  // 2026-12-13: a final turn that ignored the demand for a RESOLUTION: line but left a partial diff is the same cut-off, not a question (11 of the
+  // first-attempt failures 2026-12-06..13 were parked for a person this way).
+  const cutOffWithDiff = !!(result && result.forcedSummaryNonCompliant && capturedDiff);
+  if (!String(summary || '').trim() || cutOffWithDiff) {
     const continuations = Number(task.agenticContinuationCount) || 0;
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       task.agenticContinuationCount = continuations + 1;
-      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn produced no text; finish from the partial diff';
+      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn gave no resolution; finish from the partial diff';
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass ran out of turns with partial work and no final text -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass ran out of turns with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
       };
@@ -692,7 +695,7 @@ function resolveNoResolutionForced(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass ran out of turns and its forced final turn produced no text -- budget exhaustion, not a design question; requeued for a smaller scope',
+      blockedReason: 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };

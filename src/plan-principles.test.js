@@ -130,3 +130,55 @@ test('draft: two misses go to needs-clarification, not blocked, and nothing is i
   assert.equal(implemented, 0);
   assert.equal(task.needsClarification.reason, MISSING_REASON);
 });
+
+// FF-4: the P-5 visibility gate, run against a fixture copy of the real skill file's shape (22 principles).
+const P5_SKILL = path.join(__dirname, '..', 'test', 'fixtures', 'p5-principles-skill.md');
+const LEDGER_STEPS = '1. Open the lane module and add the retry handling for a failed claim.\n'
+  + '2. Create a new ledger file, lane-retries.jsonl, and append one row per retry.\n'
+  + '3. Run the test module and confirm both cases pass without touching other behaviour.\n';
+
+async function draftWithSkill(skill, plans) {
+  const prev = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+  process.env.AGENT_MANAGER_PRINCIPLES_PATH = skill;
+  try { return await draft(plans); } finally { process.env.AGENT_MANAGER_PRINCIPLES_PATH = prev; }
+}
+
+test('P-5 fixture: the skill file parses with 22 principles including P-5', () => {
+  const parsed = parsePrinciplesFile(fs.readFileSync(P5_SKILL, 'utf8'));
+  assert.equal(parsed.principles.length, 22);
+  assert.ok(parsed.principles.some((p) => p.id === 'P-5'));
+  assert.match(buildPrinciplesPromptBlock(parsed), /P-5: shows in </);
+});
+
+test('P-5 gate: new ledger and no P-5 line is sent back with the evidence, then accepted with one', async () => {
+  const fixed = `${LEDGER_STEPS}\n## Principles\nP-1: the claim event\nP-5: shows in the Lanes tab, one card line at 375 px\nnot applicable: P-2\n\nCRITERIA:\n- passes\n`;
+  const bad = `${LEDGER_STEPS}\n## Principles\nP-1: the claim event\nnot applicable: P-5\n\nCRITERIA:\n- passes\n`;
+  const { task, prompts } = await draftWithSkill(P5_SKILL, [bad, fixed]);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(`sent back: ${'missing P-5 visibility answer'}`));
+  assert.match(prompts[1], /ledger/);
+  assert.equal(task.plan.principles.find((p) => p.id === 'P-5').answer.startsWith('shows in'), true);
+});
+
+test('P-5 gate: two misses go to needs-clarification', async () => {
+  const bad = `${LEDGER_STEPS}\n## Principles\nP-1: the claim event\n\nCRITERIA:\n- passes\n`;
+  const { task, result, implemented } = await draftWithSkill(P5_SKILL, [bad]);
+  assert.equal(result.needsClarification, true);
+  assert.equal(implemented, 0);
+  assert.equal(task.needsClarification.reason, 'missing P-5 visibility answer');
+});
+
+test('P-5 gate: a no-person-would-ask answer passes; "ledger" inside Principles and plain plans do not trigger', async () => {
+  const ask = `${LEDGER_STEPS}\n## Principles\nP-5: no person would ask: internal retry bookkeeping\n\nCRITERIA:\n- passes\n`;
+  assert.equal((await draftWithSkill(P5_SKILL, [ask])).prompts.length, 1);
+  const plain = `${STEPS}\n## Principles\nP-1: the file change wakes it\nP-5: no new ledger, nothing new to show\n\nCRITERIA:\n- passes\n`;
+  const r = await draftWithSkill(P5_SKILL, [plain]);
+  assert.equal(r.prompts.length, 1);
+  assert.equal(r.task.needsClarification, undefined);
+});
+
+test('P-5 gate: a skill file without P-5 behaves as before', async () => {
+  const { prompts, task } = await draft([`${LEDGER_STEPS}\n## Principles\nP-1: the claim event\n\nCRITERIA:\n- passes\n`]);
+  assert.equal(prompts.length, 1);
+  assert.equal(task.needsClarification, undefined);
+});

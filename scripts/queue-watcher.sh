@@ -43,8 +43,9 @@ BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
 
-# HOME_LOGS: temp dir for watchdog status logs (same shape PS pipeline-doctor.ps1 uses).
-HOME_LOGS="$(mktemp -d)"
+# HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
+HOME_LOGS="${AGENT_MANAGER_WATCHDOG_LOG_DIR:-${HOME}/.local/state/agent-manager/watchdog-logs}"
+mkdir -p "$HOME_LOGS" 2>/dev/null || true
 
 echo '[queue-watcher] loaded env, HOME_LOGS='"$HOME_LOGS" >&2
 echo "[queue-watcher] instance=$INSTANCE_ID waiting ${ORC_TICK_SECS:-60}s for first tick." >&2
@@ -673,12 +674,16 @@ while :; do
 
         if [[ "$age" -gt ${ORC_STALE_SECS:-86400} ]]; then
             stale_count=$((stale_count + 1))
-            printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
-                "$(basename "$file")" "$age" >&2
-            # Mirror PowerShell's Out-File to HOME_LOGS/stale/$id_age.txt
+            # One line per task, written (and warned about) only when it is new or the record was replaced. The old code copied the whole record into a new file
+            # named by its age on every tick (176149 files, 6.8 GB, 2026-12-14).
             mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
-            printf '%s\n%s\n' "$age" "$(cat "$file" 2>/dev/null)" \
-                >"$HOME_LOGS/stale/${INSTANCE_ID}_${age}s.txt"
+            _stale_report="$HOME_LOGS/stale/$(basename "$file" .json).txt"
+            _stale_line="created=${_created_at_raw} record=${file}"
+            if [[ "$(cat "$_stale_report" 2>/dev/null)" != "$_stale_line" ]]; then
+                printf '%s\n' "$_stale_line" >"$_stale_report"
+                printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
+                    "$(basename "$file")" "$age" >&2
+            fi
         else
             processed_count=$((processed_count + 1))
             printf '[watchdog] %s: %ds old (ok)\n' "$(basename "$file")" "$age" >&2

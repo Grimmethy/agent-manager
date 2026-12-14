@@ -790,9 +790,9 @@ test('write tier: the implement pass hands the registered plugin repos to the to
   ]));
   // Pin the apply clone to its own dir: a harness that points AGENT_MANAGER_APPLY_REPO_ROOT at the tmpdir (the review sandbox does) would otherwise contain the sibling, and a repo inside the apply clone is rightly excluded.
   const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'law-apply-'));
-  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_PROJECTS_REGISTRY_PATH'];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  Object.assign(process.env, { AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'no-registry.json'), AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
   delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
   for (const m of ['./plugins-manifest.js', './accessible-roots.js', './agentic-draft-common.js']) delete require.cache[require.resolve(m)];
   const adc = require('./agentic-draft-common.js');
@@ -1156,4 +1156,26 @@ test('implementTurnsOf records turns, model, cap and what stopped the run; the i
   assert.match(src, /task\.implementTurns = implementTurnsOf\(result, uncapped \? null : LOCAL_AGENTIC_WRITE_MAX_TURNS\);\n    return result;/);
   const dc = fs.readFileSync(path.join(__dirname, 'lib', 'draft-context.js'), 'utf8');
   assert.equal((dc.match(/resolution=\$\{task\.adhocResolution\}\$\{turnsNote\(task\)\}/g) || []).length, 2);
+});
+
+test('external-state gate: a phrase quoted in double quotes is a mention, not a request', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'add filing checks', promptContext: { rawText } });
+  assert.equal(of('1 was read as "create a repo" when it meant the Create button.'), null);
+  assert.equal(of('1 was read as “create a repo” when it meant the Create button.'), null);
+  // a real request still blocks: unquoted, after a closed quote, or with an unpaired quote before it
+  assert.equal(of('Then create a new repo for the plugin.').severity, 'hard');
+  assert.equal(of('Press "Save", then create a repo, then "Done".').severity, 'hard');
+  assert.equal(of('A 12" board. Then create a repo for it.').severity, 'hard');
+  assert.equal(of('He said "create a repo" twice. Now create a repo for real.').severity, 'hard');
+});
+
+test('external-state gate: a button named "Create repo" and "git remote" as a noun are not requests', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'fix a screen', promptContext: { rawText } });
+  assert.equal(of('I used Repo -> Create repo -> Create now.'), null);
+  assert.equal(of('Create repo cannot make a public repo.'), null);
+  assert.equal(of('When the git remote cannot be reached, run git fetch again later.'), null);
+  for (const real of ['create a repo', 'Create the new repository', 'create new repo', 'git init repo then init a git repo']) assert.equal(of(real).severity, 'hard', real);
+  for (const real of ['git push origin main', 'git remote add origin /tmp/x', 'git remote set-url origin /tmp/x']) assert.equal(of(real).label, 'a git remote operation', real);
 });

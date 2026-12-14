@@ -68,10 +68,12 @@ test('any lane id is recognised (worker-cloud10), not only one', () => {
   assert.deepEqual(where.pending, ['t-1.json']);
 });
 
-test('every other failed draft is counted exactly as before: a generic failure and a refused connection stay in drafting/ with draftFailureCount 1', () => {
+// This harness runs a --once tick, so a counted failure is then released to pending/ (scripts/local-worker-once-release.test.js).
+test('every other failed draft is counted exactly as before: a generic failure and a refused connection end with draftFailureCount 1, not as a lane-off release', () => {
   for (const reason of ['local write-agentic draft failed: boom', 'local write-agentic draft failed: connect ECONNREFUSED 127.0.0.1:7480', 'cloud lane worker-cloud2 is on: no cloud call was made', 'the machine is switched off: the draft died']) {
     const { where, task } = run(reason);
-    assert.deepEqual(where.pending, [], reason);
+    assert.deepEqual(where.pending, ['t-1.json'], reason);
+    assert.deepEqual(where.drafting, [], reason);
     assert.equal(task.draftFailureCount, 1, reason);
     assert.ok(!task.history.some((h) => /released: lane switched off/.test(String(h.detail))), reason);
   }

@@ -2,6 +2,8 @@
 
 // draft-context.js -- extracted from src/local-draft.js ([[hub-task-integration]] node-module decompose).
 
+const { parsePlanUnits } = require('../plan-units.js');
+const { namedFileSizes } = require('../named-file-sizes.js');
 const path = require('path');
 const { sharedInstancesDir } = require('../instances-dir.js');
 const { buildPlanGrounding } = require('../plan-grounding.js');
@@ -288,7 +290,8 @@ function filedUiVisibilityCandidatePaths(evidenceText) {
 
 // Module-private (not exported): the preliminary decompose gate for draftAdhocBranch.
 // Returns true if the gate fired (the caller must stop -- the draft is already
-// concluded with a decompose verdict) or false to proceed to the next tier.
+// concluded with a decompose verdict), false to proceed to the next tier, or a draft
+// verdict object the caller returns as it is (the check failed, or it needs the owner).
 //
 // PRELIMINARY DECOMPOSE CHECK (2026-09-02): one cheap model call, no tool loop, run
 // BEFORE the write-agentic pass. A task that is genuinely 5 endpoints + a UI + tests
@@ -303,9 +306,46 @@ function filedUiVisibilityCandidatePaths(evidenceText) {
 // the work). Skip the preliminary size check for these; the full agentic pass can still
 // answer RESOLUTION: decompose if the work really is too big, only the preliminary cheap
 // split is bypassed.
-function isFeatureForgeTask(task) {
+// Only a PIECE of an item ('feature-forge:<slug>/FF-4/4c') is already cut. An item is a request like any other and is size-checked
+// (owner 2026-12-13): items are filed without a grill, so nothing has sized them.
+function isFeatureForgePiece(task) {
   const raisedFrom = task?.promptContext?.raisedFrom;
-  return typeof raisedFrom === 'string' && raisedFrom.startsWith('feature-forge:');
+  return typeof raisedFrom === 'string' && /^feature-forge:.+\/FF-\d+\/[^/]+$/.test(raisedFrom);
+}
+
+// The question in a size check's {"needs_owner": "..."} answer: the request cannot be cut without a product decision.
+function ownerQuestion(response) {
+  const found = String(response || '').match(/\{[\s\S]*\}/);
+  if (!found) return '';
+  try {
+    const q = JSON.parse(found[0]).needs_owner;
+    return typeof q === 'string' ? q.trim() : '';
+  } catch { return ''; }
+}
+
+// A question that names a file, a code identifier or an "option A" asks how to build it, which is the planner's choice (owner 2026-12-13:
+// ask only for a product decision). Wording in the prompt did not stop the local model (replayed 2026-12-14), so it is asked once more. A
+// product question caught by this by mistake is asked again and still reaches the owner.
+const BUILD_CHOICE_RE = /`[^`]+`|\boption\s+[0-9]*[A-Z0-9]\b|\b[\w-]+\.(?:js|jsx|ts|py|sh|json|html|css|md)\b/i;
+
+// Runs the split plugin's size check and keeps what the model answered. The plugin turns a failed call into "no split", so the failure is
+// caught here: a request that could not be checked must wait, not be built uncut.
+async function sizeCheck(task, ctx) {
+  const seen = { failure: '', response: '' };
+  const inner = ctx.resolvedLocalCall;
+  const call = inner && (async (args) => {
+    try {
+      const result = await inner(args);
+      seen.response = (result && result.response) || '';
+      if (result && typeof result.response === 'string' && !result.response.trim()) seen.failure = 'the model answered nothing';
+      return result;
+    } catch (e) {
+      seen.failure = e.message || String(e);
+      throw e;
+    }
+  });
+  const split = await ctx.maybeLocked(ctx.resolvedCallIsLocal !== false, () => runDecomposePassIfAvailable(task, { mode: 'preliminary', call }), 'decompose-check');
+  return { split, ...seen };
 }
 
 async function runPreliminaryDecomposeGate(task, ctx) {
@@ -318,26 +358,64 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check skipped -- leaf-lock (${task.id})`);
     return false;
   }
-  const isFreshAdhoc = !task.localRejectCount
+  // A split that review rejected is redone once with the reviewers' reasons (reject-retry-check sets redoSplit), instead of building the
+  // whole task just because it now carries a reject count. Consumed here: a later rejection sets it again, under the same retry limit.
+  const redoSplit = task.redoSplit === true;
+  delete task.redoSplit;
+  const neverRejected = !task.localRejectCount
     && !(Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length)
+    && task.adhocResolution !== 'decompose';
+  const isFreshAdhoc = (redoSplit || neverRejected)
     && !task.rescopedFromDecompose
     && !task.autoDecomposeCount
     && !task.atomic // a file-decompose child IS the output of a decomposition -- re-splitting it loops
     && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
-    && !isFeatureForgeTask(task) // a Feature Forge piece (promptContext.raisedFrom) is already a decomposition leaf -- never split it again here
-    && !shapeBlocksDecompose(task) // a one-file-fix (task-shape.js) is off the table for the preliminary split
-    && task.adhocResolution !== 'decompose';
+    && !isFeatureForgePiece(task) // a piece of a Feature Forge item is already a decomposition leaf -- never split it again here
+    && !shapeBlocksDecompose(task); // a one-file-fix (task-shape.js) is off the table for the preliminary split
   if (preliminaryDecomposeEnabled && isFreshAdhoc) {
-    const split = await ctx.maybeLocked(ctx.resolvedCallIsLocal !== false, () => runDecomposePassIfAvailable(task, { mode: 'preliminary', call: ctx.resolvedLocalCall }), 'decompose-check');
+    const sizes = namedFileSizes([task.title, task.promptContext?.rawText, task.planResponse], { repoRoot: getConfig().repoRoot });
+    if (sizes.large.length) {
+      task._decomposeHint = [task._decomposeHint, 'Size facts from the repo for files this task names:', ...sizes.large.map((l) => `- ${l}`)].filter(Boolean).join('\n');
+    }
+    if (redoSplit) {
+      const reasons = (Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : []).map((r) => `- ${r}`);
+      task._decomposeHint = [task._decomposeHint, 'A previous split of this task was rejected by review. Make a new split that fixes every reason:', ...reasons]
+        .filter(Boolean).join('\n');
+    }
+    // The plan's own UNITS block is the split when it is complete (plan-units.js). A redo goes to the model, which gets the review reasons.
+    const units = redoSplit ? null : parsePlanUnits(task.planResponse, { title: task.title });
+    let checked = units ? { split: { subTasks: units } } : await sizeCheck(task, ctx);
+    const first = checked.split || checked.failure ? '' : ownerQuestion(checked.response);
+    if (first && BUILD_CHOICE_RE.test(first)) {
+      appendHistoryEvent(task, 'implement-started', 'adhoc: the size check asked how to build it -- asked once more to choose');
+      task._mustChoose = first; // the split prompt then offers no question (agent-manager-hub-tasks)
+      checked = await sizeCheck(task, ctx);
+      delete task._mustChoose;
+    }
+    const { split } = checked;
     delete task._decomposeHint; // transient -- consumed by preliminaryPrompt above; never persist
+    if (checked.failure) {
+      if (redoSplit) task.redoSplit = true; // the redo has not happened yet
+      appendHistoryEvent(task, 'implement-started', `adhoc: size check failed, not building uncut -- ${checked.failure}`);
+      return { succeeded: false, reason: `size check failed: ${checked.failure}` };
+    }
+    const question = split ? '' : ownerQuestion(checked.response);
+    if (question) {
+      task.needsClarification = { reason: 'design-decision', openQuestions: question };
+      appendHistoryEvent(task, 'needs-clarification', 'the size check cannot cut this request without a decision');
+      return { succeeded: true, blocked: false, needsClarification: true };
+    }
     if (split && split.subTasks.length >= 2) {
-      appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${split.subTasks.length} pieces)`);
+      appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${split.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
       task.adhocResolution = 'decompose';
       task.subTaskProposals = split.subTasks;
       task.rawDiff = '';
       task.implementResponse = `Preliminary size check: this task spans ${split.subTasks.length} independent pieces, so it was decomposed before any implementation attempt.\n\n${formatSubTaskProposalsForReview(split.subTasks)}`;
       concludeDraft(task);
       return true;
+    }
+    if (redoSplit) {
+      appendHistoryEvent(task, 'implement-started', 'adhoc: redo of the rejected split produced no split -- building the whole task');
     }
   }
   return false;
@@ -356,8 +434,9 @@ async function draftAdhocBranch(task, {
   };
   // Preliminary decompose gate: if it fired the draft is already concluded and
   // returned as a decompose verdict -- stop here.
-  if (await runPreliminaryDecomposeGate(task, ctx)) {
-    return { succeeded: true, blocked: false };
+  const gate = await runPreliminaryDecomposeGate(task, ctx);
+  if (gate) {
+    return gate === true ? { succeeded: true, blocked: false } : gate;
   }
 
   // Single LOCAL pass: local-agentic-write, multi-turn with real edit/write/run_bash in

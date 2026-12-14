@@ -1,0 +1,132 @@
+'use strict';
+
+// Tests for work-queue-host.js, the dashboard's adapter for the work-queue module: the real module scripts, stand-in fetch and document.
+// Run: node --test python/dashboard/static/js/work-queue-host.test.js
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { ADAPTER_CALLS } = require('./work-queue/list-view.js');
+const h = require('./work-queue-host.js');
+
+function fakeFetch(answers) {
+  const calls = [];
+  const fn = async (url, options) => {
+    calls.push({ url, options });
+    const answer = answers.shift() || { status: 500, body: null };
+    return { ok: answer.status < 300, status: answer.status, json: async () => { if (answer.body === null) throw new Error('not json'); return answer.body; } };
+  };
+  return { fn, calls };
+}
+
+function adapterFor(answers, extra) {
+  const f = fakeFetch(answers);
+  const log = { errors: [], notes: [], tasks: [], features: [] };
+  const adapter = h.createWorkQueueAdapter(Object.assign({
+    fetch: f.fn,
+    openTask: (id) => log.tasks.push(id),
+    openFeature: (slug) => log.features.push(slug),
+    onNote: (n) => log.notes.push(n),
+    onError: (m) => log.errors.push(m),
+  }, extra));
+  return { adapter, calls: f.calls, log };
+}
+
+test('the adapter has every function the module asks for', () => {
+  const { adapter } = adapterFor([]);
+  for (const name of ADAPTER_CALLS) assert.equal(typeof adapter[name], 'function', name);
+  assert.deepEqual(adapter.rowActions({ kind: 'fix' }), []);
+});
+
+test('a page asks the data route for features and fixes, by page number and filter', async () => {
+  const counts = { all: 120, red: 1, orange: 0, yellow: 0, muted: 0 };
+  const { adapter, calls, log } = adapterFor([
+    { status: 200, body: { rows: [{ id: 'a' }], counts, note: { noRecord: 1 } } },
+    { status: 200, body: { rows: [], counts } },
+    { status: 200, body: { counts } },
+  ]);
+  assert.deepEqual(await adapter.fetchPage(null, 0, 50), { rows: [{ id: 'a' }], counts });
+  await adapter.fetchPage('red', 100, 50);
+  assert.deepEqual(await adapter.fetchCounts(), counts);
+  assert.deepEqual(calls.map((c) => c.url), [
+    '/api/work-queue?kinds=feature,fix&page=1&pageSize=50',
+    '/api/work-queue?kinds=feature,fix&page=3&pageSize=50&severity=red',
+    '/api/work-queue/counts?kinds=feature,fix',
+  ]);
+  assert.deepEqual(log.notes, [{ noRecord: 1 }, null]);
+  await assert.rejects(adapter.fetchPage(null, 7, 50), /not the start of a page/);
+  assert.equal(calls.length, 3);
+});
+
+test('a failed request is an error with the server\'s message', async () => {
+  const { adapter, log } = adapterFor([{ status: 500, body: { error: 'the work-queue order file is missing' } }, { status: 502, body: null }, { status: 200, body: null }, { status: 401, body: { description: 'Bad token' } }]);
+  await assert.rejects(adapter.fetchCounts(), /order file is missing/);
+  await assert.rejects(adapter.fetchPage(null, 0, 50), /answered 502/);
+  await assert.rejects(adapter.fetchCounts(), /answered 200/);
+  await assert.rejects(adapter.fetchCounts(), /Bad token/);
+  assert.equal(log.errors.length, 4);
+});
+
+test('a drag saves the whole ranking with only the moved features changing places', async () => {
+  const { adapter, calls } = adapterFor([{ status: 200, body: { ok: true, order: ['a', 'b', 'c', 'd', 'e'] } }, { status: 200, body: { ok: true } }]);
+  await adapter.reorderFeatures(['d', 'a']);
+  assert.equal(calls[0].url, '/api/work-queue/feature-order');
+  assert.equal(calls[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[1].options.body), { order: ['d', 'b', 'c', 'a', 'e'] });
+});
+
+test('a drag of a feature Feature Forge has not placed saves nothing and says so', async () => {
+  const { adapter, calls, log } = adapterFor([{ status: 200, body: { order: ['a'] } }]);
+  await assert.rejects(adapter.reorderFeatures(['new-one', 'a']), /new-one has no place/);
+  assert.equal(calls.length, 1);
+  assert.equal(log.errors.length, 1);
+});
+
+test('a refused save is an error', async () => {
+  const { adapter } = adapterFor([{ status: 200, body: { order: ['a', 'b'] } }, { status: 502, body: { error: 'Feature Forge cannot be reached' } }]);
+  await assert.rejects(adapter.reorderFeatures(['b', 'a']), /cannot be reached/);
+});
+
+test('a row opens its feature or its task', () => {
+  const { adapter, log } = adapterFor([]);
+  adapter.openRow({ kind: 'feature', id: 'alpha' });
+  adapter.openRow({ kind: 'fix', id: 'fix-1' });
+  adapter.openRow({ kind: 'task', id: 't-1' });
+  assert.deepEqual(log.features, ['alpha']);
+  assert.deepEqual(log.tasks, ['fix-1', 't-1']);
+});
+
+test('mounting draws the list in a shadow root with the module stylesheet, and drags are found inside it', async () => {
+  const made = [];
+  const listeners = {};
+  function element(tag) {
+    const el = { tag, children: [], textContent: '', innerHTML: '', appendChild(c) { this.children.push(c); return c; }, addEventListener(n, fn) { listeners[n] = fn; } };
+    el.attachShadow = (o) => { el.shadow = Object.assign(element('#shadow'), { mode: o.mode, elementFromPoint: () => null }); return el.shadow; };
+    made.push(el);
+    return el;
+  }
+  const container = element('div');
+  container.ownerDocument = { createElement: element };
+  globalThis.ListView = require('./work-queue/list-view.js');
+  const { adapter } = adapterFor([{ status: 200, body: { counts: { all: 0 } } }, { status: 200, body: { rows: [], counts: { all: 0 } } }]);
+  const view = h.mountWorkQueue(container, adapter);
+  delete globalThis.ListView;
+  const frame = container.children[0];
+  const [link, style, root] = frame.shadow.children;
+  assert.equal(frame.shadow.mode, 'open');
+  assert.equal(link.href, '/static/js/work-queue/list-view.css');
+  assert.match(style.textContent, /:host/);
+  assert.equal(root.ownerDocument, frame.shadow);
+  await view.render();
+  assert.match(root.innerHTML, /No rows in this view/);
+});
+
+test('the page loads the stylesheet file and the module scripts before the adapter', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', '..', 'templates', 'index.html'), 'utf8');
+  const order = ['work-queue/row-model', 'work-queue/list-renderer', 'work-queue/list-paging', 'work-queue/list-view', 'work-queue-host']
+    .map((n) => html.indexOf(`<script src="/static/js/${n}.js"></script>`));
+  assert.ok(order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1])), String(order));
+  assert.ok(fs.existsSync(path.join(__dirname, 'work-queue', 'list-view.css')));
+  assert.equal(fs.readFileSync(path.join(__dirname, 'work-queue', 'VERSION'), 'utf8').trim(), '0.1.0');
+});

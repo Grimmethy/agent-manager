@@ -1713,7 +1713,7 @@ test('recordApplyOutcome does NOT stamp noop for a real branch apply whose name 
 test('applyTask forwards a decompose parent\'s ownerGates in its coordinating result', () => {
   const gitRunner = createFakeGitRunner();
   const task = {
-    id: 'gates-parent-1', domain: 'adhoc', source: 'manual', title: 'Parent', adhocResolution: 'decompose', rawDiff: '', implementResponse: 'Split.',
+    id: 'gates-parent-1', domain: 'adhoc', source: 'manual', title: 'Parent', adhocResolution: 'decompose', decomposeHub: true, promptContext: {}, rawDiff: '', implementResponse: 'Split.',
     subTaskProposals: [
       { title: 'Plain', rawText: 'Do the plain thing.' },
       { title: 'Gated', rawText: 'Needs owner approval to proceed.' },

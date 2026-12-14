@@ -35,6 +35,7 @@
 // writes the updated task JSON back to the SAME path it was given, in place, exactly like
 // apply-task.js leaves file-moving to its own caller.
 
+const { namedFileSizes } = require('./named-file-sizes.js');
 const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
@@ -1081,6 +1082,9 @@ async function runPlanPass(task, {
   // task names + a grep on its identifiers -- so it stops inventing paths/symbols.
   // Deterministic, no LLM. Kill switch AGENT_MANAGER_ADHOC_PLAN_GROUNDING=false.
   let grounding = null;
+  if (substanceGated) {
+    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: getConfig().repoRoot }).lines;
+  }
   if (substanceGated && process.env.AGENT_MANAGER_ADHOC_PLAN_GROUNDING !== 'false') {
     try { grounding = buildPlanGrounding(task); } catch (err) { console.warn(`[adhoc-plan] buildPlanGrounding failed, proceeding without grounding | task=${task.id} | ${err.message} | ${err.stack}`); grounding = null; }
     if (grounding) {
@@ -1219,8 +1223,8 @@ async function runPlanPass(task, {
   if (principles) {
     const gate = await enforcePrinciples(task, {
       loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
-      replan: async () => {
-        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt), planNumPredict, researchPlanTools, allowEmptyPlan });
+      replan: async (problem) => {
+        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan });
         const startedAt = new Date().toISOString();
         const startMs = Date.now();
         const second = await again.callPlan(RETRY_TEMPERATURE);

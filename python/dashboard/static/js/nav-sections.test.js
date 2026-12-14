@@ -448,3 +448,10 @@ test('renderNav keeps the sideways scroll position of the phone row when a secti
   env.ctx.renderNav();
   assert.equal(scroll, 240);
 });
+
+test('the Profession Concerns tab is in the Work group, not in System', () => {
+  const work = ns.NAV_SECTIONS.find(s => s.key === 'work');
+  const system = ns.NAV_SECTIONS.find(s => s.key === 'system');
+  assert.ok(work.items.includes('concerns'), 'concerns is listed under Work');
+  assert.ok(!system.items.includes('concerns'), 'concerns is no longer under System');
+});

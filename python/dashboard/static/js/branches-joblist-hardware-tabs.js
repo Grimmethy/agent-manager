@@ -1088,6 +1088,7 @@ async function renderMain() {
     else if (activeTab === 'discovery') await renderDiscoveryTab();
     else if (activeTab === 'branches') await renderBranchesTab();
     else if (activeTab === 'reports') await renderReportsTab();
+    else if (activeTab === 'concerns') renderConcernsTab();
     else if (activeTab === 'failures') renderFailuresTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
@@ -1220,6 +1221,12 @@ function startPageLiveUpdates() {
 
 function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
 
+
+// Concerns tab (CEO Concerns): the page is served by routes/concerns.py at /concerns and keeps its own state; it is never redrawn by a refresh.
+function renderConcernsTab() {
+  if (document.querySelector('#main .concerns-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="concerns-frame" src="/concerns" title="Concerns" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
 
 // Failures tab (Feature Forge 'A Failures tab on the dashboard' FF-2): the page is served by routes/failures.py at /failures
 // (one row per cause from src/lib/failure-reader.js, with the resolved marks); the tab shows it in place.
