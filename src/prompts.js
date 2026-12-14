@@ -290,6 +290,12 @@ function planUnitsBlock(task) {
   return isPiece ? [] : PLAN_UNITS_LINES;
 }
 
+// Line counts and long functions of the files the task names (named-file-sizes.js), set just before the plan pass.
+function adhocPlanSizeBlock(task) {
+  const lines = task && Array.isArray(task._fileSizes) ? task._fileSizes : [];
+  return lines.length ? ['', 'SIZES of the files this task names (read from the repo just now):', ...lines.map((l) => `- ${l}`)] : [];
+}
+
 function adhocPlanPrompt(task) {
   const ctx = task.promptContext;
   // 2026-09-06: a brain_dump_sort-spawned task (promptContext.brainDumpEntryId) is
@@ -344,6 +350,7 @@ function adhocPlanPrompt(task) {
     'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task (a command that would pass, a file that would contain X, an endpoint that would return Y). These are what the implementation and the review will be held to.',
     ...seedPlanBlock(task),
     ...planCritiqueFeedbackBlock(task),
+    ...adhocPlanSizeBlock(task),
     ...planGroundingBlock(task),
     ...hubStatusGroundingBlock(task),
   ].join('\n');
@@ -1844,6 +1851,7 @@ function buildRevisionPrompt(task) {
 }
 
 module.exports = {
+  adhocPlanSizeBlock,
   consumerLabel, deepDivePlanPrompt,
   buildPlanPrompt, buildImplementPrompt, truncate, buildCritiquePrompt, buildRevisionPrompt, groupBJsonInstructions, candidateSplitInstructions, formatFileContents, priorRejectionBlock, priorVerdictBlock,
   adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,

@@ -3,6 +3,7 @@
 // draft-context.js -- extracted from src/local-draft.js ([[hub-task-integration]] node-module decompose).
 
 const { parsePlanUnits } = require('../plan-units.js');
+const { namedFileSizes } = require('../named-file-sizes.js');
 const path = require('path');
 const { sharedInstancesDir } = require('../instances-dir.js');
 const { buildPlanGrounding } = require('../plan-grounding.js');
@@ -334,6 +335,10 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     && !isFeatureForgeTask(task) // a Feature Forge piece (promptContext.raisedFrom) is already a decomposition leaf -- never split it again here
     && !shapeBlocksDecompose(task); // a one-file-fix (task-shape.js) is off the table for the preliminary split
   if (preliminaryDecomposeEnabled && isFreshAdhoc) {
+    const sizes = namedFileSizes([task.title, task.promptContext?.rawText, task.planResponse], { repoRoot: getConfig().repoRoot });
+    if (sizes.large.length) {
+      task._decomposeHint = [task._decomposeHint, 'Size facts from the repo for files this task names:', ...sizes.large.map((l) => `- ${l}`)].filter(Boolean).join('\n');
+    }
     if (redoSplit) {
       const reasons = (Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : []).map((r) => `- ${r}`);
       task._decomposeHint = [task._decomposeHint, 'A previous split of this task was rejected by review. Make a new split that fixes every reason:', ...reasons]
