@@ -66,7 +66,7 @@ const { planTargetGuard } = require('./plan-target-guard.js');
 const { withLock: defaultWithLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
 const { parseClarificationOptions } = require('./agentic-draft-common.js');
-const { resolveGroundingRef, readFileAtRef, resolveAtRef } = require('./stacked-grounding.js');
+const { resolveGroundingRef, readFileAtRef, resolveAtRef, repairTargetGone } = require('./stacked-grounding.js');
 const { checkDraft, checkCitationsAgainstHarnessFiles } = require('./fact-checker.js');
 const { draftAdhocViaLocalAgenticWrite } = require('./local-agentic-write-draft.js');
 const { checkConflict } = require('./conflict-check.js');
@@ -1947,6 +1947,16 @@ async function draftTask(task, deps = {}) {
   if (existing) {
     appendHistoryEvent(task, 'already-exists', `${existing.mode === 'on' ? 'not drafted' : 'dry-run: would not draft'}: ${existing.reason}`);
     if (existing.mode === 'on') return { succeeded: true, blocked: true, blockedReason: existing.reason, blockedStage: 'plan' };
+  }
+  // A repair of a branch that is no longer on origin has nothing to repair: finish it here, before any model call.
+  const goneBranch = existingRepoRoot ? repairTargetGone(task, existingRepoRoot) : null;
+  if (goneBranch) {
+    delete task.blockedStage;
+    delete task.blockedReason;
+    task.terminalDisposition = 'recorded';
+    task.status = 'recorded';
+    appendHistoryEvent(task, 'recorded', `repair target branch ${goneBranch} is no longer on origin (merged or removed); nothing to repair`);
+    return { succeeded: true, recorded: true };
   }
   // Pre-dispatch gate: a deterministic 'archive' verdict ends the drafting here, before
   // beginDraftAttempt/resolveDraftContext ever touch the task-source registry. It is expressed as a model-free

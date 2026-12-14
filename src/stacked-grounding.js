@@ -126,4 +126,21 @@ function resolveAtRef(repoRoot, ref, candidatePath, extraRoots = []) {
   return null;
 }
 
-module.exports = { resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };
+// A repair task edits a branch that must already exist. Once that branch is merged or removed the draft would silently run on the base branch and park
+// with a design question (9 of the 389 first-attempt failures, 2026-12-06..13). True only when origin positively says the branch is not there:
+// `git ls-remote --exit-code` exits 2 for "no such ref"; any other failure (network, no remote) is unknown and retires nothing.
+function repairTargetGone(task, repoRoot) {
+  const branch = task && task.stacked && task.stacked.branch;
+  if (!branch || !repoRoot) return null;
+  const rawText = String((task.promptContext && task.promptContext.rawText) || '');
+  if (!/^\s*REPAIR TASK for the existing branch\b/.test(rawText)) return null;
+  const name = String(branch).replace(/^origin\//, '');
+  try {
+    runGit(['ls-remote', '--exit-code', 'origin', `refs/heads/${name}`], repoRoot, { stdio: 'ignore' });
+    return null;
+  } catch (e) {
+    return e && e.status === 2 ? name : null;
+  }
+}
+
+module.exports = { repairTargetGone, resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };
