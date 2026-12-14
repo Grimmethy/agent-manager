@@ -604,7 +604,18 @@ function passingResult(file) {
 // thrown away as "not in the batch"); a label is kept only when its number is a row of the batch AND the echoed name is that
 // row's name, so a slipped number leaves a row unlabelled, never mislabelled. Rows a batch left unlabelled are asked again, only
 // those, once and then for as long as each new answer labels at least one more. Labels already given are kept whatever happens later.
-const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+// The model sometimes echoes "repo" for the row "owner/repo" (every label of two searches, 2026-12-13). A name without an owner
+// is that row's name only when no differently named row in the same prompt has that repo name: otherwise a slipped number could
+// put one repo's label on another, so it is discarded.
+const normName = (s) => String(s || '').trim().toLowerCase();
+const repoName = (s) => normName(s).split('/').pop();
+// Is `echoed` the name of names[k]? `names` are the rows shown in the prompt, in its numbering.
+function namesRow(echoed, names, k) {
+  const e = normName(echoed);
+  const own = normName(names[k]);
+  if (e.includes('/')) return e === own;
+  return e === repoName(own) && names.every((n) => repoName(n) !== e || normName(n) === own);
+}
 
 // The label entries of one answer. An answer cut off at the token limit is not valid JSON; its complete entries are still read
 // (the rows after the cut are asked again).
@@ -640,10 +651,11 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
       return false; // the queue is busy: keep the labels written so far, leave the rest unlabelled
     }
     writeRawLog(featuresRoot, slug, 'label', raw);
+    const names = idx.map((g) => rows[g].name);
     for (const l of parseLabelList(raw)) {
       const k = Number(l && l.i);
       const label = String((l && l.label) || '').trim().toLowerCase();
-      if (!Number.isInteger(k) || k < 0 || k >= idx.length || !LABELS.includes(label) || !sameName(l.name, rows[idx[k]].name)) continue;
+      if (!Number.isInteger(k) || k < 0 || k >= idx.length || !LABELS.includes(label) || !namesRow(l.name, names, k)) continue;
       labelled[idx[k]].label = label;
       labelled[idx[k]].reason = oneLine(l.reason) || 'no reason given';
     }

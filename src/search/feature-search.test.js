@@ -808,6 +808,63 @@ describe('label numbering and name check', () => {
     assert.match(fs.readFileSync(f.file, 'utf8'), /left 70 result\(s\) unlabelled/);
   });
 
+  const bare = (name) => name.split('/').pop();
+  const searchWith = async (names, answer, prompts = []) => {
+    const f = makeFeature();
+    const r = await runFeatureSearch(base(f, {
+      gh: makeGh({ repos: { q: names.map((name) => ({ name })) } }),
+      callModel: makeLabelModel({ queries: Q, prompts, answer }),
+    }));
+    return { r, text: fs.readFileSync(f.file, 'utf8'), byName: Object.fromEntries(r.rows.map((x) => [x.name, x.label ? x.reason : null])) };
+  };
+
+  test('real answer shape: the repo name echoed without its owner labels the row', async () => {
+    const prompts = [];
+    const { r, text, byName } = await searchWith(
+      ['acme/py_PowerUp', 'beta/TaskAtomizer', 'gamma/task-atomizer'],
+      (items) => items.map((it) => good(it, { name: bare(it.name) })), prompts);
+    assert.equal(r.status, 'done');
+    assert.equal(labelPrompts(prompts).length, 1);
+    for (const [name, reason] of Object.entries(byName)) assert.equal(reason, name);
+    assert.doesNotMatch(text, /not labelled|\(failed:/);
+  });
+
+  test('a slipped number with a bare name of another repo, or a full name with another owner, is discarded', async () => {
+    const shifted = await searchWith(['acme/a', 'beta/b'], (items) => items.map((it) => good(it, { name: it.name === 'acme/a' ? 'b' : 'a' })));
+    assert.equal(shifted.r.status, 'failed');
+    assert.deepEqual(shifted.byName, { 'acme/a': null, 'beta/b': null });
+    const otherOwner = await searchWith(['acme/a', 'beta/b'], (items) => items.map((it) => good(it, { name: `zed/${bare(it.name)}` })));
+    assert.deepEqual(otherOwner.byName, { 'acme/a': null, 'beta/b': null });
+    const nothing = await searchWith(['acme/a'], (items) => items.map((it) => good(it, { name: 'nothing' })));
+    assert.deepEqual(nothing.byName, { 'acme/a': null });
+  });
+
+  test('two rows with the same repo name under different owners: the bare name labels neither, the full name does', async () => {
+    const names = ['acme/tool', 'beta/Tool', 'gamma/other'];
+    const slipped = await searchWith(names, (items) => items.map((it) => good(it, { name: bare(it.name) })));
+    assert.deepEqual(slipped.byName, { 'acme/tool': null, 'beta/Tool': null, 'gamma/other': 'gamma/other' });
+    const full = await searchWith(names, (items) => items.map((it) => good(it)));
+    assert.deepEqual(full.byName, { 'acme/tool': 'acme/tool', 'beta/Tool': 'beta/Tool', 'gamma/other': 'gamma/other' });
+  });
+
+  test('a row without an owner: its name is not enough while another owner/repo row shares it, until it is asked alone', async () => {
+    const clash = await searchWith(['tool', 'acme/tool'], (items) => items.map((it) => good(it, { name: 'tool' })));
+    assert.deepEqual(clash.byName, { tool: null, 'acme/tool': null });
+    const prompts = [];
+    // second answer names acme/tool in full; the third prompt shows "tool" alone, so its name is then clear
+    const { byName } = await searchWith(['tool', 'acme/tool'], (items, call) => items.map((it) => good(it, { name: call === 1 ? it.name : bare(it.name) })), prompts);
+    assert.equal(labelPrompts(prompts).length, 3);
+    assert.match(labelPrompts(prompts)[2].prompt, /^\[0\] tool /m);
+    assert.deepEqual(byName, { tool: 'tool', 'acme/tool': 'acme/tool' });
+  });
+
+  test('a re-ask that shows only one of two same-named repos accepts its bare name', async () => {
+    const prompts = [];
+    const { byName } = await searchWith(['acme/tool', 'beta/tool'], (items, call) => items.map((it) => good(it, { name: call === 0 && it.name === 'acme/tool' ? it.name : bare(it.name) })), prompts);
+    assert.equal(labelPrompts(prompts).length, 2);
+    assert.deepEqual(byName, { 'acme/tool': 'acme/tool', 'beta/tool': 'beta/tool' });
+  });
+
   test('a negative number is ignored and a name that differs only in case or spaces still matches', async () => {
     const f = makeFeature();
     const r = await runFeatureSearch(base(f, {
