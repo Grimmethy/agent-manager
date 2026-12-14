@@ -8,7 +8,10 @@
 // refused) is thrown unchanged and is NOT sent to Haiku.
 //
 // Where the overflow goes: a cloud-providers gateway. The gateways speak the Ollama API; a lane with `cloud: true` in lanes.json carries
-// its gateway URL in env.OLLAMA_URL (src/lanes.js getLanes). The first cloud lane's gateway is used, or PRIOR_ART_OVERFLOW_URL when set.
+// its gateway URL in env.OLLAMA_URL (src/lanes.js getLanes). PRIOR_ART_OVERFLOW_URL wins when set (not probed). Else every cloud lane's
+// gateway is probed once (lane-endpoint-health.js, GET /api/tags, no inference) and the first that answers is used, switched-on lanes
+// first, then switched-off ones, each group in registry order. The lane switches are only read, never written: choosing a gateway turns
+// no lane on. The probe happens only inside an overflow call, so a run that needs no overflow asks nothing.
 // The request is a plain HTTP POST to that gateway, NOT through ollama-http.js postJson: postJson takes a GPU arbiter lease whenever
 // AGENT_MANAGER_PIPELINE_DIR is set, which would put the overflow back in the same busy queue it is escaping.
 //
@@ -22,14 +25,51 @@ const OVERFLOW_MODEL = 'claude-haiku-5-5';
 // 5 minutes: the repo's formal ceiling for one model call (src/ollama-http.js header, "FORMALIZED CEILING").
 const OVERFLOW_TIMEOUT_MS = 300000;
 
-function pickGatewayUrl({ env = process.env, getLanes } = {}) {
-  const forced = String(env.PRIOR_ART_OVERFLOW_URL || '').trim();
-  if (forced) return forced.replace(/\/+$/, '');
+const trimUrl = (u) => String(u || '').trim().replace(/\/+$/, '');
+
+function laneIsOff(id, env) {
+  return require('../worker-switch.js').isSwitchedOff(id, env);
+}
+
+// The cloud lanes' gateway URLs in the order to try them: switched-on lanes first, then switched-off ones.
+function gatewayCandidates({ env = process.env, getLanes, isOff = laneIsOff } = {}) {
   const lanesFn = getLanes || require('../lanes.js').getLanes;
   let lanes = [];
   try { lanes = lanesFn(env) || []; } catch { lanes = []; }
-  const cloud = lanes.find((l) => l && l.cloud && l.env && l.env.OLLAMA_URL);
-  return cloud ? String(cloud.env.OLLAMA_URL).trim().replace(/\/+$/, '') : null;
+  const on = [];
+  const off = [];
+  for (const l of lanes) {
+    if (!(l && l.cloud && l.env && l.env.OLLAMA_URL)) continue;
+    (isOff(l.id, env) ? off : on).push(trimUrl(l.env.OLLAMA_URL));
+  }
+  return [...new Set([...on, ...off])];
+}
+
+// The gateway for one overflow call: null when none is configured; throws, naming them, when none of the configured ones answers.
+async function pickGatewayUrl({ env = process.env, getLanes, isOff, probe } = {}) {
+  const forced = String(env.PRIOR_ART_OVERFLOW_URL || '').trim();
+  if (forced) return trimUrl(forced);
+  const candidates = gatewayCandidates({ env, getLanes, isOff });
+  if (!candidates.length) return null;
+  const answers = await (probe || liveProbe())(candidates);
+  const up = candidates.find((url) => answers.some((a) => a.endpoint === url && a.reachable));
+  if (!up) throw new Error(`no cloud lane gateway answered for the overflow: ${candidates.join(', ')}`);
+  return up;
+}
+
+// The real network is never reached from a test run: a test injects its own probe and post.
+function refuseUnderTest(what) {
+  if (process.env.NODE_TEST_CONTEXT) throw new Error(`prior-art overflow: the live ${what} is not available under node --test; inject a stub`);
+}
+
+function liveProbe() {
+  refuseUnderTest('gateway probe');
+  return require('../lane-endpoint-health.js').checkLaneEndpoints;
+}
+
+function livePost(...args) {
+  refuseUnderTest('gateway post');
+  return postGateway(...args);
 }
 
 function postGateway(urlString, body, timeoutMs) {
@@ -53,17 +93,18 @@ function postGateway(urlString, body, timeoutMs) {
 }
 
 // One overflow call: the same prompt to the gateway's generate route. Returns { response, thinking } like local-client.js call().
-function makeOverflowCall({ env = process.env, getLanes, post = postGateway, timeoutMs = OVERFLOW_TIMEOUT_MS } = {}) {
+function makeOverflowCall({ env = process.env, getLanes, isOff, probe, post = livePost, timeoutMs = OVERFLOW_TIMEOUT_MS } = {}) {
   return async (opts) => {
-    const base = pickGatewayUrl({ env, getLanes });
+    const base = await pickGatewayUrl({ env, getLanes, isOff, probe });
     if (!base) throw new Error('no cloud lane gateway is configured for the overflow');
     const out = await post(`${base}/api/generate`, { model: OVERFLOW_MODEL, prompt: opts.prompt, stream: false }, timeoutMs);
     return { response: String((out && out.response) || ''), thinking: '' };
   };
 }
 
-// Wraps the local call: local first; only a busy-GPU error (isBusy) goes to the overflow call. onOverflow(opts) is told each time.
-function withOverflow(localCall, overflowCall, { isBusy, onOverflow = () => {} }) {
+// Wraps the local call: local first; only a busy-GPU error (isBusy) goes to the overflow call. onOverflow(opts) is told each time the
+// overflow answered, onOverflowError(err, opts) each time it failed.
+function withOverflow(localCall, overflowCall, { isBusy, onOverflow = () => {}, onOverflowError = () => {} }) {
   return async (opts) => {
     try {
       return await localCall(opts);
@@ -75,10 +116,11 @@ function withOverflow(localCall, overflowCall, { isBusy, onOverflow = () => {} }
         return res;
       } catch (overflowErr) {
         err.overflowError = overflowErr;
+        onOverflowError(overflowErr, opts);
         throw err;
       }
     }
   };
 }
 
-module.exports = { pickGatewayUrl, makeOverflowCall, withOverflow, postGateway, OVERFLOW_MODEL };
+module.exports = { gatewayCandidates, pickGatewayUrl, makeOverflowCall, withOverflow, postGateway, OVERFLOW_MODEL };
