@@ -323,6 +323,11 @@ function ownerQuestion(response) {
   } catch { return ''; }
 }
 
+// A question that names a file, a code identifier or an "option A" asks how to build it, which is the planner's choice (owner 2026-12-13:
+// ask only for a product decision). Wording in the prompt did not stop the local model (replayed 2026-12-14), so it is asked once more. A
+// product question caught by this by mistake is asked again and still reaches the owner.
+const BUILD_CHOICE_RE = /`[^`]+`|\boption\s+[0-9]*[A-Z0-9]\b|\b[\w-]+\.(?:js|jsx|ts|py|sh|json|html|css|md)\b/i;
+
 // Runs the split plugin's size check and keeps what the model answered. The plugin turns a failed call into "no split", so the failure is
 // caught here: a request that could not be checked must wait, not be built uncut.
 async function sizeCheck(task, ctx) {
@@ -379,7 +384,14 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     }
     // The plan's own UNITS block is the split when it is complete (plan-units.js). A redo goes to the model, which gets the review reasons.
     const units = redoSplit ? null : parsePlanUnits(task.planResponse, { title: task.title });
-    const checked = units ? { split: { subTasks: units } } : await sizeCheck(task, ctx);
+    let checked = units ? { split: { subTasks: units } } : await sizeCheck(task, ctx);
+    const first = checked.split || checked.failure ? '' : ownerQuestion(checked.response);
+    if (first && BUILD_CHOICE_RE.test(first)) {
+      appendHistoryEvent(task, 'implement-started', 'adhoc: the size check asked how to build it -- asked once more to choose');
+      task._mustChoose = first; // the split prompt then offers no question (agent-manager-hub-tasks)
+      checked = await sizeCheck(task, ctx);
+      delete task._mustChoose;
+    }
     const { split } = checked;
     delete task._decomposeHint; // transient -- consumed by preliminaryPrompt above; never persist
     if (checked.failure) {
