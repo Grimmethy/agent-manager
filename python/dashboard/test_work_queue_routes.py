@@ -89,5 +89,83 @@ class WorkQueueRouteTests(unittest.TestCase):
         self.assertIn("SyntaxError", payload["error"])
 
 
+class FeatureOrderRouteTests(unittest.TestCase):
+    """Feature Forge stands in as a real HTTP server on this machine that keeps one order in memory."""
+
+    def setUp(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        state = self.state = {"order": ["a", "b", "c"], "refuse": False}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, payload):
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode())
+
+            def do_GET(self):
+                self._send(200, {"order": state["order"], "ranks": {}}) if self.path == "/api/features/order" else self._send(404, {})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if state["refuse"]:
+                    return self._send(400, {"error": "no such feature: z"})
+                state["order"] = body["order"]
+                self._send(200, {"order": state["order"]})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.saved_manifest = app.PLUGINS_MANIFEST_PATH
+        self.dir = Path(tempfile.mkdtemp(prefix="wq-forge-"))
+        app.PLUGINS_MANIFEST_PATH = self.dir / "plugins.json"
+        self.manifest("http://127.0.0.1:%d/" % self.server.server_address[1])
+        self.client = app.app.test_client()
+
+    def manifest(self, url):
+        app.PLUGINS_MANIFEST_PATH.write_text(json.dumps([{"name": "featureforge", "url": url}] if url else []))
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        app.PLUGINS_MANIFEST_PATH = self.saved_manifest
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_reads_and_saves_feature_forges_order(self):
+        self.assertEqual(self.client.get("/api/work-queue/feature-order").get_json(), {"ok": True, "order": ["a", "b", "c"]})
+        res = self.client.post("/api/work-queue/feature-order", json={"order": ["c", "a", "b"]})
+        self.assertEqual((res.status_code, res.get_json()["order"]), (200, ["c", "a", "b"]))
+        self.assertEqual(self.state["order"], ["c", "a", "b"])
+
+    def test_a_bad_order_is_400_and_a_refusal_keeps_its_message(self):
+        for body in ({}, {"order": "a"}, {"order": [1]}, {"order": [""]}):
+            self.assertEqual(self.client.post("/api/work-queue/feature-order", json=body).status_code, 400, body)
+        self.assertEqual(self.state["order"], ["a", "b", "c"])
+        self.state["refuse"] = True
+        res = self.client.post("/api/work-queue/feature-order", json={"order": ["z"]})
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("no such feature: z", res.get_json()["error"])
+
+    def test_an_answer_without_an_order_is_502(self):
+        for odd in (None, "a,b", {"a": 1}):
+            self.state["order"] = odd
+            res = self.client.get("/api/work-queue/feature-order")
+            self.assertEqual(res.status_code, 502, odd)
+            self.assertIn("without an order", res.get_json()["error"])
+
+    def test_a_feature_forge_that_is_not_there_is_502(self):
+        self.manifest("http://127.0.0.1:1/")
+        res = self.client.get("/api/work-queue/feature-order")
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("cannot be reached", res.get_json()["error"])
+        self.manifest(None)
+        res = self.client.get("/api/work-queue/feature-order")
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("not in the plugin list", res.get_json()["error"])
+
 if __name__ == "__main__":
     unittest.main()
