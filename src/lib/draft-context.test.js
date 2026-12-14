@@ -21,9 +21,9 @@ function makeMockCtx() {
   };
 }
 
-test('skips decompose for a feature-forge raised task', async () => {
+test('skips decompose for a piece of a feature-forge item', async () => {
   const task = {
-    promptContext: { raisedFrom: 'feature-forge:remove-the-unused-pause-claude-switch/FF-1' },
+    promptContext: { raisedFrom: 'feature-forge:remove-the-unused-pause-claude-switch/FF-1/1a' },
   };
   const ctx = makeMockCtx();
   const result = await runPreliminaryDecomposeGate(task, ctx);
@@ -51,24 +51,55 @@ test('still runs decompose when raisedFrom lacks the feature-forge: prefix', asy
   assert.equal(ctx.calls.length, 1, 'decompose pass must still run');
 });
 
-test('skips decompose for feature-forge raisedFrom with nested path', async () => {
+test('size-checks a whole feature-forge item', async () => {
   const task = {
-    promptContext: { raisedFrom: 'feature-forge:src/lib/foo.js/bar-item/FF-3' },
+    promptContext: { raisedFrom: 'feature-forge:remove-the-unused-pause-claude-switch/FF-3' },
   };
   const ctx = makeMockCtx();
   const result = await runPreliminaryDecomposeGate(task, ctx);
   assert.equal(result, false, 'gate must return false');
-  assert.equal(ctx.calls.length, 0, 'decompose pass must not run');
+  assert.equal(ctx.calls.length, 1, 'decompose pass must run');
 });
 
-test('skips decompose when raisedFrom is exactly the prefix', async () => {
-  const task = {
-    promptContext: { raisedFrom: 'feature-forge:' },
-  };
-  const ctx = makeMockCtx();
-  const result = await runPreliminaryDecomposeGate(task, ctx);
-  assert.equal(result, false, 'gate must return false');
-  assert.equal(ctx.calls.length, 0, 'decompose pass must not run');
+// A fake split plugin that makes one model call and, like the real one, turns a failed call into "no split".
+async function withPlugin(answer, run) {
+  const { getDecomposePassRunner, setDecomposePassRunner } = require('../decompose-pass-route.js');
+  const saved = getDecomposePassRunner();
+  setDecomposePassRunner({ runDecomposePass: async (_task, { call }) => { try { await call({}); } catch { return null; } return null; } });
+  const ctx = { maybeLocked: async (_l, fn) => fn(), resolvedCallIsLocal: true, resolvedLocalCall: async () => answer() };
+  try { return await run(ctx); } finally { setDecomposePassRunner(saved); }
+}
+
+for (const [name, answer] of [['throws', () => { throw new Error('no model is free'); }], ['is empty', () => ({ response: '  ' })]]) {
+  test(`a size check whose model call ${name} leaves the request waiting`, async () => {
+    const task = { promptContext: { raisedFrom: 'adhoc:x' }, redoSplit: true };
+    const verdict = await withPlugin(answer, (ctx) => runPreliminaryDecomposeGate(task, ctx));
+    assert.equal(verdict.succeeded, false);
+    assert.match(verdict.reason, /size check failed/);
+    assert.equal(task.redoSplit, true, 'the redo is still owed');
+    assert.match(task.history.at(-1).detail, /not building uncut/);
+  });
+}
+
+test('a size check that needs a product decision asks the owner and builds nothing', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const verdict = await withPlugin(() => ({ response: 'Sure. {"needs_owner": "One inbox or two?"}' }), (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.deepEqual(verdict, { succeeded: true, blocked: false, needsClarification: true });
+  assert.equal(task.needsClarification.openQuestions, 'One inbox or two?');
+});
+
+test('the draft returns the size check verdict as it is and runs no build pass', async () => {
+  const { draftAdhocBranch } = require('./draft-context.js');
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  let built = false;
+  const verdict = await withPlugin(() => ({ response: '{"needs_owner": "Which one?"}' }), (ctx) => draftAdhocBranch(task, { ...ctx, draftAdhocViaLocalAgenticWriteFn: async () => { built = true; return { succeeded: true }; } }));
+  assert.equal(verdict.needsClarification, true);
+  assert.equal(built, false);
+});
+
+test('a size check that says one pass lets the build go ahead', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  assert.equal(await withPlugin(() => ({ response: '{"one_pass": true}' }), (ctx) => runPreliminaryDecomposeGate(task, ctx)), false);
 });
 
 // 2026-12-08 (the 600 s local-turn wait): the local-agentic-write pass is NOT locked as a whole -- its model calls each take their own
