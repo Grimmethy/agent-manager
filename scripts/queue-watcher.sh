@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # applied to every daemon; logs [common] ERROR and exits if missing).
 source "${SCRIPT_DIR}/orc-common.sh"
 source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
+source "${SCRIPT_DIR}/lib/plugin-watchdog-loop.sh"
 
 readonly INSTANCE_ID="${1:-watchdog}"    # same naming as PowerShell's $env:InstanceID per-daemon.
 
@@ -60,6 +61,12 @@ STARTED_AT="$(date -u '+%FT%T.%NZ' 2>/dev/null)"
 resolve_plugin_root() {
   node "${PACKAGE_SRC_DIR}/resolve-plugin-root.js" "$1" 2>/dev/null
 }
+
+# Plugin watchdog scripts (2026-11-02, ADR-0024 interim clock hook): every enabled plugins.json entry that declares "watchdogScripts" gets those scripts run each
+# tick, with a timeout and failure isolation (scripts/run-plugin-watchdog-scripts.sh; AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables). They have their OWN
+# loop since 2026-12-14: behind the sweeps below a slow pass stopped every trigger for over an hour.
+start_plugin_watchdog_loop "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" "$$"
+trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" 2>/dev/null' EXIT
 
 # Infinite polling loop — bash while : form identical to PowerShell's while ($true).
 while :; do
@@ -525,11 +532,6 @@ while :; do
     if [[ -n "$_hygiene_src" ]] && [[ -f "${_hygiene_src}/proactive-file-decompose-sweep.js" ]]; then
       start_singleton_bg "$PROACTIVE_LOCK" "${HOME_LOGS}/proactive-file-decompose-sweep.log" node "${_hygiene_src}/proactive-file-decompose-sweep.js"
     fi
-
-    # Plugin watchdog scripts (2026-11-02, ADR-0024 interim clock hook): every enabled plugins.json entry that declares "watchdogScripts" gets those scripts run
-    # once per tick, with a timeout and failure isolation, so a new plugin trigger needs no hardcoded block here. See scripts/run-plugin-watchdog-scripts.sh.
-    # AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables.
-    HOME_LOGS="$HOME_LOGS" PACKAGE_SRC_DIR="$PACKAGE_SRC_DIR" bash "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh"
 
     # merged-work-sweep (2026-09-18): wires verify-merged-work.js -- built 2026-09-16,
     # never previously called from anywhere -- into a periodic pass. Cheaply pre-filters
