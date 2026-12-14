@@ -31,6 +31,31 @@ test('unwrapMessageField coerces non-string .message via String()', () => {
   assert.equal(unwrapMessageField({ message: 404 }), '404');
 });
 
+// ---- HUB1327 1/3: non-string message objects must not render as [object Object] ----
+
+test('unwrapMessageField renders a plain-object message as JSON, not [object Object]', () => {
+  const out = unwrapMessageField({ message: { code: 'E1' } });
+  assert.match(out, /"code":"E1"/);
+  assert.doesNotMatch(out, /\[object Object\]/);
+});
+
+test('unwrapMessageField returns [failure] for a circular object-typed message without throwing', () => {
+  const circular = {};
+  circular.self = circular;
+  assert.equal(unwrapMessageField({ message: circular }), '[failure]');
+});
+
+test('unwrapMessageField does not render an array-of-objects message as [object Object]', () => {
+  const out = unwrapMessageField({ message: [{ a: 1 }] });
+  assert.doesNotMatch(out, /\[object Object\]/);
+});
+
+test('renderFailureText with a nested plain-object message does not render [object Object]', () => {
+  const out = renderFailureText({ name: 't', message: { message: { code: 'E1' } } });
+  assert.match(out, /"code":"E1"/);
+  assert.doesNotMatch(out, /\[object Object\]/);
+});
+
 // ---- renderFailureText ----
 
 test('renderFailureText handles null', () => {

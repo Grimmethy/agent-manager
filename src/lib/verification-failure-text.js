@@ -9,7 +9,11 @@ function unwrapMessageField(v) {
   if (v == null) return '';
   if (typeof v === 'string') return v;
   if (typeof v === 'object') {
-    if (v.message != null) return typeof v.message === 'string' ? v.message : String(v.message);
+    if (v.message != null) {
+      const s = typeof v.message === 'string' ? v.message : String(v.message);
+      if (s !== '[object Object]') return s;
+      try { return JSON.stringify(v); } catch { return '[failure]'; }
+    }
     try { return JSON.stringify(v); } catch { return '[failure]'; }
   }
   return String(v);
