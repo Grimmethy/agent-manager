@@ -88,7 +88,8 @@ const { getModelProfile } = require('./model-profile-registry.js');
 const { localOllamaLockKey, writeTaskJson, researchClaudeStatus, isResearchDomainTask, draftDoneDetail, concludeDraft } = require('./lib/draft-lifecycle.js');
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
 const { isCandidateFulfillmentSource, refreshCandidateFetchedFiles, isEmptyApprovalSource, isAdvisoryProseSource, parseHarnessQueries, runHarnessSearch, extractCandidateSnippet, distinctiveLine, findEditFarFromAnchor } = require('./lib/harness-search.js');
-const { isOnline } = require('./connectivity-check.js');
+const { isOnline, CHECK_HOST } = require('./connectivity-check.js');
+const { MAX_APPLY_RETRIES } = require('./apply-retry-check.js');
 const { usesGroupB } = require('./lib/apply-core.js');
 const { canonicalizeEdits } = require('./lib/find-canonicalize.js');
 const { resolveDraftContext, runStalenessFastpath, draftAdhocBranch, draftResearchBranch, runUiVisibilityFastpath } = require('./lib/draft-context.js');
@@ -1101,7 +1102,13 @@ async function runPlanPass(task, {
   // Its return value carries the runner's networkUnavailable short-circuit when the
   // harness could not be reached; null when no harness applies to this source.
   const hs = await runHarnessSearchStep(task, projectSearchFetch, archImportFetch);
-  if (hs && hs.networkUnavailable) return { blocked: true, blockedReason: 'network_unavailable', networkUnavailable: true };
+  if (hs && hs.networkUnavailable) {
+    task.networkAttempts = (task.networkAttempts || 0) + 1;
+    if (task.networkAttempts >= MAX_APPLY_RETRIES) {
+      task.networkFailureReason = `network_unavailable: ${CHECK_HOST} unreachable after ${task.networkAttempts} attempts`;
+    }
+    return { blocked: true, blockedReason: 'network_unavailable', networkUnavailable: true };
+  }
   return { blocked: false };
 }
 
