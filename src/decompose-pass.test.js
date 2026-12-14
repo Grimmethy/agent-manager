@@ -58,7 +58,7 @@ test('applyAdhocDiff with two sub-tasks DOES create a hub', () => {
   // Create a task with two sub-task proposals
   const task = {
     id: 'test-decompose-two-piece',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       {
         title: 'Sub-task 1',

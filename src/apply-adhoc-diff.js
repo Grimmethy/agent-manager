@@ -18,7 +18,7 @@
 // the model said. See adhoc-agentic-draft.js's own comment on this.
 
 const fs = require('fs');
-const { becomeLastStep, isRequest, linkPiece, markSeparate } = require('./split-chain.js');
+const { becomeLastStep, cutsIntoChain, linkPiece, markSeparate } = require('./split-chain.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
 const path = require('path');
@@ -369,7 +369,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   });
   const testDependencyUnresolved = inferred.unresolved.slice(); // ambiguous tests children left with no edge
 
-  const carriedDiff = parentTask && typeof parentTask.carriedPartialDiff === 'string' && parentTask.carriedPartialDiff.trim() ? parentTask.carriedPartialDiff : null;
+  // A step that is split again may still hold the earlier work it was given (priorPartialDiff): it moves to the new first step.
+  const earlier = parentTask && (parentTask.carriedPartialDiff || (plain && parentTask.priorPartialDiff));
+  const carriedDiff = typeof earlier === 'string' && earlier.trim() ? earlier : null;
+  // Steps cut from a step stay under the original request, so its chain lists all of them.
+  const chainOf = (plain && parentTask.promptContext && parentTask.promptContext.decomposedFrom) || parentTaskId;
   const queued = [];
   const ownerGates = []; // pieces that wait on the owner (owner-gates.js)
   subTasks.forEach((sub, i) => {
@@ -400,7 +404,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       domain: 'adhoc',
       source: 'manual',
       title: plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
-      promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: parentTaskId },
+      promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: chainOf },
     };
     if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
     // Work an earlier pass of the parent already landed (agentic-draft-common.js carriedPartialDiff): the pieces describe what REMAINS on top
@@ -508,7 +512,7 @@ function buildDecomposedPlan(task, pipelineDir) {
       reason: `Decompose yielded one piece, building it directly: ${single.title}`,
     };
   }
-  if (isRequest(task)) return cutRequestIntoChain(task, subTasks, pipelineDir);
+  if (cutsIntoChain(task)) return cutRequestIntoChain(task, subTasks, pipelineDir);
   const queued = queueSubTasks(subTasks, pipelineDir, task.id, task);
   // The diff now lives on the first piece; the hub record must not keep a second, large copy.
   if (task.carriedPartialDiff) { task.carriedPartialDiffChars = task.carriedPartialDiff.length; delete task.carriedPartialDiff; }

@@ -120,7 +120,7 @@ test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
   const task = {
     id: 'apply-test-decompose-empty',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Piece one', rawText: 'First.' },
       { title: 'Piece two', rawText: 'Second.' },
@@ -233,7 +233,7 @@ test('applyAdhocDiff queues each sub-task and turns the parent into a coordinato
     id: 'apply-test-decompose-1',
     rawDiff: '',
     implementResponse: 'Too large. Split into three.',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Piece one', rawText: 'Do the first independently-implementable piece.' },
       { title: 'Piece two', rawText: 'Do the second independently-implementable piece.' },
@@ -281,7 +281,7 @@ test('applyAdhocDiff propagates a premiumPriority parent onto every sub-task it 
   const task = {
     id: 'apply-test-decompose-premium',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     premiumPriority: true,
     subTaskProposals: [
       { title: 'Piece one', rawText: 'First piece.' },
@@ -556,7 +556,7 @@ test('applyAdhocDiff end-to-end: the real incident shape (comment + confirm) que
   const task = {
     id: 'apply-test-decompose-verification-fold',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Add verification comment to task-log-reconcile test', rawText: 'Add a comment documenting the noop-writer relationship.' },
       { title: 'Run the reconcile test module to confirm', rawText: 'Run `node --test src/task-log-reconcile.test.js` and confirm it exits 0.' },
@@ -577,7 +577,7 @@ test('applyAdhocDiff end-to-end: the inferred `after` becomes a real dependsOn e
   const task = {
     id: 'apply-test-decompose-inferred-after',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Create src/widget.js', rawText: 'Create a new module src/widget.js exporting doWidget.' },
       { title: 'Wire widget into src/app.js', rawText: "In src/app.js, add require('./widget.js') and call doWidget()." },
@@ -643,7 +643,7 @@ test('queueSubTasks with no carriedPartialDiff is unchanged', () => {
 test('applyAdhocDiff (decompose) moves the carried diff onto the first piece and does not leave a second copy on the hub record', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const diff = 'diff --git a/x.tsx b/x.tsx\n--- a/x.tsx\n+++ b/x.tsx\n@@ -1 +1 @@\n-a\n+b\n';
-  const task = { id: 'parent-carry-2', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' }, carriedPartialDiff: diff, subTaskProposals: [{ title: 'A', rawText: 'a' }, { title: 'B', rawText: 'b' }] };
+  const task = { id: 'parent-carry-2', adhocResolution: 'decompose', decomposeHub: true, promptContext: {}, carriedPartialDiff: diff, subTaskProposals: [{ title: 'A', rawText: 'a' }, { title: 'B', rawText: 'b' }] };
   const res = applyAdhocDiff({ task, repoRoot: os.tmpdir(), pipelineDir });
   assert.equal(res.coordinating, true);
   assert.equal(task.carriedPartialDiff, undefined);
@@ -655,7 +655,7 @@ test('applyAdhocDiff copies a valid prerequisiteHubs from a proposal onto that p
   const repoDir = makeRepo();
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const task = {
-    id: 'apply-test-prereq-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    id: 'apply-test-prereq-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Piece one', rawText: 'Do the first piece.' },
       { title: 'Piece two', rawText: 'Do the second piece.', prerequisiteHubs: ['HUB0006', 'not-a-hub'] },
@@ -676,7 +676,7 @@ test('applyAdhocDiff writes a proposal\'s files as a Files: line exactly once, n
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const codeish = 'Combine job types into expandable rows in python/dashboard/templates/index.html -- renderJobListTab(). Document the change.';
   const task = {
-    id: 'apply-test-files-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    id: 'apply-test-files-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Docs piece', rawText: codeish, files: ['README.md', 'VERIFY.md'] },
       { title: 'Has own line', rawText: `${codeish}\nFiles: docs/x.md`, files: ['README.md'] },
@@ -699,7 +699,7 @@ test('applyAdhocDiff writes a proposal\'s files as a Files: line exactly once, n
 
 test('applyAdhocDiff lists owner-gated pieces in the result, and none when no piece is gated', () => {
   const repoDir = makeRepo();
-  const mk = (id, proposals) => ({ id, rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' }, subTaskProposals: proposals });
+  const mk = (id, proposals) => ({ id, rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', decomposeHub: true, promptContext: {}, subTaskProposals: proposals });
   const gated = applyAdhocDiff({
     task: mk('apply-test-gates-1', [
       { title: 'Plain piece', rawText: 'Do the plain thing.' },
@@ -894,7 +894,7 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   const run = (over) => {
     const repoDir = makeRepo();
     const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
-    applyAdhocDiff({ task: { id: 'apply-test-decompose-slug', rawDiff: '', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    applyAdhocDiff({ task: { id: 'apply-test-decompose-slug', rawDiff: '', adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
       subTaskProposals: [{ title: 'Piece one', rawText: 'First piece.' }, { title: 'Piece two', rawText: 'Second piece.' }], ...over }, repoRoot: repoDir, pipelineDir });
     return readQueuedAdhocTasks(pipelineDir);
   };
