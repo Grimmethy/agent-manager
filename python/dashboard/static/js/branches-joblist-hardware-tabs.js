@@ -1101,7 +1101,7 @@ async function renderMain() {
     // Anything left (no plugin row, no hardcoded branch above) is a plain queue-state key
     // -- the plugin check for this same activeTab already ran once, at the top of this
     // function, before any hardcoded branch got a chance to run.
-    else await renderQueueTab(activeTab);
+    else if (activeTab === 'workqueue') await renderWorkQueueTab(); else await renderQueueTab(activeTab);
   });
 }
 

@@ -59,6 +59,11 @@ test('a page asks the data route for features and fixes, by page number and filt
   assert.equal(calls.length, 3);
 });
 
+test('a row with a status says it after its name; a row without one is unchanged', async () => {
+  const { adapter } = adapterFor([{ status: 200, body: { rows: [{ id: 'a', name: 'A fix', status: 'review' }, { id: 'b', name: 'B', status: null }], counts: {} } }]);
+  assert.deepEqual((await adapter.fetchPage(null, 0, 50)).rows.map((r) => r.name), ['A fix · review', 'B']);
+});
+
 test('a failed request is an error with the server\'s message', async () => {
   const { adapter, log } = adapterFor([{ status: 500, body: { error: 'the work-queue order file is missing' } }, { status: 502, body: null }, { status: 200, body: null }, { status: 401, body: { description: 'Bad token' } }]);
   await assert.rejects(adapter.fetchCounts(), /order file is missing/);
