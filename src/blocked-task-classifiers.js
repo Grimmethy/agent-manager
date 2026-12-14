@@ -441,7 +441,21 @@ function isDegeneratePlanPass(task) {
   return /plan pass degenerate/i.test(String(task.blockedReason || ''));
 }
 
+// HUB0957 · 2/2: the exact wording an ungrounded-path report must keep. `<path>` is the
+// placeholder for one cited path that the harness search did not find. Kept as one constant
+// so every report uses identical wording.
+const UNGROUNDED_PATH_TEMPLATE = 'Ungrounded draft: the draft cites `<path>` as a real file, but that path is not among the files the harness search actually found';
+
+// Fills the template for one unfound path. Uses split/join rather than a regex replace so
+// `$` characters in a path are taken literally. Throws TypeError for a non-string path.
+function formatUngroundedPathMessage(path) {
+  if (typeof path !== 'string') throw new TypeError('formatUngroundedPathMessage: path must be a string');
+  return UNGROUNDED_PATH_TEMPLATE.split('<path>').join(path);
+}
+
 module.exports = {
+  UNGROUNDED_PATH_TEMPLATE,
+  formatUngroundedPathMessage,
   CLASSIFIERS,
   REASON_CATEGORIES,
   classifyBlockedTask,
