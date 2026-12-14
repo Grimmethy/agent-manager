@@ -39,8 +39,9 @@ const poWorkerInfo = {
   hub: { label: '🧩 hub worker', does: 'drains the hidden hubs: answers or requeues stuck pieces, replaces abandoned ones, retires dead hubs' },
   atomizer: { label: '⚛️ task atomizer', does: 'built on src/worker-kit.js (HUB0014, docs/task-atomizer.md): replays a loop\'s model stages on smaller models and files the next step: lower a stage, split it, or ask the owner' },
   featuremanager: { label: '🧭 feature manager', does: 'built on src/worker-kit.js: decides the next step for each feature and records it in the ledger' },
+  yield: { label: '🎯 first-pass report', does: 'reports how many builds pass on the first try, why the others fail, and which stopped records would pass now (no model call)' },
 };
-const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager'];
+const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager', 'yield'];
 
 function poWorkerLabel(name) {
   return poWorkerInfo[name] ? poWorkerInfo[name].label : name;
@@ -132,6 +133,23 @@ function poWorkerRecentHtml(name, recent) {
   return '<div style="margin-top:8px"><strong>' + poWorkerEsc(poWorkerLabel(name)) + ' history</strong>' + rows + '</div>';
 }
 
+// The first-pass card's figures (payload.report, routes/yield_report_card.py). Stacked lines that wrap, so it stays one column on a phone.
+function poWorkerReportHtml(r) {
+  if (!r) return '';
+  const line = (html) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere">' + html + '</div>';
+  const block = (html) => '<div class="po-worker-report" style="margin-top:6px">' + html + '</div>';
+  if (r.state === 'missing') return block(line('<span class="badge warn">no report</span> No report has been written yet.'));
+  if (r.state !== 'ok' && r.state !== 'stale') return block(line('<span class="badge warn">report unreadable</span> The report file cannot be read.'));
+  const stale = r.state === 'stale' ? '<span class="badge warn" title="The report is older than a day">stale</span> report written ' + poWorkerEsc(poWorkerAge(r.ageS)) + ' ago · ' : '';
+  const rate = r.decided > 0 ? Math.round(100 * r.pass / r.decided) + '% (' + poWorkerInt(r.pass) + ' of ' + poWorkerInt(r.decided) + ' code builds' : 'no result yet (0 code builds decided';
+  const causes = Array.isArray(r.topCauses) ? r.topCauses : [];
+  const more = r.causeCount > causes.length ? line('+' + poWorkerInt(r.causeCount - causes.length) + ' more causes') : '';
+  return block(line(stale + '<strong>First pass ' + rate + ', ' + poWorkerInt(r.pending) + ' pending)</strong>')
+    + line(causes.length ? 'Top causes of first-try failure:' : 'No first-try failures.')
+    + causes.map((c) => line(poWorkerInt(c.count) + ' × ' + poWorkerEsc(c.cause))).join('') + more
+    + line(poWorkerInt(r.wouldPass) + ' stopped records would pass now · ' + poWorkerInt(r.unreadable) + ' unreadable records'));
+}
+
 function buildPipelineOpsWorkerHtml(name, p) {
   if (!p || !p.configured) return '';
   const off = !!(p.switch && p.switch.disabled === true);
@@ -147,8 +165,9 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const toggle = '<div class="meta" style="margin-top:4px">' + (open ? '▾ Hide history' : '▸ Show history') + (p.decisions !== undefined ? ' (' + poWorkerInt(p.decisions) + ' decisions)' : '') + '</div>';
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
+  const report = poWorkerReportHtml(p.report);
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
-    + head + meta + holds + toggle + detail
+    + head + report + meta + holds + toggle + detail
     // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
     + (name === 'atomizer' ? '<div class="meta"><a href="/atomizer" onclick="event.stopPropagation()">All attempts per stage →</a></div>' : '') + '</div>';
 }
