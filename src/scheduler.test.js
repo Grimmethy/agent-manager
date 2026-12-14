@@ -271,7 +271,7 @@ test('src/scheduler.js runs the registry sweeper entry, wakes on a registry chan
   const schedulePath = path.join(dir, 'schedule.json');
   fs.writeFileSync(schedulePath, JSON.stringify({ entries: [sweeper] }));
   const shmLedger = path.join(dir, 'shm-ledger.jsonl');
-  const env = { PATH: process.env.PATH, HOME: home, SCHEDULE_PATH: schedulePath, AGENT_MANAGER_SHM_ROOT: shm, AGENT_MANAGER_SHM_LEDGER: shmLedger, AGENT_MANAGER_NOTIFY: 'false' };
+  const env = { PATH: process.env.PATH, HOME: home, SCHEDULE_PATH: schedulePath, AGENT_MANAGER_SHM_ROOT: shm, AGENT_MANAGER_SHM_LEDGER: shmLedger, AGENT_MANAGER_SCRATCH_ROOTS: '', AGENT_MANAGER_PROJECTS_PATH: path.join(home, 'projects.json'), AGENT_MANAGER_NOTIFY: 'false' };
   const child = spawn(process.execPath, [path.join(__dirname, 'scheduler.js')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d; });
