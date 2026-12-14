@@ -132,3 +132,33 @@ test("CLI: the no-context block prints 'block' (review-runner.ps1 only knows app
   const cli = path.join(__dirname, 'empty-approval-decision.js');
   assert.equal(execFileSync('node', [cli, p], { encoding: 'utf8', env: { ...process.env, AGENT_MANAGER_REPO_ROOT: process.env.AGENT_MANAGER_REPO_ROOT || dir } }).trim(), 'block');
 });
+
+// --- unfound citations: a draft that cites a path the harness never searched/read is partial grounding ---
+
+test("unfound citation: a no-candidate draft citing a path that was never searched is NOT auto-approved (null -> review)", () => {
+  const task = { source: 'fixture_candidate_doc_source', implementResponse: 'No friction: `src/missing.js` is clean.', promptContext: { files: [{ path: 'src/other.js' }] } };
+  assert.equal(decideEmptyApprovalOutcome(task), null);
+});
+
+test("unfound citation: the same draft with the cited path actually searched stays 'approve'", () => {
+  const task = { source: 'fixture_candidate_doc_source', implementResponse: 'No friction: `src/missing.js` is clean.', promptContext: { files: [{ path: 'src/missing.js' }] } };
+  assert.equal(decideEmptyApprovalOutcome(task), 'approve');
+});
+
+test('unfound citation: a draft with no cited paths is unchanged by the citation check', () => {
+  const task = { source: 'fixture_candidate_doc_source', implementResponse: 'No friction found -- the seam is clean.', promptContext: { files: [{ path: 'src/other.js' }] } };
+  assert.equal(decideEmptyApprovalOutcome(task), 'approve');
+});
+
+test("unfound citation: with zero material a citing no-candidate draft is still 'block', not 'approve'", () => {
+  const task = { source: 'fixture_candidate_doc_source', implementResponse: 'Nothing here, see `src/missing.js`.', promptContext: {} };
+  assert.equal(decideEmptyApprovalOutcome(task), 'block');
+});
+
+test('unfoundCitedPaths: tail match against searched paths, string and object items, unfound paths listed in order', () => {
+  const { unfoundCitedPaths } = require('./empty-approval-decision.js');
+  const found = { implementResponse: 'see `src/a.js` and `lib/b.py`', promptContext: { searchResults: ['repo/src/a.js', { path: 'lib/b.py' }] } };
+  assert.deepEqual(unfoundCitedPaths(found), []);
+  const missing = { implementResponse: 'see `src/a.js` and `lib/b.py`', promptContext: { searchResults: [] } };
+  assert.deepEqual(unfoundCitedPaths(missing), ['src/a.js', 'lib/b.py']);
+});
