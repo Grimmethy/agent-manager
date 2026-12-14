@@ -30,6 +30,7 @@
 //   { succeeded: true, verdict: 'approved' }
 //   { succeeded: true, verdict: 'blocked', blockedReason: '...', blockedStage?: 'review' }
 //   { succeeded: false, reason: '...' }
+//   { succeeded: false, reason: 'plan-limit', resetsAt: '<ISO timestamp>' | null }  (HTTP 429 plan-limit from the local model)
 // Same division of labor as local-draft.js/apply-task.js: this script mutates and
 // rewrites the task JSON IN PLACE at the given path; the caller (review-runner.sh) owns
 // moving the file to queue/approved/ or queue/blocked/.
@@ -640,6 +641,20 @@ async function reviewTask(task, opts = {}) {
   return result;
 }
 
+// Plan-limit detection (HUB1326 1/3). The local client reports an HTTP 429 as an error whose
+// message is `... HTTP 429: <json body>`. A body with error === 'plan-limit' is the provider's plan
+// limit; resetsAt is returned as an ISO time when parseable, else null. Never invents a fallback time.
+function detectPlanLimit(err) {
+  const msg = err && typeof err.message === 'string' ? err.message : '';
+  const m = msg.match(/HTTP 429:\s*(\{[\s\S]*\})/);
+  if (!m) return { limited: false };
+  let body;
+  try { body = JSON.parse(m[1]); } catch (e) { return { limited: false }; }
+  if (!body || typeof body !== 'object' || body.error !== 'plan-limit') return { limited: false };
+  const at = body.resetsAt === undefined || body.resetsAt === null ? NaN : Date.parse(body.resetsAt);
+  return { limited: true, resetsAt: Number.isFinite(at) ? new Date(at).toISOString() : null };
+}
+
 async function main() {
   const taskPath = process.argv[2];
   if (!taskPath) {
@@ -670,6 +685,11 @@ async function main() {
   try {
     result = await reviewTask(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath });
   } catch (e) {
+    const planLimit = detectPlanLimit(e);
+    if (planLimit.limited) {
+      process.stdout.write(JSON.stringify({ succeeded: false, reason: 'plan-limit', resetsAt: planLimit.resetsAt }));
+      return;
+    }
     process.stdout.write(JSON.stringify({ succeeded: false, reason: e.message }));
     return;
   }
@@ -742,7 +762,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { detectPlanLimit, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();
