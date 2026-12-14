@@ -36,10 +36,11 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+const { EventEmitter } = require('events');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { notify } = require('./notify.js');
 
-const SITE_PORTS = [8080, 3002, 3010];
+const SITE_PORTS = [8080, 3002, 3010, 3001];
 const COUNTED_STATES = ['ESTAB', 'TIME-WAIT'];
 const PAUSE_TTL_MIN = 10;
 const OWN_SOURCES = ['site-traffic', 'site-backstop'];
@@ -49,9 +50,21 @@ function numberFrom(raw, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function config(env = process.env) {
+// Grimm (the host that serves the Property Forager site) defaults to a 10 minute idle window; every other machine keeps the global 5.
+function isGrimm(hostname) {
+  return String(hostname || '').split('.')[0] === 'grimm';
+}
+
+// AGENT_MANAGER_SITE_PORTS is a comma-separated list of local ports; unset, empty or with no valid port it falls back to SITE_PORTS.
+function sitePortsFrom(raw) {
+  const ports = String(raw || '').split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
+  return ports.length ? ports : SITE_PORTS;
+}
+
+function config(env = process.env, hostname = os.hostname()) {
   return {
-    idleMin: numberFrom(env.AGENT_MANAGER_SITE_IDLE_MIN, 5),
+    sitePorts: sitePortsFrom(env.AGENT_MANAGER_SITE_PORTS),
+    idleMin: numberFrom(env.AGENT_MANAGER_SITE_IDLE_MIN, isGrimm(hostname) ? 10 : 5),
     maxLoad: numberFrom(env.AGENT_MANAGER_SITE_MAX_LOAD, 3.0),
     minFreeGb: numberFrom(env.AGENT_MANAGER_SITE_MIN_FREE_GB, 3),
     pollS: numberFrom(env.AGENT_MANAGER_SITE_POLL_S, 10),
@@ -71,13 +84,13 @@ function isLoopbackAddress(addr) {
 
 // Counts the ESTABLISHED sockets, and the TIME-WAIT sockets whose peer is not this machine, whose local port is a site port in the output of `ss -tanH`
 // (columns: state, recv-q, send-q, local, peer).
-function countSiteSockets(ssOutput, { ignoreLoopbackEstab = false } = {}) {
+function countSiteSockets(ssOutput, { ignoreLoopbackEstab = false, ports = SITE_PORTS } = {}) {
   let count = 0;
   for (const line of String(ssOutput || '').split('\n')) {
     const cols = line.trim().split(/\s+/);
     if (cols.length < 5 || !COUNTED_STATES.includes(cols[0])) continue;
     const port = Number(cols[3].slice(cols[3].lastIndexOf(':') + 1));
-    if (!SITE_PORTS.includes(port)) continue;
+    if (!ports.includes(port)) continue;
     if (cols[0] === 'TIME-WAIT' && isLoopbackAddress(cols[4])) continue;
     if (ignoreLoopbackEstab && isLoopbackAddress(cols[4])) continue; // only ESTAB is left here: loopback TIME-WAIT was skipped above
     count += 1;
@@ -106,7 +119,8 @@ function markerMtimeDefault(file) {
 }
 
 function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, now = () => Date.now(), runSs = runSsDefault, loadavg = os.loadavg, readMeminfo, freemem, send = notify, log = () => {}, hostname = os.hostname() } = {}) {
-  const cfg = config(env);
+  const cfg = config(env, hostname);
+  const events = new EventEmitter();
   const state = { lastTrafficAt: null, pausedSince: null, stuckAlerted: false, ssFailing: false, backstopOn: false, paused: false };
   const pauseOpts = (source, reason) => ({ reason, source, ttlMin: PAUSE_TTL_MIN });
 
@@ -126,7 +140,7 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
     const mtime = markerMtime(cfg.probeMarker);
     const markerAge = typeof mtime === 'number' ? at - mtime : Infinity;
     const probeWindow = markerAge <= cfg.probeTtlS * 1000 && markerAge >= -2000;
-    const sockets = countSiteSockets(out, { ignoreLoopbackEstab: probeWindow });
+    const sockets = countSiteSockets(out, { ignoreLoopbackEstab: probeWindow, ports: cfg.sitePorts });
     const load = Math.round(loadavg()[0] * 100) / 100;
     const freeGb = freeRamGb(readMeminfo, freemem);
     const overLimits = load > cfg.maxLoad || freeGb < cfg.minFreeGb;
@@ -137,8 +151,12 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
     if (sockets >= cfg.minSockets) {
       state.lastTrafficAt = at;
       if (!foreign()) {
+        const newlyPaused = !current || current.source !== 'site-traffic';
         setPause('node', pauseOpts('site-traffic', 'site in use'), env, at);
-        if (!current || current.source !== 'site-traffic') log(`paused: site in use (${sockets} sockets)`);
+        if (newlyPaused) {
+          log(`paused: site in use (${sockets} sockets)`);
+          events.emit('node-pause', { source: 'site-traffic', paused: true });
+        }
         action = 'paused';
       }
     } else if (current && current.source === 'site-traffic') {
@@ -192,7 +210,7 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
     }
   }
 
-  return { pass, shutdown, state, cfg };
+  return { pass, shutdown, state, cfg, events };
 }
 
 // Logs go to stderr (the journal captures both streams), so `--once` leaves stdout as exactly one JSON line even when the pass logs a state change.

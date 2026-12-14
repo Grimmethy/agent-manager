@@ -474,3 +474,23 @@ test('cannotWorkDispatch is pure on its inputs', () => {
   assert.strictEqual(cannotWorkDispatch({ taskClasses: ['ui_conformance'] }), true);
   assert.strictEqual(cannotWorkDispatch({ taskClasses: null }), false);
 });
+
+// FF-12 acceptance: a lane scoped away from a project never takes that project's entries (lane scope, FF-1/1c); the next eligible entry is taken.
+test('a lane scoped to one project passes over another project\'s entry and the entry stays unclaimed', () => {
+  const other = entry(['ornith'], { project: '/r/other' });
+  writeQueue([other]);
+  const scoped = (id) => ({ id, taskClasses: null, projects: ['/r/mine'] });
+  assert.strictEqual(dispatchClaimNext('worker-x', 'ornith', Object.assign(opts(), { laneLookup: scoped })), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
+// FF-12: dispatch_claim_tick passes the entries it found not claimable a moment ago as skipTaskIds; they stay for other lanes.
+test('skipTaskIds: a skipped entry is passed over unclaimed and the next one is claimed', () => {
+  const stuck = entry(['ornith'], { taskId: 't-stuck' });
+  const next = entry(['ornith'], { taskId: 't-next' });
+  writeQueue([stuck, next]);
+  const lookup = (id) => ({ id, taskClasses: null });
+  const got = dispatchClaimNext('worker-3090', 'ornith', Object.assign(opts(), { laneLookup: lookup, skipTaskIds: ['t-stuck'] }));
+  assert.strictEqual(got.taskId, 't-next');
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});

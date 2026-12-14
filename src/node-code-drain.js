@@ -162,6 +162,13 @@ function restartUnits(env) {
   return String(env.AGENT_MANAGER_CODE_RESTART_UNITS).split(',').map((u) => u.trim()).filter(Boolean);
 }
 
+// Worker units from AGENT_MANAGER_CODE_RESTART_WORKER_UNITS (comma separated): the node's lane workers (am-node-worker-<lane>). Unset or empty means none.
+function workerUnits(env) {
+  const raw = env.AGENT_MANAGER_CODE_RESTART_WORKER_UNITS;
+  if (raw == null) return [];
+  return String(raw).split(',').map((u) => u.trim()).filter(Boolean);
+}
+
 // Appends one JSON line to instances/code-restart.log. Best effort: an audit failure never changes the outcome.
 function auditLine(pipelineDir, line) {
   try {
@@ -189,6 +196,14 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   if (record.units === true) {
     for (const unit of restartUnits(env)) {
       steps.push({ name: `restart ${unit}`, cmd: 'systemctl', args: ['--user', 'restart', unit] });
+    }
+  }
+  // A pipeline-rule match on a node with no pipeline: launch.sh is skipped below, so the lane workers would keep the code they read at start. Restart them here, after the same drain,
+  // deduplicated against the units above.
+  if (record.pipeline === true && checkNoPipeline({ env })) {
+    const unitsDone = restartUnits(env);
+    for (const unit of workerUnits(env)) {
+      if (!unitsDone.includes(unit)) steps.push({ name: `restart ${unit}`, cmd: 'systemctl', args: ['--user', 'restart', unit] });
     }
   }
   if (record.pipeline === true) {
@@ -258,4 +273,4 @@ function finishDrain({ pipelineDir, env = process.env, run = defaultRun, notify 
   return 'restarted';
 }
 
-module.exports = { drainStep, finishDrain, readLaneStatuses, draftingHasTask, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };
+module.exports = { drainStep, finishDrain, readLaneStatuses, draftingHasTask, workerUnits, DRAIN_PAUSE_TTL_MIN, DEFAULT_MAX_MIN };

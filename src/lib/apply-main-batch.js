@@ -148,6 +148,8 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
     } catch (fetchErr) {
       const { TransientRemoteError, isNetworkSignature, hostFromGitError } = require('./transient-remote-error');
       const gitError = String(fetchErr && fetchErr.message);
+      // Network signatures include "Could not resolve host", ETIMEDOUT, and connection failures.
+      // These are classified as TransientRemoteError so the task can be retried.
       if (!isNetworkSignature(gitError)) throw fetchErr;
       const host = hostFromGitError(gitError);
       throw new TransientRemoteError('remote unreachable during batch apply' + (host ? ': ' + host : '') + ': ' + gitError, { host, gitError, taskIds: tasks.map((t) => t.id) });

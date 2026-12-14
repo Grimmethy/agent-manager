@@ -17,6 +17,7 @@ const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds');
 const { sharedInstancesDir } = require('./instances-dir');
 const { loadNodes } = require('./node-registry');
 const { laneById } = require('./lanes');
+const { taskMatchesScope } = require('./lane-scope-filter');
 
 const LOCK_STALE_MS = 60 * 1000;
 const LOCK_FILE = 'dispatch-queue.lock';
@@ -155,10 +156,15 @@ function lookupLane(instanceId, opts) {
 // Returns the claimed entry, or null when no entry is eligible. Throws if the lock is busy.
 // A claimant lane that cannot work dispatch entries (cannotWorkDispatch) gets null at once: no lock taken, the queue untouched.
 // opts.laneLookup(id) replaces the lanes-registry lookup in tests.
+// A lane whose model host is paused (src/host-pause.js) gets null at once as well.
 function dispatchClaimNext(instanceId, laneType, opts = {}) {
   if (!instanceId || typeof instanceId !== 'string') throw new TypeError('dispatchClaimNext: instanceId required');
   if (!laneType || typeof laneType !== 'string') throw new TypeError('dispatchClaimNext: laneType required');
-  if (cannotWorkDispatch(lookupLane(instanceId, opts))) return null;
+  const lane = lookupLane(instanceId, opts);
+  if (cannotWorkDispatch(lane)) return null;
+  // rx580 FF-3: a lane whose model host (lanes.json "node") reports its site in use claims nothing: no lock taken, the queue untouched.
+  // opts.hostPause(nodeId) replaces the registry read in tests.
+  if (lane && lane.node && (typeof opts.hostPause === 'function' ? opts.hostPause(lane.node) : require('./host-pause').hostPause(lane.node, opts.env || process.env))) return null;
 
   const stateDir = stateDirFor(opts);
   const lockPath = opts.lockPath || path.join(stateDir, LOCK_FILE);
@@ -183,6 +189,8 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
       if (skip.has(entry.taskId)) return false;
       if (!Array.isArray(entry.laneTypes)) return false;
       if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
+      // Lane scope (FF-1/1c): a scoped lane takes only entries its projects / raisedFromPrefix allow.
+      if (!taskMatchesScope({ scopeLane: lane, task: entry, instanceId, raisedFromPrefix: opts.raisedFromPrefix, project: entry.project })) return false;
       if (entry.claimedBy === undefined) return true;
       if (heartbeatIsStale(instancesDir, entry.claimedBy, nowMs, opts)) {
         return true;
@@ -289,4 +297,5 @@ function releaseUnheldNodeClaims(claimant, inFlight, opts = {}) {
 }
 
 // heartbeatIsStale and resolveInstancesDir are exported so src/dispatch-hold.js judges a claim by the same rule (no second copy of the arithmetic).
-module.exports = { dispatchClaimNext, cannotWorkDispatch, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir };
+// acquireLock, releaseLock, appendHistory, LOCK_FILE and HISTORY_FILE are shared with src/dispatch-enqueue.js (FF-11), so an enqueue and a claim use one lock and one log.
+module.exports = { dispatchClaimNext, cannotWorkDispatch, dispatchRelease, releaseOrphanedClaims, releaseUnheldNodeClaims, ORPHAN_CLAIM_GRACE_SECONDS, heartbeatIsStale, resolveInstancesDir, acquireLock, releaseLock, appendHistory, LOCK_FILE, HISTORY_FILE };

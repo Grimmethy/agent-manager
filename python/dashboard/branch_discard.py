@@ -8,6 +8,7 @@ the owning task, refresh the cached list. The caller holds the apply lock. `api_
 sha the page listed), agent/triage-queue is left out unless asked for, and the apply lock is taken once for the whole batch (busy -> nothing is touched).
 """
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,6 +51,38 @@ def discard_branch(branch, match, repo_root, scope, reason=None):
                           reason=reason or None, snapshot=snapshot or None)
     # Also drop the LOCAL copy (only reached when the remote delete succeeded or the ref was already gone) -- see _delete_local_branch for why.
     local_branch = _delete_local_branch(repo_root, branch)
+
+    # Gap 2 (2026-11-30): if there is a SEPARATE apply clone (the apply repo is NOT the main checkout),
+    # also clean its local branch and tracking ref. The main checkout cleanup above only touches repo_root;
+    # a separate apply clone would still hold refs/remotes/origin/<branch> and possibly refs/heads/<branch>,
+    # which prepareStackedBranch would trust as "origin has it" and rebuild the discarded branch on top of.
+    apply_root = os.environ.get("AGENT_MANAGER_APPLY_REPO_ROOT")
+    if apply_root and Path(apply_root).resolve() != repo_root.resolve():
+        apply_root = Path(apply_root)
+        if apply_root.is_dir():
+            try:
+                _run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], str(apply_root))
+                # Local branch exists in the apply clone -- check if it is checked out
+                try:
+                    current = _run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], str(apply_root)).strip()
+                except RuntimeError:
+                    current = ""  # detached HEAD
+                if current != branch:
+                    try:
+                        _run_git(["branch", "-D", branch], str(apply_root))
+                        logger.info("Discard: deleted local branch %r in apply clone at %s", branch, apply_root)
+                    except RuntimeError as exc:
+                        logger.warning("Discard: could not delete local branch %r in apply clone: %s", branch, exc)
+                else:
+                    logger.warning("Discard: skipping local branch %r in apply clone -- it is checked out there", branch)
+            except RuntimeError:
+                pass  # no local branch in apply clone -- nothing to do
+            # Delete the tracking ref (refs/remotes/origin/<branch>)
+            try:
+                _run_git(["update-ref", "-d", f"refs/remotes/origin/{branch}"], str(apply_root))
+                logger.info("Discard: deleted tracking ref refs/remotes/origin/%r in apply clone", branch)
+            except RuntimeError as exc:
+                logger.warning("Discard: could not delete tracking ref refs/remotes/origin/%r in apply clone: %s", branch, exc)
 
     # Archive the matching task record. Best-effort: no task record found is not an error; already-archived is a silent no-op.
     task_archived = False

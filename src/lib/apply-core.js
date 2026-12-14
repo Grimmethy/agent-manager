@@ -2,7 +2,8 @@
 
 // apply-core.js -- extracted from src/apply-task.js ([[hub-task-integration]] node-module decompose).
 
-const { getRegisteredSource, resolveSourceName } = require('../task-source-registry.js');
+const { getRegisteredSource, resolveSourceName, registerTaskSource } = require('../task-source-registry.js');
+const { getCandidateSplitHubFiler } = require('../candidate-split-hub-route.js');
 const { applySecondBrainNote, applyProjectSearchFindings, applyDeepDiveFindings, applyBrainDumpSort, applyPathPrefetchResolve, closeBrainDumpEntryResolved, applyResearchTask, isEffectivelyEmptyResponse, applyArchDiscoveryCandidates } = require('../apply-group-a.js');
 const { applyGroupB, batchContainsDeleteMode } = require('../apply-group-b.js');
 // Loads the task sources module for its load-time registerTaskSource() calls (the package's built-in sources); usesGroupB reads that registry, so removing this require changes which apply path a task takes.
@@ -79,56 +80,80 @@ function applyCandidateSplit(task, source) {
   return result;
 }
 
-function writeArtifact(task, repoRoot, pipelineDir, opts = {}) {
-  if (Array.isArray(task.candidateSplitProposals) && task.candidateSplitProposals.length > 0) {
-    // A split the draft routed to the hub system becomes real, ordered sub-tasks under a
-    // coordinator instead of more candidate-doc entries. applyCandidateSplitAsHub itself
-    // lives in the agent-manager-hub-tasks plugin (S4b of the hub-tasks extraction,
-    // 2026-09-25) -- the filer is injected by the caller via opts.hubFiler.
-    if (task.candidateSplitRoute === 'hub') {
-      const filer = opts.hubFiler;
-      if (!filer) {
-        throw new Error('hub filer not provided: candidate split routed to hub but no hubFiler was injected');
-      }
-      return filer.applyCandidateSplitAsHub(task, pipelineDir);
-    }
-    return applyCandidateSplit(task, getRegisteredSource(resolveSourceName(task)));
+// Apply-only registry entries (AC-212, rebased 2026-12-10): writeArtifact is ONE getRegisteredSource -> source.apply dispatch.
+// The three paths that are not a task source's own apply (a split routed to a coordinator hub, a plain candidate split, and the
+// Group B JSON patch) are registry entries with applyOnly:true, so getRegisteredSources() (task generation, priority maps, domains,
+// topology) never enumerates them. applyEntryName() is the only place that reads candidateSplitProposals / candidateSplitRoute / the task group.
+
+// A split the draft routed to the hub system becomes real, ordered sub-tasks under a coordinator; applyCandidateSplitAsHub lives in
+// the agent-manager-hub-tasks plugin. HUB0741 1/5 (2026-11-18) made the filer injectable (opts.hubFiler) but its callers never passed
+// one, so a hub-routed split failed with 'hub filer not provided'; an injected filer wins, else the registered one
+// (candidate-split-hub-route.js). Never falls back to the plain split path.
+function applyHubCandidateSplit({ task, pipelineDir, hubFiler }) {
+  const filer = hubFiler || getCandidateSplitHubFiler();
+  if (!filer) {
+    throw new Error(`task ${task.id}: candidate split routed to a coordinator hub, but no hub-task filer was injected or registered -- load/register the agent-manager-hub-tasks plugin (AGENT_MANAGER_REGISTER_PATH)`);
   }
-  if (!usesGroupB(task)) {
-    const source = getRegisteredSource(resolveSourceName(task));
-    return source.apply({ implementResponse: task.implementResponse, repoRoot, pipelineDir, task });
-  }
-  // Confirmed live 2026-08-22: several Group B sources (arch_review, observability_fix,
-  // performance_fix, pipeline_self_audit, ...) are explicitly told to output the empty
-  // string when there's genuinely nothing to change (see prompts.js's own instructions,
-  // and review-task.js's EMPTY_APPROVAL_SOURCES, which already treats this exact case as
-  // a legitimate approved outcome at REVIEW time) -- but this apply stage had no matching
-  // check of its own, so an approved-empty task reached applyGroupB's JSON.parse
-  // unconditionally and threw "Invalid JSON in Group B implementResponse: Unexpected end
-  // of JSON input", landing the task in blocked/ instead of a clean, correct skip. Found
-  // as a real 6-task cluster in queue/blocked/ this same session -- invisible to
-  // pipeline_self_audit's own detector besides, since that error text matches none of its
-  // REASON_CATEGORIES keywords. Same {skipped, reason} shape apply-group-a.js's own
-  // applyVerdictOnly already uses for "nothing to write, that's a legitimate outcome."
-  if (isEffectivelyEmptyResponse(task.implementResponse)) {
+  return filer.applyCandidateSplitAsHub(task, pipelineDir);
+}
+
+function applyPlainCandidateSplit({ task }) {
+  return applyCandidateSplit(task, getRegisteredSource(resolveSourceName(task)));
+}
+
+function applyGroupBEntry({ implementResponse, repoRoot, pipelineDir }) {
+  // Confirmed live 2026-08-22: several Group B sources (arch_review, observability_fix, performance_fix, pipeline_self_audit, ...) are
+  // told to output the empty string when there is genuinely nothing to change, and review already approves that
+  // (review-task.js EMPTY_APPROVAL_SOURCES); apply must skip cleanly instead of failing in applyGroupB's JSON.parse (a real 6-task
+  // cluster in queue/blocked/). Same {skipped, reason} shape as apply-group-a.js applyVerdictOnly.
+  if (isEffectivelyEmptyResponse(implementResponse)) {
     return { skipped: true, reason: 'no code change needed (empty implement response, already approved at review)' };
   }
-  // Same failure shape as the empty-response gap above, one layer further out: a Group B
-  // source can legitimately answer with a plain-text refusal ("FALSE POSITIVE -- the real
-  // file already contains the fix the candidate described") instead of a change. Review
-  // can and does approve this prose as a genuinely correct answer -- unlike the
-  // empty-string case, nothing marks it specially at review time, so it reaches here as
-  // ordinary approved implementResponse text. Found live as a real 2-task cluster
-  // (observability-fix-ac-45/ac-59) in queue/blocked/: both correctly explained the flagged
-  // issue no longer exists, and both got "Invalid JSON in Group B implementResponse:
-  // Unexpected token 'F', \"FALSE POSI\"..." instead of the clean skip they deserved.
-  // Anchored to the START of the (trimmed) response -- real Group B JSON always begins
-  // with `[` or `{`, so this can never misfire on a legitimate change whose diff content
-  // happens to mention "false positive" somewhere inside a string value.
-  if (/^false[\s-]?positive\b/i.test(String(task.implementResponse || '').trim())) {
-    return { skipped: true, reason: `false positive (already fixed / no code change needed): ${String(task.implementResponse).trim().slice(0, 300)}` };
+  // A plain-text refusal ("FALSE POSITIVE -- the real file already contains the fix") is a legitimate approved answer too
+  // (observability-fix-ac-45/ac-59 were blocked on it). Anchored to the START of the trimmed response: real Group B JSON always
+  // begins with [ or {, so a change whose content mentions "false positive" can never misfire.
+  if (/^false[\s-]?positive\b/i.test(String(implementResponse || '').trim())) {
+    return { skipped: true, reason: `false positive (already fixed / no code change needed): ${String(implementResponse).trim().slice(0, 300)}` };
   }
-  return applyGroupB({ implementResponse: task.implementResponse, repoRoot, pipelineDir });
+  return applyGroupB({ implementResponse, repoRoot, pipelineDir });
+}
+
+const APPLY_ONLY_ENTRIES = {
+  'hub-candidate-split': applyHubCandidateSplit,
+  'candidate-split': applyPlainCandidateSplit,
+  'group-b': applyGroupBEntry,
+};
+
+function ensureApplyEntries() {
+  for (const [name, apply] of Object.entries(APPLY_ONLY_ENTRIES)) {
+    if (!getRegisteredSource(name)) registerTaskSource(name, { applyOnly: true, apply });
+  }
+}
+ensureApplyEntries();
+
+// The registry entry that applies this task. Most protected case first: a split must reach its proposals writer even when the
+// origin source has its own apply.
+function applyEntryName(task) {
+  ensureApplyEntries(); // idempotent; survives clearRegistry() in tests
+  if (Array.isArray(task.candidateSplitProposals) && task.candidateSplitProposals.length > 0) {
+    return task.candidateSplitRoute === 'hub' ? 'hub-candidate-split' : 'candidate-split';
+  }
+  return usesGroupB(task) ? 'group-b' : resolveSourceName(task);
+}
+
+// opts.hubFiler (optional): a hub-task filer injected by the caller (HUB0741); otherwise the registered one is used.
+function writeArtifact(task, repoRoot, pipelineDir, opts = {}) {
+  const name = applyEntryName(task);
+  const source = getRegisteredSource(name);
+  if (!source || typeof source.apply !== 'function') {
+    throw new Error(`task ${task.id}: no registered apply entry "${name}"`);
+  }
+  try {
+    return source.apply({ implementResponse: task.implementResponse, repoRoot, pipelineDir, task, hubFiler: (opts && opts.hubFiler) || null });
+  } catch (e) {
+    if (e && typeof e.message === 'string') e.message = `[apply entry "${name}", task ${task.id}] ${e.message}`;
+    throw e;
+  }
 }
 
 function closeOriginatingBrainDumpEntry(task, brainDumpPath, note) {
@@ -153,4 +178,4 @@ function assertStageableFiles(task, files) {
   }
 }
 
-module.exports = { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles };
+module.exports = { coAuthorTrailer, usesGroupB, applyCandidateSplit, applyEntryName, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles };

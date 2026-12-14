@@ -506,3 +506,50 @@ test('restartTargetFor: a review daemon on an opted-in lane restarts as review-r
     }
   }
 });
+
+// HUB1316 (2026-12-08): a planned restart (scripts/restart-lane.sh) is restarted at once, without the 300 s stale wait.
+test('planned restart: a restart marker and a gone pid yield a restart action at heartbeat age 10 s, and the marker is removed', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, daemonPid: 999999, status: 'stopped', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });
+  fs.writeFileSync(path.join(dir, 'worker-3090.restart'), 'x');
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now: Date.now() });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].instanceId, 'worker-3090');
+  assert.equal(actions[0].action, 'restart');
+  assert.match(actions[0].reason, /planned restart/);
+  assert.equal(actions[0].pidfileName, 'worker-3090.pid');
+  assert.equal(fs.existsSync(path.join(dir, 'worker-3090.restart')), false, 'marker removed when the restart is emitted');
+});
+
+test('planned restart: a restarting heartbeat with no marker and a gone pid also restarts at age 10 s', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, daemonPid: 999999, status: 'restarting', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now: Date.now() });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].action, 'restart');
+});
+
+test('planned restart: without the marker, a stopped heartbeat (stop.sh) aged 10 s with a gone pid is left alone', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, daemonPid: 999999, status: 'stopped', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now: Date.now() });
+  assert.deepEqual(actions, []);
+});
+
+test('planned restart: while the daemon is still alive (finishing its exit) nothing happens and the marker stays', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: process.pid, daemonPid: process.pid, status: 'restarting', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });
+  fs.writeFileSync(path.join(dir, 'worker-3090.restart'), 'x');
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath: path.join(dir, '.watchdog-restart-cooldown.json'), now: Date.now() });
+  assert.deepEqual(actions, []);
+  assert.ok(fs.existsSync(path.join(dir, 'worker-3090.restart')));
+});
+
+test('planned restart: the restart cooldown still applies', async () => {
+  const dir = tempInstancesDir();
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, daemonPid: 999999, status: 'restarting', lastHeartbeat: new Date(Date.now() - 10_000).toISOString() });
+  fs.writeFileSync(cooldownPath, JSON.stringify({ 'worker-3090': Date.now() - 5_000 }));
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now() });
+  assert.deepEqual(actions, []);
+});

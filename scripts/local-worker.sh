@@ -93,7 +93,18 @@ kill_draft_group() {
     DRAFT_CHILD_PID=""
   fi
 }
-trap 'kill_draft_group; [[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "stopped" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true; printf "[worker-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT HUP
+# A planned restart (scripts/restart-lane.sh wrote instances/<lane>.restart before its SIGTERM; HUB1316) writes status 'restarting' instead of
+# 'stopped', so the watchdog (src/dead-process-check.js) starts the lane again at its next tick instead of after the 300 s stale threshold.
+# The marker is left in place: the watchdog removes it when it emits the restart.
+on_stop_signal() {
+  kill_draft_group
+  local stop_status="stopped"
+  [[ -n "$INSTANCE_ID" && -f "${INSTANCES_DIR}/${INSTANCE_ID}.restart" ]] && stop_status="restarting"
+  [[ -n "$INSTANCE_ID" ]] && write_heartbeat_file "$INSTANCE_ID" "$stop_status" "$HEARTBEAT_MODEL" "" "" "$STARTED_AT" 2>/dev/null || true
+  printf "[worker-%s] SIGTERM/SIGINT received (%s) -- exiting after current tick.\n" "$INSTANCE_ID" "$stop_status" >&2
+  exit 0
+}
+trap on_stop_signal TERM INT HUP
 trap 'kill_draft_group' EXIT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files; same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern so multiple runs don't clobber each other.
@@ -113,6 +124,18 @@ process_drafting_file() {
   local name task_id draft_result draft_succeeded draft_blocked draft_display_model
   name="$(basename "$wpath")"
   task_id="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.id||"")}catch(e){}' "$wpath" 2>/dev/null)"
+
+  # On a node (src/node-pull.js), the record names the node's own checkout of the task's repo (nodeRepoPath, cloned or fetched at the claim). Draft THAT repo for this task:
+  # the lane's fixed AGENT_MANAGER_REPO_ROOT is one repo, so a task of another repo was drafted with its real repo read-only, and from a stale base (2026-12-10, grimm).
+  # local -x keeps the override to this function and the processes it starts; a missing or non-git path, or a worker that is not a node (no AGENT_MANAGER_NODE_ID: wok also
+  # holds records a node shipped back, whose nodeRepoPath is a path on that node), leaves the lane's root unchanged.
+  local node_repo_path
+  node_repo_path="$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(typeof o.nodeRepoPath==="string"?o.nodeRepoPath:"")}catch(e){}' "$wpath" 2>/dev/null)"
+  if [[ -n "${AGENT_MANAGER_NODE_ID:-}" && -n "$node_repo_path" && "$node_repo_path" != "$AGENT_MANAGER_REPO_ROOT" ]] && git -C "$node_repo_path" rev-parse --git-dir >/dev/null 2>&1; then
+    printf '%s [worker-%s] task %s: drafting in the node checkout %s (lane root %s)\n' "$(date -u +%FT%TZ)" "$INSTANCE_ID" "$task_id" "$node_repo_path" "$AGENT_MANAGER_REPO_ROOT" >> "$LOG_FILE"
+    local -x AGENT_MANAGER_REPO_ROOT="$node_repo_path"
+  fi
+  # (end of the node checkout override)
 
   # Heartbeat's OWN displayed model -- deliberately NOT the same value as draft_label
   # above. Grimmethy, 2026-08-22, after being surprised Claude was rate-limited despite
@@ -247,6 +270,10 @@ rm -f "$draft_out"
     mv -n "$wpath" "${QUEUE_DIR}/done/${name}"
     printf '[worker-%s] recorded %s -- script handler finished, no review needed: moved to done/\n' "$INSTANCE_ID" "$task_id" >&2
     node "$(dirname "${BASH_SOURCE[0]}")/dispatch-cleanup.js" "$task_id" >&2 || printf '[worker-%s] dispatch-queue cleanup failed for %s (entry may remain)\n' "$INSTANCE_ID" "$task_id" >&2
+    # CEO Concerns: a concern's new state decides where it really belongs (back in pending/, waiting in concerns/, or closed in done/).
+    if [[ "$name" == concern-* ]]; then
+      node "${PACKAGE_SRC_DIR}/concern.js" settle "${QUEUE_DIR}/done/${name}" >&2 || printf '[worker-%s] could not place concern %s; it stays in done/ and shows on the Concerns page\n' "$INSTANCE_ID" "$task_id" >&2
+    fi
   elif [[ "$draft_succeeded" == "true" ]] && node "${PACKAGE_SRC_DIR}/node-outbox.js" is-node; then
     # Multi-node (piece 7b): a worker on a NODE (AGENT_MANAGER_NODE_ID set and not wok) stops after the draft. The drafted record waits in queue/node-outbox/ for
     # src/node-package-send.js to ship it to wok, whose own queue/review/ runs the ordinary review, apply, verifier and merge. A wok worker never takes this branch.
@@ -300,6 +327,33 @@ rm -f "$draft_out"
     mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
     mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
     printf '[worker-%s] cloud lane switched off while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
+    TICK_HAD_INFRA_FAILURE=true
+  elif grep -qE "lane host [a-z0-9][a-z0-9-]* is paused \(site in use\): model call stopped" <<< "$draft_result"; then
+    # Host pause (rx580 FF-3, owner 2026-12-09: "a force quit when someone accesses any of the hosted websites"). This lane's model runs on another
+    # machine (lanes.json "node") and that machine's site came into use, so src/ollama-http.js stopped the model call (before it was written, or in flight)
+    # with this message. That is the host going away for a while, not a failure of the task: no draftFailureCount, no infra-requeue round, no block, and any
+    # draft attempt the stopped pass recorded is taken back off. The task goes straight back to pending/ for any lane, and the model is unloaded from the
+    # host at once through the GPU arbiter (src/gpu-arbiter.js unloadLane) so the site gets the memory. The pattern is pinned to the real message by
+    # scripts/local-worker-host-pause.test.js. The top-of-tick host-pause block below then keeps this lane from claiming until the host is quiet.
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      const MARK = /lane host [a-z0-9][a-z0-9-]* is paused \(site in use\): model call stopped/;
+      try {
+        const o = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (Array.isArray(o.draftAttempts)) {
+          while (o.draftAttempts.length && MARK.test(JSON.stringify(o.draftAttempts[o.draftAttempts.length - 1]))) o.draftAttempts.pop();
+          if (!o.draftAttempts.length) delete o.draftAttempts;
+        }
+        o.history = o.history || [];
+        o.history.push({ stage: "requeued", at: new Date().toISOString(), detail: "released: " + String((process.argv[2].match(MARK) || [""])[0]) + " -- no draft attempt recorded, not counted against this task" });
+        fs.writeFileSync(p, JSON.stringify(o, null, 2));
+      } catch (e) { /* the move below still releases the task */ }
+    ' "$wpath" "$draft_result"
+    mkdir -p "${QUEUE_DIR}/pending" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/pending/${name}"
+    printf '[worker-%s] model host paused (site in use) while drafting %s -- released back to pending/ (no attempt, no failure count)\n' "$INSTANCE_ID" "$task_id" >&2
+    unload_lane_model "site in use"
     TICK_HAD_INFRA_FAILURE=true
   elif quota_resume="$(printf '%s' "$draft_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$wpath" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
     # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a draft failure
@@ -599,6 +653,14 @@ CONSECUTIVE_INFRA_FAILURES=0
 # 2026-12-02 17:53Z) sat in drafting/worker-cloud2/ for 2h50m with no route to release it. Same shape as the switched-off-mid-draft release: one history
 # line, mv -n (an existing pending/ copy is never overwritten), no draft attempt, no failure count. Runs only at the top of an off tick, so nothing in this
 # process is drafting the item.
+HOST_PAUSED_TICKS=0
+# unload_lane_model <why>: unload this lane's model from its own host through the GPU arbiter (src/gpu-arbiter.js unloadLane, rx580 FF-2); it logs one line
+# and never fails the tick. Only lanes that name a model host (AGENT_MANAGER_LANE_NODE) ever call it.
+unload_lane_model() {
+  [[ -n "${AGENT_MANAGER_LANE_NODE:-}" ]] || return 0
+  node -e 'require(process.argv[1]).unloadLane(process.argv[2]).then(() => {}, () => {})' "${PACKAGE_SRC_DIR}/gpu-arbiter.js" "$INSTANCE_ID" >>"$LOG_FILE" 2>&1 || true
+  printf '[worker-%s] %s: asked the GPU arbiter to unload this lane'"'"'s model from its host\n' "$INSTANCE_ID" "$1" >&2
+}
 release_drafting_leftovers_while_off() {
   local why="$1" dir="${QUEUE_DIR}/drafting/${INSTANCE_ID}" name wpath
   # 1) Release pinned tasks that are stuck in their OWN project's drafting/<lane>/ folder
@@ -832,6 +894,123 @@ borrow_critical_from_project() {
   return 1
 }
 
+# FF-12 dispatch tick (Feature Forge dispatch-queue-one-ordered-queue-...; owner 2026-12-08: "all tasks have to go through this queue, then we
+# wouldn't have to worry about which project is 'active'"). Called by the daemon before premium reach and the home tick: take the next
+# dispatch entry this lane can work (scripts/dispatch-claim.js -> dispatchClaimNext) and run ONE --once tick in THAT ENTRY'S OWN registered
+# project (src/dispatch-tick.js --pipeline-for, then the same env as borrowing: pool-projects.js --env-args) with
+# AGENT_MANAGER_DISPATCH_TASK_ID set, so that tick claims only that task. Afterwards, a task still waiting in that project's pending/ or
+# adhoc/ was not claimed: its entry is released at once (src/dispatch-tick.js --release), so no lane holds an entry it is not working. An
+# entry whose task is not waiting there, or is not claimable by this lane there (next-claimable-task.js under that project's env), is
+# released without running a tick, and the lane goes on to the next entry in the same tick.
+# Returns 0 when the dispatched tick did work (the caller ends this tick), 1 otherwise (the tick goes on in today's order).
+# Skipped (return 1, today's behaviour): a lane with an active pin, a script lane (dispatchClaimNext refuses it too), a missing or
+# empty queue, no eligible entry, a busy lock, an entry whose project is not registered (released), AGENT_MANAGER_DISPATCH_CLAIM=off.
+# FF-13: a STALE queue (file missing or unreadable, or the overseer's last write older than DISPATCH_QUEUE_STALE_MS, default 15 min; see
+# src/dispatch-tick.js --freshness) is skipped, so the lane claims in today's order (home, borrow, premium reach). One line when a stale
+# episode starts and one when the queue is fresh again, not one per tick. Decided at the start of each tick; nothing here waits, sleeps or polls.
+# Its lines go to stdout (the lane log), like
+# the borrow lines: a tick's stderr can be lost after the task-sources seeding block's bare `exec {ts_fd}>>... 2>/dev/null` (friction filed).
+declare -A DISPATCH_SKIP_UNTIL=()                                              # task id -> epoch until which this lane passes over that dispatch entry (FF-12)
+DISPATCH_QUEUE_STALE=''                                                        # '' = not yet seen, 'yes' = in a stale episode, 'no' = fresh (FF-13)
+dispatch_claim_tick() {
+  [[ "${AGENT_MANAGER_DISPATCH_CLAIM:-on}" != "off" ]] || return 1
+  dispatch_queue_fresh || return 1
+  local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${INSTANCE_ID}.json"
+  if [[ -f "$pin_file" ]] && [[ -n "$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).taskId||"")}catch(e){}' "$pin_file" 2>/dev/null)" ]]; then return 1; fi
+  local lane_type='' entry='' task_id='' target='' env_args=() rc=0 stage='' at_home=false
+  lane_type="$(node -e 'try{const l=require(process.argv[1]).laneById(process.argv[2]);if(!l||l.script===true||l.provider==="script"){process.exit(0)}console.log(l.cloud===true?"haiku":"ornith")}catch(e){}' "${PACKAGE_SRC_DIR}/lanes.js" "$INSTANCE_ID" 2>/dev/null)"
+  [[ -n "$lane_type" ]] || return 1
+  # Entries found not claimable in their own project are passed over for AGENT_MANAGER_DISPATCH_SKIP_SECS (default 300; 0 = this tick only), so one
+  # entry this lane cannot take (a cloud pass cap, a pin to another lane, a task still in adhoc/) does not hide every entry behind it. The
+  # loop below goes on to the next entry in the same tick; it ends because every entry it passes over joins the skip list.
+  local skip_secs="${AGENT_MANAGER_DISPATCH_SKIP_SECS:-300}" now=0 id skip_csv=''
+  [[ "$skip_secs" =~ ^[0-9]+$ ]] || skip_secs=300
+  printf -v now '%(%s)T' -1
+  for id in "${!DISPATCH_SKIP_UNTIL[@]}"; do
+    if (( DISPATCH_SKIP_UNTIL[$id] > now )); then :; else unset 'DISPATCH_SKIP_UNTIL[$id]'; fi
+  done
+  while :; do
+    skip_csv=''
+    for id in "${!DISPATCH_SKIP_UNTIL[@]}"; do skip_csv+="${skip_csv:+,}${id}"; done
+    entry="$(AGENT_MANAGER_DISPATCH_SKIP="$skip_csv" node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$lane_type" 2>>"$LOG_FILE")" || entry=""
+    [[ -n "$entry" ]] || return 1
+    task_id="$(printf '%s' "$entry" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.taskId||"")}catch(e){}' 2>/dev/null)"
+    [[ -n "$task_id" ]] || return 1
+    target="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --pipeline-for "$entry" 2>>"$LOG_FILE")"
+    at_home=false; env_args=()
+    if [[ -n "$target" ]] && [[ "$(realpath -m "$target" 2>/dev/null)" == "$(realpath -m "$PIPELINE_DIR" 2>/dev/null)" ]]; then
+      at_home=true                                                             # the lane's own project: its ticks run with this daemon's own env
+    elif [[ -n "$target" ]]; then
+      mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$target" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+    fi
+    if [[ -z "$target" ]] || { ! "$at_home" && (( ${#env_args[@]} == 0 )); }; then
+      dispatch_pass_over "$task_id" "names no registered project"
+      continue
+    fi
+    if ! stage="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --waiting "$target" "$task_id" 2>>"$LOG_FILE")"; then
+      dispatch_pass_over "$task_id" "is not waiting in $target (already taken or gone)"
+      continue
+    fi
+    # A task still in adhoc/ is moved to pending/ by the offer itself, under the gates seeding uses (task-sources.js --promote-adhoc). One that
+    # is not ready stays in adhoc/, its entry is passed over below and tried again after the skip window.
+    if [[ "$stage" == adhoc ]] && env ${env_args[@]+"${env_args[@]}"} node "${PACKAGE_SRC_DIR}/task-sources.js" --promote-adhoc "$task_id" >>"$LOG_FILE" 2>&1; then
+      stage=pending
+      printf '[worker-%s] dispatch queue: %s was ready in adhoc/ of %s -- moved to pending/\n' "$INSTANCE_ID" "$task_id" "$target"
+    fi
+    # Claimable by THIS lane in that project right now? The same ranking call the claim loop uses, under that project's env.
+    if [[ "$stage" != pending ]] || ! env ${env_args[@]+"${env_args[@]}"} node "${PACKAGE_SRC_DIR}/next-claimable-task.js" "$target/queue/pending" "$INSTANCE_ID" 2>>"$LOG_FILE" | grep -qxF "${task_id}.json"; then
+      dispatch_pass_over "$task_id" "is not claimable by this lane in $target (queue/$stage)"
+      continue
+    fi
+    printf '[worker-%s] dispatch queue: working %s in its own project %s (lane type %s)\n' "$INSTANCE_ID" "$task_id" "$target" "$lane_type"
+    rc=0
+    env ${env_args[@]+"${env_args[@]}"} AGENT_MANAGER_DISPATCH_TASK_ID="$task_id" bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
+    stage="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --waiting "$target" "$task_id" 2>>"$LOG_FILE")" || stage=""
+    if [[ -n "$stage" ]]; then dispatch_pass_over "$task_id" "still waits in $target/queue/$stage -- not claimed this tick"; fi
+    if (( rc == 10 || rc == 11 )); then
+      did_work=true
+      if (( rc == 11 )); then TICK_HAD_INFRA_FAILURE=true; fi
+      return 0
+    fi
+    if (( rc != 0 )); then printf '[worker-%s] dispatch tick in %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc"; fi
+    return 1
+  done
+}
+
+# FF-13: 0 when the dispatch queue is fresh, 1 when stale. Logs once when a stale episode starts and once when it ends.
+dispatch_queue_fresh() {
+  local f='' state='' reason='' age_ms='' age=''
+  f="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --freshness 2>>"$LOG_FILE")" || f=''
+  read -r state reason age_ms <<<"$f"
+  if [[ "$state" == fresh ]]; then
+    if [[ "$DISPATCH_QUEUE_STALE" == yes ]]; then
+      printf '[worker-%s] dispatch queue fresh again (%sm old), using the queue\n' "$INSTANCE_ID" "$(( ${reason:-0} / 60000 ))"
+    fi
+    DISPATCH_QUEUE_STALE=no
+    return 0
+  fi
+  if [[ "$DISPATCH_QUEUE_STALE" != yes ]]; then
+    case "$reason" in
+      old) age="$(( ${age_ms:-0} / 60000 ))m old" ;;
+      '') age='unknown (freshness check failed)' ;;
+      *) age="$reason" ;;
+    esac
+    printf '[worker-%s] dispatch queue stale: %s, using home order\n' "$INSTANCE_ID" "$age"
+  fi
+  DISPATCH_QUEUE_STALE=yes
+  return 1
+}
+
+# Release this lane's claim on a dispatch entry it is not working, say why in the lane log, and pass the entry over for the skip window.
+dispatch_pass_over() {
+  local task_id="$1" why="$2" until_s=0
+  printf '[worker-%s] dispatch queue: %s %s -- released\n' "$INSTANCE_ID" "$task_id" "$why"
+  node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --release "$task_id" "$INSTANCE_ID" >>"$LOG_FILE" 2>&1 || true
+  printf -v until_s '%(%s)T' -1
+  # A skip window of 0 still passes the entry over for the rest of THIS tick (one second), so the loop above always ends.
+  DISPATCH_SKIP_UNTIL[$task_id]=$(( until_s + ${skip_secs:-300} + 1 ))
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home tick: when the home project has no premium work for this lane
 # and another registered project (pooled or not) does, run ONE premium-only --once tick there (least-recently-premium-borrowed first) and
@@ -909,6 +1088,26 @@ while :; do                                                                     
   if (( DIAL_OFF_TICKS > 0 )); then
     printf '[worker-%s] the cloud-agent dial now includes this lane after %s tick(s) off; resuming.\n' "$INSTANCE_ID" "$DIAL_OFF_TICKS" >&2
     DIAL_OFF_TICKS=0
+  fi
+  # Host pause (rx580 FF-3): this lane's model runs on another machine (lanes.json "node") whose site is in use right now (src/host-pause.js reads that
+  # node's heartbeat in wok's node registry). Claim, resume and borrow NOTHING; a task left in this lane's drafting/ goes back to pending/ uncounted, and on
+  # the first such tick the model is unloaded from the host (src/gpu-arbiter.js unloadLane). Heartbeat status disabled with pass "site-in-use" so the
+  # Workers tab can say why. When the host has been quiet for its idle window (10 minutes on grimm, FF-1) the pause clears there and this lane resumes.
+  if host_pause_info="$(node "${PACKAGE_SRC_DIR}/host-pause.js" lane "$INSTANCE_ID" 2>/dev/null)"; then
+    if (( HOST_PAUSED_TICKS == 0 )); then
+      printf '[worker-%s] paused: model host site in use %s -- claiming nothing until it is quiet\n' "$INSTANCE_ID" "$host_pause_info" >&2
+      unload_lane_model "site in use"
+    fi
+    HOST_PAUSED_TICKS=$((HOST_PAUSED_TICKS + 1))
+    release_drafting_leftovers_while_off "model host paused (site in use)"
+    write_heartbeat_file "$INSTANCE_ID" "disabled" "$HEARTBEAT_MODEL" "" "site-in-use" "$STARTED_AT"
+    if "$ONCE"; then exit 0; fi
+    sleep "${AGENT_MANAGER_SWITCHED_OFF_PAUSE_S:-${ORC_TICK_SECS:-30}}"
+    continue
+  fi
+  if (( HOST_PAUSED_TICKS > 0 )); then
+    printf '[worker-%s] model host quiet again after %s tick(s) paused; resuming.\n' "$INSTANCE_ID" "$HOST_PAUSED_TICKS" >&2
+    HOST_PAUSED_TICKS=0
   fi
   # Plan-limit hold (src/cloud-plan-limit.js): a cloud lane whose cloud-providers gateway is at its plan limit claims nothing this tick -- no claim, no resume, no review (cloud_take_review below
   # runs after this) -- instead of claiming a task, getting HTTP 429 and parking it as deferred until the window resets. Heartbeat status disabled with pass "planlimit" (the Workers tab can
@@ -1006,6 +1205,7 @@ while :; do                                                                     
   node "${PACKAGE_SRC_DIR}/gpu-guard.js" >>"$LOG_FILE" 2>&1 || true
 
   # Premium reach: another project's premium task goes before this lane's home REGULAR work (home premium still wins -- see the function).
+  if ! "$ONCE" && dispatch_claim_tick; then end_of_tick_pause; continue; fi   # FF-12: the next dispatch entry is worked in its own project first
   if ! "$ONCE" && borrow_premium_from_projects; then end_of_tick_pause; continue; fi
   if ! "$ONCE"; then pinned_project_draft; fi   # a pinned task in another registered project is drafted there; falls through to this lane's own seed and claim
 
@@ -1180,35 +1380,28 @@ while :; do                                                                     
       PINNED_TASK_ID=$(node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(o.taskId||"")}catch(e){}' "$PIN_FILE" 2>/dev/null) || PINNED_TASK_ID=""
     fi
 
-    # FF-3/3a: claim from the dispatch queue first. Only a lane with no active pin consults it; a pinned lane never does.
-    # A script lane (provider 'script': worker-tuner, worker-uiconf) never consults it: it cannot work a dispatch entry (2026-12-08).
-    # The queue entry's taskId is used only when that task is among this tick's claimable items. Otherwise the existing order stands.
-    if [[ -z "$PINNED_TASK_ID" && ${#items[@]} -gt 0 ]]; then
-      dispatch_lane_type="$(node -e 'try{const l=require(process.argv[1]).laneById(process.argv[2]);if(!l||l.script===true||l.provider==="script"){process.exit(0)}console.log(l.cloud===true?"haiku":"ornith")}catch(e){}' "${PACKAGE_SRC_DIR}/lanes.js" "$INSTANCE_ID" 2>/dev/null)"
-      if [[ -n "$dispatch_lane_type" ]]; then
-        dispatch_entry="$(node "${SCRIPT_DIR}/dispatch-claim.js" "$INSTANCE_ID" "$dispatch_lane_type" 2>>"$LOG_FILE")" || dispatch_entry=""
-        dispatch_task_id=""
-        if [[ -n "$dispatch_entry" ]]; then
-          dispatch_task_id="$(printf '%s' "$dispatch_entry" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.taskId||"")}catch(e){}' 2>/dev/null)"
+    # FF-12: a dispatch tick (dispatch_claim_tick, run by the daemon) runs this --once tick in the entry's own project with
+    # AGENT_MANAGER_DISPATCH_TASK_ID set: only that task may be claimed here, nothing else. When it is not among the claimable
+    # items the tick claims nothing and the daemon releases the entry. Every other tick (home, pool borrow, premium reach)
+    # claims in today's order: the dispatch queue is read once per lane tick, by the daemon, never again in here.
+    if [[ -n "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]]; then
+      dispatch_only=()
+      for name in ${items[@]+"${items[@]}"}; do                               # the file name is <id>.json for every queued task: no node call needed
+        if [[ "$name" == "${AGENT_MANAGER_DISPATCH_TASK_ID}.json" ]]; then dispatch_only=("$name"); break; fi
+      done
+      for name in ${items[@]+"${items[@]}"}; do                               # a record whose file name differs from its id (rare): read the id
+        (( ${#dispatch_only[@]} == 0 )) || break
+        if [[ "$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")}catch(e){}' "${pdir}/$name" 2>/dev/null)" == "$AGENT_MANAGER_DISPATCH_TASK_ID" ]]; then
+          dispatch_only=("$name")
+          break
         fi
-        if [[ -n "$dispatch_task_id" ]]; then
-          dispatch_first=""
-          dispatch_rest=()
-          for name in "${items[@]}"; do
-            if [[ -z "$dispatch_first" ]] && [[ "$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")}catch(e){}' "${pdir}/$name" 2>/dev/null)" == "$dispatch_task_id" ]]; then
-              dispatch_first="$name"
-            else
-              dispatch_rest+=("$name")
-            fi
-          done
-          if [[ -n "$dispatch_first" ]]; then
-            items=("$dispatch_first" ${dispatch_rest[@]+"${dispatch_rest[@]}"})
-            printf '[worker-%s] dispatch queue: claiming %s first (lane type %s)\n' "$INSTANCE_ID" "$dispatch_task_id" "$dispatch_lane_type" >&2
-          else
-            printf '[worker-%s] dispatch queue: entry %s not among claimable items; using existing order\n' "$INSTANCE_ID" "$dispatch_task_id" >&2
-          fi
-        fi
+      done
+      if (( ${#dispatch_only[@]} > 0 )); then
+        printf '[worker-%s] dispatch queue: claiming %s in its own project %s\n' "$INSTANCE_ID" "$AGENT_MANAGER_DISPATCH_TASK_ID" "$PIPELINE_DIR"
+      else
+        printf '[worker-%s] dispatch queue: %s is not claimable in %s this tick -- claiming nothing\n' "$INSTANCE_ID" "$AGENT_MANAGER_DISPATCH_TASK_ID" "$PIPELINE_DIR"
       fi
+      items=(${dispatch_only[@]+"${dispatch_only[@]}"})
     fi
 
     # Iterate each pending draft, process if ready:

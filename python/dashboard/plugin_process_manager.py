@@ -235,6 +235,170 @@ def stop(name: str, wait_s: float = 3.0) -> bool:
     return not is_running(name)
 
 
+# 2026-12-08: the restart route only knew the pid in our own pidfile, so a plugin process started some other way (before
+# the dashboard, by a user service, or by a dashboard that has since been restarted) could not be restarted from the
+# dashboard at all, and the owner had to run `kill <pid>` from a shell. The two helpers below find the process that
+# really serves an entry's port, and only accept it when its command line is the entry's own command: the tailnet
+# gateway (node scripts/tailnet-gateway.js) listens on the same port numbers on the tailnet address, never on
+# loopback, and its command line does not match, so it is never picked.
+_LOCAL_LISTEN_ADDRS = {"0100007F", "00000000", "00000000000000000000000000000000",
+                       "00000000000000000000000001000000"}
+
+
+def _local_listen_inodes(port: int) -> set:
+    """Socket inodes LISTENing on a loopback or any-address at this port (from /proc/net/tcp and tcp6). Never raises."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":
+                continue
+            addr, _, hexport = parts[1].partition(":")
+            try:
+                if int(hexport, 16) != port:
+                    continue
+            except ValueError:
+                continue
+            if addr in _LOCAL_LISTEN_ADDRS:
+                inodes.add(parts[9])
+    return inodes
+
+
+def local_listen_ports() -> set:
+    """Every port something LISTENs on at loopback or all addresses, read once from /proc (for list views)."""
+    ports = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":
+                continue
+            addr, _, hexport = parts[1].partition(":")
+            if addr in _LOCAL_LISTEN_ADDRS:
+                try:
+                    ports.add(int(hexport, 16))
+                except ValueError:
+                    pass
+    return ports
+
+
+def port_listening_locally(port: int | None) -> bool:
+    """True when something listens on this port on loopback (or all addresses). Reads /proc only: no connection made."""
+    return port is not None and bool(_local_listen_inodes(port))
+
+
+def _cmdline(pid: int) -> list:
+    try:
+        return [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0") if a]
+    except OSError:
+        return []
+
+
+def _matches_entry(argv: list, entry: dict) -> bool:
+    """True when a process's argv is the entry's own process: same command (path or bare name) and every configured
+    arg present in order."""
+    process = entry.get("process") or {}
+    command, args = process.get("command"), [str(a) for a in (process.get("args") or [])]
+    if not command or not argv:
+        return False
+    if argv[0] != command and os.path.basename(argv[0]) != os.path.basename(command):
+        return False
+    rest, i = argv[1:], 0
+    for arg in rest:
+        if i < len(args) and arg == args[i]:
+            i += 1
+    return i == len(args)
+
+
+def find_serving_pid(entry: dict) -> int | None:
+    """The pid of the entry's own process listening on its url's port on loopback, found through /proc, or None.
+    A listener whose command line is not the entry's command (the tailnet gateway, anything else) is never returned."""
+    port = _port_from_url(entry.get("url") or "")
+    if port is None:
+        return None
+    inodes = _local_listen_inodes(port)
+    if not inodes:
+        return None
+    wanted = {f"socket:[{i}]" for i in inodes}
+    for proc_dir in Path("/proc").iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        try:
+            fds = list((proc_dir / "fd").iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(fd) in wanted:
+                    pid = int(proc_dir.name)
+                    if _matches_entry(_cmdline(pid), entry):
+                        return pid
+                    break
+            except OSError:
+                continue
+    return None
+
+
+def _terminate(pid: int, wait_s: float) -> bool:
+    """SIGTERM, wait up to wait_s, SIGKILL if still there. True once the pid is gone. Never raises."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return True
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        _reap(pid)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        if _is_zombie(pid):
+            _reap(pid)
+            return True
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return True
+    time.sleep(0.2)
+    _reap(pid)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return True
+    return _is_zombie(pid)
+
+
+def stop_entry(entry: dict, wait_s: float = 5.0) -> dict:
+    """Stop an entry's process for a restart: the pid in our pidfile, and then the entry's own process still serving
+    its port when the pidfile did not know it (started before this dashboard). Returns {"stopped": bool, "pids": [..]}
+    with every pid that was signalled. Never raises."""
+    key = process_key(entry)
+    pids = []
+    tracked = _read_pid(key) if is_running(key) else None
+    if tracked is not None:
+        pids.append(tracked)
+    ok = stop(key, wait_s=wait_s)
+    serving = find_serving_pid(entry)
+    if serving is not None:
+        pids.append(serving)
+        ok = _terminate(serving, wait_s) and ok
+    return {"stopped": ok, "pids": pids}
+
+
+def current_pid(entry: dict) -> int | None:
+    """The live pid tracked for this entry (our pidfile), or None."""
+    key = process_key(entry)
+    return _read_pid(key) if is_running(key) else None
+
+
 class PluginProcessManager:
     """Manager for plugin process lifecycle operations, including behind-checkout detection."""
 

@@ -38,7 +38,7 @@ test('a valid heartbeat is recorded and answered with ok, globalPause false and 
   try {
     const r = await s.post({ id: 'grimm', state: 'up', load: 0.5, freeRamGb: 11, paused: false }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z' });
+    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null });
     const rec = loadNodes(s.env).grimm;
     assert.equal(rec.lastSeen, '2026-11-11T12:00:00.000Z');
     assert.equal(rec.freeRamGb, 11);
@@ -395,4 +395,57 @@ test('a failing reconcile never stops the claim', async () => {
   const w = await reconcileWorld({ body: { inflight: [] }, throwOnReconcile: true });
   assert.equal(w.r.status, 200);
   assert.equal(w.calls.claim, 1);
+});
+
+test('the heartbeat reply carries the node record\'s concurrencyCap', async () => {
+  const s = await start();
+  try {
+    const nodes = loadNodes(s.env);
+    nodes.grimm.concurrencyCap = 3;
+    fs.writeFileSync(path.join(s.env.AGENT_MANAGER_NODES_DIR, 'nodes.json'), JSON.stringify(nodes));
+    const r = await s.post({ id: 'grimm', state: 'up', escalation: { inFlight: 1, freeLanes: 2 } }, s.auth);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.concurrencyCap, 3);
+    assert.equal(loadNodes(s.env).grimm.escalationFree, 2);
+  } finally {
+    await s.close();
+  }
+});
+
+// 2026-12-10: a claim no longer runs the orphan report (it read ~33,000 task files on wok and held each claim ~65 s, past the node's 30 s bound).
+test('a /claim runs the settle pass without the orphan report; the report stays on the settle timer', async () => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-orphans-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'done', 't-orphan.json'), JSON.stringify({ id: 't-orphan', leasedTo: 'grimm' }));
+  const lines = [];
+  const log = console.log;
+  console.log = (...a) => { lines.push(a.join(' ')); };
+  const s = await start({ server: { claimNext: () => null, pipelineDirs: [pipe] } });
+  try {
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+  } finally {
+    console.log = log;
+    await s.close();
+    fs.rmSync(pipe, { recursive: true, force: true });
+  }
+  assert.ok(lines.some((l) => /settle: .* via=claim/.test(l)), lines.join('\n'));
+  assert.equal(lines.some((l) => /orphan leasedTo/.test(l)), false, lines.join('\n'));
+  const src = fs.readFileSync(path.join(__dirname, 'node-registry-server.js'), 'utf8');
+  assert.match(src, /if \(via !== 'claim'\) try \{\n\s+for \(const o of withoutLiveDispatchClaims\(findOrphanedLeasedTo\(readPipelineTasks\(pipelineDirs\)/);
+});
+
+test('/claim reads a pipeline list given as a function again on every claim, and keeps the last list when the function throws', async () => {
+  let dirs = ['/p/a'];
+  let broken = false;
+  const seen = [];
+  const s = await start({ server: { pipelineDirs: () => { if (broken) throw new Error('registry unreadable'); return dirs.slice(); }, claimNext: (args) => { seen.push(args.pipelineDirs.slice()); return null; } } });
+  try {
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    dirs = ['/p/a', '/p/b'];
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    broken = true;
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.deepEqual(seen, [['/p/a'], ['/p/a', '/p/b'], ['/p/a', '/p/b']]);
+  } finally { await s.close(); }
 });

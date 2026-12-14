@@ -35,6 +35,7 @@ const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js
 // some of these built-ins (e.g. attaching a custom `apply` to arch_discovery), which
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
+const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
 const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
@@ -410,6 +411,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // internal rollback of its already-applied items (see apply-group-b.js) by the time
       // it reaches here -- this block is not, and was never sufficient as, the only
       // guarantee against a partial multi-file write surviving a mid-batch failure.
+      // A failed apply rolls its partial writes into a labelled stash first, so the next apply starts clean and nothing is deleted.
+      quarantinePartialWrites({ gitRunner, task });
       if (branchName) {
         abandonBranch();
         // abandonBranch() only moves the branch pointer -- the partial write is still uncommitted in the working tree. Left there it
@@ -484,6 +487,11 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
       return { succeeded: true, doneMarker: artifact.reason };
     }
+    // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
+    if (artifact && artifact.requeue) {
+      abandonBranch();
+      return { requeue: true, reason: artifact.reason };
+    }
     if (artifact && artifact.coordinating) {
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
@@ -520,6 +528,13 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // HUB0280-04: stamp the task's recorded model compute (tokens, model time) on the log; a missing database or any failure just leaves it off.
     writeTaskLogFile(repoRoot, task, { compute: taskComputeForLog(pipelineDir, task.id) });
     gitRunner.add(filesToAdd);
+    // The commit takes the whole index, so anything already staged beside the reviewed files would ride into the pushed branch unreviewed
+    // (2026-12-13: a branch carried two files the review never saw). Quarantine them in a labelled stash and fail, naming them.
+    const refused = refuseUnreviewedStaged({ gitRunner, filesToAdd, task });
+    if (refused) {
+      abandonBranch();
+      return { succeeded: false, reason: refused.reason };
+    }
 
     const msgPath = path.join(require('os').tmpdir(), `apply-commit-msg-${task.id}.txt`);
     const commitMessage = [
@@ -621,7 +636,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 
     return { succeeded: true, branch: branchName, pushed: true };
   } catch (e) {
-    const reason = e.stderr ? e.stderr.toString() : e.message;
+    const { cleanApplyStderr } = require('./apply-stderr-filter.js');
+    const reason = e.stderr ? cleanApplyStderr(e.stderr.toString(), e.status) : e.message;
     return { succeeded: false, reason };
   } finally {
     inFlight.delete(key);
@@ -636,12 +652,59 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 // Repo-level apply hold (HUB1303 3/3): an apply that fails on a dirty apply clone is a
 // repo-wide condition, not a per-task draft failure. Hold the repo ONCE (getRepoApplyHold
 // guards repeat writes) and leave the task approved -- no blocked transition for it.
+//
+// HUB1312 4/5: the hold string now NAMES each dirty file, includes the
+// `git update-index --assume-unchanged <path>` fix line for each, and lists the
+// untrack-and-ignore alternative as text only. No git command is executed -- the
+// `update-index` reference appears in hold strings only. Deduplication is the same
+// `setRepoApplyHold` guard that already exists: a no-origin repo yields one
+// 'no origin remote' hold across all queued tasks in the once-per-batch preflight.
 const DIRTY_CLONE_RE = /apply clone is dirty/i;
+
+// Build the hold text for a dirty-clone failure: names each listed runtime file,
+// includes the `git update-index --assume-unchanged <path>` fix line for each, and
+// lists the untrack-and-ignore alternative as text only. No git command is executed.
+function buildDirtyHoldText(files, repo) {
+  const repoLabel = repo || 'unknown repo';
+  const fileLines = (Array.isArray(files) && files.length)
+    ? files.map((f) => `  - ${f}`).join('\n')
+    : '  (none listed)';
+  const fixLines = (Array.isArray(files) && files.length)
+    ? files.map((f) => `git update-index --assume-unchanged ${f}`).join('\n')
+    : '';
+  const parts = [
+    `Hold: dirty apply clone in ${repoLabel}`,
+    '',
+    'Dirty files:',
+    fileLines,
+  ];
+  if (fixLines) {
+    parts.push('', `Fix: run each of the following, then retry:`, fixLines);
+  }
+  parts.push(
+    '',
+    'Alternative (text only, not executed): for each file, `git rm --cached <file>` then add to .gitignore, then retry.',
+  );
+  return parts.join('\n');
+}
+
+// Build the hold text for a no-origin-remote failure. A single such hold is emitted
+// per repo (deduped by setRepoApplyHold) so a no-origin repo yields one 'no origin
+// remote' hold across all queued tasks in the once-per-batch preflight.
+function buildNoOriginHoldText(repo) {
+  const repoLabel = repo || 'unknown repo';
+  return `Hold: no origin remote in ${repoLabel} -- cannot apply without an origin remote.`;
+}
+
 function holdRepoForDirtyClone(result, repo) {
   repo = repo || result.applyRepoRoot || getConfig().applyRepoRoot;
   if (!repo) return false;
   if (!getRepoApplyHold(repo)) {
-    setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: Array.isArray(result.dirtyFiles) ? result.dirtyFiles : [] });
+    const files = Array.isArray(result.dirtyFiles) ? result.dirtyFiles : [];
+    const noOrigin = !!result.noOrigin;
+    const reason = noOrigin ? 'no-origin-remote' : 'unattributable-dirt';
+    const hold = noOrigin ? buildNoOriginHoldText(repo) : buildDirtyHoldText(files, repo);
+    setRepoApplyHold(repo, { reason, files, hold });
   }
   return true;
 }
@@ -661,6 +724,14 @@ function recordApplyOutcome(task, result) {
     task.transientDeferrals = (task.transientDeferrals || 0) + 1;
     appendHistoryEvent(task, 'apply.deferred', `host=${result.host || 'unknown'} ${result.gitError || result.reason || ''}`.slice(0, 400));
     return 'apply-deferred';
+  }
+  // The request became the last step of a chain: an ordinary queued task again, not done and not failed.
+  if (result.requeue) {
+    delete task.status;
+    delete task.blockedStage;
+    delete task.blockedReason;
+    appendHistoryEvent(task, 'requeued', result.reason);
+    return 'requeue';
   }
   // Precedence matches apply-task.sh's move logic: `coordinating` (a decomposed parent
   // that now tracks its sub-tasks) and `needsConfirmation` (a human hold) are both checked

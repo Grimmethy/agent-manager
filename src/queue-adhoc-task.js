@@ -192,7 +192,19 @@ function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriori
   };
   const filePath = path.join(adhocDir, `${id}.json`);
   fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + '\n');
+  enqueueOnFiling(record, pipelineDir);
   return { record, filePath };
+}
+
+// FF-11: a filed task that can be claimed now gets its dispatch entry at once (src/dispatch-enqueue.js). The project is looked up by THIS pipeline dir,
+// so a test's temp dir or a scratch pipeline (unregistered) adds nothing. A task with an unmet dependsOn gets no entry now (enqueueTask reads its
+// record); its last dependency's merge adds it (enqueueReleasedDependents, called from the dashboard's merge stamp). Never fails the filing.
+function enqueueOnFiling(record, pipelineDir) {
+  try {
+    require('./dispatch-enqueue.js').enqueueTask(record.id, pipelineDir, { event: 'filing' });
+  } catch (e) {
+    console.error(`dispatch enqueue on filing failed (the task is filed; the overseer lists it on its next pass): ${e && e.message ? e.message : e}`);
+  }
 }
 
 const STACKED_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total'];

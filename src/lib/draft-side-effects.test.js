@@ -69,3 +69,39 @@ test('changedFilesOfDiff / unnamedChangedFiles: a file nothing mentions is repor
   assert.deepEqual(unnamedChangedFiles(task), ['package-lock.json']);
   assert.deepEqual(unnamedChangedFiles({ ...task, rawDiff: '' }), []);
 });
+
+// deletedFilesOfDiff / unnamedDeletedFiles (2026-12-09, agent-manager task ...1796787293658)
+test('deletedFilesOfDiff finds deleted-file-mode and +++ /dev/null deletions, not created or modified files', () => {
+  const { deletedFilesOfDiff } = require('./draft-side-effects.js');
+  const diff = [
+    'diff --git a/old.js b/old.js', 'deleted file mode 100644', '--- a/old.js', '+++ /dev/null', '@@ -1 +0,0 @@', '-x',
+    'diff --git a/bare.js b/bare.js', '--- a/bare.js', '+++ /dev/null', '@@ -1 +0,0 @@', '-y',
+    'diff --git a/new.js b/new.js', 'new file mode 100644', '--- /dev/null', '+++ b/new.js', '@@ -0,0 +1 @@', '+z',
+    'diff --git a/kept.js b/kept.js', '--- a/kept.js', '+++ b/kept.js', '@@ -1 +1 @@', '-a', '+b',
+  ].join('\n');
+  assert.deepEqual(deletedFilesOfDiff(diff), ['old.js', 'bare.js']);
+  assert.deepEqual(deletedFilesOfDiff(''), []);
+});
+
+test('deletedFilesOfDiff finds a deletion git writes with no ---/+++ lines (an empty file, a binary file), from a real git diff', () => {
+  const { deletedFilesOfDiff } = require('./draft-side-effects.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dse-del-'));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' });
+  git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+  fs.writeFileSync(path.join(dir, 'empty.txt'), '');
+  fs.writeFileSync(path.join(dir, 'blob.bin'), Buffer.from([0, 1, 2, 0, 255]));
+  git('add', '-A'); git('commit', '-q', '-m', 'base');
+  fs.rmSync(path.join(dir, 'empty.txt')); fs.rmSync(path.join(dir, 'blob.bin'));
+  const diff = git('diff', 'HEAD');
+  assert.doesNotMatch(diff, /\+\+\+ \/dev\/null/, 'this diff shape has no +++ line');
+  assert.deepEqual(deletedFilesOfDiff(diff).sort(), ['blob.bin', 'empty.txt']);
+});
+
+test('unnamedDeletedFiles counts only the task title and raw text as naming a deletion', () => {
+  const { unnamedDeletedFiles } = require('./draft-side-effects.js');
+  const rawDiff = 'diff --git a/src/gone.js b/src/gone.js\ndeleted file mode 100644\n--- a/src/gone.js\n+++ /dev/null\n';
+  assert.deepEqual(unnamedDeletedFiles({ rawDiff, title: 'x', promptContext: { rawText: 'y' }, planResponse: 'delete src/gone.js' }), ['src/gone.js']);
+  assert.deepEqual(unnamedDeletedFiles({ rawDiff, title: 'remove gone.js', promptContext: {} }), []);
+  assert.deepEqual(unnamedDeletedFiles({ rawDiff, title: 'x', promptContext: { rawText: 'drop src/gone.js' } }), []);
+  assert.deepEqual(unnamedDeletedFiles(null), []);
+});

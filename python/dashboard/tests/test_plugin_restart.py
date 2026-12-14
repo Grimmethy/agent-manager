@@ -174,5 +174,167 @@ class PluginRestartRouteTests(unittest.TestCase):
         self.assertEqual(entries[0].get("behindBy"), 7)
 
 
+def _free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _spawn_http_server(port, cwd):
+    """A real process serving 127.0.0.1:<port>, started outside plugin_process_manager (no pidfile), like a plugin
+    server started before the dashboard. Waits until it listens."""
+    import socket
+    import subprocess
+    import time
+    proc = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"], cwd=cwd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return proc
+        except OSError:
+            time.sleep(0.05)
+    proc.kill()
+    raise RuntimeError("test server did not start")
+
+
+class UntrackedPluginRestartTests(unittest.TestCase):
+    """2026-12-08: featureforge (no slot, no processName, server started before the dashboard) could not be restarted:
+    the route answered 400 and the owner had to `kill` the pid from a shell."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self.tmp.name)
+        self.fake_app = _make_fake_app(self.tmpdir)
+        self._patch = mock.patch.dict(sys.modules, {"app": self.fake_app})
+        self._patch.start()
+        self._pid_dir = mock.patch.object(ppm, "PID_DIR", self.tmpdir / "pids")
+        self._log_dir = mock.patch.object(ppm, "LOG_DIR", self.tmpdir / "logs")
+        self._pid_dir.start()
+        self._log_dir.start()
+        self.flask_app = Flask(__name__)
+        self.flask_app.register_blueprint(plugins_bp)
+        self.client = self.flask_app.test_client()
+        self.port = _free_port()
+        self.procs = []
+
+    def tearDown(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        pid = ppm._read_pid("ffish")
+        if pid:
+            try:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        self._pid_dir.stop()
+        self._log_dir.stop()
+        self._patch.stop()
+        self.tmp.cleanup()
+
+    def _entry(self, args=None):
+        return {
+            "name": "ffish",
+            "registerPath": "/x/register.js",
+            "enabled": True,
+            "url": f"http://localhost:{self.port}",
+            "process": {"command": sys.executable,
+                        "args": args or ["-m", "http.server", str(self.port), "--bind", "127.0.0.1"],
+                        "cwd": str(self.tmpdir), "healthPath": "/"},
+        }
+
+    def test_find_serving_pid_finds_an_untracked_process_by_its_port_and_command(self):
+        proc = _spawn_http_server(self.port, self.tmpdir)
+        self.procs.append(proc)
+        self.assertEqual(ppm.find_serving_pid(self._entry()), proc.pid)
+
+    def test_find_serving_pid_refuses_a_listener_whose_command_is_not_the_entry(self):
+        """The tailnet gateway shape: something else holds the port; it must never be the one stopped."""
+        proc = _spawn_http_server(self.port, self.tmpdir)
+        self.procs.append(proc)
+        other = self._entry(args=["server/app.py"])
+        self.assertIsNone(ppm.find_serving_pid(other))
+
+    def test_find_serving_pid_refuses_a_listener_with_the_same_args_but_another_command(self):
+        proc = _spawn_http_server(self.port, self.tmpdir)
+        self.procs.append(proc)
+        other = self._entry()
+        other["process"]["command"] = "/usr/bin/node"
+        self.assertIsNone(ppm.find_serving_pid(other))
+
+    def test_find_serving_pid_ignores_a_listener_on_a_non_loopback_address(self):
+        """The tailnet gateway listens on the tailnet address, not 127.0.0.1; 127.0.0.2 stands in for it here."""
+        self.assertIsNone(ppm.find_serving_pid(self._entry()))
+        args = ["-m", "http.server", str(self.port), "--bind", "127.0.0.2"]
+        import subprocess
+        import socket
+        import time
+        proc = subprocess.Popen([sys.executable, *args], cwd=self.tmpdir,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(proc)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.2", self.port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        self.assertIsNone(ppm.find_serving_pid(self._entry(args=args)))
+        self.assertFalse(ppm.port_listening_locally(self.port))
+
+    def test_restart_route_stops_an_untracked_server_and_starts_a_tracked_one(self):
+        proc = _spawn_http_server(self.port, self.tmpdir)
+        self.procs.append(proc)
+        self.fake_app._write_plugins_manifest([self._entry()])
+        self.fake_app._wait_for_plugin_health = lambda entry: True
+        with mock.patch.object(ppm.PluginProcessManager, "behind_checkout",
+                               return_value={"behind": False, "behindBy": 0}):
+            resp = self.client.post("/api/plugins/ffish/restart", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.get_json()
+        self.assertTrue(body["restarted"])
+        self.assertIn(proc.pid, body["previousPids"])
+        proc.wait(timeout=10)
+        self.assertIsNotNone(proc.returncode)
+        self.assertIsNotNone(body["pid"])
+        self.assertNotEqual(body["pid"], proc.pid)
+        self.assertEqual(ppm._read_pid("ffish"), body["pid"])
+
+    def test_restart_without_a_process_block_is_400_and_listed_as_not_restartable(self):
+        self.fake_app._write_plugins_manifest([{"name": "tabonly", "registerPath": "/x/register.js", "enabled": True}])
+        resp = self.client.post("/api/plugins/tabonly/restart", json={})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("no process block", resp.get_data(as_text=True))
+        listed = self.client.get("/api/plugins").get_json()["plugins"][0]
+        self.assertFalse(listed["restartable"])
+
+    def test_list_reports_a_process_entry_running_when_its_port_answers(self):
+        self.fake_app._write_plugins_manifest([self._entry()])
+        listed = self.client.get("/api/plugins").get_json()["plugins"][0]
+        self.assertTrue(listed["restartable"])
+        self.assertFalse(listed["running"])
+        self.procs.append(_spawn_http_server(self.port, self.tmpdir))
+        listed = self.client.get("/api/plugins").get_json()["plugins"][0]
+        self.assertTrue(listed["running"])
+
+    def test_status_probe_reads_health_path_from_the_process_block(self):
+        self.procs.append(_spawn_http_server(self.port, self.tmpdir))
+        (self.tmpdir / "api").mkdir()
+        (self.tmpdir / "api" / "health").write_text("ok")
+        entry = self._entry()
+        entry["process"]["healthPath"] = "/api/health"
+        self.fake_app._write_plugins_manifest([entry])
+        body = self.client.get(f"/api/plugins/ffish/status").get_json()
+        self.assertTrue(body["running"])
+        entry["process"]["healthPath"] = "/healthz"
+        self.fake_app._write_plugins_manifest([entry])
+        self.assertFalse(self.client.get("/api/plugins/ffish/status").get_json()["running"])
+
+
 if __name__ == "__main__":
     unittest.main()

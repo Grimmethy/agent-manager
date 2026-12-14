@@ -6,10 +6,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
-const { pickGatewayUrl, makeOverflowCall, withOverflow, OVERFLOW_MODEL } = require('./prior-art-overflow');
+const { gatewayCandidates, pickGatewayUrl, makeOverflowCall, withOverflow, postGateway, OVERFLOW_MODEL } = require('./prior-art-overflow');
+const { checkLaneEndpoints } = require('../lane-endpoint-health');
 const fsearch = require('./feature-search');
 
 // The busy errors exactly as live searches logged them on 2026-12-06 (src/gpu-arbiter.js waitForSlot; src/single-flight-lock.js).
@@ -47,17 +49,90 @@ test('the overflow failing too -> the original busy error is thrown, with the ov
   await assert.rejects(run({ prompt: 'p' }), (e) => /single-flight lock acquisition timed out/.test(e.message) && /gateway down/.test(e.overflowError.message));
 });
 
-test('pickGatewayUrl: PRIOR_ART_OVERFLOW_URL wins, else the first cloud lane, else null', () => {
-  const lanes = [{ id: 'worker-3090', env: { OLLAMA_URL: 'http://localhost:11434' } }, { id: 'worker-cloud2', cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:7480/' } }, { id: 'worker-cloud3', cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:7481' } }];
-  assert.equal(pickGatewayUrl({ env: { PRIOR_ART_OVERFLOW_URL: 'http://127.0.0.1:7999/' }, getLanes: () => lanes }), 'http://127.0.0.1:7999');
-  assert.equal(pickGatewayUrl({ env: {}, getLanes: () => lanes }), 'http://127.0.0.1:7480');
-  assert.equal(pickGatewayUrl({ env: {}, getLanes: () => [lanes[0]] }), null);
-  assert.equal(pickGatewayUrl({ env: {}, getLanes: () => { throw new Error('no registry'); } }), null);
+const CLOUD_LANES = [
+  { id: 'worker-3090', env: { OLLAMA_URL: 'http://localhost:11434' } },
+  { id: 'worker-cloud', cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:7450' } },
+  { id: 'worker-cloud2', cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:7480/' } },
+  { id: 'worker-cloud3', cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:7481' } },
+];
+const allUp = async (urls) => urls.map((endpoint) => ({ endpoint, reachable: true }));
+const upOnly = (...up) => async (urls) => urls.map((endpoint) => ({ endpoint, reachable: up.includes(endpoint) }));
+const noneOff = () => false;
+
+test('pickGatewayUrl: PRIOR_ART_OVERFLOW_URL wins and nothing is probed; no cloud lane -> null and nothing is probed', async () => {
+  let probes = 0;
+  const probe = async () => { probes += 1; return []; };
+  assert.equal(await pickGatewayUrl({ env: { PRIOR_ART_OVERFLOW_URL: 'http://127.0.0.1:7999/' }, getLanes: () => CLOUD_LANES, isOff: noneOff, probe }), 'http://127.0.0.1:7999');
+  assert.equal(await pickGatewayUrl({ env: {}, getLanes: () => [CLOUD_LANES[0]], isOff: noneOff, probe }), null);
+  assert.equal(await pickGatewayUrl({ env: {}, getLanes: () => { throw new Error('no registry'); }, isOff: noneOff, probe }), null);
+  assert.equal(probes, 0);
+});
+
+test('gatewayCandidates: cloud lanes only, switched-on before switched-off, registry order inside each', () => {
+  const isOff = (id) => id === 'worker-cloud';
+  assert.deepEqual(gatewayCandidates({ env: {}, getLanes: () => CLOUD_LANES, isOff }), ['http://127.0.0.1:7480', 'http://127.0.0.1:7481', 'http://127.0.0.1:7450']);
+});
+
+test('the first gateway is down and a later one is up -> the call goes to the later one', async () => {
+  const posts = [];
+  const call = makeOverflowCall({ env: {}, getLanes: () => CLOUD_LANES, isOff: noneOff, probe: upOnly('http://127.0.0.1:7481'), post: async (url) => { posts.push(url); return { response: 'ok' }; } });
+  assert.equal((await call({ prompt: 'p' })).response, 'ok');
+  assert.deepEqual(posts, ['http://127.0.0.1:7481/api/generate']);
+});
+
+test('a switched-on lane is taken before an earlier switched-off one; a switched-off one only when no switched-on gateway answers', async () => {
+  const isOff = (id) => id !== 'worker-cloud3';
+  const base = { env: {}, getLanes: () => CLOUD_LANES, isOff };
+  assert.equal(await pickGatewayUrl({ ...base, probe: allUp }), 'http://127.0.0.1:7481');
+  assert.equal(await pickGatewayUrl({ ...base, probe: upOnly('http://127.0.0.1:7480') }), 'http://127.0.0.1:7480');
+});
+
+test('the lane switches are read from the switch directory and left as they were', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-switch-'));
+  fs.writeFileSync(path.join(dir, 'worker-cloud'), '{}\n');
+  fs.writeFileSync(path.join(dir, 'worker-cloud2.until'), JSON.stringify({ until: '2000-01-01T00:00:00Z' }));
+  const before = fs.readdirSync(dir).sort();
+  assert.equal(await pickGatewayUrl({ env: { AGENT_MANAGER_DISABLED_WORKERS_DIR: dir }, getLanes: () => CLOUD_LANES, probe: allUp }), 'http://127.0.0.1:7481');
+  assert.deepEqual(fs.readdirSync(dir).sort(), before);
+});
+
+test('real probe and post against local stand-in servers: a closed first gateway is passed over', async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => { seen.push(`${req.method} ${req.url}`); res.end(req.method === 'GET' ? '{"models":[]}' : '{"response":"stand-in"}'); });
+  const closed = http.createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await new Promise((r) => closed.listen(0, '127.0.0.1', r));
+  const urlOf = (s) => `http://127.0.0.1:${s.address().port}`;
+  const lanes = [{ id: 'worker-cloud', cloud: true, env: { OLLAMA_URL: urlOf(closed) } }, { id: 'worker-cloud2', cloud: true, env: { OLLAMA_URL: urlOf(server) } }];
+  await new Promise((r) => closed.close(r));
+  try {
+    const call = makeOverflowCall({ env: {}, getLanes: () => lanes, isOff: noneOff, probe: checkLaneEndpoints, post: postGateway });
+    assert.equal((await call({ prompt: 'p' })).response, 'stand-in');
+    assert.deepEqual(seen, ['GET /api/tags', 'POST /api/generate']);
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+});
+
+test('no gateway answers -> the call throws naming them and nothing is posted', async () => {
+  let posted = 0;
+  const call = makeOverflowCall({ env: {}, getLanes: () => CLOUD_LANES, isOff: noneOff, probe: upOnly(), post: async () => { posted += 1; return {}; } });
+  await assert.rejects(call({ prompt: 'p' }), /no cloud lane gateway answered for the overflow: http:\/\/127\.0\.0\.1:7450, /);
+  assert.equal(posted, 0);
+});
+
+test('under node --test the live probe and the live post refuse', async () => {
+  const nowhere = () => [{ id: 'worker-cloud', cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:1' } }]; // no gateway there, even if a refusal is lost
+  const noProbe = makeOverflowCall({ env: {}, getLanes: nowhere, isOff: noneOff, post: async () => ({}) });
+  await assert.rejects(noProbe({ prompt: 'p' }), /live gateway probe is not available/);
+  const noPost = makeOverflowCall({ env: {}, getLanes: nowhere, isOff: noneOff, probe: allUp });
+  await assert.rejects(noPost({ prompt: 'p' }), /live gateway post is not available/);
 });
 
 test('makeOverflowCall posts the prompt to <gateway>/api/generate with the Haiku model', async () => {
   const posts = [];
-  const call = makeOverflowCall({ env: {}, getLanes: () => [{ cloud: true, env: { OLLAMA_URL: 'http://127.0.0.1:7480' } }], post: async (url, body, ms) => { posts.push({ url, body, ms }); return { response: '{"queries":[]}' }; } });
+  const call = makeOverflowCall({ env: {}, getLanes: () => [CLOUD_LANES[2]], isOff: noneOff, probe: allUp, post: async (url, body, ms) => { posts.push({ url, body, ms }); return { response: '{"queries":[]}' }; } });
   const res = await call({ prompt: 'write queries' });
   assert.deepEqual(res, { response: '{"queries":[]}', thinking: '' });
   assert.equal(posts[0].url, 'http://127.0.0.1:7480/api/generate');
@@ -105,7 +180,7 @@ test('end to end: a busy local GPU for both steps -> done, rows labelled by Haik
   const overflowPrompts = [];
   const callModel = fsearch.defaultCallModel({
     call: async () => { throw new Error(ARBITER_BUSY); },
-    overflow: async (o) => { overflowPrompts.push(o.prompt); return overflowPrompts.length === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"label":"learn","reason":"close match"}]}' }; },
+    overflow: async (o) => { overflowPrompts.push(o.prompt); return overflowPrompts.length === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"name":"acme/queue","label":"learn","reason":"close match"}]}' }; },
   });
   const r = await fsearch.runFeatureSearch(runOpts(f, callModel));
   assert.equal(r.status, 'done');
@@ -132,7 +207,7 @@ test('end to end: the local model answers -> no overflow and no overflow line', 
   let overflowCalls = 0;
   let n = 0;
   const callModel = fsearch.defaultCallModel({
-    call: async () => { n += 1; return n === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"label":"learn","reason":"ok"}]}' }; },
+    call: async () => { n += 1; return n === 1 ? { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' } : { response: '{"labels":[{"i":0,"name":"acme/queue","label":"learn","reason":"ok"}]}' }; },
     overflow: async () => { overflowCalls += 1; return { response: '{}' }; },
   });
   const r = await fsearch.runFeatureSearch(runOpts(f, callModel));
@@ -146,7 +221,26 @@ test('end to end: busy and the overflow fails -> the old busy handling (failed, 
   const callModel = fsearch.defaultCallModel({ call: async () => { throw new Error(LOCK_BUSY); }, overflow: async () => { throw new Error('gateway down'); } });
   const r = await fsearch.runFeatureSearch(runOpts(f, callModel));
   assert.equal(r.status, 'failed');
-  assert.match(fs.readFileSync(f.file, 'utf8'), /GPU busy, the model did not run/);
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /GPU busy, the model did not run/);
+  assert.match(text, /- model: haiku overflow failed for query writing: gateway down/);
+  const logs = path.join(path.dirname(f.file), '.prior-art');
+  assert.match(fs.readdirSync(logs).map((n) => fs.readFileSync(path.join(logs, n), 'utf8')).join(''), /haiku overflow failed: gateway down/);
+});
+
+test('end to end: busy while labelling and the overflow fails -> still done, labels pending, and the reason is in prior-art.md', async () => {
+  const f = makeFeatureDir();
+  let n = 0;
+  const callModel = fsearch.defaultCallModel({
+    call: async () => { n += 1; if (n === 1) return { response: '{"queries":[{"source":"github-repos","text":"job queue"}]}' }; throw new Error(ARBITER_BUSY); },
+    overflow: async () => { throw new Error('no cloud lane gateway answered for the overflow: http://127.0.0.1:7450'); },
+  });
+  const r = await fsearch.runFeatureSearch(runOpts(f, callModel));
+  assert.equal(r.status, 'done');
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /labels: pending \(GPU busy\), 1 of 1/);
+  assert.match(text, /- model: haiku overflow failed for labelling: no cloud lane gateway answered/);
+  assert.doesNotMatch(text, /haiku \(overflow\)/);
 });
 
 test('overflowFor: the live local call gets the live Haiku overflow; an injected call gets none unless one is passed', () => {

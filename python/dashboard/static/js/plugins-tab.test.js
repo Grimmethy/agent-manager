@@ -98,3 +98,25 @@ test('buildUnslottedRows: shows restart button when restartNeeded is true even i
   assert.match(html, /data-restart-for="test-plugin"/, 'button present');
   assert.match(html, /restart needed: 0 commits behind/, 'text shows 0 commits');
 });
+
+// 2026-12-08: a plugin with a process block always gets a Restart button (the owner restarts servers from the phone,
+// never with a shell kill); one without a process says it cannot be restarted.
+test('buildUnslottedRows: a restartable plugin gets a plain Restart button and a running badge', () => {
+  const { ctx } = loadPluginsTab();
+  const html = ctx.buildUnslottedRows([
+    { name: 'featureforge', enabled: true, registerPath: '/x/register.js', restartable: true, running: true },
+  ]);
+  assert.match(html, /data-restart-for="featureforge"/);
+  assert.match(html, />Restart<\/button>/);
+  assert.match(html, /data-restart-msg-for="featureforge"/);
+  assert.match(html, /badge ok[^>]*>running</);
+});
+
+test('buildUnslottedRows: a plugin without a process says it cannot restart and has no button', () => {
+  const { ctx } = loadPluginsTab();
+  const html = ctx.buildUnslottedRows([
+    { name: 'tabonly', enabled: true, registerPath: '/x/register.js', restartable: false },
+  ]);
+  assert.doesNotMatch(html, /data-restart-for=/);
+  assert.match(html, /cannot restart \(no process\)/);
+});
