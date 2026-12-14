@@ -36,7 +36,7 @@ function processStart(pid) {
   }
 }
 
-function createLedger({ file = defaultLedgerPath(), now = Date.now, startOf = processStart, onCorrupt = () => {} } = {}) {
+function createLedger({ env = process.env, file = defaultLedgerPath(env), now = Date.now, startOf = processStart, onCorrupt = () => {} } = {}) {
   const iso = () => new Date(now()).toISOString();
 
   function read() {
