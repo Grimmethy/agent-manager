@@ -149,3 +149,22 @@ test('a rejected ordinary diff still skips the gate', async () => {
   assert.equal(await runPreliminaryDecomposeGate(task, ctx), false);
   assert.equal(ctx.calls.length, 0);
 });
+
+const unitsPlan = 'UNITS:\nUNIT 1: a\nFiles: `src/a.js`\nAfter: none\nbody a\nUNIT 2: b\nFiles: `src/b.js`\nAfter: 1\nbody b\nEND UNITS\n';
+
+test('a plan with units is split from them with no model call', async () => {
+  const task = { title: 'big', promptContext: {}, planResponse: unitsPlan };
+  const ctx = makeMockCtx();
+  assert.equal(await runPreliminaryDecomposeGate(task, ctx), true);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(task.subTaskProposals.length, 2);
+  assert.equal(task.subTaskProposals[1].after, 0);
+  assert.ok(task.history.some((e) => /from the plan units/.test(e.detail || '')));
+});
+
+test('a redo of a rejected split ignores the plan units and asks the model', async () => {
+  const task = { ...rejectedSplit(), planResponse: unitsPlan };
+  const ctx = makeMockCtx();
+  await runPreliminaryDecomposeGate(task, ctx);
+  assert.equal(ctx.calls.length, 1);
+});

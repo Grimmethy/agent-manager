@@ -1,5 +1,6 @@
 'use strict';
 
+const { PLAN_UNITS_LINES } = require('./plan-units.js');
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 const { isRustRepo } = require('./lib/rust-detect.js');
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
@@ -282,6 +283,13 @@ function skipPathDirective(task, stage) {
   ];
 }
 
+// A task that is already a piece of a split (or a Feature Forge piece) is never split again up front, so it is not asked for units.
+function planUnitsBlock(task) {
+  const ctx = (task && task.promptContext) || {};
+  const isPiece = task.atomic || ctx.decomposedFrom || String(ctx.raisedFrom || '').startsWith('feature-forge:');
+  return isPiece ? [] : PLAN_UNITS_LINES;
+}
+
 function adhocPlanPrompt(task) {
   const ctx = task.promptContext;
   // 2026-09-06: a brain_dump_sort-spawned task (promptContext.brainDumpEntryId) is
@@ -332,6 +340,7 @@ function adhocPlanPrompt(task) {
     'IMPORTANT: This promptContext\'s shape is NOT standardized. Treat anything not explicitly stated in it as unknown — do not assume a field exists just because a similar-sounding one appeared in another kind of task.',
     ...statedAcceptanceBlock(task),
     '',
+    ...planUnitsBlock(task),
     'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task (a command that would pass, a file that would contain X, an endpoint that would return Y). These are what the implementation and the review will be held to.',
     ...seedPlanBlock(task),
     ...planCritiqueFeedbackBlock(task),
