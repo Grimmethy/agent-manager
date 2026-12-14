@@ -186,3 +186,43 @@ test('DismissalHistory.getRecent returns most recent events sorted descending', 
   assert.equal(recent.length, 2);
   assert.ok(recent[0].timestamp >= recent[1].timestamp);
 });
+
+test('StalledTaskWorker does not block a sub-task citing a path in filesToCreate', () => {
+  const os = require('os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stalled-worker-test-'));
+  fs.mkdirSync(path.join(tmpDir, 'src'));
+
+  const worker = new StalledTaskWorker({ repoRoot: tmpDir });
+  const plan = 'Update the file newmodule.py...';
+
+  // Without filesToCreate the missing file is flagged as stale (baseline).
+  const blocked = worker.retryPlan(plan, { taskId: 'task-planned-1' });
+  assert.ok(blocked, 'Baseline: missing file should be flagged');
+
+  // With the decomposition planning to create it, it is not blocked.
+  const result = worker.retryPlan(plan, {
+    taskId: 'task-planned-1',
+    filesToCreate: ['newmodule.py']
+  });
+  assert.equal(result, null, 'Planned file must not block the sub-task');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('StalledTaskWorker still blocks a sub-task citing a missing file not in filesToCreate', () => {
+  const os = require('os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stalled-worker-test-'));
+  fs.mkdirSync(path.join(tmpDir, 'src'));
+
+  const worker = new StalledTaskWorker({ repoRoot: tmpDir });
+  const plan = 'Update the file missingthing.py...';
+
+  const result = worker.retryPlan(plan, {
+    taskId: 'task-missing-1',
+    filesToCreate: ['someother.py']
+  });
+  assert.ok(result, 'Missing file not in filesToCreate must still block');
+  assert.ok(result.prompt.includes('missingthing.py'), 'Prompt should list the missing ref');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

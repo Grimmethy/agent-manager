@@ -121,7 +121,15 @@ class StalledTaskWorker {
     if (!isTruncated) return null;
 
     const unresolvedRefs = this._extractUnresolvedRefs(plan);
+    // Paths the decomposition plans to create (filesToCreate, from the decomposition record)
+    // are expected to be missing right now; they must not be flagged as stale.
+    const plannedFiles = new Set(
+      (Array.isArray(history.filesToCreate) ? history.filesToCreate : [])
+        .filter(p => typeof p === 'string')
+        .map(p => p.replace(/^\.\//, ''))
+    );
     const unresolved = unresolvedRefs.filter(ref => {
+      if (plannedFiles.has(ref.replace(/^\.\//, ''))) return false;
       const resolution = FileResolver.resolve(ref, this.repoRoot);
       return !resolution.exact;
     });
