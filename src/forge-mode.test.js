@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/forge-mode.js (Forge mode). Unit tests inject every side effect; the CLI test runs the real script against a temp HOME, a fake PromptForge over HTTP, a fake virsh on PATH and fake /proc files.
 // Nothing here touches the real machine.
