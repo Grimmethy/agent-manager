@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for reject-retry-check.js's rejectRetryCheck() -- previously had zero test
 // coverage. Written after a real live bug (2026-08-17): a task that hit the retry cap got

@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the feature_search task (src/search/feature-search.js). Every live dependency is stubbed:
 // gh (execGh), fetch, the model (callModel), sleep and the clock. No network, no model, no GPU arbiter.
