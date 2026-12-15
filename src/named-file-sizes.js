@@ -4,12 +4,15 @@
 const fs = require('fs');
 const path = require('path');
 const { countLines, findLongFunctions } = require('./sdk/size-limits.js');
+const { resolveGroundingRef, readFileAtRef } = require('./stacked-grounding.js');
 
 const PATH_RE = /(?<![\w./-])((?:[\w.-]+\/)+[\w.-]+\.(?:js|jsx|ts|tsx|py|rs|sh|html|css))(?![\w-])/g;
 const CREATE_RE = /create\s+`([^`\n]+)`/gi;
 
 // Returns { lines: one per named file, large: the subset that is over a limit or holds a long function }.
-function namedFileSizes(texts, { repoRoot } = {}) {
+// A piece of a stacked hub names files that exist only on the hub's shared stacked branch (its siblings' work, not yet on main): readFile(rel) reads
+// them from that branch (stackedFileReader below); a file it cannot give is looked for in the checkout as before.
+function namedFileSizes(texts, { repoRoot, readFile } = {}) {
   const out = { lines: [], large: [] };
   if (!repoRoot) return out;
   const text = texts.filter((t) => typeof t === 'string').join('\n');
@@ -20,7 +23,8 @@ function namedFileSizes(texts, { repoRoot } = {}) {
     if (!abs.startsWith(root + path.sep)) continue;
     let content;
     try {
-      content = fs.readFileSync(abs, 'utf8');
+      const staged = readFile ? readFile(rel) : null;
+      content = typeof staged === 'string' ? staged : fs.readFileSync(abs, 'utf8');
     } catch {
       if (!creates.has(rel)) out.lines.push(`${rel}: not found`);
       continue;
@@ -34,4 +38,10 @@ function namedFileSizes(texts, { repoRoot } = {}) {
   return out;
 }
 
-module.exports = { namedFileSizes };
+// The reader for a task of a stacked hub: files at the tip of its stacked branch on origin. null for any other task, which keeps today's behaviour.
+function stackedFileReader(task, repoRoot, { resolveRef = resolveGroundingRef, readAt = readFileAtRef } = {}) {
+  const ref = resolveRef(task, repoRoot);
+  return ref ? (rel) => readAt(repoRoot, ref, rel) : null;
+}
+
+module.exports = { namedFileSizes, stackedFileReader };

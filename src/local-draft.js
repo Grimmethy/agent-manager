@@ -35,7 +35,7 @@
 // writes the updated task JSON back to the SAME path it was given, in place, exactly like
 // apply-task.js leaves file-moving to its own caller.
 
-const { namedFileSizes } = require('./named-file-sizes.js');
+const { namedFileSizes, stackedFileReader } = require('./named-file-sizes.js');
 const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
@@ -1083,7 +1083,8 @@ async function runPlanPass(task, {
   // Deterministic, no LLM. Kill switch AGENT_MANAGER_ADHOC_PLAN_GROUNDING=false.
   let grounding = null;
   if (substanceGated) {
-    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: getConfig().repoRoot }).lines;
+    const sizeRepo = getConfig().repoRoot;
+    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: sizeRepo, readFile: stackedFileReader(task, sizeRepo) }).lines;
   }
   if (substanceGated && process.env.AGENT_MANAGER_ADHOC_PLAN_GROUNDING !== 'false') {
     try { grounding = buildPlanGrounding(task); } catch (err) { console.warn(`[adhoc-plan] buildPlanGrounding failed, proceeding without grounding | task=${task.id} | ${err.message} | ${err.stack}`); grounding = null; }
