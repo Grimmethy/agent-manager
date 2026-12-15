@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // A --once tick (borrowed, dispatch queue, pinned, critical, premium) is the only tick the lane runs in that project, so a draft that only failed or was paused
 // must not wait in drafting/<lane>/ for a later tick: it goes back to pending/ as the tick ends (2026-12-14: HUB0001-06 sat 36 minutes until taken by hand).
 // A daemon's own home tick still keeps it in drafting/. The worker runs for real in a sandbox; only src/local-draft.js is replaced by a stub that prints the

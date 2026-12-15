@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // repair-infra-sort-attempts.test.js -- tests for the infra sort attempts repair sweep.
 // Run: node --test scripts/repair-infra-sort-attempts.test.js

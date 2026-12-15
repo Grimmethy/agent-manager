@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A cloud worker reviews before it drafts (cloud_take_review in scripts/agent-manager-common.sh, called from the local-worker.sh tick): an item in queue/review/ with no live claim
 // is reviewed first, by ONE `review-runner.sh reviewer-<gpu> --once`; a review that is already claimed, no review at all, `reviews: false`, a non-cloud worker, a dial-off lane and a

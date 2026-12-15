@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-12: a lane works its dispatch entry in THAT ENTRY'S OWN project (dispatch_claim_tick in scripts/local-worker.sh, src/dispatch-tick.js).
 // Run for real in a sandbox like scripts/local-worker-borrow.test.js: two throwaway registered projects (A = the lane's home, B = another

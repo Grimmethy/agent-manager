@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The watchdog tick (scripts/queue-watcher.sh) must start brain-dump-reconcile-sweep.js DETACHED and single-instance, never inline: a run took 20 to 28 minutes at 100% CPU and,
 // run inline, held every trigger the tick starts behind it. This test reads the REAL launch line out of queue-watcher.sh and runs it with a fake slow `node` on PATH.

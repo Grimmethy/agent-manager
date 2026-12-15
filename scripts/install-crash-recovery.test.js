@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Unit-file and installer checks for the crash-recovery units. The installer runs only into a temp directory.
 // scripts/crash-recover.js is never required or executed here.
 const { test } = require('node:test');

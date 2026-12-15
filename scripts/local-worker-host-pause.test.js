@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // rx580 FF-3: a lane whose model runs on another machine (lanes.json "node") yields to that machine's website.
 //   - A draft stopped by src/ollama-http.js because the host paused ("lane host <node> is paused (site in use): model call stopped") goes straight back
 //     to pending/ with a history line: no draftFailureCount, no infra round, no block, and the draft attempt the stopped pass recorded is taken off.

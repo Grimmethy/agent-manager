@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // A draft that failed only because the CLOUD LANE WAS SWITCHED OFF while it held the task (src/ollama-http.js cloudLaneOffError: "cloud lane <id> is switched off:
 // no cloud call was made") is the lane going away, not a failure of the task: scripts/local-worker.sh sends the task straight back to pending/ with a history line,
 // no draftFailureCount and no block. Every other failed draft is counted as before. The worker runs for real in a sandbox; only src/local-draft.js is replaced by a

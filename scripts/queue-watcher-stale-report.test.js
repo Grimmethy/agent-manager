@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The watchdog's stale-pending scan used to copy the whole record into a new file named by its age on every tick, in a new temp folder per start (2026-12-14: 176149 files, 6.8 GB).
 // These tests read the REAL lines out of queue-watcher.sh and run them in temp folders; no daemon is started.
