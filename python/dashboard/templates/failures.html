@@ -25,6 +25,14 @@
 {% set rows = rows or [] %}
 {% set resolved = resolved or {} %}
 {% set status = status or ('error' if error else 'ok') %}
+{% if missing %}
+<section id="missing-from-queue">
+  <h2>Ready but not in the dispatch queue ({{ missing|length }})</h2>
+  {% for m in missing %}
+  <div class="dm-card"><code>{{ m.taskId }}</code><br>{{ m.projectLabel or m.project or 'unknown project' }}, since {{ (m.since or 'unknown')[:16]|replace('T', ' ') }} UTC</div>
+  {% endfor %}
+</section>
+{% endif %}
 {% if status == 'error' and group != 'drafting-model' %}<p class="error">Could not read failures: {{ message or error or 'unknown error' }}</p>{% endif %}
 {% if group != 'drafting-model' and ageMinutes is defined and ageMinutes is not none %}<p>computed {{ ageMinutes|round|int }} minutes ago</p>{% endif %}
 {% if group == 'drafting-model' %}
