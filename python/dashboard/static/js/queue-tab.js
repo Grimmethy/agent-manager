@@ -17,6 +17,20 @@ function taskActionBody(body, project) {
   return { ...(body || {}), project };
 }
 
+// Reject on a needs-clarification row (friction row 2329): no native confirm. The first tap swaps the button for a reason box with Send and Cancel;
+// Send archives with the typed reason (the archive route already stores a body "reason"), Cancel puts the Reject button back. No hover, no right-click.
+function rejectBoxHtml(id) {
+  return `<span class="reject-box" data-id="${escapeAttr(id)}" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:100%">`
+    + `<input type="text" class="reject-reason" aria-label="Why reject '${escapeAttr(id)}'? (optional)" placeholder="Why? (optional)" style="flex:1 1 100%;min-height:44px;box-sizing:border-box">`
+    + `<button type="button" class="secondary reject-send-btn" style="min-height:44px">Send</button>`
+    + `<button type="button" class="secondary reject-cancel-btn" style="min-height:44px">Cancel</button></span>`;
+}
+// The body for the archive request: the typed reason, or nothing when the box is blank.
+function rejectBody(text) {
+  const reason = String(text || '').trim();
+  return reason ? { reason } : undefined;
+}
+
 async function postTaskAction(state, id, action, confirmMessage, body, project) {
   if (confirmMessage && !confirm(confirmMessage)) return;
   if (!project) {
@@ -459,6 +473,24 @@ async function renderQueueTab(state) {
               ? `Deny '${btn.dataset.id}'${projectPart}? This discards the forensic root-cause report -- no pipeline-fix candidate will be filed.`
               : `Deny the delete in '${btn.dataset.id}'${projectPart}? This gives up on the batch entirely -- nothing in it (including any non-delete items in the same batch) will be applied.`)
         : `Archive '${btn.dataset.id}'${projectPart}? This frees up its underlying item for reconsideration but does not apply anything.`;
+    if (state === 'needs-clarification') {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const box = document.createElement('span');
+        box.innerHTML = rejectBoxHtml(btn.dataset.id);
+        const shell = box.firstChild;
+        const input = shell.querySelector('.reject-reason');
+        shell.onclick = (ev) => ev.stopPropagation();   // the row opens its detail on a click; the box must not
+        shell.querySelector('.reject-send-btn').onclick = (ev) => {
+          ev.stopPropagation();
+          postTaskAction(state, btn.dataset.id, 'archive', null, rejectBody(input.value), btn.dataset.project);
+        };
+        shell.querySelector('.reject-cancel-btn').onclick = (ev) => { ev.stopPropagation(); shell.replaceWith(btn); };
+        btn.replaceWith(shell);
+        input.focus();
+      };
+      return;
+    }
     btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'archive', msg, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-done-btn').forEach((btn) => {

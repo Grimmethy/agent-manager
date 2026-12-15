@@ -28,6 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const { QUEUE_STATES } = require('./task-anywhere.js');
 const { isSilentNoop } = require('./silent-noop.js');
+const { dependencyReleased } = require('./dependency-release.js');   // the ONE rule for "is this dependency finished" (leaf module, node built-ins only)
 
 // A hub with no explicit priority sorts AFTER every explicitly-ranked hub. Kept finite so
 // callers can do plain arithmetic sorts without special-casing Infinity.
@@ -220,7 +221,12 @@ function hubHasUnmergedEarlierSibling(pipelineDir, task, hubRecord = null) {
       // Block only when the child depends on this sibling, or the child is stacked and
       // this sibling sits on the same branch (so the child's draft/review can see it).
       const onSameStack = myBranch && siblingIsOnStackedBranch(pipelineDir, sib.id, myBranch);
-      if (myDeps.includes(sib.id) || onSameStack) {
+      // 2026-12-15 (owner decision): a sibling the child NAMES in dependsOn is judged by the dependency rule (dependency-release.js), the same rule the
+      // dispatch queue and the lane claim use, not by this hub's own status copy for that sibling. Before, a sibling the rule called finished (merged,
+      // stacked and done, on main by commit trailer) still held its dependent here while the hub's status read 'pending-merge'/'in-progress', so
+      // dispatch offered the piece and the claim always refused it. A dependency the rule does not release still holds, as before.
+      const dependsHold = myDeps.includes(sib.id) && !dependencyReleased(pipelineDir, sib.id);
+      if (dependsHold || onSameStack) {
         return { blocked: true, blockingSiblingId: sib.id, blockingSiblingStatus: sib.status };
       }
     }
