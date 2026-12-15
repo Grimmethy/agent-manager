@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // promoteAdhocTask (src/task-sources.js --promote-adhoc): the dispatch queue's offer moves ONE ready task from adhoc/ to pending/ under seeding's gates.
 // Each case runs the real CLI against a throwaway pipeline. Run: node --test src/promote-adhoc.test.js

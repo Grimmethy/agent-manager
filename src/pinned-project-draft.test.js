@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // pinned-project-draft.js: the exact argv that drafts a pinned task in the pin's own project. Run: node --test src/pinned-project-draft.test.js
 
