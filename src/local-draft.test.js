@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Focused tests for the real plan/implement lock split (2026-08-22, Grimmethy: "build it
 // now" -- see single-flight-lock.js's own header for the full incident this fixes). NOT
