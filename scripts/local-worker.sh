@@ -936,7 +936,7 @@ borrow_critical_from_project() {
 # src/dispatch-tick.js --freshness) is skipped, so the lane claims in today's order (home, borrow, premium reach). One line when a stale
 # episode starts and one when the queue is fresh again, not one per tick. Decided at the start of each tick; nothing here waits, sleeps or polls.
 # Its lines go to stdout (the lane log), like
-# the borrow lines: a tick's stderr can be lost after the task-sources seeding block's bare `exec {ts_fd}>>... 2>/dev/null` (friction filed).
+# the borrow lines: the seeding block's lock fd is opened inside a `{ exec ...; } 2>/dev/null` group so the silence does not stay on the whole worker.
 declare -A DISPATCH_SKIP_UNTIL=()                                              # task id -> epoch until which this lane passes over that dispatch entry (FF-12)
 DISPATCH_QUEUE_STALE=''                                                        # '' = not yet seen, 'yes' = in a stale episode, 'no' = fresh (FF-13)
 dispatch_claim_tick() {
@@ -1273,7 +1273,7 @@ while :; do                                                                     
       ts_fd=''
       # Lock fd opened with a builtin; if the lock file cannot be opened the run goes ahead unlocked (worst case = the old behaviour, never a stuck seed).
       # A window of 0 turns the whole guard off (no stamp, no lock), as before.
-      if (( ts_window > 0 )) && mkdir -p "${ts_stamp%/*}" 2>/dev/null && exec {ts_fd}>>"${ts_stamp}.lock" 2>/dev/null; then
+      if (( ts_window > 0 )) && mkdir -p "${ts_stamp%/*}" 2>/dev/null && { exec {ts_fd}>>"${ts_stamp}.lock"; } 2>/dev/null; then
         if ! flock -n "$ts_fd" 2>/dev/null; then exec {ts_fd}>&-; ts_fd='-'; fi
       else
         ts_fd=''
