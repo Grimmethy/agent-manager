@@ -19,6 +19,12 @@ process.on('exit', () => { try { fs.rmSync(CACHE_ROOT, { recursive: true, force:
 const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled } = require('./pool-projects.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
 
+// The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
+// copy the whole folder instead of a hand list that goes stale each time a module gains a require.
+function copyLib(pkgDir) {
+  fs.cpSync(path.join(__dirname, 'lib'), path.join(pkgDir, 'src', 'lib'), { recursive: true });
+}
+
 function fixture(entries) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-projects-'));
   const list = entries.map((e) => {
@@ -122,6 +128,7 @@ test('CLI: --list prints the pool as JSON, --env-args prints one env token per l
   fs.copyFileSync(script, path.join(dir, 'src', 'pool-projects.js'));
   for (const f of ['hub-prerequisites.js', 'dependency-release.js', 'silent-noop.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));   // pool-projects.js requires them
   fs.copyFileSync(path.join(__dirname, 'queue-cache.js'), path.join(dir, 'src', 'queue-cache.js'));   // and so does hasPremium's cache
+  copyLib(dir);                                                                                          // queue-cache.js requires ./lib/shared-branch (and more may follow)
   fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
   const run = (...args) => execFileSync('node', [path.join(dir, 'src', 'pool-projects.js'), ...args], { env, encoding: 'utf8' });
   const list = JSON.parse(run('--list'));
@@ -265,6 +272,7 @@ test('CLI: --env-args resolves a non-pool project, --has-premium exits 0/1, --pr
   const dir = path.join(fx.root, 'pkg');
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  copyLib(dir);
   fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
   const cli = path.join(dir, 'src', 'pool-projects.js');
   const run = (...args) => execFileSync('node', [cli, ...args], { env, encoding: 'utf8' });
