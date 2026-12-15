@@ -2443,6 +2443,10 @@ function nextSecondBrainOpportunitiesTask() {
 // contradicting the real community file content it was given. See
 // deep-dive-grounding-check.js's own header for the incident.
 registerTaskSource('deep_dive', { priority: taskPriority('deep_dive', 82), gate: () => require('./deep-dive-switch.js').deepDiveEnabled(), next: nextDeepDiveTask, emptyApproval: true, skipImplementWhenNoRealFiles: true, reviewGuidance: DEEP_DIVE_REVIEW_GUIDANCE, reportClass: 'benefit', postImplementCheck: runDeepDiveGroundingCheck });
+// repo_examination (HUB1282 4/8): not gated on deepDiveEnabled. Tasks are enqueued by the prior-art
+// runner (sibling 3/8) via buildExamTasks() in repo-examination-tasks.js, so next() returns null and
+// the dispatch loop never pulls from this source directly.
+registerTaskSource('repo_examination', { priority: taskPriority('repo_examination', 80), next: () => null, reportClass: 'benefit' });
 registerTaskSource('project_search', {
   priority: taskPriority('project_search', 85), next: nextProjectSearchTask, emptyApproval: true, preValidateCitedPaths: true, reviewGuidance: PROJECT_SEARCH_REVIEW_GUIDANCE, reportClass: 'benefit', harnessSearch: 'projectSearch',
   // Interchangeable searches pile up if generation ever leaks (1,196 queued 2026-10-20 to 10-23): keep the newest per project, archive the rest (expiry-sweep.js).
