@@ -120,6 +120,7 @@ const NAV_TAB_ICONS = {
   "adhoc": "pin",
   "project": "folder",
   "joblist": "list-checks",
+  "workqueue": "list-todo",
   "pending": "hourglass",
   "drafting": "pencil-line",
   "review": "eye",

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Focused tests for the real plan/implement lock split (2026-08-22, Grimmethy: "build it
 // now" -- see single-flight-lock.js's own header for the full incident this fixes). NOT
@@ -11,6 +12,7 @@
 // call at all -- if it did, a real double-lock would deadlock the child node process).
 
 const test = require('node:test');
+process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
@@ -217,7 +219,7 @@ function declineLocalTiers() {
   };
 }
 
-test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls claude-client', async () => {
+test('adhoc: plan is lock-wrapped, the write-agentic tier locks per model call (not as a whole); nothing ever calls claude-client', async () => {
   await withFixtureRepo(async (draftTask) => {
     const { calls, withLockFn } = spyLock();
     const task = { id: 'adhoc-test-1', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
@@ -232,10 +234,12 @@ test('adhoc: plan + the write-agentic tier are lock-wrapped; nothing ever calls 
       },
     });
 
-    // plan + preliminary decompose-check + write agentic = 3 lock cycles, all local.
-    // (The decompose-check returns non-JSON here so the task falls through to the write
-    // tier.)
-    assert.deepEqual(calls, ['start', 'end', 'start', 'end', 'start', 'end']);
+    // plan + preliminary decompose-check = 2 lock cycles, all local. The write agentic tier
+    // takes no whole-pass lock (2026-12-08, the 600 s local-turn wait): each of its model
+    // calls takes its own 'draft' ticket inside runPlanWithTools, so an interactive turn
+    // gets the GPU between them. (The decompose-check returns non-JSON here so the task
+    // falls through to the write tier.)
+    assert.deepEqual(calls, ['start', 'end', 'start', 'end']);
   });
 });
 
@@ -703,7 +707,7 @@ test('adhoc: the write-agentic pass gets no _priorInvestigation when there is no
   });
 });
 
-test('adhoc: every lock-cycle (plan, decompose-check, write-agentic) is fully closed in turn, no nesting', async () => {
+test('adhoc: every lock-cycle (plan, decompose-check) is fully closed in turn, and the write-agentic tier runs with none held', async () => {
   await withFixtureRepo(async (draftTask) => {
     const { calls, withLockFn } = spyLock();
     const task = { id: 'adhoc-test-2', domain: 'adhoc', source: 'manual', title: 'test', promptContext: { rawText: 'do the thing' } };
@@ -724,13 +728,14 @@ test('adhoc: every lock-cycle (plan, decompose-check, write-agentic) is fully cl
 
     assert.equal(result.succeeded, true);
     assert.equal(calls.length % 2, 0, 'all lock cycles closed by the end');
-    assert.ok(calls.length >= 4, 'plan + write agentic each locked');
-    // The write tier runs inside its OWN (single) lock -- the plan/decompose-check locks
-    // are already released, so exactly one `start` is unmatched at that point.
+    assert.ok(calls.length >= 2, 'plan locked');
+    // The write tier holds NO lock of its own (2026-12-08, the 600 s local-turn wait: its
+    // model calls each take a per-call ticket inside runPlanWithTools) and the plan /
+    // decompose-check locks are already released, so no `start` is unmatched at that point.
     const starts = callsAtWriteTier.filter((c) => c === 'start').length;
     const ends = callsAtWriteTier.filter((c) => c === 'end').length;
-    assert.equal(starts - ends, 1);
-    assert.equal(callsAtWriteTier[callsAtWriteTier.length - 1], 'start');
+    assert.equal(starts - ends, 0, 'nothing locked while the write tier runs');
+    assert.deepEqual(calls, callsAtWriteTier, 'the write tier takes no whole-pass lock cycle');
   });
 });
 
@@ -2322,7 +2327,8 @@ test('end to end: an oversized candidate is drafted as a hub-routed split and ap
       const queued = fs.readdirSync(path.join(dir, 'queue', 'adhoc')).map((f) => JSON.parse(fs.readFileSync(path.join(dir, 'queue', 'adhoc', f), 'utf8')));
       assert.equal(queued.length, 2);
       assert.ok(queued.every((k) => k.promptContext.decomposedFrom === 'forensics-fix-e2e-hub-1'));
-      const second = queued.find((k) => k.stacked.seq === 2);
+      assert.ok(queued.every((k) => k.stacked === undefined), 'separate tasks, no shared branch');
+      const second = queued.find((k) => k.dependsOn);
       assert.match(second.promptContext.rawText, /Part 2 of 2/);
       assert.ok(second.dependsOn && second.dependsOn.length === 1);
     });
@@ -4388,7 +4394,7 @@ test('every real call site threads task.id and its own stage name into opts, so 
 // subprocess and simulating an OS-level broken pipe -- the risky, novel part is the
 // listener's own logic (does it swallow EPIPE and exit clean, does it still surface a
 // genuinely different error), not the OS plumbing around it.
-test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set to 0, not crashed, nothing written to stderr', () => {
+test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set to 0, not crashed, and the lost result is reported on stderr', () => {
   const { installStdoutEpipeGuard } = require('./local-draft.js');
   const originalExitCode = process.exitCode;
   const stderrWrites = [];
@@ -4402,7 +4408,8 @@ test('installStdoutEpipeGuard: an EPIPE on stdout is swallowed -- exitCode set t
     err.code = 'EPIPE';
     fakeStream.emit('error', err);
     assert.equal(process.exitCode, 0);
-    assert.deepEqual(stderrWrites, [], 'a clean EPIPE swallow should not print anything');
+    assert.equal(stderrWrites.length, 1, 'an EPIPE swallow reports the lost result on stderr exactly once');
+    assert.match(stderrWrites[0], /\[test-label\] stdout broken pipe \(EPIPE\): result not delivered/);
   } finally {
     process.stderr.write = originalStderrWrite;
     process.exitCode = originalExitCode;

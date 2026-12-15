@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for fact-checker.js's file-existence resolution -- added alongside a real
 // bug fix (found live 2026-07-21): resolveAgainstRepo() only tried repoRoot,
@@ -1250,6 +1251,20 @@ test('checkGroundedValues still flags a name that only looks env-like: myenv.NAM
   assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_ENV_NAME.', context: [' const c = env.CONTEXT_ENV_NAME;'] })), ['CONTEXT_ENV_NAME']);
   assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_ENV_NAME.', context: ['-const c = env.REMOVED_ENV_NAME;'] })), ['REMOVED_ENV_NAME']);
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONSTANT_NAME}`;'])), ['TEMPLATE_CONSTANT_NAME']);
+});
+
+test('checkGroundedValues does not flag a setting name a helper is handed with env, or an _ENV constant holds; other string arguments stay checked', () => {
+  const { checkGroundedValues } = require('./fact-checker.js');
+  const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
+  for (const line of [
+    "+    escalation: { model: setting(env, 'YIELD_ESCALATION_MODEL') },",
+    '+  const m = setting( process.env , "YIELD_ESCALATION_MODEL");',
+    "+const LEDGER_ENV = 'YIELD_ESCALATION_MODEL';",
+  ]) {
+    assert.deepEqual(flagged(envDraft([line], { prose: 'Set YIELD_ESCALATION_MODEL to pick the model.' })), [], line);
+  }
+  assert.deepEqual(flagged(envDraft(["+const v = row('INVENTED_COLUMN_NAME');"])), ['INVENTED_COLUMN_NAME']);
+  assert.deepEqual(flagged(envDraft(["+const v = setting(record, 'INVENTED_COLUMN_NAME');"])), ['INVENTED_COLUMN_NAME']);
 });
 
 // checkGroundedValues: fixture token only in an added test file ---------------------------------------

@@ -57,10 +57,9 @@ async function mountPersistentSidebarPlugins() {
     const aside = document.createElement('aside');
     aside.className = 'plugin-sidebar' + (collapsed ? ' sidebar-collapsed' : '');
     aside.dataset.plugin = plugin.name;
-    const iframe = document.createElement('iframe');
-    iframe.src = `${proxyBase}/${pagePath}`;
-    iframe.title = plugin.description || plugin.name;
-    aside.appendChild(iframe);
+    // Defer iframe creation (and the network connection it opens) to the first
+    // time the sidebar is actually shown. The iframe stays in the DOM after hide
+    // so an in-flight chat turn is not lost.
     layout.appendChild(aside);
 
     const toggle = document.createElement('button');
@@ -69,7 +68,17 @@ async function mountPersistentSidebarPlugins() {
     toggle.dataset.plugin = plugin.name;
     toggle.title = `Show/hide ${plugin.description || plugin.name}`;
     toggle.textContent = plugin.sidebarLabel || 'Chat';
-    toggle.onclick = () => setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
+    toggle.onclick = () => {
+      // Lazy-create the iframe on first show so the sidebar plugin does not
+      // open a network connection until the user actually opens the sheet.
+      if (!aside.querySelector('iframe')) {
+        const iframe = document.createElement('iframe');
+        iframe.src = `${proxyBase}/${pagePath}`;
+        iframe.title = plugin.description || plugin.name;
+        aside.appendChild(iframe);
+      }
+      setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
+    };
     toggle.classList.toggle('sidebar-open', !collapsed);
     document.body.appendChild(toggle);
   }
@@ -99,6 +108,14 @@ async function sendTextToChat(text) {
   await r.json().catch(() => null);
   const aside = document.querySelector(`.plugin-sidebar[data-plugin="${plugin.name}"]`);
   if (aside) {
+    // Ensure the iframe exists before posting (sidebar may not have been shown yet).
+    if (!aside.querySelector('iframe')) {
+      const pagePath = plugin.homePath || 'chat';
+      const iframe = document.createElement('iframe');
+      iframe.src = `${proxyBase}/${pagePath}`;
+      iframe.title = plugin.description || plugin.name;
+      aside.appendChild(iframe);
+    }
     setPluginSidebarCollapsed(aside, document.querySelector(`.plugin-sidebar-toggle[data-plugin="${plugin.name}"]`), false);
     const iframe = aside.querySelector('iframe');
     if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage({ type: 'agent-manager-chat-refresh' }, '*');
@@ -276,6 +293,24 @@ function openGlobalBrainDumpModal() {
   input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
 }
 
+// Text for the new-task dialog when /api/new-task answers 400. Reads the body once as text (never r.json(), which drops a non-JSON
+// body): a JSON message field, else the first paragraph's text, else the tag-stripped text, else 'HTTP <status>'.
+async function newTaskErrorText(response) {
+  const raw = await response.text();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.message === 'string' && parsed.message) return parsed.message;
+  } catch (e) {
+    // not JSON -- fall through to the HTML/text paths
+  }
+  const stripped = (s) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const para = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(raw);
+  if (para && stripped(para[1])) return stripped(para[1]);
+  const all = stripped(raw);
+  if (all) return all;
+  return 'HTTP ' + response.status;
+}
+
 // Mirror of openGlobalBrainDumpModal for filing a new task into a chosen repo. Shares the
 // same modal-backdrop / modal-content pair, so it reuses the close() flow. The dialog has a
 // title input, a repo select populated from /api/projects/history (paths escaped), a
@@ -345,8 +380,9 @@ async function openNewTaskModal() {
         body: JSON.stringify(body),
       });
       if (!r.ok) {
+        if (r.status === 400) throw new Error(await newTaskErrorText(r));
         const err = await r.json().catch(() => ({}));
-        throw new Error(err.description || err.detail || ('HTTP ' + r.status));
+        throw new Error(err.message || err.description || err.detail || ('HTTP ' + r.status));
       }
       const result = await r.json();
       const task = result.task || result;

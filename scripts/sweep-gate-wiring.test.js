@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The watchdog's pool sweep behind src/sweep-gate.js (2026-11-03, ADR-0024). The REAL shipped bash is run against stub node scripts in a throwaway directory:
 // sweep_gate_skips (scripts/agent-manager-common.sh) and the "Pool sweep" block of scripts/queue-watcher.sh (cut out by its own markers and run as it ships).

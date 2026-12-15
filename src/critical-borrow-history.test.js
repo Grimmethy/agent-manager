@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Test for borrowFromProject and critical-borrow-failed history event recording.
 // Run: node --test src/critical-borrow-history.test.js

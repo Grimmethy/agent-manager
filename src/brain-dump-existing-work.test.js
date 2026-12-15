@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for brain-dump-existing-work.js: the deterministic "is this entry's work already a task?" check that
 // brain_dump_sort runs before sorting an entry and again before queueing its task (2026-10-18 incident: duplicates

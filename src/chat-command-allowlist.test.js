@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // propose_command and the allowlist reader (proposal side of the chat write-command feature, 2026-10-25). Run: node --test src/chat-command-allowlist.test.js
 // Nothing here runs a command: proposing only records a proposal.

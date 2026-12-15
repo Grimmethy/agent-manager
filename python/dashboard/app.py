@@ -230,6 +230,8 @@ from app_source_plugin_helpers import (  # noqa: F401
     _validate_catalog_pricing,
     _validate_catalog_source,
     _validate_plugin_tab,
+    _validate_plugin_url,
+    _validate_plugin_process,
     _version_tuple,
     validate_plugin_catalog,
 )
@@ -1325,7 +1327,7 @@ def _work_log_for(task_id: str) -> dict | None:
         return None
 
 
-def _stamp_manual_archive(src, state, reason=None):
+def _stamp_manual_archive(src, state, reason=None, reason_code=None):
     """Records WHAT a manual archive of an unfinished task means, on the record, before it is moved.
 
     Root-caused 2026-09-19: the Archive button only moved the file, so a blocked/needs-clarification task archived by a
@@ -1355,7 +1357,9 @@ def _stamp_manual_archive(src, state, reason=None):
         "detail": f"archived by a human from {state}/ via the dashboard" + (f" -- {why}" if why else ""),
     })
     data["terminalDisposition"] = "abandoned"
-    data["manualArchive"] = {"at": now_iso, "from": state, "reason": why}
+    code = reason_code or "MANUAL"
+    data["reasonCode"] = code
+    data["manualArchive"] = {"at": now_iso, "from": state, "reason": why, "reasonCode": code}
     try:
         src.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -2338,6 +2342,10 @@ def _hub_and_piece_for_branch(qdir, branch, commit_task_ids):
                     break
         if d.get("branch") == branch or piece_id is not None:
             return _summarize_hub(d, hstate), piece_id
+        # A sub-task that was run on its own branch (per-sub-task `branch` field, see
+        # Docs/PARALLEL_HUB_BRANCHES.md) also identifies the hub that owns it.
+        if any(isinstance(st, dict) and st.get("branch") == branch for st in (d.get("subTasks") or [])):
+            return _summarize_hub(d, hstate), None
         sub_ids = {st.get("id") for st in (d.get("subTasks") or []) if isinstance(st, dict)}
         if task_set & sub_ids:
             return _summarize_hub(d, hstate), None
@@ -3536,6 +3544,7 @@ from routes.task_amend import task_amend_bp  # noqa: E402
 from routes.shared_misc import shared_misc_bp  # noqa: E402
 from routes.cloud_meter import cloud_meter_bp  # noqa: E402
 from routes.cloud_dial import cloud_dial_bp  # noqa: E402
+from routes.cloud_cost import cloud_cost_bp  # noqa: E402
 from routes.price_refresh_run import price_refresh_run_bp  # noqa: E402
 from routes.price_refresh_card import price_refresh_card_bp  # noqa: E402
 from routes.feature_rank import feature_rank_bp  # noqa: E402
@@ -3549,7 +3558,12 @@ from routes.context_worker import context_worker_bp  # noqa: E402
 from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
+from routes.concerns import concerns_bp  # noqa: E402
+from routes.schedule import schedule_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
+from routes.stranded_sources import stranded_sources_bp  # noqa: E402
+from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
+from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
 
 app.register_blueprint(reports_bp)
 app.register_blueprint(event_stream_bp)
@@ -3574,7 +3588,10 @@ app.register_blueprint(chat_bp)
 app.register_blueprint(internal_chat_bp)
 app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(failures_bp)
+app.register_blueprint(concerns_bp)
+app.register_blueprint(schedule_bp)
 app.register_blueprint(lane_idle_bp)
+app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
 app.register_blueprint(task_anywhere_other_pipelines_bp)
@@ -3584,6 +3601,7 @@ app.register_blueprint(plugins_bp)
 app.register_blueprint(new_task_bp)
 app.register_blueprint(cloud_meter_bp)
 app.register_blueprint(cloud_dial_bp)
+app.register_blueprint(cloud_cost_bp)
 app.register_blueprint(price_refresh_run_bp)
 app.register_blueprint(price_refresh_card_bp)
 app.register_blueprint(feature_rank_bp)
@@ -3597,6 +3615,8 @@ app.register_blueprint(context_worker_bp)
 app.register_blueprint(task_bp)
 app.register_blueprint(task_amend_bp)
 app.register_blueprint(shared_misc_bp)
+app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp)  # noqa: E702
+register_held_hub_actions(app)
 
 
 def _wait_for_plugin_health(entry: dict, timeout_s: float = 5.0) -> bool:

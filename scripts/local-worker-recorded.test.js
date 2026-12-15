@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // local-worker.sh files a draft result by its flags: recorded -> done/, blocked -> blocked/ (wins), plain success -> review/. The worker runs for real in a
 // sandbox; only src/local-draft.js is replaced by a stub that prints the JSON result in STUB_DRAFT_RESULT (every other src entry is a symlink).
 // Run: node --test scripts/local-worker-recorded.test.js

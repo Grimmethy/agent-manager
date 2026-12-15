@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // gpu_broker_url (agent-manager-common.sh) is the shell twin of gpuBrokerUrl (src/gpu-guard.js): scripts/launch.sh asks the shell one where to POST
 // /api/gpu/yield on an explicit pipeline start, gpu-guard.js asks the JS one on every tick. If they disagreed, the two halves of the Forge-yield

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for AGENT_MANAGER_NODE_SKIP_PREMIUM knob (HUB0591 · 2/3).
 // Covers skipPremiumFrom(env) parsing and eligibleForNode with skipPremium,
@@ -104,7 +105,7 @@ test('claimNext: default (skipPremium off) lends a premiumPriority:true task', (
   const { pipe, pending, nodesDir } = setupClaim();
   const now = Date.now();
   writeTask(pending, 'premium-task', { premiumPriority: true, source: 'manual', domain: 'adhoc' }, 100);
-  const env = makeEnv({ AGENT_MANAGER_NODE_FILTERED_DIRS: pipe });
+  const env = makeEnv({ AGENT_MANAGER_NODES_DIR: nodesDir, AGENT_MANAGER_NODE_FILTERED_DIRS: pipe });
   const skipped = [];
   const result = claimNext({ claimant: 'wok', pipelineDirs: [pipe], env, now, skipped, readRemote: () => '' });
   assert.equal(result.task.id, 'premium-task');
@@ -115,7 +116,7 @@ test('claimNext: skipPremium on refuses premium task and still lends non-premium
   const now = Date.now();
   writeTask(pending, 'premium-task', { premiumPriority: true, source: 'manual', domain: 'adhoc' }, 200);
   writeTask(pending, 'normal-task', { source: 'manual', domain: 'adhoc' }, 100);
-  const env = makeEnv({ AGENT_MANAGER_NODE_FILTERED_DIRS: pipe, [ENV_KEY]: 'true' });
+  const env = makeEnv({ AGENT_MANAGER_NODES_DIR: nodesDir, AGENT_MANAGER_NODE_FILTERED_DIRS: pipe, [ENV_KEY]: 'true' });
   const skipped = [];
   const first = claimNext({ claimant: 'wok', pipelineDirs: [pipe], env, now, skipped, readRemote: () => '' });
   assert.equal(first.task.id, 'normal-task');
@@ -127,8 +128,22 @@ test('claimNext: skipPremium on with premiumPriority:false or missing still lend
   const now = Date.now();
   writeTask(pending, 'false-premium', { premiumPriority: false, source: 'manual', domain: 'adhoc' }, 100);
   writeTask(pending, 'no-priority', { source: 'manual', domain: 'adhoc' }, 50);
-  const env = makeEnv({ AGENT_MANAGER_NODE_FILTERED_DIRS: pipe, [ENV_KEY]: '1' });
+  const env = makeEnv({ AGENT_MANAGER_NODES_DIR: nodesDir, AGENT_MANAGER_NODE_FILTERED_DIRS: pipe, [ENV_KEY]: '1' });
   const skipped = [];
   const first = claimNext({ claimant: 'wok', pipelineDirs: [pipe], env, now, skipped, readRemote: () => '' });
   assert.ok(['false-premium', 'no-priority'].includes(first.task.id));
+});
+
+// Row 2235 of the 2026-12-14 friction run: the claim tests must write their leases into their own temp nodes folder, never the real one.
+test('claimNext writes its lease into the nodes folder the env names and creates nothing under HOME', () => {
+  const { pipe, pending, nodesDir, root } = setupClaim();
+  const fakeHome = path.join(root, 'home');
+  fs.mkdirSync(fakeHome);
+  writeTask(pending, 'normal-task', { source: 'manual', domain: 'adhoc' }, 100);
+  const env = makeEnv({ HOME: fakeHome, AGENT_MANAGER_NODES_DIR: nodesDir, AGENT_MANAGER_NODE_FILTERED_DIRS: pipe });
+  const result = claimNext({ claimant: 'wok', pipelineDirs: [pipe], env, now: Date.now(), skipped: [], readRemote: () => '' });
+  assert.equal(result.task.id, 'normal-task');
+  const leases = JSON.parse(fs.readFileSync(path.join(nodesDir, 'leases.json'), 'utf8'));
+  assert.ok(leases['normal-task'], 'the lease is in the temp nodes folder');
+  assert.equal(fs.existsSync(path.join(fakeHome, '.local')), false, 'nothing was written under HOME (the real ledger path)');
 });

@@ -98,6 +98,48 @@ class NewTaskRoute(unittest.TestCase):
         self.assertEqual(resp.get_json()["title"], "&lt;script&gt;alert(1)&lt;/script&gt;")
         self.assertNotIn("<script>", resp.get_data(as_text=True))
 
+    def test_repo_root_match_works(self):
+        """Posting with a full repoRoot path (primary match key) succeeds even when the
+        label is ambiguous."""
+        # Swap in a registry where both entries share the label "other-repo" but have
+        # different repoRoots.
+        registry = [
+            {"repoRoot": str(self.active_repo), "pipelineDir": str(self.active_pipe),
+             "domainsPath": str(self.active_pipe / "task-domains.json"), "label": "other-repo"},
+            {"repoRoot": str(self.other_repo), "pipelineDir": str(self.other_pipe),
+             "domainsPath": str(self.other_pipe / "task-domains.json"), "label": "other-repo"},
+        ]
+        fake_app = sys.modules["app"]
+        fake_app.read_project_registry = lambda: registry
+
+        resp = self._post(title="t", text="x", repo=str(self.other_repo))
+        self.assertEqual(resp.status_code, 200)
+        files = self._queued(self.other_pipe)
+        self.assertEqual(len(files), 1)
+
+    def test_duplicate_label_returns_400_with_both_reporoots(self):
+        """When two registry entries share a label, posting with that label (not a
+        repoRoot) refuses with 400 and a message listing both repoRoots."""
+        registry = [
+            {"repoRoot": str(self.active_repo), "pipelineDir": str(self.active_pipe),
+             "domainsPath": str(self.active_pipe / "task-domains.json"), "label": "shared-label"},
+            {"repoRoot": str(self.other_repo), "pipelineDir": str(self.other_pipe),
+             "domainsPath": str(self.other_pipe / "task-domains.json"), "label": "shared-label"},
+        ]
+        fake_app = sys.modules["app"]
+        fake_app.read_project_registry = lambda: registry
+
+        resp = self._post(title="t", text="x", repo="shared-label")
+        self.assertEqual(resp.status_code, 400)
+        body = resp.get_json()
+        self.assertIn("message", body)
+        msg = body["message"]
+        self.assertIn(str(self.active_repo), msg)
+        self.assertIn(str(self.other_repo), msg)
+        # Neither queue should have received a task.
+        self.assertEqual(self._queued(self.active_pipe), [])
+        self.assertEqual(self._queued(self.other_pipe), [])
+
 
 if __name__ == "__main__":
     unittest.main()

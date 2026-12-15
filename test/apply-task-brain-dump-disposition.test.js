@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for the brain_dump_disposition dispatch (HUB0119 · 4/4) -- the pieces
 // landing alongside this file:

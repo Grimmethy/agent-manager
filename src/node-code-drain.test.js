@@ -1,11 +1,12 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { drainStep, finishDrain, readLaneStatuses } = require('./node-code-drain.js');
+const { drainStep, finishDrain, readLaneStatuses, workerUnits } = require('./node-code-drain.js');
 const { PENDING_FILE } = require('./node-code-restart.js');
 
 const NEW_SHA = `aaaaaaaa${'b'.repeat(32)}`;
@@ -379,6 +380,48 @@ test('finishDrain dry-run on a no-pipeline node audits launch.sh as skipped and 
     const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.strictEqual(audit.find((l) => l.step === 'launch.sh').result, 'skipped');
   });
+});
+
+test('finishDrain on a no-pipeline node with a pipeline-rule match restarts the worker units and skips launch.sh', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: true });
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_REPO_ROOT: '/repo', AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off', AGENT_MANAGER_CODE_RESTART_WORKER_UNITS: 'am-node-worker-cloud4.service, am-node-worker-cloud5.service' };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, [
+      ['systemctl', '--user', 'restart', 'am-node-worker-cloud4.service'],
+      ['systemctl', '--user', 'restart', 'am-node-worker-cloud5.service'],
+    ]);
+    assert.strictEqual(f.calls.clearPause, 1);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(audit.find((l) => l.step === 'launch.sh').result, 'skipped');
+  });
+});
+
+test('finishDrain on a node with a pipeline runs launch.sh and adds no worker restarts', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false });
+    const f = finishFakes();
+    const env = onEnv({ AGENT_MANAGER_CODE_RESTART_WORKER_UNITS: 'am-node-worker-cloud4.service' });
+    finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    assert.deepStrictEqual(f.calls.run, [['/repo/scripts/launch.sh']]);
+  });
+});
+
+test('finishDrain on a no-pipeline node with the worker setting unset restarts no workers', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: true });
+    const f = finishFakes();
+    const env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, []);
+    assert.strictEqual(f.calls.notify.length, 0);
+  });
+});
+
+test('workerUnits reads the comma-separated setting and defaults to none', () => {
+  assert.deepStrictEqual(workerUnits({}), []);
+  assert.deepStrictEqual(workerUnits({ AGENT_MANAGER_CODE_RESTART_WORKER_UNITS: ' a.service , ,b.service' }), ['a.service', 'b.service']);
 });
 
 test('the failed-restart notice names the step that failed', () => {

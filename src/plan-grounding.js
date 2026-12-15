@@ -17,6 +17,9 @@ const path = require('path');
 
 const PLAN_GROUNDING_MAX_CHARS = 12000;
 const GREP_HITS_MAX_CHARS = 8000;
+// The share of PLAN_GROUNDING_MAX_CHARS kept for grep hits when named files and map matches would otherwise fill it (they used to be cut first because they are
+// appended last). A starting figure: mapStats.droppedByBudget shows how often map files lose room, so it can be tuned from data.
+const GREP_HITS_RESERVED_CHARS = 3000;
 const MAX_IDENTIFIER_QUERIES = 6;
 const ANCHOR_MAX_FILES = 3;
 const ANCHOR_MAX_CHARS_PER_FILE = 4000;
@@ -134,20 +137,29 @@ function buildPlanGrounding(task, opts = {}) {
   if (mapEntries.length) {
     parts.push('', 'CODEBASE MAP MATCHES (from docs/agents/codebase-map.md):', '', renderAnchor(mapEntries));
   }
+  let filesText = parts.join('\n').trim();
+  // Grep hits are budgeted FIRST (they are shown last): they get at least GREP_HITS_RESERVED_CHARS of the bound when present, more when the files leave room,
+  // never more than GREP_HITS_MAX_CHARS; named files and map matches are cut to fit what is left. Markers are counted inside the bound.
+  const GREP_MARKER = '\n...[grep hits truncated]';
+  const GROUNDING_MARKER = '\n...[grounding truncated]';
+  let grepSection = '';
   if (grepHits.length) {
+    const header = 'GREP HITS (repo grep on the identifiers this task names):\n\n';
+    const sep = filesText ? '\n\n' : '';
     let hitText = grepHits.map((h) => {
       const tag = h.root ? `[${path.basename(h.root)}] ` : '';
       return `${tag}${h.file}:${h.line}: ${String(h.text || '').trim()}`;
     }).join('\n');
-    if (hitText.length > GREP_HITS_MAX_CHARS) hitText = `${hitText.slice(0, GREP_HITS_MAX_CHARS)}\n...[grep hits truncated]`;
-    parts.push('', 'GREP HITS (repo grep on the identifiers this task names):', '', hitText);
+    const room = Math.max(GREP_HITS_RESERVED_CHARS, PLAN_GROUNDING_MAX_CHARS - filesText.length);
+    const hitBudget = Math.min(GREP_HITS_MAX_CHARS, room) - sep.length - header.length;
+    if (hitText.length > hitBudget) hitText = `${hitText.slice(0, Math.max(0, hitBudget - GREP_MARKER.length))}${GREP_MARKER}`;
+    grepSection = sep + header + hitText;
   }
-  let text = parts.join('\n').trim();
-  // The marker is counted inside the bound, so the final text never exceeds PLAN_GROUNDING_MAX_CHARS.
-  const GROUNDING_MARKER = '\n...[grounding truncated]';
-  if (text.length > PLAN_GROUNDING_MAX_CHARS) {
-    text = text.slice(0, PLAN_GROUNDING_MAX_CHARS - GROUNDING_MARKER.length) + GROUNDING_MARKER;
+  const filesBudget = PLAN_GROUNDING_MAX_CHARS - grepSection.length;
+  if (filesText.length > filesBudget) {
+    filesText = filesText.slice(0, Math.max(0, filesBudget - GROUNDING_MARKER.length)) + GROUNDING_MARKER;
   }
+  const text = (filesText + grepSection).trim();
   mapStats.droppedByBudget = mapEntries.filter((e) => !text.includes('--- ' + e.path + ' ---')).length;
   if (mapStats.droppedByBudget > 0) mapStats.truncated = true;
 
@@ -186,5 +198,7 @@ module.exports = {
   buildPlanGrounding,
   groundingCovers,
   PLAN_GROUNDING_MAX_CHARS,
+  GREP_HITS_RESERVED_CHARS,
+  GREP_HITS_MAX_CHARS,
   MAX_IDENTIFIER_QUERIES,
 };

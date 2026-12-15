@@ -98,6 +98,16 @@ function preferredLaneIsIdle({ instanceId, instancesDir, lanes, now = Date.now()
 
 
 
+// The note of a 'replaced-by' link that starts 'superseded by ' (written by the pipeline-ops hub worker when a hub's same-goal sibling merged), or null.
+// A record carrying one is not claimed: the work is already merged elsewhere. Nothing is archived or moved; retiring stays the owner's call.
+function supersededNote(task) {
+  const links = task && Array.isArray(task.links) ? task.links : [];
+  for (const l of links) {
+    if (l && l.kind === 'replaced-by' && typeof l.note === 'string' && l.note.startsWith('superseded by ')) return l.note;
+  }
+  return null;
+}
+
 // Why a task stands where it does in the feature-rank order, as one short string for the dashboard. Pure.
 //   premium                      it is premium: rank does not order it
 //   rank 2 (slug)                its feature is ranked
@@ -241,6 +251,11 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
+    const supNote = pinnedWorker === instanceId ? null : supersededNote(task);
+    if (supNote) { // flagged superseded by a merged sibling: skipped like a record pinned elsewhere, and the skip says why
+      if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: supNote });
+      continue;
+    }
     if (pinnedWorker === instanceId) {
       pinned.push({ name, mtimeMs, premium, review: dir === reviewDir });
       continue;

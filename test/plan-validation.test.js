@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for validateTargets and createTestPlan -- the create-field-aware missing-file
 // check (HUB1182). Uses node:test; mirrors the layout of src/adhoc-mechanical-prechecks.test.js.

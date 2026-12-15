@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schedule</title>
+<style>
+  /* One column, no table: a 375 px phone never scrolls sideways. */
+  :root { color-scheme: dark; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  h2 { font-size: 1.05em; margin: 16px 0 4px; }
+  * { box-sizing: border-box; }
+  button { font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; min-height: 44px; padding: 8px 14px; margin-top: 8px; }
+  .card { border: 1px solid #3a4150; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 720px; }
+  .card.attention { border-color: #e0a030; }
+  .meta { color: #9aa3b2; font-size: 0.9em; margin: 4px 0; }
+  .bad { color: #ff8080; white-space: pre-wrap; margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>Schedule</h1>
+<div class="meta" id="state">Loading...</div>
+<div id="errors"></div>
+<div id="jobs"></div>
+<h2 id="pollsTitle">Polls remaining</h2>
+<div id="polls"></div>
+<button type="button" id="refresh">Refresh</button>
+<script>
+(function () {
+  'use strict';
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function when(iso) {
+    if (!iso) return 'never';
+    var minutes = Math.round((Date.parse(iso) - Date.now()) / 60000);
+    var size = Math.abs(minutes);
+    var text = size < 60 ? size + ' min' : size < 2880 ? Math.round(size / 60) + ' h' : Math.round(size / 1440) + ' days';
+    return new Date(iso).toLocaleString() + ' (' + (minutes >= 0 ? 'in ' + text : text + ' ago') + ')';
+  }
+  function card(e) {
+    var bad = e.overdueSince || e.problem || e.lastResult === 'error';
+    var box = el('div', undefined, 'card' + (bad ? ' attention' : ''));
+    box.appendChild(el('strong', e.id));
+    if (e.overdueSince) box.appendChild(el('div', 'OVERDUE since ' + when(e.overdueSince), 'bad'));
+    if (e.problem) box.appendChild(el('div', e.problem, 'bad'));
+    box.appendChild(el('div', 'Next due: ' + (e.nextDueAt ? when(e.nextDueAt) : 'not scheduled')));
+    box.appendChild(el('div', 'Last run: ' + when(e.lastRunAt) + (e.running ? ', running now' : '')));
+    var result = e.lastResult === 'error' ? 'failed (' + e.consecutiveFailures + ' in a row)' : e.lastResult || 'none yet';
+    box.appendChild(el('div', 'Last result: ' + result));
+    if (e.lastResult === 'error' && e.lastError) box.appendChild(el('div', e.lastError, 'bad'));
+    box.appendChild(el('div', e.cadence + ' · ' + e.job, 'meta'));
+    return box;
+  }
+  function draw(data) {
+    var state = data.pipelineStopped ? 'The pipeline is stopped, so nothing runs.'
+      : data.schedulerRunning ? 'The scheduler is running.' : 'The scheduler is NOT running.';
+    document.getElementById('state').textContent = state;
+    var errors = document.getElementById('errors');
+    errors.textContent = '';
+    data.errors.forEach(function (m) { errors.appendChild(el('div', m, 'bad')); });
+    var jobs = document.getElementById('jobs');
+    jobs.textContent = '';
+    data.entries.forEach(function (e) { jobs.appendChild(card(e)); });
+    if (!data.entries.length) jobs.appendChild(el('p', 'No scheduled jobs.', 'meta'));
+    document.getElementById('pollsTitle').textContent = 'Polls remaining (' + data.polls.length + ')';
+    var polls = document.getElementById('polls');
+    polls.textContent = '';
+    data.polls.forEach(function (p) {
+      var box = el('div', undefined, 'card');
+      box.appendChild(el('strong', p.id));
+      box.appendChild(el('div', 'every ' + p.interval + ' · replace with: ' + p.replaceWith, 'meta'));
+      polls.appendChild(box);
+    });
+    if (!data.polls.length) polls.appendChild(el('p', 'None.', 'meta'));
+  }
+  function load() {
+    return fetch('/api/schedule').then(function (response) {
+      return response.json().then(function (json) {
+        if (!response.ok) throw new Error(json.error || ('request failed (' + response.status + ')'));
+        draw(json);
+      });
+    }).catch(function (e) {
+      document.getElementById('state').textContent = 'Could not load the schedule: ' + e.message;
+    });
+  }
+  document.getElementById('refresh').addEventListener('click', load);
+  load();
+}());
+</script>
+</body>
+</html>

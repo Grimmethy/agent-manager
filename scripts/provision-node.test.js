@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // scripts/provision-node.test.js tests the GPU detection, lane selection, registration, and heartbeat wait of scripts/provision-node.sh.
 // Run: node --test scripts/provision-node.test.js
 const test = require('node:test');

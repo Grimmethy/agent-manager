@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
 delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
@@ -1876,4 +1877,40 @@ test('LOCAL_WORKER_PIN_ONLY=1 with a waiting pin returns only that task', () => 
     else process.env.AGENT_MANAGER_PINNED_LANES_DIR = prevPinnedLanes;
     fs.rmSync(pinnedLanesDir, { recursive: true, force: true });
   }
+});
+
+// --- the cloud pass cap audit is cheap: written once per task, lane and pass count, never read back (2026-12-13: it was 41 MB and read per capped task) ---
+test('cloud pass cap audit: several capped tasks give one line each per lane however many ticks run, and the log is never read back', () => {
+  const pendingDir = setupPending();
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-instances-'));
+  for (const id of ['a-capped', 'b-capped', 'c-capped']) writeTask(pendingDir, id, { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(3) });
+  writeTask(pendingDir, 'd-fresh', { source: 'adhoc', humanQueued: true });
+  const lanes = [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }, { id: 'worker-cloud3', cloud: true }];
+  const opts = { lanes, graceMs: 0, instancesDir };
+  const log = path.join(instancesDir, 'cloud-pass-cap-audit.log');
+  const lines = () => capAudit(instancesDir).map((e) => `${e.taskId} ${e.lane} ${e.passes}`);
+  const realRead = fs.readFileSync;
+  let logReads = 0;
+  fs.readFileSync = function (p, ...rest) { if (p === log) logReads += 1; return realRead.call(fs, p, ...rest); };
+  try {
+    for (let tick = 0; tick < 3; tick += 1) {
+      assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud2', opts), ['d-fresh.json']);
+      assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud3', opts), ['d-fresh.json']);
+    }
+    assert.equal(logReads, 0, 'the audit log is never read on a claim check');
+  } finally { fs.readFileSync = realRead; }
+  const once = ['worker-cloud2', 'worker-cloud3'].flatMap((lane) => ['a-capped', 'b-capped', 'c-capped'].map((id) => `${id} ${lane} 3`));
+  assert.deepEqual(lines().sort(), once.sort());
+
+  writeTask(pendingDir, 'b-capped', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(4) });
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  assert.deepEqual(lines().slice(6), ['b-capped worker-cloud2 4'], 'another pass is a new decision, recorded once');
+
+  // Unreadable record of what was written: the decision is recorded again and the claim answer does not change.
+  fs.writeFileSync(path.join(instancesDir, 'cloud-cap-seen', 'worker-cloud2.json'), 'not json');
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud2', opts), ['d-fresh.json']);
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  assert.equal(lines().length, 7 + 3);
+  assert.equal(fs.readdirSync(path.join(instancesDir, 'cloud-cap-seen')).filter((n) => n.endsWith('.tmp')).length, 0);
 });

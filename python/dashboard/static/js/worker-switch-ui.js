@@ -176,5 +176,64 @@ function wireWorkerSwitchButtons(root) {
   root.querySelectorAll('.worker-switch-other').forEach((inp) => {
     inp.onclick = (e) => e.stopPropagation();
   });
+  wireWorkerRestartButtons(root);
   if (typeof renderMachinePauseBar === 'function') renderMachinePauseBar(root); // machine-pause-bar.js, when loaded
+}
+
+// Restart button (HUB1316, 2026-12-08): a planned restart of one lane through POST /api/instances/<id>/restart, so merged lane code goes live from the
+// phone without anyone running `kill`. workerRestartPending remembers the old pid per lane until a heartbeat with a different pid arrives.
+const workerRestartPending = {};
+
+function workerRestartState(inst, pending) {
+  const p = pending && inst ? pending[inst.instanceId] : null;
+  if (!p) return null;
+  const pid = inst.daemonPid != null ? inst.daemonPid : inst.pid;
+  if (pid != null && String(pid) !== String(p.oldPid) && inst.status !== 'restarting' && inst.status !== 'offline') return { done: true, pid };
+  return { done: false, oldPid: p.oldPid };
+}
+
+function buildWorkerRestartHtml(inst, pending) {
+  if (!inst || inst.switchable !== true || !String(inst.instanceId || '').startsWith('worker-')) return '';
+  const id = workerSwitchEsc(inst.instanceId);
+  const state = workerRestartState(inst, pending === undefined ? workerRestartPending : pending);
+  const busy = inst.status === 'working';
+  const title = 'Restarts this lane onto the current code: the watchdog starts it again within about a minute.'
+    + (busy ? ' It is working: the draft in flight stops now and the task resumes after the restart.' : '');
+  const note = state
+    ? (state.done ? '<span class="badge ok worker-restart-note">restarted: pid ' + workerSwitchEsc(state.pid) + '</span>'
+      : '<span class="badge warn worker-restart-note">restarting (was pid ' + workerSwitchEsc(state.oldPid) + ')…</span>')
+    : '';
+  return '<span class="worker-restart-box" data-instance-id="' + id + '"> <button type="button" class="secondary worker-restart-btn" data-instance-id="' + id
+    + '" title="' + workerSwitchEsc(title) + '" style="margin-top:4px"' + (state && !state.done ? ' disabled' : '') + '>↻ Restart</button>'
+    + (note ? ' ' + note : '') + '</span>';
+}
+
+async function restartWorkerLane(instanceId) {
+  let res;
+  let body = {};
+  try {
+    res = await fetch('/api/instances/' + encodeURIComponent(instanceId) + '/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    body = await res.json().catch(() => ({}));
+  } catch (e) {
+    showToast('Could not restart ' + instanceId + ': ' + e.message);
+    return false;
+  }
+  if (!res.ok || !body.ok) {
+    showToast('Could not restart ' + instanceId + ': ' + (body.error || body.description || 'HTTP ' + res.status));
+    return false;
+  }
+  workerRestartPending[instanceId] = { oldPid: body.pid, at: Date.now() };
+  showToast(instanceId + ': restart sent (was pid ' + body.pid + '); the watchdog starts it within about a minute', 'success');
+  await renderWorkers();
+  return true;
+}
+
+function wireWorkerRestartButtons(root) {
+  root.querySelectorAll('.worker-restart-btn').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation(); // the card itself expands on click
+      btn.disabled = true;
+      restartWorkerLane(btn.dataset.instanceId).then((ok) => { if (!ok) btn.disabled = false; });
+    };
+  });
 }

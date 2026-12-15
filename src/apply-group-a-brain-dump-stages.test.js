@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Golden tests for applyBrainDumpSort's outcomes (HUB0085). The function was split into stages (loadAndValidateEntry, classifySortResult, queueResearchTask,
 // queueProjectTask [buildAdhocTaskForEntry, applyDuplicateGate, writeAdhocTask], filePassiveNote) with the original code moved verbatim; these tests pin every outcome

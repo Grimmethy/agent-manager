@@ -54,7 +54,8 @@ def refusal(st, vm):
         reasons.append(f"MemAvailable {avail} MB + {freed} MB freed by the plan is under the {MIN_AVAIL_MB} MB needed ({counted})")
     io = st.get("ioSome10")
     if io is not None and io >= MAX_IO_SOME10:
-        reasons.append(f"I/O pressure (some, 10 s) is {io}%, the limit is under {MAX_IO_SOME10}%")
+        cause = st.get("ioTop") or []   # the busiest processes the script saw while the pressure was over the limit
+        reasons.append(f"I/O pressure (some, 10 s) is {io}%, the limit is under {MAX_IO_SOME10}%" + (f"; producing it now: {', '.join(cause)}" if cause else ""))
     return reasons
 
 

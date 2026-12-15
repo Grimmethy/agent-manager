@@ -18,7 +18,8 @@
 //   - rule: { name: string }
 //
 // Job kinds:
-//   - queue-task: { pipeline: string, priority?: "normal"|"premium" }
+//   - queue-task: { pipeline: string, priority?: "normal"|"premium", title?: string, prompt?: string }
+//     (the scheduler files nothing without a prompt)
 //   - run-command: { command: string, args?: string[], env?: { [k]: string } }
 
 const TIME_RE = /^([01][0-9]|2[0-3]):([0-5][0-9])$/;
@@ -129,6 +130,12 @@ function validateQueueTaskJob(job, index) {
 
   if (typeof job.pipeline !== 'string' || job.pipeline.length === 0) {
     errors.push(`${prefix}.pipeline: must be a non-empty string`);
+  }
+
+  for (const key of ['title', 'prompt']) {
+    if (job[key] !== undefined && (typeof job[key] !== 'string' || job[key].length === 0)) {
+      errors.push(`${prefix}.${key}: must be a non-empty string`);
+    }
   }
 
   if (job.priority !== undefined) {

@@ -399,6 +399,7 @@ function renderTaskDetailModal(task) {
   // section and the timeline is the only hint anything ran. Say it explicitly.
   const emptyPlan = !task.planResponse && /plan pass degenerate/i.test(task.blockedReason || '');
   const emptyImpl = !task.implementResponse && /implement pass degenerate/i.test(task.blockedReason || '');
+  if (typeof principlesDetailHtml === 'function') html += principlesDetailHtml(task);
   if (task.planResponse) html += `<div class="field-label">Plan</div><pre>${escapeHtmlBright(task.planResponse)}</pre>`;
   else if (emptyPlan) html += `<div class="field-label">Plan</div><pre class="meta">(the plan pass returned an empty response — nothing was drafted; see Blocked Reason above)</pre>`;
   if (task.implementResponse && !reportShown) html += `<div class="field-label">Implement</div><pre>${escapeHtmlBright(task.implementResponse)}</pre>`;

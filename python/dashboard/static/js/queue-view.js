@@ -82,11 +82,21 @@ var QueueView = (function () {
     });
   }
 
+  // Pure: what a needs-clarification row shows besides its reason: the first ~120 characters of the open question (one line) and how many options the draft offered.
+  // needsClarification is the record's own object: { reason, openQuestions (text), options: [..] }. Returns { question: '', options: 0 } for anything else.
+  function ncRowSummary(nc) {
+    if (!nc || typeof nc !== 'object') return { question: '', options: 0 };
+    var q = typeof nc.openQuestions === 'string' ? nc.openQuestions.replace(/\s+/g, ' ').trim() : '';
+    var max = 120;
+    return { question: q.length > max ? q.slice(0, max).replace(/\s+\S*$/, '') + '...' : q, options: Array.isArray(nc.options) ? nc.options.length : 0 };
+  }
+
   return {
     load: load,
     render: render,
     filterRows: filterRows,
     rowKey: rowKey,
+    ncRowSummary: ncRowSummary,
     get stats() { return stats; }
   };
 })();

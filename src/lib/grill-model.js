@@ -77,6 +77,23 @@ function grillModelLookup(records, featuresDir) {
   };
 }
 
+// One piece's outcome bucket (a counter name of the groups) and its failure events: a friction-ledger carry row wins over a CARRIED BY HAND record, then merged
+// with no failure ever = cleanFirstPass, merged after a failure = failedThenPassed, else notYetBuilt. Shared with src/lib/drafting-model.js (FF-5).
+function pieceOutcome(rec, { failStages, isCarriedByHand, ledgerModel }) {
+  const history = Array.isArray(rec.history) ? rec.history : [];
+  const fails = history.filter((h) => h && failStages.has(h.stage) && ms(h.at) !== null);
+  const merged = ms(rec.mergedAt) !== null || history.some((h) => h && h.stage === 'merged');
+  const carrier = ledgerModel(rec.id);
+  let bucket;
+  if (carrier === 'opus') bucket = 'carriedByOpus';
+  else if (carrier === 'sonnet') bucket = 'carriedBySonnet';
+  else if (isCarriedByHand(rec.id)) bucket = 'carriedByHand';
+  else if (merged && !fails.length) bucket = 'cleanFirstPass';
+  else if (merged) bucket = 'failedThenPassed';
+  else bucket = 'notYetBuilt';
+  return { bucket, fails };
+}
+
 // records: Map id -> record; modelOf: grillModelLookup(...); isCarriedByHand(id); ledgerModel(id) -> 'sonnet' | 'opus' | null; classifyFirst(rec, event) -> cause.
 function groupByGrillModel({ records, modelOf, since, nowMs, failStages, isCarriedByHand, ledgerModel, classifyFirst }) {
   const parents = new Set();
@@ -93,15 +110,8 @@ function groupByGrillModel({ records, modelOf, since, nowMs, failStages, isCarri
     const g = groups.get(model);
     g.pieces += 1;
     g.taskIds.push(rec.id);
-    const fails = history.filter((h) => h && failStages.has(h.stage) && ms(h.at) !== null);
-    const merged = ms(rec.mergedAt) !== null || history.some((h) => h && h.stage === 'merged');
-    const carrier = ledgerModel(rec.id);
-    if (carrier === 'opus') g.carriedByOpus += 1;
-    else if (carrier === 'sonnet') g.carriedBySonnet += 1;
-    else if (isCarriedByHand(rec.id)) g.carriedByHand += 1;
-    else if (merged && !fails.length) g.cleanFirstPass += 1;
-    else if (merged) g.failedThenPassed += 1;
-    else g.notYetBuilt += 1;
+    const { bucket, fails } = pieceOutcome(rec, { failStages, isCarriedByHand, ledgerModel });
+    g[bucket] += 1;
     if (fails.length) {
       const first = fails.reduce((a, b) => (ms(b.at) < ms(a.at) ? b : a));
       const cause = classifyFirst(rec, first);
@@ -112,4 +122,4 @@ function groupByGrillModel({ records, modelOf, since, nowMs, failStages, isCarri
     .sort((a, b) => b.pieces - a.pieces || a.model.localeCompare(b.model));
 }
 
-module.exports = { featureSlugOf, grillModelOfFeature, grillModelLookup, groupByGrillModel, NONE, MIXED, NO_FEATURE };
+module.exports = { pieceOutcome, featureSlugOf, grillModelOfFeature, grillModelLookup, groupByGrillModel, NONE, MIXED, NO_FEATURE };

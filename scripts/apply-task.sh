@@ -25,7 +25,7 @@ ENV_FILE="${REPO_DIR}/agent-manager.env"
 # ACTIVE project, so sourcing it would silently point this pass back at the active project's queue and repo. Remember the project-scoped values
 # (including "unset": a project without an applyRepoRoot / grepDirs must not inherit the active project's) and restore them after the source.
 declare -A _pool_saved=()
-_pool_keys=(AGENT_MANAGER_REPO_ROOT AGENT_MANAGER_PIPELINE_DIR AGENT_MANAGER_DOMAINS_PATH AGENT_MANAGER_APPLY_REPO_ROOT AGENT_MANAGER_GREP_DIRS AGENT_MANAGER_INSTANCES_DIR)
+_pool_keys=(AGENT_MANAGER_REPO_ROOT AGENT_MANAGER_PIPELINE_DIR AGENT_MANAGER_DOMAINS_PATH AGENT_MANAGER_APPLY_REPO_ROOT AGENT_MANAGER_APPLY_MODE AGENT_MANAGER_APPLY_WORKDIR AGENT_MANAGER_GREP_DIRS AGENT_MANAGER_INSTANCES_DIR)
 if [[ -n "${AGENT_MANAGER_BORROWING_FROM:-}" ]]; then
   for _k in "${_pool_keys[@]}"; do
     if [[ -v "$_k" ]]; then _pool_saved[$_k]="${!_k}"; else _pool_saved[$_k]="__UNSET__"; fi
@@ -51,7 +51,7 @@ fi
 # Dirty-clone quarantine (2026-11-25): the apply clone used to refuse outright when the
 # working tree had uncommitted changes, parking every approved task in queue/blocked/ with
 # no path back until a human noticed. Now we stash the dirty state under a recognisable
-# label, log the quarantine, and let the apply continue on a clean tree. The stash is
+# label, log the quarantine, and let the apply continue on a clean tree (tracked changes only: untracked files stay in place). The stash is
 # recoverable (`git stash list` shows the entry, `git stash pop` restores it) and never
 # discards anything -- a true reset would be reckless against someone's in-progress edits.
 # Only applies to the dedicated apply clone (AGENT_MANAGER_APPLY_REPO_ROOT when set, else
@@ -69,12 +69,23 @@ quarantine_dirty_clone() {
   if [[ -z "$status" ]]; then
     return 0  # clean, nothing to do
   fi
+  # 2026-12-15 (owner decision): untracked files are NEVER stashed. An app that keeps its own content as untracked
+  # files in its checkout (AuthorForge books, 2026-12-09) had them swept into a stash and looked lost for five days.
+  # Only tracked changes are stashed; untracked files stay exactly where they are, and the notice below says so.
+  local untracked tracked
+  untracked="$(printf '%s\n' "$status" | grep -c '^??')"
+  tracked="$(printf '%s\n' "$status" | grep -vc '^??')"
+  if [[ "$untracked" -gt 0 ]]; then
+    printf '[apply-task] quarantine: %s untracked path element(s) in %s left in place (not stashed, nothing moved); the owner decides about them:\n' "$untracked" "$repo" >&2
+    printf '%s\n' "$status" | grep '^??' | head -20 | sed 's/^/[apply-task]   /' >&2
+  fi
+  if [[ "$tracked" -eq 0 ]]; then
+    return 0  # only untracked files: nothing to stash
+  fi
   local stash_msg="agent-manager dirty-apply-clone quarantine $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  printf '[apply-task] quarantine: stashing %s dirty path element(s) in %s as %s\n' \
-    "$(printf '%s' "$status" | wc -l)" "$repo" "$stash_msg" >&2
-  git -C "$repo" stash push -u -m "$stash_msg" >/dev/null 2>&1
-  if [[ $? -eq 0 ]]; then
-    printf '[apply-task] quarantine: working tree clean, stash ref: %s\n' "$stash_msg" >&2
+  printf '[apply-task] quarantine: stashing %s tracked change(s) in %s as %s\n' "$tracked" "$repo" "$stash_msg" >&2
+  if git -C "$repo" stash push -m "$stash_msg" >/dev/null 2>&1; then
+    printf '[apply-task] quarantine: tracked changes stashed (git stash pop restores them), stash ref: %s\n' "$stash_msg" >&2
   else
     printf '[apply-task] quarantine: git stash push failed, leaving dirty state in place\n' >&2
   fi
@@ -220,10 +231,17 @@ mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"
 # queue/blocked with the real reason so a human can triage it instead of the task being
 # silently swallowed and re-applied in an infinite loop.
 ensure_blocked_reason() {
-  local task_path="$1" fallback_note="$2" stderr_capture="$3"
+  local task_path="$1" fallback_note="${2:-}" stderr_capture="${3:-}"
+  local exit_status="${APPLY_EXIT_STATUS:-1}" filtered_stderr="" no_text_reason=""
+  # Drop git housekeeping notices (auto-gc, gc.log) so they never become the stored blockedReason.
+  filtered_stderr="$(printf '%s\n' "$stderr_capture" | grep -v -E 'Auto packing the repository|git help gc|gc\.log' || true)"
+  if [[ -z "${filtered_stderr//[[:space:]]/}" ]]; then
+    filtered_stderr=""
+    no_text_reason="apply failed with no error text (exit code ${exit_status})"
+  fi
   node -e '
     const fs = require("fs");
-    const [p, fallback, stderr] = process.argv.slice(1);
+    const [p, fallback, stderr, noText, rawStderr] = process.argv.slice(1);
     try {
       const task = JSON.parse(fs.readFileSync(p, "utf8"));
       if (task.blockedReason) process.exit(0); // already has a real reason -- nothing to backstop
@@ -234,7 +252,7 @@ ensure_blocked_reason() {
         const lines = stderr.trim().split("\n").slice(-40).join("\n");
         const trimmed = lines.length > 1500 ? lines.slice(0, 1500) + "..." : lines;
         // Check if this is a transient git timeout (keep old behaviour for these)
-        const isTransient = /fatal: unable to access.*timed out|fatal: index pack exited with fatal signal|git timeout|Could not read from remote repository.*Connection timed out|ssh: connect to host.*Operation timed out/i.test(stderr);
+        const isTransient = /fatal: unable to access.*timed out|fatal: index pack exited with fatal signal|git timeout|Could not read from remote repository.*Connection timed out|ssh: connect to host.*Operation timed out/i.test(rawStderr || stderr);
         if (isTransient) {
           reason = `apply-task.sh backstop: transient git timeout -- ${trimmed}`;
         } else {
@@ -256,6 +274,7 @@ ensure_blocked_reason() {
       } else {
         reason = "apply-task.sh backstop: no blockedReason was ever recorded for this failure (likely a SIGKILL mid-apply) and no output was captured either -- check apply-task.log around this task'\''s timestamp for the real cause.";
       }
+      if (!hasStderr && noText) reason = noText;
       task.blockedReason = reason;
       task.blockedStage = task.blockedStage || "apply";
       task.history = Array.isArray(task.history) ? task.history : [];
@@ -264,7 +283,7 @@ ensure_blocked_reason() {
       task.history.push({ stage: "apply-failed", at: new Date().toISOString(), detail: reason });
       fs.writeFileSync(p, JSON.stringify(task, null, 2));
     } catch (e) { /* best-effort -- never block the real mv on this backstop */ }
-  ' "$task_path" "$fallback_note" "$stderr_capture" 2>/dev/null || true
+  ' "$task_path" "$fallback_note" "$filtered_stderr" "$no_text_reason" "$stderr_capture" 2>/dev/null || true
 }
 
 # Split approved tasks into directToMain triage tasks (candidate-doc appends -- batchable
@@ -286,6 +305,7 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
   printf '[apply-task] batching %s directToMain triage task(s) into one commit...\n' "${#direct_files[@]}"
   # Capture stderr separately so we can record it in blockedReason on failure
   batch_result="$(node "${REPO_DIR}/src/apply-task.js" --batch "${direct_files[@]}" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  APPLY_EXIT_STATUS=$?
   batch_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
   rm -f "${TEMP_DIR}/apply-stderr-${$}.tmp"
   # One TSV line per task: <path>\t<succeeded 1|0>\t<needsConfirmation 1|0>\t<coordinating 1|0>\t<note>
@@ -306,6 +326,12 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
       [[ -z "$bpath" ]] && continue
       btid="$(resolve_task_id "$bpath")"
       report_id_mismatch "$bpath" "$btid"
+      # Transient remote failure (apply-task.js recordApplyOutcome -> status 'retryable'): leave the file in approved/
+      # so the next apply run retries it. Not moved to blocked/, and no backstop reason is written.
+      if [[ "$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status==="retryable"?"1":"0")}catch(e){process.stdout.write("0")}' "$bpath")" == "1" ]]; then
+        printf '[apply-task] %s: remote unreachable, left in approved/ for retry -- %s\n' "$btid" "$bnote" >&2
+        continue
+      fi
       if [[ "$bcoordinating" == "1" ]]; then
         move_task_file_locked "$btid" "$bpath" "${COORDINATING_DIR}/${btid}.json"
         printf '[apply-task] %s: coordinating sub-tasks (triage batch) -- %s\n' "$btid" "$bnote"
@@ -314,6 +340,7 @@ if [[ ${#direct_files[@]} -gt 0 ]]; then
         printf '[apply-task] %s: awaiting human confirmation (triage batch) -- %s\n' "$btid" "$bnote"
       elif [[ "$bok" == "1" ]]; then
         move_task_file_locked "$btid" "$bpath" "${DONE_DIR}/${btid}.json"
+        node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${btid}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
         printf '[apply-task] %s: applied (triage batch) -- %s\n' "$btid" "$bnote"
       else
         ensure_blocked_reason "$bpath" "$bnote" "$batch_stderr"
@@ -329,6 +356,7 @@ for file in "${other_files[@]}"; do
   printf '[apply-task] applying %s...\n' "$task_id"
 
   result="$(node "${REPO_DIR}/src/apply-task.js" "$file" 2>"${TEMP_DIR}/apply-stderr-${$}.tmp")"
+  APPLY_EXIT_STATUS=$?
   apply_stderr="$(cat "${TEMP_DIR}/apply-stderr-${$}.tmp")"
   rm -f "${TEMP_DIR}/apply-stderr-${$}.tmp"
   succeeded="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.succeeded?"true":"false")}catch(e){console.log("false")}')"
@@ -342,7 +370,19 @@ for file in "${other_files[@]}"; do
   # Checked before succeeded/failed: it reports succeeded:false but is neither.
   coordinating="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.coordinating?"true":"false")}catch(e){console.log("false")}')"
 
-  if [[ "$coordinating" == "true" ]]; then
+  # A split request that became the last step of its chain goes back to adhoc/ (it waits there on the step before it).
+  requeue="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.requeue?"true":"false")}catch(e){console.log("false")}')"
+
+  # Applied locally, push pending (or a transient remote failure): apply-task.js left status 'retryable', so the file stays in approved/ and the next pass tries again.
+  if [[ "$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status==="retryable"?"1":"0")}catch(e){process.stdout.write("0")}' "$file")" == "1" ]]; then
+    printf '[apply-task] %s: left in approved/ for retry (push pending or remote unreachable) -> %s\n' "$task_id" "$result" >&2
+    continue
+  fi
+
+  if [[ "$requeue" == "true" ]]; then
+    move_task_file_locked "$task_id" "$file" "${QUEUE_DIR}/adhoc/${task_id}.json"
+    printf '[apply-task] %s: cut into a chain, back in adhoc -> %s\n' "$task_id" "$result"
+  elif [[ "$coordinating" == "true" ]]; then
     move_task_file_locked "$task_id" "$file" "${COORDINATING_DIR}/${task_id}.json"
     printf '[apply-task] %s: coordinating sub-tasks -> %s\n' "$task_id" "$result"
   elif [[ "$needs_confirmation" == "true" ]]; then
@@ -350,9 +390,10 @@ for file in "${other_files[@]}"; do
     printf '[apply-task] %s: awaiting human confirmation (delete in batch) -> %s\n' "$task_id" "$result"
   elif [[ "$succeeded" == "true" ]]; then
     move_task_file_locked "$task_id" "$file" "${DONE_DIR}/${task_id}.json"
+    node "${REPO_DIR}/src/hub-done-refresh.js" "$PIPELINE_DIR" "${DONE_DIR}/${task_id}.json" 2>/dev/null || true # a piece reaching done/ refreshes its hub record now, not on the next sweep
     printf '[apply-task] %s: applied -> %s\n' "$task_id" "$result"
   else
-    ensure_blocked_reason "$file" "$apply_stderr"
+    ensure_blocked_reason "$file" "apply failed" "$apply_stderr"
     move_task_file_locked "$task_id" "$file" "${BLOCKED_DIR}/${task_id}.json"
     printf '[apply-task] %s: FAILED -> %s\n' "$task_id" "$result" >&2
   fi

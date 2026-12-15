@@ -340,6 +340,52 @@ function missingAcceptanceGate(ctx) {
   return null;
 }
 
+// Phrases that hand the task's own work to a person instead of doing it (2026-12-09, agent-manager task ...1796786426662).
+const DEFERRED_WORK_RES = [
+  /\b(?:human|manual|owner|operator)[ -]follow[- ]?ups?\b/i,
+  /\bfollow[- ]?ups?\s*:/i,
+  /\bleft (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i,
+];
+
+// "left for the owner" also states what the PROGRAM does with a case it cannot decide (grill bot, review holds, carries): "a question with no task text is left for
+// the owner" is behaviour to build, not work handed over (task ...1797299836607). It is that when a thing the program handles (a question, case, request, row, record,
+// branch, entry, answer, item, verdict, hold, ticket, message) is the subject, in the same clause, of the "left for". "the folder rename is left for the owner" is not.
+const PROGRAM_CASE_LEFT_RE = /\b(?:question|case|request|row|record|branch|entry|answer|item|verdict|hold|ticket|message)s?\b[^.;:]{0,80}\b(?:is|are|stays?|gets?|remains?)\s+left (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i;
+function describesProgramBehaviour(s) { return PROGRAM_CASE_LEFT_RE.test(String(s || '')); }
+
+// The acceptance criteria and acceptance results that defer the task's work to a follow-up, as short strings.
+function deferredWorkLines(task) {
+  const out = [];
+  const seen = (s) => DEFERRED_WORK_RES.some((re) => re.test(s) && !(re === DEFERRED_WORK_RES[2] && describesProgramBehaviour(s)));
+  for (const c of Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []) {
+    const s = String(c || '');
+    if (seen(s)) out.push(`criterion: ${s.slice(0, 200)}`);
+  }
+  for (const a of Array.isArray(task.acceptanceResults) ? task.acceptanceResults : []) {
+    const s = a && typeof a === 'object' ? String(a.result || a.check || '') : String(a || '');
+    if (seen(s)) out.push(`result: ${s.slice(0, 200)}`);
+  }
+  return out;
+}
+
+function deferredWorkGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  // Deferred-work gate (2026-12-09, agent-manager task ...1796786426662): agent-manager-skills-plugin FF-1 "Rename repo" arrived with no ACCEPTANCE; the
+  // planner wrote in-repo criteria that listed the real work (the git remote, the folders) as "human follow-ups", the draft changed one README line and
+  // reported "PASS. Follow-ups: the git remote still points at the claude-skills repo", and three of three votes approved it. A draft whose own
+  // acceptance hands the task's work to a person did not do the task: block before the vote and say the work lies outside the diff, so the task is
+  // re-scoped (needs-clarification) instead of merged as a stand-in. Kill switch AGENT_MANAGER_DEFERRED_WORK_GATE=off.
+  if (String(process.env.AGENT_MANAGER_DEFERRED_WORK_GATE || '').trim().toLowerCase() === 'off') return null;
+  if (resolveSourceName(task) !== 'adhoc' || task.adhocResolution !== 'implemented') return null;
+  const lines = deferredWorkLines(task);
+  if (!lines.length) return null;
+  const reason = `Deterministic gate: deferred-work -- the draft's own acceptance hands part of the task to a follow-up instead of doing it, so the diff does not meet the task (work outside this repo needs a re-scoped task or needs-clarification, not a stand-in diff): ${lines.slice(0, 4).join(' | ')}`.slice(0, 900);
+  task.reviewProvider = 'deterministic-deferred-work';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+}
+
 // The example test file already in a file's folder (the one the redraft note points at), or null.
 // Uses the same listing as review-test-coverage.js: .py -> tests/ or test/ test_*.py; .js/.ts -> same folder, same extension, *.test.*.
 function exampleTestFor(filePath, repoRoot) {
@@ -452,9 +498,9 @@ function runDeterministicGates(base) {
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
   const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
-  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate], ctx2);
+  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, missingCodeShapeGate, testCoverageGate], ctx2);
   if (early2) return { early: early2 };
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };

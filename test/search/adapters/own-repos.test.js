@@ -1,4 +1,5 @@
 'use strict';
+require('../../../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -149,4 +150,16 @@ test('readLastCommitDate resolves with stdout', async () => {
 test('readLastCommitDate handles execFile error', async () => {
   const stubExec = (cmd, args, opts, cb) => cb(new Error('git not found'), '', '');
   await assert.rejects(readLastCommitDate('/x', stubExec), /git not found/);
+});
+
+test('extractSpdxFromLicense reads the full Apache and GPL license texts', () => {
+  assert.equal(extractSpdxFromLicense('                                 Apache License\n                           Version 2.0, January 2004'), 'Apache-2.0');
+  assert.equal(extractSpdxFromLicense('GNU GENERAL PUBLIC LICENSE\n Version 3, 29 June 2007'), 'GPL-3.0');
+});
+
+test('githubUrlFromRemote turns ssh and https remotes into the https GitHub URL and ignores others', () => {
+  const { githubUrlFromRemote } = require('../../../src/search/adapters/own-repos');
+  assert.equal(githubUrlFromRemote('git@github.com:a/b.git'), 'https://github.com/a/b');
+  assert.equal(githubUrlFromRemote('https://github.com/a/b'), 'https://github.com/a/b');
+  assert.equal(githubUrlFromRemote('/media/x/bare.git'), null);
 });

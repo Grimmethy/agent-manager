@@ -7,10 +7,13 @@
 // server accepts nothing but these node routes.
 //
 //   POST /heartbeat    Authorization: Bearer <that node's token>, JSON {id, address?, state, load, freeRamGb, paused, at}
-//                      -> 200 {ok: true, globalPause: bool, serverTime: ISO}
+//                      -> 200 {ok: true, globalPause: bool, serverTime: ISO, concurrencyCap: int|null (the node's record)}
 //                      A node whose behindSince (its codeSha differs from wok's published sha) is older than AGENT_MANAGER_NODE_BEHIND_MIN minutes (default 30) gets ONE
 //                      summary notice per episode (key node-behind:<id>:<stamp>), and one recovered notice (node-behind-recovered:<id>:<stamp>) when it matches again after
 //                      such a notice. Notices are best effort: a failing notifier never changes the reply.
+//                      The reply also carries skillsSha (the skills-repo sha recorded last, src/node-registry.js recordSkillsSha, or null); a node whose skillsSha differs
+//                      for AGENT_MANAGER_NODE_BEHIND_MIN minutes gets one notice per episode too (keys node-skills-behind:<id>:<stamp>, node-skills-recovered:<id>:<stamp>).
+//   POST /skills-sha   JSON {id, sha} -> 200 {ok: true, sha, at, by: id}: a session on that node pushed the skills repo; 400 for a sha that is not 40 hex characters
 //   POST /claim        JSON {id, held?, classes?} -> 200 {ok: true, task, lease, repo} | 200 {ok: true, task: null, retryAfterSec: 60}
 //                      (a paused node always gets the retryAfterSec answer)
 //   POST /event        JSON {id, taskId, event} -> 200 {ok: true}; 400 on an event outside drafted/reviewed/applied/merged/blocked/failed;
@@ -28,7 +31,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behindTooLong, markBehindNotified } = require('./node-registry.js');
+const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha } = require('./node-registry.js');
 const { notify } = require('./notify.js');
 const { readPause } = require('./worker-switch.js');
 const { claimNext } = require('./node-claim.js');
@@ -39,6 +42,7 @@ const { findRecordFile, releaseStaleLeasedTo, reclaimExpired, applyNodeBlock } =
 const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
 const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
@@ -134,13 +138,22 @@ function createServer({
   dispatchRelease: releaseEntry = dispatchRelease,
   releaseUnheldNodeClaims: releaseUnheld = releaseUnheldNodeClaims,
   applyNodeBlock: blockOnWok = applyNodeBlock,
-  pipelineDirs = [],
+  pipelineDirs: pipelineDirsOpt = [],
   settleAskNode: settleAskNodeOpt,
+  settleExpired: settleExpiredFn = settleExpired,
   notify: sendNotice = notify,
 } = {}) {
   const settleAskNode = settleAskNodeOpt ?? makeAskNode({env});
+  // pipelineDirs is an array or a function returning one. A function is called at the start of every claim and settle pass and its answer replaces the
+  // contents of the one array the rest of this server reads, so a project added to projects.json is served without a restart (src/node-pipeline-dirs.js).
+  const pipelineDirs = Array.isArray(pipelineDirsOpt) ? pipelineDirsOpt : [];
+  const refreshPipelineDirs = () => {
+    if (typeof pipelineDirsOpt !== 'function') return;
+    try { const next = pipelineDirsOpt(); if (Array.isArray(next)) pipelineDirs.splice(0, pipelineDirs.length, ...next); } catch (e) { console.error(`node-registry: cannot resolve the pipeline list, keeping the last one: ${e.message}`); }
+  };
+  refreshPipelineDirs();
   // One summary notice per behind episode and one on recovery. Never throws; a failed send is retried by the next heartbeat (nothing is marked).
-  const sendBehindNotices = async (rec) => {
+  const codeNotice = async (rec) => {
     try {
       const stamp = rec.behindSince;
       const short = (sha) => String(sha || 'unknown').slice(0, 8);
@@ -155,6 +168,23 @@ function createServer({
       }
     } catch (e) { console.error(`notify: behind notice for ${rec && rec.id} failed`, e); }
   };
+  // The same, for the skills checkout (skillsBehindSince / skillsBehindNotified).
+  const skillsNotice = async (rec) => {
+    try {
+      const stamp = rec.skillsBehindSince;
+      const short = (sha) => String(sha || 'unknown').slice(0, 8);
+      if (stamp) {
+        const minutes = behindTooLong(stamp, now(), env);
+        if (minutes === null || rec.skillsBehindNotified === stamp) return;
+        await sendNotice({ level: 'summary', key: `node-skills-behind:${rec.id}:${stamp}`, title: `${rec.id} is behind the skills repo`, text: `${rec.id} has skills ${short(rec.skillsSha)} while ${short(readSkillsSha(env))} was pushed, for ${minutes} minutes.` }, { env, now });
+        markBehindNotified(rec.id, stamp, env, 'skillsBehindNotified');
+      } else if (rec.previousSkillsBehindSince && rec.skillsBehindNotified === rec.previousSkillsBehindSince) {
+        await sendNotice({ level: 'summary', key: `node-skills-recovered:${rec.id}:${rec.previousSkillsBehindSince}`, title: `${rec.id} caught up with the skills repo`, text: `${rec.id} has skills ${short(rec.skillsSha)} again, the sha pushed last.` }, { env, now });
+        markBehindNotified(rec.id, null, env, 'skillsBehindNotified');
+      }
+    } catch (e) { console.error(`notify: skills behind notice for ${rec && rec.id} failed`, e); }
+  };
+  const sendBehindNotices = async (rec) => { await codeNotice(rec); await skillsNotice(rec); };
   const handleHeartbeat = async (res, payload) => {
     let rec;
     try {
@@ -166,17 +196,44 @@ function createServer({
     try {
       await sweep(env, now());
     } catch (e) { console.error('sweep: stale-node sweep failed', e); }
+    // A node on the dispatch queue reports its in-flight and blocked tasks with every heartbeat: stale claims for tasks it no longer holds are given back (and a blocked one also leaves a 'node-blocked <node>' entry on wok's record). Never throws; each failed step is logged.
+    if (dispatchNodes().includes(payload.id)) {
+      const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
+      const inflight = cleanIds(payload.inFlight, MAX_INFLIGHT_IDS);
+      const blocked = cleanIds(payload.blocked, MAX_BLOCKED_IDS);
+      try {
+        const released = releaseUnheld(payload.id, inflight, { env, now: now() });
+        for (const taskId of released) {
+          if (!blocked.includes(taskId)) clearLeasedTo(taskId, payload.id, pipelineDirs);
+        }
+        for (const taskId of blocked) {
+          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
+        }
+      } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
+    }
     const pause = readPause('global', env, now());
-    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString() });
+    // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
+    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env) });
+  };
+
+  const handleSkillsSha = async (res, payload) => {
+    let entry;
+    try {
+      entry = recordSkillsSha(payload.sha, payload.id, env, now());
+    } catch (e) {
+      return send(res, 400, { ok: false, error: e.message });
+    }
+    return send(res, 200, { ok: true, ...entry });
   };
 
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
   const onDue = () => { runSettlePass('timer'); };
   const runSettlePass = async (via) => {
+    refreshPipelineDirs();
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
     let settled = null;
     try {
-      settled = await settleExpired({ askNode: settleAskNode, pipelineDirs, now: now(), env });
+      settled = await settleExpiredFn({ askNode: settleAskNode, pipelineDirs, now: now(), env });
       const released = settled.released || [];
       const blocked = settled.blocked || [];
       counts.renewed = settled.renewed.length;
@@ -209,7 +266,10 @@ function createServer({
         console.error('settle: reclaimExpired failed', e);
       }
     }
-    try {
+    // The orphan report reads every task record of every pipeline (about 33,000 files on wok, 20,000 of them in agent-manager's done/) and only logs. On the claim
+    // path it held each claim for ~65 s on wok's loaded disk (2026-12-10), past the node's 30 s bound, while wok still lent the task: three carries ended up leased to
+    // a node that never received them. It runs on the settle timer only; a claim reads no task files for it.
+    if (via !== 'claim') try {
       for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
         console.log(`settle: orphan leasedTo taskId=${o.taskId} node=${o.node}`);
       }
@@ -231,6 +291,7 @@ function createServer({
   const dispatchNodes = () => String(env.AGENT_MANAGER_NODE_DISPATCH || '').split(',').map((id) => id.trim()).filter(Boolean);
 
   const handleClaim = async (res, payload, registered) => {
+    refreshPipelineDirs();
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
     if (registered && registered.paused) return idle();
     await runSettlePass('claim');
@@ -245,6 +306,12 @@ function createServer({
           else clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
+    }
+    // The node's connection can close while the settle pass above runs (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
+    // and sat on a one-hour lease). Nothing is lent to a client that is no longer there; the next claim asks again.
+    if (res.destroyed || !res.socket || res.socket.destroyed) {
+      console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
+      return;
     }
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
     const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
@@ -284,6 +351,7 @@ function createServer({
     '/claim': handleClaim,
     '/event': handleEvent,
     '/release': handleRelease,
+    '/skills-sha': handleSkillsSha,
   };
 
   const server = http.createServer(async (req, res) => {
@@ -324,7 +392,7 @@ if (require.main === module) {
   // The standalone service records node events on the lease ledger and claims from the pipelines named in AGENT_MANAGER_NODE_PIPELINE_DIRS.
   const server = createServer({
     recordEvent: (e) => require('./lease-ledger.js').recordEvent(e.taskId, e.event),
-    pipelineDirs: parsePipelineDirs(process.env.AGENT_MANAGER_NODE_PIPELINE_DIRS),
+    pipelineDirs: () => resolveNodePipelineDirs({ env: process.env }), // `all` and the deny list: src/node-pipeline-dirs.js; read again on every claim
   });
   server.armExistingLeases();
   server.listen(port, host, () => process.stdout.write(`node registry intake listening on ${host}:${port}\n`));

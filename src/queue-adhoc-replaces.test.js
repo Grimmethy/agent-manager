@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // replaces (FF-2 piece 2): a CLI filing whose replaces id exists only under done/ is accepted and written under `replaces`.
 const test = require('node:test');
 const assert = require('node:assert/strict');

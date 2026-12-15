@@ -460,6 +460,24 @@ class ProjectParamTest(AssignTaskTestBase):
         pending = json.loads((self.queue / "pending" / "t-active.json").read_text())
         self.assertNotIn("pinnedWorker", pending)
 
+    def test_assign_task_pins_a_pending_task_from_a_registered_project_to_a_local_lane(self):
+        # Cross-project assign-task to a local lane: the task is found in the registered project's pending/,
+        # stamped for worker-1, and the lane's own queue is left alone. No model call is involved.
+        self._hb("worker-1", status="idle", pass_="idle", pid=None, task_id=None)
+        other_pending = self.other_queue
+        other_pending.mkdir(parents=True, exist_ok=True)
+        obj = {"id": "t-xproj", "title": "Cross project task", "source": "adhoc", "history": []}
+        (other_pending / "t-xproj.json").write_text(json.dumps(obj), encoding="utf-8")
+
+        resp = self._post_with_project("worker-1", "t-xproj", project="other-project")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["pinnedTo"], "worker-1")
+        pinned = json.loads((other_pending / "t-xproj.json").read_text())
+        self.assertEqual(pinned["pinnedWorker"], "worker-1")
+        self.assertTrue(any(h["stage"] == "operator-assigned" for h in pinned["history"]))
+        self.assertFalse((self.queue / "pending" / "t-xproj.json").exists())
+
     # --- assignable-tasks, project branch ---
 
     def test_assignable_tasks_lists_from_project_queue_when_project_given(self):

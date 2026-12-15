@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -276,4 +277,105 @@ test('shelveConcept/shipConcept are safe no-ops for an unknown conceptId', () =>
   assert.equal(shelveConcept(dir, 'concept-does-not-exist', { reason: 'x' }), null);
   assert.equal(shipConcept(dir, 'concept-does-not-exist'), null);
   assert.equal(reopenConcept(dir, 'concept-does-not-exist'), null);
+});
+
+// AC-168 (rebased 2026-12-10): one stable-status guard for the forward mutators.
+test('every forward mutator refuses a shelved or shipped concept and writes nothing; reopen still works', () => {
+  const c = require('./concepts.js');
+  for (const park of ['shelve', 'ship']) {
+    const dir = tmpDir();
+    const concept = c.createConcept({ name: 'Guarded ' + park, description: 'd', kind: 'idea' }, dir);
+    if (park === 'shelve') c.shelveConcept(dir, concept.id, { reason: 'parked' }); else c.shipConcept(dir, concept.id);
+    const before = fs.readFileSync(c.conceptsPath(dir), 'utf8');
+    assert.equal(c.recordConceptResearch(dir, concept.id), null, park + ': research');
+    assert.equal(c.recordConceptBuildTally(dir, concept.id, 'scratch'), null, park + ': tally');
+    assert.equal(c.shelveConcept(dir, concept.id, { reason: 'again' }), null, park + ': shelve');
+    assert.equal(c.shipConcept(dir, concept.id), null, park + ': ship');
+    assert.equal(fs.readFileSync(c.conceptsPath(dir), 'utf8'), before, park + ': nothing written');
+    const reopened = c.reopenConcept(dir, concept.id);
+    assert.ok(reopened && !c.isStableConceptStatus(reopened.status), park + ': reopened');
+    assert.ok(c.recordConceptResearch(dir, concept.id), park + ': mutable again after reopen');
+  }
+});
+
+test('isStableConceptStatus matches the exported stable set, and the set is tested in one place (concept-state.js)', () => {
+  const c = require('./concepts.js');
+  for (const s of ['shelved', 'shipped']) assert.equal(c.isStableConceptStatus(s), true);
+  for (const s of ['open', 'researched', 'in-progress', undefined]) assert.equal(c.isStableConceptStatus(s), false);
+  assert.deepEqual([...c.STABLE_CONCEPT_STATUSES].sort(), ['shelved', 'shipped']);
+  const src = fs.readFileSync(require.resolve('./concepts.js'), 'utf8');
+  const stateSrc = fs.readFileSync(require.resolve('./concept-state.js'), 'utf8');
+  assert.equal((src.match(/STABLE_CONCEPT_STATUSES\.has\(/g) || []).length, 0, 'concepts.js no longer tests the set itself (AC-173)');
+  assert.equal((stateSrc.match(/STABLE_CONCEPT_STATUSES\.has\(/g) || []).length, 1, 'concept-state.js tests it in one place');
+  assert.equal((src.match(/= loadMutableConcept\(pipelineDir, conceptId(, store)?\)/g) || []).length, 4, "the four forward mutators call the shared guard");
+});
+
+// AC-173 (rebased 2026-12-10): status rules in concept-state.js, the CONCEPT-BUILD marker in concept-build-marker.js; concepts.js re-exports both.
+test('concept-state: the forward transitions as pure functions', () => {
+  const st = require('./concept-state.js');
+  assert.equal(st.nextStatusAfterResearch({ status: 'open' }), 'researched');
+  for (const s of ['researched', 'in-progress', 'shelved', 'shipped']) assert.equal(st.nextStatusAfterResearch({ status: s }), s, s);
+  for (const s of ['open', 'researched']) assert.equal(st.nextStatusAfterBuildTally({ status: s }), 'in-progress', s);
+  for (const s of ['in-progress', 'shelved', 'shipped']) assert.equal(st.nextStatusAfterBuildTally({ status: s }), s, s);
+});
+
+test('concepts.js re-exports the state and marker names as the same functions, and keeps applying the transitions', () => {
+  const c = require('./concepts.js');
+  const st = require('./concept-state.js');
+  const mk = require('./concept-build-marker.js');
+  assert.strictEqual(c.STABLE_CONCEPT_STATUSES, st.STABLE_CONCEPT_STATUSES);
+  assert.strictEqual(c.isStableConceptStatus, st.isStableConceptStatus);
+  assert.strictEqual(c.injectConceptBuildInstruction, mk.injectConceptBuildInstruction);
+  assert.strictEqual(c.extractConceptBuildReport, mk.extractConceptBuildReport);
+  assert.strictEqual(c.CONCEPT_BUILD_INSTRUCTION, mk.CONCEPT_BUILD_INSTRUCTION);
+  const dir = tmpDir();
+  const concept = c.createConcept({ name: 'Transitions', description: 'd', kind: 'idea' }, dir);
+  assert.equal(c.recordConceptResearch(dir, concept.id).status, 'researched');
+  assert.equal(c.recordConceptBuildTally(dir, concept.id, 'adapted').status, 'in-progress');
+  const src = fs.readFileSync(require.resolve('./concepts.js'), 'utf8');
+  assert.doesNotMatch(src, /CONCEPT-BUILD:/, 'the marker text lives in concept-build-marker.js');
+});
+
+test('concept-build-marker: the instruction is added once and a report is read back, a missing marker is null', () => {
+  const mk = require('./concept-build-marker.js');
+  const once = mk.injectConceptBuildInstruction('Do X.');
+  assert.ok(once.includes('CONCEPT-BUILD:'));
+  assert.equal(mk.injectConceptBuildInstruction(once), once);
+  const got = mk.extractConceptBuildReport('done\nCONCEPT-BUILD: adapted | used repo y');
+  assert.ok(got.report && got.report.kind === 'adapted', JSON.stringify(got));
+  assert.equal(mk.extractConceptBuildReport('no marker here').report, null);
+});
+
+// AC-208 (rebased 2026-12-10): persistence in concepts-store.js; the concept logic runs against any injected { load, save } store.
+test('the mutators run against an injected in-memory store, without touching the file system or the file lock', () => {
+  const c = require('./concepts.js');
+  let stored = { concepts: [] };
+  let saves = 0;
+  const store = { load: () => JSON.parse(JSON.stringify(stored)), save: (d) => { saves += 1; stored = JSON.parse(JSON.stringify(d)); } };
+  const missing = path.join(os.tmpdir(), 'concepts-no-such-dir-' + process.pid + '-' + Date.now());
+  const made = c.createConcept({ name: 'Injected Topic', description: 'd', kind: 'idea' }, missing, { store });
+  c.createConcept({ name: 'Injected Topic', description: 'd', kind: 'idea' }, missing, { store });
+  assert.equal(stored.concepts.length, 1, 'creating the same concept twice keeps one row');
+  assert.equal(c.recordConceptResearch(missing, made.id, { store }).status, 'researched');
+  assert.equal(c.recordConceptBuildTally(missing, made.id, 'scratch', { store }).status, 'in-progress');
+  assert.equal(c.shelveConcept(missing, made.id, { reason: 'parked', store }).status, 'shelved');
+  assert.equal(c.recordConceptResearch(missing, made.id, { store }), null, 'the stable guard still applies');
+  assert.ok(c.reopenConcept(missing, made.id, { store }));
+  assert.equal(c.shipConcept(missing, made.id, { store }).status, 'shipped');
+  assert.ok(saves >= 6);
+  assert.equal(fs.existsSync(missing), false, 'nothing was written to disk: no concepts.json and no lock file');
+});
+
+test('createJsonStore round-trips the registry and a corrupt file reads as empty; loadConcepts normalises a bad store answer', () => {
+  const c = require('./concepts.js');
+  const dir = tmpDir();
+  const store = c.createJsonStore(dir);
+  assert.equal(store.filePath, c.conceptsPath(dir));
+  const payload = { concepts: [{ id: 'a', name: 'A', status: 'open' }] };
+  store.save(payload);
+  assert.deepEqual(store.load(), payload);
+  fs.writeFileSync(store.filePath, '{not json');
+  assert.deepEqual(store.load(), { concepts: [] });
+  assert.deepEqual(c.loadConcepts(dir, { load: () => null, save: () => {} }), { concepts: [] });
+  assert.deepEqual(c.loadConcepts(dir, { load: () => ({ concepts: 'x' }), save: () => {} }), { concepts: [] });
 });

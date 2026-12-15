@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A task with promptContext.imagePaths reaches Ollama with those pictures on every local call
 // (lib/task-images.js), and an unreadable picture blocks the draft instead of dropping silently.

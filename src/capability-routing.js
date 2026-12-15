@@ -150,8 +150,12 @@ function auditReservation(pipelineDir, instancesDir, entry) {
 // to avoid that lane (task.avoidLanes, honoured by the claim loop's laneAvoided), so the retry goes up a tier instead of looping on the small one.
 // -> the lane id to avoid, or null. Off with AGENT_MANAGER_LANE_ESCALATION=off. Both lanes need a known tier; the biggest lane never escalates.
 const ESCALATION_OUTCOMES = new Set(['timeout', 'degenerate', 'error']);
+const STOPPED_ON_PURPOSE_RE = /lane host [a-z0-9][a-z0-9-]* is paused \(site in use\): model call stopped|the Forge family holds the GPU|cloud lane [A-Za-z0-9._-]+ is switched off: no cloud call was made/;
 function escalationLane(attempt, lanes, env = process.env) {
   if (String(env.AGENT_MANAGER_LANE_ESCALATION || '').trim().toLowerCase() === 'off') return null;
+  // A draft stopped on purpose (the host paused for a site in use, a Forge GPU session, the cloud lane switched off) says nothing about the lane's size: the task is
+  // released without an attempt, so no larger lane is asked to take it (friction 2511). Same message texts local-worker.sh matches.
+  if (attempt && STOPPED_ON_PURPOSE_RE.test(String(attempt.reason || ''))) return null;
   if (!attempt || typeof attempt.lane !== 'string' || !ESCALATION_OUTCOMES.has(classifyOutcome(attempt))) return null;
   const mine = (lanes || []).find((l) => l.id === attempt.lane);
   if (!mine || mine.tier == null) return null;

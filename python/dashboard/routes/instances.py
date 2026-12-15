@@ -203,6 +203,35 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+@instances_bp.route("/api/instances/<instance_id>/restart", methods=["POST"])
+def api_instance_restart(instance_id):
+    """Planned restart of one worker lane (Workers tab Restart button; HUB1316, 2026-12-08): runs scripts/restart-lane.sh, which checks the lane's
+    daemon pid really is local-worker.sh <lane>, writes the restart marker instances/<lane>.restart and sends that one pid SIGTERM. The watchdog starts
+    the lane again at its next tick (no 300 s stale wait); the new pid shows on the card once its first heartbeat lands. Only defined worker lanes
+    (src/lanes.js) can be restarted. 200 {"ok": true, "pid": <old pid>, ...}; 404 unknown lane; 409 {"ok": false, "error"} when the script refused."""
+    from app import instances_dir, worker_lane_ids
+    lanes = worker_lane_ids()
+    if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
+        abort(404, description=f"'{instance_id}' is not a defined worker lane")
+    inst_dir = instances_dir()
+    if inst_dir is None:
+        abort(404, description="no active pipeline")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_INSTANCES_DIR": str(inst_dir)}
+    try:
+        res = subprocess.run(["bash", os.path.join(repo_root, "scripts", "restart-lane.sh"), instance_id],
+                             capture_output=True, text=True, cwd=repo_root, env=env, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return jsonify({"ok": False, "lane": instance_id, "error": f"could not run restart-lane.sh: {e}"}), 500
+    try:
+        body = json.loads((res.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        body = {"ok": False, "lane": instance_id, "error": (res.stderr or res.stdout or "restart-lane.sh printed nothing").strip()[:300]}
+    if body.get("ok"):
+        body["note"] = "the watchdog starts the lane again at its next tick"
+    return jsonify(body), (200 if body.get("ok") else 409)
+
+
 def _run_pinned_lane_cli(args):
     """Run src/pinned-lane-cli.js (the one place that switches a cloud lane on for a pin and off again) and return (http status, parsed json).
     The CLI prints exactly one JSON line; exit 1 with {"error": ...} means it refused (nothing was changed). Pin and unpin are rare operator
@@ -533,18 +562,30 @@ def api_instance_assignable_tasks(instance_id):
     script = PACKAGE_ROOT / "src" / "next-claimable-task.js"
     if not script.is_file():
         return jsonify({"items": []})
-    try:
+    env = {**os.environ, **read_env_file(ENV_FILE_PATH)}
+
+    def scan(qd, lane):
         cp = subprocess.run(
-            ["node", str(script), "--list-assignable", str(qdir), instance_id],
-            capture_output=True, text=True, timeout=15,
-            env={**os.environ, **read_env_file(ENV_FILE_PATH)},
+            ["node", str(script), "--list-assignable", str(qd), lane],
+            capture_output=True, text=True, timeout=15, env=env,
         )
-        items = json.loads((cp.stdout or "[]").strip() or "[]")
+        return json.loads((cp.stdout or "[]").strip() or "[]")
+
+    try:
+        # One scan per (queue, lane) and one hub lookup per task, reused while the queue's own change signature is unchanged
+        # (assignable_cache.py; task ...-1796124166626: the per-lane, per-poll rescans made the poll burst take ~15.8 s).
+        import assignable_cache
         from app import _hub_label_index, get_hub_data_provider
-        hub_index = _hub_label_index(qdir)
         hub_data = get_hub_data_provider()
-        for it in items:
-            it["hub"] = hub_data.hub_info_for_task(it.get("id"), index=hub_index, qdir=qdir)
+        index_box = []
+
+        def hub_lookup(task_id):
+            if not index_box:
+                index_box.append(_hub_label_index(qdir))
+            return hub_data.hub_info_for_task(task_id, index=index_box[0], qdir=qdir)
+
+        signature = assignable_cache.queue_signature(qdir, extra_paths=(ENV_FILE_PATH,))
+        items = assignable_cache.assignable_items(qdir, instance_id, signature, scan, hub_lookup)
     except Exception as e:  # noqa: BLE001 -- best-effort; an empty list is a safe fallback for a dropdown
         print(f"[assignable-tasks] failed for {instance_id} (non-fatal): {e}", file=sys.stderr, flush=True)
         items = []

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0274-05: applyTask for the brain_dump_resolution_check domain records a verdict on ONE brain-dump entry and nothing else (flag only).
 // End to end against a real temp brain-dump.json, the same shape as test/apply-task-brain-dump-disposition.test.js.
