@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for src/draft-quota.js. No network: nothing here calls Ollama (the host Ollama port is never touched). HOME and every state path are temp dirs.
 const test = require('node:test');
 const assert = require('node:assert/strict');

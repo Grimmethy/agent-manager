@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/dispatch-tick.js (FF-12). Every CLI run points AGENT_MANAGER_DISPATCH_QUEUE and AGENT_MANAGER_PROJECTS_PATH at temp files:
 // the live ~/.local/state queue and projects.json are never read or written.

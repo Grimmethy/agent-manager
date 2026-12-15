@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 process.env.AGENT_MANAGER_LOCAL_GPU = '3090'; // lane ids: worker-3090 (+ worker-p40 when the P40 vars are set) -- src/lanes.js
 const test = require('node:test');
