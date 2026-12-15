@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-deterministic-gates.js: the deterministic gates of runReview that run after the fact-check (P6.4b). Each gate directly, the runner's order and
 // outputs, and end-to-end calls through reviewTask() that pin what the call site hands the runner.

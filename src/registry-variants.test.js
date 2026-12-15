@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // `node src/capability-ledger.js --with-variants` annotates scorecard rows with the registry's variantOf parent through a child process
 // (registry-variants.js), so capability-ledger.js does not import task-sources.js (roadmap P5). These tests run the real child and the real CLI.
