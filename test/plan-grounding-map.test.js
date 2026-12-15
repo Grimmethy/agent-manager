@@ -218,6 +218,64 @@ test('reserve: when the files are small, grep hits may use more than the reserve
   } finally { restoreMatcher(); }
 });
 
+// FF-3/3b (context-system-core): a map citation contributes its cited window, not the head of the file.
+function mapRowRepo(citeText, files) {
+  return makeRepo(Object.assign({ 'docs/agents/codebase-map.md': '# Map\n\n| Mapped thing | `' + citeText + '` |\n' }, files));
+}
+function runMapped(repoRoot) {
+  const prev = process.env.AGENT_MANAGER_MAP_GROUNDING;
+  delete process.env.AGENT_MANAGER_MAP_GROUNDING;
+  restoreMatcher();
+  try {
+    return grounding.buildPlanGrounding({ source: 'manual', promptContext: { rawText: 'Change the mapped thing now' } }, { repoRoot });
+  } finally {
+    if (prev !== undefined) process.env.AGENT_MANAGER_MAP_GROUNDING = prev;
+  }
+}
+const numbered = (n) => Array.from({ length: n }, (_, i) => 'line' + (i + 1)).join('\n');
+
+test('FF-3/3b: a ranged citation contributes its lines plus 10 of context each side', () => {
+  const repoRoot = mapRowRepo('src/big.js:15-16', { 'src/big.js': numbered(30) });
+  const out = runMapped(repoRoot);
+  assert.deepStrictEqual(out.mapPaths, ['src/big.js']);
+  const expected = Array.from({ length: 22 }, (_, i) => 'line' + (i + 5)).join('\n');
+  assert.ok(out.text.includes('```\n' + expected + '\n```'), out.text);
+  assert.ok(!out.text.includes('line27'));
+  assert.ok(!out.text.includes('line4\n'));
+});
+
+test('FF-3/3b: a #symbol citation contributes the definition block, at most 80 lines', () => {
+  const body = Array.from({ length: 100 }, (_, i) => '  step' + i + '();');
+  const src = ['const pad = 1;', 'function target(x) {'].concat(body, ['}']).join('\n');
+  const repoRoot = mapRowRepo('src/sym.js#target', { 'src/sym.js': src });
+  const out = runMapped(repoRoot);
+  const block = out.text.slice(out.text.indexOf('--- src/sym.js ---'));
+  assert.ok(block.includes('function target(x) {'));
+  assert.ok(!block.includes('const pad = 1;'));
+  assert.ok(block.includes('  step78();'));
+  assert.ok(!block.includes('  step79();'));
+});
+
+test('FF-3/3b: a plain citation still contributes the head of the file', () => {
+  const content = 'x\n'.repeat(3000);
+  const repoRoot = mapRowRepo('src/plain.js', { 'src/plain.js': content });
+  const out = runMapped(repoRoot);
+  assert.ok(out.text.includes('```\n' + content.slice(0, 4000) + '\n```'));
+});
+
+test('FF-3/3b: an out-of-range citation is clamped to the file and does not throw', () => {
+  const repoRoot = mapRowRepo('src/short.js:5-99', { 'src/short.js': 'a\nb\nc\n' });
+  const out = runMapped(repoRoot);
+  assert.ok(out.text.includes('```\na\nb\nc\n\n```'), out.text);
+});
+
+test('FF-3/3b: windowFor returns null without a citation and clamps a range past the end', () => {
+  const { windowFor } = require('../src/codebase-map-grounding.js');
+  assert.equal(windowFor('a\nb', null), null);
+  assert.equal(windowFor('a\nb', { range: null, symbol: null }), null);
+  assert.equal(windowFor('a\nb', { range: { start: 9, end: 9 }, symbol: null }), 'a\nb');
+});
+
 test('GREP_HITS_RESERVED_CHARS is exported and is 3000', () => {
   assert.equal(grounding.GREP_HITS_RESERVED_CHARS, 3000);
 });
