@@ -9,6 +9,9 @@ bad argument is 400.
 GET and POST /api/work-queue/feature-order read and save Feature Forge's own feature order (the featureforge plugin's /api/features/order, on the address the
 plugin manifest names), for the page's drag: Feature Forge stays the one owner of that order. A Feature Forge that cannot be reached is 502 with a message.
 
+POST /api/work-queue/pin {id, number, note} pins a row to a number on the shared number line; a null number removes the pin. src/work-queue-pins.js owns the
+pins file; a bad id or number is 400.
+
 The join lives in src/work-queue-data.js only: the route runs it with the arguments on stdin. The one thing kept between requests is its record index file.
 """
 import json
@@ -23,28 +26,29 @@ from flask import Blueprint, jsonify, request
 work_queue_bp = Blueprint("work-queue-bp", __name__)
 
 DATA_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "work-queue-data.js"
+PINS_JS = DATA_JS.with_name("work-queue-pins.js")
 NODE_TIMEOUT_S = 15  # as routes/feature_rank.py
 FORGE_TIMEOUT_S = 30  # as the plugin proxy's default read timeout
 
 
-def _run_node(stdin_text):
+def _run_node(stdin_text, script=None):
     env = os.environ.copy()
     if not env.get("AGENT_MANAGER_PROJECTS_REGISTRY_PATH"):
         import app
 
         env["AGENT_MANAGER_PROJECTS_REGISTRY_PATH"] = str(app.PROJECT_REGISTRY_PATH)
-    return subprocess.run(["node", str(DATA_JS)], input=stdin_text, capture_output=True, text=True, timeout=NODE_TIMEOUT_S, env=env)
+    return subprocess.run(["node", str(script or DATA_JS)], input=stdin_text, capture_output=True, text=True, timeout=NODE_TIMEOUT_S, env=env)
 
 
-def answer(args, run=None):
+def answer(args, run=None, name="work-queue-data.js"):
     """(payload, http status) for the query arguments. Never raises; a failure is logged by the caller's status and says what happened."""
     try:
         done = (run or _run_node)(json.dumps(args))
         data = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
     except Exception as exc:  # noqa: BLE001 - node missing, timed out or answered something that is not JSON
-        return {"ok": False, "error": ("work-queue-data.js could not be run: %s" % exc)[:300]}, 500
+        return {"ok": False, "error": ("%s could not be run: %s" % (name, exc))[:300]}, 500
     if not isinstance(data, dict):
-        return {"ok": False, "error": ((done.stderr or "").strip() or "work-queue-data.js answered nothing")[:300]}, 500
+        return {"ok": False, "error": ((done.stderr or "").strip() or "%s answered nothing" % name)[:300]}, 500
     if data.get("ok") is True:
         return data, 200
     status = data.get("status") if data.get("status") in (400, 500) else 500
@@ -130,4 +134,14 @@ def api_work_queue_save_feature_order():
     if not isinstance(order, list) or not all(isinstance(s, str) and s for s in order):
         return jsonify({"ok": False, "error": "order must be a list of feature slugs"}), 400
     payload, code = feature_order(order)
+    return jsonify(payload), code
+
+
+@work_queue_bp.route("/api/work-queue/pin", methods=["POST"])
+def api_work_queue_pin():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or "number" not in body:
+        return jsonify({"ok": False, "error": "the body must have an id and a number (null removes the pin)"}), 400
+    args = {"action": "remove" if body["number"] is None else "set", "id": body.get("id"), "number": body["number"], "note": body.get("note")}
+    payload, code = answer(args, run=lambda text: _run_node(text, PINS_JS), name=PINS_JS.name)
     return jsonify(payload), code

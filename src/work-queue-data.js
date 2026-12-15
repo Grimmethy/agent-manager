@@ -5,7 +5,8 @@
 // ledger row. The list is never re-sorted: the order is the order file's (nested items follow their parent, as the row model places them). FF-6 adds every
 // task the order file does not name, after it, newest first (src/work-queue-records.js: the list comes from the queue folders, with a small index file of
 // titles that is the one thing this writes); the queue filters and the search are the module's (queue-filter.js). Done tasks the order file does not name
-// are in the Done filter only.
+// are in the Done filter only. The owner's pins (src/work-queue-pins.js) are applied to the order before anything else, so a pin shows at once, without
+// waiting for the overseer's next pass.
 //
 // CLI (python/dashboard/routes/work_queue.py runs it): JSON arguments {page, pageSize, kinds, severity, filter, q, project, activeDir, countsOnly} on stdin,
 // one JSON line on stdout: {ok: true, rows, totalCount, page, pageSize, counts, filterCounts, note} or {ok: false, status: 400|500, error}.
@@ -17,6 +18,7 @@ const { buildRows } = require('../python/dashboard/static/js/work-queue/row-mode
 const { countsOf } = require('../python/dashboard/static/js/work-queue/list-paging.js');
 const { FILTERS, matchesFilter, countFilters, searchRows } = require('../python/dashboard/static/js/work-queue/queue-filter.js');
 const records = require('./work-queue-records.js');
+const pins = require('./work-queue-pins.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 
 const PAGE_SIZE = 50; // "a page of about 50 rows plus counts, never all rows at once"
@@ -138,6 +140,26 @@ function readArgs(args) {
   };
 }
 
+// The order file's rows with the owner's pins applied (an open task the order does not name can be pinned too). A pins file that cannot be read never costs
+// the list: it is shown without pins and the note says so.
+function pinnedOrder(orderRows, found, env) {
+  let list;
+  try { list = pins.readPins(env); } catch (e) { return { rows: orderRows, note: e.message }; }
+  const open = new Set(found.filter((r) => r.state !== 'done').map((r) => r.id));
+  return { rows: pins.applyPins(orderRows, list, { exists: (id) => open.has(id) }), note: null };
+}
+
+// A blocking fix is drawn directly above what it blocks. A pin wins over that: a pinned row, and a row that blocks one, keep the places the pins gave them.
+function withoutBlockMoves(rows) {
+  const pinned = new Set(rows.filter((r) => r && r.pinned).map((r) => r.id));
+  if (!pinned.size) return (input) => input;
+  for (const r of rows) if (r && pinned.has(r.parent)) pinned.add(r.id);
+  return (input) => {
+    if (!input || !input.blocks || !(input.pinned || [].concat(input.blocks).some((id) => pinned.has(id)))) return input;
+    return Object.assign({}, input, { blocks: undefined });
+  };
+}
+
 // The whole list: the order file's rows, each with the task record it names, then every task it does not name, newest first. Rows are
 // {input (what the row model reads), record, statuses (what the queue filters read), ranked}.
 function wholeList(orderRows, found, scopedToProject) {
@@ -168,6 +190,10 @@ function wholeList(orderRows, found, scopedToProject) {
 // Joins one row of the asked page with what is known about it. `note` counts what was shown with less than the full data.
 function joinRow(row, item, ctx, note) {
   const out = Object.assign({}, row, { title: row.id, status: null, state: null, rank: row.number, featureSlug: null, blocks: [].concat((item.raw && item.raw.blocks) || []), project: null, adhocShaped: false, friction: ctx.friction.get(row.id) || null });
+  if (item.raw && item.raw.pinned) {
+    out.pinned = item.raw.pinned;
+    out.pinNote = item.raw.pinNote || '';
+  }
   if (row.kind === 'feature') {
     const entry = featureEntry(ctx.features, row.id);
     if (!entry) note.noRecord += 1;
@@ -206,7 +232,8 @@ function workQueuePage(args = {}, env = process.env) {
   const projects = records.scoped(registry, asked.project, asked.activeDir);
   const scopedToProject = asked.project !== 'all';
   const found = records.summarize(records.listRecords(projects), env, { prune: !scopedToProject });
-  const list = wholeList(orderRows, found, scopedToProject);
+  const owner = pinnedOrder(orderRows, found, env);
+  const list = wholeList(owner.rows, found, scopedToProject);
 
   const filterCounts = countFilters(list.map((i) => ({ kind: i.input && i.input.kind, status: i.statuses })));
   // The view: with a filter, its rows; without one, everything but the done tasks the order file does not name.
@@ -221,8 +248,9 @@ function workQueuePage(args = {}, env = process.env) {
   // id is put back on the row that comes out.
   const items = new Map();
   const taken = new Map();
+  const model = withoutBlockMoves(owner.rows);
   const inputs = view.map((i) => {
-    let input = flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input;
+    let input = model(flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input);
     const id = input && input.id;
     const n = taken.get(id) || 0;
     if (i.record) {
@@ -268,6 +296,7 @@ function workQueuePage(args = {}, env = process.env) {
     hubCache,
   };
   const note = { malformed: built.malformed, noRecord: 0, unreadable: 0, withoutFields: 0 };
+  if (owner.note) note.pins = owner.note;
   return { rows: slice.map((r) => joinRow(r, itemFor.get(r), ctx, note)), totalCount: matching.length, page: asked.page, pageSize: asked.pageSize, counts, filterCounts, note };
 }
 

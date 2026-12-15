@@ -235,3 +235,46 @@ test('renderMain asks before it draws, switchToTab says what was tapped, and a r
   assert.match(read('core-ui.js'), /function switchToTab\(key\) \{\n  if \(typeof workQueueTabAsked === 'function'\) workQueueTabAsked\(key\);/);
   assert.match(read('queue-tab.js'), /await \(activeTab === state \? renderQueueTab\(state\) : renderMain\(\)\);/);
 });
+
+test('the pin form saves the number and note, then draws the list again; a refusal stays on the form; Unpin sends null', async () => {
+  const posts = [];
+  let answer = { status: 400, body: { ok: false, error: 'number must be a positive whole number' } };
+  const w = world(ok);
+  const get = w.deps.fetch;
+  w.deps.fetch = async (url, options) => {
+    if (url !== '/api/work-queue/pin') return get(url, options);
+    posts.push(JSON.parse(options.body));
+    return { ok: answer.status < 300, status: answer.status, json: async () => answer.body };
+  };
+  let seen;
+  w.deps.host = Object.assign({}, host, { createWorkQueueAdapter: (deps) => { seen = deps; return host.createWorkQueueAdapter(deps); } });
+  await showWorkQueue(w.deps);
+  const sheet = w.main.children[0].children[3];
+  const [title, numberLabel, noteLabel, said, save, unpin, cancel] = sheet.children;
+  const number = numberLabel.children[0];
+  const note = noteLabel.children[0];
+  assert.equal(sheet.hidden, true);
+  seen.pin({ id: 'alpha', title: 'Alpha', number: '2' });
+  assert.deepEqual([sheet.hidden, title._text, number.value, unpin.hidden], [false, 'Alpha (now #2)', '2', true]);
+  number.value = '0';
+  await save.onclick();
+  assert.equal(posts.length, 0);
+  number.value = '1';
+  note.value = 'first';
+  await save.onclick();
+  assert.deepEqual([posts[0], sheet.hidden], [{ id: 'alpha', number: 1, note: 'first' }, false]);
+  assert.match(said.textContent, /Not saved: number must be/);
+  answer = { status: 200, body: { ok: true, pins: [] } };
+  const before = w.calls.filter((u) => u.startsWith('/api/work-queue?')).length;
+  await save.onclick();
+  assert.equal(sheet.hidden, true);
+  assert.equal(w.calls.filter((u) => u.startsWith('/api/work-queue?')).length, before + 1);
+  seen.pin({ id: 'alpha', title: 'Alpha', number: '1', pinned: 1, pinNote: 'first' });
+  assert.deepEqual([unpin.hidden, note.value], [false, 'first']);
+  await unpin.onclick();
+  assert.deepEqual(posts.at(-1), { id: 'alpha', number: null, note: 'first' });
+  seen.pin({ id: 'alpha', title: 'Alpha', number: '2.1' });
+  assert.equal(number.value, '');
+  cancel.onclick();
+  assert.equal(sheet.hidden, true);
+});

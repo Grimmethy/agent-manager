@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app  # noqa: E402
 from routes import work_queue  # noqa: E402
 
-_KEYS = ("AGENT_MANAGER_WORK_QUEUE_INDEX", "AGENT_MANAGER_ORDER_FILE", "AGENT_MANAGER_PROJECTS_REGISTRY_PATH", "AGENT_MANAGER_FRICTION_LEDGER", "AGENT_MANAGER_FEATURES_DIR")
+_KEYS = ("AGENT_MANAGER_WORK_QUEUE_INDEX", "AGENT_MANAGER_ORDER_FILE", "AGENT_MANAGER_PROJECTS_REGISTRY_PATH", "AGENT_MANAGER_FRICTION_LEDGER", "AGENT_MANAGER_FEATURES_DIR", "AGENT_MANAGER_WORK_QUEUE_PINS")
 
 
 class WorkQueueRouteTests(unittest.TestCase):
@@ -26,6 +26,7 @@ class WorkQueueRouteTests(unittest.TestCase):
         os.environ["AGENT_MANAGER_FRICTION_LEDGER"] = str(self.dir / "ledger.jsonl")
         os.environ["AGENT_MANAGER_FEATURES_DIR"] = str(self.dir / "features")
         os.environ["AGENT_MANAGER_WORK_QUEUE_INDEX"] = str(self.dir / "index.json")
+        os.environ["AGENT_MANAGER_WORK_QUEUE_PINS"] = str(self.dir / "pins.json")
         app.PROJECT_REGISTRY_PATH = self.dir / "projects.json"
         pipeline = self.dir / "p"
         app.PROJECT_REGISTRY_PATH.write_text(json.dumps([{"label": "p", "pipelineDir": str(pipeline)}]))
@@ -76,6 +77,17 @@ class WorkQueueRouteTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/work-queue/counts?project=active").get_json()["filterCounts"]["all"], 1)
         finally:
             app.queue_dir = saved
+
+    def test_a_pin_is_saved_shown_on_the_row_and_removed(self):
+        self.order(3)
+        res = self.client.post("/api/work-queue/pin", json={"id": "t3", "number": 1, "note": "now"})
+        self.assertEqual((res.status_code, res.get_json()["ok"]), (200, True))
+        row = self.client.get("/api/work-queue").get_json()["rows"][0]
+        self.assertEqual((row["id"], row["number"], row["pinned"], row["pinNote"]), ("t3", "1", 1, "now"))
+        self.assertEqual(self.client.post("/api/work-queue/pin", json={"id": "t3", "number": 0}).status_code, 400)
+        self.assertEqual(self.client.post("/api/work-queue/pin", json={"id": "t3"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/work-queue/pin", json={"id": "t3", "number": None}).get_json()["pins"], [])
+        self.assertEqual(self.client.get("/api/work-queue").get_json()["rows"][0]["id"], "t1")
 
     def test_missing_and_corrupted_order_file_are_500(self):
         for url in ("/api/work-queue", "/api/work-queue/counts"):
