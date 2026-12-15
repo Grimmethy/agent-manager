@@ -59,7 +59,7 @@ def lane_fields_for(instance_id, lane_defs):
 @instances_bp.route("/api/instances")
 def api_instances():
     from app import (
-        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids,
+        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids, _heartbeat_owner_alive,
         instances_dir, parse_hb_timestamp, read_json_safe, worker_lane_defs,
     )
     results = []
@@ -88,6 +88,8 @@ def api_instances():
                 "stateAgeSeconds": round(state_age) if state_age is not None else None,
                 "stale": age is not None and age > threshold,
                 "staleThresholdSeconds": threshold,
+                # Is the daemon behind a stale heartbeat still running? The Workers tab says "idle, waiting" for a live one and "dead" for a gone one. None when not stale.
+                "processAlive": _heartbeat_owner_alive(data) if age is not None and age > threshold else None,
             })
     # Fill in a placeholder "offline" card for every daemon launch.sh would normally start
     # but that has no (fresh-enough) heartbeat file on disk -- previously the Workers tab

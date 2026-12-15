@@ -82,6 +82,20 @@ test('restart-lane.sh refuses a pid that is not local-worker.sh <lane>, signals 
   assert.ok(alive(other.pid) && alive(sibling.pid), 'nothing was signalled');
 });
 
+test('restart-lane.sh on a lane whose daemon is already gone writes the marker, signals nothing and says alreadyGone', async (t) => {
+  const dir = tmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const done = spawn('true', [], { stdio: 'ignore' });
+  await new Promise((r) => done.on('exit', r));
+  fs.writeFileSync(path.join(dir, 'worker-zz.json'), JSON.stringify({ instanceId: 'worker-zz', daemonPid: done.pid }));
+  const r = runScript('worker-zz', dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.out.ok, true);
+  assert.equal(r.out.alreadyGone, true);
+  assert.equal(r.out.pid, done.pid);
+  assert.ok(fs.existsSync(path.join(dir, 'worker-zz.restart')), 'marker written so the watchdog starts the lane');
+});
+
 test('restart-lane.sh refuses a name that is not a worker lane and a lane with no pid', () => {
   const dir = tmp();
   try {

@@ -229,6 +229,14 @@ test('buildWorkerRestartHtml: a Restart button on a switchable worker lane, none
   assert.match(busy, /the draft in flight stops now and the task resumes after the restart/);
 });
 
+test('buildWorkerRestartHtml: no Restart button on a script lane (not a local-worker.sh daemon), one on local and cloud lanes', () => {
+  const { ctx } = load();
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-uiconf", switchable: true, provider: "script" }, {})', ctx), '');
+  for (const provider of ['local', 'cloud']) {
+    assert.match(vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-x", switchable: true, provider: "${provider}", stale: true, processAlive: false }, {})`, ctx), /worker-restart-btn/);
+  }
+});
+
 test('buildWorkerRestartHtml: restarting while the pid is the old one, restarted with the new pid after', () => {
   const { ctx } = load();
   const pending = '{ "worker-tuner": { oldPid: 5 } }';
