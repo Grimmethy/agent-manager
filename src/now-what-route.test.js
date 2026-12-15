@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Asserts that a confirmed debrief's NOW WHAT item is filed as an adhoc task under
 // queue/adhoc/ (routeNowWhatItem), not into the brain-dump side-findings inbox.

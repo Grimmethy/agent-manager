@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Dispatch-queue mode of claimNext (FF-4/4a 5a, laneType 'node'). Uses node:test; no timers.
 const { test } = require('node:test');

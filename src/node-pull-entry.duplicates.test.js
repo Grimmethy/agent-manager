@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Duplicate-aware held-task counting, driven through countHeldTasks and a puller claim seam (pullOnce's injected fetch).
 // Fixtures are temp directories. Assertions on held_counted / duplicates_ignored are marked todo until HUB0810 1/5 and 3/5 land:
