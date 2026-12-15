@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // hit-count-gate.test.js -- deterministic grep hit-count pre-check for the review stage
 // (pipeline-debrief Task 2 / Flag 2). Two required cases per the acceptance criteria:

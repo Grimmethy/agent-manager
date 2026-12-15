@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The git time limit is configurable and a timed-out FETCH is retried once with a longer limit (ADR-0024 follow-up; measured: apply blocked five times on
 // "git fetch origin master timed out after 60000ms" while the shared disk was saturated). The fake exec means no real git and no real waiting.
