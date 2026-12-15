@@ -220,3 +220,38 @@ test('review-runner.sh, apply-loop.sh and local-worker.sh source the shared wait
   assert.equal(/^wait_for_queue_change\(\) \{/m.test(lw), false, 'the function lives in wake-common.sh only');
   assert.match(rv, /sleep "\$\{ORC_TICK_SECS:-30\}"/, 'review-runner keeps its recovery sleeps');
 });
+
+// --- friction 2489: a write to the dispatch queue file wakes an idle lane ---
+test('a write to a watched FILE wakes the waiter; a write to a sibling file does not', async () => {
+  const d = tmp();
+  const f = path.join(d, 'dispatch-queue.json');
+  fs.writeFileSync(f, '[]');
+  later(150, () => fs.writeFileSync(path.join(d, 'other.json'), '{}'));
+  const quiet = await waitForChange({ dirs: [], files: [f], timeoutMs: 700, debounceMs: 50 });
+  assert.equal(quiet.reason, 'timeout', 'a sibling file must not wake the lane');
+  later(150, () => fs.renameSync((fs.writeFileSync(f + '.tmp', '[1]'), f + '.tmp'), f));
+  const t0 = Date.now();
+  const r = await waitForChange({ dirs: [], files: [f], timeoutMs: 10000, debounceMs: 50 });
+  assert.equal(r.reason, 'event');
+  assert.equal(r.dir, f);
+  assert.ok(Date.now() - t0 < 9000);
+});
+
+test('a watched file written since the lane last looked is a catch-up wake', async () => {
+  const d = tmp();
+  const f = path.join(d, 'dispatch-queue.json');
+  const since = Date.now() - 5000;
+  fs.writeFileSync(f, '[]');
+  const r = await waitForChange({ dirs: [], files: [f], timeoutMs: 2000, sinceMs: since, debounceMs: 50 });
+  assert.equal(r.reason, 'catchup');
+});
+
+test('lane wait: a write to the dispatch queue file named by AGENT_MANAGER_DISPATCH_QUEUE ends the wait with wake=event', async () => {
+  const d = tmp();
+  const f = path.join(d, 'dispatch-queue.json');
+  fs.writeFileSync(f, '[]');
+  later(500, () => fs.writeFileSync(f + '.tmp', '[2]') || fs.renameSync(f + '.tmp', f));
+  const r = await laneWait({ env: { AGENT_MANAGER_DISPATCH_QUEUE: f, AGENT_MANAGER_WAKE_FALLBACK_SECS: '30', AGENT_MANAGER_WAKE_MIN_GAP_SECS: '0' }, tickStartedAgoS: 100 });
+  assert.match(r.wake, /^(event|catchup)$/);
+  assert.ok(r.ms < 20000, `${r.ms} ms: well before the 30 s fallback`);
+});
