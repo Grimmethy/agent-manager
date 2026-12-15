@@ -526,7 +526,8 @@ const PLACEHOLDER_RE = /placeholder|example\.(?:com|org|net)|\bTODO\b|\bFIXME\b|
 // 2026-11-02 (stalled-task loop: intakereel annotated module constants such as `RULES: dict[str, bool] = {`, a deploy script's `readonly NAME=` / `export NAME=`): the
 // declaration also counts with a Python type annotation between the name and the `=` (`[^=\n]` keeps a `==` comparison and a dict entry out) and with the shell
 // keywords export / readonly / local / declare [-flags] (and `export const`) in front. The identifier must still be the first real token on the added line.
-const NEW_DECLARATION_RE = /^\+\s*(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
+// 2026-12-04 (grimm FF-8: `+if ! TRUST_OUT="$(...)"; then`): a shell assignment right after a leading `if`, `elif`, `while`, `until` or `!` (with an optional `!` after the keyword) is a declaration too; a name that is only read ($NAME) is still not.
+const NEW_DECLARATION_RE = /^\+\s*(?:(?:if|elif|while|until)\s+(?:!\s*)?|!\s*)?(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
 
 function extractNewlyDeclaredIdentifiers(text) {
   return new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));

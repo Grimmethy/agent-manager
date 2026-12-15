@@ -1461,3 +1461,24 @@ test('adhoc draft citing a value ABSENT from rawText still fails the gate', () =
   assert.equal(flags[0].type, 'ungrounded-field');
   assert.equal(flags[0].detail, 'XYZZY_NONSENSE_FIELD_999');
 });
+
+// 2026-12-04 (friction 2240): a shell assignment after if / if ! / elif / while / until / ! is a declaration by the draft; a name that is only read still flags.
+function shellDiff(...added) {
+  return ['=== DIFF ===', 'diff --git a/scripts/provision-node.sh b/scripts/provision-node.sh', '@@ -1,0 +2,' + added.length + ' @@', ...added.map((l) => '+' + l)].join('\n');
+}
+const NO_GROUNDING = 'grounding material that mentions none of these names';
+test('checkGroundedValues exempts a shell variable assigned after `if !`', () => {
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('if ! NAME_X="$(cmd)"; then', '  exit 1', 'fi'), NO_GROUNDING)), []);
+});
+test('checkGroundedValues exempts a shell variable assigned after while, until, elif, if and a bare !', () => {
+  for (const line of ['while NAME_Y=$(read); do', 'until NAME_Y=$(read); do', 'elif NAME_Y=$(read); then', 'if NAME_Y=$(read); then', '! NAME_Y=$(read) || exit 1']) {
+    assert.deepEqual(brief(checkGroundedValues(shellDiff(line), NO_GROUNDING)), [], line);
+  }
+});
+test('checkGroundedValues still flags a shell variable that is only read, never assigned, in the diff', () => {
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('echo "$NAME_Z"'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Z' }]);
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('if [ -n "$NAME_Z" ]; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Z' }]);
+});
+test('checkGroundedValues does not read a comparison after if as a declaration', () => {
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('if NAME_Q == "a"; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Q' }]);
+});
