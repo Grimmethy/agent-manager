@@ -161,10 +161,129 @@ test('a page out of bounds or a bad argument is a 400; an empty queue still has 
   assert.deepStrictEqual(workQueuePage({}, env).rows, []);
 });
 
-test('countsOnly answers the counts alone and reads no records', (t) => {
+test('countsOnly answers the severity counts and the filter counts, and no rows', (t) => {
   const { env } = world(t, [row('a', 'task', 1, { severity: 'muted' })]);
-  delete env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
-  assert.deepStrictEqual(workQueuePage({ countsOnly: true }, env), { counts: { all: 1, red: 0, orange: 0, yellow: 0, muted: 1 } });
+  const answer = workQueuePage({ countsOnly: true }, env);
+  assert.deepStrictEqual(Object.keys(answer), ['counts', 'filterCounts']);
+  assert.deepStrictEqual(answer.counts, { all: 1, red: 0, orange: 0, yellow: 0, muted: 1 });
+  assert.strictEqual(answer.filterCounts.all, 1);
+});
+
+// A queue with one record of each shape: ranked and not ranked, a hub, a piece, an ad-hoc task, a done one, in both projects.
+function stage2(t) {
+  const w = world(t, [row('fix1', 'fix', 1, { severity: 'orange' }), row('alpha', 'feature', 2), row('ranked', 'task', 2, { parent: 'alpha', number: '2.1' }), row('old-done', 'task', 3), row('gone', 'task', 4)]);
+  const put = (dir, state, id, record, age) => {
+    const file = path.join(dir, 'queue', state, `${id}.json`);
+    write(file, Object.assign({ id, title: `Title of ${id}` }, record));
+    const at = new Date(Date.UTC(2026, 0, 1) - (age || 0) * 1000);
+    fs.utimesSync(file, at, at);
+    return file;
+  };
+  put(w.one, 'pending', 'fix1', {});
+  put(w.one, 'blocked', 'ranked', { domain: 'adhoc' });
+  put(w.one, 'done', 'old-done', {});
+  put(w.one, 'coordinating', 'the-hub', { subTasks: [{ id: 'piece' }] }, 1);
+  put(w.one, 'needs-clarification', 'piece', { parentHub: 'the-hub' }, 2);
+  put(w.one, 'adhoc', 'waiting', {}, 3);
+  put(w.one, 'done', 'adhoc-finished', {}, 4);
+  put(w.one, 'drafting/worker-1', 'being-written', {}, 5);
+  put(w.two, 'pending', 'other-project', { kind: 'friction' }, 6);
+  return Object.assign(w, { put });
+}
+
+const ids = (answer) => answer.rows.map((r) => r.id);
+
+test('every task is a row: the order file first, then the others newest first; done tasks it does not name only under Done', (t) => {
+  const { env } = stage2(t);
+  const all = workQueuePage({}, env);
+  assert.deepStrictEqual(ids(all), ['fix1', 'alpha', 'ranked', 'old-done', 'gone', 'the-hub', 'piece', 'waiting', 'being-written', 'other-project']);
+  assert.deepStrictEqual(all.rows.map((r) => r.kind), ['fix', 'feature', 'adhoc', 'task', 'task', 'hub', 'lane', 'adhoc', 'task', 'fix']);
+  assert.strictEqual(all.totalCount, 10);
+  assert.strictEqual(all.filterCounts.all, 10);
+  assert.strictEqual(all.rows[2].depth, 1);
+  assert.strictEqual(all.rows.find((r) => r.id === 'alpha').hasChildren, true);
+});
+
+test('each filter counts and lists the records of its queue folder', (t) => {
+  const { env } = stage2(t);
+  const counts = workQueuePage({}, env).filterCounts;
+  assert.deepStrictEqual(counts, { all: 10, pending: 2, drafting: 1, review: 0, approved: 0, blocked: 1, 'needs-clarification': 1, coordinating: 1, 'awaiting-confirm': 0, done: 2, adhoc: 2, fixes: 2 });
+  const list = (filter) => ids(workQueuePage({ filter }, env));
+  assert.deepStrictEqual(list('pending'), ['fix1', 'other-project']);
+  assert.deepStrictEqual(list('drafting'), ['being-written']);
+  assert.deepStrictEqual(list('blocked'), ['ranked']);
+  assert.deepStrictEqual(list('needs-clarification'), ['piece']);
+  assert.deepStrictEqual(list('coordinating'), ['the-hub']);
+  assert.deepStrictEqual(list('done'), ['old-done', 'adhoc-finished']);
+  assert.deepStrictEqual(list('adhoc'), ['ranked', 'waiting']);
+  assert.deepStrictEqual(list('fixes'), ['fix1', 'other-project']);
+  assert.deepStrictEqual(list('review'), []);
+  assert.deepStrictEqual(list('no-such-filter'), ids(workQueuePage({}, env)));
+  const blocked = workQueuePage({ filter: 'blocked' }, env);
+  assert.deepStrictEqual([blocked.rows[0].depth, blocked.rows[0].parent, blocked.rows[0].state, blocked.rows[0].adhocShaped, blocked.totalCount], [0, null, 'blocked', true, 1]);
+  assert.strictEqual(blocked.counts.all, 1);
+});
+
+test('a project lists its own tasks only, by label or as the active project\'s folder', (t) => {
+  const { env, two, dir } = stage2(t);
+  assert.deepStrictEqual(ids(workQueuePage({ project: 'two' }, env)), ['other-project']);
+  assert.strictEqual(workQueuePage({ project: 'two' }, env).filterCounts.pending, 1);
+  assert.deepStrictEqual(ids(workQueuePage({ project: 'active', activeDir: two }, env)), ['other-project']);
+  assert.deepStrictEqual(ids(workQueuePage({ project: 'active' }, env)), []);
+  write(path.join(dir, 'loose', 'queue', 'pending', 'unregistered.json'), { id: 'unregistered' });
+  assert.deepStrictEqual(ids(workQueuePage({ project: 'active', activeDir: path.join(dir, 'loose') }, env)), ['unregistered']);
+});
+
+test('a pipeline registered under a second path by a symlink is listed once; a record in two folders is one row under both', (t) => {
+  const { env, one, two, put, dir } = stage2(t);
+  const link = path.join(dir, 'link');
+  fs.symlinkSync(one, link);
+  write(env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH, [{ label: 'one', pipelineDir: one }, { label: 'one-again', pipelineDir: link }, { label: 'two', pipelineDir: two }]);
+  assert.strictEqual(workQueuePage({}, env).totalCount, 10);
+  put(one, 'blocked', 'piece', { parentHub: 'the-hub' }, 2);
+  const counts = workQueuePage({}, env).filterCounts;
+  assert.deepStrictEqual([counts.all, counts.blocked, counts['needs-clarification']], [10, 2, 1]);
+});
+
+test('the search finds a title or an id in any task, flat, before paging', (t) => {
+  const { env } = stage2(t);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'title of ranked' }, env)), ['ranked']);
+  assert.strictEqual(workQueuePage({ q: 'title of ranked' }, env).rows[0].depth, 0);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'ALPHA entry' }, env)), ['alpha']);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'finished', filter: 'done' }, env)), ['adhoc-finished']);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'nothing like this' }, env)), []);
+  assert.strictEqual(workQueuePage({ q: 'title' }, env).filterCounts.pending, 2);
+});
+
+test('the index keeps titles so an unchanged record is not read again, reads a changed one, and drops what is gone', (t) => {
+  const { env, one, put, dir } = stage2(t);
+  env.AGENT_MANAGER_WORK_QUEUE_INDEX = path.join(dir, 'idx.json');
+  workQueuePage({}, env);
+  const saved = () => JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_INDEX, 'utf8')).files;
+  const file = path.join(one, 'queue', 'needs-clarification', 'piece.json');
+  assert.strictEqual(saved()[file].summary.title, 'Title of piece');
+  assert.ok(!Object.keys(saved()).some((f) => f.includes(`${path.sep}done${path.sep}`)));
+  const index = JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_INDEX, 'utf8'));
+  index.files[file].summary.title = 'only in the index';
+  write(env.AGENT_MANAGER_WORK_QUEUE_INDEX, index);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'only in the index' }, env)), ['piece']);
+  put(one, 'needs-clarification', 'piece', { title: 'A new title, longer than before' }, 2);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'new title' }, env)), ['piece']);
+  fs.rmSync(file);
+  workQueuePage({ project: 'two' }, env);
+  assert.ok(saved()[file], 'a list of one project keeps the others');
+  workQueuePage({}, env);
+  assert.strictEqual(saved()[file], undefined);
+});
+
+test('a damaged index is built again, and one that cannot be saved still gives the list', (t) => {
+  const { env, dir } = stage2(t);
+  env.AGENT_MANAGER_WORK_QUEUE_INDEX = path.join(dir, 'idx.json');
+  write(env.AGENT_MANAGER_WORK_QUEUE_INDEX, '{half');
+  assert.strictEqual(workQueuePage({}, env).totalCount, 10);
+  assert.strictEqual(JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_INDEX, 'utf8')).version, 1);
+  env.AGENT_MANAGER_WORK_QUEUE_INDEX = path.join(dir, 'order.json', 'under-a-file.json');
+  assert.strictEqual(workQueuePage({}, env).totalCount, 10);
 });
 
 test('the command reads its arguments on stdin and answers one JSON line, failures included', (t) => {
@@ -177,4 +296,49 @@ test('the command reads its arguments on stdin and answers one JSON line, failur
   let said = '';
   cli({ stdin: () => '{}', out: (s) => { said += s; }, env: Object.assign({}, env, { AGENT_MANAGER_ORDER_FILE: path.join(env.HOME, 'none.json') }) });
   assert.strictEqual(JSON.parse(said).status, 500);
+});
+
+test('two order rows with one id, a task in each of two projects, each get their own record', (t) => {
+  const { env, one, two } = world(t, [row('same', 'task', 1), row('same', 'task', 2)]);
+  write(path.join(one, 'queue', 'pending', 'same.json'), { id: 'same', title: 'In one' });
+  write(path.join(two, 'queue', 'blocked', 'same.json'), { id: 'same', title: 'In two' });
+  const rows = workQueuePage({}, env).rows;
+  assert.deepStrictEqual(rows.map((r) => [r.title, r.state, r.project]), [['In one', 'pending', 'one'], ['In two', 'blocked', 'two']]);
+  assert.deepStrictEqual(rows.map((r) => [r.id, r.kind]), [['same', 'task'], ['same', 'task']]);
+});
+
+test('an ad-hoc task counts under Adhoc whatever its kind: by its domain, or by its id', (t) => {
+  const { env, one, put } = stage2(t);
+  put(one, 'blocked', 'ad-piece', { parentHub: 'the-hub', domain: 'adhoc' }, 7);
+  put(one, 'blocked', 'adhoc-by-name', { parentHub: 'the-hub' }, 8);
+  const answer = workQueuePage({ filter: 'adhoc' }, env);
+  assert.deepStrictEqual(ids(answer), ['ranked', 'waiting', 'ad-piece', 'adhoc-by-name']);
+  assert.deepStrictEqual(answer.rows.slice(2).map((r) => r.kind), ['lane', 'lane']);
+  assert.strictEqual(answer.filterCounts.adhoc, 4);
+});
+
+test('a folder listed twice keeps its first label, and no active folder means no rows even beside a queue', (t) => {
+  const { env, one, dir } = stage2(t);
+  write(env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH, [{ label: 'one', pipelineDir: one }, { label: 'one-again', pipelineDir: one }]);
+  assert.ok(ids(workQueuePage({ project: 'one' }, env)).includes('the-hub'));
+  write(path.join(dir, 'queue', 'pending', 'where-the-command-runs.json'), { id: 'where-the-command-runs' });
+  const from = process.cwd();
+  process.chdir(dir);
+  t.after(() => process.chdir(from));
+  assert.deepStrictEqual(ids(workQueuePage({ project: 'active' }, env)), []);
+});
+
+test('a list of one project that reads something saves the others too, and an index of another version is not used', (t) => {
+  const { env, one, two, put, dir } = stage2(t);
+  env.AGENT_MANAGER_WORK_QUEUE_INDEX = path.join(dir, 'idx.json');
+  workQueuePage({}, env);
+  const kept = path.join(one, 'queue', 'needs-clarification', 'piece.json');
+  put(two, 'pending', 'later', {}, 9);
+  workQueuePage({ project: 'two' }, env);
+  const index = JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_INDEX, 'utf8'));
+  assert.ok(index.files[kept] && index.files[path.join(two, 'queue', 'pending', 'later.json')]);
+  index.version = 0;
+  index.files[kept].summary.title = 'from an old index';
+  write(env.AGENT_MANAGER_WORK_QUEUE_INDEX, index);
+  assert.deepStrictEqual(ids(workQueuePage({ q: 'from an old index' }, env)), []);
 });

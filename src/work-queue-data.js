@@ -2,23 +2,26 @@
 
 // work-queue-data.js -- the data behind GET /api/work-queue (Feature Forge entry work-queue-data-and-page, FF-3): the overseer's work-queue order file,
 // turned into display rows by the pinned work-queue row model, one page at a time, each page row joined with its task record, feature entry and friction
-// ledger row. The order file is the small index: the counts come from it alone. Records are read for the rows of the asked page only. Nothing is written,
-// nothing is kept between calls, and the list is never re-sorted: the order is the order file's (nested items follow their parent, as the row model places them).
+// ledger row. The list is never re-sorted: the order is the order file's (nested items follow their parent, as the row model places them). FF-6 adds every
+// task the order file does not name, after it, newest first (src/work-queue-records.js: the list comes from the queue folders, with a small index file of
+// titles that is the one thing this writes); the queue filters and the search are the module's (queue-filter.js). Done tasks the order file does not name
+// are in the Done filter only.
 //
-// CLI (python/dashboard/routes/work_queue.py runs it): JSON arguments {page, pageSize, kinds, severity, countsOnly} on stdin, one JSON line on stdout:
-// {ok: true, rows, totalCount, page, pageSize, counts, note} or {ok: false, status: 400|500, error}.
+// CLI (python/dashboard/routes/work_queue.py runs it): JSON arguments {page, pageSize, kinds, severity, filter, q, project, activeDir, countsOnly} on stdin,
+// one JSON line on stdout: {ok: true, rows, totalCount, page, pageSize, counts, filterCounts, note} or {ok: false, status: 400|500, error}.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildRows } = require('../python/dashboard/static/js/work-queue/row-model.js');
 const { countsOf } = require('../python/dashboard/static/js/work-queue/list-paging.js');
+const { FILTERS, matchesFilter, countFilters, searchRows } = require('../python/dashboard/static/js/work-queue/queue-filter.js');
+const records = require('./work-queue-records.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 
 const PAGE_SIZE = 50; // "a page of about 50 rows plus counts, never all rows at once"
-const KINDS = ['feature', 'fix', 'task'];
+const KINDS = ['feature', 'fix', 'task', 'lane', 'hub', 'adhoc'];
 const COLOURS = ['red', 'orange', 'yellow', 'muted'];
-const STATES = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'];
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 class DataError extends Error {
@@ -56,38 +59,6 @@ function readRegistry(env) {
   const file = String(env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || '').trim() || path.join(__dirname, '..', 'projects.json');
   const list = readJson(file);
   return Array.isArray(list) ? list.filter((p) => p && typeof p === 'object') : [];
-}
-
-function subdirs(dir) {
-  try { return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { return []; }
-}
-
-// A lookup of task records by id across every registered project's queue. drafting/ holds one folder per worker.
-function taskFinder(registry) {
-  const projects = registry.filter((p) => p.pipelineDir).map((p) => {
-    const queue = path.join(p.pipelineDir, 'queue');
-    const dirs = [];
-    for (const state of STATES) {
-      dirs.push({ state, dir: path.join(queue, state) });
-      if (state === 'drafting') for (const lane of subdirs(path.join(queue, state))) dirs.push({ state, dir: path.join(queue, state, lane) });
-    }
-    return { project: p, dirs };
-  });
-  const hubCache = new Map();
-  return function find(id) {
-    if (!SAFE_ID.test(id)) return null;
-    for (const { project, dirs } of projects) {
-      for (const { state, dir } of dirs) {
-        const file = path.join(dir, `${id}.json`);
-        if (!fs.existsSync(file)) continue;
-        const record = readJson(file);
-        if (!record || typeof record !== 'object') return { state, project: project.label || null, record: null };
-        if (!hubCache.has(project.pipelineDir)) hubCache.set(project.pipelineDir, new Map());
-        return { state, project: project.label || null, record, featureSlug: resolveFeatureSlug(project.pipelineDir, record, hubCache.get(project.pipelineDir)) };
-      }
-    }
-    return null;
-  };
 }
 
 function featuresDir(env, registry) {
@@ -129,10 +100,13 @@ function frictionRows(env, ids) {
   return found;
 }
 
-// Display rows of the asked kinds. Built over the whole file first, so numbers and nesting are those of the one shared number line.
+// Display rows of the asked kinds, built over the whole list first, so numbers and nesting are those of the one shared number line.
 function displayRows(orderRows, kinds) {
   const built = buildRows({ rows: orderRows });
-  const rows = built.rows.filter((r) => kinds.includes(r.kind));
+  return { rows: built.rows.filter((r) => kinds.includes(r.kind)), malformed: built.note.malformed };
+}
+
+function setChildren(rows) {
   const children = new Map();
   for (const r of rows) if (r.parent) children.set(r.parent, (children.get(r.parent) || []).concat(r));
   for (const r of rows) {
@@ -140,7 +114,7 @@ function displayRows(orderRows, kinds) {
     r.hasChildren = own.length > 0;
     r.collapsed = own.length > 0 && !own.some((c) => c.severity === 'red' || c.severity === 'orange');
   }
-  return { rows, malformed: built.note.malformed };
+  return rows;
 }
 
 function readArgs(args) {
@@ -156,12 +130,44 @@ function readArgs(args) {
   if (!kinds.every((k) => KINDS.includes(k))) throw new DataError(400, `kinds must name only: ${KINDS.join(', ')}`);
   const severity = args.severity && args.severity !== 'all' ? String(args.severity) : null;
   if (severity && !COLOURS.includes(severity)) throw new DataError(400, `severity must be one of: all, ${COLOURS.join(', ')}`);
-  return { page, pageSize, kinds, severity, countsOnly: !!args.countsOnly };
+  // A filter the module does not know (an old or mistyped link) shows every row.
+  const filter = FILTERS.includes(args.filter) ? args.filter : null;
+  return {
+    page, pageSize, kinds, severity, filter, q: String(args.q || '').trim(), project: String(args.project || 'all'),
+    activeDir: args.activeDir ? String(args.activeDir) : '', countsOnly: !!args.countsOnly,
+  };
 }
 
-// Joins one display row with what is known about it. `note` counts what was shown with less than the full data.
-function joinRow(row, raw, ctx, note) {
-  const out = Object.assign({}, row, { title: row.id, status: null, rank: row.number, featureSlug: null, blocks: [].concat((raw && raw.blocks) || []), project: null, friction: ctx.friction.get(row.id) || null });
+// The whole list: the order file's rows, each with the task record it names, then every task it does not name, newest first. Rows are
+// {input (what the row model reads), record, statuses (what the queue filters read), ranked}.
+function wholeList(orderRows, found, scopedToProject) {
+  const byId = new Map();
+  for (const r of found) {
+    if (!byId.has(r.id)) byId.set(r.id, []);
+    byId.get(r.id).push(r);
+  }
+  const used = new Set();
+  const list = [];
+  for (const raw of orderRows) {
+    const isTask = raw && typeof raw === 'object' && raw.kind !== 'feature';
+    const record = isTask ? (byId.get(raw.id) || []).find((r) => !used.has(r)) || null : null;
+    if (record) used.add(record);
+    else if (scopedToProject) continue; // not a task of the asked project
+    let input = raw;
+    if (record && raw.kind === 'task') input = Object.assign({}, raw, { kind: records.kindOfRecord(record) });
+    list.push({ input, raw, record, statuses: record ? records.filterStatuses(record) : [], ranked: true });
+  }
+  const rest = found.filter((r) => !used.has(r) && SAFE_ID.test(r.id)).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const record of rest) {
+    const input = { id: record.id, kind: records.kindOfRecord(record), parent: null, severity: 'none' };
+    list.push({ input, raw: null, record, statuses: records.filterStatuses(record), ranked: false });
+  }
+  return list;
+}
+
+// Joins one row of the asked page with what is known about it. `note` counts what was shown with less than the full data.
+function joinRow(row, item, ctx, note) {
+  const out = Object.assign({}, row, { title: row.id, status: null, state: null, rank: row.number, featureSlug: null, blocks: [].concat((item.raw && item.raw.blocks) || []), project: null, adhocShaped: false, friction: ctx.friction.get(row.id) || null });
   if (row.kind === 'feature') {
     const entry = featureEntry(ctx.features, row.id);
     if (!entry) note.noRecord += 1;
@@ -170,20 +176,21 @@ function joinRow(row, raw, ctx, note) {
       out.status = entry.done ? 'done' : 'open';
     }
     out.featureSlug = row.id;
+  } else if (!item.record) {
+    note.noRecord += 1;
   } else {
-    const found = ctx.find(row.id);
-    if (!found || !found.record) {
-      if (found) note.unreadable += 1;
-      else note.noRecord += 1;
-      out.status = found ? found.state : null;
-      out.project = found ? found.project : null;
-    } else {
-      const record = found.record;
+    const found = item.record;
+    out.status = found.state;
+    out.state = found.state;
+    out.project = found.project;
+    const record = readJson(found.file);
+    if (!record || typeof record !== 'object') note.unreadable += 1;
+    else {
       out.title = typeof record.title === 'string' && record.title ? record.title : row.id;
-      out.status = found.state;
-      out.project = found.project;
-      out.featureSlug = found.featureSlug;
+      if (!ctx.hubCache.has(found.dir)) ctx.hubCache.set(found.dir, new Map());
+      out.featureSlug = resolveFeatureSlug(found.dir, record, ctx.hubCache.get(found.dir));
       if (!out.blocks.length) out.blocks = [].concat(record.blocks || []);
+      out.adhocShaped = record.domain === 'adhoc' || record.source === 'manual' || record.source === 'derived_task';
       if (!row.severity && record.kind === undefined && record.blocks === undefined) note.withoutFields += 1;
     }
   }
@@ -191,29 +198,77 @@ function joinRow(row, raw, ctx, note) {
   return out;
 }
 
-// -> {rows, totalCount, page, pageSize, counts, note}; throws DataError (status 400 or 500).
+// -> {rows, totalCount, page, pageSize, counts, filterCounts, note}; throws DataError (status 400 or 500).
 function workQueuePage(args = {}, env = process.env) {
   const asked = readArgs(args);
   const orderRows = readOrder(env);
-  const { rows, malformed } = displayRows(orderRows, asked.kinds);
+  const registry = readRegistry(env);
+  const projects = records.scoped(registry, asked.project, asked.activeDir);
+  const scopedToProject = asked.project !== 'all';
+  const found = records.summarize(records.listRecords(projects), env, { prune: !scopedToProject });
+  const list = wholeList(orderRows, found, scopedToProject);
+
+  const filterCounts = countFilters(list.map((i) => ({ kind: i.input && i.input.kind, status: i.statuses })));
+  // The view: with a filter, its rows; without one, everything but the done tasks the order file does not name.
+  const view = list.filter((i) => (asked.filter
+    ? matchesFilter({ kind: i.input && i.input.kind, status: i.statuses }, asked.filter)
+    : i.ranked || i.record.state !== 'done'));
+  filterCounts.all = list.filter((i) => i.ranked || i.record.state !== 'done').length;
+
+  // A filter or a search gives a flat list: a match must not hide inside a closed parent that does not match.
+  const flat = !!(asked.filter || asked.q);
+  // The row model takes a repeated id as an unreadable row, and two projects can hold one id: the second record goes in under a key of its own, and its
+  // id is put back on the row that comes out.
+  const items = new Map();
+  const taken = new Map();
+  const inputs = view.map((i) => {
+    let input = flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input;
+    const id = input && input.id;
+    const n = taken.get(id) || 0;
+    if (i.record) {
+      taken.set(id, n + 1);
+      if (n) input = Object.assign({}, input, { id: `${id}\u0000${n}` });
+    }
+    const key = input && input.id;
+    if (!items.has(key)) items.set(key, i);
+    return input;
+  });
+  const built = displayRows(inputs, asked.kinds);
+  const none = { raw: null, record: null };
+  const itemFor = new Map(built.rows.map((r) => {
+    const item = items.get(r.id) || none;
+    if (item.record) r.id = item.record.id;
+    return [r, item];
+  }));
+
+  let rows = built.rows;
+  const features = featuresDir(env, registry);
+  if (asked.q) {
+    const named = rows.map((r) => {
+      const item = itemFor.get(r);
+      const entry = r.kind === 'feature' ? featureEntry(features, r.id) : null;
+      const title = (entry && entry.title) || (item.record && item.record.summary && item.record.summary.title) || '';
+      return { row: r, id: r.id, title, chip: r.chip, reason: r.reason, number: r.number };
+    });
+    rows = searchRows(named, asked.q).map((n) => n.row);
+  }
+  setChildren(rows);
   const counts = countsOf(rows);
-  if (asked.countsOnly) return { counts };
+  if (asked.countsOnly) return { counts, filterCounts };
   const matching = asked.severity ? rows.filter((r) => r.severity === asked.severity) : rows;
   const pages = Math.max(1, Math.ceil(matching.length / asked.pageSize));
   if (asked.page > pages) throw new DataError(400, `page ${asked.page} is out of bounds: there ${pages === 1 ? 'is 1 page' : `are ${pages} pages`}`);
   const start = (asked.page - 1) * asked.pageSize;
   const slice = matching.slice(start, start + asked.pageSize);
 
-  const byId = new Map();
-  for (const raw of orderRows) if (raw && !byId.has(raw.id)) byId.set(raw.id, raw);
-  const registry = readRegistry(env);
+  const hubCache = new Map(); // per pipeline folder, for resolveFeatureSlug
   const ctx = {
-    find: taskFinder(registry),
-    features: featuresDir(env, registry),
+    features,
     friction: frictionRows(env, new Set(slice.map((r) => r.id))),
+    hubCache,
   };
-  const note = { malformed, noRecord: 0, unreadable: 0, withoutFields: 0 };
-  return { rows: slice.map((r) => joinRow(r, byId.get(r.id), ctx, note)), totalCount: matching.length, page: asked.page, pageSize: asked.pageSize, counts, note };
+  const note = { malformed: built.malformed, noRecord: 0, unreadable: 0, withoutFields: 0 };
+  return { rows: slice.map((r) => joinRow(r, itemFor.get(r), ctx, note)), totalCount: matching.length, page: asked.page, pageSize: asked.pageSize, counts, filterCounts, note };
 }
 
 function cli({ stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => process.stdout.write(s), env = process.env } = {}) {

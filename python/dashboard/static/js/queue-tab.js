@@ -50,7 +50,7 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
       showToast(`Could not ${action} '${id}': ${errorMessage}`, 'error');
       return;
     }
-    await renderQueueTab(state);
+    await (activeTab === state ? renderQueueTab(state) : renderMain());   // the Work queue page's row buttons come through here too
   } catch (e) {
     showToast(`Could not ${action} '${id}': ${e.message}`, 'error');
   }

@@ -1062,6 +1062,8 @@ async function renderHardwareTab() {
 }
 
 async function renderMain() {
+  // The old queue tab names open the Work queue page with their filter on (work-queue-page.js).
+  if (typeof workQueueRedirect === 'function' && workQueueRedirect(activeTab)) return;
   bumpRenderGeneration(); // supersedes any older in-flight render; renderers check renderStaleCheck() before writing
   // Wrap the tab render in first-fetch retry logic: on timeout with no cached data,
   // show a loading placeholder and retry once (HUB1140 4/4).
