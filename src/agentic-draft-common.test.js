@@ -1167,6 +1167,29 @@ test('resolveAgenticDraft: decompose-into-ONE again after already being re-scope
   });
 });
 
+test('a pass the context stopped says so, is not continued at the same size, and is flagged for a split; one stopped by turns is still continued', () => {
+  const run = (reason) => withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'half done\n');
+    const task = { id: `ctx-${reason}` };
+    const out = resolveAgenticDraft(task, {
+      result: { response: '', forcedSummary: true, forcedSummaryReason: reason, turnsUsed: 13, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+    });
+    return { out, task };
+  });
+  const ctx = run('context');
+  assert.equal(ctx.out.blocked, true);
+  assert.match(ctx.out.blockedReason, /context filled up \(not because it ran out of turns\)/);
+  assert.doesNotMatch(ctx.out.blockedReason, /continuation/);
+  assert.equal(ctx.task.isAgenticContinuation, undefined);
+  assert.equal(ctx.task.agenticContinuationCount, undefined);
+  assert.equal(ctx.task.turnBudgetExhaustedBefore, true, 'sticky: a leaf that blew its budget may choose to decompose');
+  assert.equal(ctx.task.retryableDraftBlock, true);
+  const turns = run('turns');
+  assert.match(turns.out.blockedReason, /ran out of turns with partial work .* continuation 1\/2/);
+  assert.equal(turns.task.isAgenticContinuation, true);
+});
+
 test('resolveAgenticDraft: forcedSummary + an edit_file call keeps the needs-human-decision path even with an empty worktree', () => {
   withRealRepo((wt) => {
     const task = { id: 't4e' };
