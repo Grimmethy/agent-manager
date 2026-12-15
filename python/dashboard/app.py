@@ -3289,6 +3289,9 @@ def _stop_pipeline(force: bool = False) -> list:
                 )
                 stopped = False
 
+    # FF-1/1c: the pipeline-intent record says stopped (a stop on purpose must not be resumed by recovery).
+    from pipeline_intent import write_from_env
+    write_from_env("stopped")
     return stopped
 
 
@@ -3476,6 +3479,10 @@ def _start_pipeline(raw_path: str, include_apply: bool, skip_push: bool) -> dict
     result = _launch_pipeline_subprocess(child_env, raw_path, include_apply, skip_push)
     if isinstance(result, dict) and preflight_report is not None:
         result["preflight"] = preflight_report
+    if isinstance(result, dict) and result.get("started"):
+        # FF-1/1c: the pipeline-intent record says running (crash recovery resumes only from this).
+        from pipeline_intent import write_intent
+        write_intent("running", raw_path, include_apply, skip_push)
     return result
 
 
