@@ -27,7 +27,11 @@ test('strandedClaimLabel: only a stale worker that still holds a task is flagged
 });
 
 test('the existing status labels are unchanged', () => {
-  assert.equal(statusLabel('paused'), 'paused: GPU session');
+  assert.equal(statusLabel('paused', 'gpu-session'), 'paused: GPU session');
+  assert.equal(statusLabel('paused', 'ram'), 'paused: host RAM/io pressure');
+  assert.equal(statusLabel('paused'), 'paused');
+  assert.equal(statusLabel('paused', 'something-else'), 'paused');
+  assert.equal(statusLabel('working', 'ram'), 'working');
   assert.equal(statusLabel('warming'), 'resuming: model warming');
   assert.equal(statusLabel('working'), 'working');
 });
