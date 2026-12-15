@@ -673,9 +673,12 @@ function resolveNoResolutionForced(ctx) {
   // 2026-12-13: a final turn that ignored the demand for a RESOLUTION: line but left a partial diff is the same cut-off, not a question (11 of the
   // first-attempt failures 2026-12-06..13 were parked for a person this way).
   const cutOffWithDiff = !!(result && result.forcedSummaryNonCompliant && capturedDiff);
+  // 2026-12-14 (work-queue HUB0001-09): a pass the model's CONTEXT stopped (13 of 35 turns used) is not out of turns, and running the same size again fills the context
+  // again, so it is never continued: it takes the exhaustion path below, which flags the piece for a split (sticky turnBudgetExhaustedBefore) and says why.
+  const byContext = !!(result && result.forcedSummaryReason === 'context');
   if (!String(summary || '').trim() || cutOffWithDiff) {
     const continuations = Number(task.agenticContinuationCount) || 0;
-    if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
+    if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS && !byContext) {
       task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn gave no resolution; finish from the partial diff';
       task.priorPartialDiff = capturedDiff;
@@ -695,7 +698,9 @@ function resolveNoResolutionForced(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
+      blockedReason: byContext
+        ? 'Agentic implement pass stopped because its context filled up (not because it ran out of turns) -- not a design question; requeued to be split into smaller pieces, not run again at the same size'
+        : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
