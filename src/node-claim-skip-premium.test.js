@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for AGENT_MANAGER_NODE_SKIP_PREMIUM knob (HUB0591 · 2/3).
 // Covers skipPremiumFrom(env) parsing and eligibleForNode with skipPremium,

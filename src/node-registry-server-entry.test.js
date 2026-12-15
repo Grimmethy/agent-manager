@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the standalone entry of src/node-registry-server.js (grimm-as-a-node): the service started with `node src/node-registry-server.js`
 // records node events on the lease ledger (POST /event) and reads AGENT_MANAGER_NODE_PIPELINE_DIRS. Temp dirs only, a loopback port, a spawned child.
