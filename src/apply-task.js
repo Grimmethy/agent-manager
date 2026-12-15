@@ -36,7 +36,7 @@ const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
 const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./lib/apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
 ensureRegistered();
@@ -403,6 +403,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     let artifact;
     try {
       artifact = writeArtifact(task, repoRoot, pipelineDir);
+      artifact = emptyDigestSkip(task, artifact) || artifact;
     } catch (writeErr) {
       // checkoutMain + deleteBranch here only ever cleans up the git branch pointer -- it
       // does NOT touch uncommitted working-tree writes (an untracked file persists

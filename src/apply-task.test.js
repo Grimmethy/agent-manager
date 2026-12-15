@@ -1747,3 +1747,41 @@ test('applyTask forwards a decompose parent\'s ownerGates in its coordinating re
   assert.equal(result.ownerGates.length, 1);
   assert.equal(result.ownerGates[0].why, 'owner approval');
 });
+
+// An empty observability digest finishes as 'nothing to apply' (friction 1922); the same empty list on a non-digest still throws.
+function digestProbe(name, apply) {
+  if (!getRegisteredSource(name)) registerTaskSource(name, { priority: 80, next: () => null, apply });
+}
+test('empty digest: a digest record with no stageable files is done as nothing to apply, not blocked, and no branch is committed', () => {
+  digestProbe('digest_empty_probe', () => ({ files: [] }));
+  const gitRunner = createFakeGitRunner();
+  const task = baseTask({ source: 'digest_empty_probe', id: 'observability-digest-gpu-broker-20261123' });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true);
+  assert.match(result.doneMarker, /nothing to apply: the observability-digest for gpu-broker produced no files to stage/);
+  assert.ok(!gitRunner.calls.some((c) => c.name === 'add' || c.name === 'commit'));
+});
+test('empty digest: a digest whose history shows an earlier apply crash is blocked and the reason names the digest, its repo and the crash', () => {
+  digestProbe('digest_empty_probe', () => ({ files: [] }));
+  const task = baseTask({ source: 'digest_empty_probe', id: 'observability-digest-journalforge-20261120', history: [{ stage: 'blocked', detail: 'applyDirectToMainBatch crashed: apply clone is dirty' }] });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: createFakeGitRunner() });
+  assert.equal(result.succeeded, false);
+  assert.match(result.reason, /observability-digest-journalforge-20261120/);
+  assert.match(result.reason, /for journalforge/);
+  assert.match(result.reason, /apply clone is dirty/);
+});
+test('empty digest: a task that is not a digest with an empty file list still throws no target file path', () => {
+  digestProbe('digest_empty_probe', () => ({ files: [] }));
+  const task = baseTask({ source: 'digest_empty_probe', id: 'some-other-task-1' });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: createFakeGitRunner() });
+  assert.equal(result.succeeded, false);
+  assert.match(result.reason, /no target file path/);
+});
+test('empty digest: in the direct-to-main batch an empty digest is done as nothing to apply and its sibling still applies', () => {
+  const name = 'digest_empty_batch_probe';
+  if (!getRegisteredSource(name)) registerTaskSource(name, { priority: 80, next: () => null, directToMain: true, apply: () => ({ files: [] }) });
+  const out = applyDirectToMainBatch([baseTask({ source: name, id: 'observability-digest-gpu-broker-20261124' }), batchTriageTask('digest-batch-good-1')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: createFakeGitRunner() });
+  assert.equal(out.results['observability-digest-gpu-broker-20261124'].succeeded, true);
+  assert.match(out.results['observability-digest-gpu-broker-20261124'].doneMarker, /nothing to apply/);
+  assert.equal(out.results['digest-batch-good-1'].succeeded, true);
+});
