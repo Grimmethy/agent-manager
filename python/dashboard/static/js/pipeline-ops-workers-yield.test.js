@@ -50,3 +50,29 @@ test('cause text is escaped, and other workers get no report block', () => {
   assert.doesNotMatch(card(ok({ topCauses: [{ cause: '<img src=x>', count: 1 }] })), /<img/);
   assert.doesNotMatch(section({ scout: { configured: true, name: 'scout' } }), /po-worker-report/);
 });
+
+// The investigation lines (payload.investigation): the switch beside the badge and the per-model counts, one column.
+const withInv = (investigation) => section({ yield: { configured: true, name: 'yield', mode: 'on', switch: { disabled: false }, trigger: null, today: {}, recent: [], report: ok(), investigation } });
+
+test('a dry run shows the dry-run switch and says it takes no action, with the counts of each model', () => {
+  const html = withInv({ state: 'ok', mode: 'dry-run', models: [{ model: 'ornith:35b', closedAlone: 0, failed: 1 }, { model: 'big-model', closedAlone: 3, failed: 2 }] });
+  assert.match(html, /<strong>Investigation<\/strong> <span class="badge warn">dry-run<\/span> takes no action: it only records what it would escalate/);
+  assert.match(html, /ornith:35b: 0 closed alone, 1 failed/);
+  assert.match(html, /big-model: 3 closed alone, 2 failed/);
+  assert.match(html, /<span class="badge ok" title="Live[^>]*>live<\/span>/, 'the worker badge is still the ledger mode');
+});
+
+test('on and off, a mode that was not recorded, a missing state and an unreadable one', () => {
+  assert.match(withInv({ state: 'ok', mode: 'on', models: [] }), /badge ok">on<\/span> is acting/);
+  assert.match(withInv({ state: 'ok', mode: 'off', models: [] }), /badge warn">off<\/span> is switched off/);
+  const unknown = withInv({ state: 'ok', mode: null, models: [] });
+  assert.match(unknown, /mode not recorded/);
+  assert.doesNotMatch(unknown, /takes no action|is acting/);
+  assert.doesNotMatch(withInv({ state: 'missing' }), /po-worker-investigation/);
+  assert.match(withInv({ state: 'unreadable' }), /investigation unreadable/);
+});
+
+test('model names are escaped, and a card without the field shows no investigation block', () => {
+  assert.doesNotMatch(withInv({ state: 'ok', mode: 'on', models: [{ model: '<img src=x>', closedAlone: 1, failed: 0 }] }), /<img/);
+  assert.doesNotMatch(card(ok()), /po-worker-investigation/);
+});

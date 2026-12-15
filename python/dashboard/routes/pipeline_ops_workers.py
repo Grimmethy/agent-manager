@@ -22,7 +22,7 @@ from flask import Blueprint, jsonify, request
 
 from routes.verifier_worker import _parse_ts, read_ledger_tail
 from routes.worker_trigger import read_trigger
-from routes.yield_report_card import read_report
+from routes.yield_report_card import read_investigation, read_report
 
 pipeline_ops_workers_bp = Blueprint("pipeline-ops-workers-bp", __name__)
 
@@ -116,6 +116,7 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
     switch = safe(lambda: read_sw(name, env), {"disabled": False, "disabledAt": None})
     # A report on disk is a trace of its own, so a report without a ledger still shows.
     report = read_report(env, _state_dir(env), now) if name == "yield" else None
+    investigation = read_investigation(env, _state_dir(env)) if name == "yield" else None
     if not rows and trigger_state is None and not switch.get("disabled") and (report is None or report["state"] == "missing"):
         return {"configured": False, "name": name}
 
@@ -150,6 +151,7 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
     last_mode = next((r.get("mode") for r in reversed(rows) if r.get("mode")), None)
     return {
         **({"report": report} if report is not None else {}),
+        **({"investigation": investigation} if investigation is not None else {}),
         "configured": True,
         "name": name,
         "mode": last_mode,
