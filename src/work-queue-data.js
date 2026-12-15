@@ -6,7 +6,9 @@
 // task the order file does not name, after it, newest first (src/work-queue-records.js: the list comes from the queue folders, with a small index file of
 // titles that is the one thing this writes); the queue filters and the search are the module's (queue-filter.js). Done tasks the order file does not name
 // are in the Done filter only. The owner's pins (src/work-queue-pins.js) are applied to the order before anything else, so a pin shows at once, without
-// waiting for the overseer's next pass. filter 'triage' lists every open task grouped by age and cause (src/work-queue-triage.js), narrowed to one group by
+// waiting for the overseer's next pass. A waiting row (on a question, a merge, sub-tasks or a block: the order file's group 'waiting', or a task it does not
+// name that sits in such a queue folder) comes after all the others, has no number, and the answer names the first one so the page can head the group.
+// filter 'triage' lists every open task grouped by age and cause (src/work-queue-triage.js), narrowed to one group by
 // `group`; with `triageTasks` the answer is that group's whole task list, which a bulk action shows the owner before it does anything.
 //
 // CLI (python/dashboard/routes/work_queue.py runs it): JSON arguments {page, pageSize, kinds, severity, filter, q, project, activeDir, countsOnly, group,
@@ -24,6 +26,8 @@ const pins = require('./work-queue-pins.js');
 const { triage } = require('./work-queue-triage.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 
+// The queue folders that mean a task the order file does not name is waiting.
+const WAITING_FOLDERS = ['blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating'];
 const PAGE_SIZE = 50; // "a page of about 50 rows plus counts, never all rows at once"
 const KINDS = ['feature', 'fix', 'task', 'lane', 'hub', 'adhoc'];
 const COLOURS = ['red', 'orange', 'yellow', 'muted'];
@@ -204,6 +208,21 @@ function wholeList(orderRows, found, scopedToProject) {
   return list;
 }
 
+// An order row says itself whether it waits; a task the order does not name is judged by its folders.
+function isWaiting(item) {
+  if (item.raw) return item.raw.group === 'waiting';
+  return Boolean(item.record && item.record.states.some((s) => WAITING_FOLDERS.includes(s)));
+}
+
+// What the row model reads for one item. A waiting row is flat and takes no part in the block placement, and no numbered row is drawn next to one.
+function modelInput(input, waits, waitingIds) {
+  if (!input || typeof input !== 'object') return input;
+  if (waits) return Object.assign({}, input, { parent: null, blocks: undefined, number: undefined });
+  if (!input.blocks) return input;
+  const blocks = [].concat(input.blocks).filter((id) => !waitingIds.has(id));
+  return Object.assign({}, input, { blocks: blocks.length ? blocks : undefined });
+}
+
 // Joins one row of the asked page with what is known about it. `note` counts what was shown with less than the full data.
 function joinRow(row, item, ctx, note) {
   const out = Object.assign({}, row, { title: row.id, status: null, state: null, rank: row.number, featureSlug: null, blocks: [].concat((item.raw && item.raw.blocks) || []), project: null, adhocShaped: false, friction: ctx.friction.get(row.id) || null });
@@ -270,6 +289,10 @@ function workQueuePage(args = {}, env = process.env) {
     view = list.filter((i) => taskOf(i) && (!asked.group || taskOf(i).group === asked.group)).sort((a, b) => taskOf(a).place - taskOf(b).place);
   }
 
+  // The waiting rows go last (triage keeps its own groups).
+  if (!inTriage) view = view.filter((i) => !isWaiting(i)).concat(view.filter(isWaiting));
+  const waitingIds = new Set(view.filter((i) => isWaiting(i) && i.input).map((i) => i.input.id));
+
   // A filter or a search gives a flat list: a match must not hide inside a closed parent that does not match.
   const flat = !!(asked.filter || asked.q);
   // The row model takes a repeated id as an unreadable row, and two projects can hold one id: the second record goes in under a key of its own, and its
@@ -278,7 +301,8 @@ function workQueuePage(args = {}, env = process.env) {
   const taken = new Map();
   const model = withoutBlockMoves(owner.rows);
   const inputs = view.map((i) => {
-    let input = model(flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input);
+    const flatInput = flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input;
+    let input = modelInput(model(flatInput), isWaiting(i), waitingIds);
     const id = input && input.id;
     const n = taken.get(id) || 0;
     if (i.record) {
@@ -296,6 +320,8 @@ function workQueuePage(args = {}, env = process.env) {
     if (item.record) r.id = item.record.id;
     return [r, item];
   }));
+
+  for (const [r, item] of itemFor) if (isWaiting(item)) r.number = '';
 
   let rows = built.rows;
   const features = featuresDir(env, registry);
@@ -333,6 +359,10 @@ function workQueuePage(args = {}, env = process.env) {
   });
   const answer = { rows: shown, totalCount: matching.length, page: asked.page, pageSize: asked.pageSize, counts, filterCounts, note };
   if (inTriage) answer.triage = { groups: sorted.groups, total: sorted.tasks.length };
+  else {
+    const waits = matching.filter((r) => isWaiting(itemFor.get(r)));
+    if (waits.length) answer.waiting = { first: waits[0].id, count: waits.length };
+  }
   return answer;
 }
 

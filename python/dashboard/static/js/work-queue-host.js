@@ -22,6 +22,13 @@
   // The last rule keeps a long name beside its number, with room for the expand and drag buttons, at phone width.
   var HOST_CSS = ':host{display:block;color:var(--text);font:inherit}.row .row-name,.row .row-number{color:inherit}.row .row-name{max-width:calc(100% - 8em)}';
 
+  // The heading of the waiting group, drawn above its first row: the module has no group rows. '' when nothing waits.
+  function waitingCss(waiting) {
+    if (!waiting || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(waiting.first))) return '';
+    return '.row[data-id="' + waiting.first + '"]::before{content:"Waiting on a question, a merge, sub-tasks or a block (' + Number(waiting.count) +
+      '). No numbers.";flex:1 0 100%;padding:16px 0 4px;border-top:3px solid currentColor;font-weight:600}';
+  }
+
   function paging() {
     return typeof globalThis.WorkQueueListPaging !== 'undefined' ? globalThis.WorkQueueListPaging : require('./work-queue/list-paging.js');
   }
@@ -72,13 +79,14 @@
       if (deps.onFilterCounts && body.filterCounts) deps.onFilterCounts(body.filterCounts);
     }
 
-    return {
+    var adapter = {
       fetchPage: async function (filter, offset, limit) {
         if (offset % limit !== 0) throw new Error('the offset ' + offset + ' is not the start of a page of ' + limit);
         var tail = view();
         var body = await call('/api/work-queue?page=' + (offset / limit + 1) + '&pageSize=' + limit + severityQuery(filter) + (tail ? '&' + tail : ''));
         if (deps.onNote) deps.onNote(body.note || null);
         filterCounts(body);
+        if (adapter.drawWaitingHead) adapter.drawWaitingHead(body.waiting || null);
         if (deps.onTriage && body.triage) deps.onTriage(body.triage);
         if (deps.onTotal && !filter) deps.onTotal(body.totalCount);
         return { rows: body.rows.map(function (row) { return row.status || row.pinned ? Object.assign({}, row, { name: rowLabel(row) }) : row; }), counts: body.counts };
@@ -122,6 +130,7 @@
         return deps.openTask(row.id);
       }
     };
+    return adapter;
   }
 
   // Draws the list inside `container`, in a shadow root so that the module's class names (.row, .chip) and page-wide box sizing do not meet the
@@ -140,13 +149,16 @@
     var root = doc.createElement('div');
     shadow.appendChild(link);
     shadow.appendChild(style);
+    var head = doc.createElement('style');
     shadow.appendChild(root);
+    shadow.appendChild(head);
+    adapter.drawWaitingHead = function (waiting) { head.textContent = waitingCss(waiting); };
     // The module finds the row under a finger with root.ownerDocument.elementFromPoint; inside a shadow root only the shadow root can answer that.
     Object.defineProperty(root, 'ownerDocument', { configurable: true, value: shadow });
     return globalThis.ListView.createListView({ root: root }, adapter);
   }
 
-  var api = { createWorkQueueAdapter: createWorkQueueAdapter, mountWorkQueue: mountWorkQueue };
+  var api = { createWorkQueueAdapter: createWorkQueueAdapter, mountWorkQueue: mountWorkQueue, waitingCss: waitingCss };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else globalThis.WorkQueueHost = api;
 })();

@@ -94,3 +94,15 @@ test('the CLI answers one JSON line, with a status for a refusal', (t) => {
   assert.strictEqual(run({ action: 'list' }).pins.length, 1);
   assert.deepStrictEqual([run({ action: 'set', id: 'a', number: -1 }).status, run({ action: 'nope' }).status], [400, 400]);
 });
+
+test('applyPins: a waiting row has no number and stays last, also under a pin past the end', () => {
+  const rows = [{ id: 'a', parent: null, number: 1 }, { id: 'b', parent: null, number: 2 }, { id: 'w', parent: null, group: 'waiting', number: 3 }];
+  const out = applyPins(rows, [{ id: 'a', number: 9 }]);
+  assert.deepStrictEqual(out.map((r) => [r.id, r.number, r.group]), [['b', 1, undefined], ['a', 2, undefined], ['w', undefined, 'waiting']]);
+  assert.strictEqual(rows[2].number, 3, 'the given rows are not changed');
+});
+
+test('applyPins: a pinned waiting row is numbered like any other', () => {
+  const rows = [{ id: 'a', parent: null }, { id: 'w', parent: null, group: 'waiting' }];
+  assert.deepStrictEqual(applyPins(rows, [{ id: 'w', number: 1 }]).map((r) => [r.id, r.group]), [['w', undefined], ['a', undefined]]);
+});
