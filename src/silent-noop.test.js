@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Silent noops (src/silent-noop.js) and the three places that read them: the dependency gate
 // (task-sources.js), the hub sibling check (hub-priority.js) and apply (apply-task.js).

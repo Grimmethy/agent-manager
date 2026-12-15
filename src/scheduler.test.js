@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Everything here lives in temp folders: schedule file, ledger, HOME, job logs, pipeline, scratch root. Timers are fakes except in the tests
 // that start a real process, and the only processes signalled are ones the test started itself. Notifications are a collected list.

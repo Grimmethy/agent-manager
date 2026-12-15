@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Every test uses its own temp ledger file and a fake process table, so nothing live is read or written and no process is signalled.
 const test = require('node:test');

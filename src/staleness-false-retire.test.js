@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The false 'high, retire' flags found by hand on 2026-11-30 (20 sampled, none right). One test per kind, each with the text shape of the live task.
 //

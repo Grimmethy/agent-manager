@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Scratch folders only: every root, repo, ledger and file here is in a temp folder of this test. The CLI runs name their roots twice
 // (AGENT_MANAGER_SHM_ROOT and AGENT_MANAGER_SCRATCH_ROOTS), so no single broken rule can point a run at a real folder.
