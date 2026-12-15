@@ -29,6 +29,8 @@ function install() {
   fs.mkdtempSync = function mkdtempSync(...args) { const d = sync.apply(this, args); made.add(d); return d; };
   const promised = fs.promises.mkdtemp;
   fs.promises.mkdtemp = async function mkdtemp(...args) { const d = await promised.apply(this, args); made.add(d); return d; };
+  // An ES-module test file that imports { mkdtempSync } by name gets the bindings the builtin has when it links: bring them up to the patched functions.
+  require('node:module').syncBuiltinESMExports();
   process.on('exit', () => { removeAll(); });
   // A signal ends the process without 'exit' unless a handler exits it: exit with the conventional code, which runs the 'exit' handler above.
   for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {

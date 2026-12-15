@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Create-target routing and near-match feedback for planTargetGuard (node:test).
 // planTargetGuard is a pure wrapper: it makes no model call. The model stub below records

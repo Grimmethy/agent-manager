@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Cross-project critical ordering: borrowFromProject (src/pool-projects.js) reads one registered project's queue/pending.
 // Fixtures live only under os.tmpdir() and are removed in after(); no repo path is ever written.
