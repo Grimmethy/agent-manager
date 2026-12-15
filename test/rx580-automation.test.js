@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { describe, it, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');

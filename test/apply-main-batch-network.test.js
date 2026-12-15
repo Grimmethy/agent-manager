@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Batch-apply network failures: a DNS or connect failure during the origin fetch is a retryable deferral, not a block.
 // Every remote is stubbed. No test reaches the network or the Ollama host (127.0.0.1:11434).
 const test = require('node:test');

@@ -64,3 +64,14 @@ test('a folder that cannot be removed is named on stderr, not hidden', () => {
   } finally { process.stderr.write = origWrite; helper.made.delete(gone); }
   assert.match(written.join(''), /could not remove 1 folder\(s\)[\s\S]*\/no\/such\/parent\/leak: EACCES: nope/);
 });
+
+test('an ES-module file that imports mkdtempSync by name has its folders removed too', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'test-tmp-cleanup-esm-'));
+  try {
+    const file = path.join(tmp, 'esm-case.mjs');
+    fs.writeFileSync(file, `import ${JSON.stringify(HELPER)};\nimport { mkdtempSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nmkdtempSync(join(tmpdir(), 'leak-esm-'));\n`);
+    const r = spawnSync(process.execPath, [file], { env: { ...process.env, TMPDIR: tmp }, encoding: 'utf8', timeout: 30000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(fs.readdirSync(tmp), ['esm-case.mjs']);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
