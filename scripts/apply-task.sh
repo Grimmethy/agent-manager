@@ -373,6 +373,12 @@ for file in "${other_files[@]}"; do
   # A split request that became the last step of its chain goes back to adhoc/ (it waits there on the step before it).
   requeue="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.requeue?"true":"false")}catch(e){console.log("false")}')"
 
+  # Applied locally, push pending (or a transient remote failure): apply-task.js left status 'retryable', so the file stays in approved/ and the next pass tries again.
+  if [[ "$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status==="retryable"?"1":"0")}catch(e){process.stdout.write("0")}' "$file")" == "1" ]]; then
+    printf '[apply-task] %s: left in approved/ for retry (push pending or remote unreachable) -> %s\n' "$task_id" "$result" >&2
+    continue
+  fi
+
   if [[ "$requeue" == "true" ]]; then
     move_task_file_locked "$task_id" "$file" "${QUEUE_DIR}/adhoc/${task_id}.json"
     printf '[apply-task] %s: cut into a chain, back in adhoc -> %s\n' "$task_id" "$result"
