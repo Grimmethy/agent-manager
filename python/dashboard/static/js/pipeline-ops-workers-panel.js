@@ -172,11 +172,36 @@ function buildPipelineOpsWorkerHtml(name, p) {
     + (name === 'atomizer' ? '<div class="meta"><a href="/atomizer" onclick="event.stopPropagation()">All attempts per stage →</a></div>' : '') + '</div>';
 }
 
+// The shepherd card (step 2 of 3 of the shepherd-card chain): one stacked column at 375 px, shown even when the worker is not configured (buildPipelineOpsWorkerHtml returns '' for that).
+// Mode, last tick, last outcome (payload.recent[0], the newest row) and the Turn on/off button, each on its own line. No timer: it redraws only with the Workers-tab refresh.
+function shepherdCardHtml(p) {
+  const name = 'shepherd';
+  const line = (html) => '<div class="meta" style="margin-top:4px;overflow-wrap:anywhere">' + html + '</div>';
+  const head = '<div class="row"><span class="id">' + poWorkerEsc(poWorkerLabel(name)) + '</span></div>';
+  if (!p || p.configured !== true) {
+    return '<div id="po-worker-panel-' + name + '" class="worker-card">' + head
+      + line('<span class="badge idle">not configured</span> No ledger, trigger state or switch marker has been written for this worker yet, so there is nothing to show.')
+      + '</div>';
+  }
+  const off = !!(p.switch && p.switch.disabled === true);
+  const age = poWorkerAge(p.lastTickAgeS);
+  const last = Array.isArray(p.recent) && p.recent.length ? p.recent[0] : null;
+  const outcome = last
+    ? 'last outcome: ' + poWorkerEsc(last.outcome || 'no outcome') + ' · action ' + poWorkerEsc(last.action || 'none') + ' · result ' + poWorkerEsc(last.result || 'none')
+    : 'no outcome yet';
+  return '<div id="po-worker-panel-' + name + '" class="worker-card' + (off ? ' worker-off' : '') + '">' + head
+    + line('mode: ' + poWorkerModeBadge(name, p.mode) + (off ? ' ' + poWorkerSwitchBadge(p.switch) : ''))
+    + line(age ? 'last tick ' + poWorkerEsc(age) + ' ago' : 'no tick recorded yet')
+    + line(outcome)
+    + line(poWorkerSwitchButton(name, p.switch))
+    + '</div>';
+}
+
 // What renderWorkers() appends: one card per configured worker, in poWorkerOrder; nothing at all unless a worker has left a trace (ledger, trigger state or a switched-off marker).
 function renderPipelineOpsWorkersSection(payload) {
   const workers = payload && typeof payload.workers === 'object' && payload.workers ? payload.workers : {};
   const names = poWorkerOrder.filter((n) => workers[n]).concat(Object.keys(workers).filter((n) => poWorkerOrder.indexOf(n) < 0));
-  return names.map((n) => buildPipelineOpsWorkerHtml(n, workers[n])).join('');
+  return names.map((n) => (n === 'shepherd' ? shepherdCardHtml(workers[n]) : buildPipelineOpsWorkerHtml(n, workers[n]))).join('');
 }
 
 // POST the switch, then redraw the Workers tab. Returns true on success.
