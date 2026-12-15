@@ -119,9 +119,10 @@ test('the note names each kind of shortfall', () => {
     'x failed. 2 without a task record or entry. 1 with an unreadable record. 3 unreadable rows in the order file');
 });
 
-test('the page is in the Queue group, is drawn by renderMain and redraws on queue events; the old tabs stay', () => {
+test('the page is in the Queue group, is drawn by renderMain and redraws on queue events; the old tab names have no button', () => {
   const queue = ns.buildNavSections([{ group: 'Job Status', children: [{ key: 'workqueue' }, { key: 'pending' }, { key: 'done' }] }]).find((s) => s.key === 'queue');
-  assert.deepEqual(queue.items.map((t) => t.key), ['workqueue', 'pending', 'done']);
+  assert.deepEqual(queue.items.map((t) => t.key), ['workqueue']);
+  for (const tab of pageApi.OLD_TABS) assert.ok(ns.NAV_SECTIONS.find((s) => s.key === 'queue').linkKeys.includes(tab), tab);
   assert.equal(live.planForEvent('counts-changed', 'workqueue', () => false).main, true);
   assert.equal(live.planForEvent('workers-changed', 'workqueue', () => false).main, false);
   const read = (p) => fs.readFileSync(path.join(__dirname, p), 'utf8');
