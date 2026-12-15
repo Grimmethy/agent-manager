@@ -182,6 +182,8 @@ async function refreshPipelineStatus() {
     `;
   } else {
     stopRequested = false; // confirmed not running -- next click on the toggle starts fresh, not a stray "force stop"
+    forceArmed = false;
+    { const fb = document.getElementById('force-stop-btn'); if (fb) fb.remove(); }
     if (status.activeRepoRoot) {
       panel.innerHTML = `
         <div class="row">
@@ -214,8 +216,26 @@ async function refreshPipelineStatus() {
     pipelineStarting = false; // daemons exist -- past the starting gap this flag exists to bridge
     startBtn.className = 'danger';
     startBtn.disabled = false;
-    startBtn.textContent = stopRequested ? 'Force Stop Pipeline' : 'Stop Pipeline';
-    startBtn.onclick = stopRequested ? forceStopPipeline : stopPipeline;
+    // One click on Stop can never force-stop: while stopping the main button is a disabled 'Stopping...' and Force Stop is a separate control that
+    // appears only after FORCE_STOP_DELAY_MS and needs a second click in the page.
+    const ctl = stopControls({ stopRequested, stopRequestedAt, now: Date.now(), drainCount: Array.isArray(status.drains) ? status.drains.length : 0, forceArmed });
+    startBtn.disabled = ctl.disabled;
+    startBtn.textContent = ctl.label;
+    startBtn.onclick = stopPipeline;
+    let forceBtn = document.getElementById('force-stop-btn');
+    if (ctl.showForce) {
+      if (!forceBtn) {
+        forceBtn = document.createElement('button');
+        forceBtn.id = 'force-stop-btn';
+        forceBtn.className = 'danger';
+        forceBtn.style.marginLeft = '16px';
+        startBtn.insertAdjacentElement('afterend', forceBtn);
+      }
+      forceBtn.textContent = ctl.forceLabel;
+      forceBtn.onclick = onForceStopClick;
+    } else if (forceBtn) {
+      forceBtn.remove();
+    }
   } else if (pipelineStarting) {
     if (Date.now() - pipelineStartedAt > PIPELINE_START_GRACE_MS) {
       // Grace period expired -- daemons never appeared; recover the button (AC-54)
@@ -326,8 +346,34 @@ async function startPipeline() {
   await refreshPipelineStatus();
 }
 
+// What the stop controls show (pure, tested in python/dashboard/tests/test_stop_controls.js). Before a stop is requested: the normal Stop button.
+// After: a disabled 'Stopping...' button (with how many drains are still running) and, once the delay has passed, a separate Force Stop control
+// whose first click only arms it ('click again').
+const FORCE_STOP_DELAY_MS = 10000;
+function stopControls({ stopRequested, stopRequestedAt, now, drainCount, forceArmed }) {
+  if (!stopRequested) return { label: 'Stop Pipeline', disabled: false, showForce: false, forceLabel: '' };
+  const n = Number(drainCount) || 0;
+  return {
+    label: n > 0 ? `Stopping... (${n} drain${n === 1 ? '' : 's'} still running)` : 'Stopping...',
+    disabled: true,
+    showForce: now - stopRequestedAt >= FORCE_STOP_DELAY_MS,
+    forceLabel: forceArmed ? 'Click again to force stop (ends drafts and reviews in flight)' : 'Force Stop...',
+  };
+}
+let stopRequestedAt = 0;
+let forceArmed = false;
+
+async function onForceStopClick() {
+  if (!forceArmed) { forceArmed = true; await refreshPipelineStatus(); return; }
+  forceArmed = false;
+  await forceStopPipeline();
+}
+
 async function stopPipeline() {
   stopRequested = true;
+  stopRequestedAt = Date.now();
+  forceArmed = false;
+  setTimeout(() => { refreshPipelineStatus(); }, FORCE_STOP_DELAY_MS + 100); // one shot: reveals the separate Force Stop control once the delay has passed
   const btn = document.getElementById('start-pipeline-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Stopping...'; }
   try {
