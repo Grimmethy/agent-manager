@@ -6,9 +6,11 @@
 // task the order file does not name, after it, newest first (src/work-queue-records.js: the list comes from the queue folders, with a small index file of
 // titles that is the one thing this writes); the queue filters and the search are the module's (queue-filter.js). Done tasks the order file does not name
 // are in the Done filter only. The owner's pins (src/work-queue-pins.js) are applied to the order before anything else, so a pin shows at once, without
-// waiting for the overseer's next pass.
+// waiting for the overseer's next pass. filter 'triage' lists every open task grouped by age and cause (src/work-queue-triage.js), narrowed to one group by
+// `group`; with `triageTasks` the answer is that group's whole task list, which a bulk action shows the owner before it does anything.
 //
-// CLI (python/dashboard/routes/work_queue.py runs it): JSON arguments {page, pageSize, kinds, severity, filter, q, project, activeDir, countsOnly} on stdin,
+// CLI (python/dashboard/routes/work_queue.py runs it): JSON arguments {page, pageSize, kinds, severity, filter, q, project, activeDir, countsOnly, group,
+// triageTasks} on stdin,
 // one JSON line on stdout: {ok: true, rows, totalCount, page, pageSize, counts, filterCounts, note} or {ok: false, status: 400|500, error}.
 
 const fs = require('node:fs');
@@ -19,6 +21,7 @@ const { countsOf } = require('../python/dashboard/static/js/work-queue/list-pagi
 const { FILTERS, matchesFilter, countFilters, searchRows } = require('../python/dashboard/static/js/work-queue/queue-filter.js');
 const records = require('./work-queue-records.js');
 const pins = require('./work-queue-pins.js');
+const { triage } = require('./work-queue-triage.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 
 const PAGE_SIZE = 50; // "a page of about 50 rows plus counts, never all rows at once"
@@ -102,6 +105,19 @@ function frictionRows(env, ids) {
   return found;
 }
 
+// The kind of the newest ledger row of every task the ledger names (a hand carry's row says nothing about why a task waits).
+function ledgerKinds(env) {
+  const kinds = new Map();
+  let text = '';
+  try { text = fs.readFileSync(ledgerPath(env), 'utf8'); } catch { return kinds; }
+  for (const line of text.split('\n')) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (row && typeof row.taskId === 'string' && typeof row.kind === 'string' && row.kind !== 'carry') kinds.set(row.taskId, row.kind);
+  }
+  return kinds;
+}
+
 // Display rows of the asked kinds, built over the whole list first, so numbers and nesting are those of the one shared number line.
 function displayRows(orderRows, kinds) {
   const built = buildRows({ rows: orderRows });
@@ -132,11 +148,12 @@ function readArgs(args) {
   if (!kinds.every((k) => KINDS.includes(k))) throw new DataError(400, `kinds must name only: ${KINDS.join(', ')}`);
   const severity = args.severity && args.severity !== 'all' ? String(args.severity) : null;
   if (severity && !COLOURS.includes(severity)) throw new DataError(400, `severity must be one of: all, ${COLOURS.join(', ')}`);
-  // A filter the module does not know (an old or mistyped link) shows every row.
-  const filter = FILTERS.includes(args.filter) ? args.filter : null;
+  // A filter neither the module nor the triage view knows (an old or mistyped link) shows every row.
+  const filter = FILTERS.includes(args.filter) || args.filter === 'triage' ? args.filter : null;
   return {
     page, pageSize, kinds, severity, filter, q: String(args.q || '').trim(), project: String(args.project || 'all'),
     activeDir: args.activeDir ? String(args.activeDir) : '', countsOnly: !!args.countsOnly,
+    group: (filter === 'triage' || args.triageTasks) && args.group ? String(args.group) : '', triageTasks: !!args.triageTasks,
   };
 }
 
@@ -232,15 +249,26 @@ function workQueuePage(args = {}, env = process.env) {
   const projects = records.scoped(registry, asked.project, asked.activeDir);
   const scopedToProject = asked.project !== 'all';
   const found = records.summarize(records.listRecords(projects), env, { prune: !scopedToProject });
+  const inTriage = asked.filter === 'triage' || asked.triageTasks;
+  const sorted = inTriage ? triage(found.filter((r) => SAFE_ID.test(r.id)), ledgerKinds(env)) : null;
+  if (asked.triageTasks) return { tasks: sorted.tasks.filter((t) => !asked.group || t.group === asked.group) };
   const owner = pinnedOrder(orderRows, found, env);
   const list = wholeList(owner.rows, found, scopedToProject);
 
   const filterCounts = countFilters(list.map((i) => ({ kind: i.input && i.input.kind, status: i.statuses })));
   // The view: with a filter, its rows; without one, everything but the done tasks the order file does not name.
-  const view = list.filter((i) => (asked.filter
+  let view = list.filter((i) => (asked.filter
     ? matchesFilter({ kind: i.input && i.input.kind, status: i.statuses }, asked.filter)
     : i.ranked || i.record.state !== 'done'));
   filterCounts.all = list.filter((i) => i.ranked || i.record.state !== 'done').length;
+  filterCounts.triage = found.filter((r) => r.state !== 'done' && SAFE_ID.test(r.id)).length;
+  // Triage: the open tasks only, in group order.
+  const triageOf = new Map(); // `project id` -> its triage task
+  if (inTriage) {
+    sorted.tasks.forEach((t, i) => triageOf.set(`${t.project}\n${t.id}`, Object.assign({ place: i }, t)));
+    const taskOf = (i) => (i.record ? triageOf.get(`${i.record.project}\n${i.record.id}`) : undefined);
+    view = list.filter((i) => taskOf(i) && (!asked.group || taskOf(i).group === asked.group)).sort((a, b) => taskOf(a).place - taskOf(b).place);
+  }
 
   // A filter or a search gives a flat list: a match must not hide inside a closed parent that does not match.
   const flat = !!(asked.filter || asked.q);
@@ -297,7 +325,15 @@ function workQueuePage(args = {}, env = process.env) {
   };
   const note = { malformed: built.malformed, noRecord: 0, unreadable: 0, withoutFields: 0 };
   if (owner.note) note.pins = owner.note;
-  return { rows: slice.map((r) => joinRow(r, itemFor.get(r), ctx, note)), totalCount: matching.length, page: asked.page, pageSize: asked.pageSize, counts, filterCounts, note };
+  const shown = slice.map((r) => {
+    const row = joinRow(r, itemFor.get(r), ctx, note);
+    const task = inTriage ? triageOf.get(`${row.project}\n${row.id}`) : null;
+    if (task) row.triage = { month: task.month, cause: task.cause };
+    return row;
+  });
+  const answer = { rows: shown, totalCount: matching.length, page: asked.page, pageSize: asked.pageSize, counts, filterCounts, note };
+  if (inTriage) answer.triage = { groups: sorted.groups, total: sorted.tasks.length };
+  return answer;
 }
 
 function cli({ stdin = () => fs.readFileSync(0, 'utf8'), out = (s) => process.stdout.write(s), env = process.env } = {}) {

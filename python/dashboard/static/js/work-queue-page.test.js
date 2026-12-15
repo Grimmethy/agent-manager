@@ -113,6 +113,23 @@ test('a fallback whose own request fails says both', async () => {
   assert.equal(w.logged.length, 2);
 });
 
+test('the Triage filter adds the group picker above the list, fills it from the answer and keeps the chosen group', async () => {
+  const triage = { total: 2, groups: [{ key: '2026-10|x', month: '2026-10', cause: 'x', count: 2 }] };
+  const w = world(() => ({ status: 200, body: { rows: [{ id: 'a', name: 'A', status: 'blocked', triage: { month: '2026-10', cause: 'x' } }], totalCount: 1, counts, filterCounts: Object.assign({ triage: 2 }, filterCounts), triage } }));
+  w.deps.triage = require('./work-queue-triage.js');
+  w.stored.agentManagerWorkQueueView = JSON.stringify({ filter: 'triage' });
+  await showWorkQueue(w.deps);
+  const panel = () => w.main.children[0].children[1];
+  const picker = () => panel().children[0];
+  assert.equal(panel().className, 'wq-triage');
+  assert.deepEqual(picker().children.map((o) => o.value), ['', '2026-10|x']);
+  assert.match(w.main.children[0].children[3].children[0].shadow.children[2].innerHTML, /A · blocked · 2026-10 · x/);
+  picker().value = '2026-10|x';
+  await picker().onchange();
+  assert.equal(w.calls.filter((u) => u.startsWith('/api/work-queue?')).pop(), '/api/work-queue?page=1&pageSize=50&filter=triage&group=2026-10%7Cx');
+  assert.equal(JSON.parse(w.stored.agentManagerWorkQueueView).group, '2026-10|x');
+});
+
 test('the note names each kind of shortfall', () => {
   assert.equal(noteText(null, ''), '');
   assert.equal(noteText({ withoutFields: 0, noRecord: 2, unreadable: 1, malformed: 3 }, 'x failed'),
@@ -140,7 +157,7 @@ test('the filter buttons carry their counts; tapping one, a project or a search 
   const w = world(filtered(2));
   await showWorkQueue(w.deps);
   const labels = () => w.parts().filters.children.map((b) => b._text);
-  assert.deepEqual(labels(), ['All 9', 'Pending 4', 'Drafting 0', 'Review 0', 'Approved 0', 'Blocked 2', 'Needs Clarification 1', 'Hub Tasks 0', 'Awaiting confirm 0', 'Done 7', 'Adhoc 3', 'Fixes 1']);
+  assert.deepEqual(labels(), ['All 9', 'Pending 4', 'Drafting 0', 'Review 0', 'Approved 0', 'Blocked 2', 'Needs Clarification 1', 'Hub Tasks 0', 'Awaiting confirm 0', 'Done 7', 'Adhoc 3', 'Fixes 1', 'Triage']);
   const pressed = () => w.parts().filters.children.concat(w.parts().scope.children).filter((b) => b.attrs['aria-pressed'] === 'true').map((b) => b._text);
   assert.deepEqual(pressed(), ['All 9', 'All projects']);
   await w.parts().button('Blocked').onclick();

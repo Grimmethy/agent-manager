@@ -207,7 +207,7 @@ test('every task is a row: the order file first, then the others newest first; d
 test('each filter counts and lists the records of its queue folder', (t) => {
   const { env } = stage2(t);
   const counts = workQueuePage({}, env).filterCounts;
-  assert.deepStrictEqual(counts, { all: 10, pending: 2, drafting: 1, review: 0, approved: 0, blocked: 1, 'needs-clarification': 1, coordinating: 1, 'awaiting-confirm': 0, done: 2, adhoc: 2, fixes: 2 });
+  assert.deepStrictEqual(counts, { all: 10, pending: 2, drafting: 1, review: 0, approved: 0, blocked: 1, 'needs-clarification': 1, coordinating: 1, 'awaiting-confirm': 0, done: 2, adhoc: 2, fixes: 2, triage: 7 });
   const list = (filter) => ids(workQueuePage({ filter }, env));
   assert.deepStrictEqual(list('pending'), ['fix1', 'other-project']);
   assert.deepStrictEqual(list('drafting'), ['being-written']);
@@ -281,7 +281,7 @@ test('a damaged index is built again, and one that cannot be saved still gives t
   env.AGENT_MANAGER_WORK_QUEUE_INDEX = path.join(dir, 'idx.json');
   write(env.AGENT_MANAGER_WORK_QUEUE_INDEX, '{half');
   assert.strictEqual(workQueuePage({}, env).totalCount, 10);
-  assert.strictEqual(JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_INDEX, 'utf8')).version, 1);
+  assert.strictEqual(JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_INDEX, 'utf8')).version, 2);
   env.AGENT_MANAGER_WORK_QUEUE_INDEX = path.join(dir, 'order.json', 'under-a-file.json');
   assert.strictEqual(workQueuePage({}, env).totalCount, 10);
 });
@@ -370,4 +370,18 @@ test('a pins file that cannot be read shows the list without pins and says so', 
   const page = workQueuePage({}, env);
   assert.deepStrictEqual(page.rows.map((r) => r.id), ['a']);
   assert.match(page.note.pins, /corrupted/);
+});
+
+test('the triage filter lists open tasks only, in group order, and a group narrows it; the whole group is listed for a bulk action', (t) => {
+  const { env, one } = world(t, [row('a', 'task', 1), row('alpha', 'feature', 2), row('b', 'task', 3)]);
+  write(path.join(one, 'queue', 'pending', 'a.json'), { id: 'a', title: 'Newer', createdAt: '2026-12-01T00:00:00Z' });
+  write(path.join(one, 'queue', 'blocked', 'b.json'), { id: 'b', title: 'Older', createdAt: '2026-10-01T00:00:00Z', history: [{ stage: 'blocked', detail: 'empty diff' }] });
+  write(path.join(one, 'queue', 'done', 'c.json'), { id: 'c', title: 'Done' });
+  const page = workQueuePage({ filter: 'triage' }, env);
+  assert.deepStrictEqual(page.rows.map((r) => [r.id, r.triage.month, r.triage.cause]), [['b', '2026-10', 'empty-diff'], ['a', '2026-12', 'no failure recorded']]);
+  assert.deepStrictEqual([page.filterCounts.triage, page.triage.total, page.triage.groups.map((g) => g.key)], [2, 2, ['2026-10|empty-diff', '2026-12|no failure recorded']]);
+  assert.deepStrictEqual(workQueuePage({ filter: 'triage', group: '2026-12|no failure recorded' }, env).rows.map((r) => r.id), ['a']);
+  assert.deepStrictEqual(workQueuePage({ triageTasks: true, group: '2026-10|empty-diff' }, env).tasks.map((x) => [x.id, x.state, x.project]), [['b', 'blocked', 'one']]);
+  assert.strictEqual(workQueuePage({}, env).triage, undefined);
+  assert.strictEqual(workQueuePage({}, env).filterCounts.triage, 2);
 });
