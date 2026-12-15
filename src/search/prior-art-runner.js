@@ -16,6 +16,8 @@
 
 const { runSource } = require('./prior-art-core');
 const { writePriorArt } = require('./prior-art-writer');
+const { readUseAdaptRows } = require('./read-use-adapt-rows');
+const { buildExamTasks } = require('./build-exam-tasks');
 const githubCode = require('./adapters/github-code');
 const githubRepos = require('./adapters/github-repos');
 const huggingface = require('./adapters/huggingface');
@@ -123,6 +125,30 @@ async function runPriorArtSearch(opts, adaptersOverride) {
     queries,
     results,
   });
+
+  // Hook: read the written rows, build exam tasks, and enqueue them.
+  // The write event is the only trigger; no timer, setInterval, or directory scan.
+  if (opts.pipelineDir && opts.writeTask) {
+    try {
+      const rows = readUseAdaptRows(writerResult.file);
+      if (rows.length > 0) {
+        const examTasks = buildExamTasks({
+          feature: opts.slug,
+          rows,
+          openTasks: [],
+          analysisDir: opts.analysisDir || opts.featuresRoot,
+        });
+        
+        // Enqueue each exam task using the same writeTask path other sources use
+        for (const task of examTasks) {
+          opts.writeTask(opts.pipelineDir, 'pending', task);
+        }
+      }
+    } catch (err) {
+      // Best-effort: if enqueue fails, the prior-art file is still written
+      console.error(`[prior-art-runner] enqueue exam tasks failed: ${err.message}`);
+    }
+  }
 
   return { ...writerResult, results };
 }
