@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-adhoc-diff.js, run against a real throwaway git repo (same fixture
 // pattern as git-runner.test.js) -- proves a real unified diff (the exact shape
