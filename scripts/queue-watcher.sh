@@ -15,6 +15,7 @@ source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
 source "${SCRIPT_DIR}/lib/plugin-watchdog-loop.sh"
 source "${SCRIPT_DIR}/lib/heartbeat-loop.sh"
 source "${SCRIPT_DIR}/lib/dead-process-loop.sh"
+source "${SCRIPT_DIR}/lib/sweep-durations.sh"    # `node` now records how long each script in PACKAGE_SRC_DIR took (sweep-duration/<name>.txt in the watchdog logs)
 
 readonly INSTANCE_ID="${1:-watchdog}"    # same naming as PowerShell's $env:InstanceID per-daemon.
 
