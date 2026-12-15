@@ -14,6 +14,7 @@ source "${SCRIPT_DIR}/orc-common.sh"
 source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
 source "${SCRIPT_DIR}/lib/plugin-watchdog-loop.sh"
 source "${SCRIPT_DIR}/lib/heartbeat-loop.sh"
+source "${SCRIPT_DIR}/lib/dead-process-loop.sh"
 
 readonly INSTANCE_ID="${1:-watchdog}"    # same naming as PowerShell's $env:InstanceID per-daemon.
 
@@ -70,112 +71,16 @@ resolve_plugin_root() {
 start_plugin_watchdog_loop "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" "$$"
 # The watchdog's heartbeat has its own loop too (2026-12-14: one pass of the sweeps below took over an hour and the heartbeat read stale for all of it).
 start_heartbeat_loop "$$" "$INSTANCE_ID" "$STARTED_AT"
-trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" "$HEARTBEAT_LOOP_PID" 2>/dev/null' EXIT
+# Dead-process detection and restart has its own loop as well (a dead lane stayed dead while a pass of sweeps ran for an hour).
+start_dead_process_loop "$$"
+trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" "$HEARTBEAT_LOOP_PID" "$DEAD_PROCESS_LOOP_PID" 2>/dev/null' EXIT
 
 # Infinite polling loop — bash while : form identical to PowerShell's while ($true).
 while :; do
     printf '[watchdog] %s tick: checking pending items for staleness\n' "${INSTANCE_ID}" >&2
     # (the heartbeat is written by start_heartbeat_loop above, not once per pass)
 
-    # Dead-process detection + restart: a daemon instance whose heartbeat has gone stale
-    # (pid confirmed gone, or -- workers only -- pid alive but stuck well past a normal
-    # call) gets killed if still lingering and relaunched, same pidfile convention
-    # launch.sh itself uses so stop.sh stays accurate afterward. Port of
-    # queue-watchdog.ps1's Invoke-DeadProcessCheck; decision logic (staleness/zombie/
-    # cooldown) lives in dead-process-check.js, OS-level kill/spawn stays here in bash
-    # where the rest of this pipeline's process control already lives. Without this,
-    # nothing on Linux ever recovers from worker-1/reviewer crashing -- confirmed
-    # 2026-08-14: repeated manual restarts were the ONLY thing keeping this pipeline
-    # running for most of that day's development.
-    while IFS= read -r action_line; do
-      [[ -n "$action_line" ]] || continue
-      action_kind="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.action||"")}catch(e){}')"
-      action_instance="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.instanceId||"")}catch(e){}')"
-      action_pid="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.pid||"")}catch(e){}')"
-      action_reason="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.reason||"")}catch(e){}')"
-
-      if [[ "$action_kind" == "flag" ]]; then
-        printf '[watchdog] %s looks dead (%s) but no restart rule matches -- flagging only.\n' "$action_instance" "$action_reason" >&2
-        continue
-      fi
-
-      # kill-orphan (2026-08-24, pipeline hardening): dead-process-check.js's own
-      # findOrphanedModelCallProcesses() -- a `node local-draft.js` reparented to pid 1
-      # (its real daemon parent confirmed gone) still holding real resources (the GPU
-      # single-flight lock, most critically) with nothing left waiting on its result.
-      # No script/pidfileName fields on this action kind at all -- just kill and move on,
-      # never fall through to the restart logic below which expects those fields.
-      if [[ "$action_kind" == "kill-orphan" && -n "$action_pid" ]]; then
-        kill -9 "$action_pid" 2>/dev/null
-        printf '[watchdog] killed orphaned model-call process pid %s (%s)\n' "$action_pid" "$action_reason" >&2
-        continue
-      fi
-
-      action_script="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.script||"")}catch(e){}')"
-      action_pidfile_name="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.pidfileName||"")}catch(e){}')"
-      mapfile -t action_args < <(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));(o.args||[]).forEach(a=>console.log(a))}catch(e){}')
-      # env (2026-09-07, Grimmethy: "the p40 has 2 tasks running on it and the gtx is
-      # idle" -- root-caused live to THIS restart path: worker-p40/worker-reasoning-p40
-      # need the OLLAMA_URL/LOCAL_MODEL env launch.sh's own start_bg() wraps them in
-      # (routes to the P40 passthrough VM's own Ollama instead of the host's), but this
-      # restart path used to spawn a bare `bash local-worker.sh <id>` with none of that --
-      # confirmed live: a watchdog-restarted worker-p40 silently fell back to the HOST's
-      # model, fighting worker-1/reviewer for the host GPU's lock instead of ever
-      # touching the P40 again. dead-process-check.js's restartTargetFor() now includes
-      # this lane's own env when applicable (empty/absent for every other instance,
-      # exactly as before); KEY=VALUE pairs here, not JSON, so this becomes a plain `env`
-      # prefix below -- same shape action_args already uses for the same reason.
-      mapfile -t action_env_pairs < <(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));Object.entries(o.env||{}).forEach(([k,v])=>console.log(`${k}=${v}`))}catch(e){}')
-
-      if [[ "$action_kind" == "restart-after-kill" && -n "$action_pid" ]]; then
-        # Last-moment recheck: dead-process-check.js decided this instance was dead,
-        # but a manual restart (launch.sh / stop.sh / agent-manager) may have raced in
-        # between that decision and this spawn. If the pidfile now holds a live pid,
-        # someone already restarted it -- skip to avoid a duplicate.
-        if [[ -n "$action_pidfile_name" && -f "$PID_DIR/$action_pidfile_name" ]]; then
-          _recheck_pid="$(cat "$PID_DIR/$action_pidfile_name" 2>/dev/null)"
-          if [[ -n "$_recheck_pid" ]] && kill -0 "$_recheck_pid" 2>/dev/null; then
-            printf '[watchdog] %s pidfile held by live pid %s -- skipping restart (manual restart raced in)\n' \
-              "$action_instance" "$_recheck_pid" >&2
-            continue
-          fi
-        fi
-
-        kill -9 "$action_pid" 2>/dev/null    # zombie: the pid is still real and running (that's the whole problem) -- force-kill before restarting, or it keeps squatting the drafting claim/heartbeat file identity alongside the fresh replacement.
-
-        # Verify the kill actually took before spawning a replacement -- confirmed live
-        # 2026-08-26/27: a real duplicate worker-1 (spawned right here, believing the
-        # original was a zombie) survived alongside its supposedly-killed predecessor
-        # for over an hour, completely undetected, because this line never checked
-        # whether action_pid actually died before moving on. Doubled GPU contention
-        # from the two lanes independently drafting the same tasks is what caused that
-        # night's whole run of blocked tasks (empty draft responses misclassified as
-        # "infra outage"). SIGKILL can't be caught or ignored, so if the pid is still
-        # here a moment later, action_pid was never the right target in the first
-        # place (already stale/reused by the time dead-process-check.js read it) --
-        # proceeding to spawn a replacement anyway recreates the exact incident.
-        # Refuses instead of silently pressing on; a human should look at a pid that
-        # won't die, not get a silent second daemon.
-        kill_confirmed=false
-        for _ in 1 2 3 4 5; do
-          kill -0 "$action_pid" 2>/dev/null || { kill_confirmed=true; break; }
-          sleep 1
-        done
-        if ! "$kill_confirmed"; then
-          printf '[watchdog] REFUSING to restart %s -- kill -9 on pid %s did not take effect after 5s (still alive). Spawning a replacement now would create a duplicate daemon (confirmed live 2026-08-27: exactly this ran undetected for over an hour). Skipping this restart; investigate pid %s manually.\n' "$action_instance" "$action_pid" "$action_pid" >&2
-          continue
-        fi
-      fi
-
-      if [[ ${#action_env_pairs[@]} -gt 0 ]]; then
-        nohup env "${action_env_pairs[@]}" bash "${SCRIPT_DIR}/${action_script}" "${action_args[@]}" > "${LOG_DIR}/${action_instance}.log" 2>&1 &
-      else
-        nohup bash "${SCRIPT_DIR}/${action_script}" "${action_args[@]}" > "${LOG_DIR}/${action_instance}.log" 2>&1 &
-      fi
-      new_pid=$!
-      echo "$new_pid" > "${PID_DIR}/${action_pidfile_name}"
-      printf '[watchdog] restarted %s (was pid %s, %s) -- new pid %s via %s\n' "$action_instance" "$action_pid" "$action_reason" "$new_pid" "$action_script" >&2
-    done < <(node "${PACKAGE_SRC_DIR}/dead-process-check.js" 2>>"${HOME_LOGS}/dead-process-check.log")
+    # Dead-process detection + restart runs on its own loop (start_dead_process_loop above; scripts/lib/dead-process-loop.sh), not once per pass behind the sweeps below.
 
     # Lane health probe (src/lane-health.js): one tiny generation per idle lane every ~10 min, so a lane that is up but crawling (2026-10-17: RX 580 memory
     # clock stuck at 300 MHz, 0.6 tok/s) is flagged as degraded instead of looking like a task that is too big. Self-throttled and run in the background (a probe of a crawling lane can take its full timeout); kill switch AGENT_MANAGER_LANE_HEALTH=off.
