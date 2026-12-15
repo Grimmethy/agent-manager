@@ -342,3 +342,32 @@ test('a list of one project that reads something saves the others too, and an in
   write(env.AGENT_MANAGER_WORK_QUEUE_INDEX, index);
   assert.deepStrictEqual(ids(workQueuePage({ q: 'from an old index' }, env)), []);
 });
+
+test('a pinned row takes its number and the rest renumber, with the pin on the row; a task outside the order can be pinned', (t) => {
+  const { env, one } = world(t, [row('a', 'task', 1), row('alpha', 'feature', 2), row('p1', 'task', 2, { parent: 'alpha', number: '2.1' }), row('b', 'task', 3)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(env.HOME, 'pins.json');
+  write(path.join(one, 'queue', 'blocked', 'loose.json'), { id: 'loose', title: 'Loose' });
+  write(env.AGENT_MANAGER_WORK_QUEUE_PINS, [{ id: 'b', number: 1, note: 'first', at: '2026-01-02T00:00:00Z' }, { id: 'loose', number: 3, note: '', at: '2026-01-01T00:00:00Z' }]);
+  const page = workQueuePage({}, env);
+  assert.deepStrictEqual(page.rows.map((r) => [r.id, r.number, r.pinned || null]), [['b', '1', 1], ['a', '2', null], ['loose', '3', 3], ['alpha', '4', null], ['p1', '4.1', null]]);
+  assert.deepStrictEqual([page.rows[0].pinNote, page.rows[2].title], ['first', 'Loose']);
+});
+
+test('a pin wins over the place a blocking fix would take, and the fix keeps its link', (t) => {
+  const { env, one } = world(t, [row('fix1', 'fix', 1, { severity: 'red', blocks: ['b'] }), row('b', 'task', 2), row('c', 'task', 3)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(env.HOME, 'pins.json');
+  write(path.join(one, 'queue', 'pending', 'fix1.json'), { id: 'fix1', title: 'Fix', blocks: ['b'] });
+  write(env.AGENT_MANAGER_WORK_QUEUE_PINS, [{ id: 'b', number: 1, at: '2026-01-02T00:00:00Z' }]);
+  const page = workQueuePage({}, env);
+  assert.deepStrictEqual(page.rows.map((r) => [r.id, r.number]), [['b', '1'], ['fix1', '2'], ['c', '3']]);
+  assert.deepStrictEqual(page.rows[1].blocks, ['b']);
+});
+
+test('a pins file that cannot be read shows the list without pins and says so', (t) => {
+  const { env } = world(t, [row('a', 'task', 1)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(env.HOME, 'pins.json');
+  write(env.AGENT_MANAGER_WORK_QUEUE_PINS, '{ half');
+  const page = workQueuePage({}, env);
+  assert.deepStrictEqual(page.rows.map((r) => r.id), ['a']);
+  assert.match(page.note.pins, /corrupted/);
+});

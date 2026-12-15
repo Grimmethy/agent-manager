@@ -171,3 +171,13 @@ test('the page loads the stylesheet file and the module scripts before the adapt
   assert.ok(fs.existsSync(path.join(__dirname, 'work-queue', 'list-view.css')));
   assert.equal(fs.readFileSync(path.join(__dirname, 'work-queue', 'VERSION'), 'utf8').trim(), '0.2.0');
 });
+
+test('every row, a feature too, has a pin button; a pinned row says its number first and its note last', async () => {
+  const asked = [];
+  const { adapter } = adapterFor([{ status: 200, body: { rows: [{ id: 'a', name: 'A fix', status: 'review', pinned: 3, pinNote: 'soon' }, { id: 'b', name: 'B', pinned: 1, pinNote: '' }], counts: {} } }], { act: () => {}, pin: (row) => asked.push(row.id) });
+  assert.deepEqual(adapter.rowActions({ kind: 'feature', state: 'blocked' }).map((b) => b.label), ['Pin']);
+  assert.deepEqual(adapter.rowActions({ kind: 'task', state: 'blocked', pinned: 2 }).map((b) => b.label), ['Archive', 'Requeue', 'Change pin']);
+  adapter.rowActions({ kind: 'feature' })[0].run({ id: 'alpha' });
+  assert.deepEqual(asked, ['alpha']);
+  assert.deepEqual((await adapter.fetchPage(null, 0, 50)).rows.map((r) => r.name), ['PINNED #3 · A fix · review · note: soon', 'PINNED #1 · B']);
+});

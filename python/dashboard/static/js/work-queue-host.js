@@ -6,7 +6,8 @@
 //
 // Stage 2 (FF-6) lists every task. Rows come from GET /api/work-queue (the overseer's order, then the tasks it does not name) for the page's view (a queue
 // filter, a search, a project), a dragged feature is saved into Feature Forge's own order through /api/work-queue/feature-order, a tapped row opens its task
-// panel or the Feature Forge tab, and a task row carries the buttons its old queue tab had.
+// panel or the Feature Forge tab, and a task row carries the buttons its old queue tab had. Every row, features too, has a Pin button (the owner pins it to
+// a number; work-queue-page.js asks for the number), and a pinned row's line starts with PINNED #n and ends with the owner's note.
 
 (function () {
   // The buttons a task row has in each queue folder, as its old queue tab had them. A folder not named here had none.
@@ -25,9 +26,12 @@
     return typeof globalThis.WorkQueueListPaging !== 'undefined' ? globalThis.WorkQueueListPaging : require('./work-queue/list-paging.js');
   }
 
-  // What a row's line says: its title, then its status (a fix's queue state; open or done for a feature). The module has no status column of its own.
+  // What a row's line says: its pin, its title, its status (a fix's queue state; open or done for a feature) and the pin's note. The module has no columns for
+  // the first and the last two.
   function rowLabel(row) {
-    return row.status ? row.name + ' · ' + row.status : row.name;
+    var text = row.status ? row.name + ' · ' + row.status : row.name;
+    if (!row.pinned) return text;
+    return 'PINNED #' + row.pinned + ' · ' + text + (row.pinNote ? ' · note: ' + row.pinNote : '');
   }
 
   // The query-string tail of the page's view: only what is set.
@@ -39,7 +43,8 @@
     return parts.join('&');
   }
 
-  // deps: { fetch, openTask(id), openFeature(slug), onNote(note), view() -> {filter, q, project}, onFilterCounts(counts), onTotal(total), act(kind, row) }
+  // deps: { fetch, openTask(id), openFeature(slug), onNote(note), view() -> {filter, q, project}, onFilterCounts(counts), onTotal(total), act(kind, row),
+  //         pin(row) }
   function createWorkQueueAdapter(deps) {
     async function call(url, options) {
       var res = await deps.fetch(url, options);
@@ -73,7 +78,7 @@
         if (deps.onNote) deps.onNote(body.note || null);
         filterCounts(body);
         if (deps.onTotal && !filter) deps.onTotal(body.totalCount);
-        return { rows: body.rows.map(function (row) { return row.status ? Object.assign({}, row, { name: rowLabel(row) }) : row; }), counts: body.counts };
+        return { rows: body.rows.map(function (row) { return row.status || row.pinned ? Object.assign({}, row, { name: rowLabel(row) }) : row; }), counts: body.counts };
       },
       fetchCounts: async function () {
         var tail = view();
@@ -97,13 +102,17 @@
         });
       },
       rowActions: function (row) {
-        if (!deps.act || row.kind === 'feature') return [];
-        var buttons = ROW_BUTTONS[row.state] || [];
-        // A plain requeue writes to pending/, which strands an ad-hoc task (the server refuses it too); those are answered in the task panel.
-        if (row.state === 'needs-clarification' && row.adhocShaped) buttons = buttons.filter(function (b) { return b[0] !== 'requeue'; });
-        return buttons.map(function (b) {
+        var buttons = [];
+        if (deps.act && row.kind !== 'feature') {
+          buttons = ROW_BUTTONS[row.state] || [];
+          // A plain requeue writes to pending/, which strands an ad-hoc task (the server refuses it too); those are answered in the task panel.
+          if (row.state === 'needs-clarification' && row.adhocShaped) buttons = buttons.filter(function (b) { return b[0] !== 'requeue'; });
+        }
+        var actions = buttons.map(function (b) {
           return { label: b[1], run: function (now) { return deps.act(b[0], now); } };
         });
+        if (deps.pin) actions.push({ label: row.pinned ? 'Change pin' : 'Pin', run: function (now) { return deps.pin(now); } });
+        return actions;
       },
       openRow: function (row) {
         if (row.kind === 'feature') return deps.openFeature(row.id);

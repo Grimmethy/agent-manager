@@ -3,7 +3,8 @@
 // The "Work queue" page of the dashboard's Queue group (Feature Forge entry work-queue-data-and-page, FF-5 and FF-6): every task in one list with the
 // overseer's numbers, nesting and severity colours, drawn by the work-queue module through work-queue-host.js, with the queue filter buttons and a search
 // above it. The old queue tab names open this page with their filter on. A plain global <script> with a dual-mode export for node tests. renderMain() calls
-// workQueueRedirect() first and renderWorkQueueTab() when the page is opened and on the dashboard's queue events; there is no timer and no poll.
+// workQueueRedirect() first and renderWorkQueueTab() when the page is opened and on the dashboard's queue events; there is no timer and no poll. A row's Pin
+// button opens a small form at the bottom of the screen (FF-6); saving it posts to /api/work-queue/pin and draws the list again.
 
 (function () {
   var FRAME = 'data-work-queue-page';
@@ -16,7 +17,10 @@
   ];
   var OLD_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'awaiting-confirm', 'done', 'adhoc'];
   var CSS = '.wq-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.wq-bar button{min-height:40px}.wq-bar button[aria-pressed="true"]{outline:2px solid var(--link);font-weight:600}' +
-    '.wq-search{width:100%;box-sizing:border-box;min-height:40px;margin-bottom:8px}';
+    '.wq-search{width:100%;box-sizing:border-box;min-height:40px;margin-bottom:8px}' +
+    '.wq-pin{position:fixed;left:0;right:0;bottom:0;z-index:40;box-sizing:border-box;max-height:80vh;overflow:auto;padding:12px;background:var(--panel,var(--bg,#fff));' +
+    'color:var(--text);border-top:2px solid var(--link)}.wq-pin input{display:block;width:100%;box-sizing:border-box;min-height:40px;margin:4px 0 8px}' +
+    '.wq-pin button{min-height:40px;margin-right:6px}';
   var page = null; // {frame, noteEl, listEl, view, key}: kept while its elements are still the ones on screen
   var tableTab = null; // the old tab whose own table is on screen
   var askedTable = null; // the table the page just asked for
@@ -51,6 +55,7 @@
     if (failure) parts.push(failure);
     if (empty) parts.push(empty);
     if (note) {
+      if (note.pins) parts.push('Pins not shown: ' + note.pins);
       if (note.withoutFields) parts.push(note.withoutFields + ' without the friction fields (shown plain)');
       if (note.noRecord) parts.push(note.noRecord + ' without a task record or entry');
       if (note.unreadable) parts.push(note.unreadable + ' with an unreadable record');
@@ -135,6 +140,76 @@
     return { box: box, update: update };
   }
 
+  // The pin form. open(row) fills it for one row; saved() runs after the server took the change.
+  function pinSheet(deps, saved) {
+    var doc = deps.document;
+    function make(tag, text, parent) {
+      var el = doc.createElement(tag);
+      if (text) el.textContent = text;
+      if (parent) parent.appendChild(el);
+      return el;
+    }
+    var box = make('div');
+    box.className = 'wq-pin';
+    box.hidden = true;
+    var title = make('div', '', box);
+    var numberLabel = make('label', 'Pin to number', box);
+    var number = make('input', '', numberLabel);
+    number.type = 'number';
+    number.min = '1';
+    number.inputMode = 'numeric';
+    var noteLabel = make('label', 'Note (optional)', box);
+    var note = make('input', '', noteLabel);
+    note.type = 'text';
+    var said = make('div', '', box);
+    said.setAttribute('role', 'alert');
+    var row = null;
+    function button(text, onClick) {
+      var b = make('button', text, box);
+      b.type = 'button';
+      b.className = 'secondary';
+      b.onclick = onClick;
+      return b;
+    }
+    async function send(value) {
+      said.textContent = '';
+      try {
+        var res = await deps.fetch('/api/work-queue/pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: row.id, number: value, note: note.value })
+        });
+        var body = await res.json();
+        if (!res.ok || !body.ok) throw new Error(body.error || body.description || String(res.status));
+      } catch (e) {
+        said.textContent = 'Not saved: ' + e.message;
+        deps.log('work queue pin: ' + e.message);
+        return;
+      }
+      box.hidden = true;
+      return saved();
+    }
+    button('Save', function () {
+      var value = Number(number.value);
+      if (!Number.isInteger(value) || value < 1) { said.textContent = 'Give a whole number, 1 or more.'; return; }
+      return send(value);
+    });
+    var unpin = button('Unpin', function () { return send(null); });
+    button('Cancel', function () { box.hidden = true; });
+    return {
+      box: box,
+      open: function (asked) {
+        row = asked;
+        title.textContent = (row.title || row.name || row.id) + ' (now #' + row.number + ')';
+        number.value = row.pinned ? String(row.pinned) : (/^[0-9]+$/.test(String(row.number)) ? String(row.number) : '');
+        note.value = row.pinNote || '';
+        said.textContent = '';
+        unpin.hidden = !row.pinned;
+        box.hidden = false;
+      }
+    };
+  }
+
   // deps: { document, main, fetch, host (WorkQueueHost), openTask, openFeature, openTable(key), act(kind, row), storage, log }
   function showWorkQueue(deps) {
     var view = loadView(deps.storage);
@@ -157,6 +232,8 @@
     frame.appendChild(bar.box);
     frame.appendChild(noteEl);
     frame.appendChild(listEl);
+    var sheet = pinSheet(deps, function () { return mine.view && mine.view.render(); });
+    frame.appendChild(sheet.box);
     deps.main.textContent = '';
     deps.main.appendChild(frame);
     var mine = page = { frame: frame, noteEl: noteEl, listEl: listEl, view: null, key: key, counts: state.counts };
@@ -172,6 +249,7 @@
         openTask: deps.openTask,
         openFeature: deps.openFeature,
         act: deps.act,
+        pin: sheet.open,
         view: function () { return view; },
         onFilterCounts: function (counts) { mine.counts = counts; bar.update(counts); },
         onTotal: function (total) { empty = total === 0 ? emptyText(view) : ''; show(); },
