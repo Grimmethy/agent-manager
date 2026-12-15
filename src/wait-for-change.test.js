@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // ADR-0024 S3: src/wait-for-change.js (the waiter) and wait_for_queue_change in scripts/local-worker.sh (the lane's idle wait). Real inotify on temp dirs.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Final verification: HUB0879-01 scenario -- draft citing grep exit code
 // that appears in recorded tool output should pass the fact-check gate.

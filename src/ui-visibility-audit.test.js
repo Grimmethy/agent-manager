@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for ui-visibility-audit.js -- see its own header for the real detection
 // tradeoffs confirmed against the ACTUAL agent-manager dashboard while building this
