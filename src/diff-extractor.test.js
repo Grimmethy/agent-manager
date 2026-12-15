@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression tests for diff-extractor.js's findUnifiedDiff: a unified diff whose last
 // hunk ends on a whitespace-only context line must come back intact (trailing spaces

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // One record per release case; every caller of the rule must give the same answer (src/dependency-release.js, 2026-12-13).
 

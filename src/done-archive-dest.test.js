@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 process.env.AGENT_MANAGER_DONE_ARCHIVE_AFTER_DAYS = '30';
 
