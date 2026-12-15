@@ -140,6 +140,7 @@ function createServer({
   applyNodeBlock: blockOnWok = applyNodeBlock,
   pipelineDirs: pipelineDirsOpt = [],
   settleAskNode: settleAskNodeOpt,
+  settleExpired: settleExpiredFn = settleExpired,
   notify: sendNotice = notify,
 } = {}) {
   const settleAskNode = settleAskNodeOpt ?? makeAskNode({env});
@@ -232,7 +233,7 @@ function createServer({
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
     let settled = null;
     try {
-      settled = await settleExpired({ askNode: settleAskNode, pipelineDirs, now: now(), env });
+      settled = await settleExpiredFn({ askNode: settleAskNode, pipelineDirs, now: now(), env });
       const released = settled.released || [];
       const blocked = settled.blocked || [];
       counts.renewed = settled.renewed.length;
@@ -305,6 +306,12 @@ function createServer({
           else clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
+    }
+    // The node's connection can close while the settle pass above runs (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
+    // and sat on a one-hour lease). Nothing is lent to a client that is no longer there; the next claim asks again.
+    if (res.destroyed || !res.socket || res.socket.destroyed) {
+      console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
+      return;
     }
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
     const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
