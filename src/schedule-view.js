@@ -11,6 +11,7 @@ const { loadSchedule } = require('./schedule-loader');
 const { defaultLedgerPath, processStart } = require('./schedule-ledger');
 const { flagsFor, graceMs } = require('./schedule-watch');
 const { stateDir, pipelineStopped } = require('./drain-registry');
+const { registryPolls } = require('./lib/poll-detector');
 
 const cadenceText = (c) => {
   if (c.every) return `every ${c.every.interval}`;
@@ -55,7 +56,8 @@ function view({ env = process.env, now = Date.now(), schedulePath = env.SCHEDULE
         problem: rec.configError || null,
       };
     }),
-    polls: entries.filter((e) => e.cadence.every).map((e) => ({ id: e.id, interval: e.cadence.every.interval, replaceWith: e.replaceWith || 'none yet' })),
+    // The poll detector reads the registry, so what this lists is what it counts as a poll.
+    polls: registryPolls(entries).map((f) => ({ id: f.id, interval: f.interval, replaceWith: f.reason || 'none yet' })),
   };
 }
 
