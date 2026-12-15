@@ -184,6 +184,14 @@ function ncQuestionHtml(nc) {
   return `<div class="nc-row-question" style="font-size:12px;white-space:normal;word-break:break-word">${s.question ? escapeHtml(s.question) : ''}${s.options ? ` <span class="chip">${s.options} option${s.options === 1 ? '' : 's'}</span>` : ''}</div>`;
 }
 
+// The question as its own row under the task row, pinned to the left edge of the scrolling table (position:sticky) and no wider than the screen, so on a phone it is read
+// without a sideways swipe. Clicking it opens the same modal as the task row.
+function ncQuestionRowHtml(t) {
+  const q = ncQuestionHtml(t.needsClarification);
+  if (!q) return '';
+  return `<tr class="clickable nc-question-row" data-id="${t.id}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}</div></td></tr>`;
+}
+
 async function renderQueueTab(state) {
   const isStale = renderStaleCheck();
   if (!queueLoadedCount[state]) queueLoadedCount[state] = QUEUE_PAGE_SIZE;
@@ -379,7 +387,7 @@ async function renderQueueTab(state) {
     return `${familyHeaderRow}
     <tr class="${rowClass}" data-id="${t.id}" data-state="${state}">
       ${hubIdCell}
-      <td>${escapeHtmlBright(t.title || '')}${t.needsClarification ? ncQuestionHtml(t.needsClarification) : ''}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
+      <td>${escapeHtmlBright(t.title || '')}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
       <td>${t.domain || ''}/${t.source || ''}</td>
       <td>${staleChip}${trimChip}${detailCell}</td>
       ${showArchiveRequeue ? `<td>
@@ -405,6 +413,7 @@ async function renderQueueTab(state) {
       </td>` : ''}
       ${showApply ? `<td><button type="button" class="secondary task-apply-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Apply</button></td>` : ''}
     </tr>
+    ${t.needsClarification ? ncQuestionRowHtml(t) : ''}
   `;
   }).join('');
   const actionHeader = (showArchiveRequeue || showArchiveOnly || showConfirmDeny || showApply) ? '<th>Actions</th>' : '';

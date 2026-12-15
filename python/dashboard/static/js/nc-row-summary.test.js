@@ -46,10 +46,14 @@ test('a needs-clarification row shows the question and "N options" next to its r
   await t.render();
   assert.match(t.main.innerHTML, /nc-row-question[^>]*>Which repo &lt;owns> it\? <span class="chip">3 options<\/span>/);
   assert.equal((t.main.innerHTML.match(/nc-row-question/g) || []).length, 1);
-  // On a phone the Detail column is off screen: the question sits in the Title cell, the Detail cell keeps only the reason.
-  const cells = t.main.innerHTML.split('<tr class="clickable needs-clarification-row"')[1].split('</td>');
-  assert.match(cells[1], /nc-row-question/);
-  assert.doesNotMatch(cells[3], /nc-row-question/);
+  // On a phone the Detail column is off screen: the question is its own row under the task row (pinned to the left edge), the Detail cell keeps only the reason.
+  const html = t.main.innerHTML;
+  const first = html.indexOf('<tr class="clickable needs-clarification-row"');
+  const own = html.indexOf('nc-question-row', first);
+  const nextRow = html.indexOf('<tr class="clickable needs-clarification-row"', first + 10);
+  assert.ok(own > first && own < nextRow, 'the question row sits right under its task row');
+  assert.doesNotMatch(html.slice(first, own), /nc-row-question/);
+  assert.match(html.slice(own, nextRow), /position:sticky;left:0;max-width:calc\(100vw - 48px\)/);
   assert.doesNotMatch(t.main.innerHTML, /queue-load-more/);
 });
 
