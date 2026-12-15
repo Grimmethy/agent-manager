@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for hub-priority.js -- the shared ordering rule the Hub Tasks tab AND the
 // worker claim path (nextAdhocTask, next-claimable-task.js) both use, so they can never

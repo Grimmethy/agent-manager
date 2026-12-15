@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for git-runner.js's REAL adapter (createRealGitRunner), run against a real
 // throwaway git repo + bare "origin" in a temp dir -- never against this package's own
