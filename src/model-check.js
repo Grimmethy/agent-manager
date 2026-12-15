@@ -16,9 +16,13 @@ const TENSOR_TYPES = { 0: [1, 4], 1: [1, 2], 2: [32, 18], 3: [32, 20], 6: [32, 2
   13: [256, 176], 14: [256, 210], 15: [256, 292], 24: [1, 1], 25: [1, 2], 26: [1, 4], 27: [1, 8], 28: [1, 8], 30: [1, 2] };
 const SCALAR_BYTES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
+// True inside a `node --test` child (node sets NODE_TEST_CONTEXT there): such a run must not touch the machine's real model config or state.
+const underTest = (env) => !!env.NODE_TEST_CONTEXT;
+
 function modelsDir(env = process.env) {
   const set = env.AGENT_MANAGER_OLLAMA_MODELS || env.OLLAMA_MODELS;
   if (set) return set;
+  if (underTest(env)) return null; // a test run does not read this machine's model config unless the test names a models folder
   try { return fs.readFileSync(path.join(env.HOME || os.homedir(), '.config', 'agent-manager', 'ollama-models-dir'), 'utf8').trim() || null; } catch { return null; }
 }
 
@@ -131,7 +135,7 @@ function checkLayer(dir, layer) {
   return { reasons: hit ? [`${kind} contains "${hit[0].trim()}"`] : [], unchecked: null };
 }
 
-const statePath = (env) => env.AGENT_MANAGER_MODEL_CHECK_STATE || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'model-check.json');
+const statePath = (env) => env.AGENT_MANAGER_MODEL_CHECK_STATE || (underTest(env) ? path.join(os.tmpdir(), `model-check-test-${process.pid}.json`) : null) || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'model-check.json');
 const readState = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch { return {}; } };
 function writeState(file, state) {
   try {
@@ -173,7 +177,13 @@ function checkModel(name, { env = process.env, raise = fileConcern } = {}) {
         try {
           raise({ title: `${bad ? 'Suspect' : 'Unchecked'} local model: ${name}`, premium: bad,
             body: `${bad ? 'Calls to this model are refused.' : 'The model is still in use, but part of it could not be checked.'} Model ${name}, file ${layer.digest}: ${why}.` });
-        } catch (e) { console.warn(`[model-check] could not file the concern: ${e.message}`); }
+        } catch (e) {
+          // The concern did not reach the pipeline: do not store the result, so the next call checks and raises again instead of refusing with no concern shown.
+          console.warn(`[model-check] could not file the concern: ${e.message}`);
+          suspect.push(...result.reasons);
+          if (result.unchecked) unchecked.push(result.unchecked);
+          continue;
+        }
       }
       state[layer.digest] = result;
       changed = true;

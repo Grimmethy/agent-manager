@@ -102,3 +102,37 @@ test('postJson does not send a call for a suspect model, and does for a clean on
     if (saved.AGENT_MANAGER_PIPELINE_DIR !== undefined) process.env.AGENT_MANAGER_PIPELINE_DIR = saved.AGENT_MANAGER_PIPELINE_DIR;
   }
 });
+
+test('a test run does not read the machine model config unless the test names a models folder (row 2737)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-check-home-'));
+  fs.mkdirSync(path.join(home, '.config', 'agent-manager'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'agent-manager', 'ollama-models-dir'), '/real/models\n');
+  assert.equal(check.modelsDir({ HOME: home }), '/real/models'); // outside a test run the config is read
+  assert.equal(check.modelsDir({ HOME: home, NODE_TEST_CONTEXT: 'child-v8' }), null);
+  assert.equal(check.modelsDir({ HOME: home, NODE_TEST_CONTEXT: 'child-v8', OLLAMA_MODELS: '/named' }), '/named');
+});
+
+test('a test run that names a models folder but no state file does not write under HOME', () => {
+  const env = store({ rat: [['model', gguf({ tail: Buffer.alloc(64, 7) })]] });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-check-home-'));
+  const named = { AGENT_MANAGER_OLLAMA_MODELS: env.AGENT_MANAGER_OLLAMA_MODELS, HOME: home, NODE_TEST_CONTEXT: 'child-v8' };
+  const result = check.checkModel('rat', { env: named, raise: () => {} });
+  assert.equal(result.verdict, 'suspect');
+  assert.equal(fs.existsSync(path.join(home, '.local')), false);
+  fs.rmSync(path.join(os.tmpdir(), `model-check-test-${process.pid}.json`), { force: true });
+});
+
+test('a result is stored only once its concern reached the pipeline', () => {
+  const env = store({ rat: [['model', gguf({ tail: Buffer.alloc(64, 7) })]] });
+  let calls = 0;
+  const failing = () => { calls++; throw new Error('pipeline folder not writable'); };
+  assert.equal(check.checkModel('rat', { env, raise: failing }).verdict, 'suspect');
+  assert.equal(fs.existsSync(env.AGENT_MANAGER_MODEL_CHECK_STATE), false);
+  check.checkModel('rat', { env, raise: failing });
+  assert.equal(calls, 2); // not remembered: raised again
+  const raised = [];
+  assert.equal(check.checkModel('rat', { env, raise: (c) => raised.push(c) }).verdict, 'suspect');
+  assert.equal(raised.length, 1);
+  check.checkModel('rat', { env, raise: (c) => raised.push(c) });
+  assert.equal(raised.length, 1); // stored now: raised once
+});
