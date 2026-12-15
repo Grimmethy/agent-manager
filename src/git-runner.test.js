@@ -838,6 +838,27 @@ test('assertCleanTree passes on a clean tree and throws the stable DIRTY_CLONE_E
   assert.throws(() => runner.assertCleanTree(), (e) => e.message.startsWith(DIRTY_CLONE_ERROR_PREFIX) && /tracked\.txt/.test(e.message));
 });
 
+// --- retryPush: a plain second push of a kept local branch ---
+test('retryPush: pushes a committed local branch to origin and returns true', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local');
+  fs.writeFileSync(path.join(repoDir, 'kept.txt'), 'kept\n');
+  git(['add', 'kept.txt'], repoDir);
+  git(['commit', '-m', 'kept work'], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local'), true);
+  const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/kept-local'], repoDir).trim().split(/\s+/)[0];
+  assert.equal(remoteTip, git(['rev-parse', 'agent/kept-local'], repoDir).trim());
+});
+
+test('retryPush: returns false (and throws nothing) when origin cannot be pushed to', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local-2');
+  git(['remote', 'set-url', 'origin', path.join(repoDir, 'no-such-remote')], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local-2'), false);
+});
+
 // --- retryPushAfterRebase (2026-09-24) ---------------------------------------------------
 // Reproduces the ordinary case behind the divergence incidents above one level earlier: a
 // push rejected non-fast-forward because someone else pushed to the SAME branch first, on a
