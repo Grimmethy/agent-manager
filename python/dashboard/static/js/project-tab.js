@@ -1,4 +1,6 @@
 async function enterProjectTab() {
+  // A newer render (another tab chosen while the status below is still loading) supersedes this one: it then draws nothing (core-ui.js renderStaleCheck).
+  const isStale = typeof renderStaleCheck === 'function' ? renderStaleCheck() : () => false;
   // Sync the path input from the server's actual active project on every tab entry, before
   // rendering it. Without this, the input only ever reflected localStorage -- if the active
   // project changed via any OTHER route (hand-editing agent-manager.env, another browser tab,
@@ -34,6 +36,7 @@ async function enterProjectTab() {
     }
   } catch (e) { /* dashboard's own status check failed -- fall back to whatever's cached */ }
 
+  if (isStale()) return;
   // The template below always draws the dropdown (the path input is hidden), so the Browse toggle starts closed on every render; keeping browserOpen from the last visit made the first Browse click close an already-'open' panel and drop the typed path.
   browserOpen = false;
   const main = document.getElementById('main');
@@ -116,8 +119,11 @@ async function enterProjectTab() {
   document.getElementById('sync-btn').onclick = triggerSync;
 
   await loadProjectHistory();
+  if (isStale()) return;
   await renderProjectOptions(document.getElementById('project-select'));
+  if (isStale()) return;
   await refreshPipelineStatus();
+  if (isStale()) return;
   await refreshProjectStatus();
 }
 
