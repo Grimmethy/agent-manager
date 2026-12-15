@@ -306,7 +306,7 @@ async function renderQueueTab(state) {
     // filed as an AC-NNN pipeline-fix candidate (applyForensicsReport pass 1 -> pass 2).
     const isForensicsConfirm = state === 'awaiting-confirm' && t.source === 'pipeline_forensics';
     const detailCell = t.needsClarification
-      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>${ncQuestionHtml(t.needsClarification)}`
+      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>`
       : isAdhocConfirm
         ? '<span style="color:var(--warn)">⚠ real code diff ready to apply</span>'
         : isResearchConfirm
@@ -379,7 +379,7 @@ async function renderQueueTab(state) {
     return `${familyHeaderRow}
     <tr class="${rowClass}" data-id="${t.id}" data-state="${state}">
       ${hubIdCell}
-      <td>${escapeHtmlBright(t.title || '')}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
+      <td>${escapeHtmlBright(t.title || '')}${t.needsClarification ? ncQuestionHtml(t.needsClarification) : ''}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}${isPrompt ? ' <span class="badge warn" title="This source is set to \'prompt\' -- it still needs your explicit Apply click, same as approve, but is actively badged so it does not sit unnoticed">needs review</span>' : ''}</td>
       <td>${t.domain || ''}/${t.source || ''}</td>
       <td>${staleChip}${trimChip}${detailCell}</td>
       ${showArchiveRequeue ? `<td>

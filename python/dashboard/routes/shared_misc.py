@@ -285,6 +285,12 @@ def api_queue_state(state):
                 "project": proj,
                 "dependsOn": resolve_page_depends_on(piece, index),
             })
+            # The needs-clarification table reads the hold (reason, question, options) from each row;
+            # without it the Detail column is empty under ?project=. Small, same as task_summary keeps.
+            if data.get("needsClarification"):
+                proj_items[-1]["needsClarification"] = data.get("needsClarification")
+            if data.get("status"):
+                proj_items[-1]["status"] = data.get("status")
             if is_hubs:
                 proj_items[-1].update(hubLabel=data.get("hubLabel"), subTaskCount=len(data.get("subTasks") or []))
         out = {"items": proj_items, "total": total}
