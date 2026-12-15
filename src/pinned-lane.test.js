@@ -177,3 +177,46 @@ test('a settings file that cannot be read refuses the pin and leaves the lane of
   assert.equal(pl.settlePins({ env })[0].settled, true);
   assert.deepEqual(readWorkerModelOverrides(settings), {});
 });
+
+// Row 2154 of the 2026-12-14 friction run: unpin said gatewayStopped:true for a gateway the pin never started and never stopped.
+test('unpin answers gatewayStopped false and does not stop a gateway that was already running before the pin', () => {
+  const w = world();
+  fs.writeFileSync(w.d('state', 'cloud-providers-gw99.service'), '');           // the owner left the gateway up
+  assert.equal(w.active(), true);
+  const p = w.task('t-up');
+  const pin = pl.pinTaskToLane('t-up', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(pin.gatewayStartedByPin, false);
+  const result = pl.unpinLane(LANE, { env: w.env });
+  assert.equal(result.settled, true);
+  assert.equal(result.gatewayStopped, false, 'a gateway the pin did not start is not reported as stopped');
+  assert.equal(result.laneOff, true);
+  assert.equal(w.active(), true, 'the gateway is still running');
+  assert.equal(w.calls().some((c) => /\bstop\b/.test(c)), false, 'no stop call was made');
+  assert.equal(readTask(p).pinnedWorker, undefined);
+});
+
+test('settle answers gatewayStopped true only for a gateway the pin started', () => {
+  const w = world();
+  const p = w.task('t-own');
+  pl.pinTaskToLane('t-own', LANE, { env: w.env, queueDir: w.queueDir });
+  fs.unlinkSync(p);
+  const [r] = pl.settlePins({ env: w.env });
+  assert.equal(r.gatewayStopped, true);
+  assert.equal(w.active(), false);
+});
+
+test('a failed model switch-back on a gateway the pin did not start still says gatewayStopped false', () => {
+  const w = world();
+  fs.writeFileSync(w.d('state', 'cloud-providers-gw99.service'), '');
+  const settings = w.d('dashboard-settings.json');
+  const env = { ...w.env, AGENT_MANAGER_SETTINGS_PATH: settings };
+  fs.writeFileSync(settings, '{}');
+  const p = w.task('t-up2');
+  pl.pinTaskToLane('t-up2', LANE, { env, queueDir: w.queueDir, model: 'claude-sonnet-5-5' });
+  fs.unlinkSync(p);
+  fs.writeFileSync(settings, '{broken');
+  const [r] = pl.settlePins({ env });
+  assert.equal(r.settled, false);
+  assert.match(r.error, /model switch-back failed/);
+  assert.equal(r.gatewayStopped, false);
+});
