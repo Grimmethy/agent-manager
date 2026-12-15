@@ -46,6 +46,10 @@ test('a needs-clarification row shows the question and "N options" next to its r
   await t.render();
   assert.match(t.main.innerHTML, /nc-row-question[^>]*>Which repo &lt;owns> it\? <span class="chip">3 options<\/span>/);
   assert.equal((t.main.innerHTML.match(/nc-row-question/g) || []).length, 1);
+  // On a phone the Detail column is off screen: the question sits in the Title cell, the Detail cell keeps only the reason.
+  const cells = t.main.innerHTML.split('<tr class="clickable needs-clarification-row"')[1].split('</td>');
+  assert.match(cells[1], /nc-row-question/);
+  assert.doesNotMatch(cells[3], /nc-row-question/);
   assert.doesNotMatch(t.main.innerHTML, /queue-load-more/);
 });
 
