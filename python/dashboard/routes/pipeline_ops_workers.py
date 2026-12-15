@@ -26,7 +26,7 @@ from routes.yield_report_card import read_report
 
 pipeline_ops_workers_bp = Blueprint("pipeline-ops-workers-bp", __name__)
 
-WORKERS = ("scout", "checker", "merger", "steward", "hub", "atomizer", "featuremanager", "yield")
+WORKERS = ("scout", "checker", "merger", "steward", "hub", "atomizer", "featuremanager", "yield", "shepherd")
 RECENT_COUNT = 8
 HOLDS_CAP = 50
 HOLD = "HOLD-FOR-OWNER"
