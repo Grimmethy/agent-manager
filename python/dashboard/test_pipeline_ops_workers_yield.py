@@ -53,8 +53,8 @@ class YieldCard(unittest.TestCase):
     def build(self, env=None, **kw):
         return po.build_worker("yield", env=env or self.env, now=NOW, **kw)
 
-    def test_it_is_the_last_worker(self):
-        self.assertEqual(po.WORKERS[-1], "yield")
+    def test_it_is_a_worker_of_the_tab(self):
+        self.assertIn("yield", po.WORKERS)
 
     def test_the_figures_of_a_fresh_report(self):
         self.write(report())
@@ -104,6 +104,56 @@ class YieldCard(unittest.TestCase):
         got = app.app.test_client().get("/api/pipeline-ops-workers")
         self.assertEqual(got.status_code, 200)
         self.assertEqual(got.get_json()["workers"]["yield"]["report"]["decided"], 30)
+
+
+class InvestigationCard(unittest.TestCase):
+    """The investigation part of the card: the switch and the per-model counts, read from yield-investigate.json (routes/yield_report_card.py read_investigation)."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="po-yield-inv-")
+        self.state = os.path.join(self.home, ".local", "state", "pipeline-ops")
+        os.makedirs(self.state)
+        self.env = {"HOME": self.home}
+        patch = mock.patch.dict(os.environ, self.env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("YIELD_STATE_DIR", None)
+
+    def write(self, value):
+        with open(os.path.join(self.state, "yield-report.json"), "w") as f:
+            f.write(json.dumps(value))
+
+    def build(self):
+        return po.build_worker("yield", env=self.env, now=NOW)
+
+    def put(self, value, name="yield-investigate.json"):
+        with open(os.path.join(self.state, name), "w") as f:
+            f.write(value if isinstance(value, str) else json.dumps(value))
+
+    def inv(self):
+        self.write(report())
+        return self.build()["investigation"]
+
+    def test_the_only_bucket_names_the_mode_and_lists_the_models_by_name(self):
+        self.put({"dry-run": {"models": {"b-model": {"closedAlone": 3, "failed": 2, "recordsAnswered": 9}, "a-model": {"closedAlone": 0, "failed": 1}}}})
+        self.assertEqual(self.inv(), {"state": "ok", "mode": "dry-run", "models": [{"model": "a-model", "closedAlone": 0, "failed": 1}, {"model": "b-model", "closedAlone": 3, "failed": 2}]})
+
+    def test_a_recorded_mode_picks_its_bucket_among_several(self):
+        self.put({"mode": "on", "dry-run": {"models": {"old": {"closedAlone": 7, "failed": 7}}}, "on": {"models": {"new": {"closedAlone": 1, "failed": 0}}}})
+        self.assertEqual(self.inv(), {"state": "ok", "mode": "on", "models": [{"model": "new", "closedAlone": 1, "failed": 0}]})
+
+    def test_several_buckets_and_no_recorded_mode_is_not_guessed(self):
+        self.put({"dry-run": {"models": {"m": {"closedAlone": 1, "failed": 1}}}, "on": {"models": {"m": {"closedAlone": 2, "failed": 2}}}})
+        self.assertEqual(self.inv(), {"state": "ok", "mode": None, "models": []})
+
+    def test_missing_unreadable_and_damaged_counts_are_said_and_never_raise(self):
+        self.assertEqual(self.inv(), {"state": "missing"})
+        self.put("{not json")
+        self.assertEqual(self.inv(), {"state": "unreadable"})
+        self.put({"dry-run": {"models": {"m": {"closedAlone": "many", "failed": 1}}}})
+        self.assertEqual(self.inv(), {"state": "unreadable"})
+        self.put([1, 2])
+        self.assertEqual(self.inv(), {"state": "unreadable"})
 
 
 if __name__ == "__main__":

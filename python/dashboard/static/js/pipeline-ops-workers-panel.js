@@ -150,6 +150,22 @@ function poWorkerReportHtml(r) {
     + line(poWorkerInt(r.wouldPass) + ' stopped records would pass now · ' + poWorkerInt(r.unreadable) + ' unreadable records'));
 }
 
+// The first-pass card's investigation lines (payload.investigation, routes/yield_report_card.py read_investigation): the investigation switch, and per model how many
+// causes it closed alone and how many it failed on. Stacked lines, one column on a phone. A dry run says it takes no action, so the 'live' badge above is not read as 'acting'.
+function poWorkerInvestigationHtml(inv) {
+  if (!inv || inv.state === 'missing') return '';
+  const line = (html) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere">' + html + '</div>';
+  const block = (html) => '<div class="po-worker-investigation" style="margin-top:6px">' + html + '</div>';
+  if (inv.state !== 'ok') return block(line('<span class="badge warn">investigation unreadable</span> The investigation state cannot be read.'));
+  const mode = inv.mode === 'dry-run' || inv.mode === 'on' || inv.mode === 'off' ? inv.mode : null;
+  const badge = mode === null ? '<span class="badge warn">mode not recorded</span>'
+    : '<span class="badge ' + (mode === 'on' ? 'ok' : 'warn') + '">' + poWorkerEsc(mode) + '</span>';
+  const says = mode === 'dry-run' ? ' takes no action: it only records what it would escalate' : mode === 'off' ? ' is switched off' : mode === 'on' ? ' is acting' : '';
+  const models = Array.isArray(inv.models) ? inv.models : [];
+  return block(line('<strong>Investigation</strong> ' + badge + poWorkerEsc(says))
+    + models.map((m) => line(poWorkerEsc(m.model) + ': ' + poWorkerInt(m.closedAlone) + ' closed alone, ' + poWorkerInt(m.failed) + ' failed')).join(''));
+}
+
 function buildPipelineOpsWorkerHtml(name, p) {
   if (!p || !p.configured) return '';
   const off = !!(p.switch && p.switch.disabled === true);
@@ -165,7 +181,7 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const toggle = '<div class="meta" style="margin-top:4px">' + (open ? '▾ Hide history' : '▸ Show history') + (p.decisions !== undefined ? ' (' + poWorkerInt(p.decisions) + ' decisions)' : '') + '</div>';
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
-  const report = poWorkerReportHtml(p.report);
+  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation);
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
     + head + report + meta + holds + toggle + detail
     // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
