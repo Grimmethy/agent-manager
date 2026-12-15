@@ -1090,6 +1090,7 @@ async function renderMain() {
     else if (activeTab === 'reports') await renderReportsTab();
     else if (activeTab === 'concerns') renderConcernsTab();
     else if (activeTab === 'failures') renderFailuresTab();
+    else if (activeTab === 'schedule') renderScheduleTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
     else if (activeTab === 'adforge') await renderAdForgeTab();
@@ -1226,6 +1227,12 @@ function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
 function renderConcernsTab() {
   if (document.querySelector('#main .concerns-frame')) return;
   document.getElementById('main').innerHTML = '<iframe class="concerns-frame" src="/concerns" title="Concerns" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Schedule tab: the page is served by routes/schedule.py at /schedule; it loads itself and is never redrawn by a refresh.
+function renderScheduleTab() {
+  if (document.querySelector('#main .schedule-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="schedule-frame" src="/schedule" title="Schedule" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
 }
 
 // Failures tab (Feature Forge 'A Failures tab on the dashboard' FF-2): the page is served by routes/failures.py at /failures
