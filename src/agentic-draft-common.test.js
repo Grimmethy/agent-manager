@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the provider-agnostic agentic-draft helpers extracted from the (deleted)
 // adhoc-agentic-draft.js -- the parse helpers and resolveAgenticDraft's verdict mapping.

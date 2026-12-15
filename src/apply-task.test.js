@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-task.js's git sequencing -- the single highest-consequence
 // untested path in this package (it's the one place that actually mutates the consumer's
