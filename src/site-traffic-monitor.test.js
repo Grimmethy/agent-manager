@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { config, countSiteSockets, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN } = require('./site-traffic-monitor.js');
+const { config, countSiteSockets, classifyPeer, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN } = require('./site-traffic-monitor.js');
 const { readPause, setPause } = require('./worker-switch.js');
 
 const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
@@ -17,7 +17,9 @@ function setup(extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-monitor-'));
   const env = { HOME: '/nonexistent-home', AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch'), ...extra };
   const t = { env, clock: T0, ss: IDLE_SS, load: 0.5, meminfo: 'MemAvailable: 8388608 kB\n', logs: [], sent: [], ssError: null, markerAt: null };
+  const recentFile = path.join(dir, 'recent-pauses.json');
   const monitor = createMonitor({
+    recentFile,
     env,
     markerMtime: () => t.markerAt,
     now: () => t.clock,
@@ -29,6 +31,7 @@ function setup(extra = {}) {
     log: (line) => t.logs.push(line),
     hostname: 'grimm-test',
   });
+  t.recentFile = recentFile;
   t.monitor = monitor;
   t.pass = () => monitor.pass();
   t.at = (ms) => { t.clock = T0 + ms; };
@@ -372,7 +375,7 @@ test('steady traffic logs one line, not one per pass', async () => {
   t.ss = BUSY_SS;
   for (let i = 0; i < 10; i += 1) { t.at(i * 10 * 1000); await t.pass(); }
   assert.equal(t.logs.length, 1);
-  assert.match(t.logs[0], /^paused: site in use \(1 sockets\)$/);
+  assert.match(t.logs[0], /^paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
 });
 
 test('a graceful stop clears the pause this monitor set but leaves anyone else\'s', async () => {
@@ -422,7 +425,7 @@ test('--once prints exactly one JSON line on stdout and sends the state-change l
   assert.equal(out.length, 1);
   assert.equal(JSON.parse(out[0]).action, 'paused');
   assert.equal(err.length, 1);
-  assert.match(err[0], /^\[site-traffic\] \d{4}-\d\d-\d\dT[\d:.]+Z paused: site in use \(1 sockets\)$/);
+  assert.match(err[0], /^\[site-traffic\] \d{4}-\d\d-\d\dT[\d:.]+Z paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
   assert.equal(readPause('node', env, Date.now()).source, 'site-traffic');
 });
 
@@ -434,4 +437,52 @@ test('--once with an idle site prints the result and logs nothing', async () => 
   await main(['--once'], env, { out: (s) => out.push(s), err: (s) => err.push(s), runSs: async () => IDLE_SS });
   assert.equal(JSON.parse(out[0]).action, 'none');
   assert.equal(err.length, 0);
+});
+
+test('two site-traffic pauses are recorded in the recent list with their durations and peers, and --recent prints them', async () => {
+  const t = setup();
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(3 * MIN);
+  t.ss = IDLE_SS;
+  await t.pass();
+  t.at(5 * MIN);
+  assert.equal((await t.pass()).action, 'resumed');
+  t.at(20 * MIN);
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(21 * MIN);
+  t.ss = IDLE_SS;
+  await t.pass();
+  t.at(26 * MIN);
+  assert.equal((await t.pass()).action, 'resumed');
+  const recent = JSON.parse(fs.readFileSync(t.recentFile, 'utf8'));
+  assert.equal(recent.length, 2);
+  assert.deepEqual(recent.map((p) => p.durationMs), [5 * MIN, 6 * MIN]);
+  assert.equal(recent[0].start, new Date(T0).toISOString());
+  assert.equal(recent[1].end, new Date(T0 + 26 * MIN).toISOString());
+  assert.deepEqual(recent[1].peers, [{ peer: '192.168.40.20:51234', local: 8080, class: 'lan' }]);
+  const out = [];
+  assert.equal(await main(['--recent'], t.env, { out: (s) => out.push(s), err: () => {}, recentFile: t.recentFile }), 0);
+  assert.equal(out.length, 2);
+  assert.match(out[0], /300000 ms/);
+  assert.match(out[1], /360000 ms  peers: 192\.168\.40\.20:51234->8080 lan/);
+});
+
+test('a loopback probe inside its window is ignored and is not named in the pause line', async () => {
+  const t = setup();
+  t.ss = `${TUNNEL_SS}ESTAB 0 0 192.168.40.83:8080 192.168.40.20:51234\n`;
+  t.markerAt = T0 - 1000;
+  assert.equal((await t.pass()).sockets, 1);
+  assert.deepEqual(t.logs, ['paused: site in use (1 sockets: 192.168.40.20:51234->8080 lan)']);
+});
+
+test('classifyPeer: tailnet is 100.64.0.0 to 100.127.255.255, other 100.x is other, and the other classes', () => {
+  assert.equal(classifyPeer('100.63.255.255'), 'other');
+  assert.equal(classifyPeer('100.64.0.0'), 'tailnet');
+  assert.equal(classifyPeer('100.127.255.255'), 'tailnet');
+  assert.equal(classifyPeer('100.128.0.0'), 'other');
+  assert.equal(classifyPeer('[::1]'), 'loopback');
+  assert.equal(classifyPeer('fd00::5'), 'lan');
+  assert.equal(classifyPeer('8.8.8.8'), 'other');
 });
