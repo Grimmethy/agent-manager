@@ -115,7 +115,8 @@ function writeCooldowns(cooldownPath, cooldowns) {
   fs.writeFileSync(cooldownPath, JSON.stringify(cooldowns));
 }
 
-async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now() }) {
+// dryRun (node src/dead-process-check.js --dry-run): the same actions are returned, but nothing is written or killed: no cooldown entry, no restart marker removed, no surviving draft child killed.
+async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), dryRun = false, killDraftChild = killSurvivingDraftChild }) {
   const actions = [];
   let names = [];
   try {
@@ -185,7 +186,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now() }
           pidfileName: plannedTarget.pidfileName,
           ...(plannedTarget.env ? { env: plannedTarget.env } : {}),
         });
-        try { fs.unlinkSync(markerPath); } catch (e) { /* already gone */ }
+        if (!dryRun) { try { fs.unlinkSync(markerPath); } catch (e) { /* already gone */ } }
         cooldowns[hb.instanceId] = now;
         cooldownsChanged = true;
         continue;
@@ -227,7 +228,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now() }
         continue;
       }
 
-      if (!isZombie) killSurvivingDraftChild({ heartbeatPid: hb.pid }); // daemon confirmed dead: kill its surviving draft child before relaunch.
+      if (!isZombie && !dryRun) killDraftChild({ heartbeatPid: hb.pid }); // daemon confirmed dead: kill its surviving draft child before relaunch.
       actions.push({
         instanceId: hb.instanceId,
         pid: hb.pid,
@@ -248,7 +249,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now() }
     }
   }
 
-  if (cooldownsChanged) writeCooldowns(cooldownPath, cooldowns);
+  if (cooldownsChanged && !dryRun) writeCooldowns(cooldownPath, cooldowns);
   return actions;
 }
 
@@ -445,7 +446,8 @@ async function main() {
   // AC-13: deadProcessCheck is now async (AC-12) -- awaited here so `actions` is the
   // resolved array, not a Promise (a bare Promise is not iterable, which would have
   // thrown on the very next line).
-  const actions = await deadProcessCheck({ instancesDir, cooldownPath });
+  const dryRun = process.argv.slice(2).includes('--dry-run'); // a diagnostic run by hand prints the actions and changes nothing
+  const actions = await deadProcessCheck({ instancesDir, cooldownPath, dryRun });
   for (const action of actions) process.stdout.write(`${JSON.stringify(action)}\n`);
 
   const orphans = findOrphanedModelCallProcesses({ instancesDir });
