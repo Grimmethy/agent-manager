@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tailnet gateway (scripts/tailnet-gateway.js): owner-only TCP forwarding from this machine's Tailscale address to the loopback-only
 // dashboard and plugin servers. No real tailscale and no network beyond 127.0.0.x: whois is injected.

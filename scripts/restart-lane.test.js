@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/restart-lane.sh and the local-worker.sh SIGTERM trap (HUB1316, 2026-12-08): a planned lane restart writes the restart marker, signals only the
 // lane's own local-worker.sh process, and the lane's trap then writes status 'restarting' (else 'stopped').

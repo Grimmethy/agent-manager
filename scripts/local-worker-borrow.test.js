@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // local-worker.sh --once + the borrow loop (docs/design-notes/idle-pool-borrowing.md), run for real in a sandbox: two throwaway projects (A = the lane's
 // home, B = a pool project), a private HOME and instances dir, and an Ollama URL that refuses connections so nothing ever touches a model.

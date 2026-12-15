@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // local-worker.sh asks cloud_plan_limited (scripts/agent-manager-common.sh) once per tick, right after the cloud-agent dial: a cloud lane whose gateway is at its plan limit claims nothing and
 // heartbeats status disabled with pass "planlimit"; a healthy or unreachable gateway ticks normally (fails open). Real --once ticks in a sandbox (a throwaway project, a private HOME and a

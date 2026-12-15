@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The cloud review-first gate, asserted on claim outcome as well as on the runner's invocation.
 // cloud_take_review (scripts/agent-manager-common.sh, called from the local-worker.sh tick) runs ONE
