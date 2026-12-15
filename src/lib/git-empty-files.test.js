@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Empty (0-byte) refs and loose objects left by a crash: real throwaway git repos (an "origin" bare repo and a clone) made in os.tmpdir() and removed after each test.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for design D4 (src/search/prior-art-overflow.js): the prior-art search's model calls overflow to Haiku only when the local GPU
 // was busy. Every live dependency is stubbed: no gateway, no model, no GPU arbiter.

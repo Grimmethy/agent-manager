@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/lib/infra-outage.js. Pure helpers only: no network, no model host, no real HOME.
 

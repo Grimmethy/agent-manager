@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/lib/drafting-model.js and readDraftingReport (src/lib/failure-reader.js) on a temporary pipeline folder of real record files, a temporary friction ledger
 // and a temporary model-stats.db with model_calls rows (Feature Forge 'A Failures tab', FF-5). Nothing here touches the real ~/.local/state or the real database.
