@@ -124,13 +124,15 @@ function wireRelayEnds(client, up) {
  * connection to target:port (same port number). listen()/addPorts() resolve {listening, skipped:[{port, error}]}: a port that cannot
  * be opened (for example a plugin that already binds 0.0.0.0 on it) is skipped with the reason, never fatal.
  */
-function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () => {}, connectTimeoutMs = 5000}) {
+function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () => {}, connectTimeoutMs = 5000, closeGraceMs = 2000}) {
   const servers = new Map();
+  const sockets = new Set();    // every caller socket and plugin-side socket still open: close() ends them, then destroys what is left after the grace
   const stats = {accepted: 0, denied: 0};
 
   function onConnection(port) {
     return client => {
       client.pause();    // nothing is read until the caller is vetted, then pipe() resumes it: early bytes are kept, not dropped
+      sockets.add(client); client.once('close', () => sockets.delete(client));
       client.on('error', () => client.destroy());
       const peer = String(client.remoteAddress || '').replace(/^::ffff:/, '');
       authorize(peer).then(who => {
@@ -141,6 +143,7 @@ function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () =
           return;
         }
         const up = net.connect({host: target, port});
+        sockets.add(up); up.once('close', () => sockets.delete(up));
         up.setTimeout(connectTimeoutMs, () => { if (up.connecting) up.destroy(); });
         up.once('connect', () => {
           up.setTimeout(0);
@@ -171,8 +174,13 @@ function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () =
     return res;
   }
 
+  // Stop listening, end every open relayed connection and destroy what is still open after closeGraceMs. server.close() alone waits for every open
+  // connection, and the dashboard keeps long-lived streams open, so a systemd stop ran into its 90 s SIGKILL (2026-12-05).
   async function close() {
-    await Promise.all([...servers.values()].map(s => new Promise(r => s.close(r))));
+    const closed = Promise.all([...servers.values()].map(s => new Promise(r => s.close(r))));
+    for (const sock of sockets) sock.end();
+    const timer = setTimeout(() => { for (const sock of sockets) sock.destroy(); }, closeGraceMs);
+    try { await closed; } finally { clearTimeout(timer); }
     servers.clear();
   }
 

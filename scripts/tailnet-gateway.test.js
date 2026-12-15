@@ -118,6 +118,26 @@ test('an owner connection is forwarded both ways, including a payload bigger tha
   assert.equal(back.length, big.length);
 }));
 
+test('close() ends an open idle connection within the grace and does not wait for it to finish by itself', async () => {
+  const up = await listenEcho();
+  const g = gw.createGateway({bind: '127.0.0.2', ports: [up.port], target: '127.0.0.1', log: () => {}, closeGraceMs: 200,
+    authorize: gw.makeAuthorizer({owners: [OWNER], whois: async ip => ({login: ip === '127.0.0.3' ? OWNER : 'other@x.com', node: ip})})});
+  await g.listen();
+  const c = net.connect({host: '127.0.0.2', port: up.port, localAddress: '127.0.0.3', allowHalfOpen: true});   // a caller that does not answer the gateway's end by itself
+  await new Promise((resolve, reject) => { c.once('connect', resolve); c.once('error', reject); });
+  c.write('ping');
+  await new Promise(r => c.once('data', r));            // the relay works and the connection now sits idle and open
+  c.on('error', () => {});
+  c.resume();
+  const ended = new Promise(r => c.once('end', r));
+  const t0 = Date.now();
+  await g.close();             // would wait for this caller to hang up by itself without the grace
+  await ended;                 // and the caller sees the connection end
+  c.destroy();
+  assert.ok(Date.now() - t0 < 3000, 'closed within 3 s, took ' + (Date.now() - t0) + ' ms');
+  up.srv.close();
+});
+
 test('wireRelayEnds: when the plugin closes first, everything already queued for a slow caller still arrives', async () => {
   // Werkzeug sends Connection: close, so the plugin side closes right after its last byte. A phone on a mobile link takes a while
   // to accept the data; the gateway must finish handing it over instead of throwing the queue away (2026-12-05: Feature Forge's
