@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Temp HOME and temp registry; "is the scheduler alive" is a fake.
 const test = require('node:test');

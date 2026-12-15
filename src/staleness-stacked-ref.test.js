@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A STACKED task's files live on its chain branch, which the shared checkout's working tree does not show. 2026-09-20, PF HUB0005-01: the
 // staleness sweep flagged it `invalid-premise (high, retire)` -- "every file this task names is absent from the repo" -- because

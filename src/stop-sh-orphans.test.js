@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression: scripts/stop.sh used to leave a stopped daemon's in-flight child (node
 // local-draft.js) alive and reparented to init. With its pidfile gone nothing could kill it,

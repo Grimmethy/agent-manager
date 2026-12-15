@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The minimum number of site sockets that count as 'site in use' (AGENT_MANAGER_SITE_PAUSE_MIN_SOCKETS, default 1) in src/site-traffic-monitor.js.
 
