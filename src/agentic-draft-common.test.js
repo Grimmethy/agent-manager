@@ -920,6 +920,36 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, zero
   });
 });
 
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: missing-prerequisite -> the prerequisite route (needs-clarification, the stated blocker, no retries, no infra flags)', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'blocker-type-prereq-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: missing-prerequisite\nRow names and tap-to-expand are not on this branch yet; pieces 7 to 10 must merge first.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'read_file' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.equal(out.blockedReason, 'Row names and tap-to-expand are not on this branch yet; pieces 7 to 10 must merge first.');
+    assert.equal(task.blockedReason, out.blockedReason);
+    assert.ok((task.history || []).some((h) => h.stage === 'prerequisite-stop' || /prerequisite-stop/.test(JSON.stringify(h))));
+    assert.equal(task.infraErrorBefore, undefined);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.equal(task.infraErrorDetail, undefined);
+    assert.notEqual(task.retryableDraftBlock, true);
+  });
+});
+
+test('BLOCKER_TYPE_RE knows missing-prerequisite, and infra-attribution does not read it as infra-error', () => {
+  const { BLOCKER_TYPE_RE } = require('./agentic-draft-common.js');
+  assert.equal(BLOCKER_TYPE_RE.exec('BLOCKER-TYPE: missing-prerequisite\nx')[1], 'missing-prerequisite');
+  assert.equal(BLOCKER_TYPE_RE.exec('BLOCKER-TYPE: infra-error\nx')[1], 'infra-error');
+});
+
 test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error but report shows missing target -> reclassified to needs-clarification, NOT requeued', () => {
   withRealRepo((wt) => {
     const task = { id: 'misdirected-target-1' };

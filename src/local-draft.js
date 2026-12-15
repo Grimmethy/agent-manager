@@ -887,11 +887,11 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
     // from a prior implement pass. Without this, a task re-routed to plan carries its
     // old infra-error/design-question/budget-exhausted classification and the plan pass
     // output gets misclassified as infra-error on re-entry. The BLOCKER-TYPE line is
-    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
     // strip that line (and the trailing newline) so the new degenerate-plan reason is
     // the only content.
     if (typeof task.blockedReason === 'string') {
-      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
       task.blockedReason = task.blockedReason
         .split('\n')
         .filter(line => !BLOCKER_TYPE_RE.test(line))

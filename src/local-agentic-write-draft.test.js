@@ -296,6 +296,15 @@ test('write tier: the default advisory mode does not block a soft-marker task an
   });
 });
 
+test('the implement prompt offers BLOCKER-TYPE: missing-prerequisite and defines it', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const prompt = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
+  assert.match(prompt, /BLOCKER-TYPE: missing-prerequisite/);
+  assert.match(prompt, /missing-prerequisite: code, a file or an earlier piece this task needs is not on this branch yet/);
+  assert.match(prompt, /VERY NEXT line MUST be exactly one of these four/);
+  assert.match(prompt, /BLOCKER-TYPE: infra-error/);
+});
+
 test('write tier: buildWriteAgenticPrompt asks for real edits + targeted checks + the 4 RESOLUTION verbs', async () => {
   await withRepo(async () => {
     const { buildWriteAgenticPrompt } = freshModule();
