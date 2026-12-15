@@ -449,6 +449,19 @@ test('deferredWorkGate: each deferral phrase fires alone; ordinary criteria, oth
   clearRegistry();
 }));
 
+test('deferredWorkGate: a criterion that states what the program does with a case it leaves for the owner is not deferred work; handing the task\'s own work over still blocks', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question with no task text is left for the owner'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- a hard-stop answer is left to the owner, node --test src/grill-bot.test.js'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a held branch stays left for the human until a verdict is recorded'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the case is handled; the git remote is left for the owner'] })).verdict, 'blocked', 'a deferral in another clause still blocks');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question is left for the owner. Follow-ups: change the remote'] })).verdict, 'blocked', 'the other phrases still fire beside it');
+  clearRegistry();
+}));
+
 test('runDeterministicGates runs the deferred-work gate after the missing-acceptance gate and before the code-shape gate', () => withDefaultGates(() => {
   clearRegistry();
   registerTaskSource('adhoc', { priority: 5, next: () => null });

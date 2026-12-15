@@ -347,10 +347,16 @@ const DEFERRED_WORK_RES = [
   /\bleft (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i,
 ];
 
+// "left for the owner" also states what the PROGRAM does with a case it cannot decide (grill bot, review holds, carries): "a question with no task text is left for
+// the owner" is behaviour to build, not work handed over (task ...1797299836607). It is that when a thing the program handles (a question, case, request, row, record,
+// branch, entry, answer, item, verdict, hold, ticket, message) is the subject, in the same clause, of the "left for". "the folder rename is left for the owner" is not.
+const PROGRAM_CASE_LEFT_RE = /\b(?:question|case|request|row|record|branch|entry|answer|item|verdict|hold|ticket|message)s?\b[^.;:]{0,80}\b(?:is|are|stays?|gets?|remains?)\s+left (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i;
+function describesProgramBehaviour(s) { return PROGRAM_CASE_LEFT_RE.test(String(s || '')); }
+
 // The acceptance criteria and acceptance results that defer the task's work to a follow-up, as short strings.
 function deferredWorkLines(task) {
   const out = [];
-  const seen = (s) => DEFERRED_WORK_RES.some((re) => re.test(s));
+  const seen = (s) => DEFERRED_WORK_RES.some((re) => re.test(s) && !(re === DEFERRED_WORK_RES[2] && describesProgramBehaviour(s)));
   for (const c of Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []) {
     const s = String(c || '');
     if (seen(s)) out.push(`criterion: ${s.slice(0, 200)}`);
