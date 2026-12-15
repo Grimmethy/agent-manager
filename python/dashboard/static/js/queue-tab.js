@@ -50,6 +50,13 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
       showToast(`Could not ${action} '${id}': ${errorMessage}`, 'error');
       return;
     }
+    if (action === 'archive') {   // an archive of a task that others wait on keeps them waiting; say which (routes/task.py answers dependents, dependentsReleased)
+      const done = await res.json().catch(() => null);
+      if (done && Array.isArray(done.dependents) && done.dependents.length) {
+        const shown = done.dependents.slice(0, 3).join(', ') + (done.dependents.length > 3 ? ` and ${done.dependents.length - 3} more` : '');
+        showToast(done.dependentsReleased ? `Archived '${id}'. Released: ${shown}.` : `Archived '${id}'. ${done.dependents.length} task(s) wait on it and keep waiting: ${shown}. Change what they wait on from their own Waits on... button.`, 'info');
+      }
+    }
     await (activeTab === state ? renderQueueTab(state) : renderMain());   // the Work queue page's row buttons come through here too
   } catch (e) {
     showToast(`Could not ${action} '${id}': ${e.message}`, 'error');
