@@ -120,6 +120,25 @@ function wireRelayEnds(client, up) {
 }
 
 /**
+ * logAdmitted({client, up, peer, port, who, log}): one line per ADMITTED connection when it ends, so a phone-only failure can be traced
+ * afterwards (2026-12-05: the gateway logged only denials). The line carries the caller's node and login (from whois), the target port,
+ * the bytes each way, the duration and how it ended: "closed by client", "closed by upstream", "upstream refused" (nothing listens on
+ * the port, for example a plugin that is not running), "upstream reset", "upstream connect timeout". Driven by the sockets' own close
+ * events, no polling. Written through log (stdout, so the journal of the gateway service).
+ */
+function logAdmitted({client, up, peer, port, who, log}) {
+  const started = Date.now();
+  let how = '';
+  up.on('error', e => { how = e && e.code === 'ECONNREFUSED' ? 'upstream refused' : 'upstream reset (' + (e && e.code || e && e.message) + ')'; });
+  client.once('close', () => { if (!how) how = 'closed by client'; });
+  up.once('close', () => {
+    if (!how) how = up.timedOut ? 'upstream connect timeout' : 'closed by upstream';
+    log('conn ' + (who.node || '?') + ' ' + (who.login || '?') + ' ' + peer + ' -> :' + port + ' in ' + client.bytesRead + ' out ' + client.bytesWritten +
+      ' ms ' + (Date.now() - started) + ' ' + how);
+  });
+}
+
+/**
  * createGateway({bind, ports, target, authorize, log}): listen on bind:port for each port and, for an authorized caller, pipe the
  * connection to target:port (same port number). listen()/addPorts() resolve {listening, skipped:[{port, error}]}: a port that cannot
  * be opened (for example a plugin that already binds 0.0.0.0 on it) is skipped with the reason, never fatal.
@@ -144,7 +163,7 @@ function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () =
         }
         const up = net.connect({host: target, port});
         sockets.add(up); up.once('close', () => sockets.delete(up));
-        up.setTimeout(connectTimeoutMs, () => { if (up.connecting) up.destroy(); });
+        up.setTimeout(connectTimeoutMs, () => { up.timedOut = up.connecting; if (up.connecting) up.destroy(); });
         up.once('connect', () => {
           up.setTimeout(0);
           stats.accepted++;
@@ -152,6 +171,7 @@ function createGateway({bind, ports, target = '127.0.0.1', authorize, log = () =
           up.pipe(client);
         });
         wireRelayEnds(client, up);
+        logAdmitted({client, up, peer, port, who, log});
       }).catch(e => { log('deny ' + peer + ' -> :' + port + ' (authorizer error: ' + (e && e.message || e) + ')'); client.destroy(); });
     };
   }

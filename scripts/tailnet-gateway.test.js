@@ -202,6 +202,33 @@ test('an upstream that is down just closes the owner connection (a lazily-starte
   }, {upstream: {srv: {close() {}}, port, seen: {connections: 0}}});
 });
 
+test('an admitted connection writes one record: node, login, caller, port, bytes each way, duration and how it ended', () => withGateway(async ({port, logs}) => {
+  const back = await roundTrip(port, '127.0.0.3', Buffer.from('hello phone'));
+  assert.equal(back.toString(), 'hello phone');
+  await new Promise(r => setTimeout(r, 200));              // the record is written when the connection has closed
+  const recs = logs.filter(l => /^conn /.test(l));
+  assert.equal(recs.length, 1, logs.join('\n'));
+  assert.match(recs[0], /^conn pixel-8 grimmethy@gmail\.com 127\.0\.0\.3 -> :\d+ in 11 out 11 ms \d+ closed by client$/);
+  assert.ok(recs[0].includes(':' + port));
+  assert.ok(!logs.some(l => /deny/.test(l)));
+}, {whois: async () => ({login: OWNER, node: 'pixel-8'})}));
+
+test('an upstream refusal is recorded with the port; a denial still logs as before and writes no connection record', async () => {
+  const up = await listenEcho();
+  const {port} = up; up.srv.close(); await new Promise(r => setTimeout(r, 30));
+  await withGateway(async ({port: p, logs}) => {
+    await roundTrip(p, '127.0.0.3', Buffer.from('anyone?'));
+    await new Promise(r => setTimeout(r, 200));
+    const recs = logs.filter(l => /^conn /.test(l));
+    assert.equal(recs.length, 1, logs.join('\n'));
+    assert.ok(recs[0].includes('-> :' + port + ' '), recs[0]);
+    assert.match(recs[0], /upstream refused$/);
+    await roundTrip(p, '127.0.0.4', Buffer.from('let me in'));
+    assert.ok(logs.some(l => /^deny 127\.0\.0\.4 -> :\d+ \(not an owner: other@x\.com\)$/.test(l)), logs.join('\n'));
+    assert.equal(logs.filter(l => /^conn /.test(l)).length, 1);
+  }, {upstream: {srv: {close() {}}, port, seen: {connections: 0}}});
+});
+
 test('a port already taken (a plugin that binds 0.0.0.0) is skipped with the reason, the others still listen', async () => {
   const taken = net.createServer(); await new Promise(r => taken.listen(0, '0.0.0.0', r));
   const free = await listenEcho();
