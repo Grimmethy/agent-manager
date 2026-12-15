@@ -554,3 +554,58 @@ test('planned restart: the restart cooldown still applies', async () => {
   const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now() });
   assert.deepEqual(actions, []);
 });
+
+// --dry-run (friction 2246): a hand run for diagnosis prints the actions and writes nothing, so the watchdog's own cooldown is not started by it.
+test('deadProcessCheck dryRun: the restart action is returned but no cooldown file is written; without it the file is written', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, lastHeartbeat: new Date(Date.now() - 400_000).toISOString() });
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  const dry = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now(), dryRun: true });
+  assert.equal(dry.length, 1);
+  assert.equal(dry[0].action, 'restart');
+  assert.equal(fs.existsSync(cooldownPath), false);
+  const real = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now() });
+  assert.equal(real.length, 1);
+  assert.equal(fs.existsSync(cooldownPath), true);
+});
+
+test('deadProcessCheck dryRun: a planned-restart marker is left in place and no draft child is killed', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, status: 'restarting' });
+  const { restartMarkerPath } = require('./dead-process-check.js');
+  const marker = restartMarkerPath(dir, 'worker-3090');
+  fs.writeFileSync(marker, '');
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  const dry = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now(), dryRun: true });
+  assert.equal(dry.length, 1);
+  assert.equal(fs.existsSync(marker), true, 'the marker stays');
+  assert.equal(fs.existsSync(cooldownPath), false);
+  await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now() });
+  assert.equal(fs.existsSync(marker), false, 'the real run removes the marker');
+});
+
+test('node src/dead-process-check.js --dry-run prints the action and leaves the cooldown file out; the same run without the flag creates it', () => {
+  const { spawnSync } = require('child_process');
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, lastHeartbeat: new Date(Date.now() - 400_000).toISOString() });
+  const env = { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir, AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, AGENT_MANAGER_LOCAL_GPU: '3090' };
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  const dry = spawnSync(process.execPath, [path.join(__dirname, 'dead-process-check.js'), '--dry-run'], { env, encoding: 'utf8', timeout: 60000 });
+  assert.match(dry.stdout, /"action":"restart"/, dry.stdout + dry.stderr);
+  assert.equal(fs.existsSync(cooldownPath), false);
+  const real = spawnSync(process.execPath, [path.join(__dirname, 'dead-process-check.js')], { env, encoding: 'utf8', timeout: 60000 });
+  assert.match(real.stdout, /"action":"restart"/, real.stdout + real.stderr);
+  assert.equal(fs.existsSync(cooldownPath), true);
+});
+
+test('deadProcessCheck dryRun: the surviving draft child is not killed (an injected stand-in records the calls); the real run asks for it', async () => {
+  const dir = tempInstancesDir();
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, lastHeartbeat: new Date(Date.now() - 400_000).toISOString() });
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  const calls = [];
+  const killDraftChild = (a) => { calls.push(a.heartbeatPid); return []; };
+  await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now(), dryRun: true, killDraftChild });
+  assert.deepEqual(calls, []);
+  await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now(), killDraftChild });
+  assert.deepEqual(calls, [999999]);
+});
