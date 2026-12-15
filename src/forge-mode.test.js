@@ -275,3 +275,44 @@ test('CLI end to end: on --vm off, status --json, off, against a fake PromptForg
     assert.equal((await run('bogus')).code, 2);
   } finally { srv.close(); }
 });
+
+// 2026-12-15: a refusal for I/O pressure names what is producing it (and marks the pipeline's own processes) instead of only the number.
+function addProc(procRoot, pid, comm, cmdline, bytes) {
+  const d = path.join(procRoot, String(pid));
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'comm'), `${comm}\n`);
+  fs.writeFileSync(path.join(d, 'cmdline'), cmdline.split(' ').join('\0'));
+  fs.writeFileSync(path.join(d, 'io'), `rchar: 1\nwchar: 1\nread_bytes: ${bytes}\nwrite_bytes: 0\n`);
+}
+
+test('on refuses for I/O pressure and names the processes producing it, marking the pipeline ones', async () => {
+  const w = world({ availMB: 20000, io: 68.81 });
+  const proc = w.io.env.FORGE_MODE_PROC;
+  addProc(proc, 111, 'git', 'git gc --prune=now /media/model-cache/github/agent-manager', 0);
+  addProc(proc, 222, 'rsync', 'rsync -a /home/a /media/b', 0);
+  addProc(proc, 333, 'idle', 'idle', 0);
+  w.io.sleep = async () => { addProc(proc, 111, 'git', 'git gc --prune=now /media/model-cache/github/agent-manager', 90 * 1048576); addProc(proc, 222, 'rsync', 'rsync -a /home/a /media/b', 10 * 1048576); };
+  assert.equal(await fm.on({ vm: 'keep' }, w.io), 1);
+  assert.match(w.logs(), /refused: I\/O pressure \(some, 10 s\) is 68\.81%, the limit is under 50%; producing it now: git \(pid 111\) 90\.0 MB\/s \[pipeline\], rsync \(pid 222\) 10\.0 MB\/s/);
+  assert.doesNotMatch(w.logs(), /idle/);
+  assert.doesNotMatch(w.logs(), /rsync \(pid 222\) 10\.0 MB\/s \[pipeline\]/);
+  assert.deepEqual(w.steps(), []);
+  assert.equal(fs.existsSync(marker(w.home)), false, 'the pipeline was not paused');
+});
+
+test('status lists the I/O holders only while the pressure is over the limit', async () => {
+  const hot = world({ io: 70 });
+  addProc(hot.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 0);
+  hot.io.sleep = async () => addProc(hot.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 5 * 1048576);
+  assert.deepEqual((await fm.status(hot.io)).ioTop, ['node (pid 5) 5.0 MB/s [pipeline]']);
+  const cold = world({ io: 10 });
+  addProc(cold.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 0);
+  let slept = 0;
+  cold.io.sleep = async () => { slept += 1; addProc(cold.io.env.FORGE_MODE_PROC, 5, 'node', 'node /x/agent-manager/src/overseer.js', 5 * 1048576); };
+  assert.deepEqual((await fm.status(cold.io)).ioTop, []);
+  assert.equal(slept, 0, 'no sampling while the pressure is under the limit');
+});
+
+test('preflight with no readable holders keeps the old message', () => {
+  assert.equal(fm.preflight({ availMB: 20000, io: 50 }).reasons[0], 'I/O pressure (some, 10 s) is 50%, the limit is under 50%');
+});
