@@ -565,7 +565,10 @@ function extractTemplatePlaceholders(text) {
 // `function f(url, env = process.env) { ... env.NAME ... }` (lanes.js isSlowEndpoint, capability-ledger.js, transient-retry.js). `\benv\.` still
 // matches process.env.NAME (a word boundary sits between '.' and 'e'); `myenv.NAME` does not match. A replay of all 41 historic ungrounded-field
 // blocks (2026-10-19) found none this widening would have exempted: it is about the live idiom, not past blocks.
+// 2026-12-14 (yield loop FF-2 review): a name read through a helper that is handed the environment -- setting(env, 'NAME') -- or held in a
+// `..._ENV = 'NAME'` constant is defined by the diff too; neither form is a `.env.` access or a `NAME =` declaration.
 const ENV_READ_RE = /(?:\benv\.|\benv\[\s*['"`]|\benv\.get\(\s*['"]|os\.environ\[\s*['"]|os\.environ\.get\(\s*['"]|(?:os\.)?getenv\(\s*['"])([A-Z][A-Z0-9]*_[A-Z0-9_]+)|\$\{([A-Z][A-Z0-9]*_[A-Z0-9_]+):?[-=]/g;
+const ENV_NAME_HANDED_RE = /(?:\(\s*(?:process\.)?env\s*,\s*|\b[A-Z0-9_]*_ENV\s*=\s*)['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/g;
 
 function extractEnvReadIdentifiers(text) {
   const out = new Set();
@@ -574,6 +577,7 @@ function extractEnvReadIdentifiers(text) {
     if (DIFF_META_RE.test(line)) { inDiff = true; continue; }
     if (!inDiff || !line.startsWith('+') || line.startsWith('+++')) continue;
     for (const m of line.matchAll(ENV_READ_RE)) out.add(m[1] || m[2]);
+    for (const m of line.matchAll(ENV_NAME_HANDED_RE)) out.add(m[1]);
   }
   return out;
 }

@@ -1253,6 +1253,20 @@ test('checkGroundedValues still flags a name that only looks env-like: myenv.NAM
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONSTANT_NAME}`;'])), ['TEMPLATE_CONSTANT_NAME']);
 });
 
+test('checkGroundedValues does not flag a setting name a helper is handed with env, or an _ENV constant holds; other string arguments stay checked', () => {
+  const { checkGroundedValues } = require('./fact-checker.js');
+  const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
+  for (const line of [
+    "+    escalation: { model: setting(env, 'YIELD_ESCALATION_MODEL') },",
+    '+  const m = setting( process.env , "YIELD_ESCALATION_MODEL");',
+    "+const LEDGER_ENV = 'YIELD_ESCALATION_MODEL';",
+  ]) {
+    assert.deepEqual(flagged(envDraft([line], { prose: 'Set YIELD_ESCALATION_MODEL to pick the model.' })), [], line);
+  }
+  assert.deepEqual(flagged(envDraft(["+const v = row('INVENTED_COLUMN_NAME');"])), ['INVENTED_COLUMN_NAME']);
+  assert.deepEqual(flagged(envDraft(["+const v = setting(record, 'INVENTED_COLUMN_NAME');"])), ['INVENTED_COLUMN_NAME']);
+});
+
 // checkGroundedValues: fixture token only in an added test file ---------------------------------------
 // 2026-10-19, root-caused live: brain-dump 1891's review was blocked on SENTINEL_THOUGHT, a dummy string in its new unit test. The
 // gate already exempts a URL that lives only in the draft's own added test files (urlsOnlyInAddedTestFiles); fields had no such rule.
