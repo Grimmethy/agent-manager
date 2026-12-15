@@ -34,12 +34,14 @@ async function enterProjectTab() {
     }
   } catch (e) { /* dashboard's own status check failed -- fall back to whatever's cached */ }
 
+  // The template below always draws the dropdown (the path input is hidden), so the Browse toggle starts closed on every render; keeping browserOpen from the last visit made the first Browse click close an already-'open' panel and drop the typed path.
+  browserOpen = false;
   const main = document.getElementById('main');
   main.innerHTML = `
     <div style="display:flex;flex-direction:column;height:calc(100vh - 93px);">
       <div class="path-row">
         <select id="project-select" style="flex:1;"><option value="">Loading projects...</option></select>
-        <input id="project-path-input" type="text" placeholder="C:\\path\\to\\your\\project" value="${escapeAttr(projectPath)}" list="project-history-list" autocomplete="off" style="display:none;">
+        <input id="project-path-input" type="text" placeholder="/home/you/projects/your-project" value="${escapeAttr(projectPath)}" list="project-history-list" autocomplete="off" style="display:none;">
         <datalist id="project-history-list"></datalist>
         <button class="secondary" id="history-toggle">History...</button>
         <button class="secondary" id="browse-toggle">Browse...</button>
