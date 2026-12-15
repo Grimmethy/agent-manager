@@ -488,7 +488,7 @@ const PER_CALL_TIMEOUT_CEILING_MS = 300_000;
 // mechanism this passes through). This is the "revisit this reasoning first" the
 // incident doc itself requires before exceeding its ceiling, not a silent bump.
 const P40_PER_CALL_TIMEOUT_CEILING_MS = 900_000;
-const ENV_TIMEOUT_MS_OVERRIDE = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || null;
+const ENV_TIMEOUT_MS_OVERRIDE = require('./client-silence.js').silenceOverrideMs(process.env);
 
 // The per-call ceiling this endpoint's calls run under: one place, so the timeout above and the truncation escalation below cannot drift apart.
 function perCallCeilingMs() {
