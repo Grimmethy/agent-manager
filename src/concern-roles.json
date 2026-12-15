@@ -5,6 +5,7 @@
   { "id": "operator", "label": "Operator" },
   { "id": "community-manager", "label": "Community Manager" },
   { "id": "creative", "label": "Creative" },
+  { "id": "marketing", "label": "Marketing" },
   { "id": "customer-service", "label": "Customer Service" },
   { "id": "shopkeeper", "label": "Shopkeeper" },
   { "id": "accountant", "label": "Accountant" }
