@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // ROOT CAUSE (step 1 of task): A decompose parent (adhocResolution:'decompose',
 // subTaskProposals set, blockedStage:'review') enters the retry entry gate because

@@ -11,6 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { guardLane } = require('./test-lane-guard.js');
 
 const SCRIPT = path.join(__dirname, 'local-worker.sh');
 
@@ -74,10 +75,10 @@ test('--once runs ONE tick in the borrowed project, heartbeats into the lane\'s 
 
 test('a lane whose own project is empty borrows from a pool project: the task is claimed in the POOL project, the lane\'s heartbeat stays in the home dir, and the borrow is recorded', async () => {
   const sb = sandbox({ poolTask: true });
-  const child = spawn('bash', [SCRIPT, 'worker-x'], {
+  const child = guardLane(spawn('bash', [SCRIPT, 'worker-x'], {
     detached: true, stdio: 'ignore',
     env: { ...sb.env, AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json') },
-  });
+  }));
   try {
     const state = await waitFor(() => { try { const s = JSON.parse(fs.readFileSync(sb.stateFile, 'utf8')); return s.lastBorrowedAt && Object.keys(s.lastBorrowedAt).length ? s : null; } catch { return null; } });
     assert.ok(state, 'the borrow (a claimed pool task) was recorded for the least-recently-borrowed ordering');
@@ -93,10 +94,10 @@ test('a lane whose own project is empty borrows from a pool project: the task is
 
 test('a pool project with nothing to do is put on a short backoff instead of being re-ticked every cycle', async () => {
   const sb = sandbox();
-  const child = spawn('bash', [SCRIPT, 'worker-x'], {
+  const child = guardLane(spawn('bash', [SCRIPT, 'worker-x'], {
     detached: true, stdio: 'ignore',
     env: { ...sb.env, AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json'), AGENT_MANAGER_POOL_EMPTY_BACKOFF_SECS: '600' },
-  });
+  }));
   try {
     const state = await waitFor(() => { try { const s = JSON.parse(fs.readFileSync(sb.stateFile, 'utf8')); return s.emptyUntil && Object.keys(s.emptyUntil).length ? s : null; } catch { return null; } });
     assert.ok(state, 'the empty project was marked');
@@ -109,10 +110,10 @@ test('a pool project with nothing to do is put on a short backoff instead of bei
 
 test('AGENT_MANAGER_POOL_BORROW=false: an idle lane never borrows', async () => {
   const sb = sandbox({ poolTask: true });
-  const child = spawn('bash', [SCRIPT, 'worker-x'], {
+  const child = guardLane(spawn('bash', [SCRIPT, 'worker-x'], {
     detached: true, stdio: 'ignore',
     env: { ...sb.env, AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json'), AGENT_MANAGER_POOL_BORROW: 'false' },
-  });
+  }));
   try {
     await new Promise((r) => setTimeout(r, 12000)); // several ticks
     assert.ok(fs.existsSync(path.join(sb.B, 'queue', 'pending', 'borrow-me.json')), 'the pool task is untouched');
@@ -127,10 +128,10 @@ test('AGENT_MANAGER_POOL_BORROW=false: an idle lane never borrows', async () => 
 test('a reviewer whose own review/ is empty borrows a review from a pool project: the item is reviewed in the POOL project, locks/heartbeat stay home, tracked under the reviewer role', async () => {
   const sb = sandbox();
   fs.writeFileSync(path.join(sb.B, 'queue', 'review', 'r1.json'), JSON.stringify({ id: 'r1', domain: 'default', source: 'trouble_log', title: 't', status: 'needs-review', promptContext: {}, planResponse: 'p', implementResponse: 'i' }));
-  const child = spawn('bash', [path.join(__dirname, 'review-runner.sh'), 'review-x'], {
+  const child = guardLane(spawn('bash', [path.join(__dirname, 'review-runner.sh'), 'review-x'], {
     detached: true, stdio: 'ignore',
     env: { ...sb.env, AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json') },
-  });
+  }));
   try {
     const state = await waitFor(() => { try { const s = JSON.parse(fs.readFileSync(sb.stateFile, 'utf8')); return Object.keys(s.lastBorrowedAt || {}).some((k) => k.startsWith('reviewer|')) ? s : null; } catch { return null; } }, 90000);
     assert.ok(state, 'the review borrow was recorded under the reviewer role');
@@ -234,11 +235,11 @@ test('a borrowed tick takes ONE item; the lane re-checks HOME before the next bo
   taskFile(path.join(sb.B, 'queue', 'pending'), 'b2');
   const logFile = path.join(sb.root, 'lane.log');
   const out = fs.openSync(logFile, 'w');
-  const child = spawn('bash', [path.join(pkg, 'scripts', 'local-worker.sh'), 'worker-x'], {
+  const child = guardLane(spawn('bash', [path.join(pkg, 'scripts', 'local-worker.sh'), 'worker-x'], {
     detached: true, stdio: ['ignore', out, out],
     // ORC_TICK_SECS 60: an idle gap between borrowed tasks would blow the wait budget below.
     env: { ...sb.env, ORC_TICK_SECS: '60', AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json') },
-  });
+  }));
   const claims = () => [...fs.readFileSync(logFile, 'utf8').matchAll(/\] claimed \S+\/queue\/pending\/(\w+)\.json/g)].map((m) => m[1]);
   try {
     assert.ok(await waitFor(() => claims().length >= 1, 60000), 'a borrowed task was claimed');
@@ -272,10 +273,10 @@ test('the worker takes the JSON result line even when a stray line precedes it o
   taskFile(path.join(sb.A, 'queue', 'pending'), 'h1');
   const logFile = path.join(sb.root, 'lane.log');
   const out = fs.openSync(logFile, 'w');
-  const child = spawn('bash', [path.join(pkg, 'scripts', 'local-worker.sh'), 'worker-x'], {
+  const child = guardLane(spawn('bash', [path.join(pkg, 'scripts', 'local-worker.sh'), 'worker-x'], {
     detached: true, stdio: ['ignore', out, out],
     env: { ...sb.env, ORC_TICK_SECS: '60', AGENT_MANAGER_POOL_BORROW: 'false', AGENT_MANAGER_REPO_ROOT: path.join(sb.root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: sb.A, AGENT_MANAGER_DOMAINS_PATH: path.join(sb.A, 'task-domains.json') },
-  });
+  }));
   try {
     const inReview = await waitFor(() => fs.existsSync(path.join(sb.A, 'queue', 'review', 'h1.json')), 60000);
     assert.ok(inReview, `the draft succeeded and moved to review/; log:\n${fs.readFileSync(logFile, 'utf8').slice(-600)}`);
@@ -472,7 +473,7 @@ const reviewItem = (dir, id, premium, mtimeSecsAgo = 0) => {
 const spawnReviewer = (sb, extra = {}) => {
   const out = path.join(sb.root, 'reviewer.out');
   const fd = fs.openSync(out, 'a');
-  const child = spawn('bash', [path.join(__dirname, 'review-runner.sh'), 'review-x'], { detached: true, stdio: ['ignore', fd, fd], env: homeEnv(sb, extra) });
+  const child = guardLane(spawn('bash', [path.join(__dirname, 'review-runner.sh'), 'review-x'], { detached: true, stdio: ['ignore', fd, fd], env: homeEnv(sb, extra) }));
   fs.closeSync(fd);
   return { child, reviewed: () => { try { return [...fs.readFileSync(out, 'utf8').matchAll(/\] reviewing (\S+\.json)/g)].map((m) => m[1]); } catch { return []; } } };
 };

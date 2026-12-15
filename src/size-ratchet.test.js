@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Hard-fail size ratchet: a source file over AGENT_MANAGER_MAX_FILE_LINES (500) or a function over AGENT_MANAGER_MAX_FUNCTION_LINES (100) fails this test unless it is
 // frozen on config/size-ratchet-allowlist.json, and a frozen entry fails it when it grows past its cap. Tests count. Lower an entry with scripts/size-ratchet-regen.js.

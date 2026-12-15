@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A split request leaves no hub: its earlier steps are ordinary tasks and its own record is the last step.
 
