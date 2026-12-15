@@ -979,3 +979,22 @@ describe('labelling a large result set', () => {
     assert.match(text, /^- acme\/r0 .*\| label: adapt \|/m);
   });
 });
+
+test('own-repos: a local clone reports its license from LICENSE, its last commit and its GitHub origin, so a use label is kept', async () => {
+  const f = makeFeature();
+  const { execFileSync } = require('node:child_process');
+  const repo = path.join(f.repos, 'partcad');
+  fs.mkdirSync(repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'hexagon grid library for parts');
+  fs.writeFileSync(path.join(repo, 'LICENSE'), '                                 Apache License\n                           Version 2.0, January 2004\n');
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, stdio: 'pipe' });
+  git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'init'); git('remote', 'add', 'origin', 'git@github.com:partcad/partcad.git');
+  const opts = base(f, {
+    gh: makeGh({ login: 'owner-x' }),
+    callModel: makeModel({ queries: [{ source: 'own-repos', text: 'hexagon grid' }], labelFor: () => ({ label: 'use', reason: 'fits' }) }),
+  });
+  const r = await runFeatureSearch(opts);
+  assert.equal(r.status, 'done');
+  const text = fs.readFileSync(f.file, 'utf8');
+  assert.match(text, /^- partcad https:\/\/github\.com\/partcad\/partcad \| label: use \| license: Apache-2\.0 \|/m);
+});

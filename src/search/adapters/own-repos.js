@@ -19,6 +19,13 @@ const { execFile: defaultExecFile } = require('node:child_process');
 
 function extractSpdxFromLicense(content) {
   if (!content || typeof content !== 'string') return null;
+  // The full license texts name themselves on a line of their own ("Apache License" then "Version 2.0"), which the patterns below read as a bare
+  // "Apache": recognise those texts first and answer the SPDX identifier.
+  if (/Apache License[\s\S]{0,40}Version 2\.0/i.test(content)) return 'Apache-2.0';
+  if (/GNU AFFERO GENERAL PUBLIC LICENSE/i.test(content)) return 'AGPL-3.0';
+  if (/GNU LESSER GENERAL PUBLIC LICENSE[\s\S]{0,40}Version 3/i.test(content)) return 'LGPL-3.0';
+  if (/GNU GENERAL PUBLIC LICENSE[\s\S]{0,40}Version ([23])/i.test(content)) return `GPL-${content.match(/GNU GENERAL PUBLIC LICENSE[\s\S]{0,40}Version ([23])/i)[1]}.0`;
+  if (/Permission is hereby granted, free of charge, to any person obtaining a copy/i.test(content)) return 'MIT';
   // Pattern 1: "License: MIT", "Licensed under the MIT", "SPDX-License-Identifier: Apache-2.0"
   let m = content.match(
     /(?:License(?:d)?\s*:\s*|Licensed under the\s+|SPDX-License-Identifier:\s*)([A-Z][A-Za-z0-9._-]{2,})/,
@@ -117,4 +124,21 @@ async function ownRepos(reposRoot, { execFile: execFileFn } = {}) {
   return { status: 'ok', results };
 }
 
-module.exports = { ownRepos, extractSpdxFromLicense, readLicense, readLastCommitDate };
+// What a local clone says about itself (friction 2414): the license from LICENSE / COPYING (any of the usual names), the last commit date, and the
+// https GitHub URL of its origin remote when it has one. Read-only; every part is null when the clone does not give it.
+function githubUrlFromRemote(remote) {
+  const m = String(remote || '').trim().match(/github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?$/);
+  return m ? `https://github.com/${m[1]}/${m[2]}` : null;
+}
+
+function localRepoFacts(repoPath, { execFileSync = require('node:child_process').execFileSync } = {}) {
+  let license = null;
+  for (const name of ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'COPYING', 'COPYING.md']) {
+    try { license = extractSpdxFromLicense(fs.readFileSync(path.join(repoPath, name), 'utf8')); } catch { license = null; }
+    if (license) break;
+  }
+  const git = (args) => { try { return String(execFileSync('git', args, { cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })).trim() || null; } catch { return null; } };
+  return { license, lastCommit: git(['log', '-1', '--format=%cs']), url: githubUrlFromRemote(git(['remote', 'get-url', 'origin'])) };
+}
+
+module.exports = { localRepoFacts, githubUrlFromRemote, ownRepos, extractSpdxFromLicense, readLicense, readLastCommitDate };
