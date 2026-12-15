@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // REJECT votes that must not count (src/review-vote-discount.js) and classifyVote's use of it (src/review-task.js).
 // The vote texts are the real ones from the 2026-12-09 review rounds of the pipeline-ops sweep FF-1 hand carry.

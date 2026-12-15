@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-vote-decision.js: the vote and the approve/block decision of runReview (P6.5b). The four helpers that stay in review-task.js are injected, so the
 // unit tests drive runVoteAndDecide with stubs and watch the order of calls and what is handed on; the end-to-end tests go through reviewTask() with a

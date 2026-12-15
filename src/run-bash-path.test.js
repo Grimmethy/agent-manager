@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // runBashTool must hand the sandboxed shell an explicit PATH (bash does not export its default one) and must not leak
 // the parent's secrets into it. Run: node --test src/run-bash-path.test.js
