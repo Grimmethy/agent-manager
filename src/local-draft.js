@@ -41,6 +41,7 @@ const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
 const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection } = require('./plan-principles.js');
+const { ensureP2Line } = require('./p2-plan-line.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
@@ -1216,6 +1217,16 @@ async function runPlanPass(task, {
     }
     if (planImportBindingProblem(task)) {
       appendHistoryEvent(task, 'plan-accepted-after-rejection', `import-binding cap: ${bindingProblem.code}`);
+    }
+  }
+
+  // P-2: a planned new non-Rust module needs its P-2 answer in '## Principles'. One deterministic line, added once, before the review.
+  if (principles && acceptedPlanText) {
+    const withP2 = ensureP2Line(acceptedPlanText, principles.principles);
+    if (withP2 !== acceptedPlanText) {
+      acceptedPlanText = withP2;
+      task.planResponse = capPlanForTask(task, withP2, appendHistoryEvent, ruleId, expectedDisposition);
+      if (!planIsThin(withP2)) task.lastGoodPlan = withP2;
     }
   }
 

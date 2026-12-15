@@ -391,5 +391,6 @@ module.exports = {
   runPrincipleCheck,
   extractChangedFiles,
   DETERMINISTIC_PRINCIPLES,
+  hasNewNonRustModule,
   unansweredCatchCount: (diff) => unansweredCatches(diff).length,
 };

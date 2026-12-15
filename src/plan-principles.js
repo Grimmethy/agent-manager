@@ -202,4 +202,5 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection, preparePlanPrompt, sendBackPrompt, enforcePrinciples,
+  sectionRange,
 };
