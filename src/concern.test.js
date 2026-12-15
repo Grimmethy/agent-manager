@@ -161,3 +161,11 @@ test('a stuck concern in blocked/ shows why and can be acted on', () => {
   assert.deepStrictEqual(box.where(r.id), ['pending']);
   assert.strictEqual(concerns.list(box.dir)[0].stuck, '');
 });
+
+test('a concern can be handed to the marketing role', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'marketing', reason: 'social media work' }, 'owner', box.opts);
+  assert.strictEqual(concerns.list(box.dir)[0].role, 'marketing');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+});
