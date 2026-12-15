@@ -324,6 +324,62 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
     }
     const p = owners.length === 1 ? owners[0] : nearestPathFor(ref.index);
     const relPath = p.relPath;
+    // Compute the primary owner's line count early so we can check if another file
+    // covers the cited line when this one is too short.
+    let primaryLineCount;
+    if (p.bare) {
+      if (!checkedFiles.has(relPath)) {
+        let entry;
+        const r = resolveFn(repoRoot, relPath);
+        if (r && r.status === 'unique') {
+          entry = { lines: lineCountFn(repoRoot, r.relPath), resolvedPath: r.relPath };
+        } else if (r && r.status === 'ambiguous') {
+          entry = { lines: 'ambiguous', resolvedPath: null };
+        } else {
+          entry = { lines: null, resolvedPath: null };
+        }
+        checkedFiles.set(relPath, entry);
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    } else {
+      if (!checkedFiles.has(relPath)) {
+        let lines = lineCountFn(repoRoot, relPath);
+        let resolvedPath = null;
+        if (lines === null) {
+          const r = resolveFn(repoRoot, relPath);
+          if (r && r.status === 'unique') {
+            lines = lineCountFn(repoRoot, r.relPath);
+            resolvedPath = r.relPath;
+          } else if (r && r.status === 'ambiguous') {
+            lines = 'ambiguous';
+          }
+        }
+        checkedFiles.set(relPath, { lines, resolvedPath });
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    }
+    // If the primary owner file is too short for the cited line, check if another
+    // named file in the text can cover it. This prevents the nearest-path fallback
+    // from incorrectly attributing the line to a one-line file when a longer file
+    // (mentioned elsewhere in the text) actually contains it.
+    if (typeof primaryLineCount === 'number' && ref.line > primaryLineCount + LINE_OVERSHOOT_SLACK) {
+      const otherOwner = allPaths.find((other) =>
+        other.relPath !== p.relPath &&
+        typeof ownerLineCount(other) === 'number' &&
+        ref.line <= ownerLineCount(other) + LINE_OVERSHOOT_SLACK
+      );
+      if (otherOwner) {
+        suppressions.push({
+          path: otherOwner.relPath,
+          reason: 'other-named-file-covers',
+          sentence: sentenceAround(rawText, ref.index),
+          lineRef: ref.line,
+        });
+        continue;
+      }
+    }
     if (p.bare) {
       // Bare filename (no directory prefix): never pin to the nearest preceding PREFIXED
       // path (that was the old nearestPathFor misattribution). Resolve it on its own
