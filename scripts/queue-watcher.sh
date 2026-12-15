@@ -13,6 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/orc-common.sh"
 source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
 source "${SCRIPT_DIR}/lib/plugin-watchdog-loop.sh"
+source "${SCRIPT_DIR}/lib/heartbeat-loop.sh"
 
 readonly INSTANCE_ID="${1:-watchdog}"    # same naming as PowerShell's $env:InstanceID per-daemon.
 
@@ -67,12 +68,14 @@ resolve_plugin_root() {
 # tick, with a timeout and failure isolation (scripts/run-plugin-watchdog-scripts.sh; AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables). They have their OWN
 # loop since 2026-12-14: behind the sweeps below a slow pass stopped every trigger for over an hour.
 start_plugin_watchdog_loop "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" "$$"
-trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" 2>/dev/null' EXIT
+# The watchdog's heartbeat has its own loop too (2026-12-14: one pass of the sweeps below took over an hour and the heartbeat read stale for all of it).
+start_heartbeat_loop "$$" "$INSTANCE_ID" "$STARTED_AT"
+trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" "$HEARTBEAT_LOOP_PID" 2>/dev/null' EXIT
 
 # Infinite polling loop — bash while : form identical to PowerShell's while ($true).
 while :; do
     printf '[watchdog] %s tick: checking pending items for staleness\n' "${INSTANCE_ID}" >&2
-    write_heartbeat_file "$INSTANCE_ID" "idle" "" "" "" "$STARTED_AT"   # previously never called anywhere in this script -- same "invisible to the dashboard even while alive" gap as the other two daemons.
+    # (the heartbeat is written by start_heartbeat_loop above, not once per pass)
 
     # Dead-process detection + restart: a daemon instance whose heartbeat has gone stale
     # (pid confirmed gone, or -- workers only -- pid alive but stuck well past a normal
