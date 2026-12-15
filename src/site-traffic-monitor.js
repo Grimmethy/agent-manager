@@ -37,6 +37,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const { EventEmitter } = require('events');
+const net = require('net');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { notify } = require('./notify.js');
 
@@ -96,6 +97,46 @@ function countSiteSockets(ssOutput, { ignoreLoopbackEstab = false, ports = SITE_
     count += 1;
   }
   return count;
+}
+
+// Classifies a peer address (as ss prints it, without the port) for the recent-pauses list: 'loopback' (127/8, ::1), 'tailnet' (100.64.0.0/10), 'lan' (RFC 1918,
+// IPv6 unique-local fc00::/7 and link-local fe80::/10) or 'other'. Unparsable input is 'other'.
+function classifyPeer(ip) {
+  let host = String(ip || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const zone = host.indexOf('%');
+  if (zone >= 0) host = host.slice(0, zone);
+  if (host.startsWith('::ffff:') && net.isIPv4(host.slice(7))) host = host.slice(7);
+  if (net.isIPv4(host)) {
+    const [a, b] = host.split('.').map(Number);
+    if (a === 127) return 'loopback';
+    if (a === 100 && b >= 64 && b <= 127) return 'tailnet';
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'lan';
+    return 'other';
+  }
+  if (net.isIPv6(host)) {
+    const groups = host.split(':');
+    // ::1 in any spelling: every group before the last is zero (or empty, from '::'), and the last is 1.
+    if (groups.slice(0, -1).every((g) => /^0*$/.test(g)) && /^0*1$/.test(groups[groups.length - 1])) return 'loopback';
+    const first = parseInt(groups[0] || '0', 16);
+    if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80) return 'lan';
+    return 'other';
+  }
+  return 'other';
+}
+
+// Parses the ESTABLISHED rows of `ss -tanH` output into [{peer, local, class}]: peer is the remote address:port as ss prints it, local is the local port,
+// class is classifyPeer of the remote address. Rows in other states and malformed rows are skipped. Pure: no logging, no I/O.
+function parseEstabSockets(ssOutput) {
+  const sockets = [];
+  for (const line of String(ssOutput || '').split('\n')) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5 || cols[0] !== 'ESTAB') continue;
+    const local = Number(cols[3].slice(cols[3].lastIndexOf(':') + 1));
+    const peerIdx = cols[4].lastIndexOf(':');
+    if (peerIdx < 0 || !Number.isInteger(local) || local <= 0) continue;
+    sockets.push({ peer: cols[4], local, class: classifyPeer(cols[4].slice(0, peerIdx)) });
+  }
+  return sockets;
 }
 
 // Available memory in GB (MemAvailable counts reclaimable cache; os.freemem() does not), rounded to two places.
@@ -240,4 +281,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, countSiteSockets, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN };
+module.exports = { config, countSiteSockets, classifyPeer, parseEstabSockets, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN };
