@@ -19,6 +19,7 @@ const { loadSchedule } = require('./schedule-loader');
 const { createLedger } = require('./schedule-ledger');
 const { dueState } = require('./schedule-next-due');
 const { pipelineStopped, stateDir } = require('./drain-registry');
+const { timerStillOn } = require('./schedule-cutover');
 
 // The longest delay setTimeout accepts; a later due time is reached in more than one sleep.
 const MAX_TIMER_MS = 2147483647;
@@ -108,6 +109,7 @@ function createScheduler({
   log = (line) => process.stderr.write(`[scheduler] ${line}\n`),
   notify = () => {},
   onIdle = () => {},
+  refusal = timerStillOn,
 }) {
   let entries = [];
   let timer = null;
@@ -179,6 +181,19 @@ function createScheduler({
     for (const entry of entries) {
       try {
         let state = stateOf(entry);
+        // Asked when the registry is loaded and again each time the entry comes due, so a timer switched back on is seen before a run.
+        const refused = entry.migratedFrom ? refusal(entry.migratedFrom) : null;
+        if (refused) {
+          if (state.due) {
+            ledger.skip(entry.id);
+            state = stateOf(entry);
+          }
+          next = Math.min(next, state.dueAt);
+          if (configErrors.get(entry.id) !== refused) log(`${entry.id}: ${refused}`);
+          configErrors.set(entry.id, refused);
+          ledger.setSchedule(entry.id, { nextDueAt: state.dueAt, configError: refused });
+          continue;
+        }
         if (state.due) {
           start(entry, state.missedCount);
           state = stateOf(entry);

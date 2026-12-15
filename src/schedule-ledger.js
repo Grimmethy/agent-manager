@@ -98,6 +98,12 @@ function createLedger({ env = process.env, file = defaultLedgerPath(env), now = 
         return true;
       });
     },
+    // Uses up an occurrence that is not to be run (a refused entry).
+    skip(id) {
+      update(id, (rec) => {
+        rec.scheduledFrom = iso();
+      });
+    },
     // Records which process runs the job (the job's own pid for a command, the caller's for work done in process).
     setPid(id, pid) {
       update(id, (rec) => {

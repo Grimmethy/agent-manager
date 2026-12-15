@@ -175,6 +175,51 @@ test('a queue-task title or prompt that is not text is refused when the registry
   }
 });
 
+test('an entry whose old timer is still on is refused, not run, and runs once the timer is off', async (t) => {
+  const timers = { 'old-job': 'refused: old-job.timer is enabled' };
+  const asked = [];
+  const r = rig(t, [cmd('moved', { migratedFrom: 'old-job' }), cmd('other')], { refusal: (name) => { asked.push(name); return timers[name] || null; } });
+  await r.start();
+  assert.deepEqual(r.ids(), ['other']);
+  assert.equal(r.rec('moved').configError, 'refused: old-job.timer is enabled');
+  assert.equal(r.rec('moved').nextDueAt, new Date(T0 + DAY).toISOString());
+  assert.equal(r.rec('moved').lastRunAt, undefined);
+  await r.jobs[0].end();
+  await r.advance();
+  assert.deepEqual(r.ids(), ['other', 'other'], 'still refused at its next time');
+  assert.ok(asked.every((n) => n === 'old-job'));
+  delete timers['old-job'];
+  await r.jobs[1].end();
+  await r.advance();
+  assert.deepEqual(r.ids().slice(2).sort(), ['moved', 'other']);
+  assert.equal(r.rec('moved').configError, null);
+});
+
+test('a refused entry that is the only one still keeps a timer to its next time', async (t) => {
+  const r = rig(t, [cmd('moved', { migratedFrom: 'old-job' })], { refusal: () => 'refused: still on' });
+  await r.start();
+  assert.deepEqual([r.ids(), r.timer.ms], [[], DAY]);
+});
+
+test('src/scheduler.js asks systemd about a migratedFrom entry and does not run it while the timer is on', async (t) => {
+  const home = tempDir(t);
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  // A stand-in systemctl: the real one is never asked.
+  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\necho enabled\n', { mode: 0o755 });
+  const ran = path.join(home, 'ran');
+  const schedulePath = path.join(home, 'schedule.json');
+  fs.writeFileSync(schedulePath, JSON.stringify({ entries: [{ id: 'moved', migratedFrom: 'old-job', cadence: { every: { interval: 'P1D' } }, job: { 'run-command': { command: 'touch', args: [ran] } } }] }));
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, SCHEDULE_PATH: schedulePath, AGENT_MANAGER_NOTIFY: 'false' };
+  const child = spawn(process.execPath, [path.join(__dirname, 'scheduler.js')], { env, stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const ledgerFile = path.join(home, '.local', 'state', 'agent-manager', 'schedule-ledger.json');
+  const rec = () => { try { return JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).entries.moved; } catch { return undefined; } };
+  await until(() => rec() && (rec().configError || rec().lastResult));
+  assert.match(rec().configError, /^refused: the systemd timer old-job\.timer is enabled/);
+  assert.equal(fs.existsSync(ran), false);
+});
+
 test('a queue-task job is filed, not run as a command', async (t) => {
   const r = rig(t, [{ id: 'audit', cadence: { every: { interval: 'P7D' } }, job: { 'queue-task': { pipeline: 'demo', prompt: 'audit it' } } }]);
   await r.start();
