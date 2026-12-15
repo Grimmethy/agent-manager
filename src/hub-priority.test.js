@@ -307,19 +307,26 @@ test('hubHasUnmergedEarlierSibling: a STACKED child is not held by an earlier si
   assert.deepEqual(hubHasUnmergedEarlierSibling(dir, p2(SAME)), { blocked: false });
 });
 
-test('hubHasUnmergedEarlierSibling: the #340 shape still holds -- a NON-stacked child waits for a pending-merge sibling', () => {
+test('hubHasUnmergedEarlierSibling: the #340 shape still holds -- a NON-stacked child waits for a pending-merge sibling the dependency rule does not release', () => {
   const dir = makePipeline();
-  stackedHub(dir);
+  stackedHub(dir, { p1Stacked: null });   // pending-merge, not stacked, not merged: dependency-release.js does not release it
   const r = hubHasUnmergedEarlierSibling(dir, p2(null, ['p1']));
   assert.equal(r.blocked, true);
   assert.equal(r.blockingSiblingId, 'p1');
   assert.equal(r.blockingSiblingStatus, 'pending-merge');
 });
 
-test('hubHasUnmergedEarlierSibling: a stacked child on a DIFFERENT branch than its pending-merge sibling still waits', () => {
+test('hubHasUnmergedEarlierSibling: a stacked child on a DIFFERENT branch than its pending-merge sibling still waits when the dependency rule does not release the sibling', () => {
+  const dir = makePipeline();
+  stackedHub(dir, { p1Stacked: null });
+  assert.equal(hubHasUnmergedEarlierSibling(dir, p2({ branch: 'agent/decompose-some-other-hub', seq: 2, total: 2 }, ['p1'])).blocked, true);
+});
+
+test('hubHasUnmergedEarlierSibling: a pending-merge sibling on a stacked branch IS released for a child that names it, because the dependency rule releases a stacked done record for ANY dependent', () => {
   const dir = makePipeline();
   stackedHub(dir);
-  assert.equal(hubHasUnmergedEarlierSibling(dir, p2({ branch: 'agent/decompose-some-other-hub', seq: 2, total: 2 }, ['p1'])).blocked, true);
+  assert.equal(hubHasUnmergedEarlierSibling(dir, p2(null, ['p1'])).blocked, false);
+  assert.equal(hubHasUnmergedEarlierSibling(dir, p2({ branch: 'agent/decompose-some-other-hub', seq: 2, total: 2 }, ['p1'])).blocked, false);
 });
 
 test('hubHasUnmergedEarlierSibling: the exemption is ONLY for pending-merge -- a stacked child still waits for a sibling that has not finished', () => {
@@ -402,3 +409,31 @@ test('hubHasUnmergedEarlierSibling does not block on an unstatused sibling that 
   const r = hubHasUnmergedEarlierSibling(dir, { id: 'c', parentHub: 'h', dependsOn: [] }, hub);
   assert.equal(r.blocked, false);
 });
+
+// 2026-12-15 (owner decision): a sibling the child names in dependsOn is judged by the dependency rule (src/dependency-release.js), the same rule the
+// dispatch queue and the lane claim use. The hub's own status copy for that sibling no longer holds a child the rule calls released.
+function writeDone(dir, rec) {
+  fs.mkdirSync(path.join(dir, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'done', `${rec.id}.json`), JSON.stringify(rec));
+}
+process.env.AGENT_MANAGER_PROJECTS_PATH = path.join(os.tmpdir(), 'hub-priority-no-projects.json');   // no registered repoRoot: the commit-trailer check never runs git in these tests
+function dependentHub(dir) {
+  writeHub(dir, { id: 'hub-dep', subTasks: [{ id: 'dep-0', status: 'pending-merge' }, { id: 'dep-1', status: 'pending' }] });
+  return { id: 'dep-1', parentHub: 'hub-dep', dependsOn: ['dep-0'] };
+}
+
+test('hubHasUnmergedEarlierSibling: a sibling the dependency rule releases (merged record) does not hold its dependent, whatever the hub status says', () => {
+  const dir = makePipeline();
+  const task = dependentHub(dir);
+  writeDone(dir, { id: 'dep-0', mergedAt: '2026-12-15T00:00:00Z' });
+  assert.equal(hubHasUnmergedEarlierSibling(dir, task).blocked, false);
+});
+
+test('hubHasUnmergedEarlierSibling: a sibling the dependency rule does not release still holds its dependent', () => {
+  const dir = makePipeline();
+  const task = dependentHub(dir);
+  assert.equal(hubHasUnmergedEarlierSibling(dir, task).blocked, true, 'no done record at all');
+  writeDone(dir, { id: 'dep-0' });
+  assert.equal(hubHasUnmergedEarlierSibling(dir, task).blocked, true, 'a done record that is neither merged, stacked nor a no-code disposition');
+});
+
