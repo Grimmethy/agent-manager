@@ -126,7 +126,8 @@ class AmendUnclaimedTests(unittest.TestCase):
             last = rec["history"][-1]
             self.assertEqual(last["stage"], "amended")
             self.assertEqual(last["from"], state)
-        self.assertEqual(_stub.requeued, [("adhoc", "A1"), ("pending", "P1")])
+        self.assertEqual(_stub.requeued, [], "an unclaimed task is already in its state: no requeue, so no 409")
+        self.assertTrue(r.get_json()["amended"])
 
     def test_claimed_adhoc_and_pending_are_refused_without_writing(self):
         for state, tid in (("adhoc", "A2"), ("pending", "P2")):
