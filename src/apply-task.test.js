@@ -1747,3 +1747,54 @@ test('applyTask forwards a decompose parent\'s ownerGates in its coordinating re
   assert.equal(result.ownerGates.length, 1);
   assert.equal(result.ownerGates[0].why, 'owner approval');
 });
+
+// 'Applied locally, push pending' (friction 2220 part 2): a good commit whose push fails twice keeps its branch, the record stays retryable, and the next pass pushes the branch.
+test('push pending: a commit whose push and retry both fail reports pushPending with the kept branch', () => {
+  const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: fatal error in commit_refs_rules', retryPushSucceeds: false });
+  const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, false);
+  assert.equal(result.pushPending, true);
+  assert.equal(result.branch, 'agent/test-task-1');
+});
+
+test('push pending: recordApplyOutcome keeps the record retryable, not blocked, and notes it once', () => {
+  const task = baseTask({ history: [], blockedStage: 'review', blockedReason: 'old' });
+  const failed = { succeeded: false, pushPending: true, branch: 'agent/test-task-1', reason: 'push failed after commit succeeded (kept local, not rolled back): x' };
+  assert.equal(recordApplyOutcome(task, failed), 'apply-push-pending');
+  assert.equal(task.status, 'retryable');
+  assert.equal(task.blockedStage, undefined);
+  assert.equal(task.blockedReason, undefined);
+  assert.equal(task.pushPending.branch, 'agent/test-task-1');
+  const since = task.pushPending.since;
+  recordApplyOutcome(task, failed);
+  assert.equal(task.pushPending.since, since);
+  assert.equal(task.history.filter((h) => h.stage === 'apply.push-pending').length, 1);
+});
+
+test('push pending: the next pass pushes the kept branch without redoing the apply, and clears the pending note', () => {
+  const gitRunner = createFakeGitRunner({ existingBranches: ['agent/test-task-1'] });
+  const task = baseTask({ status: 'retryable', history: [], pushPending: { branch: 'agent/test-task-1', since: '2026-12-15T00:00:00Z', lastError: 'x' } });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.branch, 'agent/test-task-1');
+  assert.equal(result.pushed, true);
+  const names = gitRunner.calls.map((c) => c.name);
+  assert.ok(names.includes('push'));
+  assert.ok(!names.includes('createBranch') && !names.includes('commit') && !names.includes('resetToMain'), names.join(','));
+  recordApplyOutcome(task, result);
+  assert.equal(task.pushPending, undefined);
+  assert.equal(task.status, 'done');
+});
+
+test('push pending: a push that still fails keeps it pending; a kept branch that is gone falls back to the normal apply', () => {
+  const failing = createFakeGitRunner({ existingBranches: ['agent/test-task-1'], failOn: 'push', failMessage: 'still down' });
+  const task = baseTask({ pushPending: { branch: 'agent/test-task-1', since: 's', lastError: 'x' } });
+  const r = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: failing });
+  assert.equal(r.succeeded, false);
+  assert.equal(r.pushPending, true);
+  assert.match(r.reason, /still down/);
+  const gone = createFakeGitRunner({});
+  const r2 = applyTask(baseTask({ pushPending: { branch: 'agent/test-task-1', since: 's', lastError: 'x' } }), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: gone });
+  assert.equal(r2.succeeded, true);
+  assert.ok(gone.calls.some((c) => c.name === 'createBranch'));
+});
