@@ -215,6 +215,23 @@ def _match_hubs(entries, query, read_json):
     return matched
 
 
+def _sort_hubs(entries, sort_mode, read_json):
+    """Hub (id, project, path) entries in the order the Hub Tasks sort choice asks for, the same rule as the active-project listing:
+    sort=name is by title, ignoring case; anything else is by priority (lower hubPriority first, unranked after, oldest first). An unreadable record goes last."""
+    mode = (sort_mode or "priority").strip().lower()
+    def key(entry):
+        tid, _proj, path = entry
+        data = read_json(path)
+        if not isinstance(data, dict):
+            return (1, float("inf"), "\uffff", "")
+        if mode == "name":
+            return (0, 0, str(data.get("title") or tid).casefold(), "")
+        hp = data.get("hubPriority")
+        rank = hp if isinstance(hp, (int, float)) and not isinstance(hp, bool) else float("inf")
+        return (0, rank, data.get("createdAt") or "\uffff", "")
+    return sorted(entries, key=key)
+
+
 @shared_misc_bp.route("/api/queue/<state>")
 def api_queue_state(state):
     """Returns {items: [...], total: N}. Incremental loading (2026-07-26, Grimmethy:
@@ -259,6 +276,8 @@ def api_queue_state(state):
         hub_q = (request.args.get("q") or "").strip() if is_hubs else ""
         if hub_q:
             entries = _match_hubs(entries, hub_q, read_json_safe)
+        if is_hubs:
+            entries = _sort_hubs(entries, request.args.get("sort"), read_json_safe)
         unreadable = []
         total = len(entries)
         page = entries[proj_offset:proj_offset + max(proj_limit, 0)] if proj_limit is not None else entries[proj_offset:]
@@ -293,6 +312,12 @@ def api_queue_state(state):
                 proj_items[-1]["status"] = data.get("status")
             if is_hubs:
                 proj_items[-1].update(hubLabel=data.get("hubLabel"), subTaskCount=len(data.get("subTasks") or []))
+                # What the row shows beside the count (the same fields the active-project listing gives): progress, priority, stuck reason, gate.
+                from app import task_summary
+                summary = task_summary(data, tid)
+                for key in ("progress", "hubPriority", "coordinatorBlocked", "blockedReason", "integrationGate", "hubSerial", "parentHub", "createdAt", "subTasks"):
+                    if summary.get(key) is not None:
+                        proj_items[-1][key] = summary[key]
         out = {"items": proj_items, "total": total}
         if is_hubs:
             out["projects"] = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
