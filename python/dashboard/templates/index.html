@@ -922,11 +922,11 @@ document.getElementById('global-new-task-btn').onclick = openNewTaskModal;
 // is load-bearing: the row's own onclick (openDetail) must not also fire when a button
 // inside that row is clicked.
 // Incremental loading (2026-07-26, Grimmethy: "long task lists take a while to load,
-// we should do incremental loading, 10 at a time, expanding as the user scrolls to the
+// we should do incremental loading, 50 at a time (10 until 2026-12-15: a needs-clarification list of 197 took 20 pages), expanding as the user scrolls to the
 // bottom"). queueLoadedCount/queueHasMore persist per-state across the generic 5s
 // refresh() poll and across tab switches (switching away and back keeps your scroll
 // depth) -- only a full page reload resets them to the first page.
-const QUEUE_PAGE_SIZE = 10;
+const QUEUE_PAGE_SIZE = 50;
 const QUEUE_STATE_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'];
 const queueLoadedCount = {};
 const queueHasMore = {};

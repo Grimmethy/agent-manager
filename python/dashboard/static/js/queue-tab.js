@@ -176,6 +176,14 @@ async function setWaitsOn(id) {
   }
 }
 
+// The question and the option count of a needs-clarification row (QueueView.ncRowSummary), so a row can be triaged without opening its modal. Empty when the record has neither.
+function ncQuestionHtml(nc) {
+  if (typeof QueueView === 'undefined' || !QueueView.ncRowSummary) return '';
+  const s = QueueView.ncRowSummary(nc);
+  if (!s.question && !s.options) return '';
+  return `<div class="nc-row-question" style="font-size:12px;white-space:normal;word-break:break-word">${s.question ? escapeHtml(s.question) : ''}${s.options ? ` <span class="chip">${s.options} option${s.options === 1 ? '' : 's'}</span>` : ''}</div>`;
+}
+
 async function renderQueueTab(state) {
   const isStale = renderStaleCheck();
   if (!queueLoadedCount[state]) queueLoadedCount[state] = QUEUE_PAGE_SIZE;
@@ -235,7 +243,7 @@ async function renderQueueTab(state) {
     const nothing = isHubs && hubView.query ? `No hubs match "${escapeHtml(hubView.query)}".` : sourceFilter ? `No "${escapeHtml(sourceFilter)}" tasks here.` : 'Nothing here.';
     const focus = isHubs ? hubFocusSnapshot(document) : null;
     main.innerHTML = filterHtml + `<div class="empty">${nothing}</div>`;
-    wireQueueSourceFilter(state);
+  wireQueueSourceFilter(state);
     wireQueueProjectFilter(state, projects);
     wireHubSort(state);
     if (isHubs) { wireHubRows(document, tasks, hubView, hubDeps); hubRestoreFocus(document, focus); }
@@ -298,7 +306,7 @@ async function renderQueueTab(state) {
     // filed as an AC-NNN pipeline-fix candidate (applyForensicsReport pass 1 -> pass 2).
     const isForensicsConfirm = state === 'awaiting-confirm' && t.source === 'pipeline_forensics';
     const detailCell = t.needsClarification
-      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>`
+      ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>${ncQuestionHtml(t.needsClarification)}`
       : isAdhocConfirm
         ? '<span style="color:var(--warn)">⚠ real code diff ready to apply</span>'
         : isResearchConfirm
@@ -401,10 +409,12 @@ async function renderQueueTab(state) {
   }).join('');
   const actionHeader = (showArchiveRequeue || showArchiveOnly || showConfirmDeny || showApply) ? '<th>Actions</th>' : '';
   const footer = `<div class="meta" style="padding:12px 4px">Showing ${tasks.length} of ${total}${queueHasMore[state] ? ' -- scroll for more' : ''}</div>`
+    + (queueHasMore[state] ? '<div style="padding:4px"><button class="queue-load-more" type="button" style="min-height:44px;width:100%">Load more</button></div>' : '')
     + (state === 'needs-clarification' ? '<div class="meta" style="padding:0 4px">Click a row to pick a file path, answer an open design question, or Discuss -- then send it back to drafting.</div>' : '');
   if (isStale()) return;
   const focus = isHubs ? hubFocusSnapshot(document) : null;
   main.innerHTML = filterHtml + `<div class="table-scroll"><table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table></div>${footer}`;
+  main.querySelectorAll('.queue-load-more').forEach((more) => { more.onclick = () => { queueLoadedCount[state] = (queueLoadedCount[state] || QUEUE_PAGE_SIZE) + QUEUE_PAGE_SIZE; renderQueueTab(state); }; });
   wireQueueSourceFilter(state);
   wireQueueProjectFilter(state, projects);
   wireHubSort(state);
