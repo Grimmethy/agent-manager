@@ -260,6 +260,42 @@ function joinRow(row, item, ctx, note) {
   return out;
 }
 
+// The identity of a built row across two builds of the list: its project and id when it has a record, else its id.
+function rowKey(r, item) {
+  return item && item.record ? `${item.record.project}\n${item.record.id}` : `\n${r.id}`;
+}
+
+// The display rows of one view of the list (see workQueuePage) with the item each row came from.
+function buildView(view, flat, asked, owner, waitingIds) {
+  // The row model takes a repeated id as an unreadable row, and two projects can hold one id: the second record goes in under a key of its own, and its
+  // id is put back on the row that comes out.
+  const items = new Map();
+  const taken = new Map();
+  const model = withoutBlockMoves(owner.rows);
+  const inputs = view.map((i) => {
+    const flatInput = flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input;
+    let input = modelInput(model(flatInput), isWaiting(i), waitingIds);
+    const id = input && input.id;
+    const n = taken.get(id) || 0;
+    if (i.record) {
+      taken.set(id, n + 1);
+      if (n) input = Object.assign({}, input, { id: `${id}\u0000${n}` });
+    }
+    const key = input && input.id;
+    if (!items.has(key)) items.set(key, i);
+    return input;
+  });
+  const built = displayRows(inputs, asked.kinds);
+  const none = { raw: null, record: null };
+  const itemFor = new Map(built.rows.map((r) => {
+    const item = items.get(r.id) || none;
+    if (item.record) r.id = item.record.id;
+    return [r, item];
+  }));
+  for (const [r, item] of itemFor) if (isWaiting(item)) r.number = '';
+  return { built, itemFor };
+}
+
 // -> {rows, totalCount, page, pageSize, counts, filterCounts, note}; throws DataError (status 400 or 500).
 function workQueuePage(args = {}, env = process.env) {
   const asked = readArgs(args);
@@ -295,33 +331,21 @@ function workQueuePage(args = {}, env = process.env) {
 
   // A filter or a search gives a flat list: a match must not hide inside a closed parent that does not match.
   const flat = !!(asked.filter || asked.q);
-  // The row model takes a repeated id as an unreadable row, and two projects can hold one id: the second record goes in under a key of its own, and its
-  // id is put back on the row that comes out.
-  const items = new Map();
-  const taken = new Map();
-  const model = withoutBlockMoves(owner.rows);
-  const inputs = view.map((i) => {
-    const flatInput = flat && i.input && i.input.parent ? Object.assign({}, i.input, { parent: null }) : i.input;
-    let input = modelInput(model(flatInput), isWaiting(i), waitingIds);
-    const id = input && input.id;
-    const n = taken.get(id) || 0;
-    if (i.record) {
-      taken.set(id, n + 1);
-      if (n) input = Object.assign({}, input, { id: `${id}\u0000${n}` });
+  const { built, itemFor } = buildView(view, flat, asked, owner, waitingIds);
+  // A row keeps the number it has in the whole list under every filter and search: the row model numbers from the lowest number it is given, so a
+  // filtered list (or a pin that moves a row to the top of one) would count from a different place. The numbers of the whole list are taken from the
+  // list itself, built the way the page without a filter builds it.
+  if (flat && !inTriage) {
+    const whole = list.filter((i) => i.ranked || i.record.state !== 'done');
+    const wholeView = whole.filter((i) => !isWaiting(i)).concat(whole.filter(isWaiting));
+    const base = buildView(wholeView, false, asked, owner, new Set(wholeView.filter((i) => isWaiting(i) && i.input).map((i) => i.input.id)));
+    const numberOf = new Map();
+    for (const [r, item] of base.itemFor) if (!isWaiting(item)) numberOf.set(rowKey(r, item), r.number);
+    for (const [r, item] of itemFor) {
+      const key = rowKey(r, item);
+      if (!isWaiting(item) && numberOf.has(key)) r.number = numberOf.get(key);
     }
-    const key = input && input.id;
-    if (!items.has(key)) items.set(key, i);
-    return input;
-  });
-  const built = displayRows(inputs, asked.kinds);
-  const none = { raw: null, record: null };
-  const itemFor = new Map(built.rows.map((r) => {
-    const item = items.get(r.id) || none;
-    if (item.record) r.id = item.record.id;
-    return [r, item];
-  }));
-
-  for (const [r, item] of itemFor) if (isWaiting(item)) r.number = '';
+  }
 
   let rows = built.rows;
   const features = featuresDir(env, registry);

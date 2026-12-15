@@ -421,3 +421,40 @@ test('the triage filter lists open tasks only, in group order, and a group narro
   assert.strictEqual(workQueuePage({}, env).triage, undefined);
   assert.strictEqual(workQueuePage({}, env).filterCounts.triage, 2);
 });
+
+test('a filter and a search show each row with the number it has in the whole list, also after a pin', (t) => {
+  const { env, one } = world(t, [row('a', 'task', 1), row('b', 'task', 2), row('c', 'task', 3), row('d', 'task', 4), row('e', 'task', 5)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(env.HOME, 'pins.json');
+  for (const id of ['a', 'b', 'c', 'd', 'e']) write(path.join(one, 'queue', id === 'b' || id === 'd' ? 'blocked' : 'pending', `${id}.json`), { id, title: `zq-${id}` });
+  const numbers = (page) => page.rows.map((r) => [r.id, r.number]);
+  // no pin: the Blocked filter shows b and d with their places 2 and 4, not 1 and 2
+  assert.deepStrictEqual(numbers(workQueuePage({}, env)), [['a', '1'], ['b', '2'], ['c', '3'], ['d', '4'], ['e', '5']]);
+  assert.deepStrictEqual(numbers(workQueuePage({ filter: 'blocked' }, env)), [['b', '2'], ['d', '4']]);
+  // pin d to number 1: every other row moves down one, and the filter shows the same numbers the whole list shows
+  write(env.AGENT_MANAGER_WORK_QUEUE_PINS, [{ id: 'd', number: 1, note: '', at: '2026-01-02T00:00:00Z' }]);
+  assert.deepStrictEqual(numbers(workQueuePage({}, env)), [['d', '1'], ['a', '2'], ['b', '3'], ['c', '4'], ['e', '5']]);
+  assert.deepStrictEqual(numbers(workQueuePage({ filter: 'blocked' }, env)), [['d', '1'], ['b', '3']]);
+  assert.deepStrictEqual(numbers(workQueuePage({ q: 'zq-e' }, env)), [['e', '5']]);
+  assert.deepStrictEqual(numbers(workQueuePage({ filter: 'pending', q: 'zq-c' }, env)), [['c', '4']]);
+});
+
+test('a filtered row that is a child keeps its child number from the whole list, and a row outside the whole list keeps its own', (t) => {
+  const { env, one } = world(t, [row('x', 'task', 1), row('alpha', 'feature', 2), row('kid', 'task', 2, { parent: 'alpha', number: '2.1' })]);
+  write(path.join(one, 'queue', 'blocked', 'kid.json'), { id: 'kid', title: 'Kid' });
+  write(path.join(one, 'queue', 'done', 'finished.json'), { id: 'finished', title: 'Finished' });
+  assert.deepStrictEqual(workQueuePage({ filter: 'blocked' }, env).rows.map((r) => [r.id, r.number]), [['kid', '2.1']]);
+  assert.deepStrictEqual(workQueuePage({ filter: 'done' }, env).rows.map((r) => [r.id, r.number]), [['finished', '1']]);
+});
+
+test('one id in two projects: a filter shows each project\'s row with that row\'s own number from the whole list', (t) => {
+  const { env, one, two } = world(t, [row('p', 'task', 1), row('dup', 'task', 2), row('dup', 'task', 3)]);
+  write(path.join(one, 'queue', 'pending', 'dup.json'), { id: 'dup', title: 'dup in one' });
+  write(path.join(two, 'queue', 'blocked', 'dup.json'), { id: 'dup', title: 'dup in two' });
+  write(path.join(one, 'queue', 'pending', 'p.json'), { id: 'p', title: 'p' });
+  const whole = workQueuePage({}, env).rows.map((r) => [r.id, r.project, r.number]);
+  const blocked = workQueuePage({ filter: 'blocked' }, env).rows.map((r) => [r.id, r.project, r.number]);
+  assert.strictEqual(blocked.length, 1);
+  assert.deepStrictEqual(blocked[0], whole.find((r) => r[1] === 'two'));
+  const pending = workQueuePage({ filter: 'pending' }, env).rows.map((r) => [r.id, r.project, r.number]);
+  assert.deepStrictEqual(pending, whole.filter((r) => r[1] === 'one'));
+});
