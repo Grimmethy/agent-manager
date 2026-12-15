@@ -185,7 +185,28 @@ test('push failure after a successful commit keeps the branch instead of deletin
   // the failure: the branch and its real commit are deliberately left in place, not
   // discarded. The one deleteBranch call present is the defensive pre-cleanup BEFORE
   // createBranch, unconditional and unrelated to this test's own push failure.
-  assert.deepEqual(names, ['fetchMain', 'quarantineDirtyTree', 'assertCleanTree', 'resetToMain', 'deleteBranch', 'createBranch', 'add', 'commit', 'push']);
+  // retryPush is the second push of the kept branch (it fails here too: the fake's default), after which the failure is reported as before.
+  assert.deepEqual(names, ['fetchMain', 'quarantineDirtyTree', 'assertCleanTree', 'resetToMain', 'deleteBranch', 'createBranch', 'add', 'commit', 'push', 'retryPush']);
+});
+
+test('push failure after a successful commit retries the push of the kept branch: when the retry lands the task succeeds and is pushed', () => {
+  const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: fatal error in commit_refs_rules', retryPushSucceeds: true });
+  const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.branch, 'agent/test-task-1');
+  assert.equal(result.pushed, true);
+  const retry = gitRunner.calls.find((c) => c.name === 'retryPush');
+  assert.ok(retry, 'the kept branch was pushed again');
+  assert.equal(retry.args[0], 'agent/test-task-1');
+});
+
+test('push failure after a successful commit: when the retry fails too the task still fails with the original reason and the branch is kept', () => {
+  const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: permission denied', retryPushSucceeds: false });
+  const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, false);
+  assert.match(result.reason, /push failed after commit succeeded \(kept local, not rolled back\): remote: permission denied/);
+  assert.ok(gitRunner.calls.some((c) => c.name === 'retryPush'));
+  assert.ok(!gitRunner.calls.some((c) => c.name === 'checkoutMain'));
 });
 
 test('artifact write failure rolls back the branch before any add/commit/push', () => {

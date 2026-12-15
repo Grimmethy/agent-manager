@@ -588,7 +588,13 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // branch for local inspection -- that part of "Implement mode" is still worth
     // keeping, since it's genuinely about convenience, not about hiding the change.
     try {
-      gitRunner.push(branchName);
+      try {
+        gitRunner.push(branchName);
+      } catch (firstPushErr) {
+        // A push that fails right after a good commit is often a server-side or network blip (2026-12-03: 'remote: fatal error in
+        // commit_refs_rules'). Push the kept local branch again before the task goes back for a paid redraft.
+        if (!(typeof gitRunner.retryPush === 'function' && gitRunner.retryPush(branchName))) throw firstPushErr;
+      }
     } catch (pushErr) {
       // Deliberately NOT rolled back, unlike the old behavior here: the commit is
       // real work that already passed review. Deleting the branch because a push
