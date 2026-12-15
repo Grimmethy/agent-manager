@@ -156,6 +156,15 @@ function boundNames(text) {
   return names;
 }
 
+// Whether the last code character before line `i` (blank lines skipped) is `{` or `,`.
+function previousCodeEndsOpen(lines, i) {
+  for (let k = i - 1; k >= 0; k -= 1) {
+    const t = lines[k].trim();
+    if (t) return /[{,]$/.test(t);
+  }
+  return false;
+}
+
 // Lines of `post` that USE `name`: not a member access (`.name`), not an object key (`{ name:` / `, name:`), not inside a comment or string. A spread (`...name`) is a use.
 function usesOf(post, name, ignoredDefs) {
   const stripped = stripNonCode(post).split('\n');
@@ -170,7 +179,8 @@ function usesOf(post, name, ignoredDefs) {
       const before = line.slice(0, m.index);
       const after = line.slice(m.index + name.length);
       if (/(?<!\.)\.\s*$/.test(before)) continue;                                  // member access (`obj.name`, `obj?.name`)
-      if (/[{,]\s*$/.test(before) && /^\s*:(?!:)/.test(after)) continue;           // object-literal key
+      // object-literal key: `{ name:` / `, name:` on one line, or the key opening its own line of a multi-line literal (the line before it ends with `{` or `,`)
+      if ((/[{,]\s*$/.test(before) || (/^\s*$/.test(before) && previousCodeEndsOpen(stripped, i))) && /^\s*:(?!:)/.test(after)) continue;
       if (/(?:^|[^\w$])(?:const|let|var|function|class)\s+$/.test(before)) continue; // a declaration, not a use
       // a method definition at statement start (`name(a, b) {`, `async name() {`, `static name() {`): a class/object member, not a use of a top-level binding.
       // The parameter list may hold no parentheses, so a bare call such as `name(function () {` or `name(() => {` is still a use.
