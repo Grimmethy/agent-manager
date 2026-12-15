@@ -3,7 +3,7 @@
 (function () {
   'use strict';
 
-  var KINDS = ['feature', 'fix', 'task'];
+  var KINDS = ['feature', 'fix', 'task', 'lane', 'hub', 'adhoc'];
   var COLOURS = ['red', 'orange', 'yellow', 'muted'];
   var IN_REVIEW = ['review', 'approved', 'waiting-merge'];
 
@@ -16,7 +16,7 @@
   }
 
   function isReadable(row) {
-    if (!row || typeof row !== 'object' || !isId(row.id) || KINDS.indexOf(row.kind) < 0) return false;
+    if (!row || typeof row !== 'object' || !isId(row.id) || !isId(row.kind)) return false;
     if (!absent(row.parent) && !isId(row.parent)) return false;
     if (!absent(row.severity) && row.severity !== 'none' && COLOURS.indexOf(row.severity) < 0) return false;
     if (!absent(row.reason) && typeof row.reason !== 'string') return false;
@@ -48,11 +48,12 @@
 
   // rows: the work-queue order file rows {id, kind, parent, number, severity, reason, blocks}, in file order.
   // order: optional ranked feature ids (features/order.json); listed features swap places among themselves only.
-  // Returns {rows: display rows, in display order, note: {malformed: count}}.
+  // A row whose kind is not one of KINDS keeps its place and its kind but is neutral: no colour and no chip.
+  // Returns {rows: display rows, in display order, note: {malformed: count, unmapped_kind: count}}.
   function buildRows(input) {
     var source = input && Array.isArray(input.rows) ? input.rows : [];
     var ranked = input && Array.isArray(input.order) ? input.order : [];
-    var note = { malformed: 0 };
+    var note = { malformed: 0, unmapped_kind: 0 };
     var byId = new Map();
 
     var entries = source.map(function (row) {
@@ -61,6 +62,8 @@
       var entry = { row: readable ? row : {}, id: row && isId(row.id) ? row.id : null, plain: !readable, children: [], blockers: [] };
       if (readable) byId.set(row.id, entry);
       else note.malformed += 1;
+      entry.unmapped = readable && KINDS.indexOf(row.kind) < 0;
+      if (entry.unmapped) note.unmapped_kind += 1;
       return entry;
     });
 
@@ -106,13 +109,14 @@
         parent: depth ? e.parent.id : null,
         number: text,
         depth: depth,
-        severity: severityOf(e.row),
+        severity: e.unmapped ? null : severityOf(e.row),
         chip: null,
         reason: typeof e.row.reason === 'string' ? e.row.reason : '',
         name: typeof e.row.name === 'string' ? e.row.name : '',
         collapsed: false,
         hasChildren: e.children.length > 0
       };
+      if (!absent(e.row.status)) out.status = e.row.status;
       e.out = out;
       list.push(out);
       return out;

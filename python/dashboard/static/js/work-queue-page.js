@@ -1,17 +1,55 @@
 'use strict';
 
-// The "Work queue" page of the dashboard's Queue group (Feature Forge entry work-queue-data-and-page, FF-5): features and friction fixes in one list with the
-// overseer's numbers, nesting and severity colours, drawn by the work-queue module through work-queue-host.js. A plain global <script> with a dual-mode export
-// for node tests. renderMain() calls renderWorkQueueTab() when the page is opened and on the dashboard's queue events; there is no timer and no poll.
+// The "Work queue" page of the dashboard's Queue group (Feature Forge entry work-queue-data-and-page, FF-5 and FF-6): every task in one list with the
+// overseer's numbers, nesting and severity colours, drawn by the work-queue module through work-queue-host.js, with the queue filter buttons and a search
+// above it. The old queue tab names open this page with their filter on. A plain global <script> with a dual-mode export for node tests. renderMain() calls
+// workQueueRedirect() first and renderWorkQueueTab() when the page is opened and on the dashboard's queue events; there is no timer and no poll.
 
 (function () {
   var FRAME = 'data-work-queue-page';
-  var page = null; // {frame, noteEl, listEl, view}: kept while its elements are still the ones on screen
+  var SAVED = 'agentManagerWorkQueueView';
+  // The module's filter keys (queue-filter.js) with the names the old tabs had. `table` is the old tab that still draws the full table.
+  var FILTERS = [
+    ['pending', 'Pending'], ['drafting', 'Drafting'], ['review', 'Review'], ['approved', 'Approved'], ['blocked', 'Blocked'],
+    ['needs-clarification', 'Needs Clarification'], ['coordinating', 'Hub Tasks'], ['awaiting-confirm', 'Awaiting confirm'], ['done', 'Done'],
+    ['adhoc', 'Adhoc'], ['fixes', 'Fixes']
+  ];
+  var OLD_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'awaiting-confirm', 'done', 'adhoc'];
+  var CSS = '.wq-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.wq-bar button{min-height:40px}.wq-bar button[aria-pressed="true"]{outline:2px solid var(--link);font-weight:600}' +
+    '.wq-search{width:100%;box-sizing:border-box;min-height:40px;margin-bottom:8px}';
+  var page = null; // {frame, noteEl, listEl, view, key}: kept while its elements are still the ones on screen
+  var tableTab = null; // the old tab whose own table is on screen
+  var askedTable = null; // the table the page just asked for
 
-  // What the page says above the list: a failed request's message, and how many rows of the loaded page were shown with less than the full data.
-  function noteText(note, failure) {
+  function filterName(key) {
+    var found = FILTERS.filter(function (f) { return f[0] === key; })[0];
+    return found ? found[1] : '';
+  }
+
+  function cleanView(view) {
+    var v = view || {};
+    return { filter: filterName(v.filter) ? v.filter : null, q: typeof v.q === 'string' ? v.q.trim() : '', project: v.project === 'active' ? 'active' : 'all' };
+  }
+
+  function loadView(storage) {
+    try { return cleanView(JSON.parse(storage.getItem(SAVED))); } catch (e) { return cleanView(null); }
+  }
+
+  function saveView(storage, view) {
+    try { storage.setItem(SAVED, JSON.stringify(view)); } catch (e) { /* a full or blocked store only loses the choice on reload */ }
+  }
+
+  // What an old tab name opens: its filter over the active project's tasks, as the tab listed them. A name that is no filter opens every row.
+  function viewOfTab(key) {
+    return filterName(key) ? { filter: key, q: '', project: 'active' } : { filter: null, q: '', project: 'all' };
+  }
+
+  // What the page says above the list: a failed request's message, an empty view's name, and how many rows of the loaded page were shown with less than the
+  // full data.
+  function noteText(note, failure, empty) {
     var parts = [];
     if (failure) parts.push(failure);
+    if (empty) parts.push(empty);
     if (note) {
       if (note.withoutFields) parts.push(note.withoutFields + ' without the friction fields (shown plain)');
       if (note.noRecord) parts.push(note.noRecord + ' without a task record or entry');
@@ -21,12 +59,17 @@
     return parts.join('. ');
   }
 
+  function emptyText(view) {
+    var where = view.filter ? ' for the ' + filterName(view.filter) + ' filter' : '';
+    return view.q ? 'No rows' + where + ' match "' + view.q + '"' : 'No rows' + where;
+  }
+
   // The fallback when the list view cannot start: the first page as plain rows, number and title, with the reason above it.
   async function plainList(deps, listEl, noteEl, why) {
     var note = 'The work queue list could not start (' + why + '). Showing a plain list.';
     noteEl.textContent = note;
     try {
-      var res = await deps.fetch('/api/work-queue?kinds=feature,fix');
+      var res = await deps.fetch('/api/work-queue');
       var body = await res.json();
       if (!res.ok) throw new Error((body && (body.error || body.description)) || String(res.status));
       listEl.textContent = '';
@@ -42,9 +85,61 @@
     }
   }
 
-  // deps: { document, main, fetch, host (WorkQueueHost), openTask, openFeature, log }
+  // The filter buttons with their counts, the project choice and the search box. Built once per page; `update` writes the counts and what is pressed.
+  function buildBar(deps, state, choose) {
+    var doc = deps.document;
+    function make(tag, className, text) {
+      var el = doc.createElement(tag);
+      if (className) el.className = className;
+      if (text) el.textContent = text;
+      return el;
+    }
+    function button(parent, text, onClick) {
+      var b = make('button', 'secondary', text);
+      b.type = 'button';
+      b.onclick = onClick;
+      parent.appendChild(b);
+      return b;
+    }
+    var box = make('div');
+    var style = make('style', '', CSS);
+    var search = make('input', 'wq-search');
+    search.type = 'search';
+    search.placeholder = 'Search the work queue';
+    search.setAttribute('aria-label', 'Search the work queue');
+    search.value = state.view.q;
+    search.onchange = function () { return choose({ q: search.value }); };
+    var filters = make('div', 'wq-bar');
+    var buttons = [['', 'All']].concat(FILTERS).map(function (f) {
+      var key = f[0] || null;
+      return { key: key, label: f[1], el: button(filters, f[1], function () { return choose({ filter: key }); }) };
+    });
+    var scope = make('div', 'wq-bar');
+    var scopes = [['all', 'All projects'], ['active', 'This project']].map(function (s) {
+      return { key: s[0], el: button(scope, s[1], function () { return choose({ project: s[0] }); }) };
+    });
+    var table = button(scope, '', function () { return deps.openTable(state.view.filter); });
+    [style, search, filters, scope].forEach(function (el) { box.appendChild(el); });
+
+    function update(counts) {
+      buttons.forEach(function (b) {
+        var count = counts ? counts[b.key || 'all'] : undefined;
+        b.el.textContent = count === undefined ? b.label : b.label + ' ' + count;
+        b.el.setAttribute('aria-pressed', String(state.view.filter === b.key));
+      });
+      scopes.forEach(function (s) { s.el.setAttribute('aria-pressed', String(state.view.project === s.key)); });
+      var tabbed = !!deps.openTable && OLD_TABS.indexOf(state.view.filter) >= 0;
+      table.hidden = !tabbed;
+      table.textContent = tabbed ? 'Open the ' + filterName(state.view.filter) + ' table' : '';
+    }
+    return { box: box, update: update };
+  }
+
+  // deps: { document, main, fetch, host (WorkQueueHost), openTask, openFeature, openTable(key), act(kind, row), storage, log }
   function showWorkQueue(deps) {
-    if (page && page.view && deps.main.contains(page.frame)) return page.view.render();
+    var view = loadView(deps.storage);
+    var key = JSON.stringify(view);
+    if (page && page.view && page.key === key && deps.main.contains(page.frame)) return page.view.render();
 
     var doc = deps.document;
     var frame = doc.createElement('div');
@@ -53,44 +148,108 @@
     noteEl.className = 'meta';
     noteEl.setAttribute('role', 'status');
     var listEl = doc.createElement('div');
+    var state = { view: view, counts: page ? page.counts : null };
+    var bar = buildBar(deps, state, function (change) {
+      var next = cleanView(Object.assign({}, state.view, change));
+      saveView(deps.storage, next);
+      return showWorkQueue(deps);
+    });
+    frame.appendChild(bar.box);
     frame.appendChild(noteEl);
     frame.appendChild(listEl);
     deps.main.textContent = '';
     deps.main.appendChild(frame);
-    page = { frame: frame, noteEl: noteEl, listEl: listEl, view: null };
+    var mine = page = { frame: frame, noteEl: noteEl, listEl: listEl, view: null, key: key, counts: state.counts };
+    bar.update(mine.counts);
 
     var lastNote = null;
     var failure = '';
-    var show = function () { noteEl.textContent = noteText(lastNote, failure); };
+    var empty = '';
+    var show = function () { noteEl.textContent = noteText(lastNote, failure, empty); };
     try {
       var adapter = deps.host.createWorkQueueAdapter({
         fetch: deps.fetch,
         openTask: deps.openTask,
         openFeature: deps.openFeature,
+        act: deps.act,
+        view: function () { return view; },
+        onFilterCounts: function (counts) { mine.counts = counts; bar.update(counts); },
+        onTotal: function (total) { empty = total === 0 ? emptyText(view) : ''; show(); },
         onNote: function (note) { lastNote = note; failure = ''; show(); },
         onError: function (message) { failure = message; deps.log('work queue: ' + message); show(); }
       });
-      page.view = deps.host.mountWorkQueue(listEl, adapter);
+      mine.view = deps.host.mountWorkQueue(listEl, adapter);
     } catch (e) {
       deps.log('work queue: ' + e.message);
       return plainList(deps, listEl, noteEl, e.message);
     }
-    return page.view.render();
+    return mine.view.render();
+  }
+
+  // What a row button does: the same confirmed request its old queue tab sent, on the row's own project.
+  function actOnRow(deps, kind, row) {
+    var id = row.id;
+    var where = row.project ? ' in ' + row.project : '';
+    if (kind === 'discuss') return Promise.resolve(deps.openTask(id)).then(function () { return deps.discuss(id); });
+    var say = {
+      archive: "Archive '" + id + "'" + where + '? This frees up its underlying item for reconsideration but does not apply anything.',
+      reject: "Reject '" + id + "'" + where + '? This holds it aside without ever drafting it -- the original brain-dump entry is unaffected.',
+      requeue: "Requeue '" + id + "'" + where + ' for a fresh draft? This resets its retry history.',
+      done: "Mark '" + id + "' as done" + where + '? Use this when the underlying work is already finished (e.g. done by hand) -- unlike Reject, this moves it to Done and stops it from being regenerated.'
+    };
+    return deps.post(row.state, id, kind === 'reject' ? 'archive' : kind, say[kind], undefined, row.project);
   }
 
   function renderWorkQueueTab() {
+    var rowDeps = {
+      openTask: function (id) { return openTaskAnywhere(id); },
+      discuss: function (id) { return clarifyDiscussStart(id); },
+      post: function (state, id, action, message, body, project) { return postTaskAction(state, id, action, message, body, project); }
+    };
     return showWorkQueue({
       document: document,
       main: document.getElementById('main'),
       fetch: function (url, options) { return fetch(url, options); },
       host: globalThis.WorkQueueHost,
-      openTask: function (id) { return openTaskAnywhere(id); },
+      storage: localStorage,
+      openTask: rowDeps.openTask,
       openFeature: function () { switchToTab('featureforge'); },
+      openTable: function (key) { openTable(key, switchToTab); },
+      act: function (kind, row) { return actOnRow(rowDeps, kind, row); },
       log: function (message) { console.error(message); }
     });
   }
 
-  var api = { showWorkQueue: showWorkQueue, renderWorkQueueTab: renderWorkQueueTab, noteText: noteText };
+  // True when `tab` is an old queue tab name, which opens the Work queue page with its filter instead (unless its table was asked for from that page).
+  // renderMain() asks before it draws anything, so a tapped tab button, a link and the tab remembered from last time all land here.
+  function redirect(tab, deps) {
+    if (OLD_TABS.indexOf(tab) < 0 || tab === tableTab) return false;
+    saveView(deps.storage, viewOfTab(tab));
+    deps.switchToTab('workqueue');
+    return true;
+  }
+
+  // switchToTab() says which tab was asked for: its table only when this page asked for it, so a later tap on the tab's name opens the filter again.
+  function tabAsked(key) {
+    tableTab = key === askedTable ? key : null;
+    askedTable = null;
+  }
+
+  // Opens the old tab's own table (its buttons and controls the list does not carry).
+  function openTable(key, go) {
+    askedTable = key;
+    go(key);
+  }
+
+  function workQueueRedirect(tab) {
+    return redirect(tab, { storage: localStorage, switchToTab: switchToTab });
+  }
+
+  var api = { showWorkQueue: showWorkQueue, renderWorkQueueTab: renderWorkQueueTab, noteText: noteText, redirect: redirect, tabAsked: tabAsked, openTable: openTable, actOnRow: actOnRow, viewOfTab: viewOfTab, OLD_TABS: OLD_TABS, FILTERS: FILTERS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else globalThis.renderWorkQueueTab = renderWorkQueueTab;
+  else {
+    globalThis.renderWorkQueueTab = renderWorkQueueTab;
+    globalThis.workQueueRedirect = workQueueRedirect;
+    globalThis.workQueueTabAsked = tabAsked;
+  }
 })();

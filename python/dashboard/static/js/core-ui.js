@@ -218,6 +218,7 @@ function severityForTab(tabKey, count) {
 // docs/design-notes/hub-tasks-extraction-plan.md section 5) -- the redirect needs the real leave/enter
 // semantics, not just an activeTab assignment, so it reuses this instead of duplicating it.
 function switchToTab(key) {
+  if (typeof workQueueTabAsked === 'function') workQueueTabAsked(key);   // work-queue-page.js: a tapped queue tab name opens its filter
   bumpRenderGeneration(); // any in-flight render for the tab being left is now stale
   activeTab = key;
   persistActiveTab(key);

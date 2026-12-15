@@ -36,10 +36,10 @@ function adapterFor(answers, extra) {
 test('the adapter has every function the module asks for', () => {
   const { adapter } = adapterFor([]);
   for (const name of ADAPTER_CALLS) assert.equal(typeof adapter[name], 'function', name);
-  assert.deepEqual(adapter.rowActions({ kind: 'fix' }), []);
+  assert.deepEqual(adapter.rowActions({ kind: 'fix', state: 'blocked' }), [], 'no way to act, no buttons');
 });
 
-test('a page asks the data route for features and fixes, by page number and filter', async () => {
+test('a page asks the data route by page number and severity', async () => {
   const counts = { all: 120, red: 1, orange: 0, yellow: 0, muted: 0 };
   const { adapter, calls, log } = adapterFor([
     { status: 200, body: { rows: [{ id: 'a' }], counts, note: { noRecord: 1 } } },
@@ -50,13 +50,49 @@ test('a page asks the data route for features and fixes, by page number and filt
   await adapter.fetchPage('red', 100, 50);
   assert.deepEqual(await adapter.fetchCounts(), counts);
   assert.deepEqual(calls.map((c) => c.url), [
-    '/api/work-queue?kinds=feature,fix&page=1&pageSize=50',
-    '/api/work-queue?kinds=feature,fix&page=3&pageSize=50&severity=red',
-    '/api/work-queue/counts?kinds=feature,fix',
+    '/api/work-queue?page=1&pageSize=50',
+    '/api/work-queue?page=3&pageSize=50&severity=red',
+    '/api/work-queue/counts',
   ]);
   assert.deepEqual(log.notes, [{ noRecord: 1 }, null]);
   await assert.rejects(adapter.fetchPage(null, 7, 50), /not the start of a page/);
   assert.equal(calls.length, 3);
+});
+
+test('the page\'s view goes with every request, and the filter counts and the total come back to the page', async () => {
+  const got = { filters: [], totals: [] };
+  let view = { filter: 'needs-clarification', q: 'a & b', project: 'active' };
+  const body = { rows: [], totalCount: 0, counts: { all: 0 }, filterCounts: { all: 3 } };
+  const { adapter, calls } = adapterFor([{ status: 200, body }, { status: 200, body }, { status: 200, body }, { status: 200, body }],
+    { view: () => view, onFilterCounts: (c) => got.filters.push(c), onTotal: (n) => got.totals.push(n) });
+  await adapter.fetchPage(null, 0, 50);
+  await adapter.fetchPage('red', 0, 50);
+  await adapter.fetchCounts();
+  view = { filter: null, q: '', project: 'all' };
+  await adapter.fetchPage(null, 0, 50);
+  assert.deepEqual(calls.map((c) => c.url), [
+    '/api/work-queue?page=1&pageSize=50&filter=needs-clarification&q=a%20%26%20b&project=active',
+    '/api/work-queue?page=1&pageSize=50&severity=red&filter=needs-clarification&q=a%20%26%20b&project=active',
+    '/api/work-queue/counts?filter=needs-clarification&q=a%20%26%20b&project=active',
+    '/api/work-queue?page=1&pageSize=50',
+  ]);
+  assert.equal(got.filters.length, 4);
+  assert.deepEqual(got.totals, [0, 0], 'a severity view is not the filter\'s own total');
+});
+
+test('a task row has the buttons its old queue tab had', async () => {
+  const did = [];
+  const { adapter } = adapterFor([], { act: (kind, row) => did.push([kind, row.id]) });
+  const labels = (row) => adapter.rowActions(row).map((b) => b.label);
+  assert.deepEqual(labels({ kind: 'task', state: 'blocked' }), ['Archive', 'Requeue']);
+  assert.deepEqual(labels({ kind: 'fix', state: 'done' }), ['Archive', 'Requeue']);
+  assert.deepEqual(labels({ kind: 'task', state: 'needs-clarification' }), ['Requeue', 'Mark done', 'Reject', 'Discuss']);
+  assert.deepEqual(labels({ kind: 'task', state: 'needs-clarification', adhocShaped: true }), ['Mark done', 'Reject', 'Discuss']);
+  assert.deepEqual(labels({ kind: 'task', state: 'blocked', adhocShaped: true }), ['Archive', 'Requeue']);
+  for (const state of ['pending', 'drafting', 'review', 'approved', 'adhoc', 'coordinating', 'awaiting-confirm', null]) assert.deepEqual(labels({ kind: 'task', state }), []);
+  assert.deepEqual(labels({ kind: 'feature', state: 'blocked' }), []);
+  adapter.rowActions({ kind: 'task', state: 'needs-clarification', id: 'x' }).forEach((b) => b.run({ id: 'x' }));
+  assert.deepEqual(did, [['requeue', 'x'], ['done', 'x'], ['reject', 'x'], ['discuss', 'x']]);
 });
 
 test('a row with a status says it after its name; a row without one is unchanged', async () => {
@@ -129,9 +165,9 @@ test('mounting draws the list in a shadow root with the module stylesheet, and d
 
 test('the page loads the stylesheet file and the module scripts before the adapter', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', '..', 'templates', 'index.html'), 'utf8');
-  const order = ['work-queue/row-model', 'work-queue/list-renderer', 'work-queue/list-paging', 'work-queue/list-view', 'work-queue-host']
+  const order = ['work-queue/row-model', 'work-queue/list-renderer', 'work-queue/list-paging', 'work-queue/queue-filter', 'work-queue/list-view', 'work-queue-host']
     .map((n) => html.indexOf(`<script src="/static/js/${n}.js"></script>`));
   assert.ok(order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1])), String(order));
   assert.ok(fs.existsSync(path.join(__dirname, 'work-queue', 'list-view.css')));
-  assert.equal(fs.readFileSync(path.join(__dirname, 'work-queue', 'VERSION'), 'utf8').trim(), '0.1.0');
+  assert.equal(fs.readFileSync(path.join(__dirname, 'work-queue', 'VERSION'), 'utf8').trim(), '0.2.0');
 });

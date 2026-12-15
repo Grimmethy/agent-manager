@@ -4,11 +4,17 @@
 // VERSION). Feature Forge entry work-queue-data-and-page, FF-4. A plain global <script> with a dual-mode export for node tests; it needs the four module
 // scripts loaded before it. No timers and no polling: the module asks when its page renders, taps or drops.
 //
-// Stage 1 lists features and friction fixes. Rows come from GET /api/work-queue (the overseer's order), a dragged feature is saved into Feature Forge's
-// own order through /api/work-queue/feature-order, and a tapped row opens its task panel or the Feature Forge tab.
+// Stage 2 (FF-6) lists every task. Rows come from GET /api/work-queue (the overseer's order, then the tasks it does not name) for the page's view (a queue
+// filter, a search, a project), a dragged feature is saved into Feature Forge's own order through /api/work-queue/feature-order, a tapped row opens its task
+// panel or the Feature Forge tab, and a task row carries the buttons its old queue tab had.
 
 (function () {
-  var KINDS = 'feature,fix';
+  // The buttons a task row has in each queue folder, as its old queue tab had them. A folder not named here had none.
+  var ROW_BUTTONS = {
+    blocked: [['archive', 'Archive'], ['requeue', 'Requeue']],
+    done: [['archive', 'Archive'], ['requeue', 'Requeue']],
+    'needs-clarification': [['requeue', 'Requeue'], ['done', 'Mark done'], ['reject', 'Reject'], ['discuss', 'Discuss']]
+  };
   var STYLESHEET = '/static/js/work-queue/list-view.css';
   // The module's stylesheet is written for a light page. These are the host's own rules for the dashboard: its text colour on uncoloured rows, and the
   // module's own colours on the coloured ones.
@@ -24,7 +30,16 @@
     return row.status ? row.name + ' · ' + row.status : row.name;
   }
 
-  // deps: { fetch, openTask(id), openFeature(slug), onNote(note) }
+  // The query-string tail of the page's view: only what is set.
+  function viewQuery(view) {
+    var parts = [];
+    if (view.filter) parts.push('filter=' + encodeURIComponent(view.filter));
+    if (view.q) parts.push('q=' + encodeURIComponent(view.q));
+    if (view.project && view.project !== 'all') parts.push('project=' + encodeURIComponent(view.project));
+    return parts.join('&');
+  }
+
+  // deps: { fetch, openTask(id), openFeature(slug), onNote(note), view() -> {filter, q, project}, onFilterCounts(counts), onTotal(total), act(kind, row) }
   function createWorkQueueAdapter(deps) {
     async function call(url, options) {
       var res = await deps.fetch(url, options);
@@ -42,15 +57,29 @@
       return filter ? '&severity=' + encodeURIComponent(filter) : '';
     }
 
+    function view() {
+      return viewQuery(deps.view ? deps.view() : {});
+    }
+
+    function filterCounts(body) {
+      if (deps.onFilterCounts && body.filterCounts) deps.onFilterCounts(body.filterCounts);
+    }
+
     return {
       fetchPage: async function (filter, offset, limit) {
         if (offset % limit !== 0) throw new Error('the offset ' + offset + ' is not the start of a page of ' + limit);
-        var body = await call('/api/work-queue?kinds=' + KINDS + '&page=' + (offset / limit + 1) + '&pageSize=' + limit + severityQuery(filter));
+        var tail = view();
+        var body = await call('/api/work-queue?page=' + (offset / limit + 1) + '&pageSize=' + limit + severityQuery(filter) + (tail ? '&' + tail : ''));
         if (deps.onNote) deps.onNote(body.note || null);
+        filterCounts(body);
+        if (deps.onTotal && !filter) deps.onTotal(body.totalCount);
         return { rows: body.rows.map(function (row) { return row.status ? Object.assign({}, row, { name: rowLabel(row) }) : row; }), counts: body.counts };
       },
       fetchCounts: async function () {
-        return (await call('/api/work-queue/counts?kinds=' + KINDS)).counts;
+        var tail = view();
+        var body = await call('/api/work-queue/counts' + (tail ? '?' + tail : ''));
+        filterCounts(body);
+        return body.counts;
       },
       // `moved` holds only the features on screen: they take each other's places in the whole ranking, and every other feature keeps its own.
       reorderFeatures: async function (moved) {
@@ -67,8 +96,15 @@
           body: JSON.stringify({ order: paging().mergeFeatureOrder(current, moved) })
         });
       },
-      // Stage 1 has no row buttons: the row's name opens it, and its actions are there.
-      rowActions: function () { return []; },
+      rowActions: function (row) {
+        if (!deps.act || row.kind === 'feature') return [];
+        var buttons = ROW_BUTTONS[row.state] || [];
+        // A plain requeue writes to pending/, which strands an ad-hoc task (the server refuses it too); those are answered in the task panel.
+        if (row.state === 'needs-clarification' && row.adhocShaped) buttons = buttons.filter(function (b) { return b[0] !== 'requeue'; });
+        return buttons.map(function (b) {
+          return { label: b[1], run: function (now) { return deps.act(b[0], now); } };
+        });
+      },
       openRow: function (row) {
         if (row.kind === 'feature') return deps.openFeature(row.id);
         return deps.openTask(row.id);

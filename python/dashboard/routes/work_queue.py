@@ -1,13 +1,15 @@
 """GET /api/work-queue and GET /api/work-queue/counts: the work queue, one page at a time (Feature Forge entry work-queue-data-and-page, FF-3).
 
-GET /api/work-queue?page=1&pageSize=50&kinds=feature,fix&severity=red answers {ok, rows, totalCount, page, pageSize, counts, note}; every row carries id, title,
-status, rank (the order file's shared number), severity, kind, featureSlug and blocks, plus the display fields of the work-queue module. /counts answers
-{ok, counts} only, for the filter buttons. A missing or corrupted order file is 500 with a message; a page out of bounds or a bad argument is 400.
+GET /api/work-queue?page=1&pageSize=50&severity=red&filter=blocked&q=words&project=active answers {ok, rows, totalCount, page, pageSize, counts, filterCounts,
+note}; every row carries id, title, status, state (its queue folder), project, rank (the order file's shared number), severity, kind, featureSlug and blocks,
+plus the display fields of the work-queue module. filter is a queue filter of queue-filter.js, q a search, project 'all', 'active' or a registry label; kinds
+may narrow the row kinds. /counts answers {ok, counts, filterCounts} only. A missing or corrupted order file is 500 with a message; a page out of bounds or a
+bad argument is 400.
 
 GET and POST /api/work-queue/feature-order read and save Feature Forge's own feature order (the featureforge plugin's /api/features/order, on the address the
 plugin manifest names), for the page's drag: Feature Forge stays the one owner of that order. A Feature Forge that cannot be reached is 502 with a message.
 
-The join lives in src/work-queue-data.js only: the route runs it with the arguments on stdin. Nothing is written and nothing is kept between requests.
+The join lives in src/work-queue-data.js only: the route runs it with the arguments on stdin. The one thing kept between requests is its record index file.
 """
 import json
 import os
@@ -49,8 +51,21 @@ def answer(args, run=None):
     return {"ok": False, "error": str(data.get("error") or "the work queue could not be read")[:300]}, status
 
 
+_PAGE_ARGS = ("kinds", "filter", "q", "project")
+
+
+def _with_active_dir(args):
+    """project=active means the active project's pipeline folder, which only this server knows."""
+    if args.get("project") != "active":
+        return args
+    from app import queue_dir
+
+    qdir = queue_dir()
+    return dict(args, activeDir=str(qdir.parent)) if qdir else args
+
+
 def _respond(args):
-    payload, code = answer(args)
+    payload, code = answer(_with_active_dir(args))
     if code >= 500:
         import logging
 
@@ -64,12 +79,12 @@ def _query_args(names):
 
 @work_queue_bp.route("/api/work-queue", methods=["GET"])
 def api_work_queue():
-    return _respond(_query_args(("page", "pageSize", "kinds", "severity")))
+    return _respond(_query_args(("page", "pageSize", "severity") + _PAGE_ARGS))
 
 
 @work_queue_bp.route("/api/work-queue/counts", methods=["GET"])
 def api_work_queue_counts():
-    return _respond(dict(_query_args(("kinds",)), countsOnly=True))
+    return _respond(dict(_query_args(_PAGE_ARGS), countsOnly=True))
 
 
 def _forge_url():

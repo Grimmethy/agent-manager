@@ -511,6 +511,7 @@
 <script src="/static/js/work-queue/row-model.js"></script>
 <script src="/static/js/work-queue/list-renderer.js"></script>
 <script src="/static/js/work-queue/list-paging.js"></script>
+<script src="/static/js/work-queue/queue-filter.js"></script>
 <script src="/static/js/work-queue/list-view.js"></script>
 <script src="/static/js/work-queue-host.js"></script>
 <script src="/static/js/work-queue-page.js"></script>
@@ -563,7 +564,7 @@ const CORE_TABS = [
   { key: 'branches', label: '🌿 Unmerged Branches', description: 'List branches the pipeline has created that have not yet been merged, so nothing gets lost or forgotten.' },
   { key: 'adhoc', label: '📌 Adhoc Tasks', description: 'Every adhoc task in one place, with which queue state it currently sits in -- cuts across the whole Job Status group instead of checking each state tab by hand.' },
   { group: 'Job Status', children: [
-    { key: 'workqueue', label: '🧾 Work queue', description: 'Features and friction fixes in one numbered list, in the order the overseer works them, coloured by severity.' },
+    { key: 'workqueue', label: '🧾 Work queue', description: 'Every task in one numbered list, in the order the overseer works them, coloured by severity, with a filter for each queue state and a search.' },
     { key: 'pending', label: '⏳ Pending', description: 'Jobs queued and waiting for an agent to pick them up.' },
     { key: 'drafting', label: '✍️ Drafting', description: 'Jobs where an agent is currently writing the initial implementation.' },
     { key: 'review', label: '👀 Review', description: 'Jobs with a draft implementation waiting on review before they can proceed.' },

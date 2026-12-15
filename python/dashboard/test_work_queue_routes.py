@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app  # noqa: E402
 from routes import work_queue  # noqa: E402
 
-_KEYS = ("AGENT_MANAGER_ORDER_FILE", "AGENT_MANAGER_PROJECTS_REGISTRY_PATH", "AGENT_MANAGER_FRICTION_LEDGER", "AGENT_MANAGER_FEATURES_DIR")
+_KEYS = ("AGENT_MANAGER_WORK_QUEUE_INDEX", "AGENT_MANAGER_ORDER_FILE", "AGENT_MANAGER_PROJECTS_REGISTRY_PATH", "AGENT_MANAGER_FRICTION_LEDGER", "AGENT_MANAGER_FEATURES_DIR")
 
 
 class WorkQueueRouteTests(unittest.TestCase):
@@ -25,6 +25,7 @@ class WorkQueueRouteTests(unittest.TestCase):
         os.environ["AGENT_MANAGER_ORDER_FILE"] = str(self.dir / "order.json")
         os.environ["AGENT_MANAGER_FRICTION_LEDGER"] = str(self.dir / "ledger.jsonl")
         os.environ["AGENT_MANAGER_FEATURES_DIR"] = str(self.dir / "features")
+        os.environ["AGENT_MANAGER_WORK_QUEUE_INDEX"] = str(self.dir / "index.json")
         app.PROJECT_REGISTRY_PATH = self.dir / "projects.json"
         pipeline = self.dir / "p"
         app.PROJECT_REGISTRY_PATH.write_text(json.dumps([{"label": "p", "pipelineDir": str(pipeline)}]))
@@ -53,8 +54,28 @@ class WorkQueueRouteTests(unittest.TestCase):
         second = self.client.get("/api/work-queue?page=2").get_json()
         self.assertEqual([r["id"] for r in second["rows"]][:2], ["t51", "t52"])
         counts = self.client.get("/api/work-queue/counts").get_json()
-        self.assertEqual(counts, {"ok": True, "counts": {"all": 70, "red": 0, "orange": 0, "yellow": 0, "muted": 0}})
+        self.assertEqual((counts["ok"], counts["counts"]), (True, {"all": 70, "red": 0, "orange": 0, "yellow": 0, "muted": 0}))
+        self.assertEqual((counts["filterCounts"]["pending"], counts["filterCounts"]["blocked"]), (1, 0))
         self.assertEqual(self.client.get("/api/work-queue/counts?kinds=feature").get_json()["counts"]["all"], 0)
+
+    def test_a_filter_a_search_and_a_project(self):
+        self.order(3)
+        other = self.dir / "q"
+        (other / "queue" / "blocked").mkdir(parents=True)
+        (other / "queue" / "blocked" / "stuck.json").write_text(json.dumps({"id": "stuck", "title": "A stuck one"}))
+        app.PROJECT_REGISTRY_PATH.write_text(json.dumps([{"label": "p", "pipelineDir": str(self.dir / "p")}, {"label": "q", "pipelineDir": str(other)}]))
+        rows = lambda query: [r["id"] for r in self.client.get("/api/work-queue?" + query).get_json()["rows"]]
+        self.assertEqual(rows("filter=blocked"), ["stuck"])
+        self.assertEqual(rows("filter=pending"), ["t1"])
+        self.assertEqual(rows("q=stuck"), ["stuck"])
+        self.assertEqual(rows("project=q"), ["stuck"])
+        saved = app.queue_dir
+        app.queue_dir = lambda: other / "queue"
+        try:
+            self.assertEqual(rows("project=active"), ["stuck"])
+            self.assertEqual(self.client.get("/api/work-queue/counts?project=active").get_json()["filterCounts"]["all"], 1)
+        finally:
+            app.queue_dir = saved
 
     def test_missing_and_corrupted_order_file_are_500(self):
         for url in ("/api/work-queue", "/api/work-queue/counts"):
