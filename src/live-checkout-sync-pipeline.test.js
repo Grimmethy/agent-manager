@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-3/3c: src/live-checkout-sync.js starts the pipeline drain (src/live-checkout-drain.js) after a fast-forward that touched code the pipeline loads. The drain is injected here:
 // the real one would set a real _pause-node marker and run the real restart scripts.

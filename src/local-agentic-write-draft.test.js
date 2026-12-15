@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for adhoc tier-3 (local write-agentic). The worktree + resolveAgenticDraft path
 // is covered by agentic-draft-common.test.js; here we fake the whole worktree run

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-tool-client.js's read-only file-exploration tools (read_file,
 // list_directory, added 2026-08-22 alongside the pre-existing grep_codebase). No real

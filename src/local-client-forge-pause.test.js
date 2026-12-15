@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // While the Forge family holds the GPU (PromptForge's comfyui-lease), NO new local-model call may start:
 // a call that begins after the Forge session evicted the model reloads it (19+ GB) and starves ComfyUI.
