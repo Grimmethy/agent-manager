@@ -85,7 +85,7 @@
       listEl.textContent = '';
       body.rows.forEach(function (row) {
         var line = deps.document.createElement('div');
-        line.textContent = '#' + row.number + ' ' + row.title + (row.status ? ' · ' + row.status : '') + (row.chip ? ' [' + row.chip + ']' : '');
+        line.textContent = (row.number ? '#' + row.number : 'Waiting') + ' ' + row.title + (row.status ? ' · ' + row.status : '') + (row.chip ? ' [' + row.chip + ']' : '');
         listEl.appendChild(line);
       });
       if (body.totalCount > body.rows.length) noteEl.textContent = note + ' First ' + body.rows.length + ' of ' + body.totalCount + ' rows.';
@@ -205,7 +205,7 @@
       box: box,
       open: function (asked) {
         row = asked;
-        title.textContent = (row.title || row.name || row.id) + ' (now #' + row.number + ')';
+        title.textContent = (row.title || row.name || row.id) + (row.number ? ' (now #' + row.number + ')' : ' (waiting, no number)');
         number.value = row.pinned ? String(row.pinned) : (/^[0-9]+$/.test(String(row.number)) ? String(row.number) : '');
         note.value = row.pinNote || '';
         said.textContent = '';

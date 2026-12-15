@@ -7,6 +7,7 @@
 // The file is a JSON list of {id, number, note, at}. id is a task id or a feature slug; number is a place on the shared number line. A pinned row takes that
 // number as a top-level row (a nested task is lifted out of its feature; a feature brings its tasks); the other rows keep their order and are numbered around
 // it. Two pins on one number: the newer one takes it, the older one the next. A number past the end of the list puts the row last.
+// A waiting row (group 'waiting', written by the overseer) has no number and stays after all the numbered ones; a pin gives it a number like any other row.
 //
 // CLI (python/dashboard/routes/work_queue.py runs it): {action: 'set'|'remove'|'list', id, number, note} on stdin, one JSON line on stdout:
 // {ok: true, pins} or {ok: false, status: 400|500, error}.
@@ -82,12 +83,17 @@ function applyPins(rows, pins, { exists = () => false } = {}) {
   const groups = new Map(); // parent id -> its rows that stay nested
   const taken = new Set(); // pinned ids already placed in a pinned group (a repeated id is pinned once)
   const free = [];
+  const waiting = [];
   const pinned = [];
   for (const row of all) {
     const pin = row && !taken.has(row.id) ? byId.get(row.id) : undefined;
     if (pin) {
       taken.add(row.id);
-      pinned.push({ pin, row: Object.assign({}, row, { parent: null, pinned: pin.number, pinNote: pin.note || '' }) });
+      const lifted = Object.assign({}, row, { parent: null, pinned: pin.number, pinNote: pin.note || '' });
+      delete lifted.group;
+      pinned.push({ pin, row: lifted });
+    } else if (row && row.group === 'waiting') {
+      waiting.push(row);
     } else if (row && row.parent && tops.has(row.parent)) {
       if (!groups.has(row.parent)) groups.set(row.parent, []);
       groups.get(row.parent).push(row);
@@ -114,6 +120,11 @@ function applyPins(rows, pins, { exists = () => false } = {}) {
       out.push(numbered && suffix !== null ? Object.assign({}, child, { number: `${i + 1}.${suffix}` }) : child);
     }
   });
+  for (const row of waiting) {
+    const copy = Object.assign({}, row);
+    delete copy.number;
+    out.push(copy);
+  }
   return out;
 }
 

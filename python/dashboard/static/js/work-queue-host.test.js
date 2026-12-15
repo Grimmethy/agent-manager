@@ -154,11 +154,13 @@ test('mounting draws the list in a shadow root with the module stylesheet, and d
   const view = h.mountWorkQueue(container, adapter);
   delete globalThis.ListView;
   const frame = container.children[0];
-  const [link, style, root] = frame.shadow.children;
+  const [link, style, root, head] = frame.shadow.children;
   assert.equal(frame.shadow.mode, 'open');
   assert.equal(link.href, '/static/js/work-queue/list-view.css');
   assert.match(style.textContent, /:host/);
   assert.equal(root.ownerDocument, frame.shadow);
+  adapter.drawWaitingHead({ first: 'held-1', count: 2 });
+  assert.match(head.textContent, /data-id="held-1"/);
   await view.render();
   assert.match(root.innerHTML, /No rows in this view/);
 });
@@ -180,4 +182,19 @@ test('every row, a feature too, has a pin button; a pinned row says its number f
   adapter.rowActions({ kind: 'feature' })[0].run({ id: 'alpha' });
   assert.deepEqual(asked, ['alpha']);
   assert.deepEqual((await adapter.fetchPage(null, 0, 50)).rows.map((r) => r.name), ['PINNED #3 · A fix · review · note: soon', 'PINNED #1 · B']);
+});
+
+test('the waiting group gets its heading above the first waiting row, and loses it when nothing waits', async () => {
+  const counts = { all: 1, red: 0, orange: 0, yellow: 0, muted: 0 };
+  const { adapter } = adapterFor([
+    { status: 200, body: { rows: [], counts, waiting: { first: 'held-1', count: 3 } } },
+    { status: 200, body: { rows: [], counts } },
+  ]);
+  const drawn = [];
+  adapter.drawWaitingHead = (w) => drawn.push(h.waitingCss(w));
+  await adapter.fetchPage(null, 0, 50);
+  await adapter.fetchPage(null, 0, 50);
+  assert.match(drawn[0], /^\.row\[data-id="held-1"\]::before\{content:"Waiting on a question, a merge, sub-tasks or a block \(3\)\. No numbers\."/);
+  assert.equal(drawn[1], '');
+  assert.equal(h.waitingCss({ first: 'x"]{}', count: 1 }), '');
 });

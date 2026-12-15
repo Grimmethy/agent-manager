@@ -196,8 +196,10 @@ const ids = (answer) => answer.rows.map((r) => r.id);
 test('every task is a row: the order file first, then the others newest first; done tasks it does not name only under Done', (t) => {
   const { env } = stage2(t);
   const all = workQueuePage({}, env);
-  assert.deepStrictEqual(ids(all), ['fix1', 'alpha', 'ranked', 'old-done', 'gone', 'the-hub', 'piece', 'waiting', 'being-written', 'other-project']);
-  assert.deepStrictEqual(all.rows.map((r) => r.kind), ['fix', 'feature', 'adhoc', 'task', 'task', 'hub', 'lane', 'adhoc', 'task', 'fix']);
+  assert.deepStrictEqual(ids(all), ['fix1', 'alpha', 'ranked', 'old-done', 'gone', 'waiting', 'being-written', 'other-project', 'the-hub', 'piece']);
+  assert.deepStrictEqual(all.rows.map((r) => r.kind), ['fix', 'feature', 'adhoc', 'task', 'task', 'adhoc', 'task', 'fix', 'hub', 'lane']);
+  assert.deepStrictEqual(all.rows.slice(-2).map((r) => r.number), ['', '']);
+  assert.deepStrictEqual(all.waiting, { first: 'the-hub', count: 2 });
   assert.strictEqual(all.totalCount, 10);
   assert.strictEqual(all.filterCounts.all, 10);
   assert.strictEqual(all.rows[2].depth, 1);
@@ -361,6 +363,40 @@ test('a pin wins over the place a blocking fix would take, and the fix keeps its
   const page = workQueuePage({}, env);
   assert.deepStrictEqual(page.rows.map((r) => [r.id, r.number]), [['b', '1'], ['fix1', '2'], ['c', '3']]);
   assert.deepStrictEqual(page.rows[1].blocks, ['b']);
+});
+
+test('waiting rows come last without a number, flat, and no numbered fix is drawn among them', (t) => {
+  const { env, one } = world(t, [
+    row('alpha', 'feature', 1),
+    row('asks', 'task', 1, { parent: 'alpha', number: undefined, group: 'waiting' }),
+    row('held', 'task', 2, { number: undefined, group: 'waiting' }),
+    row('fix1', 'fix', 2, { severity: 'orange', blocks: ['held'] }),
+    row('b', 'task', 3),
+  ]);
+  write(path.join(one, 'queue', 'blocked', 'held.json'), { id: 'held', title: 'Held' });
+  write(path.join(one, 'queue', 'needs-clarification', 'asks.json'), { id: 'asks', title: 'Asks' });
+  write(path.join(one, 'queue', 'pending', 'fix1.json'), { id: 'fix1', title: 'Fix', blocks: ['held'] });
+  write(path.join(one, 'queue', 'awaiting-confirm', 'unnamed.json'), { id: 'unnamed', title: 'Unnamed' });
+  write(path.join(one, 'queue', 'blocked', 'stuck.json'), { id: 'stuck', title: 'Stuck' });
+  const past = new Date('2026-01-01T00:00:00Z');
+  fs.utimesSync(path.join(one, 'queue', 'blocked', 'stuck.json'), past, past);
+  const page = workQueuePage({}, env);
+  assert.deepStrictEqual(page.rows.map((r) => [r.id, r.number, r.depth]), [['alpha', '1', 0], ['fix1', '2', 0], ['b', '3', 0], ['asks', '', 0], ['held', '', 0], ['unnamed', '', 0], ['stuck', '', 0]]);
+  assert.deepStrictEqual([page.rows[1].chip, page.rows[1].blocks], ['BLOCKING', ['held']]);
+  assert.deepStrictEqual(page.waiting, { first: 'asks', count: 4 });
+  assert.strictEqual(page.totalCount, 7);
+  assert.strictEqual(workQueuePage({ severity: 'orange' }, env).waiting, undefined);
+});
+
+test('a pin numbers a waiting row; the other waiting rows stay last and unnumbered', (t) => {
+  const { env, one } = world(t, [row('a', 'task', 1), row('held', 'task', 2, { number: undefined, group: 'waiting' }), row('asks', 'task', 3, { number: undefined, group: 'waiting' })]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(env.HOME, 'pins.json');
+  write(path.join(one, 'queue', 'blocked', 'held.json'), { id: 'held' });
+  write(path.join(one, 'queue', 'blocked', 'asks.json'), { id: 'asks' });
+  write(env.AGENT_MANAGER_WORK_QUEUE_PINS, [{ id: 'asks', number: 1, at: '2026-01-02T00:00:00Z' }]);
+  const page = workQueuePage({}, env);
+  assert.deepStrictEqual(page.rows.map((r) => [r.id, r.number]), [['asks', '1'], ['a', '2'], ['held', '']]);
+  assert.deepStrictEqual(page.waiting, { first: 'held', count: 1 });
 });
 
 test('a pins file that cannot be read shows the list without pins and says so', (t) => {
