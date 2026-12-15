@@ -141,7 +141,7 @@ const RERUN_NOT_A_QUESTION_RE = /\bno (?:open |real |actual )?(?:design )?(?:que
 // -- a generic infra-error line -- and was retried twice for nothing, then escalated
 // with 'escalated to a human after exhausting redraft retries' (reject-retry-check.js)
 // with no sign of the real reason. The BLOCKER-TYPE line is written by the local model
-// (BLOCKER_TYPE_RE below: design-question | budget-exhausted | infra-error).
+// (BLOCKER_TYPE_RE below: design-question | budget-exhausted | infra-error | missing-prerequisite).
 //
 // A sentence that merely mentions 'needs-clarification' inside quoted task text is NOT
 // a stop -- strip quoted sections first to avoid false positives.
@@ -175,6 +175,13 @@ function detectPrerequisiteStop(text) {
   }
 
   return null;
+}
+
+// The blocker a BLOCKER-TYPE: missing-prerequisite answer states: the text after the tag line, else the tag line itself (trimmed to 600 chars).
+function statedBlocker(text) {
+  const m = /BLOCKER-TYPE:\s*missing-prerequisite\b[^\n]*\n?([\s\S]*)/i.exec(text);
+  const after = m ? String(m[1]).trim() : '';
+  return (after || String(text).trim()).slice(0, 600);
 }
 
 // 2026-09-08, root-caused live (autodecomp-...-04-system-and-project-js): the model's own
@@ -237,7 +244,7 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   };
 }
 
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
 // the agent's own report may in fact show the failure is NOT a tool/environment fault
@@ -869,7 +876,12 @@ function resolveNeedsHuman(ctx) {
   // a prerequisite stop bypasses that entirely because retrying would just reproduce
   // the same stop (the prerequisite hasn't been satisfied).
   // BLOCKER_TYPE_RE is checked before the prerequisite check (it is authoritative).
-  const prereqStop = BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary);
+  // 2026-12-14 (work-queue HUB0001-06): a pass tagged BLOCKER-TYPE: missing-prerequisite (code, a file or an earlier piece the task needs is not on this branch yet) takes
+  // the same route, with the model's stated blocker as the reason; it is not an infra-error and carries no infraErrorDetail.
+  const taggedType = (BLOCKER_TYPE_RE.exec(summary) || [])[1];
+  const prereqStop = taggedType && taggedType.toLowerCase() === 'missing-prerequisite'
+    ? statedBlocker(summary)
+    : (BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary));
   if (prereqStop) {
     task.blockedStage = 'needs-clarification';
     task.blockedReason = prereqStop;
