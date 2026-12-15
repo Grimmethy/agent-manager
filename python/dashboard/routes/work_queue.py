@@ -9,6 +9,10 @@ bad argument is 400.
 GET and POST /api/work-queue/feature-order read and save Feature Forge's own feature order (the featureforge plugin's /api/features/order, on the address the
 plugin manifest names), for the page's drag: Feature Forge stays the one owner of that order. A Feature Forge that cannot be reached is 502 with a message.
 
+filter=triage lists the open tasks grouped by age and cause, narrowed by group=; GET /api/work-queue/triage?group= answers {ok, tasks}: the whole group, for the
+page to show before a bulk action. POST /api/work-queue/feature-item {slug, title, body} adds an item to a Feature Forge entry (the fold bulk action), through
+Feature Forge's own add-item route, so its rules on titles and bodies are the only ones.
+
 POST /api/work-queue/pin {id, number, note} pins a row to a number on the shared number line; a null number removes the pin. src/work-queue-pins.js owns the
 pins file; a bad id or number is 400.
 
@@ -16,6 +20,7 @@ The join lives in src/work-queue-data.js only: the route runs it with the argume
 """
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.request
@@ -29,6 +34,7 @@ DATA_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "work-q
 PINS_JS = DATA_JS.with_name("work-queue-pins.js")
 NODE_TIMEOUT_S = 15  # as routes/feature_rank.py
 FORGE_TIMEOUT_S = 30  # as the plugin proxy's default read timeout
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a feature folder's name, as src/work-queue-data.js reads it
 
 
 def _run_node(stdin_text, script=None):
@@ -55,7 +61,7 @@ def answer(args, run=None, name="work-queue-data.js"):
     return {"ok": False, "error": str(data.get("error") or "the work queue could not be read")[:300]}, status
 
 
-_PAGE_ARGS = ("kinds", "filter", "q", "project")
+_PAGE_ARGS = ("kinds", "filter", "q", "project", "group")
 
 
 def _with_active_dir(args):
@@ -91,19 +97,16 @@ def api_work_queue_counts():
     return _respond(dict(_query_args(_PAGE_ARGS), countsOnly=True))
 
 
-def _forge_url():
+def _forge_url(path="order"):
     from app import _read_plugins_manifest
 
     entry = next((p for p in _read_plugins_manifest() if isinstance(p, dict) and p.get("name") == "featureforge" and p.get("url")), None)
-    return entry["url"].rstrip("/") + "/api/features/order" if entry else None
+    return entry["url"].rstrip("/") + "/api/features/" + path if entry else None
 
 
-def feature_order(order=None, url=None, opener=None):
-    """(payload, http status): Feature Forge's order, read, or replaced by `order` when given. Never raises."""
-    url = url or _forge_url()
-    if not url:
-        return {"ok": False, "error": "Feature Forge is not in the plugin list, so its order cannot be read or saved"}, 502
-    body = None if order is None else json.dumps({"order": order}).encode("utf-8")
+def _forge_call(url, sent=None, opener=None):
+    """(Feature Forge's answer, http status): a GET, or a POST of `sent`. Never raises."""
+    body = None if sent is None else json.dumps(sent).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="GET" if body is None else "POST", headers={"Content-Type": "application/json"})
     try:
         with (opener or urllib.request.urlopen)(req, timeout=FORGE_TIMEOUT_S) as res:
@@ -114,9 +117,20 @@ def feature_order(order=None, url=None, opener=None):
             reason = said.get("error") or said.get("message") or str(exc)
         except (ValueError, AttributeError):
             reason = str(exc)
-        return {"ok": False, "error": ("Feature Forge refused the order: %s" % reason)[:300]}, exc.code
+        return {"ok": False, "error": ("Feature Forge refused it: %s" % reason)[:300]}, exc.code
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"ok": False, "error": ("Feature Forge cannot be reached (it starts when its tab is opened): %s" % exc)[:300]}, 502
+    return data, 200
+
+
+def feature_order(order=None, url=None, opener=None):
+    """(payload, http status): Feature Forge's order, read, or replaced by `order` when given. Never raises."""
+    url = url or _forge_url()
+    if not url:
+        return {"ok": False, "error": "Feature Forge is not in the plugin list, so its order cannot be read or saved"}, 502
+    data, code = _forge_call(url, None if order is None else {"order": order}, opener)
+    if code != 200:
+        return data, code
     if not isinstance(data, dict) or not isinstance(data.get("order"), list):
         return {"ok": False, "error": "Feature Forge answered without an order"}, 502
     return {"ok": True, "order": data["order"]}, 200
@@ -144,4 +158,31 @@ def api_work_queue_pin():
         return jsonify({"ok": False, "error": "the body must have an id and a number (null removes the pin)"}), 400
     args = {"action": "remove" if body["number"] is None else "set", "id": body.get("id"), "number": body["number"], "note": body.get("note")}
     payload, code = answer(args, run=lambda text: _run_node(text, PINS_JS), name=PINS_JS.name)
+    return jsonify(payload), code
+
+
+@work_queue_bp.route("/api/work-queue/triage", methods=["GET"])
+def api_work_queue_triage():
+    return _respond(dict(_query_args(("project", "group")), triageTasks=True))
+
+
+def feature_item(slug, title, body, url=None, opener=None):
+    """(payload, http status): one item added to a Feature Forge entry, {ok, id}. Never raises."""
+    if not (isinstance(slug, str) and _SLUG.fullmatch(slug)) or not isinstance(title, str) or not title.strip() or not isinstance(body, str):
+        return {"ok": False, "error": "slug, title and body are needed"}, 400
+    url = url or _forge_url(slug + "/checklist/items")
+    if not url:
+        return {"ok": False, "error": "Feature Forge is not in the plugin list, so no item can be added"}, 502
+    data, code = _forge_call(url, {"title": title, "body": body}, opener)
+    if code != 200:
+        return data, code
+    if not isinstance(data, dict) or not data.get("id"):
+        return {"ok": False, "error": "Feature Forge answered without an item id"}, 502
+    return {"ok": True, "id": data["id"]}, 200
+
+
+@work_queue_bp.route("/api/work-queue/feature-item", methods=["POST"])
+def api_work_queue_feature_item():
+    sent = request.get_json(silent=True) or {}
+    payload, code = feature_item(sent.get("slug"), sent.get("title"), sent.get("body"))
     return jsonify(payload), code

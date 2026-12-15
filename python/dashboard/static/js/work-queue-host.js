@@ -30,6 +30,7 @@
   // the first and the last two.
   function rowLabel(row) {
     var text = row.status ? row.name + ' · ' + row.status : row.name;
+    if (row.triage) text += ' · ' + row.triage.month + ' · ' + row.triage.cause;
     if (!row.pinned) return text;
     return 'PINNED #' + row.pinned + ' · ' + text + (row.pinNote ? ' · note: ' + row.pinNote : '');
   }
@@ -40,11 +41,12 @@
     if (view.filter) parts.push('filter=' + encodeURIComponent(view.filter));
     if (view.q) parts.push('q=' + encodeURIComponent(view.q));
     if (view.project && view.project !== 'all') parts.push('project=' + encodeURIComponent(view.project));
+    if (view.group) parts.push('group=' + encodeURIComponent(view.group));
     return parts.join('&');
   }
 
   // deps: { fetch, openTask(id), openFeature(slug), onNote(note), view() -> {filter, q, project}, onFilterCounts(counts), onTotal(total), act(kind, row),
-  //         pin(row) }
+  //         pin(row), onTriage({groups, total}) }
   function createWorkQueueAdapter(deps) {
     async function call(url, options) {
       var res = await deps.fetch(url, options);
@@ -77,6 +79,7 @@
         var body = await call('/api/work-queue?page=' + (offset / limit + 1) + '&pageSize=' + limit + severityQuery(filter) + (tail ? '&' + tail : ''));
         if (deps.onNote) deps.onNote(body.note || null);
         filterCounts(body);
+        if (deps.onTriage && body.triage) deps.onTriage(body.triage);
         if (deps.onTotal && !filter) deps.onTotal(body.totalCount);
         return { rows: body.rows.map(function (row) { return row.status || row.pinned ? Object.assign({}, row, { name: rowLabel(row) }) : row; }), counts: body.counts };
       },

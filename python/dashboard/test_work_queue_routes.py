@@ -89,6 +89,40 @@ class WorkQueueRouteTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/work-queue/pin", json={"id": "t3", "number": None}).get_json()["pins"], [])
         self.assertEqual(self.client.get("/api/work-queue").get_json()["rows"][0]["id"], "t1")
 
+    def test_the_triage_list_of_a_group(self):
+        self.order(1)
+        body = self.client.get("/api/work-queue?filter=triage").get_json()
+        group = body["triage"]["groups"][0]["key"]
+        self.assertEqual([r["id"] for r in body["rows"]], ["t1"])
+        tasks = self.client.get("/api/work-queue/triage", query_string={"group": group}).get_json()
+        self.assertEqual((tasks["ok"], [t["id"] for t in tasks["tasks"]]), (True, ["t1"]))
+        self.assertEqual(self.client.get("/api/work-queue/triage?group=no|such").get_json()["tasks"], [])
+
+    def test_a_folded_item_goes_to_feature_forge(self):
+        sent = []
+
+        class Answer:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"id": "FF-9"}'
+
+        def opener(req, timeout):
+            sent.append((req.full_url, json.loads(req.data)))
+            return Answer()
+
+        payload, code = work_queue.feature_item("my-entry", "A title", "Body", url="http://forge/api/features/my-entry/checklist/items", opener=opener)
+        self.assertEqual((code, payload), (200, {"ok": True, "id": "FF-9"}))
+        self.assertEqual(sent, [("http://forge/api/features/my-entry/checklist/items", {"title": "A title", "body": "Body"})])
+        for bad in (("../up", "t", "b"), ("e", " ", "b"), ("e", "t", None), (None, "t", "b")):
+            self.assertEqual(work_queue.feature_item(*bad, url="http://forge/x", opener=opener)[1], 400)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.client.post("/api/work-queue/feature-item", json={}).status_code, 400)
+
     def test_missing_and_corrupted_order_file_are_500(self):
         for url in ("/api/work-queue", "/api/work-queue/counts"):
             res = self.client.get(url)

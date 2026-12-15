@@ -4,7 +4,8 @@
 // overseer's numbers, nesting and severity colours, drawn by the work-queue module through work-queue-host.js, with the queue filter buttons and a search
 // above it. The old queue tab names open this page with their filter on. A plain global <script> with a dual-mode export for node tests. renderMain() calls
 // workQueueRedirect() first and renderWorkQueueTab() when the page is opened and on the dashboard's queue events; there is no timer and no poll. A row's Pin
-// button opens a small form at the bottom of the screen (FF-6); saving it posts to /api/work-queue/pin and draws the list again.
+// button opens a small form at the bottom of the screen (FF-6); saving it posts to /api/work-queue/pin and draws the list again. The Triage filter adds the
+// group picker and bulk actions of work-queue-triage.js above the list.
 
 (function () {
   var FRAME = 'data-work-queue-page';
@@ -13,14 +14,16 @@
   var FILTERS = [
     ['pending', 'Pending'], ['drafting', 'Drafting'], ['review', 'Review'], ['approved', 'Approved'], ['blocked', 'Blocked'],
     ['needs-clarification', 'Needs Clarification'], ['coordinating', 'Hub Tasks'], ['awaiting-confirm', 'Awaiting confirm'], ['done', 'Done'],
-    ['adhoc', 'Adhoc'], ['fixes', 'Fixes']
+    ['adhoc', 'Adhoc'], ['fixes', 'Fixes'], ['triage', 'Triage']
   ];
   var OLD_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'awaiting-confirm', 'done', 'adhoc'];
   var CSS = '.wq-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.wq-bar button{min-height:40px}.wq-bar button[aria-pressed="true"]{outline:2px solid var(--link);font-weight:600}' +
     '.wq-search{width:100%;box-sizing:border-box;min-height:40px;margin-bottom:8px}' +
     '.wq-pin{position:fixed;left:0;right:0;bottom:0;z-index:40;box-sizing:border-box;max-height:80vh;overflow:auto;padding:12px;background:var(--panel,var(--bg,#fff));' +
     'color:var(--text);border-top:2px solid var(--link)}.wq-pin input{display:block;width:100%;box-sizing:border-box;min-height:40px;margin:4px 0 8px}' +
-    '.wq-pin button{min-height:40px;margin-right:6px}';
+    '.wq-pin button{min-height:40px;margin-right:6px}' +
+    '.wq-preview{max-height:45vh;overflow:auto;overflow-wrap:anywhere;margin:6px 0}.wq-preview label{display:block;min-height:40px}' +
+    '.wq-triage button{min-height:40px;margin-right:6px}';
   var page = null; // {frame, noteEl, listEl, view, key}: kept while its elements are still the ones on screen
   var tableTab = null; // the old tab whose own table is on screen
   var askedTable = null; // the table the page just asked for
@@ -32,7 +35,9 @@
 
   function cleanView(view) {
     var v = view || {};
-    return { filter: filterName(v.filter) ? v.filter : null, q: typeof v.q === 'string' ? v.q.trim() : '', project: v.project === 'active' ? 'active' : 'all' };
+    var clean = { filter: filterName(v.filter) ? v.filter : null, q: typeof v.q === 'string' ? v.q.trim() : '', project: v.project === 'active' ? 'active' : 'all' };
+    if (clean.filter === 'triage' && typeof v.group === 'string' && v.group) clean.group = v.group;
+    return clean;
   }
 
   function loadView(storage) {
@@ -230,6 +235,15 @@
       return showWorkQueue(deps);
     });
     frame.appendChild(bar.box);
+    var triage = null;
+    if (view.filter === 'triage' && deps.triage) {
+      triage = deps.triage.triagePanel({
+        document: doc, fetch: deps.fetch, group: view.group || '', project: view.project, log: deps.log,
+        choose: function (group) { saveView(deps.storage, cleanView(Object.assign({}, state.view, { group: group }))); return showWorkQueue(deps); },
+        done: function () { return mine.view && mine.view.render(); }
+      });
+      frame.appendChild(triage.box);
+    }
     frame.appendChild(noteEl);
     frame.appendChild(listEl);
     var sheet = pinSheet(deps, function () { return mine.view && mine.view.render(); });
@@ -250,6 +264,7 @@
         openFeature: deps.openFeature,
         act: deps.act,
         pin: sheet.open,
+        onTriage: function (answer) { if (triage) triage.update(answer); },
         view: function () { return view; },
         onFilterCounts: function (counts) { mine.counts = counts; bar.update(counts); },
         onTotal: function (total) { empty = total === 0 ? emptyText(view) : ''; show(); },
@@ -289,6 +304,7 @@
       main: document.getElementById('main'),
       fetch: function (url, options) { return fetch(url, options); },
       host: globalThis.WorkQueueHost,
+      triage: globalThis.WorkQueueTriage,
       storage: localStorage,
       openTask: rowDeps.openTask,
       openFeature: function () { switchToTab('featureforge'); },

@@ -9,9 +9,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { writeAtomicSync } = require('./atomic-write.js');
+const { classify, FAIL_STAGES } = require('./lib/failure-reader.js');
 
 const STATES = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'];
-const INDEX_VERSION = 1;
+const INDEX_VERSION = 2;
 
 function indexPath(env) {
   return String(env.AGENT_MANAGER_WORK_QUEUE_INDEX || '').trim() || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'work-queue-record-index.json');
@@ -78,6 +79,14 @@ function listRecords(projects) {
   return [...found.values()];
 }
 
+// The failure class of a record's last failure (the Failures tab's own classes, src/lib/failure-reader.js); '' when it never failed.
+function causeOf(record) {
+  const history = Array.isArray(record.history) ? record.history : [];
+  const last = history.filter((h) => h && FAIL_STAGES.has(h.stage)).pop();
+  if (last) return classify(last.detail, record);
+  return record.blockedReason || record.needsClarification ? classify('', record) : '';
+}
+
 // What the list needs from inside one record. null when it cannot be read.
 function summaryOf(file) {
   let record;
@@ -88,6 +97,9 @@ function summaryOf(file) {
     adhoc: record.domain === 'adhoc',
     piece: !!(record.parentHub || record.decomposedFrom),
     friction: record.kind === 'friction',
+    createdAt: String(record.createdAt || (Array.isArray(record.history) && record.history[0] && record.history[0].at) || ''),
+    cause: causeOf(record),
+    dependsOn: [].concat(record.dependsOn || []).filter((d) => typeof d === 'string' && d),
   };
 }
 
