@@ -57,6 +57,7 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('./task-history.js');
 const { unnamedChangedFiles } = require('./lib/draft-side-effects.js');
 const { getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
+const { findUnifiedDiff } = require('./diff-extractor.js');
 const { getDecomposeProposalDetection } = require('./hub-review-detection.js');
 const { getSplitCoverageJudging } = require('./split-coverage-judging-route.js');
 const { EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDiff, summariseExecutedVerification, summariseUnpinned, executedVerificationBlockReason, isHubChildTask, GATE_REPLAY_MAX_ITEMS, summariseGateReplay } = require('./review-executed-verification.js');
@@ -551,7 +552,11 @@ function emptyAdhocDraftReason(task) {
   if (EMPTY_DRAFT_EXEMPT_RESOLUTIONS.includes(task.adhocResolution)) return null;
   const implEmpty = typeof task.implementResponse !== 'string' || task.implementResponse.trim() === '';
   const diffEmpty = typeof task.rawDiff !== 'string' || task.rawDiff.trim() === '';
-  return implEmpty && diffEmpty ? 'the draft is empty: no code and no diff' : null;
+  if (implEmpty && diffEmpty) return 'the draft is empty: no code and no diff';
+  // 2026-12-14: an implemented record whose summary is there but whose diff is not (rawDiff blank and nothing after the last '=== DIFF ===' marker) was approved
+  // by two of three reviewers who read only the summary's claims. findUnifiedDiff looks everywhere a diff can live (rawDiff, an object diff, the marker section).
+  if (task.adhocResolution === 'implemented' && !findUnifiedDiff(task)) return 'the draft has a summary but no diff: nothing to review';
+  return null;
 }
 
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {
