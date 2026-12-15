@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for fact-checker.js's file-existence resolution -- added alongside a real
 // bug fix (found live 2026-07-21): resolveAgainstRepo() only tried repoRoot,
