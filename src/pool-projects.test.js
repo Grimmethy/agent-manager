@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // pool-projects.js + instances-dir.js: which suite projects an idle lane may borrow from, in what order, with what env; and that the shared
 // (lock/heartbeat) instances dir can be pinned. Run: node --test src/pool-projects.test.js

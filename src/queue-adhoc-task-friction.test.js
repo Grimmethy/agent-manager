@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the friction fields queue-adhoc-task.js writes at filing (kind, blocks, severity).
 

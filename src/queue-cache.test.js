@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for queue-cache.js: the RAM-only cache of parsed queue task files.
 // Every test points the cache root at its own temp directory (AGENT_MANAGER_QUEUE_CACHE_DIR) and moves the clock itself through opts.now, so nothing
