@@ -80,6 +80,26 @@ def _exists(qdir: Path, tid: str) -> bool:
     return False
 
 
+def open_dependents(qdir: Path, task_id: str) -> list[str]:
+    """The ids of the open records (OPEN_STATES) of this queue whose dependsOn names task_id, sorted. A file that does not mention the id at all is not parsed; an unreadable one is skipped."""
+    found: list[str] = []
+    for state in OPEN_STATES:
+        for f in sorted((qdir / state).glob("*.json")) if (qdir / state).is_dir() else []:
+            if f.stem == task_id:
+                continue
+            try:
+                text = f.read_text(encoding="utf-8")
+                if task_id not in text:
+                    continue
+                data = json.loads(text)
+            except (OSError, ValueError):
+                continue
+            deps = data.get("dependsOn") if isinstance(data, dict) else None
+            if isinstance(deps, list) and task_id in deps:
+                found.append(str(data.get("id") or f.stem))
+    return sorted(set(found))
+
+
 def move_dependents(qdir: Path, old_ids, reason) -> dict:
     """Point every open dependent of old_ids at the task(s) the reason names as the re-file. Returns {'to': [ids], 'moved': {task id: new dependsOn}, 'held': {dependent id: [qualified entries]},
     'skipped': why or None}. Nothing moves when the reason names no re-file or none of its ids is a record in this queue."""
