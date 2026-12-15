@@ -1,4 +1,6 @@
 async function enterProjectTab() {
+  // A newer render (another tab chosen while the status below is still loading) supersedes this one: it then draws nothing (core-ui.js renderStaleCheck).
+  const isStale = typeof renderStaleCheck === 'function' ? renderStaleCheck() : () => false;
   // Sync the path input from the server's actual active project on every tab entry, before
   // rendering it. Without this, the input only ever reflected localStorage -- if the active
   // project changed via any OTHER route (hand-editing agent-manager.env, another browser tab,
@@ -34,6 +36,7 @@ async function enterProjectTab() {
     }
   } catch (e) { /* dashboard's own status check failed -- fall back to whatever's cached */ }
 
+  if (isStale()) return;
   const main = document.getElementById('main');
   main.innerHTML = `
     <div style="display:flex;flex-direction:column;height:calc(100vh - 93px);">
@@ -114,8 +117,11 @@ async function enterProjectTab() {
   document.getElementById('sync-btn').onclick = triggerSync;
 
   await loadProjectHistory();
+  if (isStale()) return;
   await renderProjectOptions(document.getElementById('project-select'));
+  if (isStale()) return;
   await refreshPipelineStatus();
+  if (isStale()) return;
   await refreshProjectStatus();
 }
 
