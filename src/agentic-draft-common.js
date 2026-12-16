@@ -405,7 +405,8 @@ function formatSubTaskProposalsForReview(subTasks) {
     .map((t, i) => {
       const dep = Number.isInteger(t.after) ? ` (after piece ${t.after + 1})` : '';
       const files = Array.isArray(t.files) && t.files.length ? `\n   Files: ${t.files.join(', ')}` : '';
-      return `${i + 1}. ${t.title}${dep}\n   ${t.rawText}${files}`;
+      const covers = Array.isArray(t.covers) ? `\n   Covers parent acceptance lines: ${t.covers.length ? t.covers.join(', ') : 'none'}` : '';
+      return `${i + 1}. ${t.title}${dep}\n   ${t.rawText}${files}${covers}`;
     })
     .join('\n');
 }
