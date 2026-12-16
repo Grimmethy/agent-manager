@@ -7,6 +7,14 @@
 
 const { normalizeList, parseCriteriaBlock } = require('./acceptance-criteria.js');
 
+const DECISION_MARK = 'HUMAN DESIGN DECISION'; // appended to the request's text by the answer route (src/chat-task-requeue.js)
+
+// True when the request carries a recorded owner decision: it may have moved a deliverable out of the task, so only the reviewer can say what is a gap.
+function decisionRecorded(task) {
+  const pc = (task && task.promptContext) || {};
+  return String(pc.rawText || pc.body || '').includes(DECISION_MARK);
+}
+
 // The parent's acceptance lines as the planner numbered them: the task's own acceptanceCriteria, else the plan's CRITERIA block. The same
 // readers resolveAcceptanceCriteria uses, without its filters, so `Covers: 3` means the third line the planner wrote.
 function parentCriteria(task) {
@@ -57,4 +65,14 @@ function coverageReportLines(task, decisionRecorded) {
   return out;
 }
 
-module.exports = { parentCriteria, splitCoverage, coverageReportLines };
+// The reason a split is sent back (piece 3), or null: the split is a decompose whose steps say what they cover, a parent line is covered by none,
+// and the request carries no recorded decision. A plan without Covers lines, and a request with a decision, are left to the reviewer.
+function uncoveredBlockReason(task) {
+  if (!task || task.adhocResolution !== 'decompose' || decisionRecorded(task)) return null;
+  const cov = splitCoverage(task);
+  if (!cov || !cov.uncovered.length) return null;
+  const lines = cov.uncovered.map((u) => `${u.n}. ${u.text}`).join(' | ');
+  return `Deterministic gate: split-covers -- ${cov.uncovered.length === 1 ? 'this acceptance line of the parent task is' : 'these acceptance lines of the parent task are'} covered by no step (no step's Covers: line names ${cov.uncovered.length === 1 ? 'it' : 'them'}): ${lines}. A split by code layer can pass every step and still leave a line nothing puts in front of a person. Redo the split: give each parent line to the step that makes it work where a person sees it, and name it on that step's Covers: line. No local-model review call spent.`;
+}
+
+module.exports = { parentCriteria, splitCoverage, coverageReportLines, decisionRecorded, uncoveredBlockReason };

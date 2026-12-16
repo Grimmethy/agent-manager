@@ -19,6 +19,7 @@
 
 const fs = require('fs');
 const { becomeLastStep, cutsIntoChain, linkPiece, markSeparate } = require('./split-chain.js');
+const { parentCriteria } = require('./split-covers.js');
 const { allocateHubSerial, formatHubLabel, memberId, memberTitle } = require('./hub-serial.js');
 const os = require('os');
 const path = require('path');
@@ -338,6 +339,21 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     extraCriteria.set(targetIndex, list);
   });
 
+  // The parent's acceptance lines each step must meet (its Covers: line, plan-units.js): written into that step's own stated acceptance, so the step is held
+  // to them. A piece folded into another hands its lines to the piece it folded into.
+  const parentLines = parentTask ? parentCriteria(parentTask) : [];
+  const coveredLines = new Map(); // surviving index -> parent acceptance lines it must meet
+  subTasks.forEach((sub, j) => {
+    if (!Array.isArray(sub.covers)) return;
+    let target = j;
+    while (foldTargets.has(target)) target = foldTargets.get(target);
+    for (const n of sub.covers) {
+      const line = parentLines[n - 1];
+      const list = coveredLines.get(target) || [];
+      if (line && !list.includes(line)) coveredLines.set(target, [...list, line]);
+    }
+  });
+
   // A split is a chain of separate tasks (split-chain.js): every surviving piece (two or more) depends on the one before it, in proposal
   // order, so a piece the model did not link can never draft without the earlier work. A NESTED split of a piece that is already on a
   // hub's shared branch keeps that branch, taking the parent's slot in the sequence.
@@ -406,6 +422,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       title: plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
       promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: chainOf },
     };
+    if (coveredLines.has(i)) record.promptContext.acceptanceCriteria = coveredLines.get(i);
     if (testsFoldedInto.has(i)) record.foldedTestsPieces = testsFoldedInto.get(i).map((f) => String(f.title || ''));
     // Work an earlier pass of the parent already landed (agentic-draft-common.js carriedPartialDiff): the pieces describe what REMAINS on top
     // of it, so the FIRST piece's worktree starts from it (applied as uncommitted changes) and every later piece stacks on the result.

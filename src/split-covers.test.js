@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parentCriteria, splitCoverage, coverageReportLines } = require('./split-covers.js');
+const { parentCriteria, splitCoverage, coverageReportLines, decisionRecorded, uncoveredBlockReason } = require('./split-covers.js');
 
 const plan = 'PLAN:\n1. do it\nCRITERIA:\n- chips show on the page\n- rows have names\n- tests pass\n';
 const task = (steps, extra = {}) => ({ planResponse: plan, promptContext: { rawText: 'Do the thing.' }, subTaskProposals: steps, ...extra });
@@ -62,4 +62,29 @@ test('a split with every line covered has no gap line', () => {
 test('a step naming a line the parent lacks is reported', () => {
   const out = coverageReportLines(task([step('a', [1, 2, 3, 7]), step('b', [])]), false);
   assert.ok(out.includes('Step 1 says it covers line 7, which the parent does not have.'));
+});
+
+const split = (steps, extra = {}) => task(steps, { adhocResolution: 'decompose', ...extra });
+
+test('decisionRecorded is true only when the request text carries a HUMAN DESIGN DECISION', () => {
+  assert.equal(decisionRecorded({ promptContext: { rawText: 'x\n\nHUMAN DESIGN DECISION (2026-12-15): y' } }), true);
+  assert.equal(decisionRecorded({ promptContext: { body: 'HUMAN DESIGN DECISION' } }), true);
+  assert.equal(decisionRecorded({ promptContext: { rawText: 'plain' } }), false);
+  assert.equal(decisionRecorded(null), false);
+});
+
+test('uncoveredBlockReason names the uncovered lines of a decompose whose steps say what they cover', () => {
+  const reason = uncoveredBlockReason(split([step('a', [3]), step('b', [3])]));
+  assert.match(reason, /^Deterministic gate: split-covers/);
+  assert.match(reason, /these acceptance lines of the parent task are covered by no step/);
+  assert.match(reason, /1\. chips show on the page \| 2\. rows have names/);
+  assert.match(uncoveredBlockReason(split([step('a', [1, 2]), step('b', [])])), /^Deterministic gate: split-covers -- this acceptance line of the parent task is covered by no step.*3\. tests pass/);
+});
+
+test('uncoveredBlockReason is null when every line is covered, for an older plan, for a recorded decision, and when the task is not a decompose', () => {
+  assert.equal(uncoveredBlockReason(split([step('a', [1, 2]), step('b', [3])])), null);
+  assert.equal(uncoveredBlockReason(split([step('a'), step('b')])), null);
+  assert.equal(uncoveredBlockReason(split([step('a', [3]), step('b', [])], { promptContext: { rawText: 'x\nHUMAN DESIGN DECISION (d): moved' } })), null);
+  assert.equal(uncoveredBlockReason(task([step('a', [3]), step('b', [])])), null, 'adhocResolution is not decompose');
+  assert.equal(uncoveredBlockReason(null), null);
 });
