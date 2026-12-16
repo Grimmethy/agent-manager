@@ -1189,3 +1189,91 @@ test('external-state gate: a button named "Create repo" and "git remote" as a no
   for (const real of ['create a repo', 'Create the new repository', 'create new repo', 'git init repo then init a git repo']) assert.equal(of(real).severity, 'hard', real);
   for (const real of ['git push origin main', 'git remote add origin /tmp/x', 'git remote set-url origin /tmp/x']) assert.equal(of(real).label, 'a git remote operation', real);
 });
+
+// --- one more pass before review for a runnable could-not-check, or an edit after the last run (owner 2026-12-15, first-pass stage 1) ---------------------
+const IMPLEMENTED_COULD_NOT = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- could not check -- no time\n';
+const IMPLEMENTED_PASS = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- PASS 3 pass\n';
+
+// Runs the drafter with scripted runPlan answers; returns { calls: [opts], res, task }.
+async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list shows held rows'] }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const task = { id: 'follow-1', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
+      const calls = [];
+      const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      return { calls, res, task };
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('could-not-check helpers: a runnable line is found, a sandbox limit is not, and an edit after the last run is seen', () => {
+  const { couldNotCheckLines, editedAfterLastRun } = freshModule();
+  assert.equal(couldNotCheckLines(IMPLEMENTED_COULD_NOT).length, 1);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. it posts -- curl the live dashboard -- could not check -- no network here\n').length, 0);
+  assert.equal(couldNotCheckLines(IMPLEMENTED_PASS).length, 0);
+  assert.equal(editedAfterLastRun([{ tool: 'run_bash' }, { tool: 'edit_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
+  assert.equal(editedAfterLastRun([{ tool: 'read_file' }]), false);
+  assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /run AFTER your last edit/);
+  assert.match(text, /ONLY for what this sandbox cannot do/);
+});
+
+test('write tier: a runnable could-not-check gets one more pass, and the corrected answer is the one used', async () => {
+  const { calls, res } = await followUpRun([
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.equal(res.succeeded, true);
+  assert.match(String(res.response), /PASS 3 pass/);
+  assert.doesNotMatch(String(res.response), /could not check/);
+  assert.ok(calls[1].maxTurns > 0);
+});
+
+test('write tier: an edit after the last run gets one more pass; a run after the last edit does not', async () => {
+  const stale = await followUpRun([
+    { response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'run_bash' }, { tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 2, toolCallLog: [{ tool: 'run_bash' }] },
+  ]);
+  assert.equal(stale.calls.length, 2);
+  assert.match(stale.calls[1].prompt, /last edit came after your last command/);
+  const fresh = await followUpRun([{ response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] }]);
+  assert.equal(fresh.calls.length, 1);
+});
+
+test('write tier: no more pass for a sandbox-limit could-not-check, a task without acceptance criteria, or when no turns are left', async () => {
+  const limit = await followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- could not check -- no network here\n', turnsUsed: 6, toolCallLog: [] }]);
+  assert.equal(limit.calls.length, 1);
+  const none = await followUpRun([{ response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [] }], {});
+  assert.equal(none.calls.length, 1);
+  const notDone = await followUpRun([{ response: 'RESOLUTION: needs-human-decision\n\nWhich file?\n\nAcceptance:\n1. x -- run it -- could not check -- no time\n', turnsUsed: 6, toolCallLog: [] }]);
+  assert.equal(notDone.calls.length, 1, 'only a draft that says implemented is followed up');
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const spent = await followUpRun([{ response: IMPLEMENTED_COULD_NOT, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]);
+  assert.equal(spent.calls.length, 1);
+});
+
+test('write tier: a follow-up pass that gives no RESOLUTION keeps the first result, and the follow-up runs once only', async () => {
+  const { calls, res } = await followUpRun([
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [] },
+    { response: 'I am not sure what to do.', turnsUsed: 2, toolCallLog: [] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.match(String(res.response), /could not check/);
+});
