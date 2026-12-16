@@ -1175,8 +1175,8 @@ async function refreshPluginTabs() {
 // Project and Brain Dump tabs manage their own rendering (enter*Tab/leave*Tab) so a user's in-progress folder browsing or a half-typed capture note isn't wiped out by a
 // generic redraw; promptforge / adforge / scriptforge are embedded iframes that a redraw would reload out from under the user's inputs; concepts, filed and branches lost
 // clicks to a mid-click rebuild (branches also has its own diffing refresh, refreshBranchesTab). The list is SELF_RENDERING_TABS in live-updates.js.
-async function refreshMain() {
-  if (!isSelfRenderingTab(activeTab)) await renderMain();
+async function refreshMain(instances) {
+  if (!isSelfRenderingTab(activeTab)) await renderMain(instances);
 }
 
 async function refreshCycle() {
@@ -1191,7 +1191,7 @@ async function applyLivePlan(plan) {
   if (plan.summary) await refreshSummary();
   if (plan.plugins && await refreshPluginTabs()) return;
   if (plan.nav) renderNav();
-  if (plan.main) await refreshMain();
+  if (plan.main) await refreshMain(plan.instances);
   if (plan.branches && typeof refreshBranchesTab === 'function') await refreshBranchesTab({ kick: !!plan.kick });
   if (plan.panels) await refreshActiveTabPanels();
   if (plan.modal && typeof refreshTaskDetailModal === 'function') await refreshTaskDetailModal();

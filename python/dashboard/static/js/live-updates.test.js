@@ -69,6 +69,13 @@ test('workers-changed redraws only the Workers tab', () => {
   for (const tab of ['pending', 'hardware', 'joblist', 'adhoc']) assert.deepEqual(lu.planForEvent('workers-changed', tab), lu.NO_PLAN, tab);
 });
 
+test('workers-changed carries the changed instance IDs through to the plan', () => {
+  assert.deepEqual(lu.planForEvent('workers-changed', 'workers', null, { instanceIds: ['worker-1', 'reviewer-1'] }).instances, ['worker-1', 'reviewer-1']);
+  assert.equal(lu.planForEvent('workers-changed', 'workers', null, {}).instances, null);
+  assert.equal(lu.planForEvent('workers-changed', 'workers').instances, null);
+  assert.deepEqual(lu.mergePlans(lu.planForEvent('workers-changed', 'workers', null, { instanceIds: ['worker-1'] }), lu.planForEvent('workers-changed', 'workers', null, { instanceIds: ['reviewer-1'] })).instances, ['worker-1', 'reviewer-1']);
+});
+
 test('worker-panels-changed redraws the Workers, Job List and Models tabs only', () => {
   for (const tab of ['workers', 'joblist', 'models']) assert.deepEqual(lu.planForEvent('worker-panels-changed', tab), plan({ main: true }), tab);
   for (const tab of ['pending', 'hardware', 'adhoc']) assert.deepEqual(lu.planForEvent('worker-panels-changed', tab), lu.NO_PLAN, tab);
@@ -267,11 +274,11 @@ test('merge and empty-plan helpers', () => {
   assert.deepEqual(lu.mergePlans(plan({ summary: true }), plan({ main: true })), plan({ summary: true, main: true }));
   assert.equal(lu.isEmptyPlan(lu.NO_PLAN), true);
   assert.equal(lu.isEmptyPlan(plan({ branches: true })), false);
-  for (const k of Object.keys(lu.NO_PLAN)) assert.equal(lu.isEmptyPlan(plan({ [k]: true })), false, k);
+  for (const k of Object.keys(lu.NO_PLAN).filter((f) => f !== 'instances')) assert.equal(lu.isEmptyPlan(plan({ [k]: true })), false, k);
 });
 
 test('mergePlans keeps every flag from either side', () => {
-  for (const k of Object.keys(lu.NO_PLAN)) {
+  for (const k of Object.keys(lu.NO_PLAN).filter((f) => f !== 'instances')) {
     assert.deepEqual(lu.mergePlans(plan({ [k]: true }), lu.NO_PLAN), plan({ [k]: true }), `${k} from the first`);
     assert.deepEqual(lu.mergePlans(lu.NO_PLAN, plan({ [k]: true })), plan({ [k]: true }), `${k} from the second`);
   }

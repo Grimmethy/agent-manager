@@ -52,7 +52,7 @@ const DISCOVERY_DRIVEN_TABS = ['deepdive', 'discovery'];              // discove
 // panels: the open self-rendering tab's OWN refresh (it keeps a half-typed field or an iframe, so it is never redrawn whole; page glue calls its panel refreshers)
 // kick: the Branches refresh also asks the server to start a background refresh of the branch list NOW (something that feeds the list happened); without it the page only re-reads the cached list
 // modal: refresh the open task-detail modal if it is watching a live task (the page glue does nothing when none is armed)
-const NO_PLAN = Object.freeze({ summary: false, plugins: false, nav: false, main: false, branches: false, panels: false, kick: false, modal: false, touchpoints: false });
+const NO_PLAN = Object.freeze({ summary: false, plugins: false, nav: false, main: false, branches: false, panels: false, kick: false, modal: false, touchpoints: false, instances: null });
 const PANEL_TABS = ['project', 'brain-dump', 'hygiene'];                                          // self-rendering tabs that refresh their own panels: the Project tab (pipeline-state-changed, project-build-changed) the Brain Dump tab (brain-dump-changed) and the Hygiene tab (hygiene-changed, plus the queue's counts-changed and branches-changed, which its inventory joins)
 
 // The live channel's mode from an EventSource readyState: 'sse' while OPEN (1), 'polling' otherwise.
@@ -128,6 +128,7 @@ function planForEvent(name, tab, isPluginTab, data, pluginNameOf) {
       break;
     case 'workers-changed':
       plan.main = tab === 'workers';
+      plan.instances = data && Array.isArray(data.instanceIds) ? data.instanceIds.filter((s) => typeof s === 'string') : null;   // the changed instance IDs; null = no list, so the whole tab is redrawn
       break;
     case 'worker-panels-changed':
       plan.main = PANEL_DRIVEN_TABS.includes(tab);
@@ -169,8 +170,14 @@ function planForEvent(name, tab, isPluginTab, data, pluginNameOf) {
   return plan;
 }
 
+// Changed instance IDs merge as a union; a null on either side means the whole tab is redrawn, so it stays null.
+function mergeInstances(a, b) {
+  if (a === null || a === undefined || b === null || b === undefined) return null;
+  return [...new Set([...a, ...b])];
+}
+
 function mergePlans(a, b) {
-  return { summary: a.summary || b.summary, plugins: a.plugins || b.plugins, nav: a.nav || b.nav, main: a.main || b.main, branches: a.branches || b.branches, panels: a.panels || b.panels, kick: a.kick || b.kick, modal: a.modal || b.modal, touchpoints: a.touchpoints || b.touchpoints };
+  return { summary: a.summary || b.summary, plugins: a.plugins || b.plugins, nav: a.nav || b.nav, main: a.main || b.main, branches: a.branches || b.branches, panels: a.panels || b.panels, kick: a.kick || b.kick, modal: a.modal || b.modal, touchpoints: a.touchpoints || b.touchpoints, instances: mergeInstances(a.instances, b.instances) };
 }
 
 function isEmptyPlan(p) { return !(p.summary || p.plugins || p.nav || p.main || p.branches || p.panels || p.kick || p.modal || p.touchpoints); }
