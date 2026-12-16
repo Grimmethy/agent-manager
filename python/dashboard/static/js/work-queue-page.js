@@ -18,6 +18,7 @@
   ];
   var OLD_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'awaiting-confirm', 'done', 'adhoc'];
   var CSS = '.wq-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.wq-bar button{min-height:40px}.wq-bar button[aria-pressed="true"]{outline:2px solid var(--link);font-weight:600}' +
+    '.wq-scroll{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;touch-action:pan-x;scrollbar-width:thin}.wq-scroll button{flex:0 0 auto;white-space:nowrap}' +
     '.wq-search{width:100%;box-sizing:border-box;min-height:40px;margin-bottom:8px}' +
     '.wq-pin{position:fixed;left:0;right:0;bottom:0;z-index:40;box-sizing:border-box;max-height:80vh;overflow:auto;padding:12px;background:var(--panel,var(--bg,#fff));' +
     'color:var(--text);border-top:2px solid var(--link)}.wq-pin input{display:block;width:100%;box-sizing:border-box;min-height:40px;margin:4px 0 8px}' +
@@ -119,12 +120,12 @@
     search.setAttribute('aria-label', 'Search the work queue');
     search.value = state.view.q;
     search.onchange = function () { return choose({ q: search.value }); };
-    var filters = make('div', 'wq-bar');
+    var filters = make('div', 'wq-bar wq-scroll');
     var buttons = [['', 'All']].concat(FILTERS).map(function (f) {
       var key = f[0] || null;
       return { key: key, label: f[1], el: button(filters, f[1], function () { return choose({ filter: key }); }) };
     });
-    var scope = make('div', 'wq-bar');
+    var scope = make('div', 'wq-bar wq-scroll');
     var scopes = [['all', 'All projects'], ['active', 'This project']].map(function (s) {
       return { key: s[0], el: button(scope, s[1], function () { return choose({ project: s[0] }); }) };
     });

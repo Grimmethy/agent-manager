@@ -295,3 +295,17 @@ test('the pin form saves the number and note, then draws the list again; a refus
   cancel.onclick();
   assert.equal(sheet.hidden, true);
 });
+
+test('at phone width the filter buttons and the project choice are each ONE sideways-scrolling line that never wraps, so the list starts right below', async () => {
+  const w = world(ok);
+  await showWorkQueue(w.deps);
+  const { filters, scope } = w.parts();
+  const style = w.main.children[0].children[0].children[0];
+  const rule = (sel) => (style.textContent.match(new RegExp('(?:^|\\})\\' + sel + '\\{([^}]*)\\}')) || [])[1] || '';
+  for (const line of [filters, scope]) assert.match(line.className, /\bwq-scroll\b/);
+  const scroll = rule('.wq-scroll');
+  assert.match(scroll, /flex-wrap:nowrap/);
+  assert.match(scroll, /overflow-x:auto/);
+  assert.match(rule('.wq-scroll button'), /flex:0 0 auto/);
+  assert.match(rule('.wq-scroll button'), /white-space:nowrap/);
+});
