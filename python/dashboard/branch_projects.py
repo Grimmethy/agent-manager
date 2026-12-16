@@ -328,6 +328,12 @@ def scan_one_now(project_root_or_label):
 
 
 def combined_branches(active_branches, active_root):
+    """(rows, pending project labels): combined_branches_with_notices without the notices. Kept so callers that have not moved to the 3-tuple keep their contract."""
+    rows, pending, _notices = combined_branches_with_notices(active_branches, active_root)
+    return rows, pending
+
+
+def combined_branches_with_notices(active_branches, active_root):
     """Active project's branches first (their existing order), then each other project's, projects A-Z and oldest push first within one. Every row is a copy carrying a
     `project` tag, so the cached lists are never mutated. Returns (rows, pending project labels)."""
     projects = registered_projects(active_root)
@@ -345,7 +351,15 @@ def combined_branches(active_branches, active_root):
     for p, branches in sorted(others, key=lambda pb: pb[0]["label"].lower()):
         tag = project_tag(p)
         rows.extend({**b, "project": tag} for b in sorted(branches, key=lambda b: b.get("pushedAt") or ""))
-    return rows, pending
+    # One notice per other project whose last scan failed. Its rows are already absent above; the notice says why, instead of dropping it silently.
+    with _lock:
+        cache_now = dict(_state["cache"])
+    notices = [
+        {"projectId": p["repoRoot"], "message": (cache_now.get(p["repoRoot"]) or {}).get("error")}
+        for p in sorted((p for p in projects if not p["active"]), key=lambda p: p["label"].lower())
+        if (cache_now.get(p["repoRoot"]) or {}).get("error")
+    ]
+    return rows, pending, notices
 
 
 def resolve_scope(project_root, active_root):
