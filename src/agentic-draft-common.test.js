@@ -149,6 +149,15 @@ test('formatSubTaskProposalsForReview renders a numbered title+rawText listing, 
   );
 });
 
+test('formatSubTaskProposalsForReview shows which parent acceptance lines a piece covers, only when the piece says', () => {
+  const out = formatSubTaskProposalsForReview([
+    { title: 'A', rawText: 'Do a.', covers: [1, 3] },
+    { title: 'B', rawText: 'Do b.', covers: [] },
+    { title: 'C', rawText: 'Do c.' },
+  ]);
+  assert.equal(out, '1. A\n   Do a.\n   Covers parent acceptance lines: 1, 3\n2. B\n   Do b.\n   Covers parent acceptance lines: none\n3. C\n   Do c.');
+});
+
 test('formatSubTaskProposalsForReview returns an empty string for null/empty input, never throws', () => {
   assert.equal(formatSubTaskProposalsForReview(null), '');
   assert.equal(formatSubTaskProposalsForReview([]), '');
