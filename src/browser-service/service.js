@@ -2,7 +2,6 @@
 
 const http = require('node:http');
 const { URL } = require('node:url');
-const fs = require('node:fs/promises');
 const { mkdir } = require('node:fs/promises');
 const { notify } = require('../notify.js');
 const { createJobQueue } = require('./job-queue.js');
@@ -13,13 +12,16 @@ const { appendJobEvent } = require('./job-log.js');
  * Browser service: receives jobs via HTTP, validates them against allowlists,
  * executes them in a browser extension, and returns results.
  *
+ * Jobs hold a single lease in FIFO order: a job waits until the previous job
+ * releases the lease before its commands are sent to the extension.
+ *
  * @param {Object} config
  * @param {string} [config.host='127.0.0.1'] - Bind address (must be 127.0.0.1)
- * @param {number} config.port - Port to listen on
+ * @param {number} config.port - Port for the HTTP job API; the extension link listens on port + 1
  * @param {string} config.logDir - Directory for per-job JSONL logs
  * @param {string[]} config.allowedUrls - Allowed origins for navigate steps
  * @param {string[]} config.mayPress - Allowed kinds for press steps
- * @param {Function} [config.onOwnerAlert] - Called once when extension is not connected
+ * @param {Function} [config.onOwnerAlert] - Called when a job waits for the extension to connect
  * @returns {Promise<http.Server>} The listening server
  */
 async function startBrowserService({ host = '127.0.0.1', port, logDir, allowedUrls = [], mayPress = [], onOwnerAlert }) {
@@ -37,42 +39,64 @@ async function startBrowserService({ host = '127.0.0.1', port, logDir, allowedUr
 
   const queue = createJobQueue();
   const extension = createExtensionLink({ host: '127.0.0.1', port: port + 1 });
+  await extension.listen();
 
   function validateJob(job) {
     const errors = [];
+    const refusals = [];
+    const refuse = (reason, step) => {
+      errors.push(reason);
+      refusals.push({ type: 'refusal', reason, step });
+    };
 
     for (const step of job.steps || []) {
       if (step.type === 'navigate') {
         const url = step.url;
         if (typeof url !== 'string') {
-          errors.push('navigate step missing url');
+          refuse('navigate step missing url', step);
           continue;
         }
         let parsed;
         try {
           parsed = new URL(url);
         } catch (e) {
-          errors.push(`invalid navigate url: ${url}`);
+          refuse(`invalid navigate url: ${url}`, step);
           continue;
         }
         if (!allowedUrls.includes(parsed.origin)) {
           console.error(`browser-service: refused navigate to ${url} (not in allowedUrls)`);
-          errors.push(`navigate to ${url} not allowed`);
+          refuse(`navigate to ${url} not allowed`, step);
         }
       } else if (step.type === 'press') {
         const kind = step.kind;
         if (typeof kind !== 'string') {
-          errors.push('press step missing kind');
+          refuse('press step missing kind', step);
           continue;
         }
         if (!mayPress.includes(kind)) {
           console.error(`browser-service: refused press kind ${kind} (not in mayPress)`);
-          errors.push(`press kind ${kind} not allowed`);
+          refuse(`press kind ${kind} not allowed`, step);
         }
       }
     }
 
-    return errors.length === 0 ? { valid: true } : { valid: false, reason: errors.join('; ') };
+    return errors.length === 0
+      ? { valid: true }
+      : { valid: false, reason: errors.join('; '), refusals };
+  }
+
+  // Resolves with the job once it holds the lease. The queue emits 'leased' on
+  // every grant, so a job that is not first waits here until the holder releases.
+  function waitForLease(jobId) {
+    return new Promise((resolve) => {
+      const onLeased = (granted) => {
+        if (granted.jobId !== jobId) return;
+        queue.events.removeListener('leased', onLeased);
+        resolve(granted);
+      };
+      queue.events.on('leased', onLeased);
+      queue.acquire();
+    });
   }
 
   function handleJobRequest(req, res) {
@@ -96,48 +120,51 @@ async function startBrowserService({ host = '127.0.0.1', port, logDir, allowedUr
 
       const validation = validateJob(job);
       if (!validation.valid) {
+        try {
+          for (const refusal of validation.refusals) {
+            appendJobEvent(logDir, job.jobId, refusal);
+          }
+        } catch (e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `${validation.reason}; refusal not logged: ${e.message}` }));
+          return;
+        }
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: validation.reason }));
         return;
       }
 
-      queue.submit(job);
-      const leased = queue.acquire();
-
-      if (!leased) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'queue error' }));
+      try {
+        queue.submit(job);
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
         return;
       }
+      const leased = await waitForLease(job.jobId);
 
-      let extensionReady = false;
-      let alerted = false;
-      let stopWatching;
-
+      let stopWatching = () => {};
       const waitReady = new Promise((resolve) => {
         if (extension.isConnected()) {
-          extensionReady = true;
           resolve();
           return;
         }
 
-        stopWatching = extension.on('connected', () => {
-          extensionReady = true;
-          resolve();
-        });
+        const onConnected = () => resolve();
+        extension.on('connected', onConnected);
+        stopWatching = () => extension.removeListener('connected', onConnected);
 
-        if (!alerted && onOwnerAlert) {
-          alerted = true;
-          onOwnerAlert({ level: 'urgent', key: 'browser-waiting', title: 'waiting for the browser' });
-        } else if (!alerted) {
-          alerted = true;
-          notify({ level: 'urgent', key: 'browser-waiting', title: 'waiting for the browser' }).catch(() => { /* ignore */ });
+        const alert = { level: 'urgent', key: 'browser-waiting', title: 'waiting for the browser' };
+        if (onOwnerAlert) {
+          onOwnerAlert(alert);
+        } else {
+          notify(alert).catch(() => { /* ignore */ });
         }
       });
 
       try {
         await waitReady;
-        if (stopWatching) stopWatching();
+        stopWatching();
 
         const results = [];
         for (const step of leased.steps) {
@@ -159,11 +186,13 @@ async function startBrowserService({ host = '127.0.0.1', port, logDir, allowedUr
   }
 
   const server = http.createServer(handleJobRequest);
+  server.on('close', () => extension.close());
 
   return new Promise((resolve, reject) => {
     const onFail = (err) => {
       server.removeListener('error', onFail);
       server.close();
+      extension.close();
       reject(err);
     };
     server.once('error', onFail);
