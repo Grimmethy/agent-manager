@@ -103,6 +103,34 @@ test('applyLivePlan: a plugin plan without a redirect carries on to nav and main
   assert.deepEqual(names(calls), ['sync', 'redirect?', 'nav', 'main']);
 });
 
+test('renderMain: workers tab with a non-empty instance list patches only those cards; otherwise it redraws the whole tab', async () => {
+  const calls = [];
+  const ctx = {
+    console,
+    document: { getElementById: () => ({ textContent: '' }), activeElement: null },
+    window: { scrollY: 0 },
+    localStorage: { getItem: () => null, setItem() {} },
+    activeTab: 'workers',
+    counts: {},
+    CORE_TABS: [],
+    EventSource: FakeEventSource,
+    setInterval: () => 0,
+    clearInterval() {},
+  };
+  vm.createContext(ctx);
+  for (const f of ['core-ui.js', 'concepts-and-adhoc-tab.js', 'live-updates.js', 'branches-joblist-hardware-tabs.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx, { filename: f });
+  }
+  ctx.findTabByKey = () => null;
+  ctx.withFirstFetchRetry = async (fn) => fn();
+  ctx.patchWorkerCards = async (ids) => { calls.push(['patch', ids]); };
+  ctx.renderWorkers = async (full) => { calls.push(['full', full]); };
+  await ctx.renderMain(['worker-1']);
+  await ctx.renderMain([]);
+  await ctx.renderMain();
+  assert.deepEqual(calls, [['patch', ['worker-1']], ['full', true], ['full', true]]);
+});
+
 test('startPageLiveUpdates: events are applied through the in-flight guard for the active tab', async () => {
   const { ctx, calls } = load();
   ctx.startPageLiveUpdates();

@@ -1061,7 +1061,7 @@ async function renderHardwareTab() {
   `;
 }
 
-async function renderMain() {
+async function renderMain(instances) {
   // The old queue tab names open the Work queue page with their filter on (work-queue-page.js).
   if (typeof workQueueRedirect === 'function' && workQueueRedirect(activeTab)) return;
   bumpRenderGeneration(); // supersedes any older in-flight render; renderers check renderStaleCheck() before writing
@@ -1081,7 +1081,12 @@ async function renderMain() {
     // the hardcoded branches exactly as before.
     const pluginTab = findTabByKey(activeTab);
     if (pluginTab && pluginTab.pluginScript) await renderPluginTab(pluginTab);
-    else if (activeTab === 'workers') await renderWorkers(true);
+    else if (activeTab === 'workers') {
+      // HUB1338 3/3: a workers-changed event that names its instances patches only those cards;
+      // an empty or absent list (timer, manual refresh, or a plain event) redraws the whole tab.
+      if (Array.isArray(instances) && instances.length > 0) await patchWorkerCards(instances);
+      else await renderWorkers(true);
+    }
     else if (activeTab === 'hardware') await renderHardwareTab();
     else if (activeTab === 'models') await renderModelsTab();
     else if (activeTab === 'joblist') await renderJobListTab();
