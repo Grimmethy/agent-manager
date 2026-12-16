@@ -65,6 +65,27 @@ test('originalAskInjectionLines: without a decision the text and the 3-line shap
   assert.doesNotMatch(out.join('\n'), /RECORDED DECISION RULE/);
 });
 
+test('originalAskInjectionLines: a split whose steps say what they cover adds the parent lines against their steps, after the request', () => {
+  const task = {
+    promptContext: { rawText: 'Do the thing.' },
+    planResponse: 'CRITERIA:\n- chips show\n- rows named\n',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: [1] }, { title: 'b', rawText: 'b', covers: [] }],
+  };
+  const out = originalAskInjectionLines(task, true);
+  assert.equal(out[2], 'Do the thing.');
+  assert.match(out.join('\n'), /1\. chips show -> step 1\n2\. rows named -> NOT COVERED BY ANY STEP\nCOVERAGE GAP: line 2 is covered by no step/);
+  assert.equal(originalAskInjectionLines(task, false).length, 0, 'not a split proposal: nothing added');
+});
+
+test('originalAskInjectionLines: a recorded decision in the request is passed on to the coverage lines', () => {
+  const task = {
+    promptContext: { rawText: 'Do the thing.\n\nHUMAN DESIGN DECISION (2026-12-15): rows move to another task.' },
+    planResponse: 'CRITERIA:\n- chips show\n- rows named\n',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: [1] }, { title: 'b', rawText: 'b', covers: [] }],
+  };
+  assert.match(originalAskInjectionLines(task, true).join('\n'), /may have moved a line out of this task: such a line is not a gap/);
+});
+
 test('coverageGuidanceOverride: null when the task has no candidateSplitProposals', () => {
   assert.equal(coverageGuidanceOverride({}), null);
   assert.equal(coverageGuidanceOverride({ adhocResolution: 'decompose', subTaskProposals: [1, 2] }), null);
