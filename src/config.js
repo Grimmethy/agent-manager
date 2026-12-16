@@ -35,8 +35,9 @@ const graphPathCache = new Map();
 function resolveGraphPath(repoRoot) {
   const fs = require('fs');
   const path = require('path');
+  const { canonicalPath } = require('./utils/canonical-path.js');
 
-  const key = path.resolve(repoRoot);
+  const key = canonicalPath(path.resolve(repoRoot));
   if (graphPathCache.has(key)) return graphPathCache.get(key);
 
   const cacheDir = path.join(repoRoot, '.agent-manager-cache');
@@ -72,8 +73,9 @@ const coveragePathCache = new Map();
 function resolveCommunityCoveragePath(repoRoot, pipelineDir) {
   const fs = require('fs');
   const path = require('path');
+  const { canonicalPath } = require('./utils/canonical-path.js');
 
-  const key = path.resolve(repoRoot);
+  const key = canonicalPath(path.resolve(repoRoot));
   if (coveragePathCache.has(key)) return coveragePathCache.get(key);
 
   const cacheDir = path.join(repoRoot, '.agent-manager-cache');
@@ -468,8 +470,28 @@ function ensureRegistered() {
     paths = registerPath ? registerPath.split(',').map((s) => s.trim()).filter(Boolean) : [];
   }
   for (const p of paths) {
-    require(p);
+    try {
+      require(p);
+    } catch (e) {
+      // A plugin that throws on load (e.g. references a missing sibling) must not
+      // crash every core process that loads the manifest (review-task.js, apply-task.sh,
+      // workers). Log the failure and skip this plugin; the dashboard's Plugins tab
+      // will surface it as a broken registration so a human can fix or disable it.
+      // This is the guard the evidence (2026-11-13) shows is missing -- without it,
+      // a single bad plugin crashes every apply and every worker, exactly as happened
+      // when hygiene's register.js wired two unfinished sources.
+      console.error(`[config] failed to load plugin ${p}: ${e.message}`);
+    }
   }
+}
+
+function parseEnumEnv(name, allowed, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const normalized = String(raw).trim().toLowerCase();
+  if (allowed.includes(normalized)) return normalized;
+  console.warn(`${name}="${raw}" is not one of [${allowed.join(', ')}]; defaulting to ${fallback}`);
+  return fallback;
 }
 
 function getSecondBrainDir() { return process.env.SECOND_BRAIN_DIR || null; }
@@ -489,4 +511,4 @@ function getJournalForgeUrl() {
   return v;
 }
 
-module.exports = { getConfig, ensureRegistered, resolveGraphPath, resolveCommunityCoveragePath, getSecondBrainDir, requireSecondBrainDir, getJournalForgeUrl };
+module.exports = { getConfig, ensureRegistered, resolveGraphPath, resolveCommunityCoveragePath, parseEnumEnv, getSecondBrainDir, requireSecondBrainDir, getJournalForgeUrl };

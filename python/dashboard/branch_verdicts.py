@@ -187,6 +187,16 @@ def get_verdict(queue_dir, branch, head_sha, verdicts=None):
     return {"verdict": None, "reasons": [], "source": None, "verifiedAt": None, "stale": False}
 
 
+def hub_verdict(piece_branches, verdict_for):
+    """Hub-level verdict across a hub's piece branches: 'pass' only when every piece is 'merge', 'pending' while any piece has no verdict.
+
+    verdict_for(branch) returns that piece's verdict string, or None when it has none. Delegates to
+    hub_piece_branches.aggregate_hub_verdict. The import is function-local because hub_piece_branches imports VERDICTS from this module at top level.
+    """
+    from hub_piece_branches import aggregate_hub_verdict
+    return aggregate_hub_verdict([verdict_for(b) for b in piece_branches])
+
+
 def _git_out(run_git, args, cwd):
     """(ok, stdout). run_git is app.py's _run_git, which raises RuntimeError on a nonzero exit."""
     try:

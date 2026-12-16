@@ -10,7 +10,7 @@ const { createRealGitRunner } = require('../git-runner.js');
 const { writeTaskLogFile, taskLogRelPath, taskComputeForLog } = require('../task-log-store.js');
 require('../task-sources.js');
 const { TRIAGE_BRANCH, ungatedMainPushAllowed } = require('./main-push-policy.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./apply-core.js');
 const { checkRemoteExists } = require('./git-remote-check.js');
 
 // Single source of truth for the direct-to-main eligibility check. Both the batch loop and
@@ -126,7 +126,35 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   // and skip the fetch (and downstream push) when origin is missing, marking the commit
   // as local-only so downstream task-disposition does not treat it as shipped.
   const hasOrigin = checkRemoteExists('origin', { cwd: repoRoot });
-  if (hasOrigin) gitRunner.fetchMain();
+  if (hasOrigin) {
+    // Preflight: resolve the origin host before fetching, so an unreachable host fails early with
+    // a diagnostic naming it. The batch is synchronous, so this uses getent rather than dns.promises.
+    {
+      const { execFileSync } = require('child_process');
+      const { TransientRemoteError } = require('./transient-remote-error');
+      const originUrl = String(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, encoding: 'utf8' })).trim();
+      const preHost = (originUrl.match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:\s]+)/i) || [])[1];
+      if (preHost) {
+        try {
+          execFileSync('getent', ['hosts', preHost], { stdio: 'pipe', encoding: 'utf8' });
+        } catch (lookupErr) {
+          const detail = String((lookupErr && (lookupErr.stderr || lookupErr.message)) || '').trim();
+          throw new TransientRemoteError('remote host ' + preHost + ' did not resolve before batch apply: ' + detail, { host: preHost, gitError: detail, taskIds: tasks.map((t) => t.id) });
+        }
+      }
+    }
+    try {
+      gitRunner.fetchMain();
+    } catch (fetchErr) {
+      const { TransientRemoteError, isNetworkSignature, hostFromGitError } = require('./transient-remote-error');
+      const gitError = String(fetchErr && fetchErr.message);
+      // Network signatures include "Could not resolve host", ETIMEDOUT, and connection failures.
+      // These are classified as TransientRemoteError so the task can be retried.
+      if (!isNetworkSignature(gitError)) throw fetchErr;
+      const host = hostFromGitError(gitError);
+      throw new TransientRemoteError('remote unreachable during batch apply' + (host ? ': ' + host : '') + ': ' + gitError, { host, gitError, taskIds: tasks.map((t) => t.id) });
+    }
+  }
   if (gated) {
     // Pre-flight BEFORE entering the branch: a dirty apply clone aborts prepareStackedBranch's `checkout -B` / `rebase`
     // (2026-09-23: ~266 change_review tasks blocked one-by-one on it). Self-heal a dedicated clone, else fail once, loudly.
@@ -167,7 +195,8 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   const staged = [];
   for (const task of eligible) {
     try {
-      const artifact = writeArtifact(task, repoRoot, pipelineDir);
+      const written = writeArtifact(task, repoRoot, pipelineDir);
+      const artifact = emptyDigestSkip(task, written) || written;
       if (handleArtifactOutcome(task, artifact, results, brainDumpPath)) {
         continue;
       }

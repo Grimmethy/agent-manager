@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the shmSweep key in the health handler response (src/health-metrics.js).
 //

@@ -115,13 +115,13 @@ class TestMergeEndpointGates(unittest.TestCase):
                     lock={"side_effect": RuntimeError("busy")})
         res = self._post(json={"force": True})
         self.assertEqual(res.status_code, 409)
-        self.assertIn("the pipeline is mid-apply right now -- try again in a few seconds", res.get_data(as_text=True))
+        self.assertIn("the pipeline is mid-apply, try again in a few seconds", res.get_data(as_text=True))
 
     def test_apply_lock_contention_is_a_409_not_a_500(self):
         self._setup([_branch()], lock={"side_effect": RuntimeError("held by another process")})
         res = self._post()
         self.assertEqual(res.status_code, 409)
-        self.assertIn("the pipeline is mid-apply right now -- try again in a few seconds", res.get_data(as_text=True))
+        self.assertIn("the pipeline is mid-apply, try again in a few seconds", res.get_data(as_text=True))
 
     def test_merge_functions_stay_within_the_function_length_limit(self):
         tree = ast.parse((Path(__file__).parent / "routes" / "pipeline_1_more.py").read_text(encoding="utf-8"))

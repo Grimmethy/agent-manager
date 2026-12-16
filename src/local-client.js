@@ -488,7 +488,7 @@ const PER_CALL_TIMEOUT_CEILING_MS = 300_000;
 // mechanism this passes through). This is the "revisit this reasoning first" the
 // incident doc itself requires before exceeding its ceiling, not a silent bump.
 const P40_PER_CALL_TIMEOUT_CEILING_MS = 900_000;
-const ENV_TIMEOUT_MS_OVERRIDE = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || null;
+const ENV_TIMEOUT_MS_OVERRIDE = require('./client-silence.js').silenceOverrideMs(process.env);
 
 // The per-call ceiling this endpoint's calls run under: one place, so the timeout above and the truncation escalation below cannot drift apart.
 function perCallCeilingMs() {
@@ -760,8 +760,22 @@ async function callUnrecorded(opts, maxRetries = 2) {
 // through the verdict itself (a REJECT reason), not a side-finding.
 // taskId/stage are still threaded through for call()'s hard-failure-audit log
 // (logHardFailureAudit keys off opts.taskId).
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage }) {
+// JSON schema for a vote verdict, passed as `format` on each majorityVote() call (grammar-constrained decoding). Exported so tests can assert on it.
+const VOTE_FORMAT = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+    reasoning: { type: 'string' },
+  },
+  required: ['verdict', 'reasoning'],
+};
+
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
+  // 2026-12-07: the defaults are TRUE because every caller of THIS majorityVote is the local model path, which the tri-state rule (34e579fa6)
+  // itself says declares both properties. With null defaults no caller passed them, so every vote was excluded: 0/3 real votes on every
+  // review, staleness flag, auto-confirm and triage vote since 2026-12-05 08:43. A caller that cannot vouch for a vote passes false or null.
   const votes = [];
+  const excludedVotes = [];
   // Every vote records who cast it (feature cloud-agent-pool, FF-2b): provider 'cloud' when this process's OLLAMA_URL is a cloud-providers gateway (src/lanes.js isCloudEndpoint),
   // else 'ollama', and the model the pass used (call()'s own `model || LOCAL_MODEL` rule). Two keys added; nothing existing is renamed or reordered, and readers that ignore them are unaffected.
   const voteProvider = isCloudEndpoint(OLLAMA_URL) ? 'cloud' : 'ollama';
@@ -770,7 +784,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
   for (let i = 0; i < n; i++) {
     let result;
     try {
-      result = await call({ prompt, think: false, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
+      result = await call({ prompt, think: false, format: VOTE_FORMAT, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // the Forge family took the GPU mid-vote: abandon the whole vote (never tally the partial one)
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own
@@ -785,7 +799,20 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     }
     if (result.degenerate) continue;
     const verdict = classify(result.response);
-    if (verdict) votes.push({ verdict, response: result.response, provider: voteProvider, model: voteModel });
+    if (!verdict) continue;
+    
+    // Tri-state capability check: if the worker fails to declare both determinism and
+    // context-isolation as true, exclude this vote from the tally. A vote without these
+    // guarantees could be non-deterministic or from an unverified source, undermining the
+    // voting mechanism's correctness. The local model path (standard worker) declares
+    // both as true; any caller that cannot verify these properties passes null, which
+    // triggers exclusion.
+    const vote = { verdict, response: result.response, provider: voteProvider, model: voteModel, determinism, contextIsolation };
+    if (determinism !== true || contextIsolation !== true) {
+      excludedVotes.push({ sampleIndex: i, vote });
+      continue;
+    }
+    votes.push(vote);
 
     // Early-exit once any verdict has mathematically already secured minAgreeing votes
     // -- no remaining vote can change the outcome (adding to a losing verdict's tally, or
@@ -831,10 +858,11 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
     realVoteCount: votes.length,
     requestedVotes: n,
     voteErrors,
+    excludedVotes,
   };
 }
 
-module.exports = { call, callOnce, CALLER_RECORDED_STAGES, hardFailureAllowance, majorityVote, detectDegenerate, logDegenerateAudit, logHardFailureAudit, KEEP_ALIVE, NEVER_EXPIRE, maxNumPredictThatFits, capNumPredictToFit, PER_CALL_TIMEOUT_CEILING_MS, P40_PER_CALL_TIMEOUT_CEILING_MS, IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, postGenerate, isThinkUnsupportedError, THINK_UNSUPPORTED, resolveRequestTimeoutMs, computeLoadContext, CPU_CONTENTION_LOAD_RATIO_THRESHOLD, onLocalModelReady };
+module.exports = { call, callOnce, CALLER_RECORDED_STAGES, hardFailureAllowance, majorityVote, VOTE_FORMAT, detectDegenerate, logDegenerateAudit, logHardFailureAudit, KEEP_ALIVE, NEVER_EXPIRE, maxNumPredictThatFits, capNumPredictToFit, PER_CALL_TIMEOUT_CEILING_MS, P40_PER_CALL_TIMEOUT_CEILING_MS, IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, postGenerate, isThinkUnsupportedError, THINK_UNSUPPORTED, resolveRequestTimeoutMs, computeLoadContext, CPU_CONTENTION_LOAD_RATIO_THRESHOLD, onLocalModelReady };
 
 // CLI: node local-client.js <request.json>
 // request.json: { prompt, think, temperature, numCtx, numPredict, repeatPenalty, maxRetries,

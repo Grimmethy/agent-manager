@@ -38,6 +38,9 @@ const { acquire, release, taskMoveLockKey } = require('./single-flight-lock.js')
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { recordAvoidedLane, describeTopTierFailure } = require('./premium-rotation.js');
 const { writeSideFindingInbox } = require('./side-finding.js');
+const { stampDeepDiveExhausted } = require('./lib/deep-dive-exhausted.js');
+const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
+const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
 
 // Task-move lock (2026-09-27): every requeue/escalation below used to be a plain,
 // unguarded write-then-unlink -- no atomic rename, no check for whether a file for this
@@ -89,7 +92,7 @@ const READMIT_CLEAN_SLATE_FIELDS = [
   // share one counter).
   'needsClarification', 'localRejectCount', 'ncTriageAttempts', 'ncTriageBucketAttempts', 'ncTriageDecision', 'ncTriageReviewedAt',
   'retryableDraftBlock', 'turnBudgetExhausted', 'turnBudgetExhaustedBefore',
-  'infraErrorRetry', 'infraErrorNote', 'adhocResolution', 'subTaskProposals',
+  'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals', 'redoSplit',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage', 'claimedAt',
   'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff',
   'adhocDiffSubstanceFeedback', 'adhocNoChangesClaimFeedback', 'premiseReadmitCount',
@@ -116,32 +119,6 @@ const READMIT_CLEAN_SLATE_FIELDS = [
 // had a bad moment, so a bounded blind retry is right: the attempt re-runs from the top (draftTask clears the stale blockedStage first) and is capped like every other retry.
 function isCritiqueDegenerateBlock(task) {
   return task.blockedStage === 'critique';
-}
-
-// Same reasoning as queue-watchdog.ps1's arch_discovery/arch_import stamping (not ported
-// here, see header) -- deep_dive's own coverage tracker: without this, a community whose
-// task exhausts its retries stays eligible for nextDeepDiveTask() to re-select FOREVER
-// (deep-dive-coverage.json's per-project communities[].lastReviewedAt never gets touched by
-// anything on the rejection path otherwise), so the deep_dive rotation starves on one
-// permanently-doomed community instead of moving on to the rest.
-function stampDeepDiveExhausted(task, deepDiveCoveragePath) {
-  if (task.source !== 'deep_dive') return;
-  if (!task.promptContext || !task.promptContext.projectSlug || task.promptContext.communityId == null) return;
-  if (!deepDiveCoveragePath || !fs.existsSync(deepDiveCoveragePath)) return;
-  try {
-    const coverage = JSON.parse(fs.readFileSync(deepDiveCoveragePath, 'utf8'));
-    const proj = coverage.projects && coverage.projects[task.promptContext.projectSlug];
-    if (!proj || !Array.isArray(proj.communities)) return;
-    const entry = proj.communities.find((c) => c.id === Number(task.promptContext.communityId));
-    if (entry && !entry.lastReviewedAt) {
-      entry.lastReviewedAt = new Date().toISOString();
-      entry.actionItemCount = -1; // sentinel: exhausted retries, never a real action-item count
-      fs.writeFileSync(deepDiveCoveragePath, JSON.stringify(coverage, null, 2));
-    }
-  } catch (e) {
-    // Non-fatal -- same "warn and move on" treatment the reference gives this stamp.
-    console.warn('[reject-retry-check] coverage write failed:', e.message);
-  }
 }
 
 function isAdhocTask(task) {
@@ -468,12 +445,13 @@ function handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDi
 // that single decision. (The first extraction re-wrapped each branch's deletion in its own independent `if`, so a task matching several conditions had
 // several cleanups run, e.g. a continuation that also carried a rescoped scope overwrote promptContext.rawText, and a pointed feedback field was
 // deleted without ever being shown.) Both functions are pure: no mutation, no I/O.
-//   continuation > rescoped-from-decompose > turn-budget-exhausted > adhoc-diff-substance > adhoc-no-changes-claim > infra-error-note >
+//   continuation > rescoped-from-decompose > turn-budget-exhausted > premature-stop > adhoc-diff-substance > adhoc-no-changes-claim > infra-error-note >
 //   malformed-decompose JSON > pre-critique block > pre-implement block > draft-call failure > plan-degenerate > default
 function selectFeedbackBranch({ task, isContinuation, retryableDraftBlock, preCritiqueBlock, preImplementBlock, draftFailureBlock, planDegenerateBlock }) {
   if (isContinuation) return 'continuation';
   if (retryableDraftBlock && task.rescopedFromDecompose === true && typeof task.rescopedRawText === 'string' && task.rescopedRawText.trim()) return 'rescoped';
   if (retryableDraftBlock && task.turnBudgetExhausted === true) return 'turn-budget';
+  if (retryableDraftBlock && typeof task.prematureStopNote === 'string' && task.prematureStopNote.trim()) return 'premature-stop';
   if (retryableDraftBlock && typeof task.adhocDiffSubstanceFeedback === 'string' && task.adhocDiffSubstanceFeedback.trim()) return 'diff-substance';
   if (retryableDraftBlock && typeof task.adhocNoChangesClaimFeedback === 'string' && task.adhocNoChangesClaimFeedback.trim()) return 'no-changes-claim';
   if (retryableDraftBlock && typeof task.infraErrorNote === 'string' && task.infraErrorNote.trim()) return 'infra-error';
@@ -504,6 +482,8 @@ function buildFeedbackString(ctx) {
     return `A prior pass decided this task's real scope is exactly: ${task.rescopedRawText}\nThat is the task now. Implement THAT with edit_file/write_file in this pass. Do not decompose again.`;
     case 'turn-budget':
     return 'A prior attempt spent its whole turn budget exploring and made ZERO edits. Do not re-explore from scratch: the PLAN and PRIOR INVESTIGATION are already in your prompt -- use them, get to a concrete edit_file within the first few turns, and answer RESOLUTION: decompose if the task is genuinely too large to finish in one pass.';
+    case 'premature-stop':
+    return task.prematureStopNote;
     case 'diff-substance':
     return task.adhocDiffSubstanceFeedback;
     case 'no-changes-claim':
@@ -631,7 +611,22 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
       const stalePremiseFalsePositive = stalePremiseGateNoLongerFires(task, { repoRoot: sweepRepoRoot });
       const externalDepFalsePositive = externalDepGateNoLongerBlocks(task);
       const splitTooFewReadmit = splitTooFewStillRetryable(task);
-      if (!isReviewRejection(task) && !retryableDraftBlock && !preCritiqueBlock && !preImplementBlock && !draftFailureBlock && !planDegenerateBlock && !implementDegenerateBlock && !critiqueDegenerateBlock && !invalidPremiseBlock && !stalePremiseFalsePositive && !externalDepFalsePositive && !splitTooFewReadmit) continue;
+      if (!isReviewRejection(task) && !retryableDraftBlock && !preCritiqueBlock && !preImplementBlock && !draftFailureBlock && !planDegenerateBlock && !implementDegenerateBlock && !critiqueDegenerateBlock && !invalidPremiseBlock && !stalePremiseFalsePositive && !externalDepFalsePositive && !splitTooFewReadmit) {
+        // Nothing else admits an inconclusive review (a gate flake): it gets a counted, capped re-roll of the review.
+        const outcome = handleInconclusiveReview({
+          task, name, filePath, needsClarificationDir, cap: MAX_LOCAL_REJECT_RETRIES,
+          reviewDir: path.join(path.dirname(pendingDir), 'review'),
+          redraftDir: (task.source === 'derived_task' && derivedDir) ? derivedDir : (isAdhocTask(task) && adhocDir) ? adhocDir : pendingDir,
+          move: (destPath) => writeTaskAndUnlinkOld(instancesDir, task, destPath, filePath),
+          onExhausted: () => {
+            stampDeepDiveExhausted(task, deepDiveCoveragePath);
+            stampBrainDumpSortExhausted(task, brainDumpPath);
+            if (ghostRoot) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'reject-retry-check:inconclusive-review-exhausted', pipelineDir: ghostRoot });
+          },
+        });
+        if (outcome) summary[outcome]++;
+        continue;
+      }
 
       // A continuation (agentic-draft-common.js: the model ran out of turns mid-
       // implementation, no real design question) is forward progress, not a failed
@@ -777,27 +772,10 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         continue;
       }
 
-      // A structurally-oversized draft-call failure: the mechanism that stamped it
-      // (local-worker.sh) already knows a blind retry would just reproduce the identical
-      // turn-exhaustion timeout, so this always needs a human decompose/scope decision.
-      // Checked before classifyBlockedTask so its generic non-retryable escalation
-      // (built for a different set of categories, and keyed on blockedReason text this
-      // shape wouldn't reliably match anyway) cannot pre-empt this specific, better-
-      // targeted one -- same discipline as the invalidPremiseBeforeCheckExisted check above.
-      if (isStructurallyOversizedDraftFailure(task) && needsClarificationDir) {
-        const alreadyEscalated = alreadyEscalatedSinceLastReadmission(task);
-        if (!alreadyEscalated) {
-          task.needsClarification = {
-            reason: 'design-decision',
-            openQuestions: `A draft attempt ran out of turns twice in a row on the very first pass -- the task is likely too large for one pass:\n\n${String(task.blockedReason || '')}\n\nDecide whether to split this into smaller sub-tasks (and how), or narrow the scope.`,
-          };
-          appendHistoryEvent(task, 'needs-clarification', 'escalated immediately -- structurally-oversized draft-call failure, a blind retry cannot differ');
-          if (ghostRoot) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'reject-retry-check:structurally-oversized-draft-failure', pipelineDir: ghostRoot });
-          fs.mkdirSync(needsClarificationDir, { recursive: true });
-          writeTaskAndUnlinkOld(instancesDir, task, path.join(needsClarificationDir, name), filePath);
-          summary.exhausted++;
-          continue;
-        }
+      // Needs a human scope decision; checked before classifyBlockedTask so its generic escalation cannot pre-empt it.
+      if (escalateOversizedDraft({ task, name, needsClarificationDir, ghostRoot, move: (destPath) => writeTaskAndUnlinkOld(instancesDir, task, destPath, filePath) })) {
+        summary.exhausted++;
+        continue;
       }
 
       // 2026-11-09 (task R12, confirmed live: a decompose parent with blockedStage
@@ -846,6 +824,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
           task.priorRejectionFeedback = rejectionReasons;
         }
         task.localRejectCount = retryCount + 1;
+        task.redoSplit = true; // the preliminary size check splits again with these reasons (lib/draft-context.js)
         task.blockedStage = 'queue';
         task.blockedReason = '';
         appendHistoryEvent(task, 'requeued', `decompose plan rejected (attempt ${task.localRejectCount}/${MAX_LOCAL_REJECT_RETRIES}) -- requeued for redraft`);
@@ -953,6 +932,11 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
           // (stacked / dependsOn / atomic / noDecompose / decomposeDirective ...) must survive so buildWriteAgenticPrompt
           // (src/local-agentic-write-draft.js) stays intact. Only the fields explicitly listed in READMIT_CLEAN_SLATE_FIELDS (line 42 above) are
           // safe to clear in this branch; decomposeDirective is deliberately not among them.
+          break;
+        case 'premature-stop':
+          // resolveAgenticDraft (agentic-draft-common.js detectPrematureStop): the pass stopped early with no edits and its forced summary claimed
+          // it had no tools. The note tells the next pass it has tools for the whole pass.
+          delete task.prematureStopNote;
           break;
         case 'infra-error':
           // resolveAgenticDraft (agentic-draft-common.js): the model tagged BLOCKER-TYPE: infra-error -- a tool/command/file-op that should have
@@ -1144,7 +1128,7 @@ function main() {
   process.stdout.write(JSON.stringify(summary));
 }
 
-module.exports = { hasPriorCritiqueDegenerate, selectFeedbackBranch, buildFeedbackString, isCritiqueDegenerateBlock, rejectRetryCheck, stampBrainDumpSortExhausted, invalidPremiseBeforeCheckExisted, isReviewRejection, isPreCritiqueBlock, isPreImplementBlock, isDraftFailureBlock, isStructurallyOversizedDraftFailure, isPlanDegenerateBlock, isImplementDegenerateBlock, alreadyEscalatedSinceLastReadmission, computeBlockSignature, isReviewVerdictAdvisoryProseSource, buildExhaustedReviewVerdictQuestion };
+module.exports = { MAX_LOCAL_REJECT_RETRIES, hasPriorCritiqueDegenerate, selectFeedbackBranch, buildFeedbackString, isCritiqueDegenerateBlock, rejectRetryCheck, stampBrainDumpSortExhausted, invalidPremiseBeforeCheckExisted, isReviewRejection, isPreCritiqueBlock, isPreImplementBlock, isDraftFailureBlock, isStructurallyOversizedDraftFailure, isPlanDegenerateBlock, isImplementDegenerateBlock, alreadyEscalatedSinceLastReadmission, computeBlockSignature, isReviewVerdictAdvisoryProseSource, buildExhaustedReviewVerdictQuestion };
 
 if (require.main === module) {
   main();

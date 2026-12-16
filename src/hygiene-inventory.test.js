@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for hygiene-inventory.js -- the read-only backlog view behind the dashboard's Hygiene tab.
 // Real files and real git (a bare repo standing in for GitHub); no mocks of the queue or the docs.

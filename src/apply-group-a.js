@@ -50,6 +50,13 @@ function applyBrainDumpSort(args) {
   if (result && result.stale) {
     return { skipped: true, stale: true, success: false, reason: result.reason };
   }
+  // HUB1207 2/2: a postcondition-failed write (read-back did not confirm the status) is a
+  // failure, not a done outcome. apply-task.js only treats non-success via its stale branch
+  // (result.stale === true -> succeeded:false); otherwise a result with no skipped/queuedTaskId
+  // falls through to succeeded:true. Re-state it in that non-success shape, keeping brainDumpEntryId.
+  if (result && result.success === false && result.reason === 'postcondition-failed') {
+    return { skipped: true, stale: true, success: false, reason: result.reason, brainDumpEntryId: result.brainDumpEntryId };
+  }
   return result;
 }
 const { parseProjectSearchFindings, applyProjectSearchFindings, parseDeepDiveItems, applyDeepDiveFindings, applyForensicsReport, parseDebriefNowWhatItems, applyDebriefReport, applyCapabilityDebriefReport } = require('./apply-group-a-report-appenders.js');

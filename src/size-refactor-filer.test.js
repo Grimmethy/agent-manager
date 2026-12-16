@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/size-refactor-filer.js: decide() groups by file and dedupes;
 // fileRefactorTasks() honours dry-run and maxNew and reports errors without throwing.

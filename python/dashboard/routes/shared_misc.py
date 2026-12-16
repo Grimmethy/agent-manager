@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import os
 import string
+import hashlib
+import tempfile
 import threading
 import time
 
@@ -27,6 +29,51 @@ def is_task_record(data) -> bool:
     """True only for a dict containing every key in _TASK_RECORD_KEYS. Guards the
     drafting rglob scan against non-task JSON (lists, strings, partial dicts)."""
     return isinstance(data, dict) and all(k in data for k in _TASK_RECORD_KEYS)
+
+# Queue-cache parse failures: src/queue-cache.js keeps them in the cache file's "parseFailures"
+# map (keyed by directory/file/mtime) and only for the open queue stages, never done/. This
+# mirrors the JS cacheRoot/cacheFileFor naming so Python reads the same cache file.
+_PARSE_FAILURE_OPEN_DIRS = ("pending", "adhoc", "review", "approved", "blocked", "needs-clarification")
+_QUEUE_CACHE_VERSION = 1
+
+
+def _queue_cache_file(dir_path) -> Path:
+    real = os.path.realpath(str(dir_path))
+    digest = hashlib.sha1(real.encode("utf-8")).hexdigest()[:12]
+    override = os.environ.get("AGENT_MANAGER_QUEUE_CACHE_DIR")
+    if override:
+        root = Path(override)
+    elif os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        root = Path("/dev/shm/agent-manager-queue-cache")
+    else:
+        root = Path(tempfile.gettempdir()) / "agent-manager-queue-cache"
+    return root / f"{digest}.json"
+
+
+def _parse_failure_records(qdir) -> list:
+    """Parse-failure records (dicts with file, dir, error, firstSeen) for the open queue
+    stages under qdir. Empty when the cache is disabled or nothing is recorded."""
+    if not qdir or os.environ.get("AGENT_MANAGER_QUEUE_CACHE", "").strip().lower() == "false":
+        return []
+    records = []
+    for stage in _PARSE_FAILURE_OPEN_DIRS:
+        state_dir = Path(qdir) / stage
+        if not state_dir.is_dir():
+            continue
+        try:
+            saved = json.loads(_queue_cache_file(state_dir).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, dict) or saved.get("version") != _QUEUE_CACHE_VERSION:
+            continue
+        if saved.get("dir") != os.path.realpath(str(state_dir)):
+            continue
+        failures = saved.get("parseFailures")
+        if not isinstance(failures, dict):
+            continue
+        records.extend(r for r in failures.values() if isinstance(r, dict))
+    return records
+
 
 @shared_misc_bp.route("/api/ping")
 def api_ping():
@@ -97,6 +144,15 @@ def api_alerts():
                 "body": f"Actioned entry's task is {e.get('taskStatus')} -- needs a look.",
             })
 
+    # Queue-cache parse failures: one alert per recorded unreadable/corrupt task file.
+    for rec in _parse_failure_records(qdir):
+        alerts.append({
+            "type": "parse_failure",
+            "file": rec.get("file"),
+            "directory": rec.get("dir"),
+            "error": rec.get("error"),
+        })
+
     # National-backfill event feed (progress-report.js writes alerts.json; see
     # alerts_path()). Was its own duplicate @app.route("/api/alerts") definition after
     # the 2026-08-22 master merge landed both this queue-derived feed (2c66a17) and the
@@ -147,6 +203,35 @@ def api_tasks_completed():
     return jsonify({"tasks": rows, "nextCursor": next_cursor})
 
 
+def _match_hubs(entries, query, read_json):
+    """The (id, project, path) hub entries whose HUB label, record id or title contains `query`, ignoring case. An entry whose record cannot be read
+    is kept, so it is reported as unreadable instead of looking like it does not match."""
+    needle = query.casefold()
+    matched = []
+    for tid, proj, path in entries:
+        data = read_json(path)
+        if not isinstance(data, dict) or any(needle in str(v or "").casefold() for v in (tid, data.get("hubLabel"), data.get("title"))):
+            matched.append((tid, proj, path))
+    return matched
+
+
+def _sort_hubs(entries, sort_mode, read_json):
+    """Hub (id, project, path) entries in the order the Hub Tasks sort choice asks for, the same rule as the active-project listing:
+    sort=name is by title, ignoring case; anything else is by priority (lower hubPriority first, unranked after, oldest first). An unreadable record goes last."""
+    mode = (sort_mode or "priority").strip().lower()
+    def key(entry):
+        tid, _proj, path = entry
+        data = read_json(path)
+        if not isinstance(data, dict):
+            return (1, float("inf"), "\uffff", "")
+        if mode == "name":
+            return (0, 0, str(data.get("title") or tid).casefold(), "")
+        hp = data.get("hubPriority")
+        rank = hp if isinstance(hp, (int, float)) and not isinstance(hp, bool) else float("inf")
+        return (0, rank, data.get("createdAt") or "\uffff", "")
+    return sorted(entries, key=key)
+
+
 @shared_misc_bp.route("/api/queue/<state>")
 def api_queue_state(state):
     """Returns {items: [...], total: N}. Incremental loading (2026-07-26, Grimmethy:
@@ -178,13 +263,22 @@ def api_queue_state(state):
             # queue_page_index treats the "active" sentinel as the live queue_dir().
             project_slugs = [active_slug if active_slug in registered else "active"]
         elif project_param == "all":
-            project_slugs = [e.get("label") for e in _registry() if e.get("label")]
+            # One label once: the registry can list a project twice (two paths), which listed every one of its rows twice.
+            project_slugs = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
         else:
             project_slugs = [project_param]
         proj_limit = request.args.get("limit", type=int)
         proj_offset = request.args.get("offset", default=0, type=int)
         proj_offset = max(proj_offset or 0, 0)
         entries = sorted(list_state_ids(project_slugs, state))
+        # Hub Tasks: ?q= narrows the hubs before paging, so a match is found wherever it would have been in the list.
+        is_hubs = state == "coordinating"
+        hub_q = (request.args.get("q") or "").strip() if is_hubs else ""
+        if hub_q:
+            entries = _match_hubs(entries, hub_q, read_json_safe)
+        if is_hubs:
+            entries = _sort_hubs(entries, request.args.get("sort"), read_json_safe)
+        unreadable = []
         total = len(entries)
         page = entries[proj_offset:proj_offset + max(proj_limit, 0)] if proj_limit is not None else entries[proj_offset:]
         index = dependency_index()
@@ -192,6 +286,8 @@ def api_queue_state(state):
         for tid, proj, path in page:
             data = read_json_safe(path)
             if not isinstance(data, dict):
+                if is_hubs:   # said on the page, not silently left out
+                    unreadable.append({"id": tid, "project": proj})
                 continue
             deps = data.get("dependsOn") or []
             piece = {
@@ -208,7 +304,25 @@ def api_queue_state(state):
                 "project": proj,
                 "dependsOn": resolve_page_depends_on(piece, index),
             })
-        return jsonify({"items": proj_items, "total": total})
+            # The needs-clarification table reads the hold (reason, question, options) from each row;
+            # without it the Detail column is empty under ?project=. Small, same as task_summary keeps.
+            if data.get("needsClarification"):
+                proj_items[-1]["needsClarification"] = data.get("needsClarification")
+            if data.get("status"):
+                proj_items[-1]["status"] = data.get("status")
+            if is_hubs:
+                proj_items[-1].update(hubLabel=data.get("hubLabel"), subTaskCount=len(data.get("subTasks") or []))
+                # What the row shows beside the count (the same fields the active-project listing gives): progress, priority, stuck reason, gate.
+                from app import task_summary
+                summary = task_summary(data, tid)
+                for key in ("progress", "hubPriority", "coordinatorBlocked", "blockedReason", "integrationGate", "hubSerial", "parentHub", "createdAt", "subTasks"):
+                    if summary.get(key) is not None:
+                        proj_items[-1][key] = summary[key]
+        out = {"items": proj_items, "total": total}
+        if is_hubs:
+            out["projects"] = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
+            out["unreadable"] = unreadable
+        return jsonify(out)
     qdir = queue_dir()
     if not qdir:
         return jsonify({"items": [], "total": 0})
@@ -357,6 +471,7 @@ _queue_lock = threading.Lock()
 
 def _compute_queue_page(qdir, state, source_filter, offset, limit):
     """Uncached body of the /api/queue/<state> state-dir branch."""
+    from app import read_json_safe, task_summary
     entries = []
     total = 0
     state_dir = qdir / state
@@ -446,24 +561,19 @@ def _compute_adhoc_tasks(qdir, include_done):
         return data.get("domain") == "adhoc" or task_id.startswith("adhoc-")
 
     # dependsOn visibility (2026-08-22, Grimmethy: "systematic way to prioritize what
-    # order adhoc tasks get completed in") -- mirrors task-sources.js's own
-    # isDependencySatisfied() exactly (satisfied only once mergedAt is stamped on the
-    # dependency's queue/done/ record, not just done -- see that function's comment for
-    # why reaching done/ alone isn't enough), so a human looking at this list sees the
-    # SAME "is this actually unblocked" answer the claim logic itself uses.
-    def dependency_status(depends_on):
-        if not depends_on:
-            return None
-        out = []
-        for dep_id in depends_on:
-            satisfied = False
-            for candidate in (qdir / "done" / f"{dep_id}.json", qdir / "done" / "_archived_no_action" / f"{dep_id}.json"):
-                dep_data = read_json_safe(candidate)
-                if dep_data and dep_data.get("mergedAt"):
-                    satisfied = True
-                    break
-            out.append({"id": dep_id, "satisfied": satisfied})
-        return out
+    # order adhoc tasks get completed in") -- answered by the lanes' own rule
+    # (src/dependency-release.js), so a human looking at this list sees the SAME "is this
+    # actually unblocked" answer the claim logic itself uses. Asked once for all rows.
+    def fill_dependency_status(rows):
+        import dependency_rule
+        try:
+            answers = dependency_rule.released(qdir.parent, [e["id"] for row in rows for e in row["dependsOn"] or []])
+        except RuntimeError as e:
+            logger.warning("adhoc tasks: cannot check dependencies, shown as not satisfied: %s", e)
+            return
+        for row in rows:
+            for entry in row["dependsOn"] or []:
+                entry["satisfied"] = bool(answers.get(entry["id"]))
 
     def task_row(data, task_id, state):
         return {
@@ -472,7 +582,8 @@ def _compute_adhoc_tasks(qdir, include_done):
             "state": state,
             "createdAt": data.get("createdAt"),
             "excerpt": _adhoc_task_excerpt(data),
-            "dependsOn": dependency_status(data.get("dependsOn")),
+            "plan": data.get("plan"),
+            "dependsOn": [{"id": str(d), "satisfied": False} for d in data.get("dependsOn") or []] or None,
         }
 
     tasks = []
@@ -511,6 +622,7 @@ def _compute_adhoc_tasks(qdir, include_done):
                 continue
             tasks.append(task_row(data, task_id, state))
 
+    fill_dependency_status(tasks)
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
     return tasks
 

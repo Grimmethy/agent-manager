@@ -14,6 +14,7 @@ const { precheckPatch } = require('./lib/verification-patch-precheck.js');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
 
 // --- executed verification (2026-09-30) ---------------------------------------------------------
 // The reviewer votes on the draft's own NARRATED "Acceptance:" results and never reproduces any of them. review-verify.js applies the diff in a
@@ -174,8 +175,10 @@ function diffTouchesOnlyTestFiles(diff) {
 }
 
 // Detect the remote base ref (origin/main if it exists, otherwise origin/master). Uses read-only git branch -r.
-function detectBaseRef(repoRoot) {
+function detectBaseRef(repoRoot, stackedBranch) {
   if (!repoRoot || typeof repoRoot !== 'string') return null;
+  // A stacked piece's differential base is its hub branch (the base its verify call and precheck use), not main.
+  if (stackedBranch) return `origin/${stackedBranch}`;
   let out = '';
   try {
     out = execFileSync('git', ['branch', '-r', '--list', 'origin/*'], { cwd: repoRoot, encoding: 'utf8', timeout: 5000 }).toString();
@@ -203,9 +206,14 @@ function populateBaseScratch(repoRoot, baseRef, pipelineDir) {
   return scratchDir;
 }
 
+const BASE_TEST_TIMEOUT_MS = 120000;
+
 // Run the same test files that failed on the branch, but on the base ref code. Returns an array of failure records (strings or {file, name} objects).
 function runTestsOnBase(scratchDir, branchFailures, pipelineDir) {
   if (!scratchDir || !Array.isArray(branchFailures) || !branchFailures.length) return [];
+  // The base can be a stacked, unmerged branch: these tests run boxed (src/test-box.js). With no box, throw: nothing may be excused as failing on base.
+  const unboxable = isolationError(BASE_TEST_TIMEOUT_MS);
+  if (unboxable) throw new Error(`the covering tests were not run on the base -- ${unboxable}`);
   const baseFailures = [];
   // For each unique test file mentioned in the branch failures, run it on the base and collect its failures.
   const fileToTests = new Map();
@@ -222,7 +230,8 @@ function runTestsOnBase(scratchDir, branchFailures, pipelineDir) {
     const testFile = path.join(scratchDir, file);
     if (!fs.existsSync(testFile)) continue;
     try {
-      const out = execFileSync('node', ['--test', testFile], { cwd: scratchDir, encoding: 'utf8', timeout: 120000, maxBuffer: 10 * 1024 * 1024 });
+      const at = boxed('node', ['--test', testFile]);
+      const out = execFileSync(at.cmd, at.args, { cwd: scratchDir, encoding: 'utf8', timeout: BASE_TEST_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, ...BOXED_SPAWN });
       // Parse node --test output for failing tests. node:test reports failures with "FAIL" lines.
       const lines = out.split('\n');
       let currentTest = null;
@@ -268,10 +277,13 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     // downstream voters see a deterministic disposition instead of an inconclusive run. Only
     // runs when repoRoot is a real git worktree; otherwise falls through to the verify flow
     // which creates its own scratch worktree.
+    // A stacked hub sub-task is checked (and differenced) against its hub branch, the same base its verify call uses, not the live checkout's main.
+    let groundingBranch = null;
+    try { groundingBranch = resolveGroundingRef(task, repoRoot); } catch (e) { groundingBranch = null; }
     let pre = null;
     if (repoRoot && fs.existsSync(repoRoot) && fs.existsSync(path.join(repoRoot, '.git'))) {
       try {
-        pre = precheckPatch({ diff: extractedDiff, worktree: repoRoot });
+        pre = precheckPatch({ diff: extractedDiff, worktree: repoRoot, baseRef: groundingBranch ? `origin/${groundingBranch}` : null });
       } catch (e) {
         // precheck itself errored (e.g. git not installed) -- fall through to verify flow.
         pre = null;
@@ -311,7 +323,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       // 'Not reproduced' check (review-repro.js): only brain-dump-derived adhoc tasks that are not a hub slice.
       const verify = require('./review-repro.js').wantsRepro(task, { hubChild: isHubChildTask(task) }) ? (a) => verifyBase({ ...a, checkRepro: true }) : verifyBase;
       // A stacked hub sub-task builds on its shared branch, not on master -- verify against the same base the draft used.
-      const baseBranch = resolveGroundingRef(task, repoRoot) || require('./git-runner.js').detectDefaultBranch(repoRoot);
+      const baseBranch = groundingBranch || require('./git-runner.js').detectDefaultBranch(repoRoot);
       const budget = parseInt(process.env.AGENT_MANAGER_REVIEW_VERIFY_BUDGET_MS, 10);
       ev = verify({ taskId: task.id, rawDiff: extractedDiff, acceptanceResults: task.acceptanceResults || [], repoRoot, mainBranch: baseBranch, budgetMs: budget > 0 ? budget : EXECUTED_VERIFY_BUDGET_MS, checkUnpinned: process.env.AGENT_MANAGER_REVIEW_UNPINNED_CHECK !== 'false', pipelineDir, checkReplay: process.env.AGENT_MANAGER_REVIEW_GATE_REPLAY !== 'false' });
     } catch (e) {
@@ -406,7 +418,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       // Only block when there are failures that pass on the base (blocking).
       if (ev.status === 'failed' && ev.tests && Array.isArray(ev.tests.failures) && ev.tests.failures.length) {
         const branchFailures = ev.tests.failures;
-        const baseRef = detectBaseRef(repoRoot);
+        const baseRef = detectBaseRef(repoRoot, groundingBranch);
         let advisoryNames = [];
         if (baseRef) {
           const scratchDir = populateBaseScratch(repoRoot, baseRef, pipelineDir);
@@ -441,6 +453,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
                 return { succeeded: true, verdict: 'passed', blockedReason: null, blockedStage: null, factCheckVerdict, advisory: advisoryMsg };
               }
             } catch (e) {
+              appendHistoryEvent(task, 'advisory', `Base differential check not done: ${String((e && e.message) || e).slice(0, 300)}`);
               console.error(`[review] base differential check errored for ${task.id} (non-fatal, continuing to vote): ${e && e.message}`);
             }
           }
@@ -468,4 +481,4 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
   return null;
 }
 
-module.exports = { EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDiff, summariseExecutedVerification, summariseUnpinned, executedVerificationBlockReason, isHubChildTask, GATE_REPLAY_MAX_ITEMS, summariseGateReplay, diffTouchesOnlyTestFiles, runExecutedVerificationStage };
+module.exports = { runTestsOnBase, EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDiff, summariseExecutedVerification, summariseUnpinned, executedVerificationBlockReason, isHubChildTask, GATE_REPLAY_MAX_ITEMS, summariseGateReplay, diffTouchesOnlyTestFiles, runExecutedVerificationStage };

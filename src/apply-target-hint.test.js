@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // apply-target-hint.js: a failed adhoc apply names the other registered project the diff belongs to. Real git repos and a fixture projects registry; the end-to-end
 // cases go through the real applyAdhocDiff. Run: node --test src/apply-target-hint.test.js

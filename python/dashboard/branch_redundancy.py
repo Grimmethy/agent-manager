@@ -347,6 +347,25 @@ def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None, 
         label = hub_label(b.get("subject"))
         if label:
             info[name] = {"label": label, "files": set(_changed_files(run_git, repo_root, main_branch, name)), "rewires": None}
+    dirty_cache = {}
+    behind_cache = {}
+
+    def _dirty_on_main(branch):
+        """True when the branch does not merge cleanly onto the main branch (memoized per call)."""
+        if branch not in dirty_cache:
+            dirty_cache[branch] = _conflicts(run_git, repo_root, main_branch, branch)
+        return dirty_cache[branch]
+
+    def _behind(branch):
+        """Commits the main branch has that the branch lacks, or None when git cannot say (memoized per call)."""
+        if branch not in behind_cache:
+            ok, text = _git(run_git, ["rev-list", "--count", f"origin/{branch}..origin/{main_branch}"], repo_root)
+            try:
+                behind_cache[branch] = int(text.strip()) if ok else None
+            except ValueError:
+                behind_cache[branch] = None
+        return behind_cache[branch]
+
     out = {}
     names = sorted(info)
     for i, a in enumerate(names):
@@ -362,6 +381,14 @@ def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None, 
                     stats["ordering_only_dismissals"] = stats.get("ordering_only_dismissals", 0) + 1
                     stats.setdefault("ordering_only", []).append({"branches": [a, b], "reason": f"{a} and {b} merge in order; the second needs a restack onto {main_branch} after the first merges"})
                 continue
+            # A rival that does not merge cleanly onto the main branch is never a live alternative: skip the pair (no verdict is set).
+            dirty = [n for n in (a, b) if _dirty_on_main(n)]
+            if dirty:
+                _log.info("find_alternatives: skipping pair %s / %s (not clean on %s: %s)", a, b, main_branch, ", ".join(dirty))
+                if stats is not None:
+                    stats["not_clean_on_main_skipped"] = stats.get("not_clean_on_main_skipped", 0) + 1
+                    stats.setdefault("not_clean_on_main", []).append({"branches": [a, b], "notCleanOnMain": dirty, "reason": f"{' and '.join(dirty)} does not merge cleanly onto {main_branch}"})
+                continue
             for name in (a, b):
                 if info[name]["rewires"] is None:
                     info[name]["rewires"] = rewires_code(run_git, repo_root, main_branch, name)
@@ -375,6 +402,12 @@ def find_alternatives(branches, repo_root, main_branch, run_git, verdicts=None, 
                 rl = info[rival]["label"]
                 if mine is False and theirs is True:
                     res = ("discard", [f"superseded by {rival} ({rl}): the two cannot both merge (they conflict in {shared}), and {rival} rewires the code while this branch only adds unused helpers"])
+                elif mine is True and theirs is True and _behind(me) is not None and _behind(rival) is not None:
+                    # Different goals, both rewire the same code: the fresher branch (fewer commits behind, then lower hub label) is not held.
+                    key_me, key_rival = (_behind(me), info[me]["label"]), (_behind(rival), rl)
+                    if key_me <= key_rival:
+                        continue
+                    res = ("needs-work", [f"restack after {rival} ({rl}) merges: the two conflict in {shared} and both rewire the same code; {me} is {key_me[0]} commits behind {main_branch}, {rival} is {key_rival[0]}"])
                 elif mine is not None and mine == theirs:
                     # Same class on both sides: which to keep is a human call. (A rewiring branch against an add-only rival
                     # is the winner and gets no flag at all.)

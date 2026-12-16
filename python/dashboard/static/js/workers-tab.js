@@ -258,12 +258,34 @@ async function runPriceRefreshNow() {
   }
 }
 
+// A lane's assign-task list arrived (worker-assignable-loader.js). If its picker is still open, refresh the options in place
+// (a redraw would close a native picker); otherwise redraw the tab so the picker shows the list.
+function onWorkerAssignableLoaded(id) {
+  const main = document.getElementById('main');
+  const sel = main && Array.from(main.querySelectorAll('.worker-type-select[data-instance-id]')).find((s) => s.dataset.instanceId === id);
+  if (sel && document.activeElement === sel) {
+    const st = workerAssignableState(id);
+    const chosen = selectedWorkerTaskType[id] || '';
+    const tmp = document.createElement('div');
+    tmp.innerHTML = buildTaskPickerHtml({ instanceId: id }, st.items, chosen, st.failed, st.loading);
+    const fresh = tmp.querySelector('.worker-type-select');
+    if (fresh) { sel.innerHTML = fresh.innerHTML; sel.value = chosen; }
+    return;
+  }
+  renderWorkers();
+}
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
   if (isPoll) {
     const active = document.activeElement;
     if (active && (active.classList.contains('worker-type-select') || active.classList.contains('worker-task-select'))) {
+      return;
+    }
+    // The operator is in the Cloud agents panel (cloud-dial-panel.js): refresh only its values, never redraw the tab under the input.
+    if (typeof cloudDialHasFocus === 'function' && cloudDialHasFocus(active)) {
+      await refreshCloudDialOnly();
       return;
     }
     // Top up the completed-tasks log with anything newer than what's already loaded --
@@ -282,8 +304,10 @@ async function renderWorkers(isPoll) {
   const expandedIsWorker = !!(expandedWorkerId && expandedWorkerId.startsWith('worker'));
   // Owner-holds strip (owner-holds-strip.js): fetched only on a non-poll render; the 5s poll reuses the last result.
   if (!isPoll) await refreshOwnerHoldsStrip();
+  // Stranded sources banner (stranded-sources-banner.js): started on a non-poll render, NOT awaited (the route can take tens of seconds); it fills its slot when it answers.
+  if (!isPoll && typeof refreshStrandedSources === 'function') refreshStrandedSources();
   const ownerHoldsStrip = getOwnerHoldsStripHtml();
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard] = await Promise.all([
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -312,6 +336,8 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/lanes/idle?days=7').catch(() => null),
     // Price refresh card (HUB1192 · 5/5): fail soft, a failed fetch hides the card.
     fetchJson('/api/price-refresh/card').catch(() => null),
+    // Cloud agents dial (cloud-dial-panel.js): fail soft, a failed fetch hides the panel.
+    fetchJson('/api/cloud-dial').catch(() => null),
   ]);
   const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
@@ -323,21 +349,17 @@ async function renderWorkers(isPoll) {
   // surfaces tasks already claimed by other lanes (queue/drafting/<lane>/), not just
   // queue/pending/ -- a plain worker-model-style shared list can't express either of
   // those. Fetched only for worker-* instances (canAssignTask), in parallel.
+  // Since task ...-1796124166626 the lists are NOT fetched here: a lane's list is fetched when its picker is opened
+  // (worker-assignable-loader.js); a render only reads what was last loaded.
   const assignableByInstance = {};
-  let assignableFetchFailed = false;
-  // Per-instance record of which assignable-tasks fetches failed this cycle, so the picker can say "couldn't load" instead of the same text as an empty queue.
   const assignableFetchFailedIds = new Set();
-  await Promise.all(instances.filter(canAssignTask).map(async (inst) => {
-    try {
-      const r = await fetchJson(`/api/instances/${encodeURIComponent(inst.instanceId)}/assignable-tasks`);
-      assignableByInstance[inst.instanceId] = r.items || [];
-    } catch (e) {
-      console.warn(`[core-ui] Failed to fetch assignable-tasks for instance ${inst.instanceId}`, e);
-      assignableFetchFailed = true;
-      assignableFetchFailedIds.add(inst.instanceId);
-      assignableByInstance[inst.instanceId] = [];
-    }
-  }));
+  const assignableLoadingIds = new Set();
+  instances.filter(canAssignTask).forEach((inst) => {
+    const st = workerAssignableState(inst.instanceId);
+    assignableByInstance[inst.instanceId] = st.items;
+    if (st.failed) assignableFetchFailedIds.add(inst.instanceId);
+    if (st.loading) assignableLoadingIds.add(inst.instanceId);
+  });
   const overrides = workerModels.overrides || {};
   // Per-instance cumulative estimated API cost (2026-08-23, "Where else would it make
   // sense to track it?" -> Workers tab): AGENT_MANAGER_INSTANCE_ID is stamped onto every
@@ -371,9 +393,11 @@ async function renderWorkers(isPoll) {
     }
   });
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
-  const renderSignature = !assignableFetchFailed && typeof workersRenderSignature === 'function' ? workersRenderSignature(
+  const renderSignature = typeof workersRenderSignature === 'function' ? workersRenderSignature(
     { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, refreshCard, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
     { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
+  // The dial panel updates its own values in place (only when they changed), so it never forces a full redraw (entry workers-tab-stutter).
+  if (typeof updateCloudDialPanel === 'function') updateCloudDialPanel(cloudDial);
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
   const filterBar = buildWorkersFilterBarHtml(workerModels);
   const shown = instances;
@@ -385,7 +409,7 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = ownerHoldsStrip + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
@@ -393,12 +417,21 @@ async function renderWorkers(isPoll) {
         <span class="id">${inst.instanceId}</span>
         ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
         ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
-        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId)) : ''}
+        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId), assignableLoadingIds.has(inst.instanceId)) : ''}
         <div class="badge-col">
-          <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
-          ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
-          <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
-          ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
+          ${sitePauseInfo(inst) ? `
+            <span class="badge site-paused" title="Paused: property forager website in use">paused: site in use</span>
+            <span class="site-pause-info">
+              <span class="since">since ${sitePauseInfo(inst).since}</span>
+              <span class="resumes">${sitePauseInfo(inst).resumeText}</span>
+            </span>
+          ` : `
+            <span class="badge ${inst.stale ? workerStaleBadge(inst, gpuSessionActive).cls : statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleBadge(inst, gpuSessionActive).label : statusLabel(inst.status, inst.currentPass)}</span>
+            ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
+            <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
+            ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
+            ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
+          `}
         </div>
       </div>
       <div class="meta">
@@ -416,8 +449,9 @@ async function renderWorkers(isPoll) {
         ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
       </div>` : ''}
     </div>
-  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
+  if (typeof mountCloudDialPanel === 'function') mountCloudDialPanel(main.querySelector('#cloud-dial-host'), cloudDial);
   window.scrollTo(0, scrollY);
   setupCompletedTasksObserver();
   if (!completedTasksLog.length && !completedTasksLoading && !completedTasksExhausted) {
@@ -441,6 +475,7 @@ async function renderWorkers(isPoll) {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => { e.stopPropagation(); setWorkerModel(sel.dataset.instanceId, sel.value); };
   });
+  if (typeof wireWorkerAssignableOpen === 'function') wireWorkerAssignableOpen(main, fetchJson, onWorkerAssignableLoaded);
   main.querySelectorAll('.worker-type-select').forEach((sel) => {
     sel.onclick = (e) => e.stopPropagation();
     sel.onchange = (e) => {

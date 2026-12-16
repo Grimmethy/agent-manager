@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for review-task.js -- previously untested entirely, despite being the
 // review gate that decides approved vs. blocked for every task in this pipeline.

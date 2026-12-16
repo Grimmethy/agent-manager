@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // known-fixed-failures.js entries that re-run the real, now-fixed check (one test per entry added after this file).
 // Run: node --test src/known-fixed-failures.test.js

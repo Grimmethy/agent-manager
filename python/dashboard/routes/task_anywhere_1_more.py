@@ -104,7 +104,7 @@ def api_task_set_premium_priority(task_id):
     drafting, adhoc, ...) -- an operator flagging a task that's mid-retry-cycle (like the
     file-decompose move this feature was built for, which was cycling blocked <-> pending
     for hours) needs to be able to set this BEFORE it's back in pending/, not only once
-    it happens to be there. Body: {"enabled": true|false}, defaults to true.
+    it happens to be there. Body: {"enabled": true|false} defaults to true when the body has no field at all; "premium" is accepted as the same field; any other field is refused with 400.
 
     Provenance (display only, claim order never reads it): setting records premiumSetBy
     ("operator-ui" by default; the body may say "by": "operator-bulk") and premiumSetAt (ISO)
@@ -113,9 +113,14 @@ def api_task_set_premium_priority(task_id):
     must post here with "by": "operator-bulk"."""
     from app import _find_live_task_file, get_active_repo_root, queue_dir, read_json_safe
     body = request.get_json(silent=True) or {}
-    enabled = body.get("enabled", True)
-    if not isinstance(enabled, bool):
-        abort(400, description='"enabled" must be a JSON boolean')
+    unknown = sorted(k for k in body if k not in ("enabled", "premium", "by", "project"))
+    if unknown:
+        abort(400, description='unknown field(s) %s; the body takes "enabled" (or its alias "premium"), "by" and "project"' % ", ".join(unknown))
+    # Only a body with NO field at all reads as the documented default (turn premium on). A body with a field the route does not know, or a wrong field
+    # name (before the alias existed {"premium": false} switched premium ON), is refused instead of silently reading the default.
+    enabled = body["enabled"] if "enabled" in body else body.get("premium", True)
+    if not isinstance(enabled, bool) or ("premium" in body and "enabled" in body and body["premium"] is not body["enabled"]):
+        abort(400, description='"enabled" must be a JSON boolean (and "premium", when also sent, must say the same)')
     by = body.get("by", "operator-ui")
     if by not in ("operator-ui", "operator-bulk"):
         abort(400, description='"by" must be "operator-ui" or "operator-bulk"')
@@ -268,22 +273,10 @@ def api_task_depends_on(task_id):
     if not other_target:
         abort(400, description=f"task '{other}' not found")
 
-    depends_on = data.get("dependsOn")
-    if not isinstance(depends_on, list):
-        depends_on = []
-    if remove:
-        if other in depends_on:
-            depends_on.remove(other)
-    else:
-        if other not in depends_on:
-            depends_on.append(other)
-    data["dependsOn"] = depends_on
-    now_iso = datetime.now(timezone.utc).isoformat()
-    data.setdefault("history", []).append({
-        "stage": "advisory", "at": now_iso,
-        "detail": f"{'removed' if remove else 'added'} depends-on: {other}",
-    })
-    target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    # The one dependsOn edit (dependency_move.edit_depends_on): the re-file move on archive / hub retire makes the same edit.
+    from dependency_move import edit_depends_on
+    depends_on = edit_depends_on(target, data, remove=[other] if remove else [], add=[] if remove else [other],
+                                 detail=f"{'removed' if remove else 'added'} depends-on: {other}")
     return jsonify({"id": task_id, "dependsOn": depends_on})
 
 

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the settle path in src/pinned-lane.js: when a pinned task leaves
 // the lane (drafting -> review, blocked, etc.), settlePins() turns the lane

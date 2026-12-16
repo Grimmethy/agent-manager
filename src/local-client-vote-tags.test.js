@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Every review vote records who cast it (feature cloud-agent-pool, FF-2b): majorityVote() in local-client.js adds `provider` ('cloud' when OLLAMA_URL is a cloud-providers gateway lane,
 // else 'ollama') and `model` (the model the pass used) to each vote, next to the existing `verdict` and `response`. Same real HTTP stub pattern as local-client-resilience.test.js;

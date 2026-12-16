@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-6: the critical slot records the registered project that holds the critical task, once, at set time (or once at read for an old slot).
 

@@ -25,15 +25,18 @@ const { createRealGitRunner } = require('./git-runner.js');
 const { ungatedMainPushAllowed } = require('./lib/main-push-policy.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
+const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
 const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
+const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 
 // Registers this package's 6 built-in sources FIRST (side effect of the require) -- the
 // consumer's own registration file (ensureRegistered, below) calls updateTaskSource on
 // some of these built-ins (e.g. attaching a custom `apply` to arch_discovery), which
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./lib/apply-core.js');
+const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
 ensureRegistered();
@@ -122,8 +125,32 @@ ensureRegistered();
 // pathspec failure: artifact.files absent AND artifact.file undefined yields
 // [undefined] from `artifact.files || [artifact.file]`. Fails fast with the task
 // id in the message instead of a cryptic git pathspec error.
+// In-process in-flight guard: task ids currently being applied. A re-entrant call for the same task returns early.
+const inFlight = new Set();
 function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath, gitRunner = createRealGitRunner(repoRoot), skipPush = false }) {
+  const key = task && task.id;
+  if (inFlight.has(key)) return { succeeded: false, reason: 'apply already in flight for this task' };
+  inFlight.add(key);
   try {
+    // A branch committed by an earlier pass whose push failed ('applied locally, push pending'): push the kept branch again instead of redoing the apply.
+    if (task && task.pushPending && task.pushPending.branch && gitRunner.branchExists(task.pushPending.branch)) {
+      const kept = task.pushPending.branch;
+      try {
+        gitRunner.push(kept);
+      } catch (pendingErr) {
+        return { succeeded: false, pushPending: true, branch: kept, reason: `push still failing for the kept branch ${kept}: ${pendingErr.message}` };
+      }
+      return { succeeded: true, branch: kept, pushed: true };
+    }
+    // 2026-12-06: an adhoc record whose NEWEST review verdict is 'blocked' was refused by review and is never applied
+    // (a review-blocked premium fix was applied as 'no diff' and moved to done/ ten seconds after the block). It goes
+    // back to blocked/ with the review's own reason.
+    if (task && CODE_DOMAINS.has(task.domain)) {
+      const verdict = newestReviewVerdict(task);
+      if (verdict && verdict.verdict === 'blocked') {
+        return { succeeded: false, status: 'blocked', reason: `review blocked this draft, so it is not applied: ${verdict.detail}`.slice(0, 600) };
+      }
+    }
     if (task.domain === 'secondbrain') {
       const result = applySecondBrainNote({
         implementResponse: task.implementResponse,
@@ -386,6 +413,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     let artifact;
     try {
       artifact = writeArtifact(task, repoRoot, pipelineDir);
+      artifact = emptyDigestSkip(task, artifact) || artifact;
     } catch (writeErr) {
       // checkoutMain + deleteBranch here only ever cleans up the git branch pointer -- it
       // does NOT touch uncommitted working-tree writes (an untracked file persists
@@ -394,6 +422,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // internal rollback of its already-applied items (see apply-group-b.js) by the time
       // it reaches here -- this block is not, and was never sufficient as, the only
       // guarantee against a partial multi-file write surviving a mid-batch failure.
+      // A failed apply rolls its partial writes into a labelled stash first, so the next apply starts clean and nothing is deleted.
+      quarantinePartialWrites({ gitRunner, task });
       if (branchName) {
         abandonBranch();
         // abandonBranch() only moves the branch pointer -- the partial write is still uncommitted in the working tree. Left there it
@@ -434,7 +464,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // its originating brain dump entry as done. 'no-changes-needed' is a genuine no-op and
       // falls through to the succeeded:true path below. Do NOT call abandonBranch() or
       // closeOriginatingBrainDumpEntry() here.
-      if (artifact.emptyDiff === true && task && task.domain === 'adhoc' && (task.adhocResolution === 'implemented' || task.adhocResolution == null)) {
+      if (artifact.emptyDiff === true && task && task.domain === 'adhoc' && task.adhocResolution !== 'no-changes-needed') { // 2026-12-06: any resolution but no-changes-needed (was implemented|null; 'needs-human-decision' slipped through to done)
         return {
           succeeded: false,
           reason: 'empty diff on an implemented adhoc draft: nothing landed',
@@ -467,6 +497,11 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
       return { succeeded: true, doneMarker: artifact.reason };
+    }
+    // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
+    if (artifact && artifact.requeue) {
+      abandonBranch();
+      return { requeue: true, reason: artifact.reason };
     }
     if (artifact && artifact.coordinating) {
       abandonBranch();
@@ -504,6 +539,13 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // HUB0280-04: stamp the task's recorded model compute (tokens, model time) on the log; a missing database or any failure just leaves it off.
     writeTaskLogFile(repoRoot, task, { compute: taskComputeForLog(pipelineDir, task.id) });
     gitRunner.add(filesToAdd);
+    // The commit takes the whole index, so anything already staged beside the reviewed files would ride into the pushed branch unreviewed
+    // (2026-12-13: a branch carried two files the review never saw). Quarantine them in a labelled stash and fail, naming them.
+    const refused = refuseUnreviewedStaged({ gitRunner, filesToAdd, task });
+    if (refused) {
+      abandonBranch();
+      return { succeeded: false, reason: refused.reason };
+    }
 
     const msgPath = path.join(require('os').tmpdir(), `apply-commit-msg-${task.id}.txt`);
     const commitMessage = [
@@ -557,14 +599,20 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // branch for local inspection -- that part of "Implement mode" is still worth
     // keeping, since it's genuinely about convenience, not about hiding the change.
     try {
-      gitRunner.push(branchName);
+      try {
+        gitRunner.push(branchName);
+      } catch (firstPushErr) {
+        // A push that fails right after a good commit is often a server-side or network blip (2026-12-03: 'remote: fatal error in
+        // commit_refs_rules'). Push the kept local branch again before the task goes back for a paid redraft.
+        if (!(typeof gitRunner.retryPush === 'function' && gitRunner.retryPush(branchName))) throw firstPushErr;
+      }
     } catch (pushErr) {
       // Deliberately NOT rolled back, unlike the old behavior here: the commit is
       // real work that already passed review. Deleting the branch because a push
       // attempt failed would be strictly worse than leaving it local for a human (or
       // a later retry) to push by hand -- same reasoning as the direct-to-main path
       // above.
-      return { succeeded: false, branch: branchName, reason: `push failed after commit succeeded (kept local, not rolled back): ${pushErr.message}` };
+      return { succeeded: false, pushPending: true, branch: branchName, reason: `push failed after commit succeeded (kept local, not rolled back): ${pushErr.message}` };
     }
     if (!skipPush) {
       gitRunner.checkoutMain();
@@ -605,8 +653,11 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 
     return { succeeded: true, branch: branchName, pushed: true };
   } catch (e) {
-    const reason = e.stderr ? e.stderr.toString() : e.message;
+    const { cleanApplyStderr } = require('./apply-stderr-filter.js');
+    const reason = e.stderr ? cleanApplyStderr(e.stderr.toString(), e.status) : e.message;
     return { succeeded: false, reason };
+  } finally {
+    inFlight.delete(key);
   }
 }
 
@@ -615,7 +666,102 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
 // from main() so this is unit-testable without spawning the CLI -- see its own inline
 // comment on the apply-failed branch for why the stamping matters, not just the history
 // event.
+// Repo-level apply hold (HUB1303 3/3): an apply that fails on a dirty apply clone is a
+// repo-wide condition, not a per-task draft failure. Hold the repo ONCE (getRepoApplyHold
+// guards repeat writes) and leave the task approved -- no blocked transition for it.
+//
+// HUB1312 4/5: the hold string now NAMES each dirty file, includes the
+// `git update-index --assume-unchanged <path>` fix line for each, and lists the
+// untrack-and-ignore alternative as text only. No git command is executed -- the
+// `update-index` reference appears in hold strings only. Deduplication is the same
+// `setRepoApplyHold` guard that already exists: a no-origin repo yields one
+// 'no origin remote' hold across all queued tasks in the once-per-batch preflight.
+const DIRTY_CLONE_RE = /apply clone is dirty/i;
+
+// Build the hold text for a dirty-clone failure: names each listed runtime file,
+// includes the `git update-index --assume-unchanged <path>` fix line for each, and
+// lists the untrack-and-ignore alternative as text only. No git command is executed.
+function buildDirtyHoldText(files, repo) {
+  const repoLabel = repo || 'unknown repo';
+  const fileLines = (Array.isArray(files) && files.length)
+    ? files.map((f) => `  - ${f}`).join('\n')
+    : '  (none listed)';
+  const fixLines = (Array.isArray(files) && files.length)
+    ? files.map((f) => `git update-index --assume-unchanged ${f}`).join('\n')
+    : '';
+  const parts = [
+    `Hold: dirty apply clone in ${repoLabel}`,
+    '',
+    'Dirty files:',
+    fileLines,
+  ];
+  if (fixLines) {
+    parts.push('', `Fix: run each of the following, then retry:`, fixLines);
+  }
+  parts.push(
+    '',
+    'Alternative (text only, not executed): for each file, `git rm --cached <file>` then add to .gitignore, then retry.',
+  );
+  return parts.join('\n');
+}
+
+// Build the hold text for a no-origin-remote failure. A single such hold is emitted
+// per repo (deduped by setRepoApplyHold) so a no-origin repo yields one 'no origin
+// remote' hold across all queued tasks in the once-per-batch preflight.
+function buildNoOriginHoldText(repo) {
+  const repoLabel = repo || 'unknown repo';
+  return `Hold: no origin remote in ${repoLabel} -- cannot apply without an origin remote.`;
+}
+
+function holdRepoForDirtyClone(result, repo) {
+  repo = repo || result.applyRepoRoot || getConfig().applyRepoRoot;
+  if (!repo) return false;
+  if (!getRepoApplyHold(repo)) {
+    const files = Array.isArray(result.dirtyFiles) ? result.dirtyFiles : [];
+    const noOrigin = !!result.noOrigin;
+    const reason = noOrigin ? 'no-origin-remote' : 'unattributable-dirt';
+    const hold = noOrigin ? buildNoOriginHoldText(repo) : buildDirtyHoldText(files, repo);
+    setRepoApplyHold(repo, { reason, files, hold });
+  }
+  return true;
+}
+
 function recordApplyOutcome(task, result) {
+  if (!result.succeeded && DIRTY_CLONE_RE.test(String(result.reason || ''))) {
+    holdRepoForDirtyClone(result);
+    return 'apply-held';
+  }
+  // Transient remote failure (DNS or connect error, see src/lib/transient-remote-error.js): the
+  // batch never reached the apply step, so the task is retryable, not blocked. Every deferral is
+  // recorded as an 'apply.deferred' history event and counted in transientDeferrals.
+  if (result.transient) {
+    task.status = 'retryable';
+    delete task.blockedStage;
+    delete task.blockedReason;
+    task.transientDeferrals = (task.transientDeferrals || 0) + 1;
+    appendHistoryEvent(task, 'apply.deferred', `host=${result.host || 'unknown'} ${result.gitError || result.reason || ''}`.slice(0, 400));
+    return 'apply-deferred';
+  }
+  // 'Applied locally, push pending' (a good commit whose push failed twice): the record stays in approved/ like a transient remote failure, and the next
+  // apply pass pushes the kept branch (see the top of applyTask) instead of sending the task back for a paid redraft.
+  if (result.pushPending && result.branch) {
+    const first = !task.pushPending;
+    task.status = 'retryable';
+    delete task.blockedStage;
+    delete task.blockedReason;
+    task.pushPending = { branch: result.branch, since: (task.pushPending && task.pushPending.since) || new Date().toISOString(), lastError: String(result.reason || '').slice(0, 400) };
+    if (first) appendHistoryEvent(task, 'apply.push-pending', `applied locally on ${result.branch}, push pending: ${task.pushPending.lastError}`.slice(0, 400));
+    return 'apply-push-pending';
+  }
+  if (result.succeeded && task.pushPending) delete task.pushPending;
+  // The request became the last step of a chain: an ordinary queued task again, not done and not failed.
+  if (result.requeue) {
+    delete task.status;
+    delete task.blockedStage;
+    delete task.blockedReason;
+    appendHistoryEvent(task, 'requeued', result.reason);
+    return 'requeue';
+  }
   // Precedence matches apply-task.sh's move logic: `coordinating` (a decomposed parent
   // that now tracks its sub-tasks) and `needsConfirmation` (a human hold) are both checked
   // before succeeded/failed -- neither reports succeeded:true but neither is a failure.
@@ -716,8 +862,27 @@ function safeApplyCall(fn, label) {
   try {
     return fn();
   } catch (e) {
+    // A transient remote failure (src/lib/transient-remote-error.js) keeps its classification so
+    // recordApplyOutcome can mark the task retryable instead of blocked.
+    if (e && e.transient) {
+      return { succeeded: false, transient: true, host: e.host, gitError: e.gitError, taskIds: e.taskIds, reason: `${label} deferred, remote unreachable: ${e.message}` };
+    }
     return { succeeded: false, reason: `${label} crashed before producing a result: ${e.message}${e.stack ? `\n${e.stack.split('\n').slice(1, 4).join('\n')}` : ''}` };
   }
+}
+
+// Per-project apply working copy (src/apply-workdir.js, docs/apply-workdir.md). Resolves the
+// git-mutating destination for this stage: an explicit AGENT_MANAGER_APPLY_REPO_ROOT wins,
+// 'in-place' (the default) is repoRoot unchanged, and 'dedicated' prepares a separate clone
+// that is reset to origin before each run. The owner checkout is never the 'dedicated' target.
+function prepareApplyRepoRoot(pipelineDir) {
+  const { resolveApplyWorkdir, prepareApplyWorkdir } = require('./apply-workdir.js');
+  const repoRoot = process.env.AGENT_MANAGER_REPO_ROOT;
+  const dest = resolveApplyWorkdir({ repoRoot, pipelineDir, env: process.env });
+  if (dest !== repoRoot && dest !== process.env.AGENT_MANAGER_APPLY_REPO_ROOT) {
+    prepareApplyWorkdir({ repoRoot, workdir: dest });
+  }
+  return dest;
 }
 
 function mainBatch() {
@@ -725,7 +890,8 @@ function mainBatch() {
   // deliberately separate from repoRoot when AGENT_MANAGER_APPLY_REPO_ROOT is set --
   // never the shared interactive checkout, so a human's uncommitted work in repoRoot
   // can't be auto-stashed by this batch's own resetToMain() calls.
-  const { applyRepoRoot, pipelineDir, secondBrainDir, brainDumpPath } = getConfig();
+  const { pipelineDir, secondBrainDir, brainDumpPath } = getConfig();
+  const applyRepoRoot = prepareApplyRepoRoot(pipelineDir);
   const paths = process.argv.slice(3);
   const loaded = [];
   const out = [];
@@ -773,7 +939,7 @@ function mainBatch() {
     const r = results[task.id] || { succeeded: false, reason: 'no batch result produced for this task' };
     recordApplyOutcome(task, r);
     try { fs.writeFileSync(p, JSON.stringify(task, null, 2)); } catch { /* non-fatal, same as single path */ }
-    out.push({ taskId: task.id, path: p, succeeded: !!r.succeeded, needsConfirmation: !!r.needsConfirmation, coordinating: !!r.coordinating, doneMarker: r.doneMarker, reason: r.reason });
+    out.push({ taskId: task.id, path: p, succeeded: !!r.succeeded, needsConfirmation: !!r.needsConfirmation, coordinating: !!r.coordinating, deferred: !!r.transient, doneMarker: r.doneMarker, reason: r.reason });
   }
   process.stdout.write(JSON.stringify({ batch: true, results: out }));
 }
@@ -792,7 +958,8 @@ function main() {
   // deliberately separate from repoRoot when AGENT_MANAGER_APPLY_REPO_ROOT is set --
   // never the shared interactive checkout, so a human's uncommitted work in repoRoot
   // can't be auto-stashed by this apply's own resetToMain() call.
-  const { applyRepoRoot, pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath } = getConfig();
+  const { pipelineDir, secondBrainDir, projectSearchIndexPath, deepDiveAnalysisDir, deepDiveCoveragePath, brainDumpPath } = getConfig();
+  const applyRepoRoot = prepareApplyRepoRoot(pipelineDir);
 
   let task;
   try {
@@ -834,7 +1001,7 @@ function main() {
   process.stdout.write(JSON.stringify(result));
 }
 
-module.exports = { applyTask, recordApplyOutcome, applyDirectToMainBatch, safeApplyCall };
+module.exports = { applyTask, recordApplyOutcome, applyDirectToMainBatch, safeApplyCall, holdRepoForDirtyClone };
 
 if (require.main === module) {
   main();

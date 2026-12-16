@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The watchdog tick (scripts/queue-watcher.sh) must not wait for its slow scripts. MEASURED inside the tick on 2026-12-02 (a 10 minute read-only sample): adhoc-staleness-flag.js 253 s,
 // needs-clarification-triage.js 70 s (and once a 15 minute hang, which froze every trigger and the dead-lane respawn), fix-signature-sweep.js 18.5 s; everything else 9 s or less.

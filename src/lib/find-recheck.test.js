@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // find-recheck.js and recheckFinalEdits (implement-critique.js): the FINAL edit set must apply, in apply order.
 // Run: node --test src/lib/find-recheck.test.js

@@ -81,6 +81,31 @@ function namesDisjointFiles(a, b) {
   return !fb.some((p) => setA.has(p));
 }
 
+// Normalized file-target set for one record: the paths candidateFilePaths extracts from its text, plus its explicit
+// promptContext.newFile create target when it names one. Pure: no I/O.
+function normalizeTargetPath(p) {
+  const s = String(p || '').trim();
+  return s.startsWith('./') ? s.slice(2) : s;
+}
+
+function fileTargetSet(task) {
+  const out = new Set((candidateFilePaths(task) || []).map(normalizeTargetPath).filter(Boolean));
+  const explicit = task && task.promptContext && task.promptContext.newFile;
+  const norm = normalizeTargetPath(explicit);
+  if (norm) out.add(norm);
+  return out;
+}
+
+// Target paths shared by records a and b (intersection of their normalized file-target sets),
+// sorted and de-duplicated. Returns [] when either record is missing or nothing is shared.
+function sharedFileTargets(a, b) {
+  if (!a || !b) return [];
+  const setA = fileTargetSet(a);
+  const shared = [];
+  for (const p of fileTargetSet(b)) if (setA.has(p)) shared.push(p);
+  return shared.sort();
+}
+
 // Blocking index for the Jaccard duplicate decision. It is exact for the threshold:
 // Jaccard >= t implies the two token sets share a token within their prefixes under any
 // fixed global token order (prefix length n - ceil(t*n) + 1). Each record's token set is
@@ -176,4 +201,4 @@ function findDuplicateTask(task, corpus, { relationCheck = true, siblingCheck = 
   return best;
 }
 
-module.exports = { titlesNameDifferentWork, normalizeTaskTokens, dupSimilarityThreshold, bdLineage, buildDupIndex, findDuplicateTask, relatedAsHubAndChild, relatedAsSiblings, namesDisjointFiles };
+module.exports = { titlesNameDifferentWork, normalizeTaskTokens, dupSimilarityThreshold, bdLineage, buildDupIndex, findDuplicateTask, relatedAsHubAndChild, relatedAsSiblings, namesDisjointFiles, sharedFileTargets };

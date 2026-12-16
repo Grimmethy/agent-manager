@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Guard against the 2026-09-03 class of bug, now fixed at the source (2026-09-14):
 // git-runner.js's resetToMain() runs `git stash push -u` before every `git reset --hard`

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // derived-gate.js: deterministic gating for derived_task findings (no model). Evidence and design in the module header.
 // Run: node --test src/derived-gate.test.js

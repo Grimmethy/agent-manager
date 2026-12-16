@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-repo-ensure.js ensureRepo(): clone on first use, fetch at every call, fast-forward only when safe.
 // Real git against temp repos (a local bare origin); the url validator is replaced by an injected one, in tests only. No network, no timers.

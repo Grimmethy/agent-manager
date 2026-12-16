@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // pinned-project-draft.js: the exact argv that drafts a pinned task in the pin's own project. Run: node --test src/pinned-project-draft.test.js
 
@@ -43,7 +44,7 @@ test('unstubbed: the real --env-args CLI resolves a temp registered pipeline and
     const pkg = path.join(root, 'pkg');
     fs.mkdirSync(path.join(pkg, 'src'), { recursive: true });
     fs.mkdirSync(path.join(pkg, 'src', 'lib'), { recursive: true });
-    for (const f of ['pool-projects.js', 'hub-prerequisites.js', 'queue-cache.js']) {
+    for (const f of ['pool-projects.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js']) {
       fs.copyFileSync(path.join(__dirname, f), path.join(pkg, 'src', f));
     }
     fs.copyFileSync(path.join(__dirname, 'lib', 'shared-branch.js'), path.join(pkg, 'src', 'lib', 'shared-branch.js'));

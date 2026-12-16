@@ -44,11 +44,17 @@ function saveState(pipelineDir, st) {
 }
 
 // Finds abandoned done records touched since the last scan (all of them on the first run).
+// Returns { ok: true } on success, or { ok: false, error, doneDir } when doneDir cannot be read.
+// On failure the path is intentionally read-only: it reports the error without mutating st, creating queue/done, or writing state,
+// so st.scannedAtMs is left untouched and the next run retries.
 function scanForAbandoned(doneDir, st) {
   const since = st.scannedAtMs;
   const now = Date.now();
   let names = [];
-  try { names = fs.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return; }
+  try { names = fs.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch (err) {
+    // Intentionally read-only on failure: report the error without touching st, creating directories, or writing state.
+    return { ok: false, error: err.message, doneDir };
+  }
   const known = new Set(st.abandoned);
   for (const f of names) {
     const id = f.slice(0, -5);
@@ -61,6 +67,7 @@ function scanForAbandoned(doneDir, st) {
   }
   st.abandoned = [...known];
   st.scannedAtMs = now - 60000; // a minute of overlap: a write during the scan is seen next time
+  return { ok: true };
 }
 
 function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Date.now(), ttlMs = TTL_MS, limit = LIMIT, dryRun = false, env = process.env }) {
@@ -69,7 +76,12 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   if (String(env.AGENT_MANAGER_ABANDONED_RECHECK || '').trim().toLowerCase() === 'false') return out;
   const doneDir = path.join(pipelineDir, 'queue', 'done');
   const st = loadState(pipelineDir);
-  scanForAbandoned(doneDir, st);
+  const scan = scanForAbandoned(doneDir, st);
+  if (!scan.ok) {
+    out.errors += 1;
+    console.warn(`abandoned-recheck: could not scan ${scan.doneDir}: ${scan.error}`);
+    out.scanError = { doneDir: scan.doneDir, error: scan.error };
+  }
   const due = st.abandoned.filter((id) => !st.checked[id] || now - Date.parse(st.checked[id]) >= ttlMs)
     .sort((a, b) => (Date.parse(st.checked[a]) || 0) - (Date.parse(st.checked[b]) || 0)).slice(0, limit);
   for (const id of due) {

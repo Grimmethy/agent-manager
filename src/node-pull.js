@@ -14,7 +14,7 @@ const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
 
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
-const BACKOFF_CAP_MS = 600000;
+const BACKOFF_CAP_MS = 60000;
 // Give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger.
 const MAX_CONSECUTIVE_FAILURES = 20;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
@@ -47,6 +47,7 @@ function resolveDeps(deps = {}) {
     fetch: deps.fetch || ((...args) => fetch(...args)),
     ensureRepo: deps.ensureRepo || (async () => { throw new Error('ensureRepo dependency is not wired'); }),
     writeAdhoc: deps.writeAdhoc || ((dir, record) => require('./node-intake-server.js').writeAdhoc(dir, record)),
+    archiveOldCopies: deps.archiveOldCopies || ((dir, taskId, log) => require('./node-stale-copies.js').archiveTerminalCopies(dir, taskId, { reason: 'stamped for this node again (escalation)', log })),
     log: deps.log || defaultLog,
     now: deps.now || (() => Date.now()),
     setTimeout: deps.setTimeout || setTimeout,
@@ -69,7 +70,7 @@ function makeState() {
   return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false };
 }
 
-// Records an error: 30 s on the first one, doubling on each consecutive one, capped at 10 minutes.
+// Records an error: 30 s on the first one, doubling on each consecutive one, capped at 60 seconds.
 function failure(d, state, error) {
   state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
   if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
@@ -198,9 +199,18 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
         await releaseLease(d, claimUrl, token, id, body.task.id);
         return failure(d, state, `claim response has no repo.remoteUrl (task ${body.task.id})`);
       }
-      await d.ensureRepo({ remoteUrl });
+      const ensured = await d.ensureRepo({ remoteUrl });
       await ensureTaskTargetRepo(d, body.task, remoteUrl);
       const record = { ...body.task, leasedTo: id };
+      // The node's own checkout of the task's repo, just cloned or fetched (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its agent-manager checkout with the
+      // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
+      if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
+      else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
+      // A task the primary stamped for this node (an escalation, src/node-stamp-task.js) may have old copies here from an earlier attempt on this node; they would mark
+      // the new copy a dead duplicate, so they are archived first (held/stale-copies, nothing deleted).
+      if (body.task.pinnedWorker === id) {
+        try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
+      }
       if (!d.writeAdhoc(pipelineDir, record)) {
         return failure(d, state, `task ${body.task.id} is already queued`);
       }

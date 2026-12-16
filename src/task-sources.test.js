@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
 delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
@@ -1646,6 +1647,40 @@ test('nextAdhocTask claims a hub child once every EARLIER-ordered sibling has ac
   const task = nextAdhocTask();
   assert.ok(task);
   assert.equal(task.id, 'adhoc-update-fact-checker-tests-2');
+});
+
+// 2026-12-15 (owner decision): the claim and the dispatch queue use ONE rule for "is the sibling this piece depends on finished" (src/dependency-release.js).
+// A hub that still shows the sibling as pending-merge no longer holds a piece whose dependency the rule releases.
+test('nextAdhocTask claims a hub piece whose named dependency the dependency rule releases, although the hub still lists that sibling as pending-merge', () => {
+  const dir = makeAdhocFixtureRepo();
+  writeHubFile(dir, {
+    id: 'hub-dep-rule', title: 'x', status: 'coordinating', createdAt: '2026-09-17T00:00:00Z',
+    subTasks: [
+      { id: 'adhoc-dep-rule-0', status: 'pending-merge' },
+      { id: 'adhoc-dep-rule-1', status: 'in-progress' },
+    ],
+  });
+  writeDoneFile(dir, 'adhoc-dep-rule-0', { id: 'adhoc-dep-rule-0', mergedAt: '2026-12-15T00:00:00Z' });
+  writeAdhocFile(dir, 'dep-rule-1.json', { id: 'adhoc-dep-rule-1', title: 'Second piece', parentHub: 'hub-dep-rule', dependsOn: ['adhoc-dep-rule-0'] });
+  const { nextAdhocTask } = freshTaskSources(dir);
+  const task = nextAdhocTask();
+  assert.ok(task, 'the claim agrees with the dependency rule');
+  assert.equal(task.id, 'adhoc-dep-rule-1');
+});
+
+test('nextAdhocTask still skips a hub piece whose named dependency the dependency rule does not release', () => {
+  const dir = makeAdhocFixtureRepo();
+  writeHubFile(dir, {
+    id: 'hub-dep-rule2', title: 'x', status: 'coordinating', createdAt: '2026-09-17T00:00:00Z',
+    subTasks: [
+      { id: 'adhoc-dep-rule2-0', status: 'pending-merge' },
+      { id: 'adhoc-dep-rule2-1', status: 'in-progress' },
+    ],
+  });
+  writeDoneFile(dir, 'adhoc-dep-rule2-0', { id: 'adhoc-dep-rule2-0' });
+  writeAdhocFile(dir, 'dep-rule2-1.json', { id: 'adhoc-dep-rule2-1', title: 'Second piece', parentHub: 'hub-dep-rule2', dependsOn: ['adhoc-dep-rule2-0'] });
+  const { nextAdhocTask } = freshTaskSources(dir);
+  assert.equal(nextAdhocTask(), null);
 });
 
 test('nextAdhocTask claims the FIRST sub-task of a hub even while later siblings do not exist yet -- nothing earlier to wait on', () => {
@@ -4140,4 +4175,34 @@ test('isDependencySatisfied: return value is always a boolean', () => {
   assert.equal(typeof isDependencySatisfied(dir, ''), 'boolean');
   assert.equal(typeof isDependencySatisfied(dir, null), 'boolean');
   assert.equal(typeof isDependencySatisfied(dir, undefined), 'boolean');
+});
+
+test('nextBrainDumpSortTask sorts an owner-captured entry before older machine-filed findings and stamps ownerCaptured (2026-12-07)', () => {
+  const dir = makeBrainDumpFixtureRepo();
+  fs.writeFileSync(process.env.AGENT_MANAGER_BRAIN_DUMP_PATH, JSON.stringify({
+    entries: [
+      { id: 'bd-1', rawText: 'older machine finding', status: 'captured', raisedBy: 'side-finding-sweep' },
+      { id: 'bd-2', rawText: 'another machine finding', status: 'captured', raisedBy: 'pipeline_debrief' },
+      { id: 'bd-3', rawText: 'the owner\'s note', status: 'captured' },
+      { id: 'bd-4', rawText: 'a later owner note', status: 'captured' },
+    ],
+  }));
+  const { nextBrainDumpSortTask } = freshTaskSources(dir);
+  const task = nextBrainDumpSortTask();
+  assert.equal(task.id, 'brain-dump-sort-bd-3');
+  assert.equal(task.ownerCaptured, true);
+});
+
+test('nextBrainDumpSortTask with only machine-filed entries takes the oldest and does not stamp ownerCaptured', () => {
+  const dir = makeBrainDumpFixtureRepo();
+  fs.writeFileSync(process.env.AGENT_MANAGER_BRAIN_DUMP_PATH, JSON.stringify({
+    entries: [
+      { id: 'bd-1', rawText: 'older machine finding', status: 'captured', raisedBy: 'side-finding-sweep' },
+      { id: 'bd-2', rawText: 'newer machine finding', status: 'captured', raisedBy: 'side-finding-sweep' },
+    ],
+  }));
+  const { nextBrainDumpSortTask } = freshTaskSources(dir);
+  const task = nextBrainDumpSortTask();
+  assert.equal(task.id, 'brain-dump-sort-bd-1');
+  assert.equal('ownerCaptured' in task, false);
 });

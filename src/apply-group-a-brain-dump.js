@@ -159,6 +159,15 @@ function loadBrainDump(filePath) {
   return data;
 }
 
+// Postcondition read-back (HUB1207 1/2): after a success-path status write, re-read the
+// brain-dump store synchronously, locate the entry by id, and confirm its status equals the
+// value just written. Read and parse errors are NOT caught here -- they propagate to the caller.
+function entryStatusPersisted(brainDumpPath, brainDumpEntryId, expectedStatus) {
+  const data = JSON.parse(fs.readFileSync(brainDumpPath, 'utf8'));
+  const entry = Array.isArray(data.entries) ? data.entries.find((e) => e && e.id === brainDumpEntryId) : null;
+  return !!entry && entry.status === expectedStatus;
+}
+
 function findEntry(data, entryId) {
   return data.entries.find((e) => e && e.id === entryId) || null;
 }
@@ -390,6 +399,9 @@ function queueResearchTask(ctx) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, brainDumpEntryId, 'actioned')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId };
+  }
   return { file: fullPath, queuedTaskId: queuedId, researchQueued: true };
 }
 
@@ -587,6 +599,9 @@ function writeAdhocTask(ctx, matchedProject, built, adhocDir) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, ctx.brainDumpEntryId, 'actioned')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId: ctx.brainDumpEntryId };
+  }
   return { file: path.join(adhocDir, `${queuedId}.json`), queuedTaskId: queuedId, queuedProject: matchedProject.label };
 }
 
@@ -629,6 +644,9 @@ function filePassiveNote(ctx) {
   fs.mkdirSync(path.dirname(brainDumpPath), { recursive: true });
   writeJsonAtomicSync(brainDumpPath, data);
 
+  if (!entryStatusPersisted(brainDumpPath, ctx.brainDumpEntryId, 'sorted')) {
+    return { success: false, reason: 'postcondition-failed', brainDumpEntryId: ctx.brainDumpEntryId };
+  }
   return { file: fullPath };
 }
 
@@ -739,6 +757,7 @@ function applyBrainDumpSort({ implementResponse, task, brainDumpPath, secondBrai
   }
 
   const filed = filePassiveNote(ctx);
+  if (filed.success === false) return filed;
   // JournalForge keep-and-resurface handoff (journal loop). Runs only AFTER the vault note is
   // filed, and can never change the filing or the sort result: any failure is caught here.
   try {
