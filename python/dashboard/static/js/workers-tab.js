@@ -447,6 +447,7 @@ async function renderWorkers(isPoll) {
   if (isStale()) return;
   if (instances.length === 0) { main.innerHTML = '<div class="empty">No instances found -- is the pipeline running?</div>'; return; }
   const ctx = { workerModels, overrides, assignableByInstance, assignableFetchFailedIds, assignableLoadingIds, selectedWorkerTaskType, gpuSessionActive, costByInstance, pendingWorkerAssign, expandedWorkerId, recentTasks };
+  lastWorkersCtx = ctx;
   // Preserve scroll position across the full innerHTML replace below -- same isPoll
   // "don't yank state out from under the operator" reasoning as the dropdown guard
   // above, needed here because the completed-tasks log (renderCompletedTasksSection)
@@ -509,6 +510,62 @@ async function renderWorkers(isPoll) {
   });
   if (typeof wireWorkersViewToggle === 'function') wireWorkersViewToggle(main);
   updateStaleTimers();
+}
+
+// HUB1338 2/3: the render context of the last full renderWorkers draw, reused by
+// patchWorkerCards so a single card is rebuilt with the same inputs as the full tab.
+let lastWorkersCtx = null;
+
+// Re-renders only the named worker cards (matched by .worker-card[data-instance-id]).
+// One /api/instances fetch covers the whole list; each card node is swapped in place,
+// so sibling cards keep their DOM nodes. A missing node is logged and skipped. If the
+// fetch fails, cards are left unchanged and renderWorkers(true) runs once as fallback.
+// Adds no timer and no polling: it runs only when a caller asks for it.
+async function patchWorkerCards(instanceIds) {
+  let instances;
+  try {
+    instances = await fetchJson('/api/instances');
+  } catch (e) {
+    console.error('patchWorkerCards: /api/instances fetch failed; cards left unchanged', e);
+    renderWorkers(true);
+    return;
+  }
+  if (!lastWorkersCtx) {
+    console.warn('patchWorkerCards: no prior full render to take card context from; skipping');
+    return;
+  }
+  const main = document.getElementById('main');
+  const fetchedAt = Date.now();
+  const ctx = Object.assign({}, lastWorkersCtx, {
+    assignableByInstance: {},
+    assignableFetchFailedIds: new Set(),
+    assignableLoadingIds: new Set(),
+  });
+  instances.filter(canAssignTask).forEach((inst) => {
+    const st = workerAssignableState(inst.instanceId);
+    ctx.assignableByInstance[inst.instanceId] = st.items;
+    if (st.failed) ctx.assignableFetchFailedIds.add(inst.instanceId);
+    if (st.loading) ctx.assignableLoadingIds.add(inst.instanceId);
+  });
+  for (const id of instanceIds) {
+    const inst = instances.find((i) => i.instanceId === id);
+    if (!inst) {
+      console.warn('patchWorkerCards: instance not in /api/instances, skipping', id);
+      continue;
+    }
+    const node = main && main.querySelector(`.worker-card[data-instance-id="${escapeAttr(id)}"]`);
+    if (!node) {
+      console.warn('patchWorkerCards: no rendered card for', id, '-- skipping');
+      continue;
+    }
+    inst._fetchedAtMs = fetchedAt;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = renderWorkerCard(inst, ctx).trim();
+    const fresh = tmp.firstElementChild;
+    if (!fresh) continue;
+    node.replaceWith(fresh);
+    fresh.onclick = () => toggleWorkerExpand(fresh.dataset.instanceId);
+  }
 }
 
 function fmtDuration(sec) {
