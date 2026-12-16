@@ -507,30 +507,66 @@ def _compute_queue_page(qdir, state, source_filter, offset, limit):
 # lock (held across the compute) means a cold call computes once and overlapping callers
 # share that result. Separate from _summary_lock so a slow adhoc compute never blocks /api/summary.
 _ADHOC_TTL_S = 3.0
-_adhoc_state = {}  # (include_done, str(qdir)) -> (monotonic time, tasks list)
+_adhoc_state = {}  # (include_done, tuple of queue dirs) -> (monotonic time, (per_project, projectErrors, skipped))
 _adhoc_lock = threading.Lock()
 
 
 @shared_misc_bp.route("/api/adhoc-tasks")
 def api_adhoc_tasks():
-    from app import queue_dir
-    qdir = queue_dir()
-    if not qdir:
-        return jsonify({"tasks": []})
+    # Adhoc rows merged across every registered project's queue. ?project=<label> narrows
+    # to one project (other projects' rows go to filteredOut); ?project=all or absent keeps all.
+    # Unknown project -> 400 naming the registered ones. Per-project compute failures go to
+    # projectErrors and rejected records to skipped; neither stops the other projects.
+    from app import logger, read_project_registry
+    from routes.adhoc_project_merge import ALL, merge_adhoc_projects
     include_done = request.args.get("includeDone") == "1"
-    key = (include_done, str(qdir))
+    project = request.args.get("project") or ALL
+    projects = []
+    seen = set()
+    for entry in read_project_registry():
+        if not isinstance(entry, dict):
+            continue
+        label = entry.get("label")
+        pipeline = entry.get("pipelineDir")
+        if not label or not pipeline or label in seen:
+            continue
+        qdir = Path(pipeline) / "queue"
+        if not qdir.is_dir():
+            continue
+        seen.add(label)
+        projects.append({"label": label, "repoRoot": entry.get("repoRoot"), "qdir": qdir})
+    key = (include_done, tuple(str(p["qdir"]) for p in projects))
     with _adhoc_lock:
         hit = _adhoc_state.get(key)
         if hit and time.monotonic() - hit[0] < _ADHOC_TTL_S:
-            tasks = hit[1]
+            per_project, project_errors, skipped = hit[1]
         else:
-            tasks = _compute_adhoc_tasks(qdir, include_done)
-            _adhoc_state[key] = (time.monotonic(), tasks)
-    return jsonify({"tasks": tasks})
+            per_project, project_errors, skipped = {}, [], []
+            for p in projects:
+                try:
+                    rows, rejected = _compute_adhoc_tasks(p["qdir"], include_done)
+                except Exception as exc:
+                    logger.exception("adhoc tasks: project %s failed", p["label"])
+                    project_errors.append({"project": p["label"], "error": str(exc)})
+                    continue
+                per_project[p["label"]] = rows
+                skipped.extend({"project": p["label"], **r} for r in rejected)
+            _adhoc_state[key] = (time.monotonic(), (per_project, project_errors, skipped))
+    try:
+        merged = merge_adhoc_projects(
+            [{"label": p["label"], "repoRoot": p["repoRoot"]} for p in projects], per_project, project)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({
+        "tasks": merged["rows"],
+        "filteredOut": merged["filteredOut"]["items"],
+        "skipped": skipped,
+        "projectErrors": project_errors,
+    })
 
 
 def _compute_adhoc_tasks(qdir, include_done):
-    """Uncached traversal behind api_adhoc_tasks; returns the sorted list of adhoc task rows."""
+    """Uncached traversal behind api_adhoc_tasks; returns (sorted adhoc task rows, skipped records rejected by is_task_record)."""
     """Every domain:'adhoc' task across the whole pipeline, in one flat list, with
     whichever queue state it's currently sitting in -- the cross-cutting view
     api_task_anywhere already has the right traversal shape for (drafting/ first,
@@ -587,6 +623,7 @@ def _compute_adhoc_tasks(qdir, include_done):
         }
 
     tasks = []
+    skipped = []
 
     adhoc_dir = qdir / "adhoc"
     if adhoc_dir.is_dir():
@@ -600,6 +637,7 @@ def _compute_adhoc_tasks(qdir, include_done):
         for f in drafting_root.rglob("*.json"):
             data = read_json_safe(f)
             if not is_task_record(data):
+                skipped.append({"file": str(f.relative_to(qdir)), "reason": "not a task record (needs title and createdAt)"})
                 logger.warning("skipping non-task JSON in drafting scan: %s", f)
                 continue
             task_id = data.get("id", f.stem)
@@ -624,7 +662,7 @@ def _compute_adhoc_tasks(qdir, include_done):
 
     fill_dependency_status(tasks)
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
-    return tasks
+    return tasks, skipped
 
 
 # /api/summary is polled every 5s per open browser tab and used to json-parse every record in
