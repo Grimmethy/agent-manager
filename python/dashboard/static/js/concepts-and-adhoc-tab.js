@@ -11,7 +11,9 @@ function conceptsAdhocDefaultDeps() {
   };
 }
 
-function renderAdhocTasksTable(main, tasks, deps) {
+function renderAdhocTasksTable(main, tasks, deps, opts = {}) {
+  const { project, projectErrors, hiddenMessage } = opts;
+  const activeProject = project || '';
   const rows = tasks.map(t => {
     const isAwaitingConfirm = t.state === 'awaiting-confirm';
     const rowClass = isAwaitingConfirm ? 'clickable adhoc-awaiting-confirm-row' : 'clickable';
@@ -24,14 +26,31 @@ function renderAdhocTasksTable(main, tasks, deps) {
     const dependsHtml = (t.dependsOn && t.dependsOn.length)
       ? `<div class="meta" style="color:var(--warn)">⏳ depends on: ${t.dependsOn.map((d) => `${deps.escapeHtml(d.id)}${d.satisfied ? ' (merged)' : ' (not yet merged)'}`).join(', ')}</div>`
       : '';
+    const projectCell = `<td>${deps.escapeHtml(t.project || '—')}</td>`;
+    const repoName = t.repo || 'unknown';
+    const repoCell = `<td><span class="chip">${deps.escapeHtml(repoName)}</span></td>`;
+    const isOwnProject = !activeProject || t.project === activeProject;
+    const actionCell = isOwnProject
+      ? `<td><button data-adhoc-action="${deps.escapeAttr(t.id)}" data-action="view">View</button></td>`
+      : `<td><button class="is-disabled" disabled>switch project to act</button></td>`;
     return `<tr class="${rowClass}" data-id="${deps.escapeAttr(t.id)}">
-      <td>${deps.escapeHtmlBright(t.title)}${excerptHtml}${dependsHtml}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}</td>
+      ${projectCell}${repoCell}<td>${deps.escapeHtmlBright(t.title)}${excerptHtml}${dependsHtml}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}</td>
       <td><span class="badge ${badgeClass}">${deps.escapeHtml(deps.adhocStateLabel(t.state))}</span>${isAwaitingConfirm ? ' <strong>-- needs your review</strong>' : ''}</td>
-      <td>${deps.escapeHtml(when)}</td>
+      <td>${deps.escapeHtml(when)}</td>${actionCell}
     </tr>`;
   }).join('');
   const footer = `<div class="meta" style="padding:12px 4px">Showing ${tasks.length} adhoc task${tasks.length === 1 ? '' : 's'}.</div>`;
-  main.innerHTML = `<table><thead><tr><th>Title</th><th>State</th><th>Created</th></tr></thead><tbody>${rows}</tbody></table>${footer}`;
+  const hiddenChip = hiddenMessage
+    ? `<span class="chip-warn hidden-chip" style="white-space:break-spaces;max-width:375px;display:inline-block">Hidden: ${deps.escapeHtml(hiddenMessage)}</span>`
+    : '';
+  const failedCount = (projectErrors || []).length;
+  const failedChips = failedCount > 0
+    ? `<span class="chip-warn" style="white-space:break-spaces;max-width:375px;display:inline-block">${deps.escapeHtml(`${failedCount} projects failed to load`)}</span>`
+    : '';
+  const banner = (hiddenChip || failedChips)
+    ? `<div class="meta" style="padding:4px 4px">${hiddenChip}${failedChips}</div>`
+    : '';
+  main.innerHTML = `<table><thead><tr><th>Project</th><th>Repo</th><th>Title</th><th>State</th><th>Created</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>${banner}${footer}`;
   main.querySelectorAll('tr.clickable').forEach(row => {
     row.onclick = () => deps.openTaskAnywhere(row.dataset.id);
   });
@@ -40,21 +59,45 @@ function renderAdhocTasksTable(main, tasks, deps) {
 async function renderAdhocTasksTab() {
   const main = document.getElementById('main');
   const isStale = renderStaleCheck();
-  let tasks;
+  // Pick the active project: prefer the tab's own selector (data-adhoc-project),
+  // fall back to the page's active-project selector (data-active-project), then
+  // leave empty so the fetch is unfiltered.
+  const selector = main.querySelector('[data-adhoc-project]')
+    || document.querySelector('[data-active-project]');
+  const activeProject = selector ? (selector.value || '') : '';
+  const fetchUrl = activeProject
+    ? `/api/adhoc-tasks?project=${encodeURIComponent(activeProject)}`
+    : '/api/adhoc-tasks';
+  let body;
   try {
-    const resp = await fetchJson('/api/adhoc-tasks');
-    tasks = resp.tasks;
+    body = await fetchJson(fetchUrl);
   } catch (e) {
     if (isStale()) return;
     main.innerHTML = `<div class="empty">Error loading adhoc tasks: ${e.message}</div>`;
     return;
   }
   if (isStale()) return;
+  const tasks = body.tasks || [];
   if (tasks.length === 0) {
     main.innerHTML = '<div class="empty">No adhoc tasks right now.</div>';
     return;
   }
-  renderAdhocTasksTable(main, tasks, conceptsAdhocDefaultDeps());
+  renderAdhocTasksTable(main, tasks, conceptsAdhocDefaultDeps(), {
+    project: activeProject,
+    projectErrors: body.projectErrors || [],
+    hiddenMessage: buildHiddenMessage(body.filteredOut),
+  });
+}
+
+function buildHiddenMessage(filteredOut) {
+  if (!filteredOut || !filteredOut.items || filteredOut.items.length === 0) return '';
+  const ids = filteredOut.items.map((r) => {
+    if (r && r.id) return r.id;
+    if (r && r.project) return `${r.project}:${r.id || ''}`;
+    return String(r || '');
+  }).join(', ');
+  const count = filteredOut.count || filteredOut.items.length;
+  return `${count}: ${ids}`;
 }
 
 // Per-concept special panels, keyed by concept ID. Concepts not listed here get no special panel.
