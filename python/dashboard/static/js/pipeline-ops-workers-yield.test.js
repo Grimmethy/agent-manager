@@ -76,3 +76,28 @@ test('model names are escaped, and a card without the field shows no investigati
   assert.doesNotMatch(withInv({ state: 'ok', mode: 'on', models: [{ model: '<img src=x>', closedAlone: 1, failed: 0 }] }), /<img/);
   assert.doesNotMatch(card(ok()), /po-worker-investigation/);
 });
+
+// The failures by stop facts (payload.report.topGroups): one tap-open row per group, only when the report has the groups.
+const groups = [{ key: 'blocked | after review-started | draft implemented | REJECT', count: 12, taskIds: ['t1', 't2'] }, { key: 'needs-clarification | after plan-rejected', count: 3, taskIds: ['u1', 'u2', 'u3'] }];
+
+test('the card lists the groups largest first, each a row that opens on tap to its task ids', () => {
+  const html = card(ok({ hasGroups: true, topGroups: groups, groupCount: 2 }));
+  assert.match(html, /First-try failures by stop facts \(tap a row for its task ids\)/);
+  assert.match(html, /<details[^>]*><summary[^>]*>12 × blocked \| after review-started \| draft implemented \| REJECT<\/summary><div[^>]*>t1, t2 \+10 more \(yield-report\.json has all\)<\/div><\/details>/);
+  assert.ok(html.indexOf('12 × blocked') < html.indexOf('3 × needs-clarification'));
+  assert.match(html, /<details[^>]*><summary[^>]*>3 × needs-clarification[^<]*<\/summary><div[^>]*>u1, u2, u3<\/div>/, 'no "more" note when every id is shown');
+  assert.doesNotMatch(html, /more groups/);
+});
+
+test('groups beyond the shown ones are counted, an old report has no group block, and an empty one says so', () => {
+  assert.match(card(ok({ hasGroups: true, topGroups: groups, groupCount: 9 })), /\+7 more groups/);
+  assert.doesNotMatch(card(ok()), /stop facts|<details|more groups/);
+  assert.doesNotMatch(card(ok({ hasGroups: false, topGroups: groups, groupCount: 2 })), /stop facts|<details|more groups/, 'groups are shown only when the report has the groups field');
+  assert.match(card(ok({ hasGroups: true, topGroups: [], groupCount: 0 })), /No first-try failures to group\./);
+});
+
+test('group text is escaped and a one-column layout is kept', () => {
+  const html = card(ok({ hasGroups: true, topGroups: [{ key: '<img src=x>', count: 1, taskIds: ['<b>'] }], groupCount: 1 }));
+  assert.doesNotMatch(html, /<img|<b>/);
+  assert.match(html, /overflow-wrap:anywhere/);
+});
