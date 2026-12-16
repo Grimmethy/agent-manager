@@ -253,3 +253,64 @@ test('a task naming a large file puts its size in the split hint', async () => {
   await runPreliminaryDecomposeGate(task, ctx);
   assert.match(hint, /Size facts[\s\S]*src\/local-draft\.js: \d+ lines/);
 });
+
+// ---- a split that leaves an acceptance line uncovered is made again before review (owner 2026-12-15, first-pass stage 1) ----
+// A split plugin that answers each call with the next of `splits` (a split is { subTasks }, or null for "no usable split") and records the hint it was given.
+async function withSplits(splits, run) {
+  const { getDecomposePassRunner, setDecomposePassRunner } = require('../decompose-pass-route.js');
+  const saved = getDecomposePassRunner();
+  const hints = [];
+  setDecomposePassRunner({ runDecomposePass: async (task) => { hints.push(task._decomposeHint || ''); return splits.shift() || null; } });
+  const ctx = { maybeLocked: async (_l, fn) => fn(), resolvedCallIsLocal: true, resolvedLocalCall: async () => ({ response: '' }) };
+  try { return { verdict: await run(ctx), hints }; } finally { setDecomposePassRunner(saved); }
+}
+const step = (title, covers) => ({ title, rawText: `${title}: do it.`, ...(covers ? { covers } : {}) });
+const splitTask = (extra = {}) => ({ promptContext: { raisedFrom: 'adhoc:x', acceptanceCriteria: ['the list shows held rows', 'a failed fetch keeps the rows'] }, ...extra });
+
+test('a split that leaves an acceptance line uncovered is redone with the gap, and the covered redo is the one used', async () => {
+  const task = splitTask();
+  const gap = { subTasks: [step('one', [1]), step('two', [1])] };
+  const whole = { subTasks: [step('one', [1]), step('two', [2])] };
+  const { verdict, hints } = await withSplits([gap, whole], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict, true);
+  assert.equal(hints.length, 2);
+  assert.match(hints[1], /rejected by review[\s\S]*split-covers/);
+  assert.deepEqual(task.subTaskProposals.map((s) => s.covers), [[1], [2]]);
+  assert.ok(task.history.some((e) => /split redone before review \(1\/2\)/.test(e.detail)));
+  assert.match(task.implementResponse, /spans 2 independent pieces/);
+});
+
+test('a covered split is asked for once and goes to review unchanged', async () => {
+  const task = splitTask();
+  const { verdict, hints } = await withSplits([{ subTasks: [step('one', [1]), step('two', [2])] }], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict, true);
+  assert.equal(hints.length, 1);
+  assert.ok(!(task.history || []).some((e) => /split redone/.test(e.detail)));
+});
+
+test('a split with no Covers lines, or a request with a recorded decision, is not redone', async () => {
+  const noCovers = splitTask();
+  const a = await withSplits([{ subTasks: [step('one'), step('two')] }], (ctx) => runPreliminaryDecomposeGate(noCovers, ctx));
+  assert.equal(a.hints.length, 1);
+  const decided = splitTask();
+  decided.promptContext.rawText = 'Do it.\n\nHUMAN DESIGN DECISION: line 2 moves out of this task.';
+  const b = await withSplits([{ subTasks: [step('one', [1]), step('two', [1])] }], (ctx) => runPreliminaryDecomposeGate(decided, ctx));
+  assert.equal(b.hints.length, 1);
+  assert.equal(decided.subTaskProposals.length, 2);
+});
+
+test('a redo that gives no usable split keeps the split already made, and a gap that stays is redone only up to the retry limit', async () => {
+  const { MAX_LOCAL_REJECT_RETRIES } = require('../reject-retry-check.js');
+  const gap = () => ({ subTasks: [step('one', [1]), step('two', [1])] });
+  const none = splitTask();
+  const a = await withSplits([gap(), null], (ctx) => runPreliminaryDecomposeGate(none, ctx));
+  assert.equal(a.verdict, true);
+  assert.deepEqual(none.subTaskProposals.map((s) => s.covers), [[1], [1]], 'review is the backstop');
+  const oneStep = splitTask();
+  await withSplits([gap(), { subTasks: [step('only', [1])] }], (ctx) => runPreliminaryDecomposeGate(oneStep, ctx));
+  assert.deepEqual(oneStep.subTaskProposals.map((s) => s.covers), [[1], [1]], 'a one-step redo is not a split');
+  const stays = splitTask();
+  const b = await withSplits([gap(), gap(), gap(), gap()], (ctx) => runPreliminaryDecomposeGate(stays, ctx));
+  assert.equal(b.hints.length, 1 + MAX_LOCAL_REJECT_RETRIES);
+  assert.equal(stays.adhocResolution, 'decompose');
+});
