@@ -16,6 +16,7 @@ const { resolveBareFilename } = require('./task-anchor-files.js');
 
 const MAP_REL = 'docs/agents/codebase-map.md';
 const MIN_TOKEN_LENGTH = 3;
+const MAP_MIN_SCORE = 2;
 const DEFAULT_MAX_FILES = 6;
 
 const STOPWORDS = new Set([
@@ -116,7 +117,8 @@ function matchCodebaseMap({ repoRoot, taskText, maxFiles, withCitations } = {}) 
     let fileHits = 0;
     for (const c of row.cited) fileHits += overlapCount(taskTokens, basenameTokens(c.path));
     const score = labelHits + fileHits;
-    if (score > 0) scored.push({ row, score });
+    const passesThreshold = score >= MAP_MIN_SCORE || labelHits > 0;
+    if (passesThreshold) scored.push({ row, score });
   }
   scored.sort((a, b) => (b.score - a.score) || (a.row.order - b.row.order));
 
