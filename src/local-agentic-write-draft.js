@@ -632,7 +632,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     'If RESOLUTION: implemented -- follow with a short (2-4 sentence) plain-English summary of what you did.',
     ...(Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length ? [
-      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result; if you genuinely could not check one, write `-- could not check --` and say why on that line.',
+      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check.',
     ] : []),
     '',
     'If RESOLUTION: no-changes-needed -- follow with a short summary, then an "Already covered:" block: one line per concrete object the request names, as `<object> -- <path>:<symbol>`. If you cannot fill in a real file:symbol for every object, it is NOT no-changes-needed.',
@@ -980,6 +980,41 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
       };
     }
+    // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
+    // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
+    const followNote = !uncapped ? checkFollowUpNote(task, result) : '';
+    const followLeft = LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
+    if (followNote && followLeft > 0) {
+      const followSink = {};
+      let followed = null;
+      try {
+        followed = await recordIfThrows(runPlan({
+          prompt: `${runPrompt}\n\n${followNote}`,
+          maxTurns: followLeft,
+          source: task.source,
+          taskId: task.id,
+          stage: 'agentic-write',
+          allowWrite: true,
+          usageSink: followSink,
+          primaryRoot: worktreeDir,
+          readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
+          forceSummaryOnCap: true,
+          orientTurnLimit,
+          leafMustEdit: leafDecomposeLocked(task),
+        }), followSink, (partial) => modelStatsSafe(recordModelCall, {
+          taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+          startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+        }));
+      } catch (e) { if (isForgePause(e)) throw e; followed = null; }
+      if (followed && /RESOLUTION:\s*implemented/i.test(String(followed.response || followed.text || ''))) {
+        appendHistoryEvent(task, 'implement-started', `adhoc: one more pass before review for ${followNote.split('\n')[0].slice(0, 160)}`);
+        result = {
+          ...followed,
+          turnsUsed: (Number(result.turnsUsed) || 0) + (Number(followed.turnsUsed) || 0),
+          toolCallLog: [...(result.toolCallLog || []), ...(followed.toolCallLog || [])],
+        };
+      }
+    }
     task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
   });
@@ -1015,6 +1050,43 @@ function isPrematureBudgetExhausted(result, maxTurns) {
   return turnsUsed < PREMATURE_BUDGET_EXHAUSTED_FRACTION * maxTurns;
 }
 
+// A finished draft whose Acceptance block says `-- could not check --` for something the sandbox could run, or whose last edit came after its last run,
+// gets one more pass before review (owner 2026-12-15, first-pass stage 1: 12 of 40 rejected code drafts had a could-not-check line against 18 of 395 approved;
+// in 4 cases the draft claimed passing tests that the review's own run showed failing). Pure: result -> the note for that pass, or ''.
+const SANDBOX_LIMIT_RE = /\b(network|internet|offline|online|root|sudo|another machine|other machine|remote|browser|gpu|credentials?|secrets?|api[ -]?keys?|tokens?|live|production|server|service|dashboard|owner|human|person|phone)\b/i;
+function couldNotCheckLines(text) {
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    if (!/--\s*could not check\s*--/i.test(line) && !/could not check/i.test(line)) continue;
+    if (!/^\s*(?:[-*]|\d+[.)])\s+/.test(line)) continue;
+    if (SANDBOX_LIMIT_RE.test(line.replace(/--\s*could not check\s*--/i, ''))) continue;
+    out.push(line.trim());
+  }
+  return out;
+}
+function editedAfterLastRun(toolCallLog) {
+  let lastRun = -1; let lastEdit = -1;
+  (Array.isArray(toolCallLog) ? toolCallLog : []).forEach((c, i) => {
+    if (!c || !c.tool) return;
+    if (c.tool === 'run_bash') lastRun = i;
+    else if (c.tool === 'edit_file' || c.tool === 'write_file') lastEdit = i;
+  });
+  return lastEdit > -1 && lastEdit > lastRun;
+}
+function checkFollowUpNote(task, result) {
+  if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
+  const text = String((result && (result.response || result.text || result.summary)) || '');
+  if (!/RESOLUTION:\s*implemented/i.test(text)) return '';
+  const lines = couldNotCheckLines(text);
+  const stale = editedAfterLastRun(result && result.toolCallLog);
+  if (!lines.length && !stale) return '';
+  return [
+    lines.length ? `Your Acceptance block says could not check for ${lines.length} line(s) that this sandbox can run:\n${lines.map((l) => `- ${l}`).join('\n')}\nRun those checks now with run_bash and report the real result.` : '',
+    stale ? 'Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.' : '',
+    'Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.',
+  ].filter(Boolean).join('\n');
+}
+
 // Build the prompt for a resume call: original prompt plus a short nudge telling the
 // model how many turns remain and asking it to continue. The turnsLeft count is the
 // integer number of turns the model gets to finish (maxTurns - turnsUsed from the prior
@@ -1035,6 +1107,7 @@ function buildResumePrompt(prompt, turnsLeft) {
 module.exports = {
   priorOrientationBlock,
   draftAdhocViaLocalAgenticWrite, isEnabled, buildWriteAgenticPrompt, LOCAL_AGENTIC_WRITE_MAX_TURNS, PREMATURE_BUDGET_EXHAUSTED_FRACTION, budgetBlockEnabled, buildTimeBudgetLine,
+  couldNotCheckLines, editedAfterLastRun, checkFollowUpNote,
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,
