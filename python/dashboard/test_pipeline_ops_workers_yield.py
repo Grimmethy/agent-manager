@@ -62,7 +62,31 @@ class YieldCard(unittest.TestCase):
         self.assertTrue(got["configured"])
         self.assertEqual(got["report"], {"state": "ok", "generatedAt": stamp(60), "ageS": 60, "pass": 12, "decided": 30, "pending": 2,
                                          "topCauses": [{"cause": "c", "count": 9}, {"cause": "a", "count": 2}, {"cause": "b", "count": 2}], "causeCount": 4,
-                                         "wouldPass": 4, "unreadable": 4})
+                                         "wouldPass": 4, "unreadable": 4, "hasGroups": False, "topGroups": [], "groupCount": 0})
+
+    def test_the_groups_of_failed_first_builds_are_passed_on_largest_first_with_a_few_ids(self):
+        groups = [{"key": "k-small", "count": 1, "taskIds": ["z"]}, {"key": "k-big", "count": 12, "taskIds": [f"t{i}" for i in range(12)]},
+                  {"key": "k-b", "count": 2, "taskIds": ["x", "y"]}, {"key": "k-a", "count": 2, "taskIds": ["p", "q"]}]
+        self.write(report(groups=groups))
+        got = self.build()["report"]
+        self.assertTrue(got["hasGroups"])
+        self.assertEqual(got["groupCount"], 4)
+        self.assertEqual([g["key"] for g in got["topGroups"]], ["k-big", "k-a", "k-b"])
+        self.assertEqual(got["topGroups"][0]["count"], 12)
+        self.assertEqual(got["topGroups"][0]["taskIds"], [f"t{i}" for i in range(10)], "ten ids shown, the count says how many there are")
+
+    def test_a_report_with_no_groups_field_is_still_shown_without_a_group_block(self):
+        self.write(report())
+        got = self.build()["report"]
+        self.assertEqual((got["state"], got["hasGroups"], got["topGroups"], got["groupCount"]), ("ok", False, [], 0))
+        self.write(report(groups=[]))
+        got = self.build()["report"]
+        self.assertEqual((got["state"], got["hasGroups"], got["topGroups"]), ("ok", True, []))
+
+    def test_damaged_groups_make_the_report_unreadable_never_a_wrong_figure(self):
+        for bad in ("x", None, [{"key": "k", "count": "2", "taskIds": []}], [{"key": "k", "count": 2, "taskIds": "ab"}], [{"key": "k", "count": -1, "taskIds": []}], [{"count": 1, "taskIds": []}]):
+            self.write(report(groups=bad))
+            self.assertEqual(self.build()["report"], {"state": "unreadable"}, bad)
 
     def test_stale_only_when_older_than_a_day(self):
         for age, state in ((24 * 3600, "ok"), (24 * 3600 + 1, "stale")):

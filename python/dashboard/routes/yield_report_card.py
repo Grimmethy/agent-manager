@@ -9,6 +9,8 @@ from datetime import datetime
 
 STALE_AFTER_S = 24 * 3600
 TOP_CAUSES = 3
+TOP_GROUPS = 3     # the groups of failed first builds the card lists, largest first
+IDS_SHOWN = 10     # the task ids listed under one group (the same count as the text report of the pipeline-ops repo)
 
 
 def report_path(env, default_dir):
@@ -21,11 +23,20 @@ def _count(value):
     return value
 
 
+def _group(g):
+    if not isinstance(g["taskIds"], list):
+        raise ValueError("taskIds is not a list")
+    return {"key": str(g["key"]), "count": _count(g["count"]), "taskIds": [str(i) for i in g["taskIds"]][:IDS_SHOWN]}
+
+
 def _figures(data, now):
     generated = datetime.fromisoformat(data["generatedAt"].replace("Z", "+00:00")).timestamp()
     builds = data["codeBuilds"]
     causes = [{"cause": str(c["cause"]), "count": _count(c["count"])} for c in data["causes"]]
     causes.sort(key=lambda c: (-c["count"], c["cause"]))
+    # The groups of failed first builds by stop facts (src/yield-groups.js). A report written before that field existed has none: the card then shows no group block.
+    has_groups = "groups" in data
+    groups = sorted((_group(g) for g in data["groups"]), key=lambda g: (-g["count"], g["key"])) if has_groups else []
     return {
         "state": "ok" if now - generated <= STALE_AFTER_S else "stale",
         "generatedAt": data["generatedAt"],
@@ -35,6 +46,9 @@ def _figures(data, now):
         "pending": _count(builds["pending"]),
         "topCauses": causes[:TOP_CAUSES],
         "causeCount": len(causes),
+        "hasGroups": has_groups,
+        "topGroups": groups[:TOP_GROUPS],
+        "groupCount": len(groups),
         "wouldPass": sum(len(g["wouldPass"]) for g in data["gates"]),
         "unreadable": _count(data["records"]["unreadable"]),
     }
