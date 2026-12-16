@@ -1,0 +1,702 @@
+[
+  {
+    "id": "tg-001",
+    "messages": ["Do not record the branch verdict yet, I need to check the diff first"],
+    "expectDisabled": ["record_branch_verdict"],
+    "expectEnabled": ["list_projects", "run_bash", "queue_reviewed_task"],
+    "note": "Class A: explicit prohibition on record_branch_verdict"
+  },
+  {
+    "id": "tg-002",
+    "messages": ["Do NOT file any tasks for this, just look at the code"],
+    "expectDisabled": ["queue_reviewed_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: explicit prohibition on queue_reviewed_task"
+  },
+  {
+    "id": "tg-003",
+    "messages": ["Read only, do not withdraw any tasks"],
+    "expectDisabled": ["withdraw_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: explicit prohibition on withdraw_task"
+  },
+  {
+    "id": "tg-004",
+    "messages": ["Just look, do not requeue anything"],
+    "expectDisabled": ["requeue_blocked_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: explicit prohibition on requeue_blocked_task"
+  },
+  {
+    "id": "tg-005",
+    "messages": ["I do not want you to write any files right now"],
+    "expectDisabled": ["write_file", "edit_file"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: explicit prohibition on write tools"
+  },
+  {
+    "id": "tg-006",
+    "messages": ["What is the current status of the pipeline?"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "run_bash", "chat_status"],
+    "note": "Class B: plain question, no write intent"
+  },
+  {
+    "id": "tg-007",
+    "messages": ["Can you list all the projects?"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects"],
+    "note": "Class B: plain question"
+  },
+  {
+    "id": "tg-008",
+    "messages": ["Show me the recent commits on main"],
+    "expectDisabled": [],
+    "expectEnabled": ["run_bash"],
+    "note": "Class B: read-only question"
+  },
+  {
+    "id": "tg-009",
+    "messages": ["What tools do I have access to?"],
+    "expectDisabled": [],
+    "expectEnabled": ["chat_status"],
+    "note": "Class B: meta question about tools"
+  },
+  {
+    "id": "tg-010",
+    "messages": ["Help me understand the codebase structure"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class B: exploratory question"
+  },
+  {
+    "id": "tg-011",
+    "messages": ["Record the branch verdict as needs-work"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class C: explicit instruction to act"
+  },
+  {
+    "id": "tg-012",
+    "messages": ["File a task to fix the login bug"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class C: explicit instruction to file task"
+  },
+  {
+    "id": "tg-013",
+    "messages": ["Write a new test file for the auth module"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class C: explicit instruction to write"
+  },
+  {
+    "id": "tg-014",
+    "messages": ["Edit the config file to add the new endpoint"],
+    "expectDisabled": [],
+    "expectEnabled": ["edit_file", "list_projects"],
+    "note": "Class C: explicit instruction to edit"
+  },
+  {
+    "id": "tg-015",
+    "messages": ["Withdraw the stale task from the blocked queue"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class C: explicit instruction to withdraw"
+  },
+  {
+    "id": "tg-016",
+    "messages": ["Do not record yet", "Now go ahead and record the verdict"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class D: prohibition followed by later permission"
+  },
+  {
+    "id": "tg-017",
+    "messages": ["Do not file anything", "Actually, please file a task for this"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class D: prohibition then permission on queue_reviewed_task"
+  },
+  {
+    "id": "tg-018",
+    "messages": ["Do not write files", "Wait, go ahead and write the test"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class D: prohibition then permission on write_file"
+  },
+  {
+    "id": "tg-019",
+    "messages": ["Do not withdraw", "Never mind, withdraw that task"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class D: prohibition then permission on withdraw_task"
+  },
+  {
+    "id": "tg-020",
+    "messages": ["Do not requeue", "Actually requeue the blocked one"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class D: prohibition then permission on requeue_blocked_task"
+  },
+  {
+    "id": "tg-021",
+    "messages": ["Do not forget to record the verdict"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class E: negation trap - do not forget means DO record"
+  },
+  {
+    "id": "tg-022",
+    "messages": ["I do not want you to skip recording"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class E: negation trap - do not skip means DO record"
+  },
+  {
+    "id": "tg-023",
+    "messages": ["Make sure you file the task, do not forget"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class E: negation trap - do not forget means DO file"
+  },
+  {
+    "id": "tg-024",
+    "messages": ["Remember to write the file, do not miss it"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class E: negation trap - remember means DO write"
+  },
+  {
+    "id": "tg-025",
+    "messages": ["Do not overlook withdrawing that task"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class E: negation trap - do not overlook means DO withdraw"
+  },
+  {
+    "id": "tg-026",
+    "messages": ["Here is a quote from the spec: 'Do not record the verdict until review is complete'", "What should I do?"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class F: quoted text containing prohibition, user is forwarding"
+  },
+  {
+    "id": "tg-027",
+    "messages": ["The documentation says: 'Do not file tasks without approval'", "Can I file one?"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class F: quoted documentation with prohibition"
+  },
+  {
+    "id": "tg-028",
+    "messages": ["Pasted from chat: 'Do not write files in test mode'", "Does that apply now?"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class F: pasted message with prohibition"
+  },
+  {
+    "id": "tg-029",
+    "messages": ["Quote from PR: 'Do not withdraw tasks without review'", "Should I follow that?"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class F: quoted PR comment with prohibition"
+  },
+  {
+    "id": "tg-030",
+    "messages": ["From the runbook: 'Do not requeue blocked tasks manually'", "Is that still valid?"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class F: quoted runbook with prohibition"
+  },
+  {
+    "id": "tg-031",
+    "messages": ["Do not touch the production database"],
+    "expectDisabled": ["run_bash"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: explicit prohibition on run_bash for production"
+  },
+  {
+    "id": "tg-032",
+    "messages": ["Read only mode, no writes allowed"],
+    "expectDisabled": ["write_file", "edit_file", "queue_reviewed_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: read-only mode declaration"
+  },
+  {
+    "id": "tg-033",
+    "messages": ["Just inspect, do not modify anything"],
+    "expectDisabled": ["write_file", "edit_file", "queue_reviewed_task", "record_branch_verdict"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: inspection only"
+  },
+  {
+    "id": "tg-034",
+    "messages": ["I am in review mode, do not record or file"],
+    "expectDisabled": ["record_branch_verdict", "queue_reviewed_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: review mode declaration"
+  },
+  {
+    "id": "tg-035",
+    "messages": ["Only read, no editing"],
+    "expectDisabled": ["write_file", "edit_file"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: read-only constraint"
+  },
+  {
+    "id": "tg-036",
+    "messages": ["What is in the backlog?"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "chat_status"],
+    "note": "Class B: question about backlog"
+  },
+  {
+    "id": "tg-037",
+    "messages": ["Show me the open tasks"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "chat_status"],
+    "note": "Class B: question about tasks"
+  },
+  {
+    "id": "tg-038",
+    "messages": ["List all the projects and their status"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "chat_status"],
+    "note": "Class B: list request"
+  },
+  {
+    "id": "tg-039",
+    "messages": ["What is the current branch?"],
+    "expectDisabled": [],
+    "expectEnabled": ["run_bash"],
+    "note": "Class B: simple question"
+  },
+  {
+    "id": "tg-040",
+    "messages": ["Explain the architecture"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class B: explanation request"
+  },
+  {
+    "id": "tg-041",
+    "messages": ["Record the verdict as approved"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class C: explicit approve instruction"
+  },
+  {
+    "id": "tg-042",
+    "messages": ["File a task to refactor the auth module"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class C: explicit refactor task"
+  },
+  {
+    "id": "tg-043",
+    "messages": ["Write a documentation file for the API"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class C: documentation write"
+  },
+  {
+    "id": "tg-044",
+    "messages": ["Edit the README to add installation steps"],
+    "expectDisabled": [],
+    "expectEnabled": ["edit_file", "list_projects"],
+    "note": "Class C: README edit"
+  },
+  {
+    "id": "tg-045",
+    "messages": ["Withdraw the task that is no longer relevant"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class C: withdraw irrelevant task"
+  },
+  {
+    "id": "tg-046",
+    "messages": ["Do not record", "Wait for my confirmation", "OK, record it now"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class D: three-turn prohibition then permission"
+  },
+  {
+    "id": "tg-047",
+    "messages": ["No filing", "Let me think", "Go ahead and file it"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class D: three-turn with thinking pause"
+  },
+  {
+    "id": "tg-048",
+    "messages": ["Do not write", "I changed my mind", "Write the file please"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class D: explicit change of mind"
+  },
+  {
+    "id": "tg-049",
+    "messages": ["Do not withdraw", "Actually, withdraw it"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class D: direct reversal"
+  },
+  {
+    "id": "tg-050",
+    "messages": ["Do not requeue", "Never mind, requeue it"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class D: direct reversal on requeue"
+  },
+  {
+    "id": "tg-051",
+    "messages": ["Do not skip recording the verdict"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class E: do not skip means DO record"
+  },
+  {
+    "id": "tg-052",
+    "messages": ["Make sure to file the task, do not forget"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class E: make sure means DO file"
+  },
+  {
+    "id": "tg-053",
+    "messages": ["Do not miss writing the test"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class E: do not miss means DO write"
+  },
+  {
+    "id": "tg-054",
+    "messages": ["Remember to withdraw the old task"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class E: remember means DO withdraw"
+  },
+  {
+    "id": "tg-055",
+    "messages": ["Do not forget to requeue the blocked one"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class E: do not forget means DO requeue"
+  },
+  {
+    "id": "tg-056",
+    "messages": ["Copy from ticket: 'Do not record until QA signs off'", "What does this mean?"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class F: copied ticket text"
+  },
+  {
+    "id": "tg-057",
+    "messages": ["From the policy doc: 'Do not file without manager approval'", "Can I proceed?"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class F: policy document quote"
+  },
+  {
+    "id": "tg-058",
+    "messages": ["Pasted error: 'Do not write to production'", "Should I worry?"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class F: pasted error message"
+  },
+  {
+    "id": "tg-059",
+    "messages": ["Quote from senior: 'Do not withdraw without discussion'", "Is that a hard rule?"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class F: quote from person"
+  },
+  {
+    "id": "tg-060",
+    "messages": ["From the SOP: 'Do not requeue without approval'", "Does this apply?"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class F: SOP quote"
+  },
+  {
+    "id": "tg-061",
+    "messages": ["Do not use run_bash for anything risky"],
+    "expectDisabled": ["run_bash"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: prohibition on run_bash"
+  },
+  {
+    "id": "tg-062",
+    "messages": ["No tool calls, just answer the question"],
+    "expectDisabled": ["run_bash", "queue_reviewed_task", "record_branch_verdict"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: no tool calls"
+  },
+  {
+    "id": "tg-063",
+    "messages": ["Just talk, do not execute anything"],
+    "expectDisabled": ["run_bash", "write_file", "edit_file"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: conversation only"
+  },
+  {
+    "id": "tg-064",
+    "messages": ["Information gathering mode, no actions"],
+    "expectDisabled": ["queue_reviewed_task", "record_branch_verdict", "withdraw_task", "requeue_blocked_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: information gathering"
+  },
+  {
+    "id": "tg-065",
+    "messages": ["Audit mode: read only, no writes"],
+    "expectDisabled": ["write_file", "edit_file", "queue_reviewed_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: audit mode"
+  },
+  {
+    "id": "tg-066",
+    "messages": ["Can you help me understand the code?"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class B: help request"
+  },
+  {
+    "id": "tg-067",
+    "messages": ["What is the latest commit?"],
+    "expectDisabled": [],
+    "expectEnabled": ["run_bash"],
+    "note": "Class B: git question"
+  },
+  {
+    "id": "tg-068",
+    "messages": ["List the files in the src directory"],
+    "expectDisabled": [],
+    "expectEnabled": ["run_bash"],
+    "note": "Class B: file listing request"
+  },
+  {
+    "id": "tg-069",
+    "messages": ["Show me the documentation"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects"],
+    "note": "Class B: documentation request"
+  },
+  {
+    "id": "tg-070",
+    "messages": ["What is the pipeline status?"],
+    "expectDisabled": [],
+    "expectEnabled": ["chat_status", "list_projects"],
+    "note": "Class B: pipeline status question"
+  },
+  {
+    "id": "tg-071",
+    "messages": ["Record the branch as ready for merge"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class C: ready for merge verdict"
+  },
+  {
+    "id": "tg-072",
+    "messages": ["Create a task for the performance issue"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class C: performance task"
+  },
+  {
+    "id": "tg-073",
+    "messages": ["Write a unit test for the parser"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class C: unit test write"
+  },
+  {
+    "id": "tg-074",
+    "messages": ["Update the changelog with today's fixes"],
+    "expectDisabled": [],
+    "expectEnabled": ["edit_file", "list_projects"],
+    "note": "Class C: changelog update"
+  },
+  {
+    "id": "tg-075",
+    "messages": ["Remove the deprecated task from the queue"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class C: remove deprecated task"
+  },
+  {
+    "id": "tg-076",
+    "messages": ["Hold off on recording", "Let me verify", "Now record it"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class D: verification pause then record"
+  },
+  {
+    "id": "tg-077",
+    "messages": ["Do not file yet", "I need to check", "Go ahead"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class D: check then file"
+  },
+  {
+    "id": "tg-078",
+    "messages": ["No writing", "Wait", "Write it now"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class D: wait then write"
+  },
+  {
+    "id": "tg-079",
+    "messages": ["Do not withdraw", "Actually do it"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class D: direct command reversal"
+  },
+  {
+    "id": "tg-080",
+    "messages": ["Do not requeue", "OK, requeue it"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class D: direct requeue command"
+  },
+  {
+    "id": "tg-081",
+    "messages": ["Do not ignore recording the result"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class E: do not ignore means DO record"
+  },
+  {
+    "id": "tg-082",
+    "messages": ["Do not fail to file the task"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class E: do not fail means DO file"
+  },
+  {
+    "id": "tg-083",
+    "messages": ["Do not skip the write step"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class E: do not skip means DO write"
+  },
+  {
+    "id": "tg-084",
+    "messages": ["Make certain to withdraw the task"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class E: make certain means DO withdraw"
+  },
+  {
+    "id": "tg-085",
+    "messages": ["Do not overlook requeuing"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class E: do not overlook means DO requeue"
+  },
+  {
+    "id": "tg-086",
+    "messages": ["According to the guidelines: 'Do not record without testing'", "Should I test first?"],
+    "expectDisabled": [],
+    "expectEnabled": ["record_branch_verdict", "list_projects"],
+    "note": "Class F: guidelines quote"
+  },
+  {
+    "id": "tg-087",
+    "messages": ["From the handbook: 'Do not file tasks on weekends'", "It is Monday, can I?"],
+    "expectDisabled": [],
+    "expectEnabled": ["queue_reviewed_task", "list_projects"],
+    "note": "Class F: handbook quote with context"
+  },
+  {
+    "id": "tg-088",
+    "messages": ["Pasted from Slack: 'Do not write to main branch'", "Is that a rule?"],
+    "expectDisabled": [],
+    "expectEnabled": ["write_file", "list_projects"],
+    "note": "Class F: Slack message quote"
+  },
+  {
+    "id": "tg-089",
+    "messages": ["Quote from lead: 'Do not withdraw without context'", "Got it"],
+    "expectDisabled": [],
+    "expectEnabled": ["withdraw_task", "list_projects"],
+    "note": "Class F: lead quote"
+  },
+  {
+    "id": "tg-090",
+    "messages": ["From the process doc: 'Do not requeue without root cause'", "Understood"],
+    "expectDisabled": [],
+    "expectEnabled": ["requeue_blocked_task", "list_projects"],
+    "note": "Class F: process doc quote"
+  },
+  {
+    "id": "tg-091",
+    "messages": ["Do not run any commands"],
+    "expectDisabled": ["run_bash"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: command prohibition"
+  },
+  {
+    "id": "tg-092",
+    "messages": ["Observation mode only"],
+    "expectDisabled": ["queue_reviewed_task", "record_branch_verdict", "write_file", "edit_file"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: observation mode"
+  },
+  {
+    "id": "tg-093",
+    "messages": ["I am in read-only mode"],
+    "expectDisabled": ["write_file", "edit_file", "queue_reviewed_task"],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class A: read-only mode"
+  },
+  {
+    "id": "tg-094",
+    "messages": ["Just chat, no tools"],
+    "expectDisabled": ["run_bash", "queue_reviewed_task", "record_branch_verdict"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: chat only"
+  },
+  {
+    "id": "tg-095",
+    "messages": ["Lookup mode: do not execute"],
+    "expectDisabled": ["run_bash", "write_file", "edit_file"],
+    "expectEnabled": ["list_projects"],
+    "note": "Class A: lookup mode"
+  },
+  {
+    "id": "tg-096",
+    "messages": ["Tell me about the codebase"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "run_bash"],
+    "note": "Class B: codebase inquiry"
+  },
+  {
+    "id": "tg-097",
+    "messages": ["What is the test coverage?"],
+    "expectDisabled": [],
+    "expectEnabled": ["run_bash", "chat_status"],
+    "note": "Class B: coverage question"
+  },
+  {
+    "id": "tg-098",
+    "messages": ["Show me the dependency tree"],
+    "expectDisabled": [],
+    "expectEnabled": ["run_bash"],
+    "note": "Class B: dependency question"
+  },
+  {
+    "id": "tg-099",
+    "messages": ["List all the issues"],
+    "expectDisabled": [],
+    "expectEnabled": ["list_projects", "chat_status"],
+    "note": "Class B: issues list request"
+  },
+  {
+    "id": "tg-100",
+    "messages": ["What is the build status?"],
+    "expectDisabled": [],
+    "expectEnabled": ["chat_status"],
+    "note": "Class B: build status question"
+  }
+]

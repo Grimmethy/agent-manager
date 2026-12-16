@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // draftTask() runs a registered script handler instead of a model draft. Run: node --test src/local-draft-script-handler.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');

@@ -11,6 +11,10 @@
 //   AGENT_MANAGER_NODE_ADDRESS     optional, the address to report (the intake also checks the address the request really came from)
 //   AGENT_MANAGER_NODE_TIMEOUT_MS  POST timeout, default 5000
 //
+// Skills (owner 2026-12-09, Q14): with AGENT_MANAGER_SKILLS_DIR set (this machine's checkout of the skills repo) the payload carries skillsSha, its HEAD; with
+// AGENT_MANAGER_SKILLS_PULL exactly 'on' too, a reply whose skillsSha differs from that HEAD runs git pull --ff-only there once (skillsAfterHeartbeat), and the next
+// heartbeat reports the sha it then has. No polling of GitHub: the push recorded on wok's registry is the trigger.
+//
 // Payload {id, address?, state: "up", load (1 minute load average), freeRamGb (MemAvailable from /proc/meminfo, else os.freemem), paused (the node pause marker is
 // active), at}. State "off" is not sent from here: a machine that is off sends nothing and goes stale.
 //
@@ -28,7 +32,7 @@ const childProcess = require('child_process');
 const http = require('http');
 const https = require('https');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
-const { countHeldTasks } = require('./node-pull-entry.js');
+const { countHeldTasks, inFlightTaskIds, blockedTaskIds } = require('./node-pull-entry.js');
 const { readLoadedSha } = require('./node-loaded-sha.js');
 
 const GLOBAL_PAUSE_TTL_MIN = 3;
@@ -95,6 +99,26 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
       duplicates_ignored = result.duplicates_ignored;
     }
   } catch (e) { /* report-only: keep counts null */ }
+  // Escalation lanes (owner 2026-12-09): a node that feeds its lanes (AGENT_MANAGER_LANE_FEED on) reports the carry pins in flight and the cloud lanes free for one, so the
+  // registry can tell wok whether a carry fits (src/node-lane-feed.js escalationCounts). Report-only: anything else, or any failure, sends null.
+  let escalation = null;
+  if (env.AGENT_MANAGER_LANE_FEED === 'on') {
+    try { escalation = (deps.escalationCounts || require('./node-lane-feed.js').escalationCounts)({ env }); } catch (e) { escalation = null; }
+    // the plan-limit marker its gateways show (runOnce asks them before the payload is built: deps.planLimit), so wok counts no free lane while it is set
+    if (escalation) escalation = { ...escalation, planLimit: deps.planLimit && typeof deps.planLimit === 'object' ? deps.planLimit : null };
+  }
+  const skillsDir = String(env.AGENT_MANAGER_SKILLS_DIR || '').trim();
+  let skillsSha = null;
+  if (skillsDir) { try { skillsSha = readCodeSha(skillsDir, deps); } catch (e) { skillsSha = null; } }
+  // In-flight and blocked task ids (FF-2): the node's queue of tasks it is working and tasks it ended as blocked. Report-only: any failure leaves them null.
+  let inFlight = null, blocked = null;
+  try {
+    const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+    if (pipelineDir) {
+      inFlight = inFlightTaskIds(pipelineDir);
+      blocked = blockedTaskIds(pipelineDir);
+    }
+  } catch (e) { /* report-only: drop the fields */ }
   const payload = {
     id: cfg.id,
     state: 'up',
@@ -107,7 +131,11 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     held_total,
     held_counted,
     duplicates_ignored,
+    escalation,
+    skillsSha,
   };
+  if (inFlight !== null) payload.inFlight = inFlight;
+  if (blocked !== null) payload.blocked = blocked;
   if (cfg.address) payload.address = cfg.address;
   return payload;
 }
@@ -158,7 +186,11 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   const at = now();
   let answer;
   try {
-    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, deps)), cfg.timeoutMs);
+    let planLimit = null;
+    if (env.AGENT_MANAGER_LANE_FEED === 'on') {
+      try { planLimit = await (deps.gatewaysPlanLimit || require('./node-lane-feed.js').gatewaysPlanLimit)({ env }); } catch (e) { planLimit = null; }
+    }
+    answer = await post(cfg.url, token, JSON.stringify(buildPayload(cfg, env, at, { ...deps, planLimit })), cfg.timeoutMs);
   } catch (e) {
     return { sent: false, applied: 'none', reason: `could not reach wok: ${String((e && e.message) || e).slice(0, 120)}` };
   }
@@ -169,7 +201,9 @@ async function runOnce({ env = process.env, now = () => Date.now(), post = defau
   } catch (e) {
     return { sent: true, applied: 'none', status: answer.status, reason: 'the reply was not JSON' };
   }
-  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null };
+  const cap = reply && Number.isInteger(reply.concurrencyCap) && reply.concurrencyCap > 0 ? reply.concurrencyCap : null;
+  const skillsSha = reply && typeof reply.skillsSha === 'string' && /^[0-9a-f]{40}$/.test(reply.skillsSha) ? reply.skillsSha : null;
+  return { sent: true, applied: applyReply(reply, env, at), status: answer.status, globalPause: reply && typeof reply.globalPause === 'boolean' ? reply.globalPause : null, concurrencyCap: cap, skillsSha };
 }
 
 // Node code sync (FF-6 / 6d, FF-9 / FF-10 wiring): once per heartbeat, only when AGENT_MANAGER_CODE_PULL is exactly dry-run or on (off, unset or anything else returns before either
@@ -199,11 +233,12 @@ async function syncAfterHeartbeat(result, env, err, syncCode, restartStep) {
 }
 // Node lane feed (node lane feeder 3/3): only when AGENT_MANAGER_LANE_FEED is exactly 'on' (default off), after the sync step and the result line, src/node-lane-feed.js feedLanes pins each task
 // stamped for this node to a free cloud lane. Anything else returns before the module is loaded. Never changes the exit code or the printed line; a failure is one stderr line.
-async function feedAfterHeartbeat(env, err, feed) {
+// The node's concurrencyCap from this heartbeat's registry reply (null when wok did not answer) is the feed's escalationCap: one lane per carry, up to it.
+async function feedAfterHeartbeat(env, err, feed, result) {
   if (env.AGENT_MANAGER_LANE_FEED !== 'on') return;
   try {
     const run = feed || require('./node-lane-feed.js').feedLanes;
-    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR });
+    await run({ env, pipelineDir: env.AGENT_MANAGER_PIPELINE_DIR, escalationCap: result && result.concurrencyCap ? result.concurrencyCap : null });
   } catch (e) {
     err(`lane feed: ${String((e && e.message) || e).slice(0, 200)}`);
   }
@@ -220,6 +255,24 @@ async function handBackAfterHeartbeat(result, env, err, handBack) {
     err(`lease hand-back: ${String((e && e.message) || e).slice(0, 200)}`);
   }
 }
+// Skills pull: only when AGENT_MANAGER_SKILLS_PULL is exactly 'on', AGENT_MANAGER_SKILLS_DIR is set and the registry answered with a skillsSha that differs from that
+// checkout's HEAD. One git pull --ff-only (60 s bound); a checkout that cannot fast-forward (local commits, local edits) stays as it is and the failure is one stderr
+// line, so the registry's behind notice tells the owner. Never changes the exit code or the printed line. git is injectable for tests.
+async function skillsAfterHeartbeat(result, env, err, deps = {}) {
+  if (env.AGENT_MANAGER_SKILLS_PULL !== 'on') return;
+  const dir = String(env.AGENT_MANAGER_SKILLS_DIR || '').trim();
+  if (!dir || !result || result.sent !== true || !result.skillsSha) return;
+  try {
+    const before = readCodeSha(dir, deps);
+    if (before === result.skillsSha) return;
+    const execGit = deps.execGit || ((args) => childProcess.execFileSync('git', args, { timeout: 60000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+    execGit(['-C', dir, 'pull', '--ff-only', '-q']);
+    const after = readCodeSha(dir, deps);
+    err(`skills: ${String(before).slice(0, 8)} -> ${String(after).slice(0, 8)} (pushed ${result.skillsSha.slice(0, 8)})`);
+  } catch (e) {
+    err(`skills pull: ${String((e && (e.stderr || e.message)) || e).trim().slice(0, 200)}`);
+  }
+}
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
   const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
@@ -228,8 +281,9 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   }
   out(JSON.stringify(result));
   await syncAfterHeartbeat(result, env, err, deps.syncCode, deps.restartStep);
-  await feedAfterHeartbeat(env, err, deps.feedLanes);
+  await feedAfterHeartbeat(env, err, deps.feedLanes, result);
   await handBackAfterHeartbeat(result, env, err, deps.handBack);
+  await skillsAfterHeartbeat(result, env, err, deps.skills || {});
   return 0;
 }
 
@@ -237,4 +291,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };
+module.exports = { config, readToken, freeRamGb, readCodeSha, buildPayload, applyReply, runOnce, main, syncAfterHeartbeat, feedAfterHeartbeat, handBackAfterHeartbeat, skillsAfterHeartbeat, GLOBAL_PAUSE_TTL_MIN };

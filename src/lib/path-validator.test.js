@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // path-validator.js: validateDraftPaths (exists-check on draft paths), findCloseMatch (fuzzy typo match), isDegenerateRevision.
 // Run: node --test src/lib/path-validator.test.js

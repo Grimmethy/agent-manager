@@ -63,7 +63,7 @@ const CLAUDE_CWD = process.env.CLAUDE_CWD || path.join(os.tmpdir(), 'agent-manag
 function assertSubscriptionAuthAvailable() {
   if (!process.env.CLAUDE_CODE_OAUTH_TOKEN) {
     throw new Error(
-      'claude-client.js: CLAUDE_CODE_OAUTH_TOKEN is not set. Generate a subscription-billed, ' +
+      'claude-client.js: CLAUDE_CODE_OAUTH_TOKEN is not set (it may have been cleared from the dashboard). Generate a subscription-billed, ' +
       'non-interactive token once with `claude setup-token` (requires being logged into a ' +
       'Pro/Max/Team/Enterprise account) and export it as CLAUDE_CODE_OAUTH_TOKEN before ' +
       'starting the pipeline. This module refuses to call `claude -p` without it rather than ' +
@@ -134,7 +134,7 @@ function buildCliArgs({ prompt, model, effort, maxTurns, allowedTools, permissio
   // caller asking for 61 turns gets 20, a caller asking for 1 keeps 1.
   const effectiveMaxTurns = Math.min(maxTurns, DRAFT_MAX_TURNS);
   const args = [
-    '-p', prompt,
+    '-p',
     '--output-format', 'json',
     '--model', model || MODEL,
     '--max-turns', String(effectiveMaxTurns),
@@ -211,6 +211,9 @@ function describeSpawnFailure(e) {
   if (message && message.length < 300 && !message.includes('\n') && !message.startsWith('Command failed:')) {
     parts.push(`message: ${message}`);
   }
+  // E2BIG: the prompt was passed too large for the kernel. Lead with that cause, not with
+  // whatever unrelated stderr the CLI printed.
+  if (err.code === 'E2BIG') parts.unshift('prompt too large for the command line');
   return parts.join(' ');
 }
 
@@ -223,7 +226,7 @@ function describeSpawnFailure(e) {
 // ANTHROPIC_API_KEY/ANTHROPIC_AUTH_TOKEN to force subscription billing). Throws
 // exactly as the prior inline code did, including the DRAFT_TURN_LIMIT_EXCEEDED
 // remapping for a non-zero exit whose output mentions the turn limit.
-function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns }) {
+function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input }) {
   // sandbox (2026-08-24, sandbox.js): only adhoc-agentic-draft.js's agentic call passes
   // this -- the one real Bash-capable, unattended tool-use path in this codebase (see
   // sandbox.js's own header). Every other caller omits it and this branch never runs,
@@ -258,6 +261,9 @@ function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns 
       maxBuffer: 32 * 1024 * 1024,
       cwd: workDir,
       env: buildChildEnv(),
+      // The prompt is delivered on stdin, not as a -p argument: a large prompt (a Feature Forge
+      // Grill over a long checklist) exceeds the kernel's per-argument limit and fails with E2BIG.
+      input: input == null ? undefined : input,
     });
   } catch (e) {
     const detail = describeSpawnFailure(e);
@@ -398,7 +404,7 @@ async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, per
   // turn-limit check, and the exact result object (sandboxUnavailable threaded
   // through) live in parseAndExtract. The side-finding / amplification / concept-build
   // extraction chain stays in call() below -- see HUB0059 3/3.
-  const { stdout, sandboxUnavailable } = spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns });
+  const { stdout, sandboxUnavailable } = spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input: datedPrompt });
   return parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable });
 }
 

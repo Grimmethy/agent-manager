@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-pull-entry.js buildDaemonDeps(): repo name derivation, the ensureRepo adapter, the one-task-at-a-time worker-free check,
 // the pause marker and the class filter. The repo-ensure module is injected (overrides.ensure) so no git runs. Temp dirs only, no network, no timers.

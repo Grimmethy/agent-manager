@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The chat's task tools with a `project` argument (2026-10-25). Run: node --test src/chat-task-project.test.js
 

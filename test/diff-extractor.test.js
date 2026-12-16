@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/diff-extractor.js (HUB0184 1/4) -- the single entry point every other
 // piece in the hub calls to get the task's real diff regardless of source.

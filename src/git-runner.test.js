@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for git-runner.js's REAL adapter (createRealGitRunner), run against a real
 // throwaway git repo + bare "origin" in a temp dir -- never against this package's own
@@ -653,7 +654,10 @@ test('prepareStackedBranch: remote exists, stale relative to main, and merging m
   git(['commit', '-m', 'main edits the same line differently'], repoDir);
   git(['push', 'origin', 'main'], repoDir);
 
-  assert.throws(() => runner.prepareStackedBranch('agent/triage-queue'), /stale point of main/);
+  // Wording drift: the rebuild helper no longer says 'stale point of main'. It now surfaces the failing
+  // step and conflicting paths (last changed by b17690401, "detect a rolling branch stale relative to main (#451)").
+  // The 'discards nothing' guarantees below are unchanged.
+  assert.throws(() => runner.prepareStackedBranch('agent/triage-queue'), /conflicting paths: tracked\.txt/);
   // Neither the merge nor the fallback rebase is left in progress (no MERGE_HEAD, no rebase-merge, no conflicted files), and the remote-tracking branch's own commit is untouched.
   assert.equal(fs.existsSync(path.join(repoDir, '.git', 'MERGE_HEAD')), false, 'a failed merge must be aborted, not left in progress');
   assert.equal(fs.existsSync(path.join(repoDir, '.git', 'rebase-merge')), false, 'a failed fallback rebase must be aborted, not left in progress');
@@ -815,9 +819,12 @@ test('quarantineDirtyTree self-heals a dedicated apply clone (the batch pre-flig
   assert.equal(withApplyRoot(undefined, () => createRealGitRunner(repoDir).quarantineDirtyTree()), null);
   assert.match(git(['status', '--porcelain'], repoDir), /tracked\.txt/, 'not dedicated -> left alone');
 
+  // Behaviour change by 16522e813 ("FF-2 Known generated files get a labelled commit instead of a block"):
+  // quarantineDirtyTree no longer moves anything out of the tree and returns null even in a dedicated clone.
+  // Dirt is now decided by assertCleanTree (commit generated docs, or stop apply), so the test asserts that.
   const patch = withApplyRoot(repoDir, () => createRealGitRunner(repoDir).quarantineDirtyTree());
-  assert.ok(patch && fs.existsSync(patch));
-  assert.equal(git(['status', '--porcelain'], repoDir).trim(), '');
+  assert.equal(patch, null, 'no quarantine patch: nothing is moved out of the tree');
+  assert.match(git(['status', '--porcelain'], repoDir), /tracked\.txt/, 'still dirty: assertCleanTree decides, not quarantine');
   assert.equal(git(['stash', 'list'], repoDir).trim(), '');
 });
 
@@ -830,6 +837,27 @@ test('assertCleanTree passes on a clean tree and throws the stable DIRTY_CLONE_E
   assert.doesNotThrow(() => runner.assertCleanTree(), 'untracked files never block checkout/rebase');
   fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v1\ndirty\n');
   assert.throws(() => runner.assertCleanTree(), (e) => e.message.startsWith(DIRTY_CLONE_ERROR_PREFIX) && /tracked\.txt/.test(e.message));
+});
+
+// --- retryPush: a plain second push of a kept local branch ---
+test('retryPush: pushes a committed local branch to origin and returns true', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local');
+  fs.writeFileSync(path.join(repoDir, 'kept.txt'), 'kept\n');
+  git(['add', 'kept.txt'], repoDir);
+  git(['commit', '-m', 'kept work'], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local'), true);
+  const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/kept-local'], repoDir).trim().split(/\s+/)[0];
+  assert.equal(remoteTip, git(['rev-parse', 'agent/kept-local'], repoDir).trim());
+});
+
+test('retryPush: returns false (and throws nothing) when origin cannot be pushed to', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local-2');
+  git(['remote', 'set-url', 'origin', path.join(repoDir, 'no-such-remote')], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local-2'), false);
 });
 
 // --- retryPushAfterRebase (2026-09-24) ---------------------------------------------------

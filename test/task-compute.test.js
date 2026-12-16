@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0280-01: src/task-compute.js sums model_calls rows per task and reads model-stats.db read-only. Every db here is a temp file.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for reject-retry-check.js's rejectRetryCheck() -- previously had zero test
 // coverage. Written after a real live bug (2026-08-17): a task that hit the retry cap got
@@ -1946,4 +1947,15 @@ test('stampBrainDumpSortExhausted: a content failure drives sort-attempt exhaust
   const evs = data.sortBudgetEvents.filter((e) => e.entryId === 'e2');
   assert.ok(evs.length >= 1, 'the sortBudgetEvents records name entry id e2');
   assert.ok(evs.every((e) => e.action !== 'infra-skip' && e.action !== 'infra-cap-hit'), 'no infra-skip or infra-cap-hit event is recorded for a content failure');
+});
+
+// premature-stop (2026-12-07 carry): agentic-draft-common.js detectPrematureStop sets prematureStopNote; the requeue shows that note to the next pass.
+test('selectFeedbackBranch/buildFeedbackString: a retryable block with prematureStopNote -> premature-stop feedback carrying the note', () => {
+  const { selectFeedbackBranch, buildFeedbackString } = require('./reject-retry-check.js');
+  const note = 'The previous pass stopped after 5 of 35 turns without editing and then said it had no tools.';
+  const task = { prematureStopNote: note, infraErrorNote: 'should not be picked' };
+  assert.equal(selectFeedbackBranch({ task, retryableDraftBlock: true }), 'premature-stop');
+  assert.equal(buildFeedbackString({ task, retryableDraftBlock: true }), note);
+  assert.equal(selectFeedbackBranch({ task: { infraErrorNote: 'x' }, retryableDraftBlock: true }), 'infra-error', 'without the note the infra-error branch is unchanged');
+  assert.equal(selectFeedbackBranch({ task: { prematureStopNote: note }, retryableDraftBlock: false }), 'default', 'only for retryable draft blocks');
 });

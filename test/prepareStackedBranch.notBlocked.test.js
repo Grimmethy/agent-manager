@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB1154: test that a behind-master rolling branch does not end up blocked with the
 // "stale point of master" failure signature. The pipeline should reconcile it

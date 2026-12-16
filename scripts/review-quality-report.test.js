@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // node:test coverage for scripts/review-quality-report.js.
 // Every fixture lives in a fresh directory under os.tmpdir(); the live queue is never touched.

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // ROOT CAUSE (step 1 of task): A decompose parent (adhocResolution:'decompose',
 // subTaskProposals set, blockedStage:'review') enters the retry entry gate because
@@ -87,6 +88,7 @@ test('rejected decompose parent is moved to pending with priorRejectionFeedback 
     assert.equal(listDir(q.blockedDir).filter(n => n.startsWith('test-decompose-')).length, 0, 'task removed from blocked/');
 
     const moved = readTask(q.pendingDir, 'test-decompose-1.json');
+    assert.equal(moved.redoSplit, true, 'the next pass redoes the split');
     assert.equal(moved.localRejectCount, 1, 'localRejectCount incremented to 1');
     assert.ok(Array.isArray(moved.priorRejectionFeedback) && moved.priorRejectionFeedback.length > 0, 'priorRejectionFeedback set');
     assert.ok(moved.priorRejectionFeedback.includes('Reviewer read manual-browser step as polling mechanism'),

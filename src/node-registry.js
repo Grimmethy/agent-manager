@@ -4,8 +4,12 @@
 //
 // Two small files in the nodes directory (AGENT_MANAGER_NODES_DIR, default $HOME/.local/state/agent-manager/nodes), both outside any repository:
 //   nodes.json         a map id -> record {id, address, cores, ramGb, gpu, allowedProviders, concurrencyCap, pauseRules, lastSeen, lastAddress, state, load,
-//                      freeRamGb, paused}; written atomically.
+//                      freeRamGb, paused, capabilities}; written atomically.
 //   nodes-tokens.json  a map id -> token string, mode 600. A token is created when a node is registered and printed ONCE; it is never part of a node record.
+//
+// capabilities (FF-5, grimm-as-a-node): an object of boolean capabilities the node asserts it has, e.g. {reviewCapable: true}. The node pulls the full pipeline
+// (draft, review, verify, merge) only when its record says reviewCapable is true; otherwise the draft is shipped to wok via the outbox as before. Set at
+// registration (or updated by a heartbeat) -- see src/node-capabilities.js for the switch that reads it.
 //
 // behindSince (node code sync, piece 5a): the heartbeat time at which a node's codeSha first differed from the sha wok published for agent-manager
 // (latest.json in AGENT_MANAGER_CODE_PUBLISH_DIR, default <AGENT_MANAGER_PIPELINE_DIR>/code-publish). Set on the first mismatch, kept while it lasts,
@@ -14,6 +18,11 @@
 // behindTooLong / markBehindNotified (node code sync, piece 5b): a heartbeat whose behindSince is older than AGENT_MANAGER_NODE_BEHIND_MIN minutes (default 30)
 // earns ONE summary notice per episode (src/node-registry-server.js); behindNotified on the record holds the stamp already noticed, so the same episode is not
 // announced again, and it is what a later recovery notice checks. Neither runs on a timer: the heartbeat is the trigger.
+//
+// Skills sha (owner 2026-12-09, Q14: skills are the same on every owned node, GitHub is the source): skills.json in the nodes directory holds {sha, at, by}, the
+// skills-repo commit a session pushed last (recordSkillsSha: POST /skills-sha from a node, or the CLI on this machine). The heartbeat reply carries it, the node pulls
+// its skills checkout when it differs, and its heartbeat reports the sha it has (skillsSha). skillsBehindSince / skillsBehindNotified work exactly like behindSince /
+// behindNotified for code: set on the first mismatch, deleted on a match, left alone when either sha is unknown, one notice per episode. No polling of GitHub.
 //
 // A heartbeat (recordHeartbeat) refreshes lastSeen and the reported state. The status of a node is computed, never stored:
 //   stale   no heartbeat for AGENT_MANAGER_NODE_STALE_MIN minutes (default 5), or never one
@@ -27,6 +36,7 @@
 // CLI (the dashboard's GET /api/nodes shells out to `list`):
 //   node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers <a,b>] [--cap <n>] [--rotate]
 //   node src/node-registry.js list
+//   node src/node-registry.js skills-sha <40-hex sha> [--by <who>]     record the skills sha pushed on this machine (a node uses POST /skills-sha)
 
 const fs = require('fs');
 const os = require('os');
@@ -38,6 +48,7 @@ const { readPublished } = require('./node-code-publish.js');
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const HEARTBEAT_STATES = ['up', 'off'];
+const MAX_HELD_ID_LENGTH = 300;
 
 function nodesDir(env = process.env) {
   const override = String(env.AGENT_MANAGER_NODES_DIR || '').trim();
@@ -86,6 +97,23 @@ function positiveNumber(value, name) {
   return n;
 }
 
+// Known capability keys and their allowed values. Anything else is dropped silently so a future field does not poison an old record.
+const CAPABILITY_KEYS = ['reviewCapable'];
+const CAPABILITY_BOOL_RE = /^(true|false)$/;
+
+// Normalizes a capabilities payload: keeps only known keys, coerces to boolean strings, falls back to previous for any missing key. Returns {} when nothing
+// usable is provided (never returns undefined or null).
+function normalizeCapabilities(next, previous) {
+  const merged = { ...(previous && typeof previous === 'object' ? previous : {}) };
+  if (!next || typeof next !== 'object' || Array.isArray(next)) return Object.keys(merged).length ? merged : {};
+  for (const key of CAPABILITY_KEYS) {
+    if (key in next) {
+      merged[key] = CAPABILITY_BOOL_RE.test(String(next[key])) ? String(next[key]) : merged[key];
+    }
+  }
+  return merged;
+}
+
 // Creates or updates a node and returns {record, token}. The token is returned only when a new one was made (a new node, or rotate true); updating an
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
@@ -94,6 +122,7 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   const tokens = loadTokens(env);
   const previous = nodes[spec.id] || {};
   const providers = Array.isArray(spec.allowedProviders) ? spec.allowedProviders.map(String) : [];
+  const capabilities = normalizeCapabilities(spec.capabilities, previous.capabilities);
   const record = {
     ...previous,
     id: spec.id,
@@ -108,6 +137,7 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
     lanes: Array.isArray(spec.lanes) ? spec.lanes : (previous.lanes || []),
     hourlyPrice: numberOrNull(spec.hourlyPrice),
     startTimeout: positiveNumber(spec.startTimeout, 'startTimeout'),
+    capabilities,
   };
   nodes[spec.id] = record;
   let token = null;
@@ -152,6 +182,33 @@ function publishedSha(env) {
   return entry && typeof entry.sha === 'string' ? codeShaOrNull(entry.sha) : null;
 }
 
+const countOrNull = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
+function escalationFields(report, cap) {
+  const inFlight = report && typeof report === 'object' ? countOrNull(report.inFlight) : null;
+  const freeLanes = report && typeof report === 'object' ? countOrNull(report.freeLanes) : null;
+  if (inFlight === null || freeLanes === null) return { escalation: undefined, escalationFree: undefined };
+  // A plan-limit marker on the node's gateways (its subscription is spent): kept on the record so wok can say why, and no carry fits until it clears.
+  const limit = report.planLimit && typeof report.planLimit === 'object' && !Array.isArray(report.planLimit) ? report.planLimit : null;
+  const planLimit = limit ? { window: String(limit.window || 'unknown').slice(0, 40), resetsAt: typeof limit.resetsAt === 'string' ? limit.resetsAt.slice(0, 40) : null } : null;
+  const room = Number.isInteger(cap) && cap > 0 && !planLimit ? Math.max(0, cap - inFlight) : 0;
+  return { escalation: planLimit ? { inFlight, freeLanes, planLimit } : { inFlight, freeLanes }, escalationFree: Math.min(room, freeLanes) };
+}
+
+const skillsFile = (env) => path.join(nodesDir(env), 'skills.json');
+
+// Records the skills-repo sha a session pushed last. Throws on a sha that is not 40 lowercase hex characters. -> {sha, at, by}
+function recordSkillsSha(sha, by, env = process.env, now = Date.now()) {
+  if (!codeShaOrNull(sha)) throw new Error('sha must be 40 lowercase hex characters');
+  const entry = { sha, at: new Date(now).toISOString(), by: String(by || 'unknown').slice(0, 64) };
+  writeJsonAtomicSync(skillsFile(env), entry);
+  return entry;
+}
+
+// The skills sha recorded last, or null (never throws).
+function readSkillsSha(env = process.env) {
+  try { return codeShaOrNull(JSON.parse(fs.readFileSync(skillsFile(env), 'utf8')).sha); } catch (e) { return null; }
+}
+
 // Records a heartbeat for a registered node and returns its record plus previousBehindSince (the stamp before this heartbeat, or null; not stored). Throws on an unknown node, an unusable state or a non-boolean paused.
 function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   const nodes = loadNodes(env);
@@ -160,6 +217,8 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
   const state = payload.state === undefined ? 'up' : payload.state;
   if (!HEARTBEAT_STATES.includes(state)) throw new Error(`state must be one of ${HEARTBEAT_STATES.join(', ')}`);
   if (payload.paused !== undefined && typeof payload.paused !== 'boolean') throw new Error('paused must be true or false');
+  // FF-5: capabilities can be self-reported on heartbeat so a node can flip its own review capability without a CLI re-register. Unknown keys are dropped.
+  const capabilities = normalizeCapabilities(payload.capabilities, record.capabilities);
   const updated = {
     ...record,
     lastSeen: new Date(now).toISOString(),
@@ -168,17 +227,38 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     load: numberOrNull(payload.load),
     freeRamGb: numberOrNull(payload.freeRamGb),
     paused: payload.paused === true,
+    capabilities,
+    // pausedSince (rx580 FF-3): when this pause episode began, so a lane held by it can say since when (src/host-pause.js). Kept while paused, removed on resume.
+    pausedSince: payload.paused === true ? (record.paused === true && record.pausedSince ? record.pausedSince : new Date(now).toISOString()) : undefined,
     codeSha: codeShaOrNull(payload.codeSha),
     loadedSha: loadedShaOrNull(payload.loadedSha),
+    // Escalation lanes (owner 2026-12-09): what the node reported (carry pins in flight, cloud lanes free) and, from it and this record's concurrencyCap, how many more
+    // carries fit now (escalationFree). A heartbeat without the report drops all three, so a stale count never outlives the heartbeat that sent it.
+    ...escalationFields(payload.escalation, record.concurrencyCap),
+    skillsSha: codeShaOrNull(payload.skillsSha),
   };
   const wokSha = publishedSha(env);
   if (wokSha && updated.codeSha) {
     if (updated.codeSha === wokSha) delete updated.behindSince;
     else if (!updated.behindSince) updated.behindSince = updated.lastSeen;
   }
+  const skillsSha = readSkillsSha(env);
+  if (skillsSha && updated.skillsSha) {
+    if (updated.skillsSha === skillsSha) delete updated.skillsBehindSince;
+    else if (!updated.skillsBehindSince) updated.skillsBehindSince = updated.lastSeen;
+  }
+  if (updated.pausedSince === undefined) delete updated.pausedSince;
+  if (updated.escalation === undefined) { delete updated.escalation; delete updated.escalationFree; }
+  // FF-2: in-flight and blocked task ids (report-only arrays of strings, dropped when invalid).
+  if (Array.isArray(payload.inFlight) && payload.inFlight.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
+    updated.inFlight = payload.inFlight.slice(0, MAX_HELD_ID_LENGTH);
+  } else { delete updated.inFlight; }
+  if (Array.isArray(payload.blocked) && payload.blocked.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
+    updated.blocked = payload.blocked.slice(0, MAX_HELD_ID_LENGTH);
+  } else { delete updated.blocked; }
   nodes[payload.id] = updated;
   saveNodes(nodes, env);
-  return { ...updated, previousBehindSince: record.behindSince || null };
+  return { ...updated, previousBehindSince: record.behindSince || null, previousSkillsBehindSince: record.skillsBehindSince || null };
 }
 
 const DEFAULT_BEHIND_MIN = 30;
@@ -194,11 +274,13 @@ function behindTooLong(behindSince, now, env = process.env) {
 }
 
 // Records (or, with null, clears) the behindSince stamp already noticed for a node. Returns true when the record was written.
-function markBehindNotified(id, stamp, env = process.env) {
+// field: 'behindNotified' (code, the default) or 'skillsBehindNotified' (skills).
+function markBehindNotified(id, stamp, env = process.env, field = 'behindNotified') {
+  if (field !== 'behindNotified' && field !== 'skillsBehindNotified') throw new Error(`unknown field ${field}`);
   const nodes = loadNodes(env);
   if (!nodes[id]) return false;
-  if (stamp === null) delete nodes[id].behindNotified;
-  else nodes[id].behindNotified = stamp;
+  if (stamp === null) delete nodes[id][field];
+  else nodes[id][field] = stamp;
   saveNodes(nodes, env);
   return true;
 }
@@ -238,17 +320,39 @@ function flags(argv) {
   return out;
 }
 
+// Parses the --capabilities CLI flag: "reviewCapable:true,reviewCapable:false" or "reviewCapable:true". Unknown keys are dropped. Returns an object of
+// known keys or {} when the flag is missing / empty / unparseable.
+function parseCapabilitiesFlag(value) {
+  if (typeof value !== 'string' || !value.trim()) return {};
+  const out = {};
+  for (const pair of value.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0 || eq >= pair.length - 1) continue;
+    const key = pair.slice(0, eq).trim();
+    const val = pair.slice(eq + 1).trim();
+    if (!CAPABILITY_KEYS.includes(key)) continue;
+    if (CAPABILITY_BOOL_RE.test(val)) out[key] = val;
+  }
+  return out;
+}
+
 function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n`)) {
   const [cmd, id, ...rest] = argv;
   if (cmd === 'list') { log(JSON.stringify(listNodes(env))); return 0; }
   if (cmd === 'register') {
     const f = flags(rest);
     const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const { record, token } = registerNode({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap }, env, { rotate: f.rotate === true });
+    const capabilities = parseCapabilitiesFlag(f.capabilities);
+    const { record, token } = registerNode({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap, capabilities }, env, { rotate: f.rotate === true });
     log(JSON.stringify({ record, token }));
     return 0;
   }
-  process.stderr.write('usage: node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers a,b] [--cap <n>] [--rotate] | list\n');
+  if (cmd === 'skills-sha') {
+    const f = flags(rest);
+    log(JSON.stringify(recordSkillsSha(id, typeof f.by === 'string' ? f.by : 'cli', env)));
+    return 0;
+  }
+  process.stderr.write('usage: node src/node-registry.js register <id> [--address <ip>] [--cores <n>] [--ram-gb <n>] [--gpu <text>] [--providers a,b] [--cap <n>] [--rotate] | list | skills-sha <sha> [--by <who>]\n');
   return 2;
 }
 
@@ -261,4 +365,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };

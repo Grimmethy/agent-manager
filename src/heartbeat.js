@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { writeAtomicSync } = require('./atomic-write.js');
+const { releaseOrphanedClaims } = require('./dispatch-claim.js');
 
 // Approved currentPass values (SHARED CONTRACT, HUB1142). Covers the spec set plus every
 // value the live call sites write today, so nothing that runs now changes behaviour.
@@ -28,6 +29,7 @@ const APPROVED_PASS_SET = new Set([
   'revise', 'harness-search', 'local-agentic', 'ram', 'gpu-session',
   'model-warmup', 'endpoint-unreachable',
   'draft', 'dial', 'planlimit',
+  'site-in-use', // rx580 FF-3: a lane whose model host is paused because its website is in use (scripts/local-worker.sh host-pause block)
   // The labels src/lib/draft-context.js maybeLocked / maybeLockedOn receive from their call sites (written as the heartbeat currentPass there).
   // They were missing when the allowlist landed (HUB1142 1/3), which made every draft that reached one of them throw and block.
   'orient', 'plan-critique', 'implement-retry', 'decompose-check', 'candidate-premise', 'deep-dive-grounding', 'local-agentic-write',
@@ -50,9 +52,11 @@ function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pas
   let stateSince = now;
   let daemonPid;
   let prevStatus;
+  let prevTaskId;
   try {
     const prev = JSON.parse(fs.readFileSync(hbPath, 'utf8'));
     prevStatus = prev.status;
+    prevTaskId = prev.currentTaskId;
     const prevKey = `${prev.status}|${prev.currentPass || ''}|${prev.currentTaskId || ''}`;
     const key = `${status}|${pass || ''}|${taskId || ''}`;
     if (prevKey === key && prev.stateSince && String(prev.pid) === String(process.pid)) stateSince = prev.stateSince;
@@ -98,6 +102,18 @@ function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pas
   // Only after the heartbeat itself is written, and only on a real status change (or first write).
   if (prevStatus === undefined || prevStatus !== status) {
     appendLaneStateRow(instancesDir, { at: now, lane: instanceId, status, taskId: taskId || null, pass: pass || null });
+  }
+  // FF-1: Release orphaned dispatch claims when a lane goes idle or changes its current task.
+  // Triggered by the event that changes the lane's working state -- no timer, no poll.
+  // Best-effort: a failed sweep (busy lock, unreadable queue) must never fail the heartbeat.
+  const isIdle = status === 'idle';
+  const taskIdChanged = prevStatus !== undefined && prevTaskId !== taskId;
+  if (isIdle || taskIdChanged) {
+    try {
+      releaseOrphanedClaims({ instancesDir });
+    } catch (_) {
+      // orphan release failed -- heartbeat is already written, lane state is fine.
+    }
   }
 }
 

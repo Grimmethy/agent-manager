@@ -19,11 +19,13 @@ const LIVE = () => [
   ...leaves(KEYS.core),
   { group: 'Forges', children: leaves(KEYS.forges) },
   t('branches'), t('adhoc'),
-  { group: 'Job Status', children: leaves(KEYS.status) },
+  { group: 'Job Status', children: leaves(['workqueue', ...KEYS.status]) },
   ...leaves(KEYS.tail),
 ];
 const allKeys = (tabs) => tabs.flatMap((x) => (x.children ? x.children : [x])).map((x) => x.key);
 const keysOf = (section) => ns.navSectionTabs(section).map((x) => x.key);
+// The tabs with no button of their own: the Work queue page has a filter for each (FF-7).
+const LINKS = [...KEYS.status, 'adhoc'];
 
 test('the live tab list becomes seven sections in the agreed order', () => {
   const sections = ns.buildNavSections(LIVE());
@@ -33,13 +35,13 @@ test('the live tab list becomes seven sections in the agreed order', () => {
 
 test('Work holds the daily tabs in order, and only Work starts open', () => {
   const sections = ns.buildNavSections(LIVE());
-  assert.deepEqual(keysOf(sections[0]), ['branches', 'workers', 'adhoc', 'project']);
+  assert.deepEqual(keysOf(sections[0]), ['branches', 'workers', 'project']);
   assert.deepEqual(sections.map((s) => s.defaultOpen), [true, false, false, false, false, false, false]);
 });
 
-test('Queue is the job list plus the nine statuses, Ideas / System / Knowledge / Business as agreed', () => {
+test('Queue is the Work queue and the job list, Ideas / System / Knowledge / Business as agreed', () => {
   const by = Object.fromEntries(ns.buildNavSections(LIVE()).map((s) => [s.key, keysOf(s)]));
-  assert.deepEqual(by.queue, ['joblist', ...KEYS.status]);
+  assert.deepEqual(by.queue, ['workqueue', 'joblist']);
   assert.deepEqual(by.ideas, ['brain-dump', 'filed', 'concepts', 'discovery', 'deepdive', 'hygiene']);
   assert.deepEqual(by.system, ['hardware', 'models', 'plugins', 'gpu-broker', 'triggers', 'reports', 'tokenfold']);
   assert.deepEqual(by.knowledge, ['secondbrain', 'agent-manager-wiki', 'wikiforge-wiki', 'propertyforager-wiki']);
@@ -56,11 +58,12 @@ test('Forges is split into Create, Practice and Other; GPU Cards belongs to Syst
   assert.deepEqual(sub.other, ['uiforge', 'annieforge', 'recipeforge', 'intakereel']);
 });
 
-test('every tab appears exactly once', () => {
+test('every tab appears exactly once, and the queue states and Adhoc have no button', () => {
   const tabs = LIVE();
   const placed = ns.buildNavSections(tabs).flatMap(keysOf);
   assert.equal(placed.length, new Set(placed).size);
-  assert.deepEqual([...placed].sort(), allKeys(tabs).sort());
+  assert.deepEqual([...placed].sort(), allKeys(tabs).filter((k) => !LINKS.includes(k)).sort());
+  assert.deepEqual([...ns.NAV_SECTIONS.find((d) => d.key === 'queue').linkKeys].sort(), [...LINKS].sort());
 });
 
 test('a new plugin tab in the Forges group lands in Forges > Other; any other unknown tab lands in More', () => {
@@ -94,7 +97,9 @@ test('when a key appears twice the first tab object is the one placed', () => {
 
 test('section membership helpers', () => {
   const sections = ns.buildNavSections(LIVE());
-  assert.equal(ns.navSectionContains(sections[1], 'blocked'), true);
+  assert.equal(ns.navSectionContains(sections[1], 'blocked'), true, 'a link-only tab still belongs to Queue');
+  assert.equal(ns.navSectionContains(sections[1], 'adhoc'), true);
+  assert.equal(ns.navSectionContains(sections[0], 'adhoc'), false);
   assert.equal(ns.navSectionContains(sections[1], 'workers'), false);
   assert.equal(ns.navSectionContains(sections.find((s) => s.key === 'forges'), 'sparforge'), true);
 });
@@ -159,7 +164,7 @@ test('wide renderNav draws section headers with dividers; only Work is open by d
   assert.deepEqual(headers.map((h) => h.attrs['aria-expanded']), ['true', 'false', 'false', 'false', 'false', 'false', 'false']);
   assert.equal(env.appended.filter((e) => e.className === 'nav-div').length, 6);
   const tabButtons = env.appended.filter((e) => !/^nav-/.test(e.className));
-  assert.deepEqual(tabButtons.map((b) => env.text(b)), ['branches', 'workers', 'adhoc 0 0', 'project']);
+  assert.deepEqual(tabButtons.map((b) => env.text(b)), ['branches', 'workers', 'project']);
 });
 
 test('the Queue header shows the count of work waiting and an attention dot while folded', () => {
@@ -264,11 +269,11 @@ test('plain labels drop the leading emoji', () => {
 test('rail entries: a divider between sections, icons for open ones, one button for folded ones', () => {
   const sections = ns.buildNavSections(LIVE());
   const entries = ns.navRailEntries(sections, (s) => s.key === 'work');
-  assert.deepEqual(entries.map((e) => e.type), ['tab', 'tab', 'tab', 'tab', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section']);
-  assert.deepEqual(entries.filter((e) => e.type === 'tab').map((e) => e.tab.key), ['branches', 'workers', 'adhoc', 'project']);
+  assert.deepEqual(entries.map((e) => e.type), ['tab', 'tab', 'tab', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section']);
+  assert.deepEqual(entries.filter((e) => e.type === 'tab').map((e) => e.tab.key), ['branches', 'workers', 'project']);
   assert.deepEqual(entries.filter((e) => e.type === 'section').map((e) => e.section.key), ['queue', 'ideas', 'system', 'forges', 'knowledge', 'business']);
   const allOpen = ns.navRailEntries(sections, () => true);
-  assert.equal(allOpen.filter((e) => e.type === 'tab').length, 54);
+  assert.equal(allOpen.filter((e) => e.type === 'tab').length, LIVE().flatMap((x) => x.children || [x]).length - LINKS.length);
   assert.equal(allOpen.filter((e) => e.type === 'section').length, 0);
   assert.deepEqual(ns.navRailEntries([], () => true), []);
 });
@@ -313,8 +318,8 @@ test('the rail: nav-rail class, a single expand button without the pill, icon bu
   assert.equal(top.children[0].attrs['aria-expanded'], 'false');
   assert.match(top.children[0].innerHTML, /M6 3l5 5-5 5/);
   const tabs = env.appended.filter((e) => /rail-btn/.test(e.className) && !/rail-section/.test(e.className));
-  assert.deepEqual(tabs.map((b) => b.title), ['branches', 'workers', 'adhoc', 'project']);
-  assert.deepEqual(tabs.map((b) => b.attrs['aria-label']), ['branches', 'workers', 'adhoc', 'project']);
+  assert.deepEqual(tabs.map((b) => b.title), ['branches', 'workers', 'project']);
+  assert.deepEqual(tabs.map((b) => b.attrs['aria-label']), ['branches', 'workers', 'project']);
   const folded = env.appended.filter((e) => /rail-section/.test(e.className));
   assert.deepEqual(folded.map((b) => b.attrs['aria-label']), ['Open Queue', 'Open Ideas', 'Open System', 'Open Forges', 'Open Knowledge', 'Open Business']);
   assert.deepEqual(folded.map((b) => env.text(b).replace(/\s+/g, '')), ['Q', 'I', 'S', 'F', 'K', 'B']);
@@ -323,13 +328,15 @@ test('the rail: nav-rail class, a single expand button without the pill, icon bu
 });
 
 test('rail: the active tab button is marked active, attention dots show on buttons and folded sections', () => {
-  const env = makeEnv({ stored: { agentManagerNavRail: 'collapsed', agentManagerNavSection_queue: 'expanded' }, active: 'blocked' });
+  const env = makeEnv({ stored: { agentManagerNavRail: 'collapsed', agentManagerNavSection_queue: 'expanded' }, active: 'workqueue' });
   env.ctx.renderNav();
   const tabs = env.appended.filter((e) => /rail-btn/.test(e.className) && !/rail-section/.test(e.className));
-  const blocked = tabs.find((b) => b.title === 'blocked');
-  assert.match(blocked.className, /active/);
-  assert.match(blocked.innerHTML, /status-dot bad/);
+  assert.match(tabs.find((b) => b.title === 'workqueue').className, /active/);
   assert.equal(tabs.filter((b) => /active/.test(b.className)).length, 1);
+  assert.equal(tabs.some((b) => b.title === 'blocked'), false);
+  const attention = makeEnv({ stored: { agentManagerNavRail: 'collapsed' } });
+  attention.ctx.renderNav();
+  assert.match(attention.appended.find((e) => e.attrs['aria-label'] === 'Open Queue').innerHTML, /status-dot bad/);
   const folded = makeEnv({ stored: { agentManagerNavRail: 'collapsed' } });
   folded.ctx.renderNav();
   const queue = folded.appended.find((e) => e.attrs['aria-label'] === 'Open Queue');
@@ -379,13 +386,12 @@ test('with the icon module, a tab button is the line icon plus the name without 
   assert.match(branches.innerHTML, /<\/svg><span>Unmerged Branches<\/span><\/span>/);
   assert.doesNotMatch(branches.innerHTML, /🌿/);
   assert.match(tabs[1].innerHTML, /<span>Workers<\/span>/);
-  assert.equal(tabs.filter((b) => /nav-ic/.test(b.innerHTML)).length, 4);
+  assert.equal(tabs.filter((b) => /nav-ic/.test(b.innerHTML)).length, 3);
 });
 
 test('the adhoc tab keeps its two counts next to the icon label', () => {
   const env = makeEnv({ icons: true, tabs: EMOJI_TABS() });
-  env.ctx.renderNav();
-  const adhoc = env.appended.filter((e) => !/^nav-/.test(e.className))[2];
+  const adhoc = env.ctx.renderTabButton({ key: 'adhoc', label: '📌 Adhoc Tasks' }, false);
   assert.match(adhoc.innerHTML, /^<span class="nav-tab-label"><svg class="nav-ic"[\s\S]*<span>Adhoc Tasks<\/span><\/span><span class="count">/);
 });
 
@@ -404,7 +410,7 @@ test('the rail draws 20px line icons for tabs and for folded sections, and falls
   const env = makeEnv({ icons: true, tabs: EMOJI_TABS(), stored: { agentManagerNavRail: 'collapsed' } });
   env.ctx.renderNav();
   const rail = env.appended.filter((e) => /rail-btn/.test(e.className) && !/rail-section/.test(e.className));
-  assert.equal(rail.length, 4);
+  assert.equal(rail.length, 3);
   for (const b of rail) assert.match(b.innerHTML, /<span class="rail-glyph"><svg class="nav-ic"[^>]*width="20" height="20"/);
   const sections = env.appended.filter((e) => /rail-section/.test(e.className));
   assert.equal(sections.length, 6);
@@ -447,4 +453,11 @@ test('renderNav keeps the sideways scroll position of the phone row when a secti
   Object.defineProperty(env.nav, 'innerHTML', { get: () => '', set: () => { scroll = 0; } });
   env.ctx.renderNav();
   assert.equal(scroll, 240);
+});
+
+test('the Profession Concerns tab is in the Work group, not in System', () => {
+  const work = ns.NAV_SECTIONS.find(s => s.key === 'work');
+  const system = ns.NAV_SECTIONS.find(s => s.key === 'system');
+  assert.ok(work.items.includes('concerns'), 'concerns is listed under Work');
+  assert.ok(!system.items.includes('concerns'), 'concerns is no longer under System');
 });

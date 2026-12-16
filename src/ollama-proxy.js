@@ -8,7 +8,8 @@
 // process and loaded model are not touched. Mode: AGENT_MANAGER_OLLAMA_PROXY_MODE = observe (default) | enforce (not built here: treated as observe and said so in the log).
 //
 // Audit: one JSON line per call appended to <instancesDir>/direct-ollama-audit.log:
-//   { ts, path, model, class, status, waitMs, holdMs, bytes }
+//   { ts, path, model, class, status, waitMs, holdMs, bytes, peerPid, peerCmd, parentCmd }
+//   peerPid/peerCmd/parentCmd = the calling process, resolved from /proc at request arrival (see peer-resolve.js); when resolution fails: peerPid null and resolveError instead
 //   model  = the request body's "model" field (parsed from a copy; the forwarded body is byte-identical), or null
 //   class  = the X-Arbiter-Class request header, else 'unlabelled'
 //   waitMs = 0 in observe mode; holdMs = time from forwarding to the end of the response; bytes = response bytes streamed to the client
@@ -17,6 +18,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { resolvePeer } = require('./peer-resolve.js');
 
 const DEFAULT_PORT = 11436;
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:11434';
@@ -51,6 +53,12 @@ function classOf(headers) {
   return typeof s === 'string' && s.trim() ? s.trim() : 'unlabelled';
 }
 
+// The peer fields of an audit row: the calling process when resolved, else peerPid null with the reason it failed.
+function peerFields(peer) {
+  if (peer && peer.peerPid != null) return { peerPid: peer.peerPid, peerCmd: peer.peerCmd, parentCmd: peer.parentCmd };
+  return { peerPid: null, resolveError: (peer && peer.resolveError) || 'unknown' };
+}
+
 function appendAudit(instancesDir, row, fsImpl = fs) {
   try {
     fsImpl.mkdirSync(instancesDir, { recursive: true });
@@ -70,16 +78,21 @@ function forwardHeaders(headers, upstreamUrl, bodyLength) {
   return out;
 }
 
-// createProxy(settings, { now, fsImpl }) -> http.Server (not listening yet).
+// createProxy(settings, { now, fsImpl, peerResolver }) -> http.Server (not listening yet).
+// The calling process is looked up at arrival (its /proc socket row exists only while the connection is open); the result is awaited before the upstream timer starts.
 function createProxy(settings, deps = {}) {
   const now = deps.now || (() => Date.now());
   const fsImpl = deps.fsImpl || fs;
+  const peerResolver = deps.peerResolver || resolvePeer;
   const upstreamUrl = new URL(settings.upstream);
   return http.createServer((req, res) => {
+    const peerLookup = (async () => peerResolver({ clientPort: req.socket.remotePort, proxyPort: req.socket.localPort }))()
+      .catch((err) => ({ peerPid: null, resolveError: `resolver-threw: ${err.message}` }));
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = Buffer.concat(chunks);
+      const peer = await peerLookup;
       const started = now();
       let bytes = 0;
       let logged = false;
@@ -89,6 +102,7 @@ function createProxy(settings, deps = {}) {
         appendAudit(settings.instancesDir, {
           ts: new Date(started).toISOString(), path: req.url, model: modelOf(body), class: classOf(req.headers),
           status, waitMs: 0, holdMs: Math.max(0, now() - started), bytes,
+          ...peerFields(peer),
         }, fsImpl);
       };
       const upstreamReq = http.request({

@@ -25,8 +25,9 @@ function statusBadgeClass(status, stale) {
 }
 
 // What the badge says. Most statuses are shown as they are; the two GPU-session states say why in words.
-function statusLabel(status) {
-  if (status === 'paused') return 'paused: GPU session';
+// A paused lane says why from the heartbeat's currentPass: 'ram' is the host RAM/io hold, 'gpu-session' the GPU session; any other pass is plain 'paused'.
+function statusLabel(status, pass) {
+  if (status === 'paused') return pass === 'ram' ? 'paused: host RAM/io pressure' : pass === 'gpu-session' ? 'paused: GPU session' : 'paused';
   if (status === 'warming') return 'resuming: model warming';
   return status;
 }
@@ -43,4 +44,46 @@ function strandedClaimLabel({ stale, currentTaskId }) {
   return null;
 }
 
-if (typeof module !== 'undefined') module.exports = { fmtAge, statusBadgeClass, statusLabel, workerStaleLabel, strandedClaimLabel };
+// Site-pause info: when a lane is paused because the property forager website is in use,
+// return { since, resumeAt, resumeText } so the card can show 'since HH:MM' and 'resumes 10 min after the last visit'.
+// Returns null when the lane is not site-paused.
+function sitePauseInfo(inst) {
+  if (!inst || inst.status !== 'paused') return null;
+  // A site-paused lane has siteLastVisit (ISO timestamp of when the site was last used).
+  // The 10-minute rule: resumes 10 minutes after that last visit.
+  const siteLastVisit = inst.siteLastVisit;
+  if (!siteLastVisit) return null;
+  const lastVisitMs = new Date(siteLastVisit).getTime();
+  if (Number.isNaN(lastVisitMs)) return null;
+  const resumeMs = lastVisitMs + 10 * 60 * 1000; // 10 minutes
+  const resumeAt = new Date(resumeMs);
+  const lastVisitAt = new Date(lastVisitMs);
+  // Format since as HH:MM (local time)
+  const sinceHm = String(lastVisitAt.getHours()).padStart(2, '0') + ':' + String(lastVisitAt.getMinutes()).padStart(2, '0');
+  // Format resume time
+  const resumeHm = String(resumeAt.getHours()).padStart(2, '0') + ':' + String(resumeAt.getMinutes()).padStart(2, '0');
+  const resumeText = `resumes ${resumeHm} (10 min after last visit)`;
+  return { since: sinceHm, resumeAt: resumeAt.toISOString(), resumeText };
+}
+
+// Badge class for site-paused lanes: distinct from manual switch-off (warn) and from GPU pause (warn).
+// Uses 'site-paused' so CSS can style it differently.
+function statusBadgeClass(status, stale) {
+  if (stale) return 'bad';
+  if (status === 'offline') return 'idle';
+  if (status === 'working' || status === 'checking') return 'ok';
+  if (status === 'idle') return 'idle';
+  if (status === 'queued') return 'warn';
+  if (status === 'paused' || status === 'warming') return 'warn';
+  return 'warn';
+}
+
+// What the badge says. Most statuses are shown as they are; the two GPU-session states say why in words.
+// A paused lane says why from the heartbeat's currentPass: 'ram' is the host RAM/io hold, 'gpu-session' the GPU session; any other pass is plain 'paused'.
+function statusLabel(status, pass) {
+  if (status === 'paused') return pass === 'ram' ? 'paused: host RAM/io pressure' : pass === 'gpu-session' ? 'paused: GPU session' : 'paused';
+  if (status === 'warming') return 'resuming: model warming';
+  return status;
+}
+
+if (typeof module !== 'undefined') module.exports = { fmtAge, statusBadgeClass, statusLabel, workerStaleLabel, strandedClaimLabel, sitePauseInfo };

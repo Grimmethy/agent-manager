@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-group-a.js's arch_discovery candidate appender -- added alongside
 // the fix for a real bug (found live 2026-07-21): arch_discovery had no apply function

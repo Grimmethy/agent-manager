@@ -31,6 +31,12 @@ function main(raw, opts = {}) {
       endedAt: new Date().toISOString(),
     };
     writeJsonAtomicSync(path.join(inboxDir, `${input.session_id}.json`), marker);
+    try {
+      const { onTranscriptEnd } = require('../src/transcript-index-sweep.js');
+      onTranscriptEnd(marker.transcriptPath);
+    } catch {
+      // fail open: the sweep must never block the hook
+    }
     return marker;
   } catch {
     return null;

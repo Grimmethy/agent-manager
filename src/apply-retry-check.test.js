@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-retry-check.js's applyRetryCheck() -- mirrors
 // reject-retry-check.test.js's own coverage shape for the apply-stage sibling

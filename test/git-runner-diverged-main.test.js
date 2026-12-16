@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0761: test the diverged main recovery in resetToMain. Two cases:
 // 1. Reconcilable: local and origin/main have diverged, rescue can be created -> rescue branch
@@ -17,9 +18,14 @@ const { createRealGitRunner, DivergedMainError } = require('../src/git-runner.js
 
 const git = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' });
 
+// The work clone gets a fixed-pattern name (not mkdtemp), so test-tmp-cleanup does not know it: remove it when the process ends.
+const repoDirs = new Set();
+process.on('exit', () => { for (const d of repoDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 function setup() {
   const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diverged-origin-'));
   const repoDir = path.join(os.tmpdir(), `diverged-repo-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  repoDirs.add(repoDir);
   git(['init', '--bare', '-b', 'main', bareDir]);
   git(['clone', bareDir, repoDir]);
   git(['config', 'user.email', 't@x'], repoDir);

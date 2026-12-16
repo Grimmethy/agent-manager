@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A draft blocked because its critique call came back degenerate (blockedStage:'critique') must be re-admitted by reject-retry-check.js, bounded like every other
 // retry -- not left in queue/blocked/ forever, which is where every earlier blockedStage that shipped without a matching entry here ended up.

@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0408 · 2/2: local-model-ready event contract, exercised with a fake transport.
 // Depends on HUB0408 · 1/2 (src/local-client.js emitter, onLocalModelReady, callOnce `post`).

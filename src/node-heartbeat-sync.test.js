@@ -141,3 +141,11 @@ test('the lease hand-back runs only with AGENT_MANAGER_LEASE_HANDBACK exactly on
   assert.deepEqual(lines, [JSON.stringify(SENT)]);
   assert.deepEqual(errs, ['lease hand-back: handback exploded']);
 });
+
+test('the lane feed gets the concurrencyCap of this heartbeat as escalationCap, and null when wok did not answer', async () => {
+  const args = [];
+  const feedLanes = async (a) => { args.push(a); };
+  await main({ AGENT_MANAGER_LANE_FEED: 'on' }, () => {}, () => {}, { runOnce: async () => ({ ...SENT, concurrencyCap: 3 }), feedLanes });
+  await main({ AGENT_MANAGER_LANE_FEED: 'on' }, () => {}, () => {}, { runOnce: async () => ({ sent: false, applied: 'none', reason: 'could not reach wok' }), feedLanes });
+  assert.deepEqual(args.map((a) => a.escalationCap), [3, null]);
+});

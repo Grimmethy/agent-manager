@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // queueAdhocTask `replaces` (HUB1087-01): the ids of tasks a filing supersedes. Normalised, every id must exist in some queue folder (live states and the archived
 // done folders, including dated subfolders), checked before anything is written, and recorded only when non-empty.

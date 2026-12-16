@@ -446,7 +446,7 @@ while :; do
           // a review call can hit the same model not pulled on this lane own Ollama host
           // 404 a draft call can (e.g. a review vote falling back to a cheap model tag),
           // so the pattern gap fixed there applies here too.
-          const INFRA_FAILURE_PATTERN = /timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
+          const INFRA_FAILURE_PATTERN = /review-inconclusive|timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
           const loc = qo.find(taskId, {pipelineDir});
           if (!loc) { console.log("block"); process.exit(0); }
           const o = loc.data;

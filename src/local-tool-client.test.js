@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-tool-client.js's read-only file-exploration tools (read_file,
 // list_directory, added 2026-08-22 alongside the pre-existing grep_codebase). No real
@@ -259,10 +260,10 @@ test('listDirectoryTool returns a clear error string (not a throw) for a nonexis
   });
 });
 
-test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks) -- no write/edit/bash tool', () => {
+test('TOOLS declares exactly the read-only tools (grep_codebase, read_file, list_directory, list_roots, read_task, search_tasks, web_fetch) -- no write/edit/bash tool', () => {
   withFixtureRepo((mod) => {
     const names = mod.TOOLS.map((t) => t.function.name).sort();
-    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks']);
+    assert.deepEqual(names, ['grep_codebase', 'list_directory', 'list_roots', 'read_file', 'read_task', 'search_tasks', 'web_fetch']);
   });
 });
 
@@ -647,14 +648,14 @@ test('WRITE_TOOLS declares exactly write_file, edit_file, run_bash, and queue_re
 // all for Chat, queue_reviewed_task is the only way to make a real change), not a
 // prompt-level "please prefer queuing" ask.
 
-test('CHAT_TOOLS declares exactly the nineteen chat-safe tools (thirteen plus the six read-only GitHub tools) -- no write_file/edit_file', () => {
+test('CHAT_TOOLS declares exactly the twenty chat-safe tools (fourteen plus the six read-only GitHub tools) -- no write_file/edit_file', () => {
   withFixtureRepo((mod) => {
     const names = mod.CHAT_TOOLS.map((t) => t.function.name).sort();
     assert.deepEqual(names, [
       'answer_task_clarification', 'chat_status', 'check_branch',
       'github_list_contents', 'github_read_file', 'github_recent_commits', 'github_repo_overview', 'github_search_code', 'github_search_repos',
       'list_projects', 'list_unverified_branches', 'mark_task_clarification_done', 'propose_command', 'queue_reviewed_task',
-      'record_branch_verdict', 'requeue_blocked_task', 'resolve_task_clarification', 'run_bash', 'withdraw_task',
+      'record_branch_verdict', 'requeue_blocked_task', 'resolve_task_clarification', 'run_bash', 'web_search', 'withdraw_task',
     ]);
   });
 });
@@ -731,7 +732,7 @@ test('chat_status is NOT in shared TOOLS (only in CHAT_TOOLS)', () => {
   withFixtureRepo((mod) => {
     const toolNames = mod.TOOLS.map((t) => t.function.name);
     assert.ok(!toolNames.includes('chat_status'), 'chat_status must not be in shared TOOLS (it is a chat-only tool)');
-    assert.equal(mod.TOOLS.length, 6, 'shared TOOLS must have exactly 6 entries (not 7 with chat_status)');
+    assert.equal(mod.TOOLS.length, 7, 'shared TOOLS must have exactly 7 entries (6 original + web_fetch)');
     const chatToolNames = mod.CHAT_TOOLS.map((t) => t.function.name);
     assert.ok(chatToolNames.includes('chat_status'), 'chat_status must be in CHAT_TOOLS');
   });
@@ -757,8 +758,8 @@ test('chat_status handler reports the union of TOOLS + CHAT_TOOLS (not just TOOL
     // Must include chat_status itself
     assert.ok(toolNames.includes('chat_status'), 'must include chat_status');
     assert.ok(toolNames.includes('github_search_repos'), 'must include the GitHub tools registered in CHAT_TOOLS');
-    // Total: 6 (TOOLS) + 19 (CHAT_TOOLS: 13 + 6 read-only GitHub tools) = 25
-    assert.equal(result.tools.length, 25, 'must report all 25 tools (6 shared + 19 chat)');
+    // Total: 7 (TOOLS: 6 + web_fetch) + 20 (CHAT_TOOLS: 14 + 6 read-only GitHub tools) = 27
+    assert.equal(result.tools.length, 27, 'must report all 27 tools (7 shared + 20 chat)');
   });
 });
 
@@ -955,7 +956,7 @@ function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallRespons
     const resolved = require.resolve(relId);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
   };
-  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
     delete require.cache[require.resolve(relId)];
   }
   const sentBodies = [];
@@ -972,16 +973,35 @@ function withMockedChat(scriptedTurns, fn, { killSwitch = null, localCallRespons
     postJsonStream: async () => { throw new Error('streaming path not exercised in this test'); },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  const arbCalls = [];
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, opts, f) => { arbCalls.push(opts); return f({ cancelled: () => false }); }, holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: localCallResponse }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
-    return fn(mod, dir, { sentBodies });
+    return fn(mod, dir, { sentBodies, arbCalls });
   } finally {
-    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
   }
 }
+
+// 2026-12-08 (the 600 s local-turn wait): a non-interactive caller (a lane's agentic write draft) takes a 'draft' arbiter ticket on the
+// Ollama ENDPOINT key for every model call, so an interactive chat/grill turn gets the GPU between two of the draft's turns.
+test('runPlanWithTools (non-interactive): every model call takes a draft-class arbiter ticket on the endpoint lock key', async () => {
+  const { localOllamaLockKey } = require('./lib/ollama-lock-key.js');
+  await withMockedChat([
+    { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_roots', arguments: {} } }] },
+    { role: 'assistant', content: 'done' },
+  ], async (mod, _dir, { arbCalls }) => {
+    await mod.runPlanWithTools({ prompt: 'hi' });
+    assert.ok(arbCalls.length >= 2, `one ticket per model call, got ${arbCalls.length}`);
+    for (const o of arbCalls) {
+      assert.equal(o.cls, 'draft');
+      assert.equal(o.lockKey, localOllamaLockKey());
+    }
+  });
+});
 
 // --- concept-build self-report (2026-09-06) -------------------------------------------
 
@@ -1119,6 +1139,23 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
     // must NOT claim the model was out of turns -- it wasn't, it just omitted the sentinel
     assert.doesNotMatch(last.messages[last.messages.length - 1].content, /out of turns/i);
     assert.match(last.messages[last.messages.length - 1].content, /RESOLUTION/);
+  });
+});
+
+test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
+  const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
+  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    const last = sentBodies[sentBodies.length - 1];
+    assert.deepEqual(last.tools, []);
+    const msgs = last.messages;
+    assert.match(msgs[msgs.length - 1].content, /Tools are withheld only for this summary turn/);
+    assert.match(msgs[msgs.length - 1].content, /do not report a lack of tools as a fact about this pass/);
+    assert.equal(msgs[msgs.length - 2].role, 'assistant', 'the message the forced turn calls "your last message" is in the history');
+    assert.equal(msgs[msgs.length - 2].content, 'Next I will write the change.');
   });
 });
 
@@ -1860,7 +1897,7 @@ async function withMockedStreamingChat(turnsOfLines, fn) {
     const resolved = require.resolve(relId);
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
   };
-  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+  for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
     delete require.cache[require.resolve(relId)];
   }
   stub('./ollama-http.js', {
@@ -1871,13 +1908,14 @@ async function withMockedStreamingChat(turnsOfLines, fn) {
     },
   });
   stub('./single-flight-lock.js', { withLock: (_dir, f) => f() });
+  stub('./gpu-arbiter.js', { withGpu: async (_dir, _opts, f) => f({ cancelled: () => false }), holdPlace: () => ({ release() {}, cancelled: () => false }) });
   stub('./local-client.js', { call: async () => ({ response: 'fallback' }), KEEP_ALIVE: '8760h' });
   try {
     const mod = require('./local-tool-client.js');
     return await fn(mod, dir);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './local-client.js', './local-tool-client.js']) {
+    for (const relId of ['./ollama-http.js', './single-flight-lock.js', './gpu-arbiter.js', './local-client.js', './local-tool-client.js']) {
       delete require.cache[require.resolve(relId)];
     }
   }
@@ -2339,6 +2377,31 @@ test('read-only sibling: write_file and edit_file refuse it (file unchanged) whi
     assert.equal(fs.existsSync(path.join(sib, 'new.txt')), false);
     assert.equal(w.write_file({ path: 'made.txt', content: 'ok' }).written, true);
     assert.equal(w.edit_file({ path: 'mine.js', find: 'const a = 1;', replace: 'const a = 2;' }).edited, true);
+  });
+});
+
+test('read-only sibling: a root resolved from a NON-core task (registry sibling) is listed readOnly and every write tool refuses it', () => {
+  siblingFixture((mod, dir, sib) => {
+    const regPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ltc-reg-')), 'projects.json');
+    fs.writeFileSync(regPath, JSON.stringify([{ repoRoot: sib, label: 'sib' }, { repoRoot: dir, label: 'own' }]));
+    const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+    try {
+      const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
+      const ro = resolveReadOnlySiblingRoots({ repoRoot: dir, worktreeDir: dir });
+      assert.deepEqual(ro, [sib]);
+      const h = mod.buildToolHandlers([dir, ...ro], dir, ro);
+      assert.equal(h.list_roots().roots.find((r) => r.path === sib).readOnly, true);
+      const w = mod.buildWriteToolHandlers([dir], dir, ro);
+      const target = path.join(sib, 'server', 'core', 'gpu.py');
+      const before = fs.readFileSync(target, 'utf8');
+      assert.match(w.write_file({ path: target, content: 'pwned' }).error, /read-only sibling repo/);
+      assert.match(w.edit_file({ path: target, find: 'acquire', replace: 'x' }).error, /read-only sibling repo/);
+      assert.equal(fs.readFileSync(target, 'utf8'), before);
+      assert.match(h.read_file({ path: path.join(sib, '.env') }).error, /credential-looking file/);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+    }
   });
 });
 

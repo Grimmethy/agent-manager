@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for ghost-debt.js -- the register that records "this failure class has no
 // deterministic recovery" as a side-finding tagged to concept-ghost-in-the-machine-0dbeea,
