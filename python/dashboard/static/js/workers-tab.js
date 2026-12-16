@@ -275,6 +275,49 @@ function onWorkerAssignableLoaded(id) {
   renderWorkers();
 }
 
+function renderWorkerCard(inst, ctx) {
+  const { workerModels, overrides, assignableByInstance, assignableFetchFailedIds, assignableLoadingIds, selectedWorkerTaskType, gpuSessionActive, costByInstance, pendingWorkerAssign, expandedWorkerId, recentTasks } = ctx;
+  return `
+    <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
+      <div class="row">
+        <span class="id">${inst.instanceId}</span>
+        ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
+        ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
+        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId), assignableLoadingIds.has(inst.instanceId)) : ''}
+        <div class="badge-col">
+          ${sitePauseInfo(inst) ? `
+            <span class="badge site-paused" title="Paused: property forager website in use">paused: site in use</span>
+            <span class="site-pause-info">
+              <span class="since">since ${sitePauseInfo(inst).since}</span>
+              <span class="resumes">${sitePauseInfo(inst).resumeText}</span>
+            </span>
+          ` : `
+            <span class="badge ${inst.stale ? workerStaleBadge(inst, gpuSessionActive).cls : statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleBadge(inst, gpuSessionActive).label : statusLabel(inst.status, inst.currentPass)}</span>
+            ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
+            <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
+            ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
+            ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
+          `}
+        </div>
+      </div>
+      <div class="meta">
+        pid ${inst.pid ?? '-'} · model ${inst.model || '-'} · heartbeat ${fmtAge(inst.heartbeatAgeSeconds)} ago
+        ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
+        ${inst.currentTaskId && inst.hub ? ' · <span class="badge ok" title="This task belongs to hub ' + escapeAttr(inst.hub.label) + '" style="font-weight:700">🗂 ' + escapeHtml(hubTag(inst.hub)) + '</span>' : ''}
+        ${inst.currentTaskId ? ' · working on <strong><a href="#" data-open-task-anywhere="' + escapeAttr(inst.currentTaskId) + '">' + escapeHtml(inst.currentTaskId) + '</a></strong>' + (inst.currentPass ? ' (' + escapeHtml(inst.currentPass) + ')' : '') + ' · ' + trajectoryLinkHtml(inst.currentTaskId) : ''}
+        ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId })) + '</span>' : ''}
+        ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
+        ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
+      </div>
+      ${expandedWorkerId === inst.instanceId ? `
+      <div class="worker-recent-tasks">
+        <div class="meta" style="margin-top:8px; font-weight:600">${inst.instanceId === 'reviewer' ? 'Last 10 reviewed tasks' : 'Recent runs (every attempt, including failures)'}</div>
+        ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
+      </div>` : ''}
+    </div>
+  `;
+}
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
@@ -403,6 +446,7 @@ async function renderWorkers(isPoll) {
   const shown = instances;
   if (isStale()) return;
   if (instances.length === 0) { main.innerHTML = '<div class="empty">No instances found -- is the pipeline running?</div>'; return; }
+  const ctx = { workerModels, overrides, assignableByInstance, assignableFetchFailedIds, assignableLoadingIds, selectedWorkerTaskType, gpuSessionActive, costByInstance, pendingWorkerAssign, expandedWorkerId, recentTasks };
   // Preserve scroll position across the full innerHTML replace below -- same isPoll
   // "don't yank state out from under the operator" reasoning as the dropdown guard
   // above, needed here because the completed-tasks log (renderCompletedTasksSection)
@@ -411,45 +455,7 @@ async function renderWorkers(isPoll) {
   const scrollY = window.scrollY;
   main.innerHTML = ownerHoldsStrip + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
-    : shown.map(inst => `
-    <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
-      <div class="row">
-        <span class="id">${inst.instanceId}</span>
-        ${typeof workerMachineBadgeHtml === 'function' ? workerMachineBadgeHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
-        ${buildWorkerModelSelectHtml(inst, workerModels, overrides)}
-        ${canAssignTask(inst) ? buildTaskPickerHtml(inst, assignableByInstance[inst.instanceId] || [], selectedWorkerTaskType[inst.instanceId] || '', assignableFetchFailedIds.has(inst.instanceId), assignableLoadingIds.has(inst.instanceId)) : ''}
-        <div class="badge-col">
-          ${sitePauseInfo(inst) ? `
-            <span class="badge site-paused" title="Paused: property forager website in use">paused: site in use</span>
-            <span class="site-pause-info">
-              <span class="since">since ${sitePauseInfo(inst).since}</span>
-              <span class="resumes">${sitePauseInfo(inst).resumeText}</span>
-            </span>
-          ` : `
-            <span class="badge ${inst.stale ? workerStaleBadge(inst, gpuSessionActive).cls : statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleBadge(inst, gpuSessionActive).label : statusLabel(inst.status, inst.currentPass)}</span>
-            ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
-            <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
-            ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
-            ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
-          `}
-        </div>
-      </div>
-      <div class="meta">
-        pid ${inst.pid ?? '-'} · model ${inst.model || '-'} · heartbeat ${fmtAge(inst.heartbeatAgeSeconds)} ago
-        ${inst.currentTaskId && inst.projectLabel ? ' · <span class="badge ' + (inst.borrowed ? 'warn' : 'idle') + '" title="' + (inst.borrowed ? 'Borrowed: this lane is idle in the active project and is working a task of ' + escapeAttr(inst.projectLabel) + ' (idle-pool borrowing)' : 'This task belongs to the active project') + '">📁 ' + escapeHtml(inst.projectLabel) + (inst.borrowed ? ' (borrowed)' : '') + '</span>' : ''}
-        ${inst.currentTaskId && inst.hub ? ' · <span class="badge ok" title="This task belongs to hub ' + escapeAttr(inst.hub.label) + '" style="font-weight:700">🗂 ' + escapeHtml(hubTag(inst.hub)) + '</span>' : ''}
-        ${inst.currentTaskId ? ' · working on <strong><a href="#" data-open-task-anywhere="' + escapeAttr(inst.currentTaskId) + '">' + escapeHtml(inst.currentTaskId) + '</a></strong>' + (inst.currentPass ? ' (' + escapeHtml(inst.currentPass) + ')' : '') + ' · ' + trajectoryLinkHtml(inst.currentTaskId) : ''}
-        ${strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId }) ? ' · <span class="badge warn">' + escapeHtml(strandedClaimLabel({ stale: inst.stale, currentTaskId: inst.currentTaskId })) + '</span>' : ''}
-        ${pendingWorkerAssign[inst.instanceId] ? ' · <strong>📌 pinned, waiting for ' + escapeAttr(inst.instanceId) + ' to pick it up…</strong>' : ''}
-        ${costByInstance[inst.instanceId] ? ' · ' + fmtUsd(costByInstance[inst.instanceId]) + ' est. API cost' : ''}
-      </div>
-      ${expandedWorkerId === inst.instanceId ? `
-      <div class="worker-recent-tasks">
-        <div class="meta" style="margin-top:8px; font-weight:600">${inst.instanceId === 'reviewer' ? 'Last 10 reviewed tasks' : 'Recent runs (every attempt, including failures)'}</div>
-        ${recentTasks ? (recentTasks.runs ? renderRunLogList(recentTasks.runs) : renderRecentTasksList(recentTasks.tasks || [])) : '<div class="meta">Loading…</div>'}
-      </div>` : ''}
-    </div>
-  `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+    : shown.map(inst => renderWorkerCard(inst, ctx)).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
   if (typeof mountCloudDialPanel === 'function') mountCloudDialPanel(main.querySelector('#cloud-dial-host'), cloudDial);
   window.scrollTo(0, scrollY);
