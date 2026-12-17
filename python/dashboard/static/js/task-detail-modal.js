@@ -593,7 +593,7 @@ function renderDesignDecisionPicker(task) {
   const nc = task.needsClarification;
   let html = `<div class="field-label">⚠ Needs a Human Decision</div>`;
   html += `<div class="meta">The agentic draft investigated this for real and has genuine open questions it shouldn't guess at:</div>`;
-  html += `<div class="grill-session" style="margin-top:8px; white-space:pre-wrap">${escapeHtmlBright(nc.openQuestions || '')}</div>`;
+  html += `<div class="grill-session" style="margin-top:8px; white-space:pre-wrap">${escapeHtmlBright(nc.openQuestions || '')}</div>${typeof NcPriorReasons === 'undefined' ? '' : NcPriorReasons.block(task, escapeHtmlBright)}`;
 
   // Multiple-choice shortcut (2026-08-24, Grimmethy: "build in some multiple choice
   // options into the task log... reduce the friction caused by pausing the pipeline to
