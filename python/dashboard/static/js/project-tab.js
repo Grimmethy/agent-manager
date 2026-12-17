@@ -169,7 +169,7 @@ async function refreshPipelineStatus() {
     panel.innerHTML = `<div class="row"><span>Could not check pipeline status: ${e.message}</span></div>`;
     return;
   }
-
+  if (!panel.isConnected) return; // the person left the Project tab while the status was loading: its page is gone, there is nothing to draw on
   if (status.running) {
     const applyLabel = status.includeApply ? (status.skipPush ? 'Apply Runner on, pushing (stays on branch)' : 'Apply Runner on, pushing') : 'Apply Runner off';
     panel.innerHTML = `
