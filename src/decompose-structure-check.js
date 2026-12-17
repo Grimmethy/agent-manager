@@ -273,6 +273,33 @@ function invalidElementProblem(arr) {
   return null;
 }
 
+// DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
+// Numbered items are the task's lines matching /^\s*\d+[.)]\s+/, counted 1.. in order. A piece covers item n when its `covers`
+// array names n as a number or digit string (the same 1-based convention as split-covers.js). Checks run in this fixed order:
+// (1) every numbered item must be covered; (2) not every piece may say /do not edit/i. Returns null on pass.
+const NUMBERED_LINE_RE = /^\s*\d+[.)]\s+/;
+function checkDecompositionCoverage(taskText, pieces) {
+  const items = String(taskText || '').split('\n').filter((l) => NUMBERED_LINE_RE.test(l)).map((l) => l.replace(NUMBERED_LINE_RE, '').trim());
+  const list = Array.isArray(pieces) ? pieces.filter((p) => p && typeof p === 'object') : [];
+  const covered = new Set();
+  for (const p of list) {
+    if (!Array.isArray(p.covers)) continue;
+    for (const c of p.covers) {
+      const n = typeof c === 'string' ? Number(c.trim()) : c;
+      if (Number.isInteger(n)) covered.add(n);
+    }
+  }
+  for (let i = 0; i < items.length; i++) {
+    if (!covered.has(i + 1)) {
+      return { verdict: 'blocked', reason: `Decomposition does not cover numbered item ${i + 1} "${items[i]}": no piece's covers array names it. Every numbered want and acceptance criterion must be named by a piece's covers.` };
+    }
+  }
+  if (list.length && list.every((p) => /do not edit/i.test(String(p.rawText || '')))) {
+    return { verdict: 'blocked', reason: 'Every piece says "do not edit", so the decomposition changes nothing. Give each piece a real code change.' };
+  }
+  return null;
+}
+
 // null = pass (or not applicable). { verdict:'blocked', reason, excerpt } = structural defect.
 //
 // Options (third param): { repoProfile, crossRepoNames, targetRepoName } for
@@ -329,4 +356,4 @@ function runDecomposeStructureCheck(task, implementResponse, options = {}) {
   return null;
 }
 
-module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX };
+module.exports = { runDecomposeStructureCheck, parseSubTaskArray, invalidElementProblem, REQUIRED_PREFIX, HUB_PIECE_PREFIX, checkDecompositionCoverage };

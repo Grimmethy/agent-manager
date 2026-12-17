@@ -2,7 +2,7 @@
 
 const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { runDecomposeStructureCheck, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
+const { runDecomposeStructureCheck, checkDecompositionCoverage, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
 
 const KEY = 'AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK';
 const saved = process.env[KEY];
@@ -134,6 +134,30 @@ test('piece contract check, off (and any other value but refuse/off means report
 test('piece contract check: a piece without rawText or a throwing check never blocks the draft', () => {
   delete process.env[MODE_KEY];
   assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract' }])), null);
+});
+
+// --- decomposition coverage (chain step 1): numbered items must be named by a piece's covers ---
+test('coverage: a numbered item no piece covers is refused and named in the reason', () => {
+  const taskText = '1. first want here\n2. second want here\n3. third want here';
+  const pieces = [{ title: 'a', rawText: 'does one', covers: [1] }, { title: 'b', rawText: 'does two', covers: [2] }];
+  const r = checkDecompositionCoverage(taskText, pieces);
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.reason, /numbered item 3/);
+  assert.ok(r.reason.includes('third want here'));
+});
+
+test('coverage: pieces that all say "do not edit any file" are refused', () => {
+  const taskText = '1. first want\n2. second want';
+  const pieces = [{ title: 'a', rawText: 'do not edit any file', covers: [1, 2] }, { title: 'b', rawText: 'do not edit any file', covers: [] }];
+  const r = checkDecompositionCoverage(taskText, pieces);
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.reason, /do not edit/);
+});
+
+test('coverage: every numbered item covered and no "do not edit" passes (null)', () => {
+  const taskText = '1. first want\n2) second want\nprose line is not an item';
+  const pieces = [{ title: 'a', rawText: 'builds one', covers: [1] }, { title: 'b', rawText: 'builds two', covers: ['2'] }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
 });
 
 // --- language / cross-repo validation (HUB1174) ---
