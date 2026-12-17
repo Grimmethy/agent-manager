@@ -175,3 +175,45 @@ test('non-decompose rejected task behaves as before (regression)', () => {
     cleanup(q);
   }
 });
+
+// A review that failed on infrastructure judged nothing: it is not a rejection and uses no attempt.
+function runDecompose(blockedReason, localRejectCount, prior = []) {
+  const q = makeTempQueue();
+  try {
+    writeTask(q.blockedDir, 'test-decompose-infra.json', {
+      id: 'test-decompose-infra', status: 'blocked', domain: 'default', source: 'adhoc', adhocResolution: 'decompose',
+      subTaskProposals: [{ id: 'sub-1', rawText: 'do thing A' }, { id: 'sub-2', rawText: 'do thing B' }],
+      blockedStage: 'review', blockedReason, localRejectCount, priorRejectionFeedback: prior,
+    });
+    const summary = rejectRetryCheck({ blockedDir: q.blockedDir, pendingDir: q.pendingDir, adhocDir: q.adhocDir, derivedDir: q.derivedDir, needsClarificationDir: q.needsClarificationDir, pipelineDir: path.join(q.root, 'queue') });
+    const where = listDir(q.pendingDir).includes('test-decompose-infra.json') ? q.pendingDir : q.needsClarificationDir;
+    return { summary, task: readTask(where, 'test-decompose-infra.json'), inPending: where === q.pendingDir };
+  } finally { cleanup(q); }
+}
+
+test('a review that failed on a 429 plan limit leaves localRejectCount unchanged and records the error', () => {
+  const out = runDecompose('review call failed: status 429 plan limit reached', 1, ['an earlier real reason']);
+  assert.equal(out.task.localRejectCount, 1, 'localRejectCount unchanged');
+  assert.match(out.task.reviewInfraFailure, /429 plan limit/);
+  assert.deepEqual(out.task.priorRejectionFeedback, ['an earlier real reason'], 'the infrastructure error is not given to the next pass as a reason');
+  assert.equal(out.inPending, true);
+});
+
+test('a review that timed out leaves localRejectCount unchanged', () => {
+  const out = runDecompose('review request timeout after 120000 ms', 0);
+  assert.equal(out.task.localRejectCount, 0);
+  assert.ok(out.task.reviewInfraFailure);
+});
+
+test('an infrastructure failure at the retry cap does not escalate to needs-clarification', () => {
+  const out = runDecompose('review call failed: status 429 plan limit reached', 2, ['reason one']);
+  assert.equal(out.inPending, true, 'requeued, not escalated');
+  assert.equal(out.summary.exhausted, 0);
+  assert.equal(out.task.localRejectCount, 2);
+});
+
+test('a real rejection that mentions the number 429 still counts as a rejection', () => {
+  const out = runDecompose('Reviewer rejected piece 2: it edits line 429 of src/foo.js without a test', 0);
+  assert.equal(out.task.localRejectCount, 1);
+  assert.equal(out.task.reviewInfraFailure, undefined);
+});
