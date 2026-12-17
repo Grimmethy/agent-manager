@@ -69,6 +69,7 @@ const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
 const { runVoteAndDecide } = require('./review-vote-decision.js');
 const { discountReason } = require('./review-vote-discount.js');
+const reviewRejectCategory = require('./review-reject-category.js');
 const { renderFailureText } = require('./lib/verification-failure-text.js');
 // script-extract.js stays in core (also required directly by scripts/extract-core-ui.js,
 // a standalone dev CLI that can't depend on an optional plugin) -- this require reaches
@@ -449,6 +450,7 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('Respond with EXACTLY one of these two forms, nothing else. BOTH require a concrete, specific reason -- cite an actual file name, field name, or line of the draft. A reason that just restates the verdict word ("looks correct", "seems fine", "meets requirements") is not acceptable and will be discarded as unreasoned.');
   lines.push('APPROVE: <one-sentence reason citing the specific requirement(s) you verified are met>');
   lines.push('REJECT: <one-sentence reason citing the specific problem>');
+  for (const l of reviewRejectCategory.promptLines()) lines.push(l);
   return lines.join('\n');
 }
 
