@@ -1037,6 +1037,107 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with 
   });
 });
 
+// 2026-12-17 (yield loop, cause 'tagged infra-error'): a failed tool call is { error }, anything else is a result; the three refusal wordings seen live are a missing target.
+test('buildInfraErrorDetail: a last tool call that succeeded is stored as a result, not as an error', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const ok = buildInfraErrorDetail({ toolCallLog: [{ tool: 'grep_codebase', args: { query: 'x' }, result: [{ file: 'src/a.js', line: 3, text: 'x' }] }], finalText: 'done', lane: null, sandbox: null });
+  assert.equal(ok.toolFailed, false);
+  assert.equal(ok.error, '');
+  assert.equal(ok.note, 'the last tool call succeeded');
+  assert.match(ok.result, /src\/a\.js/);
+  const listing = buildInfraErrorDetail({ toolCallLog: [{ tool: 'list_directory', args: {}, result: { path: '.', entries: [{ name: 'README.md' }] } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(listing.toolFailed, false);
+  assert.equal(listing.error, '');
+});
+
+test('buildInfraErrorDetail: a refused or thrown tool call is stored as an error; no tool call keeps its note', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const refused = buildInfraErrorDetail({ toolCallLog: [{ tool: 'read_file', args: {}, result: { error: 'path is not inside any accessible repo, refusing to read: src/x.js' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(refused.toolFailed, true);
+  assert.match(refused.error, /not inside any accessible repo/);
+  assert.equal(refused.result, undefined);
+  const thrown = buildInfraErrorDetail({ toolCallLog: [{ tool: 'edit_file', args: {}, result: { error: 'tool edit_file failed: boom' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(thrown.toolFailed, true);
+  assert.deepEqual(buildInfraErrorDetail({ toolCallLog: [], finalText: '', lane: null, sandbox: null }), { tool: null, note: 'no tool call in transcript' });
+});
+
+test('buildInfraErrorDetail: an entry carrying error itself is a failure; an empty error text is not', () => {
+  const { buildInfraErrorDetail, lastToolFailureText } = require('./agentic-draft-common.js');
+  const direct = buildInfraErrorDetail({ toolCallLog: [{ tool: 'run_bash', args: {}, error: 'spawn failed' }], finalText: '', lane: null, sandbox: null });
+  assert.equal(direct.toolFailed, true);
+  assert.equal(direct.error, 'spawn failed');
+  const empty = buildInfraErrorDetail({ toolCallLog: [{ tool: 'run_bash', args: {}, result: { error: '', stdout: 'ok' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(empty.toolFailed, false);
+  assert.equal(lastToolFailureText([{ tool: 'read_file', result: { error: 'root is not an accessible repo: x' } }]), 'root is not an accessible repo: x');
+  assert.equal(lastToolFailureText([{ tool: 'read_file', result: { error: 'x' } }, { tool: 'grep_codebase', result: [] }]), '');
+  assert.equal(lastToolFailureText(undefined), '');
+});
+
+test('detectMissingTargetReport: knows the accessible-root refusals the tools give, and not a credential refusal', () => {
+  const { detectMissingTargetReport } = require('./agentic-draft-common.js');
+  assert.ok(detectMissingTargetReport('root is not an accessible repo: /media/model-cache/github/claude-skills (call list_roots)'));
+  assert.ok(detectMissingTargetReport('path is not inside any accessible repo, refusing to read: src/dependency-release.js'));
+  assert.ok(detectMissingTargetReport('/media/model-cache/github/worldforge-client is not inside any accessible root'));
+  assert.equal(detectMissingTargetReport('refusing to read a credential-looking file in a read-only sibling repo: .env'), null);
+});
+
+test('resolveAgenticDraft: infra-error after a refused tool call (not in the report) is reclassified to needs-clarification, NOT requeued', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-refused-tool-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nI could not read the file.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'read_file', args: { path: 'src/x.js' }, result: { error: 'path is not inside any accessible repo, refusing to read: src/x.js' } }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.match(out.blockedReason, /target is missing or misdirected/);
+  });
+});
+
+test('resolveAgenticDraft: infra-error with a successful last tool call says no tool call failed and keeps the report; the retry is unchanged', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-no-failure-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe search found nothing that matches the task, so I stopped.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'grep_codebase', args: { query: 'x' }, result: [{ file: 'src/a.js', line: 1, text: 'x' }] }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.match(out.blockedReason, /BLOCKER-TYPE: infra-error but no tool call failed \(the last, grep_codebase, succeeded\)/);
+    assert.match(out.blockedReason, /The search found nothing/);
+    assert.doesNotMatch(out.blockedReason, /a tool\/environment failure/);
+    const ev = task.history.find((e) => e.stage === 'blocked');
+    assert.ok(ev && /no tool call failed/.test(ev.detail));
+  });
+});
+
+test('resolveAgenticDraft: infra-error with a thrown tool error keeps the tool/environment wording and the retry', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-thrown-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nEvery edit fails.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'edit_file', args: {}, result: { error: 'tool edit_file failed: unable to create .git/index.lock' } }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(task.infraErrorRetry, true);
+    assert.match(out.blockedReason, /a tool\/environment failure/);
+  });
+});
+
 test('detectMissingTargetReport: detects missing target signals', () => {
   const { detectMissingTargetReport } = require('./agentic-draft-common.js');
   assert.ok(detectMissingTargetReport('The requested branch "feature-x" does not exist in this repository'));
