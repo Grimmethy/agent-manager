@@ -124,7 +124,7 @@ test('decompose parent stops at retry cap and is escalated to needs-clarificatio
       adhocDir: q.adhocDir,
       derivedDir: q.derivedDir,
       needsClarificationDir: q.needsClarificationDir,
-      pipelineDir: path.join(q.root, 'queue'),
+      pipelineDir: path.join(q.root, 'queue'), lanes: [],
     });
 
     assert.equal(summary.exhausted, 1, 'summary says exhausted');
@@ -216,4 +216,53 @@ test('a real rejection that mentions the number 429 still counts as a rejection'
   const out = runDecompose('Reviewer rejected piece 2: it edits line 429 of src/foo.js without a test', 0);
   assert.equal(out.task.localRejectCount, 1);
   assert.equal(out.task.reviewInfraFailure, undefined);
+});
+
+// Chain step 4: at the retry cap, one last redraft on the biggest lane before the plan is parked.
+const LANES = [{ id: 'small', tier: 8 }, { id: 'mid', tier: 35 }, { id: 'big', tier: 120 }];
+function runAtCap(extra, lanes) {
+  const q = makeTempQueue();
+  try {
+    writeTask(q.blockedDir, 'test-decompose-cap.json', {
+      id: 'test-decompose-cap', status: 'blocked', domain: 'default', source: 'adhoc', adhocResolution: 'decompose',
+      subTaskProposals: [{ id: 'sub-1', rawText: 'a' }, { id: 'sub-2', rawText: 'b' }],
+      blockedStage: 'review', blockedReason: 'Reviewer rejected: piece 2 has no tests', localRejectCount: 2, priorRejectionFeedback: ['reason one'], ...extra,
+    });
+    const summary = rejectRetryCheck({ blockedDir: q.blockedDir, pendingDir: q.pendingDir, adhocDir: q.adhocDir, derivedDir: q.derivedDir, needsClarificationDir: q.needsClarificationDir, pipelineDir: path.join(q.root, 'queue'), lanes });
+    const inPending = listDir(q.pendingDir).includes('test-decompose-cap.json');
+    return { summary, inPending, task: readTask(inPending ? q.pendingDir : q.needsClarificationDir, 'test-decompose-cap.json') };
+  } finally { cleanup(q); }
+}
+
+test('at the retry cap the plan is requeued once with only the biggest lane left to claim it, and the reasons are kept', () => {
+  const out = runAtCap({}, LANES);
+  assert.equal(out.inPending, true);
+  assert.equal(out.summary.exhausted, 0);
+  assert.equal(out.task.strongerTierTried, true);
+  assert.deepEqual(out.task.avoidLanes.sort(), ['mid', 'small']);
+  assert.ok(out.task.priorRejectionFeedback.includes('reason one') && out.task.priorRejectionFeedback.includes('Reviewer rejected: piece 2 has no tests'));
+});
+
+test('a plan rejected again after the stronger attempt is escalated with the reasons', () => {
+  const out = runAtCap({ strongerTierTried: true, avoidLanes: ['small', 'mid'], localRejectCount: 3 }, LANES);
+  assert.equal(out.inPending, false);
+  assert.equal(out.summary.exhausted, 1);
+  assert.equal(out.task.needsClarification.reason, 'decompose-plan-rejected');
+  assert.ok(out.task.priorRejectionFeedback.includes('reason one'));
+});
+
+test('with no stronger tier configured the plan is escalated at the cap as before', () => {
+  for (const lanes of [[], [{ id: 'a', tier: 35 }, { id: 'b', tier: 35 }], [{ id: 'a' }, { id: 'b' }]]) {
+    const out = runAtCap({}, lanes);
+    assert.equal(out.inPending, false, JSON.stringify(lanes));
+    assert.equal(out.task.strongerTierTried, undefined);
+  }
+});
+
+test('strongerTierAvoid leaves the task untouched and keeps earlier avoided lanes', () => {
+  const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
+  const task = { avoidLanes: ['other'] };
+  assert.deepEqual(strongerTierAvoid(task, LANES, {}).sort(), ['mid', 'other', 'small']);
+  assert.deepEqual(task, { avoidLanes: ['other'] });
+  assert.equal(strongerTierAvoid(task, LANES, { AGENT_MANAGER_LANE_AVOIDANCE: 'off' }), null);
 });
