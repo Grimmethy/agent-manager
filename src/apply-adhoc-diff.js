@@ -305,10 +305,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   fs.mkdirSync(adhocDir, { recursive: true });
   // HUB#### serial (hub-serial.js): every member's id and title carries its hub's label so a member is recognisable as part of a hub.
   // `plain` (a chain cut from a request): ordinary task ids and titles, no hub serial.
-  const hubSerial = plain ? null : allocateHubSerial(pipelineDir);
-  const hubLabel = plain ? null : formatHubLabel(hubSerial);
-  const stamp = Date.now();
-  const ids = subTasks.map((sub, i) => (plain ? `adhoc-${slugify(sub.title).slice(0, 80)}-${stamp}-${i + 1}` : memberId(hubLabel, i + 1, slugify(sub.title))));
+  // The hub serial and member ids are allocated after the fold (below), so a split that folds down to one piece takes no hub serial.
 
   // Fold targets computed BEFORE any file is written, so a surviving sub-task's own
   // record already carries every criterion folded into it. A verification-only proposal
@@ -358,6 +355,14 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // order, so a piece the model did not link can never draft without the earlier work. A NESTED split of a piece that is already on a
   // hub's shared branch keeps that branch, taking the parent's slot in the sequence.
   const survivingIndices = subTasks.map((_, i) => i).filter((i) => !foldTargets.has(i));
+  // A split that folds down to ONE surviving piece is one task, not a hub (a hub of one piece is the waste this fixes): it is queued as an ordinary
+  // task, its folded tests text joined in by foldedText below, and it takes no hub serial.
+  const solo = !plain && survivingIndices.length === 1;
+  if (solo) plain = true;
+  const hubSerial = plain ? null : allocateHubSerial(pipelineDir);
+  const hubLabel = plain ? null : formatHubLabel(hubSerial);
+  const stamp = Date.now();
+  const ids = subTasks.map((sub, i) => (plain ? `adhoc-${slugify(sub.title).slice(0, 80)}-${stamp}-${i + 1}` : memberId(hubLabel, i + 1, slugify(sub.title))));
   const chained = survivingIndices.length >= 2;
   const nested = parentTask && parentTask.stacked && parentTask.stacked.branch ? parentTask.stacked : null;
   const chainBranch = nested ? nested.branch : `agent/decompose-${slugify(parentTaskId)}`;
@@ -419,7 +424,7 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
       id: ids[i],
       domain: 'adhoc',
       source: 'manual',
-      title: plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
+      title: solo ? sub.title : plain ? `${sub.title} (step ${survivingIndices.indexOf(i) + 1} of ${survivingIndices.length})` : memberTitle(hubLabel, survivingIndices.indexOf(i) + 1, survivingIndices.length, sub.title),
       promptContext: { rawText: foldedText(sub.rawText, testsFoldedInto.get(i)), decomposedFrom: chainOf },
     };
     if (coveredLines.has(i)) record.promptContext.acceptanceCriteria = coveredLines.get(i);
