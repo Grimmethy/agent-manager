@@ -206,6 +206,23 @@ function statedBlocker(text) {
 // Fields are trimmed to the limits requested by the task (300 args, 600 error/finalText,
 // 2000 history-detail). `finalText` is the model's last text response (or empty string
 // if none); `lane` is the worker/lane id; `sandbox` is the sandbox state line.
+// True when one toolCallLog entry is a failed call: an error on the entry, or a result object that carries a text `error` (a refused path, an unknown tool, a thrown handler).
+function toolCallFailed(entry) {
+  if (!entry) return false;
+  if (entry.error) return true;
+  const r = entry.result;
+  return !!(r && typeof r === 'object' && !Array.isArray(r) && typeof r.error === 'string' && r.error);
+}
+
+// The error text of the LAST tool call when that call failed, else ''. A refusal such as 'root is not an accessible repo' is evidence of a missing or misdirected target.
+function lastToolFailureText(toolCallLog) {
+  const log = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const last = log[log.length - 1];
+  if (!toolCallFailed(last)) return '';
+  const raw = last.error || (last.result && last.result.error);
+  return typeof raw === 'string' ? raw : String((raw && raw.message) || '');
+}
+
 function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   const trim = (s, max) => {
     if (s == null) return '';
@@ -221,8 +238,11 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   const argsRaw = last && last.args != null ? last.args : '';
   const argsStr = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw);
   const resultRaw = last && (last.error || last.result || last.output);
+  // A failed tool call is { error: '...' } (src/local-tool-client.js); anything else is a result. Only a failure is stored as an error: a listing or a match list is a result,
+  // however the model then tagged the pass (2026-12-17: 6 of 9 first builds tagged infra-error had a successful last call, logged as 'a tool/environment failure').
+  const toolFailed = toolCallFailed(last);
   let errorTail = '';
-  if (resultRaw != null) {
+  if (resultRaw != null && toolFailed) {
     if (typeof resultRaw === 'string') {
       errorTail = resultRaw;
     } else if (resultRaw.message) {
@@ -238,6 +258,8 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
     tool: toolName,
     args: trim(argsStr, 300),
     error: trim(errorTail, 600),
+    toolFailed,
+    ...(toolFailed || resultRaw == null ? {} : { result: trim(typeof resultRaw === 'string' ? resultRaw : JSON.stringify(resultRaw), 300), note: 'the last tool call succeeded' }),
     finalText: finalTextTrimmed,
     lane: lane == null ? null : String(lane),
     sandbox: sandbox == null ? null : String(sandbox),
@@ -274,6 +296,8 @@ const MISSING_TARGET_SIGNALS = [
   /not registered as an accessible root/i,
   /is not accessible from this session/i,
   /list_roots returned only the primary root/i,
+  /is not an accessible (repo|root)\b/i,
+  /not inside any accessible (repo|root)\b/i,
 ];
 
 function detectMissingTargetReport(summary) {
@@ -967,7 +991,7 @@ function resolveNeedsHuman(ctx) {
   // remove the infra-error retry path for genuine tool/environment faults -- those keep
   // flowing through unchanged.
   if (blockerType === 'infra-error') {
-    const missingTarget = detectMissingTargetReport(summary);
+    const missingTarget = detectMissingTargetReport(summary) || detectMissingTargetReport(lastToolFailureText((result && result.toolCallLog) || []));
     if (missingTarget) {
       task.blockedStage = 'needs-clarification';
       task.blockedReason = `Agentic implement pass tagged BLOCKER-TYPE: infra-error but the agent's own report shows the target is missing or misdirected: ${missingTarget}`;
@@ -1009,11 +1033,16 @@ function resolveNeedsHuman(ctx) {
     task.infraErrorDetail = detail;
     const logLine = `[infra-error] ${task.id}: ${detail.tool || 'null'} -> ${detail.error || detail.note || 'no tool call'}`;
     console.error(logLine);
-    appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- a tool/environment failure, not a design question, requeued for a clean retry — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
+    // No tool call failed (the last one succeeded): say so, with the pass's own report, instead of calling it a tool/environment failure. The retry is unchanged.
+    const noFailure = !detail.toolFailed && detail.note === 'the last tool call succeeded';
+    const infraWhat = noFailure
+      ? `but no tool call failed (the last, ${detail.tool}, succeeded); its report: ${String(summary || '').replace(/\s+/g, ' ').trim().slice(0, 300)} -- not a design question, requeued for a clean retry`
+      : '-- a tool/environment failure, not a design question, requeued for a clean retry';
+    appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error ${infraWhat} — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass tagged BLOCKER-TYPE: infra-error -- a tool/environment failure, not a design question, requeued for a clean retry',
+      blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: infra-error ${infraWhat}`,
       ...meta,
       capturedDiff: undefined,
     };
@@ -1390,6 +1419,8 @@ module.exports = {
   SELF_DECLARED_PARTIAL_SCOPE_RE, fileSelfDeclaredPartialScopeFollowUp,
   detectPrerequisiteStop,
   detectMissingTargetReport,
+  buildInfraErrorDetail,
+  lastToolFailureText,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
 };
