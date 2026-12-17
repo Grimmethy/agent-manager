@@ -29,6 +29,7 @@ const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
 const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
+const { isNonFastForward, pushFailureResult } = require('./apply-push-rejected.js');
 
 // Registers this package's 6 built-in sources FIRST (side effect of the require) -- the
 // consumer's own registration file (ensureRegistered, below) calls updateTaskSource on
@@ -138,7 +139,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       try {
         gitRunner.push(kept);
       } catch (pendingErr) {
-        return { succeeded: false, pushPending: true, branch: kept, reason: `push still failing for the kept branch ${kept}: ${pendingErr.message}` };
+        return pushFailureResult(kept, pendingErr, `push still failing for the kept branch ${kept}`);
       }
       return { succeeded: true, branch: kept, pushed: true };
     }
@@ -602,9 +603,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       try {
         gitRunner.push(branchName);
       } catch (firstPushErr) {
-        // A push that fails right after a good commit is often a server-side or network blip (2026-12-03: 'remote: fatal error in
-        // commit_refs_rules'). Push the kept local branch again before the task goes back for a paid redraft.
-        if (!(typeof gitRunner.retryPush === 'function' && gitRunner.retryPush(branchName))) throw firstPushErr;
+        // A push that fails right after a good commit is often a server or network blip (2026-12-03: 'remote: fatal error in commit_refs_rules'): push the kept branch again before a paid redraft; a non-fast-forward rejection never succeeds again.
+        if (isNonFastForward(firstPushErr) || !(typeof gitRunner.retryPush === 'function' && gitRunner.retryPush(branchName))) throw firstPushErr;
       }
     } catch (pushErr) {
       // Deliberately NOT rolled back, unlike the old behavior here: the commit is
@@ -612,7 +612,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // attempt failed would be strictly worse than leaving it local for a human (or
       // a later retry) to push by hand -- same reasoning as the direct-to-main path
       // above.
-      return { succeeded: false, pushPending: true, branch: branchName, reason: `push failed after commit succeeded (kept local, not rolled back): ${pushErr.message}` };
+      return pushFailureResult(branchName, pushErr, 'push failed after commit succeeded (kept local, not rolled back)');
     }
     if (!skipPush) {
       gitRunner.checkoutMain();
