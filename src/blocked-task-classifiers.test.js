@@ -64,25 +64,27 @@ test('findClassifier("invalid-premise") has a buildQuestion that quotes the bloc
   assert.match(question, /the AC-13a gate was never built/);
 });
 
-test('classifyBlockedTask recognizes a "fabricated file path(s)" grounding block as model-side, NON-retryable', () => {
-  const task = { blockedReason: 'Ungrounded draft: fabricated file path(s): src/agent-manager/task-queue.js -- not present anywhere in the target repo. A redraft cannot make an invented path real; re-file with an accurate citation, or archive if nothing applies.' };
+test('classifyBlockedTask recognizes an ungrounded draft (via checkDraftGrounding) as model-side, NON-retryable', () => {
+  const task = {
+    draft: 'Edit src/agent-manager/task-queue.js to fix the bug',
+    promptContext: { searchResults: [] },
+  };
   const result = classifyBlockedTask(task);
   assert.deepEqual(result, { category: 'fabricated-file-path', faultSide: 'model', retryable: false, classifierName: 'fabricated-file-path' });
 });
 
 test('fabricated-file-path wins over the retryable "fabricated-ungrounded-claim" keyword classifier (ordering)', () => {
-  // The reason string contains BOTH "ungrounded" and "fabricat" -- the keyword classifier
-  // would otherwise shadow it with retryable:true.
-  const result = classifyBlockedTask({ blockedReason: 'Ungrounded draft: fabricated file path(s): src/nope.js -- not present anywhere in the target repo.' });
+  // The draft cites a path not in search results, triggering the classifier before the keyword fallback.
+  const result = classifyBlockedTask({ draft: 'Edit src/nope.js', promptContext: { searchResults: [] } });
   assert.equal(result.classifierName, 'fabricated-file-path');
   assert.equal(result.retryable, false);
 });
 
-test('hasFabricatedFilePath matches the exact grounding-check prefix, case-insensitively, and nothing else', () => {
-  assert.equal(hasFabricatedFilePath({ blockedReason: 'Ungrounded draft: fabricated file path(s): src/x.js -- ...' }), true);
-  assert.equal(hasFabricatedFilePath({ blockedReason: 'UNGROUNDED DRAFT: FABRICATED FILE PATH(S): a.js' }), true);
-  assert.equal(hasFabricatedFilePath({ blockedReason: 'Ungrounded draft: the class `Foo` is not in any fetched file' }), false); // a Check-1 fabricated-symbol block stays retryable
-  assert.equal(hasFabricatedFilePath({ blockedReason: 'Invalid premise: x' }), false);
+test('hasFabricatedFilePath uses checkDraftGrounding to detect unfound paths', () => {
+  assert.equal(hasFabricatedFilePath({ draft: 'Edit src/x.js', promptContext: { searchResults: [] } }), true);
+  assert.equal(hasFabricatedFilePath({ draft: 'Edit src/a.js', promptContext: { searchResults: [] } }), true);
+  assert.equal(hasFabricatedFilePath({ draft: 'The class `Foo` is not in any fetched file', promptContext: { searchResults: [] } }), false);
+  assert.equal(hasFabricatedFilePath({ draft: 'Invalid premise: x', promptContext: { searchResults: [] } }), false);
   assert.equal(hasFabricatedFilePath({}), false);
 });
 

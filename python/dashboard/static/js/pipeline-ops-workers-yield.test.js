@@ -76,3 +76,75 @@ test('model names are escaped, and a card without the field shows no investigati
   assert.doesNotMatch(withInv({ state: 'ok', mode: 'on', models: [{ model: '<img src=x>', closedAlone: 1, failed: 0 }] }), /<img/);
   assert.doesNotMatch(card(ok()), /po-worker-investigation/);
 });
+
+// The failures by stop facts (payload.report.topGroups): one tap-open row per group, only when the report has the groups.
+const groups = [{ key: 'blocked | after review-started | draft implemented | REJECT', count: 12, taskIds: ['t1', 't2'] }, { key: 'needs-clarification | after plan-rejected', count: 3, taskIds: ['u1', 'u2', 'u3'] }];
+
+test('the card lists the groups largest first, each a row that opens on tap to its task ids', () => {
+  const html = card(ok({ hasGroups: true, topGroups: groups, groupCount: 2 }));
+  assert.match(html, /First-try failures by stop facts \(tap a row for its task ids\)/);
+  assert.match(html, /<details[^>]*><summary[^>]*>12 × blocked \| after review-started \| draft implemented \| REJECT<\/summary><div[^>]*>t1, t2 \+10 more \(yield-report\.json has all\)<\/div><\/details>/);
+  assert.ok(html.indexOf('12 × blocked') < html.indexOf('3 × needs-clarification'));
+  assert.match(html, /<details[^>]*><summary[^>]*>3 × needs-clarification[^<]*<\/summary><div[^>]*>u1, u2, u3<\/div>/, 'no "more" note when every id is shown');
+  assert.doesNotMatch(html, /more groups/);
+});
+
+test('groups beyond the shown ones are counted, an old report has no group block, and an empty one says so', () => {
+  assert.match(card(ok({ hasGroups: true, topGroups: groups, groupCount: 9 })), /\+7 more groups/);
+  assert.doesNotMatch(card(ok()), /stop facts|<details|more groups/);
+  assert.doesNotMatch(card(ok({ hasGroups: false, topGroups: groups, groupCount: 2 })), /stop facts|<details|more groups/, 'groups are shown only when the report has the groups field');
+  assert.match(card(ok({ hasGroups: true, topGroups: [], groupCount: 0 })), /No first-try failures to group\./);
+});
+
+test('group text is escaped and a one-column layout is kept', () => {
+  const html = card(ok({ hasGroups: true, topGroups: [{ key: '<img src=x>', count: 1, taskIds: ['<b>'] }], groupCount: 1 }));
+  assert.doesNotMatch(html, /<img|<b>/);
+  assert.match(html, /overflow-wrap:anywhere/);
+});
+
+const scored = [
+  { cause: 'c1', verdict: 'task text names what does not exist', passed: 3, ran: 4, state: 'stays in tuning', taskIds: ['t1', 't2'],
+    problems: [{ check: 'group', state: 'failed', why: '0 of 2 other answered records of the group give this answer' }, { check: 'replay', state: 'not run', why: null }] },
+  { cause: 'c2', verdict: 'model limit', passed: 5, ran: 5, state: 'filed', taskIds: ['u1'], problems: [] },
+];
+
+test('the card shows the owner line, then a row per scored cause with its score and state, opening on tap to its failed checks and record ids', () => {
+  const html = card(ok({ hasScores: true, topScores: scored, scoreCount: 2, scoreDropped: 0, scoreLine: { share: 0.8, checks: 3 } }));
+  assert.match(html, /Answer scores\. Line: 80% of at least 3 checks/);
+  assert.match(html, /<summary class="meta" style="overflow-wrap:anywhere;cursor:pointer">model limit/);
+  assert.match(html, /<details[^>]*><summary[^>]*>task text names what does not exist · 3 of 4 checks · stays in tuning<\/summary><div[^>]*>failed: group — 0 of 2 other answered records of the group give this answer<\/div><div[^>]*>not run: replay<\/div><div[^>]*>t1, t2<\/div><\/details>/);
+  assert.match(html, /<details[^>]*><summary[^>]*>model limit · 5 of 5 checks · filed<\/summary><div[^>]*>u1<\/div><\/details>/);
+  assert.ok(html.indexOf('3 of 4 checks') < html.indexOf('5 of 5 checks'), 'the report order is kept');
+  assert.doesNotMatch(html, /No score yet|more scored causes|could not be read|undefined|NaN/);
+});
+
+test('with no line set the card says so; without scores it says no score yet; an empty list says no scored cause yet', () => {
+  assert.match(card(ok({ hasScores: true, topScores: scored, scoreCount: 2, scoreLine: null })), /Answer scores\. Line not set/);
+  assert.match(card(ok({ hasScores: true, topScores: scored, scoreCount: 2, scoreLine: { share: 'x', checks: 3 } })), /Line not set/, 'a line that is not numbers is not shown');
+  assert.match(card(ok({ hasScores: true, topScores: scored, scoreCount: 2, scoreLine: { share: 0.8, checks: 'x' } })), /Line not set/);
+  assert.match(card(ok({ hasScores: true, topScores: scored, scoreCount: 2, scoreLine: { share: 0.57, checks: 3 } })), /Line: 57% of at least 3 checks/, 'a share is shown rounded');
+  for (const r of [ok(), ok({ hasScores: false, topScores: scored, scoreCount: 2 })]) {
+    const html = card(r);
+    assert.match(html, /No score yet\./);
+    assert.doesNotMatch(html, /Answer scores|checks · /, 'scores are shown only when the report has the scores field');
+  }
+  assert.match(card(ok({ hasScores: true, topScores: [], scoreCount: 0 })), /Answer scores\. Line not set.*No scored cause yet\./s);
+});
+
+test('scored causes beyond the shown ones and unreadable entries are counted', () => {
+  const html = card(ok({ hasScores: true, topScores: scored, scoreCount: 9, scoreDropped: 2, scoreLine: null }));
+  assert.match(html, /\+7 more scored causes/);
+  assert.match(html, /2 score entries could not be read/);
+  assert.doesNotMatch(card(ok({ hasScores: true, topScores: scored, scoreCount: 2, scoreDropped: 0 })), /more scored causes|could not be read/);
+  assert.match(card(ok({ hasScores: true, topScores: scored, scoreCount: 3 })), /\+1 more scored causes/);
+  const both = card(ok({ hasGroups: true, topGroups: groups, groupCount: 2, hasScores: true, topScores: scored, scoreCount: 2 }));
+  assert.ok(both.indexOf('stop facts') < both.indexOf('Answer scores') && both.indexOf('Answer scores') < both.lastIndexOf('stopped records would pass now'), 'the scores follow the groups and come before the counts');
+});
+
+test('score text is escaped and the rows keep one column that wraps', () => {
+  const html = card(ok({ hasScores: true, scoreCount: 1, scoreLine: null, topScores: [{ cause: '<i>', verdict: '<img src=x>', passed: 1, ran: 2, state: '<b>', taskIds: ['<u>'],
+    problems: [{ check: '<s>', state: '<em>', why: '<script>' }] }] }));
+  assert.doesNotMatch(html, /<img|<b>|<u>|<s>|<script|<i>|<em>/);
+  assert.ok((html.match(/overflow-wrap:anywhere/g) || []).length >= 8);
+  assert.doesNotMatch(html, /white-space:\s*nowrap|min-width|width:\s*\d{3,}px/, 'nothing forces a width wider than the card');
+});

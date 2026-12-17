@@ -13,6 +13,7 @@ const { decideEmptyApprovalOutcome } = require('./empty-approval-decision.js');
 const { decidePremiseRecheckOutcome } = require('./premise-recheck-decision.js');
 const { isStructuredGroupBChange, looksLikeReadToolCall } = require('./lib/structured-change.js');
 const { logFactCheckAudit } = require('./review-grounding.js');
+const { uncoveredBlockReason } = require('./split-covers.js');
 const {
   isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft,
   verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces,
@@ -148,6 +149,20 @@ function onePassDecomposeGate(ctx) {
     return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
   }
   return null;
+}
+
+// A split whose steps say what they cover (Covers: lines, src/plan-units.js) and leave a parent acceptance line covered by no step is sent back
+// (owner 2026-12-15, row 9 piece 3; src/split-covers.js). Blocked at review: reject-retry-check then redoes the split with this reason, under its
+// existing retry limit. Not applied when the request carries a recorded HUMAN DESIGN DECISION (the reviewer judges the narrowed scope) or when no
+// step has a Covers: line (an older plan).
+function splitCoversGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  const reason = uncoveredBlockReason(task);
+  if (!reason) return null;
+  task.reviewProvider = 'deterministic-split-covers-reject';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
 }
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
@@ -493,7 +508,7 @@ function runDeterministicGates(base) {
     return null;
   };
   const ctx = { ...base, isProposalNotClaim };
-  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate], ctx);
+  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate], ctx);
   if (early1) return { early: early1 };
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
@@ -503,4 +518,4 @@ function runDeterministicGates(base) {
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };

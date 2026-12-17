@@ -1,5 +1,7 @@
 'use strict';
 
+const { checkDraftGrounding } = require('./file-path-grounding.js');
+
 // Unified fault-side classifier registry (2026-09-06, Blocked-task root-cause
 // classification concept, Design option A -- Grimmethy: "we have a lot of repeat
 // offenders that keep ending up in blocked... if we get this working we can stop
@@ -122,7 +124,10 @@ function buildPolicyChangeQuestion(task) {
 // live: 3 qwen passes all re-inventing `src/agent-manager/task-queue.js`). Escalate after
 // ONE rejection instead. blockedReason shape: "Ungrounded draft: fabricated file path(s): ...".
 function hasFabricatedFilePath(task) {
-  return /^ungrounded draft:\s*fabricated file path/i.test(String(task.blockedReason || '').trim());
+  const draft = task.draft || '';
+  const searchResults = (task.promptContext && task.promptContext.searchResults) || [];
+  const unfoundPaths = checkDraftGrounding(draft, searchResults);
+  return unfoundPaths.length > 0;
 }
 
 function buildFabricatedFilePathQuestion(task) {

@@ -166,6 +166,6 @@ function main(argv = process.argv.slice(2), env = process.env) {
   return results;
 }
 
-module.exports = { assess, upkeep, commonGitDir, looseSample, stateDir, main };
+module.exports = { assess, upkeep, commonGitDir, looseSample, stateDir, registeredRepoRoots, main };
 
 if (require.main === module) main();

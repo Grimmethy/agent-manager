@@ -27,10 +27,18 @@
 // originalAskInjectionLines: lines 372-389's inline logic. isSplitProposal is passed in
 // (already resolved via hub-review-detection.js) rather than re-detected here, so this
 // module stays a pure "given the detection result, build the text" concern.
+const { coverageReportLines, decisionRecorded } = require('./split-covers.js');
 const DECISION_MARK = 'HUMAN DESIGN DECISION';
 const DECISION_KEEP_CHARS = 4000;
 
+// The original request, then (when the steps say which parent acceptance lines they cover) the lines against the steps that cover them.
 function originalAskInjectionLines(task, isSplitProposal) {
+  const ask = originalAskLines(task, isSplitProposal);
+  if (!isSplitProposal) return ask;
+  return [...ask, ...coverageReportLines(task, decisionRecorded(task))];
+}
+
+function originalAskLines(task, isSplitProposal) {
   const originalAsk = task.promptContext && (task.promptContext.rawText || task.promptContext.body);
   if (!(isSplitProposal && originalAsk)) return [];
   const text = String(originalAsk);

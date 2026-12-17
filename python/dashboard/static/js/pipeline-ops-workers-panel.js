@@ -144,9 +144,38 @@ function poWorkerReportHtml(r) {
   const rate = r.decided > 0 ? Math.round(100 * r.pass / r.decided) + '% (' + poWorkerInt(r.pass) + ' of ' + poWorkerInt(r.decided) + ' code builds' : 'no result yet (0 code builds decided';
   const causes = Array.isArray(r.topCauses) ? r.topCauses : [];
   const more = r.causeCount > causes.length ? line('+' + poWorkerInt(r.causeCount - causes.length) + ' more causes') : '';
+  // The failures by stop facts (src/yield-groups.js): each group is a row that opens on tap to list its task ids. Only when the report has the groups.
+  const groups = Array.isArray(r.topGroups) ? r.topGroups : [];
+  const moreGroups = r.groupCount > groups.length ? line('+' + poWorkerInt(r.groupCount - groups.length) + ' more groups') : '';
+  const groupRows = groups.map((g) => {
+    const ids = Array.isArray(g.taskIds) ? g.taskIds : [];
+    const idMore = g.count > ids.length ? ' +' + poWorkerInt(g.count - ids.length) + ' more (yield-report.json has all)' : '';
+    return '<details style="margin-top:2px"><summary class="meta" style="overflow-wrap:anywhere;cursor:pointer">' + poWorkerInt(g.count) + ' × ' + poWorkerEsc(g.key)
+      + '</summary><div class="meta" style="overflow-wrap:anywhere">' + poWorkerEsc(ids.join(', ')) + poWorkerEsc(idMore) + '</div></details>';
+  }).join('');
+  const groupBlock = r.hasGroups ? line(groups.length ? 'First-try failures by stop facts (tap a row for its task ids):' : 'No first-try failures to group.') + groupRows + moreGroups : '';
+  // The answer scores (src/yield-score.js, through the report and routes/yield_report_card.py): the owner's line, then one row per scored cause that opens on tap to its checks and record ids.
+  const scores = Array.isArray(r.topScores) ? r.topScores : [];
+  const scoreLine = r.scoreLine && Number.isFinite(r.scoreLine.share) && Number.isFinite(r.scoreLine.checks)
+    ? 'Line: ' + Math.round(100 * r.scoreLine.share) + '% of at least ' + poWorkerInt(r.scoreLine.checks) + ' checks' : 'Line not set';
+  const scoreRows = scores.map((c) => {
+    const ids = Array.isArray(c.taskIds) ? c.taskIds : [];
+    const problems = Array.isArray(c.problems) ? c.problems : [];
+    return '<details style="margin-top:2px"><summary class="meta" style="overflow-wrap:anywhere;cursor:pointer">' + poWorkerEsc(c.verdict || 'no verdict') + ' · ' + poWorkerInt(c.passed) + ' of '
+      + poWorkerInt(c.ran) + ' checks · ' + poWorkerEsc(c.state) + '</summary>'
+      + problems.map((x) => '<div class="meta" style="overflow-wrap:anywhere">' + poWorkerEsc(x.state) + ': ' + poWorkerEsc(x.check) + (x.why ? ' — ' + poWorkerEsc(x.why) : '') + '</div>').join('')
+      + '<div class="meta" style="overflow-wrap:anywhere">' + poWorkerEsc(ids.join(', ')) + '</div></details>';
+  }).join('');
+  const moreScores = r.scoreCount > scores.length ? line('+' + poWorkerInt(r.scoreCount - scores.length) + ' more scored causes') : '';
+  const droppedScores = r.scoreDropped > 0 ? line(poWorkerInt(r.scoreDropped) + ' score entries could not be read') : '';
+  const scoreBlock = r.hasScores === true
+    ? line('Answer scores. ' + poWorkerEsc(scoreLine)) + (scores.length ? scoreRows : line('No scored cause yet.')) + moreScores + droppedScores
+    : line('No score yet.');
   return block(line(stale + '<strong>First pass ' + rate + ', ' + poWorkerInt(r.pending) + ' pending)</strong>')
     + line(causes.length ? 'Top causes of first-try failure:' : 'No first-try failures.')
     + causes.map((c) => line(poWorkerInt(c.count) + ' × ' + poWorkerEsc(c.cause))).join('') + more
+    + groupBlock
+    + scoreBlock
     + line(poWorkerInt(r.wouldPass) + ' stopped records would pass now · ' + poWorkerInt(r.unreadable) + ' unreadable records'));
 }
 

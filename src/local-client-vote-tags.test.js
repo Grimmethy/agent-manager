@@ -100,3 +100,18 @@ test('the existing vote keys keep their names and order, the tally is unchanged,
     assert.equal(result.realVoteCount, 2);
   });
 });
+
+// Review rejects carry a category (agent-manager): a caller may hand majorityVote its own answer schema; with none the shared VOTE_FORMAT goes out as before.
+test('majorityVote sends the format a caller passes, and the shared vote format when none is passed', async () => {
+  const bodies = [];
+  const capture = (req, res) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => { bodies.push(JSON.parse(b)); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(reply('APPROVE')); }); };
+  await withServer(capture, async (base) => {
+    const lc = freshLocalClient(base, { model: 'ornith:35b' });
+    const own = { type: 'object', properties: { verdict: { type: 'string' }, category: { type: 'string' } }, required: ['verdict'] };
+    await lc.majorityVote({ prompt: 'x', classify, n: 3, minAgreeing: 2, format: own });
+    assert.deepEqual(bodies[0].format, own);
+    bodies.length = 0;
+    await lc.majorityVote({ prompt: 'x', classify, n: 3, minAgreeing: 2 });
+    assert.deepEqual(bodies[0].format, lc.VOTE_FORMAT);
+  });
+});

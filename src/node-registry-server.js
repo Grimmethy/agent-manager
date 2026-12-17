@@ -386,6 +386,24 @@ function createServer({
   return server;
 }
 
+// Binds the intake and survives an address that is not assigned yet (a LAN address handed out by DHCP after boot). EADDRNOTAVAIL: one wait line, then a
+// one-shot retry every 5 s with no upper bound. Any other error logs and exits 1, as before. Defaults are the real log, exit and timer; tests inject fakes.
+function listenWithRetry(server, port, host, { log = (m) => process.stdout.write(m + '\n'), exit = (code) => process.exit(code), setTimer = setTimeout, retryMs = 5000 } = {}) {
+  let waiting = false;
+  server.on('listening', () => { log(`node registry intake listening on ${host}:${port}`); });
+  server.on('error', (err) => {
+    if (err && err.code === 'EADDRNOTAVAIL') {
+      if (!waiting) { waiting = true; log(`waiting for ${host} to be assigned`); }
+      // poll-ok: the kernel sends no event when DHCP assigns an address, so one failed bind() is retried every 5 s; the timer is re-armed only from this failure and stops once bound
+      setTimer(() => server.listen(port, host), retryMs);
+      return;
+    }
+    log(`node registry intake cannot listen on ${host}:${port}: ${err && err.message}`);
+    exit(1);
+  });
+  server.listen(port, host);
+}
+
 if (require.main === module) {
   const host = String(process.env.AGENT_MANAGER_NODES_BIND || '').trim() || '127.0.0.1';
   const port = Number(process.env.AGENT_MANAGER_NODES_PORT) || 7471;
@@ -395,7 +413,7 @@ if (require.main === module) {
     pipelineDirs: () => resolveNodePipelineDirs({ env: process.env }), // `all` and the deny list: src/node-pipeline-dirs.js; read again on every claim
   });
   server.armExistingLeases();
-  server.listen(port, host, () => process.stdout.write(`node registry intake listening on ${host}:${port}\n`));
+  listenWithRetry(server, port, host);
 }
 
-module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs };
+module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry };

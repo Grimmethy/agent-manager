@@ -14,7 +14,7 @@ const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
 
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
-const BACKOFF_CAP_MS = 600000;
+const BACKOFF_CAP_MS = 60000;
 // Give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger.
 const MAX_CONSECUTIVE_FAILURES = 20;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
@@ -70,7 +70,7 @@ function makeState() {
   return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false };
 }
 
-// Records an error: 30 s on the first one, doubling on each consecutive one, capped at 10 minutes.
+// Records an error: 30 s on the first one, doubling on each consecutive one, capped at 60 seconds.
 function failure(d, state, error) {
   state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
   if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {

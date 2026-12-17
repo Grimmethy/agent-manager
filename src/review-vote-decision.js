@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { resolveSourceName } = require('./task-source-registry.js');
+const { REVIEW_VOTE_FORMAT, categoryOfVotes, tagReason } = require('./review-reject-category.js');
 
 // The reason one REJECT vote gave. Votes answer in JSON ({"verdict":"REJECT","reasoning":"..."}, VOTE_FORMAT in local-client.js); older and hand-written
 // votes use the plain form "REJECT: reason". Returns '' when the vote gave no reason. Trimmed to a readable length per vote.
@@ -56,6 +57,7 @@ async function runVoteAndDecide(ctx) {
     classify: classifyVote(['APPROVE', 'REJECT'], 20, voteOpts),
     n: 3,
     minAgreeing: 2,
+    format: REVIEW_VOTE_FORMAT,
     temperature: 0.2,
     source: task.source,
     taskId: task.id,
@@ -125,7 +127,8 @@ async function runVoteAndDecide(ctx) {
 
   // Every rejecting vote's own reason goes into the blocked reason, because it becomes priorRejectionFeedback and tells the redraft what to fix.
   const reasons = voteResult.votes.filter((v) => v.verdict === 'REJECT').map((v) => rejectReason(v.response)).filter(Boolean);
-  const reason = reasons.length ? [...new Set(reasons)].join('; ') : `REJECT (${voteSummary})`;
+  // The category the REJECT votes gave goes in front (feature: Review rejects carry a category); a reply with no category field leaves the text as it was.
+  const reason = tagReason(reasons.length ? [...new Set(reasons)].join('; ') : `REJECT (${voteSummary})`, categoryOfVotes(voteResult.votes));
   task.reviewProvider = 'local';
   task.localVotes = voteResult.votes;
   task.voteErrors = voteResult.voteErrors;

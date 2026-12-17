@@ -424,6 +424,27 @@ test('queueSubTasks folds a verification-only proposal into its `after` target\'
   assert.equal('dependsOn' in record, false, 'nothing left to depend on -- the dependency was folded away, not left dangling');
 });
 
+test('queueSubTasks: a piece folded into another hands the parent lines it covers to that piece, each line once', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Add the new gate to src/foo.js', rawText: 'Add a deterministic gate.', covers: [1] },
+    { title: 'Verify the gate rejects a bad input', rawText: 'Feed it a known-bad input and confirm it is rejected.', covers: [1, 2] },
+  ];
+  queueSubTasks(subTasks, pipelineDir, 'parent-covers-1', { planResponse: 'CRITERIA:\n- gate exists\n- bad input rejected\n' });
+  const record = readQueuedAdhocTasks(pipelineDir)[0];
+  assert.deepEqual(record.promptContext.acceptanceCriteria, ['gate exists', 'bad input rejected']);
+});
+
+test('queueSubTasks: a covers number the parent has no line for is ignored, and no parent means no stated acceptance', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  queueSubTasks([{ title: 'Piece one', rawText: 'a', covers: [1, 5] }, { title: 'Piece two', rawText: 'b', covers: [] }], pipelineDir, 'parent-covers-2', { planResponse: 'CRITERIA:\n- only line\n' });
+  const one = readQueuedAdhocTasks(pipelineDir).find((t) => plain(t.title) === 'Piece one');
+  assert.deepEqual(one.promptContext.acceptanceCriteria, ['only line']);
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  queueSubTasks([{ title: 'Piece one', rawText: 'a', covers: [1] }, { title: 'Piece two', rawText: 'b' }], dir2, 'parent-covers-3', null);
+  assert.equal(readQueuedAdhocTasks(dir2).find((t) => plain(t.title) === 'Piece one').promptContext.acceptanceCriteria, undefined);
+});
+
 test('queueSubTasks folds onto the immediately PRECEDING proposal when no explicit `after` is given', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const subTasks = [
