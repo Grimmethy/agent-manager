@@ -1720,6 +1720,42 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
     task.priorRejectionFeedback.push(blockedReason);
     return { done: true, result: { succeeded: true, blocked: true, blockedReason } };
   }
+  // Decomposition coverage (chain step 2): checkDecompositionCoverage (src/decompose-structure-check.js) runs at this gate on every draft that parses
+  // as a sub-task array. A miss re-asks the model ONCE through the same local call path the implement retries use, naming the uncovered items.
+  // The re-ask is inline with no loop, so it adds no counter and no flag. If the re-ask still misses it is blocked below, and the existing
+  // reject-retry loop (localRejectCount against MAX_LOCAL_REJECT_RETRIES) decides any further attempt. A throwing checker is advisory.
+  let coverageMiss = null;
+  try {
+    const checker = require('./decompose-structure-check.js');
+    const pieces = checker.parseSubTaskArray(task.implementResponse);
+    if (Array.isArray(pieces)) {
+      const taskText = (task.promptContext && task.promptContext.rawText) || task.rawText || '';
+      coverageMiss = checker.checkDecompositionCoverage(taskText, pieces);
+      if (coverageMiss && coverageMiss.verdict === 'blocked') {
+        const correction = `Your previous answer did not cover every numbered item of the task. ${coverageMiss.reason} Rewrite the sub-task array so that every numbered item is named by at least one piece's covers array.`;
+        task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+        task.priorRejectionFeedback.push(correction);
+        const retryResult = await ctx.maybeLocked(ctx.resolvedCallIsLocal, () => ctx.resolvedLocalCall({ prompt: `${implPrompt}\n\n${correction}`, think: ctx.profileSupportsThink && !implNoThink, temperature: RETRY_TEMPERATURE, numPredict: implNumPredict, numCtx: implNumCtx, allowEmpty: allowEmptyImplement, source: task.source, taskId: task.id, stage: 'implement-retry', isDraft: true }), 'implement-retry');
+        if (!retryResult.degenerate) task.implementResponse = retryResult.response;
+        appendHistoryEvent(task, 'implement-retry', `coverage miss -- retried once naming the uncovered item${retryResult.degenerate ? ' (retry degenerate, original answer kept)' : ''}`);
+        const retryPieces = checker.parseSubTaskArray(task.implementResponse);
+        coverageMiss = Array.isArray(retryPieces) ? checker.checkDecompositionCoverage(taskText, retryPieces) : null;
+      }
+    }
+  } catch (e) {
+    if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft, never degrade to advisory
+    coverageMiss = null;
+  }
+  if (coverageMiss && coverageMiss.verdict === 'blocked') {
+    const blockedReason = String(coverageMiss.reason || '(no detail)').slice(0, 500);
+    recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
+    appendHistoryEvent(task, 'blocked', blockedReason);
+    task.blockedStage = 'review';
+    task.blockedReason = blockedReason;
+    task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+    task.priorRejectionFeedback.push(blockedReason);
+    return { done: true, result: { succeeded: true, blocked: true, blockedReason } };
+  }
   if (postImplementEntry && typeof postImplementEntry.postImplementCheck === 'function') {
     let grounding;
     try {
