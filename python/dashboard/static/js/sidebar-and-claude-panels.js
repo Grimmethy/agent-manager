@@ -15,6 +15,13 @@
 // path without re-fetching /api/plugins on every single click.
 let _persistentSidebarPlugins = [];
 
+// The chat plugin's show/hide controls (static/js/chat-layout-controls.js) go above its iframe, built at the same moment as the iframe
+// (the first show), so they add no request at page load. Only for the chat plugin: another sidebar plugin gets none.
+function addChatLayoutControls(aside, plugin, proxyBase) {
+  if (plugin.name !== 'agent-manager-chat-plugin' || typeof mountChatLayoutControls !== 'function') return;
+  mountChatLayoutControls(aside, { proxyBase, doc: document, fetchFn: fetch, getFrame: () => aside.querySelector('iframe') });
+}
+
 // Expand or collapse a persistent-sidebar plugin's sheet and keep its toggle pill in step: the pill carries .sidebar-open while the sheet
 // is expanded (on a phone the CSS moves it up to the sheet's top edge so the sheet cannot cover the one control that hides it), and the
 // choice is stored. Mounting does not call this (it must not overwrite a stored choice with the screen-size default).
@@ -72,6 +79,7 @@ async function mountPersistentSidebarPlugins() {
       // Lazy-create the iframe on first show so the sidebar plugin does not
       // open a network connection until the user actually opens the sheet.
       if (!aside.querySelector('iframe')) {
+        addChatLayoutControls(aside, plugin, proxyBase);
         const iframe = document.createElement('iframe');
         iframe.src = `${proxyBase}/${pagePath}`;
         iframe.title = plugin.description || plugin.name;
@@ -111,6 +119,7 @@ async function sendTextToChat(text) {
     // Ensure the iframe exists before posting (sidebar may not have been shown yet).
     if (!aside.querySelector('iframe')) {
       const pagePath = plugin.homePath || 'chat';
+      addChatLayoutControls(aside, plugin, proxyBase);
       const iframe = document.createElement('iframe');
       iframe.src = `${proxyBase}/${pagePath}`;
       iframe.title = plugin.description || plugin.name;
