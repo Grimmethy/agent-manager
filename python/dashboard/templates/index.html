@@ -74,7 +74,13 @@
      state in localStorage. */
   .plugin-sidebar { width: 380px; border-left: 2px solid var(--border); height: calc(100vh - 53px); position: sticky; top: 53px; display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
   .plugin-sidebar.sidebar-collapsed { width: 0; overflow: hidden; border-left: none; }
-  .plugin-sidebar iframe { width: 100%; height: 100%; border: none; display: block; }
+  .plugin-sidebar iframe { width: 100%; height: 100%; border: none; display: block; min-height: 0; }
+  /* Show/hide controls above the chat iframe (chat-layout-controls.js): two buttons and a note line; 44 px tall on touch screens. */
+  .plugin-sidebar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 2px solid var(--border); flex-shrink: 0; }
+  .plugin-sidebar-controls button { font-size: 13px; padding: 4px 10px; }
+  .plugin-sidebar-controls .layout-note { flex-basis: 100%; font-size: 12px; color: var(--muted); }
+  .plugin-sidebar-controls .layout-note:empty { display: none; }
+  @media (pointer: coarse) { .plugin-sidebar-controls button { min-height: 44px; } }
   .plugin-sidebar-toggle { position: fixed; right: 0; top: 70px; writing-mode: vertical-rl; background: var(--panel); border: 2px solid var(--border); border-right: none; border-radius: 6px 0 0 6px; color: var(--muted); padding: 10px 6px; cursor: pointer; font-size: 12px; z-index: 5; }
   .plugin-sidebar-toggle:hover { color: var(--text); }
   nav button { display: flex; justify-content: space-between; width: 100%; padding: 8px 20px; background: none; border: none; color: var(--text); text-align: left; cursor: pointer; font-size: 14px; }
@@ -498,6 +504,7 @@
 <script src="/static/js/needswork-worker-panel.js"></script>
 <script src="/static/js/context-worker-panel.js"></script>
 <script src="/static/js/pipeline-ops-workers-panel.js"></script>
+<script src="/static/js/chat-layout-controls.js"></script>
 <script src="/static/js/sidebar-and-claude-panels.js"></script>
 <script src="{{ url_for('static', filename='js/reports-paging.js') }}"></script>
 <script src="{{ url_for('static', filename='js/lib/deep-dive.js') }}"></script>
