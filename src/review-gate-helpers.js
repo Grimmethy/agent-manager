@@ -10,6 +10,7 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { changedFilesOfDiff } = require('./lib/draft-side-effects.js');
 const { getRegisteredSource } = require('./task-source-registry.js');
 const { verifyDeterministicDraft } = require('./decompose-review-registry.js');
+const { CUT_OFF_TOOL_CALL_RE } = require('./tool-loop-audit.js');
 
 // Deterministic empty-approve: several task sources' implement prompts explicitly ask for
 // the empty string when there's genuinely nothing to change (see prompts.js), a legitimate
@@ -41,6 +42,34 @@ function isAdvisoryProseSource(source) {
 
 function isEffectivelyEmpty(trimmed) {
   return trimmed === '' || trimmed === '""' || trimmed === "''";
+}
+
+// Design-description classifier (HUB1328 · 2/3): decides whether a draft is prose-only, with no
+// implementation signals, so the grounding check may be skipped. Pure string scan, no I/O.
+// Rules run in order and the first hit wins; every hit returns skip=false (fail closed).
+// A cited repo path in prose ('src/x.js:118') is checked first -- that is exactly what the
+// grounding check exists to catch. Any exception returns skip=false.
+const DESIGN_PATH_RE = /\/|\.(?:js|ts|rs|py|md|json|sh|go)(?::\d+)?\b/i;
+const DESIGN_FILES_LINE_RE = /^[ \t]*files[ \t]*:/im;
+const DESIGN_CODE_FENCE_RE = /```/;
+const DESIGN_CALL_RE = /\b[A-Za-z_$][\w$]*\(/;
+
+function classifyDesignDescription(text) {
+  try {
+    if (typeof text !== 'string' || text.trim() === '') return { skip: false, signal: 'input' };
+    if (DESIGN_PATH_RE.test(text)) return { skip: false, signal: 'path' };
+    if (DESIGN_FILES_LINE_RE.test(text)) return { skip: false, signal: 'files-line' };
+    if (DESIGN_CODE_FENCE_RE.test(text)) return { skip: false, signal: 'code-fence' };
+    if (DESIGN_CALL_RE.test(text)) return { skip: false, signal: 'call' };
+    if (CUT_OFF_TOOL_CALL_RE.test(text)) return { skip: false, signal: 'tool-call' };
+    return { skip: true, signal: 'none' };
+  } catch {
+    return { skip: false, signal: 'error' };
+  }
+}
+
+function isDesignDescription(text) {
+  return classifyDesignDescription(text).skip;
 }
 
 // HUB0090 · 2/2 · review-time relocation-validation (sibling of HUB0091's draft-time
@@ -194,4 +223,4 @@ function namesExtractedPieces(text) {
   return names.size >= 2;
 }
 
-module.exports = { isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, readRepoFileAtHead, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, NAMED_PIECE_RE, namesExtractedPieces };
+module.exports = { isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, readRepoFileAtHead, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, NAMED_PIECE_RE, namesExtractedPieces, classifyDesignDescription, isDesignDescription };
