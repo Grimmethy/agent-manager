@@ -423,6 +423,7 @@ rm -f "$draft_out"
     # tick re-evaluate" situation the pattern match below exists to catch.
     if [[ -z "$draft_result" ]] || grep -qEi "review-inconclusive|timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model '[^']*' not found|\b50[0-9]\b" <<< "$draft_result"; then
       TICK_HAD_INFRA_FAILURE=true
+      gpu_failure_report "${OLLAMA_URL:-http://localhost:11434}" "$draft_result"   # event: the call could not reach the model server; src/gpu-failure.js checks the GPU itself
     fi
 
     failure_count="$(node -e '

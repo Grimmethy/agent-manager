@@ -207,6 +207,14 @@ while :; do
     sleep "${ORC_TICK_SECS:-30}"
     continue
   fi
+  # The GPU behind this reviewer's endpoint failed (src/gpu-failure.js marked the device): make no model call at all, so the model server is not asked to load the
+  # model on the CPU. The owner's Workers tab switch on removes the mark.
+  if gpu_failed_for "${OLLAMA_URL:-http://localhost:11434}"; then
+    printf '[review-%s] GPU failed (see ~/.local/state/agent-manager/gpu-failed) -- making no model call this tick.\n' "$INSTANCE_ID" >&2
+    if "$ONCE"; then exit 0; fi
+    sleep "${ORC_TICK_SECS:-30}"
+    continue
+  fi
   lane_warm_after_pause "$INSTANCE_ID" "${LOCAL_MODEL:-}" "$STARTED_AT"   # no-op unless the lease was just released: reload the model before reviewing
 
   # Yield this tick while host RAM is exhausted (mem-guard.js; asks ComfyUI to unload first).
@@ -354,6 +362,7 @@ while :; do
     fi
     review_succeeded="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.succeeded?"true":"false")}catch(e){console.log("false")}')"
     review_verdict="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.verdict||"")}catch(e){console.log("")}')"
+    if [[ "$review_succeeded" != "true" ]]; then gpu_failure_report "${OLLAMA_URL:-http://localhost:11434}" "$review_result"; fi   # event: a failed review call may be a failed GPU; src/gpu-failure.js checks it itself
 
     if [[ "$review_succeeded" == "true" && "$review_verdict" == "approved" ]]; then
       # 2026-12-08, FF-4/4a: migrated from review-move.js (direct mv + fs.writeFileSync) to queue-owner.move() -- single owner for all queue folder writes, atomic by hard-link+rename, quarantine on clash to queue/clash/ (never clobbers an existing dest).

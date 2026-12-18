@@ -47,6 +47,7 @@ BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
 REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
+GPU_FAILURE_WATCH_LOCK="${PID_DIR}/gpu-failure-watch.lock"
 
 # HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
 HOME_LOGS="${AGENT_MANAGER_WATCHDOG_LOG_DIR:-${HOME}/.local/state/agent-manager/watchdog-logs}"
@@ -158,6 +159,10 @@ while :; do
     # AGENT_MANAGER_FIX_SIGNATURE_SWEEP=false.
     # Run DETACHED and single-instance (2026-12-02, measured: 18.5 s per run inside the tick, where all 14 triggers wait): start_singleton_bg, its summary goes to its log.
     start_singleton_bg "$FIX_SIGNATURE_LOCK" "${HOME_LOGS}/fix-signature-sweep.log" node "${PACKAGE_SRC_DIR}/fix-signature-sweep.js"
+
+    # GPU failure follower (src/gpu-failure.js): ONE long-lived reader of the kernel log. It sleeps until the kernel prints an NVRM Xid 79 / 154 line (an event, not a poll),
+    # then switches off the lanes on that GPU once. start_singleton_bg's lock holds while it runs, so this tick starts a copy only when none is running (it died or never started).
+    start_singleton_bg "$GPU_FAILURE_WATCH_LOCK" "${HOME_LOGS}/gpu-failure-watch.log" bash -c 'journalctl -k -f -n 0 | node "$1/gpu-failure.js" watch-kernel' _ "$PACKAGE_SRC_DIR"
 
     # Derived-finding premise sweep (2026-09-21, PF: 33 of 35 abandoned tasks died within 12 h, median 1.3 h -- findings about a fast-moving project go
     # stale before they are worked). Deterministic, no model: retires a derived_task whose raising task was abandoned, or whose cited files are ALL

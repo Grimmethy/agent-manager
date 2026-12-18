@@ -177,13 +177,15 @@ function isDisabled(id, env = process.env, now = Date.now()) {
 }
 
 // disabled true writes the marker, false removes it (a no-op when there is none). Returns the new disabled state. An invalid id throws.
-function setDisabled(id, disabled, env = process.env) {
+// meta (optional, only when switching OFF): extra fields written into the marker, for a reason the Workers tab and the lane's log can show (src/gpu-failure.js writes
+// {reason: 'gpu-failed', gpuFailedSince, detail}). Without it the marker is the operator's, exactly as before.
+function setDisabled(id, disabled, env = process.env, meta = null) {
   if (!isValidWorkerId(id)) throw new Error(`invalid worker id ${JSON.stringify(id)}`);
   const dir = switchDir(env);
   const marker = path.join(dir, id);
   if (disabled) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(marker, `${JSON.stringify({ disabledAt: new Date().toISOString() })}\n`);
+    fs.writeFileSync(marker, `${JSON.stringify({ disabledAt: new Date().toISOString(), ...(meta && typeof meta === 'object' ? meta : {}) })}\n`);
     clearEnabledUntil(id, env);                                   // off clears the limit: a later switch-on is not undone by a stale time
     return true;
   }
@@ -225,7 +227,7 @@ if (require.main === module) {
     else if (cmd === 'until-show') console.log(JSON.stringify(readEnabledUntil(id)));
     else if (cmd === 'expire') console.log(JSON.stringify(expireIfDue(id)));
     else if (cmd === 'disable') setDisabled(id, true);
-    else if (cmd === 'enable') setDisabled(id, false);
+    else if (cmd === 'enable') { setDisabled(id, false); require('./gpu-failure.js').clearForLane(id); }   // the owner's switch also clears that lane's device failure mark (src/gpu-failure.js)
     else if (cmd === 'list') console.log(JSON.stringify(listDisabled()));
     else if (cmd === 'dir') console.log(switchDir());
     else if (cmd === 'pause' || cmd === 'resume') {

@@ -32,6 +32,7 @@ function switchMessage(id, env = process.env, now = Date.now()) {
       // A lane that reached its 'on until' time says so (worker-switch.js expireIfDue writes the reason into the marker).
       try {
         const marker = JSON.parse(fs.readFileSync(path.join(switchDir(env), id), 'utf8'));
+        if (marker && marker.reason === 'gpu-failed') return `GPU failed since ${localTime(marker.gpuFailedSince) || 'an unknown time'}: ${marker.detail || 'reason not recorded'} -- claiming nothing until the owner switches it back on.`;
         if (marker && marker.reason === 'on-until-passed') return `switched off: its 'on until' time${localTime(marker.until) ? ` (${localTime(marker.until)})` : ''} passed -- claiming nothing until it is switched back on.`;
       } catch (e) { /* an old or unreadable marker: the operator text */ }
       return OPERATOR_TEXT;

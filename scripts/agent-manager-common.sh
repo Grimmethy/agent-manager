@@ -152,6 +152,26 @@ worker_switch_message() {
   printf '%s' "$msg"
 }
 
+# gpu_failed_for <endpoint_url> -> exit 0 when the device behind that model endpoint is marked failed (src/gpu-failure.js, state file written when the GPU fell off the
+# bus), 1 otherwise. A review daemon asks it at the top of every tick and makes no model call while it is true, so a failed GPU never leaves a model server loading the
+# model on the CPU. Any failure of node counts as NOT failed: a broken check must never stall the pipeline.
+gpu_failed_for() {
+  local url="${1:-http://localhost:11434}" js
+  js="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../src/gpu-failure.js"
+  [[ -f "$js" ]] || return 1
+  node "$js" is-failed "$url" 2>/dev/null
+}
+
+# gpu_failure_report <endpoint_url> <failure text> -> a lane's own failed model call is an EVENT: ask src/gpu-failure.js to check the GPU and, when it is really gone,
+# switch off the lanes on it once. Best effort, always exit 0, output to the caller's log.
+gpu_failure_report() {
+  local js
+  js="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../src/gpu-failure.js"
+  [[ -f "$js" ]] || return 0
+  node "$js" report --endpoint "${1:-http://localhost:11434}" --reason "${2:-}" >&2 2>&1 || true
+  return 0
+}
+
 # cloud_take_review <instance_id> -> exit 0 when this cloud worker just reviewed one waiting item (the caller then ends the tick), 1 when it did not and should go on to
 # draft. Owner rule (cloud-agent-pool): cloud agents review before they draft, and when every waiting review is already claimed the agent takes a draft. Only a worker-cloud /
 # worker-cloudN instance reviews, and not when its lane says reviews:false (LANE_RULES_CLOUD_REVIEWS, kept fresh by reload_lane_rules; unset counts as true). No spawn at all
