@@ -100,6 +100,15 @@ function recordPlanGrounding(attempt, text) {
   } catch { /* never throws */ }
 }
 
+// What the 'needs-clarification' history event carries for a model-raised question: the text the model asked, credential-scrubbed and cut like a stored response.
+// task.needsClarification is cleared by every answer or requeue path (chat answer, dashboard answer, readmission), so without this the question is gone from the
+// record once it is answered (yield loop 2026-12-17: 40 of 58 parked first builds had no stored first answer, 33 of them answered).
+function clarificationHistoryDetail(text) {
+  const s = typeof text === 'string' ? text : '';
+  if (!s.trim()) return undefined;
+  return cap(scrubPreview(s), RESPONSE_TEXT_CAP);
+}
+
 function cap(text, max) {
   const s = typeof text === 'string' ? text : String(text == null ? '' : text);
   if (s.length <= max) return s;
@@ -425,6 +434,7 @@ module.exports = {
   collapseOldAttempts,
   summariseToolCalls,
   scrubPreview,
+  clarificationHistoryDetail,
   PREVIEW_CAP,
   ERROR_TEXT_CAP,
   PLAN_TEXT_CAP,

@@ -540,6 +540,9 @@ test('an adhoc task whose agentic draft needs a human decision skips needs-revie
     assert.equal(result.needsClarification, true);
     assert.equal(task.status, undefined, 'must NOT be routed into the normal needs-review flow');
     assert.deepEqual(task.needsClarification, { reason: 'design-decision', openQuestions: 'Which charting library should this use?' });
+    // The question also lands on the history event: every answer/requeue path clears task.needsClarification, history survives.
+    const ncEvent = task.history.filter((h) => h.stage === 'needs-clarification').pop();
+    assert.equal(ncEvent.detail, 'Which charting library should this use?');
   });
 });
 
