@@ -63,7 +63,7 @@ const CLAUDE_CWD = process.env.CLAUDE_CWD || path.join(os.tmpdir(), 'agent-manag
 function assertSubscriptionAuthAvailable() {
   if (!process.env.CLAUDE_CODE_OAUTH_TOKEN) {
     throw new Error(
-      'claude-client.js: CLAUDE_CODE_OAUTH_TOKEN is not set. Generate a subscription-billed, ' +
+      'claude-client.js: CLAUDE_CODE_OAUTH_TOKEN is not set (it may have been cleared from the dashboard). Generate a subscription-billed, ' +
       'non-interactive token once with `claude setup-token` (requires being logged into a ' +
       'Pro/Max/Team/Enterprise account) and export it as CLAUDE_CODE_OAUTH_TOKEN before ' +
       'starting the pipeline. This module refuses to call `claude -p` without it rather than ' +

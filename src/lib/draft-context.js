@@ -9,7 +9,7 @@ const { sharedInstancesDir } = require('../instances-dir.js');
 const { buildPlanGrounding } = require('../plan-grounding.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('../task-history.js');
 const {
-  beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordFactCheck, factCheckRecordInput, recordTier, finalizeDraftAttempt,
+  beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordFactCheck, factCheckRecordInput, clarificationHistoryDetail, recordTier, finalizeDraftAttempt,
 } = require('../draft-attempt-record.js');
 const { appendTierWorkLog, pruneWorkLogs } = require('../work-log.js');
 const { providerFor, labelFor, resolveModelProfile } = require('../model-provider.js');
@@ -348,6 +348,30 @@ async function sizeCheck(task, ctx) {
   return { split, ...seen };
 }
 
+// A split whose steps leave an acceptance line of the parent covered by no step is made again with that gap before review ever sees it (owner 2026-12-15,
+// first-pass stage 1: 23 of the 28 explained split rejections of one week were coverage gaps, each a failed first attempt). It is the same check as review's
+// splitCoversGate (src/split-covers.js, so it needs steps that say what they cover and ignores a request with a recorded decision) and the same limit as a
+// rejected split (MAX_LOCAL_REJECT_RETRIES); the redo is asked the way a rejected split is (task._decomposeHint). A redo that gives no usable split keeps the
+// split already made, so review stays the backstop. -> the split to use.
+async function redoUncoveredSplit(task, ctx, split) {
+  const { uncoveredBlockReason } = require('../split-covers.js');
+  const { MAX_LOCAL_REJECT_RETRIES } = require('../reject-retry-check.js');
+  let current = split;
+  for (let n = 1; n <= MAX_LOCAL_REJECT_RETRIES; n += 1) {
+    task.adhocResolution = 'decompose';
+    task.subTaskProposals = current.subTasks;
+    const gap = uncoveredBlockReason(task);
+    if (!gap) return current;
+    task._decomposeHint = ['A previous split of this task was rejected by review. Make a new split that fixes every reason:', `- ${gap}`].join('\n');
+    const again = await sizeCheck(task, ctx);
+    delete task._decomposeHint;
+    if (again.failure || !again.split || again.split.subTasks.length < 2) return current;
+    appendHistoryEvent(task, 'implement-started', `adhoc: split redone before review (${n}/${MAX_LOCAL_REJECT_RETRIES}): ${String(gap).slice(0, 200)}`);
+    current = again.split;
+  }
+  return current;
+}
+
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
   // Stamp the shape HERE (2026-12-03): shapeBlocksDecompose below reads task.shape, which used to be written only later inside the agentic pass
@@ -406,11 +430,12 @@ async function runPreliminaryDecomposeGate(task, ctx) {
       return { succeeded: true, blocked: false, needsClarification: true };
     }
     if (split && split.subTasks.length >= 2) {
-      appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${split.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
+      const finalSplit = await redoUncoveredSplit(task, ctx, split);
+      appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${finalSplit.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
       task.adhocResolution = 'decompose';
-      task.subTaskProposals = split.subTasks;
+      task.subTaskProposals = finalSplit.subTasks;
       task.rawDiff = '';
-      task.implementResponse = `Preliminary size check: this task spans ${split.subTasks.length} independent pieces, so it was decomposed before any implementation attempt.\n\n${formatSubTaskProposalsForReview(split.subTasks)}`;
+      task.implementResponse = `Preliminary size check: this task spans ${finalSplit.subTasks.length} independent pieces, so it was decomposed before any implementation attempt.\n\n${formatSubTaskProposalsForReview(finalSplit.subTasks)}`;
       concludeDraft(task);
       return true;
     }
@@ -568,7 +593,7 @@ async function draftAdhocBranch(task, {
       ...(options ? { options } : {}),
     };
     appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}${turnsNote(task)}`);
-    appendHistoryEvent(task, 'needs-clarification');
+    appendHistoryEvent(task, 'needs-clarification', clarificationHistoryDetail(task.implementResponse));
     return { succeeded: true, blocked: false, needsClarification: true };
   }
   appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}${turnsNote(task)}`);

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // rx580 FF-3: a lane whose model runs on another machine (lanes.json "node") yields to that machine's website.
 //   - A draft stopped by src/ollama-http.js because the host paused ("lane host <node> is paused (site in use): model call stopped") goes straight back
 //     to pending/ with a history line: no draftFailureCount, no infra round, no block, and the draft attempt the stopped pass recorded is taken off.
@@ -92,9 +93,11 @@ test('a task whose only attempt was the stopped one keeps no draftAttempts at al
 test('every other failed draft is counted exactly as before', () => {
   for (const reason of ['local write-agentic draft failed: boom', 'lane host grimm is paused: something else', 'lane host GRIMM is paused (site in use): model call stopped']) {
     const { where, task } = run({ reason });
-    assert.deepEqual(where.pending, [], reason);
+    // The harness runs --once: that lane has no next tick here, so the counted item is handed back to pending/ for another tick to pick up.
+    assert.deepEqual(where.pending, ['t-1.json'], reason);
+    assert.deepEqual(where.drafting, [], reason);
     assert.equal(task.draftFailureCount, 1, reason);
-    assert.ok(!task.history.some((h) => /site in use/.test(String(h.detail))), reason);
+    assert.ok(!task.history.some((h) => h.stage === 'requeued' && /site in use/.test(String(h.detail))), reason);
   }
 });
 

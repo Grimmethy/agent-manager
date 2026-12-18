@@ -66,7 +66,9 @@ function declaredBeforeUse(name, diffText) {
 // 3. missing-file-claim: the vote says a file does not exist or the draft's runs of it were fabricated, and every file path the vote names is either
 //    created by the diff (--- /dev/null, or "new file mode") or exists in the repo under review (opts.fileExists). Seen 2026-12-09 on two review
 //    rounds of the pipeline-ops sweep FF-1 part A: the fact-check marks a new test file as a create target, and the votes read that as "fabricated".
-const MISSING_FILE = /\b(?:does not|doesn'?t|do not|don'?t|neither (?:file )?)\s*exists?\b|\bnot exist\b|\bfabricat/i;
+// 2026-12-14: also "is missing the <path> file" (a path right after 'missing', optionally 'the' / 'file' and quotes); 'missing' before anything that is not a path is not a file claim.
+const MISSING_PATH = /\bmissing\s+(?:the\s+)?(?:file\s+)?[`'"]?(?:\/|\.{0,2}\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:js|cjs|mjs|ts|tsx|jsx|py|sh|json|md|ya?ml|toml|txt|html|css)\b/i;
+const MISSING_FILE = new RegExp(String.raw`\b(?:does not|doesn'?t|do not|don'?t|neither (?:file )?)\s*exists?\b|\bnot exist\b|\bfabricat|` + MISSING_PATH.source, 'i');
 const FILE_PATH = /(?:^|[\s`'"(])((?:\/|\.{0,2}\/)?(?:[\w.-]+\/)*[\w.-]+\.(?:js|cjs|mjs|ts|tsx|jsx|py|sh|json|md|ya?ml|toml|txt|html|css))(?=[\s`'"),.:;]|$)/g;
 
 function claimedMissingFiles(text) {

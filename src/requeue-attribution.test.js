@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for requeue-attribution.js's classifier (2026-09-08). Real throwaway sqlite
 // dbs throughout (requeue-attribution.db, task-links.db, and a synthetic model-stats.db

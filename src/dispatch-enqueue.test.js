@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-11: src/dispatch-enqueue.js and its callers in src/queue-adhoc-task.js and scripts/dispatch-enqueue.js.
 // Every test works in a temp dir: its own projects.json (AGENT_MANAGER_PROJECTS_REGISTRY_PATH) and its own dispatch queue

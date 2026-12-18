@@ -1,3 +1,4 @@
+import '../src/test-tmp-cleanup.js';   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // test/plan-limit-quota.test.js — node:test runner for plan-limit quota handling.
 //
 // Acceptance criteria:

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0157 4/4 -- guard for the bash skip-priority-backoff (the twin of
 // src/single-flight-lock.js's skip path): scripts/agent-manager-common.sh's

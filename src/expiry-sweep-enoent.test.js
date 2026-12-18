@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the ENOENT branch of expiry-sweep.js: a task a worker claims between findExpired and the staging rename must be dismissed,
 // counted in summary.claimedMidSweep and summary.dismissed, and never archived or approved by the sweep. The control case (no race) must still archive.

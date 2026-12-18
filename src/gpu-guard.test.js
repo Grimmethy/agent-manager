@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for gpu-guard.js's ensureGpuHeadroom() -- uses injected fakes for both
 // readFreeVram (real one shells out to nvidia-smi) and fetchJsonFn (real one hits

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-gate-helpers.js: helpers the deterministic review gates use (P6.4a). review-task.js must keep exporting the same functions.
 

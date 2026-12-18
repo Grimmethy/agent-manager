@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-prevote-checks.js: the checks that run just before the vote (P6.5a): the edit-set syntax gate, the hit-count gate and the runner that also calls
 // the executed-verification stage and the advisory checks. The stages' own argument plumbing is pinned by review-executed-verification.test.js and

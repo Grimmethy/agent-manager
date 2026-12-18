@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for the "one-piece" decompose optimization: when decompose yields exactly
 // one sub-task, skip hub creation and proceed to implement with the sub-task's sharper text.

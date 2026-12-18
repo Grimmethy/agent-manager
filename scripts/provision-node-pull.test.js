@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // scripts/provision-node.sh also writes the node pull/send systemd units (written only, never enabled or started) and the commented node.env examples.
 // Every test shells out to the real script with a temp pipeline dir, temp repo dir, temp unit dir and temp HOME. No network is used.
 // Run: node --test scripts/provision-node-pull.test.js

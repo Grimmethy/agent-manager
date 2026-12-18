@@ -57,6 +57,7 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('./task-history.js');
 const { unnamedChangedFiles } = require('./lib/draft-side-effects.js');
 const { getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
+const { findUnifiedDiff } = require('./diff-extractor.js');
 const { getDecomposeProposalDetection } = require('./hub-review-detection.js');
 const { getSplitCoverageJudging } = require('./split-coverage-judging-route.js');
 const { EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDiff, summariseExecutedVerification, summariseUnpinned, executedVerificationBlockReason, isHubChildTask, GATE_REPLAY_MAX_ITEMS, summariseGateReplay } = require('./review-executed-verification.js');
@@ -68,6 +69,7 @@ const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
 const { runVoteAndDecide } = require('./review-vote-decision.js');
 const { discountReason } = require('./review-vote-discount.js');
+const reviewRejectCategory = require('./review-reject-category.js');
 const { renderFailureText } = require('./lib/verification-failure-text.js');
 // script-extract.js stays in core (also required directly by scripts/extract-core-ui.js,
 // a standalone dev CLI that can't depend on an optional plugin) -- this require reaches
@@ -448,6 +450,7 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('Respond with EXACTLY one of these two forms, nothing else. BOTH require a concrete, specific reason -- cite an actual file name, field name, or line of the draft. A reason that just restates the verdict word ("looks correct", "seems fine", "meets requirements") is not acceptable and will be discarded as unreasoned.');
   lines.push('APPROVE: <one-sentence reason citing the specific requirement(s) you verified are met>');
   lines.push('REJECT: <one-sentence reason citing the specific problem>');
+  for (const l of reviewRejectCategory.promptLines()) lines.push(l);
   return lines.join('\n');
 }
 
@@ -551,7 +554,11 @@ function emptyAdhocDraftReason(task) {
   if (EMPTY_DRAFT_EXEMPT_RESOLUTIONS.includes(task.adhocResolution)) return null;
   const implEmpty = typeof task.implementResponse !== 'string' || task.implementResponse.trim() === '';
   const diffEmpty = typeof task.rawDiff !== 'string' || task.rawDiff.trim() === '';
-  return implEmpty && diffEmpty ? 'the draft is empty: no code and no diff' : null;
+  if (implEmpty && diffEmpty) return 'the draft is empty: no code and no diff';
+  // 2026-12-14: an implemented record whose summary is there but whose diff is not (rawDiff blank and nothing after the last '=== DIFF ===' marker) was approved
+  // by two of three reviewers who read only the summary's claims. findUnifiedDiff looks everywhere a diff can live (rawDiff, an object diff, the marker section).
+  if (task.adhocResolution === 'implemented' && !findUnifiedDiff(task)) return 'the draft has a summary but no diff: nothing to review';
+  return null;
 }
 
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {

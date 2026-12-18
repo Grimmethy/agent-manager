@@ -349,5 +349,33 @@ class FailuresRoutesTest(unittest.TestCase):
         self.assertEqual(json.loads(kwargs["stdin_text"]), {"note": "fixed", "fixTaskId": "HUB0001"})
 
 
+    # ---- ready tasks missing from the dispatch queue ----
+
+    def _page_with_missing(self, content):
+        with tempfile.TemporaryDirectory() as d:
+            if content is not None:
+                with open(os.path.join(d, "overseer-missing-from-queue.json"), "w", encoding="utf-8") as f:
+                    f.write(content)
+            with (
+                mock.patch.dict(os.environ, {"AGENT_MANAGER_DISPATCH_QUEUE": os.path.join(d, "dispatch-queue.json")}),
+                mock.patch.object(failures_mod, "_read_cache", return_value=(CACHE_BODY, 2)),
+            ):
+                return self.client.get("/failures").get_data(as_text=True)
+
+    def test_missing_from_queue_rows_show_with_since(self):
+        page = self._page_with_missing(json.dumps([
+            {"taskId": "T-missing-1", "projectLabel": "alpha", "since": "2026-12-14T08:41:41.859Z"},
+            {"taskId": "T-missing-2", "project": "/p/beta", "since": "2026-12-14T09:00:00.000Z"},
+        ]))
+        self.assertIn("Ready but not in the dispatch queue (2)", page)
+        self.assertIn("T-missing-1", page)
+        self.assertIn("alpha, since 2026-12-14 08:41 UTC", page)
+        self.assertIn("/p/beta, since 2026-12-14 09:00 UTC", page)
+
+    def test_missing_from_queue_section_is_gone_when_empty_absent_or_unreadable(self):
+        for content in ("[]", None, "{not json", '{"a": 1}'):
+            self.assertNotIn("not in the dispatch queue", self._page_with_missing(content), content)
+
+
 if __name__ == "__main__":
     unittest.main()

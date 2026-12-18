@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/lib/grill-model.js and readFailureReport (src/lib/failure-reader.js) on temporary Feature Forge folders with .grill session files, a temporary pipeline
 // folder of real record files and a temporary friction ledger (Feature Forge 'A Failures tab', FF-3).

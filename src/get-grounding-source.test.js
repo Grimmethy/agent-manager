@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for get-grounding-source.js -- assembles the review-time "grounding source"
 // text. New coverage (2026-08-24, "Fix the grounding gap"): the live current-repo

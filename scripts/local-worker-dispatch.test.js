@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-12: a lane works its dispatch entry in THAT ENTRY'S OWN project (dispatch_claim_tick in scripts/local-worker.sh, src/dispatch-tick.js).
 // Run for real in a sandbox like scripts/local-worker-borrow.test.js: two throwaway registered projects (A = the lane's home, B = another
@@ -13,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
+const { guardLane } = require('./test-lane-guard.js');
 
 const SCRIPT = path.join(__dirname, 'local-worker.sh');
 // An idle lane waits for a pending/adhoc change (scripts/wake-common.sh, 120 s fallback); the FF-13 tests need several ticks in a row.
@@ -69,7 +71,7 @@ const waitFor = async (fn, ms = 60000) => {
 function startLane(sb, extraEnv = {}) {
   const logPath = path.join(sb.root, 'lane.log');
   const fd = fs.openSync(logPath, 'a');
-  const child = spawn('bash', [SCRIPT, 'worker-x'], { detached: true, stdio: ['ignore', fd, fd], env: { ...sb.homeEnv, ...extraEnv } });
+  const child = guardLane(spawn('bash', [SCRIPT, 'worker-x'], { detached: true, stdio: ['ignore', fd, fd], env: { ...sb.homeEnv, ...extraEnv } }));
   fs.closeSync(fd);
   return { child, log: () => { try { return fs.readFileSync(logPath, 'utf8'); } catch { return ''; } } };
 }

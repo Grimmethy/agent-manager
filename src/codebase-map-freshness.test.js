@@ -273,3 +273,93 @@ test('isGitIgnored is true for the real host-local plugins.json and false for a 
   assert.equal(isGitIgnored('plugins.json'), true);
   assert.equal(isGitIgnored('docs/agents/codebase-map.md'), false);
 });
+
+// ---- Context column: slugs only, and each one resolves to exactly one page (FF-8 of context-system-core) ----
+
+const SLUG_LINK = /^\[\[((?:skill|ff|mem|doc|vault)\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*)\]\]$/;
+
+// Every data row of every table that has a `Context` header: { label, cell, slugs, bad }. `bad` lists the parts of the cell that are not a plain [[slug]] link.
+function extractContextRows(markdown) {
+  const rows = [];
+  let fromEnd = -1; // the Context column's place counted from the END of the row, so a stray `|` inside a cell does not move it
+  for (const line of markdown.split('\n')) {
+    if (!/^\s*\|/.test(line)) { fromEnd = -1; continue; }
+    const cells = line.split('|').slice(1, -1).map((c) => c.trim());
+    if (cells.length && cells.every((c) => /^:?-{2,}:?$/.test(c))) continue;
+    const at = cells.indexOf('Context');
+    if (at >= 0) { fromEnd = cells.length - 1 - at; continue; }
+    if (fromEnd < 0 || fromEnd >= cells.length) continue;
+    const cell = cells[cells.length - 1 - fromEnd];
+    const parts = cell === '\u2014' || cell === '' ? [] : cell.split(/\s+/);
+    const slugs = [];
+    const bad = [];
+    for (const part of parts) {
+      const m = part.match(SLUG_LINK);
+      if (m) slugs.push(m[1]); else bad.push(part);
+    }
+    rows.push({ label: cells[0].replace(/`/g, ''), cell, slugs, bad });
+  }
+  return rows;
+}
+
+// Pure: `resolve(slug)` answers { ok, error }. Returns one line per slug that does not resolve, naming the row.
+function findUnresolvedContext(rows, resolve) {
+  const out = [];
+  for (const r of rows) {
+    for (const slug of r.slugs) {
+      const a = resolve(slug);
+      if (!a.ok) out.push(`row "${r.label}": [[${slug}]] does not resolve (${a.error})`);
+    }
+  }
+  return out;
+}
+
+test('extractContextRows reads the Context column of each table, slugs only', () => {
+  const md = ['| Tab | Note | Context |', '|---|---|---|', '| A | x | [[doc/a]] [[skill/b/c]] |', '| B | y | \u2014 |', '| C | z | see [[doc/a]] and Doc/A |', '', '| Other | Note |', '|---|---|', '| D | not a context table |'].join('\n');
+  const rows = extractContextRows(md);
+  assert.deepEqual(rows.map((r) => [r.label, r.slugs, r.bad]), [['A', ['doc/a', 'skill/b/c'], []], ['B', [], []], ['C', ['doc/a'], ['see', 'and', 'Doc/A']]]);
+});
+
+test('extractContextRows refuses a slug with no kind, an unknown kind, capitals, a title part or text around the link', () => {
+  const md = ['| Row | Context |', '|---|---|', '| a | [[nokind]] |', '| b | [[wiki/x]] |', '| c | [[doc/Upper]] |', '| d | [[doc/x|Title]] |', '| e | [[doc/x#head]] |', '| f | [[doc/x]], |'].join('\n');
+  for (const r of extractContextRows(md)) assert.ok(r.bad.length > 0, r.label);
+});
+
+test('findUnresolvedContext names the row and the slug of each link that does not resolve', () => {
+  const rows = [{ label: 'A', slugs: ['doc/a', 'doc/gone'], bad: [] }, { label: 'B', slugs: ['doc/gone'], bad: [] }];
+  const out = findUnresolvedContext(rows, (s) => (s === 'doc/gone' ? { ok: false, error: 'unknown-slug' } : { ok: true }));
+  assert.deepEqual(out, ['row "A": [[doc/gone]] does not resolve (unknown-slug)', 'row "B": [[doc/gone]] does not resolve (unknown-slug)']);
+});
+
+test('the Context column of docs/agents/codebase-map.md holds only well formed [[slug]] links, and every table row has the cell', () => {
+  const markdown = fs.readFileSync(DOC_PATH, 'utf8');
+  const rows = extractContextRows(markdown);
+  assert.ok(rows.length >= 20, `expected the Context column on the map's table rows, got ${rows.length} -- the header or the parser changed`);
+  const bad = rows.filter((r) => r.bad.length).map((r) => `row "${r.label}": not a plain [[slug]]: ${r.bad.join(' ')}`);
+  assert.deepEqual(bad, [], 'Context cells hold [[slug]] links only:\n' + bad.join('\n'));
+});
+
+// Resolves through the one resolver: build a registry from the repo's docs and the skills folder, then ask it. Runs only where WIKILINK_BIN is set.
+test('every slug in the Context column resolves to exactly one page', { skip: process.env.WIKILINK_BIN ? false : 'WIKILINK_BIN is not set (path of the built wikilink command), so the resolver cannot be run here' }, () => {
+  const { spawnSync } = require('child_process');
+  const os = require('os');
+  const bin = process.env.WIKILINK_BIN;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'map-context-'));
+  try {
+    const roots = ['--root', `doc=${path.join(REPO_ROOT, 'docs')}`];
+    if (process.env.WIKILINK_SKILLS_DIR) roots.push('--root', `skill=${process.env.WIKILINK_SKILLS_DIR}`);
+    const reg = path.join(tmp, 'registry.txt');
+    const built = spawnSync(bin, [...roots, '--out', reg, 'registry-build'], { encoding: 'utf8' });
+    assert.equal(built.status, 0, 'registry-build failed: ' + built.stdout + built.stderr);
+    const resolve = (slug) => {
+      const r = spawnSync(bin, ['--registry', reg, ...roots, '--no-text', 'resolve', slug], { encoding: 'utf8' });
+      let j = {};
+      try { j = JSON.parse(r.stdout); } catch { /* an unreadable answer is a failure below */ }
+      return r.status === 0 && j.ok !== false ? { ok: true } : { ok: false, error: j.error || r.stderr.trim() || 'no answer' };
+    };
+    const problems = findUnresolvedContext(extractContextRows(fs.readFileSync(DOC_PATH, 'utf8')), resolve);
+    assert.deepEqual(problems, [], 'Context slugs that do not resolve to a page:\n' + problems.join('\n'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

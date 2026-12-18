@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // AC-212: writeArtifact is a single registry dispatch (getRegisteredSource -> source.apply).
 // Run: node --test test/apply-core.write-artifact.test.js

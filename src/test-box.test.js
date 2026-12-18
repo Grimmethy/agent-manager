@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Isolation of the places that run drafted code (src/test-box.js, src/sandbox.js). Nothing here signals a process: isolation is read from inside (a
 // namespace id and a process group), never proved by trying to reach something outside. The only processes ever ended are a box's own, by a time limit.

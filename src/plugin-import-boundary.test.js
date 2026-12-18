@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Enforces the plugin import boundary (docs/PLUGIN_API.md "Enforced public surface"):
 // plugins import only public agent-manager modules, plus a frozen allowlist that only shrinks.

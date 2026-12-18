@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for tool-loop-audit.js (brain-dump 1889): the turn-end / tool-outcome classifiers,
 // the best-effort writer and its off switch, the no-paths-no-text privacy rule, and the

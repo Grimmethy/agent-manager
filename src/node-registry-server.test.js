@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -30,7 +31,7 @@ async function start(opts = {}) {
     req.on('error', reject);
     req.end(method === 'GET' ? undefined : data);
   });
-  return { env, token, sweeps, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
+  return { env, token, sweeps, port, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
 }
 
 test('a valid heartbeat is recorded and answered with ok, globalPause false and the server time', async () => {
@@ -448,4 +449,28 @@ test('/claim reads a pipeline list given as a function again on every claim, and
     await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.deepEqual(seen, [['/p/a'], ['/p/a', '/p/b'], ['/p/a', '/p/b']]);
   } finally { await s.close(); }
+});
+
+test('a claim whose connection closed while the settle pass ran lends nothing', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const claims = [];
+  const s = await start({ server: { settleExpired: async () => { await gate; return { merged: [], renewed: [], released: [], blocked: [], failed: [] }; }, claimNext: (args) => { claims.push(args); return null; } } });
+  try {
+    const sock = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers: { 'Content-Type': 'application/json', ...s.auth } });
+      req.on('error', () => {});
+      req.on('socket', (sk) => sk.once('connect', () => resolve(req)));
+      req.end(JSON.stringify({ id: 'grimm' }));
+    });
+    await new Promise((r) => setTimeout(r, 100));   // the request reached the server and waits on the settle pass
+    sock.destroy();
+    await new Promise((r) => setTimeout(r, 100));   // the server saw the close
+    release();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(claims.length, 0, 'claim was not called for a client that is gone');
+    const again = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(again.status, 200);
+    assert.equal(claims.length, 1, 'a later claim from the same node is served');
+  } finally { release(); await s.close(); }
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the "not reproduced" check: review-verify.js checkFailsOnBase (real throwaway git repo, real node:test files, a plain spawn as the runner), the
 // small module src/review-repro.js, and its wiring in review-task.js (injected verifier). Nothing touches a live repo or queue.

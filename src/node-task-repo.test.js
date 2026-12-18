@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A node drafts each task in the node's own checkout of the task's repo (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its
 // agent-manager checkout with the real repo read-only, and agent-manager tasks from a week-old base).

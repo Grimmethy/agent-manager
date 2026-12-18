@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The apply step commits exactly the reviewed diff's files (2026-12-13: a pushed branch carried two files the review never saw).
 // Real git against a bare origin + a clone standing in for the dedicated apply copy; nothing here calls any model.

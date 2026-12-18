@@ -194,6 +194,7 @@ function workerRestartState(inst, pending) {
 
 function buildWorkerRestartHtml(inst, pending) {
   if (!inst || inst.switchable !== true || !String(inst.instanceId || '').startsWith('worker-')) return '';
+  if (inst.provider === 'script') return ''; // a script lane is not a local-worker.sh daemon: the restart route would refuse it
   const id = workerSwitchEsc(inst.instanceId);
   const state = workerRestartState(inst, pending === undefined ? workerRestartPending : pending);
   const busy = inst.status === 'working';

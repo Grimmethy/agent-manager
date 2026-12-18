@@ -201,12 +201,13 @@ function settlePin(pin, { env = process.env, gateway = gw, force = false, onSett
     return { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: false, gatewayStopped: false };
   }
   setDisabled(pin.laneId, true, env);                       // 1. the lane stops claiming
-  const stopped = pin.gatewayStartedByPin === false ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
+  const leftRunning = pin.gatewayStartedByPin === false;     // a gateway that was already up before the pin is not ours to stop, and the answer must not say it was stopped
+  const stopped = leftRunning ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
   if (!stopped.ok) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: false, error: stopped.error };
   const restoreError = restoreModel();                      // 3. the lane's own model again
-  if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: true, error: restoreError };
+  if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: !leftRunning, error: restoreError };
   try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: true };
+  const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: !leftRunning };
   if (typeof onSettled === 'function') onSettled(pin, result);
   return result;
 }

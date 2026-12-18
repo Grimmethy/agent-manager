@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for reject-retry-check.js's rejectRetryCheck() -- previously had zero test
 // coverage. Written after a real live bug (2026-08-17): a task that hit the retry cap got
@@ -1336,7 +1337,10 @@ test('rejectRetryCheck: a plan-degenerate block does NOT record avoidLanes on a 
   }
 });
 
-test('rejectRetryCheck exhausts a non-adhoc plan-degenerate block at the retry cap without escalating', () => {
+// 2026-12-17: the plan-pass-degenerate classifier rule (HUB0822, 2026-11-22) marks a degenerate plan non-retryable, so wherever a needs-clarification folder is
+// given the record is escalated at once as plan-quality, at any retry count. The stay-in-blocked case this test was written for (2026-09-17) now only holds with no
+// needs-clarification folder; the first test below is that case and the second is what the sweep does with a folder.
+test('rejectRetryCheck exhausts a non-adhoc plan-degenerate block at the retry cap and leaves it in blocked/ when no needs-clarification folder is given', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', {
     status: 'pending',
@@ -1344,15 +1348,36 @@ test('rejectRetryCheck exhausts a non-adhoc plan-degenerate block at the retry c
     blockedReason: 'Plan pass degenerate: truncated',
     localRejectCount: 2,
   });
-  const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
-  fs.mkdirSync(needsClarificationDir, { recursive: true });
 
-  const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
 
   assert.equal(summary.exhausted, 1);
   assert.equal(summary.requeued, 0);
-  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'non-adhoc exhausted task stays in blocked/');
-  assert.ok(!fs.existsSync(path.join(needsClarificationDir, 'task-1.json')));
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'with no needs-clarification folder the exhausted task stays in blocked/');
+  assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')));
+});
+
+test('rejectRetryCheck escalates a plan-degenerate block to needs-clarification as plan-quality at once, whatever its retry count', () => {
+  for (const count of [0, 2]) {
+    const { blockedDir, pendingDir } = setupDirs();
+    writeBlockedTask(blockedDir, 'task-1', {
+      status: 'pending',
+      blockedStage: 'plan',
+      blockedReason: 'Plan pass degenerate: truncated',
+      localRejectCount: count,
+    });
+    const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
+    fs.mkdirSync(needsClarificationDir, { recursive: true });
+
+    const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+
+    assert.equal(summary.exhausted, 1, `count ${count}`);
+    assert.equal(summary.requeued, 0, `count ${count}`);
+    assert.ok(!fs.existsSync(path.join(blockedDir, 'task-1.json')), `count ${count}: left blocked/`);
+    assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')), `count ${count}: not requeued`);
+    const moved = JSON.parse(fs.readFileSync(path.join(needsClarificationDir, 'task-1.json'), 'utf8'));
+    assert.equal(moved.needsClarification.reason, 'plan-quality', `count ${count}`);
+  }
 });
 
 // 2026-09-17: every escalation site here used to check "has this task EVER, in its

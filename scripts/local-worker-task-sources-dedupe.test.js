@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // local-worker.sh runs task-sources.js (the generation ladder) on every tick of every lane. Lanes that tick on one project within AGENT_MANAGER_TASK_SOURCES_DEDUPE_SECS of the last run
 // skip it (CPU analysis 2026-11-07). Run for real in a sandbox, like local-worker-borrow.test.js: a throwaway project, a private HOME, an Ollama URL that refuses connections.

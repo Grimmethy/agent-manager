@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for pipeline-history.js -- the unified pipeline history log (2026-09-08,
 // Second Brain [[dspy]] research applied: dspy.settings.GLOBAL_HISTORY / BaseLM's

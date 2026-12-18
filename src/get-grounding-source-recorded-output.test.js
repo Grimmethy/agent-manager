@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for recorded tool output grounding (2026-11-03)
 // Verifies that values produced by commands run during a task are available

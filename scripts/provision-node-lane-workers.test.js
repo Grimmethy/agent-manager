@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Escalation lanes (owner 2026-12-09): scripts/provision-node.sh writes one am-node-worker-<name>.service per cloud lane in the node's lanes.json, and each runs
 // scripts/node-lane-worker.sh <lane id>, which starts scripts/local-worker.sh with that lane's own environment (src/lanes.js --env), as scripts/launch.sh does on wok.
 // Every test uses temp dirs and the real scripts; the worker test swaps in a stand-in local-worker.sh that only records what it was given. No network.

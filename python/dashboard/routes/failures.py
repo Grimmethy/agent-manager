@@ -261,6 +261,18 @@ def _serve_drafting(frm, to):
     return dict(empty, status="refreshing", message="Refreshing in background"), 200
 
 
+def _missing_rows():
+    """Ready tasks with no dispatch queue entry, as the overseer last wrote them (agent-manager-pipeline-ops src/overseer-missing.js), beside the
+    dispatch queue file (same override as src/dispatch-queue-store.js). No file, an unreadable one or an empty list: no rows."""
+    queue = os.environ.get("AGENT_MANAGER_DISPATCH_QUEUE") or os.path.join(_CACHE_DIR, "dispatch-queue.json")
+    try:
+        with open(os.path.join(os.path.dirname(queue), "overseer-missing-from-queue.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [r for r in data if isinstance(r, dict) and r.get("taskId")] if isinstance(data, list) else []
+
+
 @failures_bp.route("/failures")
 def failures_page():
     """The Failures page (the dashboard's Failures tab shows it): the cached rows, each with its 7-day trend.
@@ -273,7 +285,7 @@ def failures_page():
         return render_template(
             "failures.html",
             rows=[], resolved={}, days=_TREND_DAYS, group=_DRAFTING_GROUP, grillModels=[],
-            drafting=body, dateFrom=frm, dateTo=to,
+            drafting=body, dateFrom=frm, dateTo=to, missing=_missing_rows(),
             status=body.get("status"), ageMinutes=body.get("ageMinutes"), message=body.get("message"),
         ), status
     body, status = _serve_from_cache()
@@ -285,6 +297,7 @@ def failures_page():
         days=_TREND_DAYS,
         group=request.args.get("group", ""),
         grillModels=body.get("grillModels") or [],
+        missing=_missing_rows(),
         status=body.get("status"),
         ageMinutes=body.get("ageMinutes"),
         message=body.get("message"),

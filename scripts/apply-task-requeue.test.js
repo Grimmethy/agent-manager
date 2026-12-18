@@ -1,3 +1,4 @@
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // The real apply-task.sh on a throwaway repo and queue: a split request goes back to adhoc/ as the last step of its chain.
 'use strict';
 const { test } = require('node:test');

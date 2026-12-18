@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The operator on/off switch (src/worker-switch.js) against the REAL scripts/local-worker.sh, in a sandbox in the style of scripts/local-worker-borrow.test.js:
 // a throwaway project, a private HOME and instances dir, and an Ollama URL that refuses connections so nothing ever touches a model.

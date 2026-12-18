@@ -44,6 +44,7 @@ function becomeLastStep(task, piece) {
     ...task.promptContext,
     rawText: `${piece.promptContext.rawText}\n\nThe whole request this chain delivers, for context only (the earlier steps are already merged; do what is left of it):\n${request}`,
   };
+  if (piece.promptContext.acceptanceCriteria) task.promptContext.acceptanceCriteria = piece.promptContext.acceptanceCriteria; // the parent lines this step must meet
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
   if (piece.acceptanceCriteria) task.acceptanceCriteria = piece.acceptanceCriteria;
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;

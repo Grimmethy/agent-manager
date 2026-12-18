@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/queue-watcher.sh checks the required plugins (config/required-plugins.json, src/required-plugins.js) on every tick and writes each unmet one to its log as a loud, readable
 // error. Runs the REAL block of the script (between its markers) against fixture plugin directories and a fixture plugins.json, and pins where the block sits: inside the tick

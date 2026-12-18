@@ -16,6 +16,7 @@ const { resolveBareFilename } = require('./task-anchor-files.js');
 
 const MAP_REL = 'docs/agents/codebase-map.md';
 const MIN_TOKEN_LENGTH = 3;
+const MAP_MIN_SCORE = 2;
 const DEFAULT_MAX_FILES = 6;
 
 const STOPWORDS = new Set([
@@ -83,7 +84,7 @@ function parseRows(repoRoot, md) {
     const cited = [];
     for (const m of line.matchAll(/`([^`]+)`/g)) {
       const rel = citedPath(repoRoot, m[1]);
-      if (rel && !cited.includes(rel)) cited.push(rel);
+      if (rel && !cited.some((c) => c.path === rel)) cited.push({ path: rel, ...citationSuffix(m[1]) });
     }
     rows.push({ order: rows.length, label, cited });
   }
@@ -97,7 +98,7 @@ function basenameTokens(rel) {
 
 // Pure: returns up to maxFiles repo-relative paths cited by the map rows that best
 // overlap the task text. Returns [] when the map is missing or unreadable.
-function matchCodebaseMap({ repoRoot, taskText, maxFiles } = {}) {
+function matchCodebaseMap({ repoRoot, taskText, maxFiles, withCitations } = {}) {
   if (!repoRoot) return [];
   const limit = Number.isInteger(maxFiles) && maxFiles > 0 ? maxFiles : DEFAULT_MAX_FILES;
   let md;
@@ -114,20 +115,63 @@ function matchCodebaseMap({ repoRoot, taskText, maxFiles } = {}) {
     if (row.cited.length === 0) continue;
     const labelHits = overlapCount(taskTokens, tokenize(row.label));
     let fileHits = 0;
-    for (const rel of row.cited) fileHits += overlapCount(taskTokens, basenameTokens(rel));
+    for (const c of row.cited) fileHits += overlapCount(taskTokens, basenameTokens(c.path));
     const score = labelHits + fileHits;
-    if (score > 0) scored.push({ row, score });
+    const passesThreshold = score >= MAP_MIN_SCORE || labelHits > 0;
+    if (passesThreshold) scored.push({ row, score });
   }
   scored.sort((a, b) => (b.score - a.score) || (a.row.order - b.row.order));
 
-  const out = [];
+  const picked = [];
   for (const { row } of scored) {
-    for (const rel of row.cited) {
-      if (out.length >= limit) return out;
-      if (!out.includes(rel)) out.push(rel);
+    for (const c of row.cited) {
+      if (picked.length >= limit) return toOutput(picked, withCitations);
+      if (!picked.some((p) => p.path === c.path)) picked.push(c);
     }
   }
-  return out;
+  return toOutput(picked, withCitations);
 }
 
-module.exports = { matchCodebaseMap };
+function toOutput(picked, withCitations) {
+  return withCitations ? picked : picked.map((c) => c.path);
+}
+
+// Suffix of one backticked citation: the :range and the #symbol that citedPath strips.
+function citationSuffix(token) {
+  const s = String(token || '').trim();
+  const hash = s.indexOf('#');
+  const head = hash >= 0 ? s.slice(0, hash) : s;
+  const symbol = hash >= 0 ? s.slice(hash + 1) : '';
+  const r = head.match(/:(\d+)(?:-(\d+))?$/);
+  let range = null;
+  if (r) {
+    const start = Number(r[1]);
+    range = { start, end: Math.max(start, r[2] === undefined ? start : Number(r[2])) };
+  }
+  return { range, symbol: symbol || null };
+}
+
+const WINDOW_CONTEXT_LINES = 10;
+const SYMBOL_BLOCK_MAX_LINES = 80;
+
+// The text a map file contributes for one citation, or null to keep the head of the file.
+// A line range gives those lines plus WINDOW_CONTEXT_LINES each side, clamped to the file.
+// A #symbol gives its definition line (the definition-shaped match from codebase-map-freshness.test.js)
+// and the lines after it, up to SYMBOL_BLOCK_MAX_LINES.
+function windowFor(content, citation) {
+  if (!citation || (!citation.range && !citation.symbol)) return null;
+  const lines = String(content).split('\n');
+  const total = lines.length;
+  if (citation.range) {
+    const from = Math.min(Math.max(citation.range.start - WINDOW_CONTEXT_LINES, 1), total);
+    const to = Math.min(Math.max(citation.range.end + WINDOW_CONTEXT_LINES, 1), total);
+    return lines.slice(from - 1, to).join('\n');
+  }
+  const n = String(citation.symbol).split('.').pop().replace(/\$/g, '\\$');
+  const re = new RegExp(`(?:function|class|def|const|let|var)\\s+${n}\\b|\\b${n}\\s*[(=:]`);
+  const idx = lines.findIndex((l) => re.test(l));
+  if (idx < 0) return null;
+  return lines.slice(idx, Math.min(idx + SYMBOL_BLOCK_MAX_LINES, total)).join('\n');
+}
+
+module.exports = { matchCodebaseMap, windowFor, citationSuffix };

@@ -15,6 +15,13 @@
 // path without re-fetching /api/plugins on every single click.
 let _persistentSidebarPlugins = [];
 
+// The chat plugin's show/hide controls (static/js/chat-layout-controls.js) go above its iframe, built at the same moment as the iframe
+// (the first show), so they add no request at page load. Only for the chat plugin: another sidebar plugin gets none.
+function addChatLayoutControls(aside, plugin, proxyBase) {
+  if (plugin.name !== 'agent-manager-chat-plugin' || typeof mountChatLayoutControls !== 'function') return;
+  mountChatLayoutControls(aside, { proxyBase, doc: document, fetchFn: fetch, getFrame: () => aside.querySelector('iframe') });
+}
+
 // Expand or collapse a persistent-sidebar plugin's sheet and keep its toggle pill in step: the pill carries .sidebar-open while the sheet
 // is expanded (on a phone the CSS moves it up to the sheet's top edge so the sheet cannot cover the one control that hides it), and the
 // choice is stored. Mounting does not call this (it must not overwrite a stored choice with the screen-size default).
@@ -72,6 +79,7 @@ async function mountPersistentSidebarPlugins() {
       // Lazy-create the iframe on first show so the sidebar plugin does not
       // open a network connection until the user actually opens the sheet.
       if (!aside.querySelector('iframe')) {
+        addChatLayoutControls(aside, plugin, proxyBase);
         const iframe = document.createElement('iframe');
         iframe.src = `${proxyBase}/${pagePath}`;
         iframe.title = plugin.description || plugin.name;
@@ -111,6 +119,7 @@ async function sendTextToChat(text) {
     // Ensure the iframe exists before posting (sidebar may not have been shown yet).
     if (!aside.querySelector('iframe')) {
       const pagePath = plugin.homePath || 'chat';
+      addChatLayoutControls(aside, plugin, proxyBase);
       const iframe = document.createElement('iframe');
       iframe.src = `${proxyBase}/${pagePath}`;
       iframe.title = plugin.description || plugin.name;
@@ -293,6 +302,24 @@ function openGlobalBrainDumpModal() {
   input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
 }
 
+// Text for the new-task dialog when /api/new-task answers 400. Reads the body once as text (never r.json(), which drops a non-JSON
+// body): a JSON message field, else the first paragraph's text, else the tag-stripped text, else 'HTTP <status>'.
+async function newTaskErrorText(response) {
+  const raw = await response.text();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.message === 'string' && parsed.message) return parsed.message;
+  } catch (e) {
+    // not JSON -- fall through to the HTML/text paths
+  }
+  const stripped = (s) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const para = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(raw);
+  if (para && stripped(para[1])) return stripped(para[1]);
+  const all = stripped(raw);
+  if (all) return all;
+  return 'HTTP ' + response.status;
+}
+
 // Mirror of openGlobalBrainDumpModal for filing a new task into a chosen repo. Shares the
 // same modal-backdrop / modal-content pair, so it reuses the close() flow. The dialog has a
 // title input, a repo select populated from /api/projects/history (paths escaped), a
@@ -362,8 +389,9 @@ async function openNewTaskModal() {
         body: JSON.stringify(body),
       });
       if (!r.ok) {
+        if (r.status === 400) throw new Error(await newTaskErrorText(r));
         const err = await r.json().catch(() => ({}));
-        throw new Error(err.description || err.detail || ('HTTP ' + r.status));
+        throw new Error(err.message || err.description || err.detail || ('HTTP ' + r.status));
       }
       const result = await r.json();
       const task = result.task || result;

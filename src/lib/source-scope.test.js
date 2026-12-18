@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Core-scope sources audit agent-manager ITSELF and must not run against another project.
 // Live evidence (PF-Client-Portal, 2026-09-19): pipeline_health_audit (priority 22) outranked every hygiene

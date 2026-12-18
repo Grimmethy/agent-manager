@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A split request leaves no hub: its earlier steps are ordinary tasks and its own record is the last step.
 
@@ -140,4 +141,29 @@ test('a brain-dump disposition step is left as filed and the step before it is t
   const filed = queued(pipelineDir);
   assert.equal(filed.filter((r) => r.domain === 'brain_dump_disposition').length, 1);
   assert.doesNotMatch(task.promptContext.rawText.split('The whole request')[0], /brain-dump entry/);
+});
+
+test('each step gets the parent acceptance lines its Covers line names as its own stated acceptance, the last step (the request itself) too', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({
+    planResponse: 'CRITERIA:\n- chips show on the page\n- rows have names\n- helpers tested\n',
+    subTaskProposals: [
+      { title: 'Add the new thing', rawText: 'Add it.', covers: [3] },
+      { title: 'Move callers', rawText: 'Move them.', covers: [] },
+      { title: 'Remove the old thing', rawText: 'Remove it.', covers: [1, 2] },
+    ],
+  });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  const [first, second] = queued(pipelineDir).sort((a, b) => a.id.localeCompare(b.id));
+  assert.deepEqual(first.promptContext.acceptanceCriteria, ['helpers tested']);
+  assert.equal(second.promptContext.acceptanceCriteria, undefined, 'a step that covers none gets none');
+  assert.deepEqual(task.promptContext.acceptanceCriteria, ['chips show on the page', 'rows have names']);
+});
+
+test('a split without Covers lines files its steps with no stated acceptance, as before', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ planResponse: 'CRITERIA:\n- a line\n' });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  for (const s of queued(pipelineDir)) assert.equal(s.promptContext.acceptanceCriteria, undefined);
+  assert.equal(task.promptContext.acceptanceCriteria, undefined);
 });

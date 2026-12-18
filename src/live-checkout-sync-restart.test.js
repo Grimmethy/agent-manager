@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-3/3b: tests for the unit restarts after a live-checkout fast-forward (src/live-checkout-sync.js). Helpers mirror src/live-checkout-sync.test.js.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for pinned task on an off cloud lane: the pin should either switch the lane on
 // for that one task (so the draft can make its cloud call) or refuse the pin up front

@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Wiring test for the pre-filing citation gate (HUB0154 / AC-111): validateCitationBeforeFiling is pinned by context-trim-sweep.test.js, but nothing
 // there proves nextCandidateFulfillmentTask actually USES it. Drives the real sdk wrapper end to end for an observability_fix candidate against a

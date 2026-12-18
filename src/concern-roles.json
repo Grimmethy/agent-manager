@@ -1,11 +1,13 @@
 [
-  { "id": "ceo", "label": "CEO" },
-  { "id": "developer", "label": "Developer" },
-  { "id": "security", "label": "Security" },
-  { "id": "operator", "label": "Operator" },
-  { "id": "community-manager", "label": "Community Manager" },
-  { "id": "creative", "label": "Creative" },
-  { "id": "customer-service", "label": "Customer Service" },
-  { "id": "shopkeeper", "label": "Shopkeeper" },
-  { "id": "accountant", "label": "Accountant" }
+  { "id": "ceo", "label": "CEO", "colour": "#D8C45C" },
+  { "id": "developer", "label": "Developer", "colour": "#2F6FDE" },
+  { "id": "security", "label": "Security", "colour": "#14A38B" },
+  { "id": "operator", "label": "Operator", "colour": "#2EA043" },
+  { "id": "community-manager", "label": "Community Manager", "colour": "#E86AA6" },
+  { "id": "creative", "label": "Creative", "colour": "#8A5CF5" },
+  { "id": "marketing", "label": "Marketing", "colour": "#A6E22E" },
+  { "id": "customer-service", "label": "Customer Service", "colour": "#19C6E0" },
+  { "id": "shopkeeper", "label": "Shopkeeper", "colour": "#CDB38B" },
+  { "id": "accountant", "label": "Accountant", "colour": "#7A7A2A" },
+  { "id": "conversational", "label": "Conversational", "colour": "#FFFFFF", "chatsOnly": true }
 ]

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // local-worker.sh asks cloud_dial_off (scripts/agent-manager-common.sh) once per tick: a cloud lane ranked past the cloud-agent dial count claims nothing and heartbeats
 // status disabled with pass "dial". Real --once ticks in a sandbox (a throwaway project, a private HOME, a private lanes.json with three cloud lanes and a private dial file),

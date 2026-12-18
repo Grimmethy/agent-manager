@@ -25,8 +25,9 @@ function statusBadgeClass(status, stale) {
 }
 
 // What the badge says. Most statuses are shown as they are; the two GPU-session states say why in words.
-function statusLabel(status) {
-  if (status === 'paused') return 'paused: GPU session';
+// A paused lane says why from the heartbeat's currentPass: 'ram' is the host RAM/io hold, 'gpu-session' the GPU session; any other pass is plain 'paused'.
+function statusLabel(status, pass) {
+  if (status === 'paused') return pass === 'ram' ? 'paused: host RAM/io pressure' : pass === 'gpu-session' ? 'paused: GPU session' : 'paused';
   if (status === 'warming') return 'resuming: model warming';
   return status;
 }
@@ -78,8 +79,9 @@ function statusBadgeClass(status, stale) {
 }
 
 // What the badge says. Most statuses are shown as they are; the two GPU-session states say why in words.
-function statusLabel(status) {
-  if (status === 'paused') return 'paused: GPU session';
+// A paused lane says why from the heartbeat's currentPass: 'ram' is the host RAM/io hold, 'gpu-session' the GPU session; any other pass is plain 'paused'.
+function statusLabel(status, pass) {
+  if (status === 'paused') return pass === 'ram' ? 'paused: host RAM/io pressure' : pass === 'gpu-session' ? 'paused: GPU session' : 'paused';
   if (status === 'warming') return 'resuming: model warming';
   return status;
 }

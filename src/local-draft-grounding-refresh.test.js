@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0091 (2/2): tests for the draft-time grounding-refresh fallback in local-draft.js
 // (tryGroundingRefreshFallback). Mirrors the node:test + node:assert/strict style of
