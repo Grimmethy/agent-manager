@@ -9,7 +9,7 @@ const { sharedInstancesDir } = require('../instances-dir.js');
 const { buildPlanGrounding } = require('../plan-grounding.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('../task-history.js');
 const {
-  beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordFactCheck, factCheckRecordInput, recordTier, finalizeDraftAttempt,
+  beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordFactCheck, factCheckRecordInput, clarificationHistoryDetail, recordTier, finalizeDraftAttempt,
 } = require('../draft-attempt-record.js');
 const { appendTierWorkLog, pruneWorkLogs } = require('../work-log.js');
 const { providerFor, labelFor, resolveModelProfile } = require('../model-provider.js');
@@ -593,7 +593,7 @@ async function draftAdhocBranch(task, {
       ...(options ? { options } : {}),
     };
     appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}${turnsNote(task)}`);
-    appendHistoryEvent(task, 'needs-clarification');
+    appendHistoryEvent(task, 'needs-clarification', clarificationHistoryDetail(task.implementResponse));
     return { succeeded: true, blocked: false, needsClarification: true };
   }
   appendHistoryEvent(task, 'implement-done', `agentic, ${(task.implementResponse || '').length} chars, resolution=${task.adhocResolution}${turnsNote(task)}`);
