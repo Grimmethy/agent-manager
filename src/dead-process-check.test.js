@@ -609,3 +609,138 @@ test('deadProcessCheck dryRun: the surviving draft child is not killed (an injec
   await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now(), killDraftChild });
   assert.deepEqual(calls, [999999]);
 });
+
+// Lane hot-plug ('start-missing'): a lane or reviewer that is defined but has no heartbeat file.
+const { spawn, spawnSync } = require('child_process');
+const { readPipelineHistory } = require('./pipeline-history.js');
+
+const RX = { gpu: 'rx580', ollamaUrl: 'http://lane-host.test:11434', model: 'model:8b', numCtx: 16384 };
+
+// A scratch lanes.json plus an instances dir where the host lane is already live.
+function hotplugFixture(registry = [RX], extraEnv = {}) {
+  const dir = tempInstancesDir();
+  const pidDir = path.join(tempPidDir(), 'pids');
+  fs.mkdirSync(pidDir);
+  const lanesPath = path.join(dir, '.lanes.json');
+  fs.writeFileSync(lanesPath, typeof registry === 'string' ? registry : JSON.stringify(registry));
+  const env = { AGENT_MANAGER_LOCAL_GPU: '3090', AGENT_MANAGER_LANES_PATH: lanesPath, ...extraEnv };
+  const audit = [];
+  writeHeartbeat(dir, 'worker-3090');
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  const run = (extra = {}) => deadProcessCheck({ instancesDir: dir, cooldownPath, hotplug: { env, pidDir, audit: (e) => audit.push(e) }, ...extra });
+  return { dir, pidDir, env, audit, run };
+}
+
+test('a lane in lanes.json with no heartbeat yields start-missing with the lane env and one audit line', async () => {
+  const f = hotplugFixture();
+  const actions = await f.run();
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].action, 'start-missing');
+  assert.equal(actions[0].instanceId, 'worker-rx580');
+  assert.equal(actions[0].script, 'local-worker.sh');
+  assert.equal(actions[0].pidfileName, 'worker-rx580.pid');
+  assert.equal(actions[0].env.OLLAMA_URL, RX.ollamaUrl);
+  assert.deepEqual(actions[0].env, restartTargetFor('worker-rx580', f.env).env);
+  assert.deepEqual(f.audit, [{ action: 'start-missing', lane: 'worker-rx580', reason: 'no heartbeat' }]);
+});
+
+test('a lane added to lanes.json with a live heartbeat yields nothing', async () => {
+  const f = hotplugFixture();
+  writeHeartbeat(f.dir, 'worker-rx580');
+  assert.deepEqual(await f.run(), []);
+  assert.deepEqual(f.audit, []);
+});
+
+test('AGENT_MANAGER_LANE_HOTPLUG=off starts nothing', async () => {
+  const f = hotplugFixture([RX], { AGENT_MANAGER_LANE_HOTPLUG: 'off' });
+  assert.deepEqual(await f.run(), []);
+  assert.deepEqual(f.audit, []);
+});
+
+test('a reviewer lane starts its reviewer too, and a missing reviewer of a live lane is started', async () => {
+  const f = hotplugFixture([{ ...RX, reviewer: true }]);
+  const both = await f.run({ dryRun: true });
+  assert.deepEqual(both.map((a) => a.instanceId), ['worker-rx580', 'reviewer-rx580']);
+  writeHeartbeat(f.dir, 'worker-rx580');
+  const only = await f.run();
+  assert.deepEqual(only.map((a) => [a.instanceId, a.script, a.pidfileName]), [['reviewer-rx580', 'review-runner.sh', 'review-runner-rx580.pid']]);
+  assert.equal(only[0].env.OLLAMA_URL, RX.ollamaUrl);
+  assert.equal(f.audit.length, 1);
+});
+
+test('a malformed lanes.json starts nothing (not even the env-defined P40 lane) and is audited once per cooldown', async () => {
+  const f = hotplugFixture('[{ not json', { AGENT_MANAGER_P40_OLLAMA_URL: 'http://p40.test:11434', AGENT_MANAGER_P40_MODEL: 'model:27b' });
+  assert.deepEqual(await f.run(), []);
+  assert.deepEqual(await f.run(), []);
+  assert.equal(f.audit.length, 1);
+  assert.match(f.audit[0].reason, /malformed/);
+});
+
+test('a desired lane with no restart target is audited, not started', async () => {
+  const f = hotplugFixture([]);
+  const actions = await f.run({ hotplug: { env: f.env, audit: (e) => f.audit.push(e), desiredLanes: [{ id: 'worker-ghost', gpu: 'ghost' }] } });
+  assert.deepEqual(actions, []);
+  assert.deepEqual(f.audit, [{ action: 'skip', lane: 'worker-ghost', reason: 'no restart target for this id' }]);
+});
+
+test('no second start inside the cooldown, while the pidfile daemon is alive, or while the pipeline is stopped', async () => {
+  const cooled = hotplugFixture();
+  assert.equal((await cooled.run()).length, 1);
+  assert.deepEqual(await cooled.run(), []);
+  assert.equal(cooled.audit.length, 1);
+
+  const running = hotplugFixture();
+  const script = path.join(running.pidDir, 'local-worker.sh');
+  fs.writeFileSync(script, 'sleep 30; true\n');
+  const child = spawn('bash', [script, 'worker-rx580'], { stdio: 'ignore', detached: true });
+  const pidfile = path.join(running.pidDir, 'worker-rx580.pid');
+  try {
+    fs.writeFileSync(pidfile, `${child.pid}\n`);
+    assert.deepEqual(await running.run(), []);
+    fs.writeFileSync(pidfile, `${process.pid}\n`); // a reused pid does not count
+    assert.equal((await running.run()).length, 1);
+  } finally {
+    process.kill(-child.pid, 'SIGKILL');
+  }
+
+  const stopped = hotplugFixture();
+  fs.writeFileSync(path.join(path.dirname(stopped.pidDir), 'pipeline-stopped'), '');
+  assert.deepEqual(await stopped.run(), []);
+});
+
+// The real loop script and the real detector; the daemons are stubs, and `ps` is stubbed so the orphan sweep cannot touch this machine's processes.
+test('one pass of dead-process-loop.sh starts a lane added to lanes.json: heartbeat appears, launch.sh is not run', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dead-process-check-test-'));
+  const [home, pipeline, scripts, bin, logs] = ['home', 'pipeline', 'scripts', 'bin', 'logs'].map((n) => {
+    fs.mkdirSync(path.join(root, n));
+    return path.join(root, n);
+  });
+  const instances = path.join(pipeline, 'instances');
+  const pids = path.join(home, '.local', 'state', 'agent-manager', 'pids');
+  fs.mkdirSync(instances);
+  fs.mkdirSync(pids, { recursive: true });
+  writeHeartbeat(instances, 'worker-3090');
+  const lanesPath = path.join(root, 'lanes.json');
+  fs.writeFileSync(lanesPath, JSON.stringify([RX]));
+  fs.writeFileSync(path.join(scripts, 'local-worker.sh'),
+    'printf \'{"instanceId":"%s","pid":%s,"url":"%s","lastHeartbeat":"%s"}\' "$1" "$$" "$OLLAMA_URL" "$(date -u +%FT%TZ)" > "$AGENT_MANAGER_PIPELINE_DIR/instances/$1.json"\n');
+  fs.writeFileSync(path.join(scripts, 'launch.sh'), `touch "${root}/launch-was-run"\n`);
+  fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const loop = path.join(__dirname, '..', 'scripts', 'lib', 'dead-process-loop.sh');
+  const res = spawnSync('bash', ['-c', 'source "$1"; dead_process_pass; wait', 'pass', loop], {
+    encoding: 'utf8', timeout: 20000,
+    env: {
+      PATH: `${bin}:${process.env.PATH}`, HOME: home,
+      SCRIPT_DIR: scripts, PACKAGE_SRC_DIR: __dirname, PID_DIR: pids, LOG_DIR: logs, HOME_LOGS: logs,
+      AGENT_MANAGER_PIPELINE_DIR: pipeline, AGENT_MANAGER_REPO_ROOT: pipeline, AGENT_MANAGER_LOCAL_GPU: '3090', AGENT_MANAGER_LANES_PATH: lanesPath,
+    },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const hb = JSON.parse(fs.readFileSync(path.join(instances, 'worker-rx580.json'), 'utf8'));
+  assert.equal(hb.url, RX.ollamaUrl);
+  assert.ok(fs.existsSync(path.join(pids, 'worker-rx580.pid')));
+  assert.ok(!fs.existsSync(path.join(root, 'launch-was-run')));
+  const lines = readPipelineHistory(pipeline, { type: 'lane-reconcile' });
+  assert.deepEqual(lines.map((l) => [l.action, l.lane, l.reason]), [['start-missing', 'worker-rx580', 'no heartbeat']]);
+});

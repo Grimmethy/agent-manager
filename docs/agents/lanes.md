@@ -24,8 +24,10 @@ that the thing to remove.)
    { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct",
      "taskClasses": ["brain_dump_sort", "change_review"] }
    ```
-3. **Restart the pipeline** (`launch.sh`) so the lane is started. The watchdog only restarts lanes that already have a heartbeat; a lane that has
-   never run is started by `launch.sh`. Lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
+3. **Wait one watchdog tick** (`ORC_TICK_SECS`, 60 s). `src/dead-process-check.js` starts every defined lane and `reviewer-<gpu>` that has no heartbeat
+   file, with the same env `launch.sh` would give it, and writes a `lane-reconcile` line to `pipeline-history.log`. It starts nothing while the
+   pipeline is stopped or `lanes.json` is malformed; `AGENT_MANAGER_LANE_HOTPLUG=off` turns this off (then restart with `launch.sh`). It does not
+   stop lanes, and lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
 4. Check the Workers tab shows the new `worker-<gpu>` lane with a recent heartbeat.
 
 ## Entry fields
