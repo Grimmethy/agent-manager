@@ -137,6 +137,23 @@ function readRegistry(env = process.env) {
   }
 }
 
+// Why the registry file as a whole cannot be used (unreadable, not JSON, not a lane list), or null. An absent file is fine. Callers that START lanes
+// use this to fail closed: getLanes() alone would silently carry on with the host and legacy lanes.
+function registryProblem(env = process.env) {
+  let text;
+  try {
+    text = fs.readFileSync(lanesRegistryPath(env), 'utf8');
+  } catch (e) {
+    return e.code === 'ENOENT' ? null : e.message;
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) || Array.isArray(parsed && parsed.lanes) ? null : 'not a JSON array of lanes';
+  } catch (e) {
+    return e.message;
+  }
+}
+
 function validHttpUrl(u) {
   try { const p = new URL(String(u)); return p.protocol === 'http:' || p.protocol === 'https:'; } catch { return false; }
 }
@@ -400,7 +417,7 @@ function isSlowLane(id, env = process.env) {
   try { const l = laneById(id, env); return !!(l && l.slow); } catch { return false; }
 }
 
-module.exports = { reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath };
+module.exports = { reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem };
 
 if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);

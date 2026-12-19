@@ -45,6 +45,12 @@ dead_process_pass() {
       continue
     fi
 
+    # Only these kinds spawn a daemon; they share one kill-check, pidfile and start path.
+    case "$action_kind" in
+      restart|restart-after-kill|start-missing) ;;
+      *) continue ;;
+    esac
+
     action_script="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.script||"")}catch(e){}')"
     action_pidfile_name="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.pidfileName||"")}catch(e){}')"
     mapfile -t action_args < <(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));(o.args||[]).forEach(a=>console.log(a))}catch(e){}')
@@ -108,7 +114,7 @@ dead_process_pass() {
     fi
     new_pid=$!
     echo "$new_pid" > "${PID_DIR}/${action_pidfile_name}"
-    printf '[watchdog] restarted %s (was pid %s, %s) -- new pid %s via %s\n' "$action_instance" "$action_pid" "$action_reason" "$new_pid" "$action_script" >&2
+    printf '[watchdog] restarted %s (was pid %s, %s) -- new pid %s via %s\n' "$action_instance" "${action_pid:-none}" "$action_reason" "$new_pid" "$action_script" >&2
   done < <(node "${PACKAGE_SRC_DIR}/dead-process-check.js" 2>>"${HOME_LOGS}/dead-process-check.log")
 }
 

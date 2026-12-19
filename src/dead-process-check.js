@@ -16,7 +16,8 @@
 // CLI: node dead-process-check.js
 // Writes newline-delimited JSON to stdout, one action object per line (easier for
 // queue-watcher.sh to iterate than a single JSON array would be):
-//   { instanceId, pid, action: 'restart'|'restart-after-kill'|'flag', reason, script, args, pidfileName }
+//   { instanceId, pid, action: 'restart'|'restart-after-kill'|'start-missing'|'flag', reason, script, args, pidfileName }
+// 'start-missing': a lane or reviewer daemon that lanes.json / the lane env defines but that has no heartbeat file at all (see startMissingActions).
 // 'flag' means "looks dead but no restart rule matches this instanceId" -- log only.
 // ── Design context: Celery analogy (2026-09-07, brain-dump research finding) ──
 // Celery separates two liveness signals that this file conflates into one
@@ -35,7 +36,10 @@
 
 const fs = require('fs');
 const { sharedInstancesDir } = require('./instances-dir.js');
-const { laneById, isSlowLane, reviewerLanes } = require('./lanes.js');
+const { laneById, isSlowLane, reviewerLanes, getLanes, registryProblem } = require('./lanes.js');
+const { reconcileLanes } = require('./lane-reconcile.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
+const os = require('os');
 const path = require('path');
 const { getConfig } = require('./config.js');
 const { STALE_HEARTBEAT_SECONDS, WORKER_ZOMBIE_THRESHOLD_SECONDS } = require('./heartbeat-thresholds.js');
@@ -61,9 +65,9 @@ const RESTART_COOLDOWN_SECONDS = 120; // don't re-restart the same instanceId ag
 // GPU's lock (2026-09-07), and a deliberately disabled P40 lane was restarted as a local-GPU
 // worker. An id that is not a currently-defined lane -- a legacy name (worker-1, worker-reasoning,
 // worker-reasoning-p40) or a lane whose GPU isn't configured -- gets NO restart rule.
-function restartTargetFor(instanceId) {
+function restartTargetFor(instanceId, env = process.env) {
   if (instanceId.startsWith('worker-')) {
-    const lane = laneById(instanceId);
+    const lane = laneById(instanceId, env);
     if (!lane) return null;
     const hasEnv = Object.keys(lane.env).length > 0;
     return { script: 'local-worker.sh', args: [instanceId], pidfileName: `${instanceId}.pid`, ...(hasEnv ? { env: lane.env } : {}) };
@@ -73,7 +77,7 @@ function restartTargetFor(instanceId) {
   }
   if (instanceId.startsWith('reviewer-')) {
     // An extra review daemon on a lane that opted in (src/lanes.js `reviewer`): restarts with that lane's Ollama env, exactly as launch.sh starts it.
-    const found = reviewerLanes().find((r) => r.reviewerId === instanceId);
+    const found = reviewerLanes(env).find((r) => r.reviewerId === instanceId);
     if (!found) return null;
     const hasEnv = Object.keys(found.lane.env).length > 0;
     return { script: 'review-runner.sh', args: [instanceId], pidfileName: `review-runner-${instanceId.slice('reviewer-'.length)}.pid`, ...(hasEnv ? { env: found.lane.env } : {}) };
@@ -115,8 +119,73 @@ function writeCooldowns(cooldownPath, cooldowns) {
   fs.writeFileSync(cooldownPath, JSON.stringify(cooldowns));
 }
 
+// Does the daemon's pidfile name a live process that is this daemon? Covers a daemon that was just started and has not written its first heartbeat.
+function pidfileHeld(pidDir, target) {
+  let pid;
+  try { pid = Number(fs.readFileSync(path.join(pidDir, target.pidfileName), 'utf8').trim()); } catch (e) { return false; }
+  if (!(pid > 0) || !isProcessAlive(pid)) return false;
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); // a reused pid must not block the start forever
+    return cmdline.some((a) => a.endsWith(target.script)) && cmdline.includes(target.args[0]);
+  } catch (e) {
+    return true; // cannot tell: never risk a second daemon
+  }
+}
+
+// Lane hot-plug: the lanes and reviewer daemons that are defined but have no heartbeat file (`present` = the ids that have one, however old: stale
+// ones belong to the restart rules). Records each start in `cooldowns`. Kill switch AGENT_MANAGER_LANE_HOTPLUG=off. Starts nothing while the pipeline is
+// stopped (stop.sh's marker, next to the pids folder) or the lanes registry is malformed.
+function startMissingActions({ present, cooldowns, now, dryRun, env = process.env, pidDir = null, desiredLanes, audit = () => {} }) {
+  const actions = [];
+  if (env.AGENT_MANAGER_LANE_HOTPLUG === 'off') return actions;
+  if (pidDir && fs.existsSync(path.join(path.dirname(pidDir), 'pipeline-stopped'))) return actions;
+  const coolingDown = (key) => cooldowns[key] && (now - cooldowns[key]) / 1000 < RESTART_COOLDOWN_SECONDS;
+  const decide = (key, entry) => {
+    if (dryRun) return;
+    cooldowns[key] = now;
+    audit(entry);
+  };
+
+  const problem = desiredLanes ? null : registryProblem(env);
+  if (problem) {
+    if (!coolingDown('_lanes-registry')) decide('_lanes-registry', { action: 'none', lane: null, reason: `lanes registry unreadable or malformed, nothing started: ${problem}` });
+    return actions;
+  }
+
+  const desired = desiredLanes || getLanes(env);
+  const plan = reconcileLanes({ desiredLanes: desired, liveSet: { liveLanes: present }, env });
+  const wanted = new Set(plan.actions.filter((a) => a.type === 'start').map((a) => a.lane));
+  // reconcileLanes names a reviewer only together with its lane's start; a live lane whose reviewer is missing needs it too.
+  for (const lane of desired) {
+    if (lane.enabled !== false && !lane.local && lane.reviewer) wanted.add(`reviewer-${lane.gpu}`);
+  }
+
+  for (const instanceId of wanted) {
+    if (present.has(instanceId) || coolingDown(instanceId)) continue;
+    const target = restartTargetFor(instanceId, env);
+    if (!target) {
+      decide(instanceId, { action: 'skip', lane: instanceId, reason: 'no restart target for this id' });
+      continue;
+    }
+    if (pidDir && pidfileHeld(pidDir, target)) continue;
+    const reason = 'no heartbeat';
+    actions.push({
+      instanceId,
+      pid: null,
+      action: 'start-missing',
+      reason,
+      script: target.script,
+      args: target.args,
+      pidfileName: target.pidfileName,
+      ...(target.env ? { env: target.env } : {}),
+    });
+    decide(instanceId, { action: 'start-missing', lane: instanceId, reason });
+  }
+  return actions;
+}
+
 // dryRun (node src/dead-process-check.js --dry-run): the same actions are returned, but nothing is written or killed: no cooldown entry, no restart marker removed, no surviving draft child killed.
-async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), dryRun = false, killDraftChild = killSurvivingDraftChild }) {
+async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), dryRun = false, killDraftChild = killSurvivingDraftChild, hotplug = null }) {
   const actions = [];
   let names = [];
   try {
@@ -247,6 +316,18 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       // read/parse failures are already caught above and skipped before this loop, same
       // "don't let one bad file stop the rest" treatment either way.
     }
+  }
+
+  // Only reached when instances/ could be listed (the early return above): with the live set unknown nothing is started.
+  if (hotplug) {
+    const before = JSON.stringify(cooldowns);
+    try {
+      const present = new Set(names.map((n) => n.slice(0, -'.json'.length)));
+      actions.push(...startMissingActions({ ...hotplug, present, cooldowns, now, dryRun }));
+    } catch (e) {
+      console.warn(`[dead-process-check] lane reconcile failed, restarts unaffected: ${e.message}`);
+    }
+    if (JSON.stringify(cooldowns) !== before) cooldownsChanged = true;
   }
 
   if (cooldownsChanged && !dryRun) writeCooldowns(cooldownPath, cooldowns);
@@ -447,7 +528,13 @@ async function main() {
   // resolved array, not a Promise (a bare Promise is not iterable, which would have
   // thrown on the very next line).
   const dryRun = process.argv.slice(2).includes('--dry-run'); // a diagnostic run by hand prints the actions and changes nothing
-  const actions = await deadProcessCheck({ instancesDir, cooldownPath, dryRun });
+  const hotplug = {
+    pidDir: path.join(os.homedir(), '.local', 'state', 'agent-manager', 'pids'), // launch.sh's PID_DIR
+    audit: (entry) => {
+      if (!logPipelineEvent(pipelineDir, 'lane-reconcile', entry)) console.error(`[dead-process-check] could not write lane-reconcile audit line: ${JSON.stringify(entry)}`);
+    },
+  };
+  const actions = await deadProcessCheck({ instancesDir, cooldownPath, dryRun, hotplug });
   for (const action of actions) process.stdout.write(`${JSON.stringify(action)}\n`);
 
   const orphans = findOrphanedModelCallProcesses({ instancesDir });
