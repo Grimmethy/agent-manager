@@ -26,7 +26,7 @@ const { isArchivedDirName } = require('./lib/archived-dirs.js');
 // `res.json({ ok: true })`, `r.json()`, `resp.json()` in the code a draft quotes in its `find` text were read as a cited
 // file "res.json" that does not exist and blocked the draft pre-critique. No whitespace is allowed before the paren, so
 // prose like "see foo.js (the helper)" still matches.
-const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
+const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|rs|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
 const RELATIONSHIP_RE = /`([^`]+)`\s+(?:imports?|calls?|reads?\s+from|uses?)\s+`?([A-Za-z0-9_.]+)`?/gi;
 
 function extractFilePaths(text) {
@@ -849,7 +849,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
 // pre-flight citation gate on a perfectly legitimate citation of a real file in the
 // same sentence). Also restricts the extension to real file extensions so generic
 // words ("com", "net", "org") can never read as "a path".
-const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
+const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|rs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
 
 function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = [], gitRef) {
   const warnings = [];
@@ -902,7 +902,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
         // File-path identifiers are not symbols: they carry a separator, end in a real
         // file extension, or ARE one of the draft's own cited paths.
         if (identifier.includes('/') || identifier.includes('\\')) continue;
-        if (/\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)$/.test(identifier)) continue;
+        if (/\.(?:js|jsx|ts|tsx|mjs|cjs|rs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)$/.test(identifier)) continue;
         if (citedPaths.includes(identifier)) continue;
         // The cited file = the file:line citation on the SAME line as the identifier
         // (an identifier far from any citation has no cited file to check against).
