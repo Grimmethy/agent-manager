@@ -22,7 +22,7 @@
 //   3. every entry of the lanes registry: the JSON file at AGENT_MANAGER_LANES_PATH (default <repo>/lanes.json, absent =
 //      none). See lanes.example.json and docs/agents/lanes.md. An entry with the id of an earlier lane REPLACES it.
 //
-// Registry entry: { gpu (required slug), ollamaUrl (required), model (required), id?, enabled?, preempt?, taskClasses? }
+// Registry entry: { gpu (required slug), ollamaUrl (required), model (required), id?, enabled?, preempt?, taskClasses?, profession? }
 //   id          default `worker-${gpu}`; must match /^worker-[a-z0-9]+$/.
 //   enabled     false skips the entry (kept in the file but not launched).
 //   preempt     'always' | 'age-gated' | 'never' (default 'never'): whether an interactive chat turn may kill this lane's
@@ -52,6 +52,7 @@
 //               offers this lane tasks of those sources, so a small GPU can be given only the work that fits it. A task
 //               explicitly pinned to the lane (operator action) still wins. An EMPTY list is invalid (a lane that can claim
 //               nothing is a misconfiguration, not a feature) and drops the entry.
+//   profession optional slug matching /^[a-z0-9-]+$/ (the lane's profession group on the Workers tab). Absent = the lane gets no profession row; nothing else changes.
 //
 //   reviews    optional boolean on a cloud lane (default true; absent on ollama and script lanes). It is carried on the lane object;
 //               nothing reads it yet. A non-boolean value drops the entry.
