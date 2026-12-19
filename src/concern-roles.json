@@ -9,5 +9,7 @@
   { "id": "customer-service", "label": "Customer Service", "colour": "#19C6E0" },
   { "id": "shopkeeper", "label": "Shopkeeper", "colour": "#CDB38B" },
   { "id": "accountant", "label": "Accountant", "colour": "#7A7A2A" },
+  { "id": "student", "label": "Student" },
+  { "id": "teacher", "label": "Teacher" },
   { "id": "conversational", "label": "Conversational", "colour": "#FFFFFF", "chatsOnly": true }
 ]
