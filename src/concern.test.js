@@ -171,6 +171,36 @@ test('a concern can be handed to the marketing role', () => {
   assert.deepStrictEqual(box.where(r.id), ['concerns']);
 });
 
+test('student and teacher are in the role list with their labels', () => {
+  const roleList = concerns.roles({});
+  for (const [id, label] of [['student', 'Student'], ['teacher', 'Teacher']]) {
+    const hit = roleList.find((r) => r.id === id);
+    assert.ok(hit, id);
+    assert.strictEqual(hit.label, label);
+  }
+});
+
+test('a concern can be handed to student and to teacher', () => {
+  for (const role of ['student', 'teacher']) {
+    const box = sandbox();
+    const r = make(box);
+    concerns.act(box.dir, r.id, { action: 'hand', role, reason: 'learning work' }, 'owner', box.opts);
+    assert.strictEqual(concerns.list(box.dir)[0].role, role);
+    assert.deepStrictEqual(box.where(r.id), ['concerns']);
+    assert.deepStrictEqual(box.queued, []);
+  }
+});
+
+test('every role in the list accepts a hand-off', () => {
+  for (const { id } of concerns.roles({})) {
+    if (id === 'ceo') continue;
+    const box = sandbox();
+    const r = make(box);
+    concerns.act(box.dir, r.id, { action: 'hand', role: id, reason: 'x' }, 'owner', box.opts);
+    assert.deepStrictEqual(box.where(r.id), ['concerns'], id);
+  }
+});
+
 // ---- profession registry (src/concern-roles.json) ----
 
 function rolesFileEnv(content) {
@@ -180,23 +210,25 @@ function rolesFileEnv(content) {
   return { file, env: { CEO_ROLES_PATH: file } };
 }
 
-test('the shipped registry has eleven professions, each with a label and a hex colour, and no reserved colour', () => {
+test('the shipped registry has thirteen professions, each with a label, and every declared colour is hex and not reserved', () => {
   const all = concerns.professions({});
-  assert.strictEqual(all.length, 11);
+  assert.strictEqual(all.length, 13);
   const reserved = ['#F28C28', '#E5383B', '#808080']; // critical orange, edits-on red, disconnected grey (chat plugin static/professions.json)
-  for (const p of all) {
-    assert.match(p.colour, /^#[0-9A-Fa-f]{6}$/, p.id);
-    assert.ok(p.label, p.id);
-    assert.ok(!reserved.includes(p.colour.toUpperCase()), `${p.id} uses a reserved colour`);
+  for (const p of all) assert.ok(p.label, p.id);
+  // student and teacher ship with no colour yet (the profession-registry entry sets colours later), so only the declared colours are checked
+  const declared = JSON.parse(fs.readFileSync(path.join(__dirname, 'concern-roles.json'), 'utf8')).filter((e) => e.colour);
+  for (const e of declared) {
+    assert.match(e.colour, /^#[0-9A-Fa-f]{6}$/, e.id);
+    assert.ok(!reserved.includes(e.colour.toUpperCase()), `${e.id} uses a reserved colour`);
   }
-  assert.strictEqual(new Set(all.map((p) => p.colour.toUpperCase())).size, 11, 'colours are distinct');
+  assert.strictEqual(new Set(declared.map((e) => e.colour.toUpperCase())).size, declared.length, 'declared colours are distinct');
 });
 
-test('Conversational is the eleventh entry, marked chats-only, and no list of roles for concerns holds it', () => {
+test('Conversational is the last entry, marked chats-only, and no list of roles for concerns holds it', () => {
   const all = concerns.professions({});
   const last = all[all.length - 1];
   assert.deepStrictEqual([last.id, last.label, last.chatsOnly], ['conversational', 'Conversational', true]);
-  assert.strictEqual(concerns.roles({}).length, 10);
+  assert.strictEqual(concerns.roles({}).length, 12);
   assert.ok(!concerns.roles({}).some((r) => r.id === 'conversational'));
   assert.ok(concerns.roles({}).every((r) => r.colour && r.chatsOnly === false));
 });
