@@ -702,6 +702,28 @@ release_drafting_leftovers_while_off() {
       printf '[worker-%s] %s: %s also exists in pending/ -- left in drafting/ (never overwritten)\n' "$INSTANCE_ID" "$why" "$name" >&2
       continue
     fi
+    # Succeeded-draft gate (2026-12-19, adhoc-wikilink-reads-inside-code-spans-and-fenced-blocks-as-links-so-validate-and-propose-counts-are-1797596588055): a record whose last
+    # history entry is a succeeded draft-attempt (status: needs-review) is NOT a leftover -- it is a finished draft waiting to be shipped to review (or, for a node-stamped task, to
+    # node-outbox/). Releasing it to pending would discard the draft and force a re-draft that costs a full turn (and, in the live case, a premium Claude call that never ships).
+    # Skip the release and hand it to the same destination a successful draftTask() would use.
+    local target_folder="review"
+    local is_node_task=false
+    if node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit((o.status==="needs-review"&&Array.isArray(o.history)&&o.history.length&&o.history[o.history.length-1].stage==="draft-attempt"&&o.history[o.history.length-1].succeeded===true)?0:1)}catch(e){process.exit(1)}' "$wpath" 2>/dev/null; then
+      if [[ -n "${AGENT_MANAGER_NODE_ID:-}" ]] && node -e 'try{const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(typeof o.nodeRepoPath==="string"?0:1)}catch(e){process.exit(1)}' "$wpath" 2>/dev/null; then
+        target_folder="node-outbox"
+        is_node_task=true
+      fi
+      if [[ "$is_node_task" == "false" ]]; then
+        printf '[worker-%s] %s -- finished draft (%s) left in drafting/ -- shipping to %s/ instead of releasing\n' "$INSTANCE_ID" "$why" "$name" "$target_folder" >&2
+        mkdir -p "${QUEUE_DIR}/${target_folder}" >/dev/null 2>&1
+        mv -n "$wpath" "${QUEUE_DIR}/${target_folder}/${name}"
+      else
+        printf '[worker-%s] %s -- finished draft (%s) left in drafting/ -- shipping to %s/ instead of releasing\n' "$INSTANCE_ID" "$why" "$name" "$target_folder" >&2
+        mkdir -p "${QUEUE_DIR}/${target_folder}" >/dev/null 2>&1
+        mv -n "$wpath" "${QUEUE_DIR}/${target_folder}/${name}"
+      fi
+      continue
+    fi
     node -e '
       const fs = require("fs");
       const p = process.argv[1];
