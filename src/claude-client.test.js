@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for claude-client.js. Mocks child_process.execFileSync (mutated on the
 // real core module, restored after each test) rather than the local destructured

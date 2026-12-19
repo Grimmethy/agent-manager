@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // rx580 FF-3: a lane whose model runs on another machine sees that machine's site-in-use pause through wok's node registry (src/host-pause.js), the
 // registry remembers when the pause began (src/node-registry.js pausedSince), lanes.json can name the host (src/lanes.js "node"), and a lane whose host is
 // paused claims nothing from the dispatch queue (src/dispatch-claim.js).

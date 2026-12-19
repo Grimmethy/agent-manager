@@ -428,14 +428,50 @@ def api_git_unmerged_branches():
         filled = _branch_cache["at"]
     pending = []
     scan = None
-    if request.args.get("projects") == "all":
+    notices = []
+    project_arg = request.args.get("project")
+    projects_arg = request.args.get("projects")
+    is_all = projects_arg == "all" or project_arg == "all"
+    if is_all or project_arg:
         # Every registered project, active first, each row tagged with its `project`. The default (no param) stays the active project's bare list: the verdict/merge
         # tooling and the verify-unmerged-branches skill read it and act on the active repo only.
         import branch_projects
         from app import get_active_repo_root
-        branches, pending = branch_projects.combined_branches(branches, get_active_repo_root())
+    if is_all:
+        rows, pending, notices = branch_projects.combined_branches_with_notices(branches, get_active_repo_root())
+        branches = rows
         scan = branch_projects.scan_status()
-    resp = jsonify({"branches": branches, "scan": scan} if scan is not None else branches)
+    elif project_arg:
+        # Single project by label or repoRoot. Lazy: only fetch that one project's branches.
+        import branch_projects
+        active_root = get_active_repo_root()
+        if not active_root:
+            return jsonify({"error": "no active project -- AGENT_MANAGER_REPO_ROOT is not resolvable", "project": project_arg}), 404
+        matched = None
+        for p in branch_projects.registered_projects(active_root):
+            if p["label"] == project_arg or os.path.realpath(p["repoRoot"]) == os.path.realpath(project_arg):
+                matched = p
+                break
+        if not matched:
+            return jsonify({"error": f"unknown project: '{project_arg}'", "project": project_arg}), 404
+        active = next((b for b in branches if b.get("project", {}).get("repoRoot") == os.path.realpath(active_root)), None)
+        if active:
+            active_tag = active.get("project", {})
+            active_rows = [active]
+        else:
+            active_tag = {"label": os.path.basename(active_root), "repoRoot": active_root, "active": True}
+            active_rows = []
+        other_branches = []
+        entry = branch_projects.find_cached_other_project_branch(matched, None)
+        with branch_projects._lock:
+            cache_entry = branch_projects._state["cache"].get(os.path.realpath(matched["repoRoot"]))
+        if cache_entry and cache_entry.get("branches"):
+            other_branches = cache_entry["branches"]
+        else:
+            # Trigger a refresh for this single project
+            branch_projects.request_refresh(matched["repoRoot"])
+        branches = active_rows + [{**b, "project": {"label": matched["label"], "repoRoot": matched["repoRoot"], "active": False}} for b in other_branches]
+    resp = jsonify({"branches": branches, "scan": scan, "notices": notices} if scan is not None else {"branches": branches, "notices": notices})
     resp.headers["X-Branch-Cache-Age"] = str(max(0, int(time.time() - filled))) if filled else "0"
     resp.headers["X-Branch-Projects-Pending"] = ",".join(pending)
     resp.headers["X-Branch-Refreshing"] = "1" if branch_list_refreshing() else "0"
@@ -483,7 +519,7 @@ def api_git_stale_branch_candidates():
         abort(404, description="no active project -- AGENT_MANAGER_REPO_ROOT is not resolvable")
     qdir = Path(get_pipeline_dir()) / "queue"
     branches = list_unmerged_branches(force=False, stale_ok=True)
-    branches, _pending = branch_projects.combined_branches(branches, repo_root)
+    branches, _pending, _notices = branch_projects.combined_branches_with_notices(branches, repo_root)
 
     def find_by_id(task_id):
         data, _state = _find_task_record_anywhere(qdir, task_id)

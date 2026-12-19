@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -160,4 +161,108 @@ test('a stuck concern in blocked/ shows why and can be acted on', () => {
   concerns.act(box.dir, r.id, { action: 'note', note: 'try again' }, 'owner', box.opts);
   assert.deepStrictEqual(box.where(r.id), ['pending']);
   assert.strictEqual(concerns.list(box.dir)[0].stuck, '');
+});
+
+test('a concern can be handed to the marketing role', () => {
+  const box = sandbox();
+  const r = make(box);
+  concerns.act(box.dir, r.id, { action: 'hand', role: 'marketing', reason: 'social media work' }, 'owner', box.opts);
+  assert.strictEqual(concerns.list(box.dir)[0].role, 'marketing');
+  assert.deepStrictEqual(box.where(r.id), ['concerns']);
+});
+
+test('student and teacher are in the role list with their labels', () => {
+  const roleList = concerns.roles({});
+  for (const [id, label] of [['student', 'Student'], ['teacher', 'Teacher']]) {
+    const hit = roleList.find((r) => r.id === id);
+    assert.ok(hit, id);
+    assert.strictEqual(hit.label, label);
+  }
+});
+
+test('a concern can be handed to student and to teacher', () => {
+  for (const role of ['student', 'teacher']) {
+    const box = sandbox();
+    const r = make(box);
+    concerns.act(box.dir, r.id, { action: 'hand', role, reason: 'learning work' }, 'owner', box.opts);
+    assert.strictEqual(concerns.list(box.dir)[0].role, role);
+    assert.deepStrictEqual(box.where(r.id), ['concerns']);
+    assert.deepStrictEqual(box.queued, []);
+  }
+});
+
+test('every role in the list accepts a hand-off', () => {
+  for (const { id } of concerns.roles({})) {
+    if (id === 'ceo') continue;
+    const box = sandbox();
+    const r = make(box);
+    concerns.act(box.dir, r.id, { action: 'hand', role: id, reason: 'x' }, 'owner', box.opts);
+    assert.deepStrictEqual(box.where(r.id), ['concerns'], id);
+  }
+});
+
+// ---- profession registry (src/concern-roles.json) ----
+
+function rolesFileEnv(content) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'concern-roles-'));
+  const file = path.join(dir, 'roles.json');
+  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+  return { file, env: { CEO_ROLES_PATH: file } };
+}
+
+test('the shipped registry has thirteen professions, each with a label, and every declared colour is hex and not reserved', () => {
+  const all = concerns.professions({});
+  assert.strictEqual(all.length, 13);
+  const reserved = ['#F28C28', '#E5383B', '#808080']; // critical orange, edits-on red, disconnected grey (chat plugin static/professions.json)
+  for (const p of all) assert.ok(p.label, p.id);
+  // student and teacher ship with no colour yet (the profession-registry entry sets colours later), so only the declared colours are checked
+  const declared = JSON.parse(fs.readFileSync(path.join(__dirname, 'concern-roles.json'), 'utf8')).filter((e) => e.colour);
+  for (const e of declared) {
+    assert.match(e.colour, /^#[0-9A-Fa-f]{6}$/, e.id);
+    assert.ok(!reserved.includes(e.colour.toUpperCase()), `${e.id} uses a reserved colour`);
+  }
+  assert.strictEqual(new Set(declared.map((e) => e.colour.toUpperCase())).size, declared.length, 'declared colours are distinct');
+});
+
+test('Conversational is the last entry, marked chats-only, and no list of roles for concerns holds it', () => {
+  const all = concerns.professions({});
+  const last = all[all.length - 1];
+  assert.deepStrictEqual([last.id, last.label, last.chatsOnly], ['conversational', 'Conversational', true]);
+  assert.strictEqual(concerns.roles({}).length, 12);
+  assert.ok(!concerns.roles({}).some((r) => r.id === 'conversational'));
+  assert.ok(concerns.roles({}).every((r) => r.colour && r.chatsOnly === false));
+});
+
+test('a concern cannot be handed to Conversational', () => {
+  const box = sandbox();
+  const r = make(box);
+  assert.throws(() => concerns.act(box.dir, r.id, { action: 'hand', role: 'conversational', reason: 'chat it' }, 'owner', box.opts), /chats only and takes no concerns/);
+  assert.strictEqual(concerns.list(box.dir)[0].role, 'ceo');
+});
+
+test('a profession with no colour reads as the neutral grey and one with no label shows its id', () => {
+  const { env } = rolesFileEnv([{ id: 'alpha', label: 'Alpha' }, { id: 'beta', colour: 'blue' }, { id: 'gamma', label: 'Gamma', colour: '#112233' }, { label: 'no id' }]);
+  const list = concerns.professions(env);
+  assert.deepStrictEqual(list.map((p) => [p.id, p.label, p.colour]), [['alpha', 'Alpha', '#808080'], ['beta', 'beta', '#808080'], ['gamma', 'Gamma', '#112233']]);
+  assert.strictEqual(concerns.NEUTRAL_GREY, '#808080');
+});
+
+test('a list that cannot be read gives the last good list with a warning', () => {
+  const { file, env } = rolesFileEnv([{ id: 'alpha', label: 'Alpha', colour: '#112233' }]);
+  assert.strictEqual(concerns.readProfessions(env).stale, false);
+  fs.writeFileSync(file, '{ not json');
+  const second = concerns.readProfessions(env);
+  assert.strictEqual(second.stale, true);
+  assert.match(second.warning, /last good list/);
+  assert.deepStrictEqual(second.list.map((p) => p.id), ['alpha']);
+  fs.rmSync(file);
+  assert.deepStrictEqual(concerns.roles(env).map((p) => p.id), ['alpha']);
+  fs.writeFileSync(file, JSON.stringify([{ id: 'beta', label: 'Beta', colour: '#445566' }]));
+  assert.deepStrictEqual(concerns.readProfessions(env), { list: [{ id: 'beta', label: 'Beta', colour: '#445566', chatsOnly: false }], stale: false, warning: null });
+});
+
+test('a list that was never readable throws, and a list that is not an array is unreadable', () => {
+  assert.throws(() => concerns.professions({ CEO_ROLES_PATH: path.join(os.tmpdir(), 'no-such-roles-file.json') }));
+  const { env } = rolesFileEnv({ id: 'alpha' });
+  assert.throws(() => concerns.professions(env), /not an array/);
 });

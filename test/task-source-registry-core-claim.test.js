@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The claim path must skip a pending task whose source is scope:'core' when sourceEligibleHere says the
 // source is not eligible here -- including when the task names the source through a registered alias.

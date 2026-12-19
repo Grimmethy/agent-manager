@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/cloud-plan-limit.js: the plan-limit probe (limited only for HTTP 200 + a planLimit object, every other outcome fails open) and its CLI decision.
 // No network: fetch is injected. Run: node --test src/cloud-plan-limit.test.js

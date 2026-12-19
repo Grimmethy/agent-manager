@@ -488,7 +488,7 @@ const PER_CALL_TIMEOUT_CEILING_MS = 300_000;
 // mechanism this passes through). This is the "revisit this reasoning first" the
 // incident doc itself requires before exceeding its ceiling, not a silent bump.
 const P40_PER_CALL_TIMEOUT_CEILING_MS = 900_000;
-const ENV_TIMEOUT_MS_OVERRIDE = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || null;
+const ENV_TIMEOUT_MS_OVERRIDE = require('./client-silence.js').silenceOverrideMs(process.env);
 
 // The per-call ceiling this endpoint's calls run under: one place, so the timeout above and the truncation escalation below cannot drift apart.
 function perCallCeilingMs() {
@@ -770,7 +770,7 @@ const VOTE_FORMAT = {
   required: ['verdict', 'reasoning'],
 };
 
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format = VOTE_FORMAT, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
   // 2026-12-07: the defaults are TRUE because every caller of THIS majorityVote is the local model path, which the tri-state rule (34e579fa6)
   // itself says declares both properties. With null defaults no caller passed them, so every vote was excluded: 0/3 real votes on every
   // review, staleness flag, auto-confirm and triage vote since 2026-12-05 08:43. A caller that cannot vouch for a vote passes false or null.
@@ -784,7 +784,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
   for (let i = 0; i < n; i++) {
     let result;
     try {
-      result = await call({ prompt, think: false, format: VOTE_FORMAT, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
+      result = await call({ prompt, think: false, format, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // the Forge family took the GPU mid-vote: abandon the whole vote (never tally the partial one)
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own

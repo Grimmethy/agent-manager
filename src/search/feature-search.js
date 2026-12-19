@@ -42,6 +42,7 @@ const { runSource } = require('./prior-art-core');
 const { writePriorArt, buildContent } = require('./prior-art-writer');
 const { writeAtomicSync } = require('../atomic-write.js');
 const githubRepos = require('./adapters/github-repos');
+const { localRepoFacts } = require('./adapters/own-repos');
 const githubCode = require('./adapters/github-code');
 const npm = require('./adapters/npm');
 const pypi = require('./adapters/pypi');
@@ -415,7 +416,8 @@ function makeSourceRunners({ execGh, fetchFn, reposRoot, leadsPath, ownerLogin }
       if (!readme) continue;
       const low = readme.toLowerCase();
       if (words.every((w) => low.includes(w))) {
-        rows.push({ name: e.name, url: path.join(reposRoot, e.name), license: null, stars: null, readme: readme.slice(0, README_EXCERPT_CHARS) });
+        const facts = localRepoFacts(path.join(reposRoot, e.name));
+        rows.push({ name: e.name, url: facts.url || path.join(reposRoot, e.name), license: facts.license, stars: null, lastCommit: facts.lastCommit, readme: readme.slice(0, README_EXCERPT_CHARS) });
       }
     }
     return rows;

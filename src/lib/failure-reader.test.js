@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // src/lib/failure-reader.js on real record files in a temporary pipeline folder, a temporary projects.json and a temporary friction ledger.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for the FF-1a dispatch-queue store. Run on demand: node --test src/dispatch-queue-store.test.js
 const { describe, it, beforeEach, afterEach } = require('node:test');

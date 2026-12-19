@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -95,6 +96,50 @@ test('the draft returns the size check verdict as it is and runs no build pass',
   const verdict = await withPlugin(() => ({ response: '{"needs_owner": "Which one?"}' }), (ctx) => draftAdhocBranch(task, { ...ctx, draftAdhocViaLocalAgenticWriteFn: async () => { built = true; return { succeeded: true }; } }));
   assert.equal(verdict.needsClarification, true);
   assert.equal(built, false);
+});
+
+// A split plugin that records the hint each call was given and answers with the next of `answers`.
+async function withAnswers(answers, run) {
+  const { getDecomposePassRunner, setDecomposePassRunner } = require('../decompose-pass-route.js');
+  const saved = getDecomposePassRunner();
+  const hints = [];
+  setDecomposePassRunner({ runDecomposePass: async (task, { call }) => { hints.push(task._mustChoose || ''); try { await call({}); } catch { /* seen by the gate */ } return null; } });
+  const ctx = { maybeLocked: async (_l, fn) => fn(), resolvedCallIsLocal: true, resolvedLocalCall: async () => { const next = answers.shift(); if (next instanceof Error) throw next; return { response: next }; } };
+  try { return { verdict: await run(ctx), hints }; } finally { setDecomposePassRunner(saved); }
+}
+
+for (const question of ['Option A or Option B?', 'Should it be fix 3a or option 3b?', 'Keep `working: true` set?', 'Put it in scout-trigger.json?']) {
+  test(`a how-to-build question is asked once more: ${question}`, async () => {
+    const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+    const { verdict, hints } = await withAnswers([JSON.stringify({ needs_owner: question }), '{"one_pass": true}'], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+    assert.equal(verdict, false, 'the build goes ahead');
+    assert.equal(hints.length, 2);
+    assert.deepEqual(hints, ['', question], 'only the second call is told to choose');
+    assert.equal(task.needsClarification, undefined);
+    assert.equal(task._mustChoose, undefined);
+  });
+}
+
+test('a model that still asks reaches the owner, after one more try only', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const q = '{"needs_owner": "Option A or Option B?"}';
+  const { verdict, hints } = await withAnswers([q, q, q], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict.needsClarification, true);
+  assert.equal(hints.length, 2);
+});
+
+test('a product question is not asked again', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const { verdict, hints } = await withAnswers(['{"needs_owner": "Should buyers see one inbox or two?"}'], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict.needsClarification, true);
+  assert.equal(hints.length, 1);
+});
+
+test('a second call that fails leaves the task waiting', async () => {
+  const task = { promptContext: { raisedFrom: 'adhoc:x' } };
+  const { verdict } = await withAnswers(['{"needs_owner": "Option A or B?"}', new Error('no model is free')], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict.succeeded, false);
+  assert.match(verdict.reason, /size check failed/);
 });
 
 test('a size check that says one pass lets the build go ahead', async () => {
@@ -207,4 +252,65 @@ test('a task naming a large file puts its size in the split hint', async () => {
   ctx.maybeLocked = async () => { hint = task._decomposeHint; return null; };
   await runPreliminaryDecomposeGate(task, ctx);
   assert.match(hint, /Size facts[\s\S]*src\/local-draft\.js: \d+ lines/);
+});
+
+// ---- a split that leaves an acceptance line uncovered is made again before review (owner 2026-12-15, first-pass stage 1) ----
+// A split plugin that answers each call with the next of `splits` (a split is { subTasks }, or null for "no usable split") and records the hint it was given.
+async function withSplits(splits, run) {
+  const { getDecomposePassRunner, setDecomposePassRunner } = require('../decompose-pass-route.js');
+  const saved = getDecomposePassRunner();
+  const hints = [];
+  setDecomposePassRunner({ runDecomposePass: async (task) => { hints.push(task._decomposeHint || ''); return splits.shift() || null; } });
+  const ctx = { maybeLocked: async (_l, fn) => fn(), resolvedCallIsLocal: true, resolvedLocalCall: async () => ({ response: '' }) };
+  try { return { verdict: await run(ctx), hints }; } finally { setDecomposePassRunner(saved); }
+}
+const step = (title, covers) => ({ title, rawText: `${title}: do it.`, ...(covers ? { covers } : {}) });
+const splitTask = (extra = {}) => ({ promptContext: { raisedFrom: 'adhoc:x', acceptanceCriteria: ['the list shows held rows', 'a failed fetch keeps the rows'] }, ...extra });
+
+test('a split that leaves an acceptance line uncovered is redone with the gap, and the covered redo is the one used', async () => {
+  const task = splitTask();
+  const gap = { subTasks: [step('one', [1]), step('two', [1])] };
+  const whole = { subTasks: [step('one', [1]), step('two', [2])] };
+  const { verdict, hints } = await withSplits([gap, whole], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict, true);
+  assert.equal(hints.length, 2);
+  assert.match(hints[1], /rejected by review[\s\S]*split-covers/);
+  assert.deepEqual(task.subTaskProposals.map((s) => s.covers), [[1], [2]]);
+  assert.ok(task.history.some((e) => /split redone before review \(1\/2\)/.test(e.detail)));
+  assert.match(task.implementResponse, /spans 2 independent pieces/);
+});
+
+test('a covered split is asked for once and goes to review unchanged', async () => {
+  const task = splitTask();
+  const { verdict, hints } = await withSplits([{ subTasks: [step('one', [1]), step('two', [2])] }], (ctx) => runPreliminaryDecomposeGate(task, ctx));
+  assert.equal(verdict, true);
+  assert.equal(hints.length, 1);
+  assert.ok(!(task.history || []).some((e) => /split redone/.test(e.detail)));
+});
+
+test('a split with no Covers lines, or a request with a recorded decision, is not redone', async () => {
+  const noCovers = splitTask();
+  const a = await withSplits([{ subTasks: [step('one'), step('two')] }], (ctx) => runPreliminaryDecomposeGate(noCovers, ctx));
+  assert.equal(a.hints.length, 1);
+  const decided = splitTask();
+  decided.promptContext.rawText = 'Do it.\n\nHUMAN DESIGN DECISION: line 2 moves out of this task.';
+  const b = await withSplits([{ subTasks: [step('one', [1]), step('two', [1])] }], (ctx) => runPreliminaryDecomposeGate(decided, ctx));
+  assert.equal(b.hints.length, 1);
+  assert.equal(decided.subTaskProposals.length, 2);
+});
+
+test('a redo that gives no usable split keeps the split already made, and a gap that stays is redone only up to the retry limit', async () => {
+  const { MAX_LOCAL_REJECT_RETRIES } = require('../reject-retry-check.js');
+  const gap = () => ({ subTasks: [step('one', [1]), step('two', [1])] });
+  const none = splitTask();
+  const a = await withSplits([gap(), null], (ctx) => runPreliminaryDecomposeGate(none, ctx));
+  assert.equal(a.verdict, true);
+  assert.deepEqual(none.subTaskProposals.map((s) => s.covers), [[1], [1]], 'review is the backstop');
+  const oneStep = splitTask();
+  await withSplits([gap(), { subTasks: [step('only', [1])] }], (ctx) => runPreliminaryDecomposeGate(oneStep, ctx));
+  assert.deepEqual(oneStep.subTaskProposals.map((s) => s.covers), [[1], [1]], 'a one-step redo is not a split');
+  const stays = splitTask();
+  const b = await withSplits([gap(), gap(), gap(), gap()], (ctx) => runPreliminaryDecomposeGate(stays, ctx));
+  assert.equal(b.hints.length, 1 + MAX_LOCAL_REJECT_RETRIES);
+  assert.equal(stays.adhocResolution, 'decompose');
 });

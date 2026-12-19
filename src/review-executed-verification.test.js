@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The executed-verification stage moved out of runReview (roadmap P6.1): its gates, the pinning escape and the helpers, tested directly with a fake verifier.
 

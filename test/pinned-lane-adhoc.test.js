@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the adhoc branch of pinTaskToLane in src/pinned-lane.js: an adhoc task moves to queue/pending/ when its dependsOn is merged,
 // and stays in queue/adhoc/ (with the unmet id named in the error) when a dependency is not.

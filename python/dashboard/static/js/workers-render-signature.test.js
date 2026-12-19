@@ -141,9 +141,10 @@ test('wiring: index.html loads the module right after workers-tab.js and renderW
   const tab = html.indexOf('/static/js/workers-tab.js'), sig = html.indexOf('/static/js/workers-render-signature.js');
   assert.ok(tab > 0 && sig > tab);
   const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
-  const ask = src.indexOf('workersCanSkipRender(renderSignature, isPoll, main)'), draw = src.indexOf('main.innerHTML = filterBar'), remember = src.indexOf('rememberWorkersSignature(renderSignature)');
+  const ask = src.indexOf('workersCanSkipRender(renderSignature, isPoll, main)'), draw = src.indexOf('main.innerHTML = ownerHoldsStrip'), remember = src.indexOf('rememberWorkersSignature(renderSignature)');
   assert.ok(ask > 0 && draw > ask && remember > draw, 'ask, then draw, then remember');
-  assert.match(src, /workersRenderSignature\(\s*\{ instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance \}/);
+  // The first argument grew (laneIdle, refreshCard, rankSync, gpuSessionActive): every field the signature hashes must still be passed, in any order after these.
+  assert.match(src, /workersRenderSignature\(\s*\{ instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, [^}]*assignableByInstance[^}]*\}/);
   assert.match(src, /expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog\.length/);
 });
 

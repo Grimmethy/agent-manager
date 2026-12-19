@@ -37,6 +37,12 @@ class Refusal(unittest.TestCase):
         self.assertEqual(len(forge_mode.refusal({**GOOD, "ioSome10": 50}, "keep")), 1)
         self.assertEqual(forge_mode.refusal({**GOOD, "ioSome10": 49.9}, "keep"), [])
 
+    def test_io_refusal_names_what_is_producing_the_pressure(self):
+        r = forge_mode.refusal({**GOOD, "ioSome10": 68.8, "ioTop": ["git (pid 1) 90.0 MB/s [pipeline]", "rsync (pid 2) 10.0 MB/s"]}, "keep")
+        self.assertEqual(len(r), 1)
+        self.assertIn("producing it now: git (pid 1) 90.0 MB/s [pipeline], rsync (pid 2) 10.0 MB/s", r[0])
+        self.assertNotIn("producing", forge_mode.refusal({**GOOD, "ioSome10": 68.8}, "keep")[0])
+
     def test_unreadable_memory_and_unreadable_status_are_refused(self):
         self.assertEqual(len(forge_mode.refusal({**GOOD, "memAvailMB": None}, "keep")), 1)
         self.assertEqual(len(forge_mode.refusal({"error": "boom"}, "keep")), 1)

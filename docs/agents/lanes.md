@@ -24,8 +24,10 @@ that the thing to remove.)
    { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct",
      "taskClasses": ["brain_dump_sort", "change_review"] }
    ```
-3. **Restart the pipeline** (`launch.sh`) so the lane is started. The watchdog only restarts lanes that already have a heartbeat; a lane that has
-   never run is started by `launch.sh`. Lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
+3. **Wait one watchdog tick** (`ORC_TICK_SECS`, 60 s). `src/dead-process-check.js` starts every defined lane and `reviewer-<gpu>` that has no heartbeat
+   file, with the same env `launch.sh` would give it, and writes a `lane-reconcile` line to `pipeline-history.log`. It starts nothing while the
+   pipeline is stopped or `lanes.json` is malformed; `AGENT_MANAGER_LANE_HOTPLUG=off` turns this off (then restart with `launch.sh`). It does not
+   stop lanes, and lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
 4. Check the Workers tab shows the new `worker-<gpu>` lane with a recent heartbeat.
 
 ## Entry fields
@@ -40,6 +42,7 @@ that the thing to remove.)
 | `numCtx` | no | whole number 2048..131072: the one `num_ctx` this lane's calls use. **Set it for any card smaller than the 24 GB ones**: the pipeline pins `49152` (sized for the 3090/P40) and an 8 GB card cannot hold that next to an 8B model. Measured on an RX 580 8 GB, qwen3-vl:8b: `49152` -> 10.6 tok/s at 80% GPU; `16384` -> 26.2 tok/s at 100% GPU (with a q8 KV cache; f16 KV: 8.0 tok/s at `49152`). It is exported as `AGENT_MANAGER_LANE_NUM_CTX` to that lane's processes only |
 | `numBatch` | no | whole number 32..8192: the `num_batch` (prompt-processing batch) this lane's calls use, exported as `AGENT_MANAGER_LANE_NUM_BATCH` to that lane only. Absent = Ollama's default. Measured on the RX 580 (qwen3-vl:8b, Vulkan, q8 KV, 4.4k-token prompt): default 26 tok/s prompt processing (169 s before the first token); **1024 -> 178 tok/s (26 s)** with generation unchanged at 25 tok/s; 2048 -> 177 tok/s but generation halves to 13; 256 -> 34. Flash attention and the q8 KV cache are NOT the cause (f16 KV was slower on both) |
 | `taskClasses` | no for cloud lanes, yes for script lanes | allowlist of task **source** names (`brain_dump_sort`, `change_review`, `observability_review`, `staleness_audit`, ...). Ollama lanes: absent = claims any task. **Cloud lanes: allowlist optional**: absent or `null` = any task source; a non-empty array is an allowlist. **Script lanes still require** a non-empty array (absent or `null` skips the entry). If present as an array it must be non-empty |
+| `profession` | no | slug matching `^[a-z0-9-]+$`: the profession group this lane is shown under on the Workers tab. Absent = the lane gets no profession row; nothing else changes |
 | `reviews` | no | cloud lanes only, optional boolean, default `true`. Carried on the lane object (`reviews`); absent on script and Ollama lanes. A non-boolean value drops the entry with a warning. Nothing reads it yet |
 | `preempt` | no | `always` \| `age-gated` \| `never` (default `never`): whether an interactive chat turn may kill this lane's in-flight call. Only the host lane is `always`: the chat takes over the host GPU only |
 | `tier` | no | positive number, billions of parameters. Defaults to the size parsed from `model` (`qwen3-vl:8b-instruct` -> 8); set it when the tag carries no size. Capability routing only compares tiers; a lane with an unknown tier is never reserved around |

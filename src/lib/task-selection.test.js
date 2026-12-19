@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // premiumPriority must affect GENERATION, not just claim-time ranking (2026-09-25 live
 // incident): with AGENT_MANAGER_TASK_PRIORITIES putting adhoc:40, the hygiene family

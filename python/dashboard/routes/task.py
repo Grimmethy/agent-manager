@@ -390,7 +390,16 @@ def api_task_archive(state, task_id):
     reason_code = body.get("reasonCode")
     if reason_code is not None and reason_code not in VALID_ARCHIVE_REASONS:
         return jsonify({"error": "reasonCode must be one of: " + ", ".join(VALID_ARCHIVE_REASONS), "validReasonCodes": VALID_ARCHIVE_REASONS}), 400
-    stamped = _stamp_manual_archive(src, resolved_state, body.get("reason"), reason_code)
+    # Tasks that wait on this one: archiving stamps 'abandoned', which RELEASES them (src/dependency-release.js). A caller that does not say so (body `dependents`: 'release')
+    # does not release them: the record is archived without the stamp and the answer names them. A reason that re-files the work moves them to the re-file instead (below), as before.
+    from dependency_move import open_dependents, refiled_ids
+    choice = body.get("dependents")
+    if choice is not None and choice not in ("release", "keep"):
+        return jsonify({"error": "dependents must be 'release' or 'keep'"}), 400
+    from app_task_helpers import _GIVE_UP_ARCHIVE_STATES   # only these archives stamp a disposition, so only they release anyone
+    waiting = [] if (resolved_state not in _GIVE_UP_ARCHIVE_STATES or refiled_ids(body.get("reason"), [task_id])) else open_dependents(qdir, task_id)
+    keep_waiting = bool(waiting) and choice != "release"
+    stamped = False if keep_waiting else _stamp_manual_archive(src, resolved_state, body.get("reason"), reason_code)
     try:
         _archive_task_file(qdir, src)
     except FileExistsError as e:
@@ -400,8 +409,12 @@ def api_task_archive(state, task_id):
     from dependency_move import move_dependents
     moved = move_dependents(qdir, [task_id], body.get("reason"))
     out = {"id": task_id, "archived": True, "disposition": "abandoned" if stamped else None}
+    if waiting:                                       # only an archive that has dependents adds these keys
+        out["dependents"] = waiting
+        out["dependentsReleased"] = not keep_waiting
     if moved["to"]:                                   # only a re-file adds the key: a plain archive answers exactly as before
         out["dependentsMoved"] = moved
+        out["held"] = moved["held"]
     return jsonify(out)
 
 
@@ -514,6 +527,7 @@ def api_hub_retire(hub_id):
     out = {"hub": hub_id, "archived": archived, "left": left}
     if moved["to"]:                                   # only a re-file adds the key: a plain retire answers exactly as before
         out["dependentsMoved"] = moved
+        out["held"] = moved["held"]
     return jsonify(out)
 
 

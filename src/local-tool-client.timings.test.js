@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // HUB0464 3/3: node:test coverage for per-turn timings. Drives runPlanWithTools through
 // a fake Ollama seam (same shape as withMockedChat in local-tool-client.test.js). No real model.
 const test = require('node:test');

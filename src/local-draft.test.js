@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Focused tests for the real plan/implement lock split (2026-08-22, Grimmethy: "build it
 // now" -- see single-flight-lock.js's own header for the full incident this fixes). NOT
@@ -539,6 +540,9 @@ test('an adhoc task whose agentic draft needs a human decision skips needs-revie
     assert.equal(result.needsClarification, true);
     assert.equal(task.status, undefined, 'must NOT be routed into the normal needs-review flow');
     assert.deepEqual(task.needsClarification, { reason: 'design-decision', openQuestions: 'Which charting library should this use?' });
+    // The question also lands on the history event: every answer/requeue path clears task.needsClarification, history survives.
+    const ncEvent = task.history.filter((h) => h.stage === 'needs-clarification').pop();
+    assert.equal(ncEvent.detail, 'Which charting library should this use?');
   });
 });
 

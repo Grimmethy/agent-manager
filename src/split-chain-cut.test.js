@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A split request leaves no hub: its earlier steps are ordinary tasks and its own record is the last step.
 
@@ -10,7 +11,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
-const { isRequest } = require('./split-chain.js');
+const { cutsIntoChain } = require('./split-chain.js');
 const { recordApplyOutcome } = require('./apply-task.js');
 const { isLeafTask } = require('./lib/task-leaf.js');
 
@@ -67,7 +68,7 @@ test('a split request is filed as ordinary tasks in order with its own record as
     assert.equal(s.stacked, undefined);
     assert.equal(s.featureSlug, 'some-feature');
     assert.equal(s.premiumPriority, true);
-    assert.equal(isRequest(s), false, 'a step is never cut into a hubless chain again');
+    assert.equal(cutsIntoChain(s), true, 'a step that is split again is cut into a chain too');
   }
 
   assert.equal(task.id, 'adhoc-the-request-1');
@@ -92,19 +93,31 @@ test('a requeued request is recorded as requeued, with no done or failed state',
   assert.match(task.history.at(-1).detail, /chain of 3 steps/);
 });
 
-test('splitting a piece of something else still makes a hub', (t) => {
+test('a step that is split again leaves no hub and stays under the original request', (t) => {
   const { repoDir, pipelineDir } = dirs(t);
-  const task = request({ promptContext: { rawText: 'A piece.', decomposedFrom: 'hub-parent' }, dependsOn: undefined });
+  const task = request({
+    id: 'adhoc-step-2', dependsOn: ['adhoc-step-1'], rescopedFromDecompose: true, autoDecomposeCount: 1, priorPartialDiff: 'diff --git a/x b/x',
+    promptContext: { rawText: 'A step.', decomposedFrom: 'the-request' },
+  });
   const result = applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
-  assert.equal(result.coordinating, true);
-  assert.equal(queued(pipelineDir).length, 3);
+  assert.equal(result.requeue, true);
+  assert.equal(result.coordinating, undefined);
+  const steps = queued(pipelineDir).sort((a, b) => a.id.localeCompare(b.id));
+  assert.equal(steps.length, 2);
+  for (const s of steps) assert.equal(s.promptContext.decomposedFrom, 'the-request');
+  assert.deepEqual(steps[0].dependsOn, ['adhoc-step-1']);
+  assert.deepEqual(task.dependsOn, [steps[1].id]);
+  assert.equal(steps[0].priorPartialDiff, 'diff --git a/x b/x', 'earlier work moves to the new first step');
+  assert.equal(task.priorPartialDiff, undefined);
+  assert.equal(task.promptContext.decomposedFrom, 'the-request');
+  assert.equal(task.autoDecomposeCount, 2, 'one level deeper');
 });
 
-test('isRequest is false for anything cut out of something else', () => {
-  assert.equal(isRequest({ promptContext: {} }), true);
-  for (const t of [{ stacked: {} }, { decomposeHub: true }, { mode: 'stacked' }, { rescopedFromDecompose: true }, { promptContext: { decomposedFrom: 'x' } }]) {
-    assert.equal(isRequest(t), false, JSON.stringify(t));
+test('only a task that already belongs to a hub is split into one', () => {
+  for (const t of [{ promptContext: {} }, { rescopedFromDecompose: true }, { promptContext: { decomposedFrom: 'x' } }]) {
+    assert.equal(cutsIntoChain(t), true, JSON.stringify(t));
   }
+  for (const t of [null, { stacked: {} }, { decomposeHub: true }, { mode: 'stacked' }]) assert.equal(cutsIntoChain(t), false, JSON.stringify(t));
 });
 
 test('a step that waits on the owner is listed on the last step, under ids that exist', (t) => {
@@ -128,4 +141,29 @@ test('a brain-dump disposition step is left as filed and the step before it is t
   const filed = queued(pipelineDir);
   assert.equal(filed.filter((r) => r.domain === 'brain_dump_disposition').length, 1);
   assert.doesNotMatch(task.promptContext.rawText.split('The whole request')[0], /brain-dump entry/);
+});
+
+test('each step gets the parent acceptance lines its Covers line names as its own stated acceptance, the last step (the request itself) too', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({
+    planResponse: 'CRITERIA:\n- chips show on the page\n- rows have names\n- helpers tested\n',
+    subTaskProposals: [
+      { title: 'Add the new thing', rawText: 'Add it.', covers: [3] },
+      { title: 'Move callers', rawText: 'Move them.', covers: [] },
+      { title: 'Remove the old thing', rawText: 'Remove it.', covers: [1, 2] },
+    ],
+  });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  const [first, second] = queued(pipelineDir).sort((a, b) => a.id.localeCompare(b.id));
+  assert.deepEqual(first.promptContext.acceptanceCriteria, ['helpers tested']);
+  assert.equal(second.promptContext.acceptanceCriteria, undefined, 'a step that covers none gets none');
+  assert.deepEqual(task.promptContext.acceptanceCriteria, ['chips show on the page', 'rows have names']);
+});
+
+test('a split without Covers lines files its steps with no stated acceptance, as before', (t) => {
+  const { repoDir, pipelineDir } = dirs(t);
+  const task = request({ planResponse: 'CRITERIA:\n- a line\n' });
+  applyAdhocDiff({ task, repoRoot: repoDir, pipelineDir });
+  for (const s of queued(pipelineDir)) assert.equal(s.promptContext.acceptanceCriteria, undefined);
+  assert.equal(task.promptContext.acceptanceCriteria, undefined);
 });

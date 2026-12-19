@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // A worker on a NODE (AGENT_MANAGER_NODE_ID set and not wok) files a successful draft in queue/node-outbox/ instead of queue/review/; a wok worker is unchanged
 // and every other result (blocked, recorded) goes where it always went. Same sandbox as scripts/local-worker-recorded.test.js: the worker runs for real, only
 // src/local-draft.js is a stub that prints STUB_DRAFT_RESULT, every other src entry is a symlink.

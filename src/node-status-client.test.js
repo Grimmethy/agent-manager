@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-status-client.js makeAskNode(): the URL, header and body it sends, the three answers, and 'unknown' for every failure.
 // A fake post is injected; one test runs the real default post against a loopback server. Temp HOME and token files, no network beyond 127.0.0.1.

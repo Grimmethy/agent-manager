@@ -13,6 +13,7 @@ const { decideEmptyApprovalOutcome } = require('./empty-approval-decision.js');
 const { decidePremiseRecheckOutcome } = require('./premise-recheck-decision.js');
 const { isStructuredGroupBChange, looksLikeReadToolCall } = require('./lib/structured-change.js');
 const { logFactCheckAudit } = require('./review-grounding.js');
+const { uncoveredBlockReason } = require('./split-covers.js');
 const {
   isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft,
   verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces,
@@ -148,6 +149,20 @@ function onePassDecomposeGate(ctx) {
     return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
   }
   return null;
+}
+
+// A split whose steps say what they cover (Covers: lines, src/plan-units.js) and leave a parent acceptance line covered by no step is sent back
+// (owner 2026-12-15, row 9 piece 3; src/split-covers.js). Blocked at review: reject-retry-check then redoes the split with this reason, under its
+// existing retry limit. Not applied when the request carries a recorded HUMAN DESIGN DECISION (the reviewer judges the narrowed scope) or when no
+// step has a Covers: line (an older plan).
+function splitCoversGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  const reason = uncoveredBlockReason(task);
+  if (!reason) return null;
+  task.reviewProvider = 'deterministic-split-covers-reject';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
 }
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
@@ -347,10 +362,16 @@ const DEFERRED_WORK_RES = [
   /\bleft (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i,
 ];
 
+// "left for the owner" also states what the PROGRAM does with a case it cannot decide (grill bot, review holds, carries): "a question with no task text is left for
+// the owner" is behaviour to build, not work handed over (task ...1797299836607). It is that when a thing the program handles (a question, case, request, row, record,
+// branch, entry, answer, item, verdict, hold, ticket, message) is the subject, in the same clause, of the "left for". "the folder rename is left for the owner" is not.
+const PROGRAM_CASE_LEFT_RE = /\b(?:question|case|request|row|record|branch|entry|answer|item|verdict|hold|ticket|message)s?\b[^.;:]{0,80}\b(?:is|are|stays?|gets?|remains?)\s+left (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i;
+function describesProgramBehaviour(s) { return PROGRAM_CASE_LEFT_RE.test(String(s || '')); }
+
 // The acceptance criteria and acceptance results that defer the task's work to a follow-up, as short strings.
 function deferredWorkLines(task) {
   const out = [];
-  const seen = (s) => DEFERRED_WORK_RES.some((re) => re.test(s));
+  const seen = (s) => DEFERRED_WORK_RES.some((re) => re.test(s) && !(re === DEFERRED_WORK_RES[2] && describesProgramBehaviour(s)));
   for (const c of Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []) {
     const s = String(c || '');
     if (seen(s)) out.push(`criterion: ${s.slice(0, 200)}`);
@@ -487,7 +508,7 @@ function runDeterministicGates(base) {
     return null;
   };
   const ctx = { ...base, isProposalNotClaim };
-  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate], ctx);
+  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate], ctx);
   if (early1) return { early: early1 };
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
@@ -497,4 +518,4 @@ function runDeterministicGates(base) {
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };

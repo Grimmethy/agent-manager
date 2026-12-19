@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-claim.js claimNext(): global ranking across pending and adhoc, same-directory order,
 // no double claim, class filter, dependsOn gate, hub stickiness, stamped leasedTo with one ledger row,

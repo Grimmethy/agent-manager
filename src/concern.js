@@ -28,9 +28,50 @@ const CLOSED = new Set(['broken', 'dropped']);
 const PERSON_MOVABLE = ['pending', 'concerns', 'blocked'];
 const ALL_DIRS = ['pending', 'concerns', 'blocked', 'done'];
 
+// The profession registry: src/concern-roles.json is the one list the dashboard, the chat plugin and the Concerns page read.
+// Each entry has an id, a label and a colour; an entry marked chatsOnly (Conversational) exists for chats and takes no concerns.
+// NEUTRAL_GREY is the reserved 'disconnected' grey of the chat plugin's static/professions.json (#808080), shown for a missing colour.
+const NEUTRAL_GREY = '#808080';
+const lastGood = new Map(); // file path -> the last list that was read and parsed
+
+function rolesFile(env) {
+  return String(env.CEO_ROLES_PATH || '').trim() || path.join(__dirname, 'concern-roles.json');
+}
+
+function normalise(list) {
+  if (!Array.isArray(list)) throw new Error('the profession list is not an array');
+  return list
+    .filter((e) => e && typeof e.id === 'string' && e.id.trim())
+    .map((e) => ({
+      id: e.id.trim(),
+      label: text(e.label) || e.id.trim(),
+      colour: /^#[0-9a-fA-F]{6}$/.test(text(e.colour)) ? text(e.colour) : NEUTRAL_GREY,
+      chatsOnly: e.chatsOnly === true,
+    }));
+}
+
+// { list, stale, warning }: every profession with a colour and a label. A missing colour reads as the neutral grey and a missing label as the id.
+// When the file cannot be read or parsed the last good list for that file comes back with stale: true and a warning; with no good list yet it throws.
+function readProfessions(env = process.env) {
+  const file = rolesFile(env);
+  try {
+    const list = normalise(JSON.parse(fs.readFileSync(file, 'utf8')));
+    lastGood.set(file, list);
+    return { list, stale: false, warning: null };
+  } catch (e) {
+    if (lastGood.has(file)) return { list: lastGood.get(file), stale: true, warning: `profession list unreadable, showing the last good list: ${e.message}` };
+    throw e;
+  }
+}
+
+// Every profession, chats-only ones included.
+function professions(env = process.env) {
+  return readProfessions(env).list;
+}
+
+// The professions that can hold a concern: the list without the chats-only entries.
 function roles(env = process.env) {
-  const file = String(env.CEO_ROLES_PATH || '').trim() || path.join(__dirname, 'concern-roles.json');
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
+  return professions(env).filter((r) => !r.chatsOnly);
 }
 
 function defaultPipelineDir(env = process.env) {
@@ -94,6 +135,7 @@ function decide(record, decision, { by, now = new Date().toISOString(), env = pr
   let role = concern.role;
   if (action === 'hand') {
     role = need(decision.role, 'role');
+    if (professions(env).some((r) => r.id === role && r.chatsOnly)) throw new Error(`concern: ${role} is for chats only and takes no concerns`);
     if (!roles(env).some((r) => r.id === role)) throw new Error(`concern: unknown role "${role}"`);
     if (role === concern.role) throw new Error(`concern: already with ${role}`);
     entry.role = role;
@@ -270,7 +312,7 @@ function list(pipelineDir) {
   return [...out.values()].sort((a, b) => String(a.filedAt).localeCompare(String(b.filedAt)));
 }
 
-module.exports = { SOURCE, ACTIONS, roles, newRecord, decide, place, file, act, settle, list, isConcern, dirFor };
+module.exports = { SOURCE, ACTIONS, NEUTRAL_GREY, roles, professions, readProfessions, newRecord, decide, place, file, act, settle, list, isConcern, dirFor };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);

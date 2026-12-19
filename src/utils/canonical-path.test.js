@@ -1,3 +1,4 @@
+import '../test-tmp-cleanup.js';   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

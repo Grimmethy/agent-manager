@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for scripts/dispatch-claim.js. Each test points AGENT_MANAGER_DISPATCH_QUEUE at a temp
 // directory (never the real ~/.local/state) and runs the CLI as a child process.

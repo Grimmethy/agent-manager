@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -288,7 +289,7 @@ test('pulls are serialized: a trigger while a pull is in flight waits and then r
   assert.equal(server.requests.length, 2, 'the triggers made while in flight collapse into one more pull');
 });
 
-test('consecutive errors double the backoff up to a 10 minute cap and stay there', async (t) => {
+test('consecutive errors double the backoff up to a 60 second cap and stay there', async (t) => {
   const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' });
   const c = clock();
   const state = makeState();
@@ -298,7 +299,7 @@ test('consecutive errors double the backoff up to a 10 minute cap and stay there
     const out = await pullOnce({ env, deps, state });
     waits.push(out.nextAllowedAt - c.now());
   }
-  assert.deepEqual(waits, [30000, 60000, 120000, 240000, 480000, 600000, 600000, 600000]);
+  assert.deepEqual(waits, [30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000]);
 });
 
 test('after MAX_CONSECUTIVE_FAILURES errors the pull gives up and sends no further claim', async (t) => {

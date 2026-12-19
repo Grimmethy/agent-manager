@@ -559,7 +559,8 @@ const IS_P40_ENDPOINT = !!process.env.AGENT_MANAGER_P40_OLLAMA_URL && OLLAMA_URL
 // 2026-10-17: any lane marked `slow` in src/lanes.js (the P40, or a registry lane with "slow": true) gets the long request timeout too.
 const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL);
 const P40_REQUEST_TIMEOUT_MS = 900_000;
-const REQUEST_TIMEOUT_MS = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || (IS_SLOW_ENDPOINT ? P40_REQUEST_TIMEOUT_MS : 240_000);
+// The client's silence time (a setting, see client-silence.js): the socket timeout restarts on every byte, so a streaming endpoint is not cut off.
+const REQUEST_TIMEOUT_MS = require('./client-silence.js').resolveSilenceMs(process.env, IS_SLOW_ENDPOINT ? P40_REQUEST_TIMEOUT_MS : 240_000);
 
 const TOOLS = [
   {
@@ -1904,6 +1905,11 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (contextLogSessionId && !contextLogNudgeFired && turn < maxTurns - 1
           && !content.includes('CONTEXT-LOG:')) {
         contextLogNudgeFired = true;
+        // Preserve the first reply so the retry builds on the original answer instead
+        // of discarding it -- the model already produced real work, keep it in context.
+        if (content.trim()) {
+          messages.push({ role: 'assistant', content });
+        }
         messages.push({ role: 'user', content: CONTEXT_LOG_NUDGE_MESSAGE });
         continue;
       }

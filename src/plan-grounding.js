@@ -10,6 +10,7 @@
 // deeper second layer that runs when this comes back weak.
 
 const { taskAnchorFiles, taskIdentifiers } = require('./task-anchor-files.js');
+const { windowFor } = require('./codebase-map-grounding.js');
 const { grepCodebase } = require('./grep-codebase-tool.js');
 const { resolveAccessibleRoots } = require('./accessible-roots.js');
 const fs = require('fs');
@@ -73,7 +74,7 @@ function buildPlanGrounding(task, opts = {}) {
     let matched = [];
     try {
       const { matchCodebaseMap } = require('./codebase-map-grounding.js');
-      matched = matchCodebaseMap({ repoRoot, taskText: rawText, maxFiles: ANCHOR_MAX_FILES }) || [];
+      matched = matchCodebaseMap({ repoRoot, taskText: rawText, maxFiles: ANCHOR_MAX_FILES, withCitations: true }) || [];
     } catch (err) {
       mapStats.error = String((err && err.message) || err);
       matched = [];
@@ -81,15 +82,18 @@ function buildPlanGrounding(task, opts = {}) {
     mapStats.matched = matched.length;
     const seen = new Set(anchorPaths.map((p) => path.normalize(p)));
     for (const rel of matched) {
-      const key = path.normalize(String(rel));
+      const citation = typeof rel === 'string' ? { path: rel, range: null, symbol: null } : rel;
+      const key = path.normalize(String(citation.path));
       if (seen.has(key)) { mapStats.skippedDuplicate += 1; continue; }
       let content;
       try {
         content = fs.readFileSync(path.join(repoRoot, key), 'utf8');
       } catch { mapStats.skippedUnreadable += 1; continue; }
-      if (content.length > ANCHOR_MAX_CHARS_PER_FILE) mapStats.truncated = true;
+      const windowed = windowFor(content, citation);
+      const body = windowed == null ? content : windowed;
+      if (body.length > ANCHOR_MAX_CHARS_PER_FILE) mapStats.truncated = true;
       seen.add(key);
-      mapEntries.push({ path: key.split(path.sep).join('/'), content: content.slice(0, ANCHOR_MAX_CHARS_PER_FILE) });
+      mapEntries.push({ path: key.split(path.sep).join('/'), content: body.slice(0, ANCHOR_MAX_CHARS_PER_FILE) });
       mapStats.included += 1;
     }
   }

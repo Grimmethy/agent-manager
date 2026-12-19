@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // REJECT votes that must not count (src/review-vote-discount.js) and classifyVote's use of it (src/review-task.js).
 // The vote texts are the real ones from the 2026-12-09 review rounds of the pipeline-ops sweep FF-1 hand carry.
@@ -133,6 +134,22 @@ test('a missing-file claim is discounted when every named file is created by the
   assert.match(discountReason(VOTE_R6_BOTH, DIFF_CREATES, { fileExists: inRepo(['src/friction-ledger.test.js']) }), /^missing-file-claim/);
   const r5Exists = inRepo(['src/friction-ledger.test.js', '/media/model-cache/github/agent-manager-pipeline-ops/src/friction-ledger.test.js']);
   assert.match(discountReason(VOTE_R5_FILES, DIFF_CREATES, { fileExists: r5Exists }), /^missing-file-claim/);
+});
+
+const VOTE_MISSING_THE_FILE = '{"verdict":"REJECT","reasoning":"The draft is missing the browser-check/list-375.js file and the corresponding npm script (test:browser)."}';
+const DIFF_ADDS_CHECK = ['diff --git a/browser-check/list-375.js b/browser-check/list-375.js', 'new file mode 100644', '--- /dev/null', '+++ b/browser-check/list-375.js', "+'use strict';"].join('\n');
+
+test('"is missing the <path> file" is a missing-file claim: discounted when the diff adds the file, counted when it does not', () => {
+  assert.deepEqual(claimedMissingFiles(VOTE_MISSING_THE_FILE), ['browser-check/list-375.js']);
+  assert.match(discountReason(VOTE_MISSING_THE_FILE, DIFF_ADDS_CHECK), /^missing-file-claim: browser-check\/list-375\.js/);
+  const other = DIFF_ADDS_CHECK.split('browser-check/list-375.js').join('browser-check/other.js');
+  assert.equal(discountReason(VOTE_MISSING_THE_FILE, other), null, 'the diff lacks the file: the vote counts');
+});
+
+test('"missing" before something that is not a path is not a file claim', () => {
+  assert.deepEqual(claimedMissingFiles('{"reasoning":"The draft is missing the validation for empty input in src/a.js"}'), []);
+  assert.deepEqual(claimedMissingFiles('{"reasoning":"missing tests for the parser"}'), []);
+  assert.deepEqual(claimedMissingFiles('{"reasoning":"The draft is missing the extra src/a.js"}'), [], 'a word between missing and a path is not a file claim');
 });
 
 test('a missing-file claim about a file neither created nor present keeps the REJECT', () => {

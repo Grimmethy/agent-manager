@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const R = require('./capability-routing.js');
@@ -112,4 +113,13 @@ test('a lane the operator switched off (heartbeat status disabled) is never aliv
   beat('disabled');
   assert.equal(R.laneAliveFromHeartbeat(dir, 'worker-cloud', now), false);
   assert.equal(R.laneIdleFromHeartbeat(dir, 'worker-cloud', now), false, 'a disabled lane is not idle either, so nothing is reserved for it');
+});
+
+test('escalationLane: a draft stopped by a host pause, a Forge GPU session or a switched-off cloud lane does not push the task to a larger lane', () => {
+  const lanes = [big, small];
+  const att = (reason) => ({ lane: 'worker-rx580', outcome: 'error', reason });
+  assert.equal(R.escalationLane(att('lane host grimm is paused (site in use): model call stopped on worker-rx580'), lanes, {}), null);
+  assert.equal(R.escalationLane(att('the Forge family holds the GPU'), lanes, {}), null);
+  assert.equal(R.escalationLane(att('cloud lane haiku-1 is switched off: no cloud call was made'), lanes, {}), null);
+  assert.equal(R.escalationLane(att('Ollama request timed out after 300000ms'), lanes, {}), 'worker-rx580');
 });

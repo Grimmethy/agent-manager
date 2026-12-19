@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for git-runner.js's REAL adapter (createRealGitRunner), run against a real
 // throwaway git repo + bare "origin" in a temp dir -- never against this package's own
@@ -836,6 +837,27 @@ test('assertCleanTree passes on a clean tree and throws the stable DIRTY_CLONE_E
   assert.doesNotThrow(() => runner.assertCleanTree(), 'untracked files never block checkout/rebase');
   fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v1\ndirty\n');
   assert.throws(() => runner.assertCleanTree(), (e) => e.message.startsWith(DIRTY_CLONE_ERROR_PREFIX) && /tracked\.txt/.test(e.message));
+});
+
+// --- retryPush: a plain second push of a kept local branch ---
+test('retryPush: pushes a committed local branch to origin and returns true', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local');
+  fs.writeFileSync(path.join(repoDir, 'kept.txt'), 'kept\n');
+  git(['add', 'kept.txt'], repoDir);
+  git(['commit', '-m', 'kept work'], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local'), true);
+  const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/kept-local'], repoDir).trim().split(/\s+/)[0];
+  assert.equal(remoteTip, git(['rev-parse', 'agent/kept-local'], repoDir).trim());
+});
+
+test('retryPush: returns false (and throws nothing) when origin cannot be pushed to', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local-2');
+  git(['remote', 'set-url', 'origin', path.join(repoDir, 'no-such-remote')], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local-2'), false);
 });
 
 // --- retryPushAfterRebase (2026-09-24) ---------------------------------------------------

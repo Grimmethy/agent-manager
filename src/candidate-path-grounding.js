@@ -47,7 +47,7 @@ function extractFilesLine(text) {
 // resolveCitedFile: exact / extraRoots prefix / unique basename (fact-checker's resolver), and for an
 // extension-less entry also probes the common code extensions. Returns
 // { claimedPath, exists, resolvedPath, resolvedVia, relPath, isFile }.
-const PROBE_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.py'];
+const PROBE_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.py', '.rs'];
 
 function cleanEntry(raw) {
   return String(raw || '').trim().replace(/^[`'"]+|[`'"]+$/g, '').replace(/\s*\([^)]*\)\s*$/, '').trim();
@@ -129,8 +129,13 @@ function resolveCitedFileAtMain(repoRoot, claimed, extraRoots = [], mainBranch =
 // extraRoots is fact-checker.js's own param shape: repoRoot-relative code dirs
 // (getConfig().grepAllowedDirs) so `Files: local-client.js` still resolves to
 // `src/local-client.js` and is NOT flagged.
-function checkCitedPaths(filesLine, repoRoot, extraRoots = [], { mainBranch = null } = {}) {
+// Optional fourth positional param (or `{ searchResults }` in the options) is an array of
+// project-search results to cross-reference: a cited path that appears in any result by name,
+// url, or content is considered verified even if it's not on disk. This catches the "file exists
+// in the repo but not in this checkout" case without a git probe.
+function checkCitedPaths(filesLine, repoRoot, extraRoots = [], options = {}) {
   if (!filesLine || !repoRoot) return { fabricated: [], checked: [] };
+  const { mainBranch = null, searchResults } = options;
   const checked = checkFilePaths(filesLine, repoRoot, extraRoots);
   // Extension-less entries (see resolveCitedFile's header): the regex above never sees them.
   const seen = new Set(checked.map((r) => r.claimedPath));
@@ -147,8 +152,117 @@ function checkCitedPaths(filesLine, repoRoot, extraRoots = [], { mainBranch = nu
     const hit = resolveCitedFileAtMain(repoRoot, r.claimedPath, extraRoots, mainBranch);
     if (hit) { r.exists = true; r.resolvedPath = path.join(repoRoot, hit); r.resolvedVia = 'origin-main'; }
   }
+  // Cross-reference against search results if provided.
+  if (Array.isArray(searchResults) && searchResults.length > 0) {
+    const { verified, unverified } = verifyPathsAgainstSearchResults(searchResults, checked.map((r) => r.claimedPath));
+    const verifiedSet = new Set(verified);
+    for (const r of checked) {
+      if (r.exists === false && verifiedSet.has(r.claimedPath)) {
+        r.exists = true;
+        r.resolvedVia = 'search-result';
+      }
+    }
+  }
   const fabricated = checked.filter((r) => r.exists === false);
   return { fabricated, checked };
+}
+
+// (searchResults, citedPaths) -> { verified: string[], unverified: string[] }
+// Checks each cited path against search results by filename, path, or content.
+// A path is verified if it matches any search result by:
+//   - Filename: the basename of the cited path matches the result's name field
+//   - Path: the cited path matches the result's name or url field
+//   - Content: the cited path appears in the result's description or other content fields
+// Uses case-insensitive comparison for robustness.
+// Returns { verified: [...], unverified: [...] } where verified contains paths that matched
+// at least one result, and unverified contains paths that did not match any result.
+function verifyPathsAgainstSearchResults(searchResults, citedPaths) {
+  if (!Array.isArray(searchResults) || searchResults.length === 0) {
+    return {
+      verified: [],
+      unverified: Array.isArray(citedPaths) ? [...citedPaths] : [],
+    };
+  }
+  if (!Array.isArray(citedPaths)) {
+    return { verified: [], unverified: [] };
+  }
+  const verified = [];
+  const unverified = [];
+  for (const citedPath of citedPaths) {
+    if (typeof citedPath !== 'string') continue;
+    const normalizedCited = citedPath.toLowerCase().replace(/\\/g, '/').replace(/^\.\//, '');
+    let matched = false;
+    for (const result of searchResults) {
+      if (!result || typeof result !== 'object') continue;
+      // Check by filename (basename match)
+      const resultName = result.name || '';
+      if (resultName && normalizedCited === resultName.toLowerCase()) {
+        matched = true;
+        break;
+      }
+      // Check by path (full path match)
+      const resultUrl = result.url || '';
+      if (resultUrl && normalizedCited === resultUrl.toLowerCase()) {
+        matched = true;
+        break;
+      }
+      // Check by content (substring match in description or other fields)
+      const resultDescription = result.description || '';
+      if (resultDescription && resultDescription.toLowerCase().includes(normalizedCited)) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      verified.push(citedPath);
+    } else {
+      unverified.push(citedPath);
+    }
+  }
+  return { verified, unverified };
+}
+
+// (searchResults) -> boolean
+// Returns true if the search results array is empty or has no real results (all errors or empty).
+// This is useful for detecting when a search did not return any useful data.
+function detectZeroHitSearch(searchResults) {
+  if (!Array.isArray(searchResults) || searchResults.length === 0) {
+    return true;
+  }
+  // Check if all results are errors or have no meaningful content
+  for (const result of searchResults) {
+    if (!result || typeof result !== 'object') continue;
+    // A result with an error field is not a real result
+    if (result.error) continue;
+    // A result with a name or url is a real result
+    if (result.name || result.url) return false;
+  }
+  return true;
+}
+
+// (unverifiedPaths) -> string
+// Classifies unverified paths into categories based on common patterns.
+// Returns a string describing the classification.
+function classifyUnverifiedPaths(unverifiedPaths) {
+  if (!Array.isArray(unverifiedPaths) || unverifiedPaths.length === 0) {
+    return 'no unverified paths';
+  }
+  // Check for common patterns
+  const hasAbsolutePaths = unverifiedPaths.some((p) => path.isAbsolute(p));
+  const hasCrossRepoPaths = unverifiedPaths.some((p) => p.includes('..'));
+  const hasTestPaths = unverifiedPaths.some((p) => p.includes('test') || p.includes('spec'));
+  const hasNodeModulesPaths = unverifiedPaths.some((p) => p.includes('node_modules'));
+  
+  const classifications = [];
+  if (hasAbsolutePaths) classifications.push('absolute paths');
+  if (hasCrossRepoPaths) classifications.push('cross-repo paths');
+  if (hasTestPaths) classifications.push('test paths');
+  if (hasNodeModulesPaths) classifications.push('node_modules paths');
+  
+  if (classifications.length === 0) {
+    return `${unverifiedPaths.length} unverified path(s): ${unverifiedPaths.join(', ')}`;
+  }
+  return `${classifications.join(', ')}: ${unverifiedPaths.join(', ')}`;
 }
 
 // Inverse of formatFabricatedReason: the paths a "fabricated file path(s): a, b -- not present anywhere in the target repo" reason names,
@@ -330,9 +444,9 @@ function formatSymbolWarnings(fabricated) {
 // paths, (b) relative require/import specifiers resolved EXACTLY against each declared file's directory (never by basename: `./index` must not pick an arbitrary index.js),
 // (c) any other path with a directory prefix. Each must exist as a regular file inside repoRoot, must not be a declared file, a test/fixture/vendor/build file, and at most `max`
 // are returned. Never throws; a miss is skipped silently (prose may name hypothetical or other-repo paths).
-const CONTEXT_PREFIX_RE = /(?<![\w/.-])((?:src|python|scripts|lib)\/[\w./-]+\.(?:js|ts|py|mjs|cjs))\b/g;
+const CONTEXT_PREFIX_RE = /(?<![\w/.-])((?:src|python|scripts|lib)\/[\w./-]+\.(?:js|ts|py|rs|mjs|cjs))\b/g;
 const CONTEXT_SPECIFIER_RE = /(?:\brequire\(\s*|\bfrom\s+|\bimport\(\s*)['"`](\.{1,2}\/[^'"`\s)]+)['"`]/g;
-const CONTEXT_PATH_RE = /(?<![\w/.-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:jsx?|tsx?|py|mjs|cjs))(?![\w/-])/g;
+const CONTEXT_PATH_RE = /(?<![\w/.-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:jsx?|tsx?|py|rs|mjs|cjs))(?![\w/-])/g;
 const CONTEXT_SKIP_RE = /(?:^|\/)(?:node_modules|dist|build|coverage|\.git|fixtures?|__tests__|tests?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.py$|\.min\.[cm]?js$|\.d\.ts$/;
 const SPECIFIER_INDEX_FILES = PROBE_EXTENSIONS.map((e) => `/index${e}`);
 
@@ -411,4 +525,7 @@ module.exports = {
   checkCitedSymbolsPerEntry,
   formatFabricatedSymbolsReason,
   findMissingCitedPaths,
+  verifyPathsAgainstSearchResults,
+  detectZeroHitSearch,
+  classifyUnverifiedPaths,
 };

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB1154: test that prepareStackedBranch reconciles a behind-master rolling branch
 // by merging main in, falling back to rebase on merge conflict, and only calling

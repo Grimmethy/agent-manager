@@ -215,6 +215,23 @@ def _match_hubs(entries, query, read_json):
     return matched
 
 
+def _sort_hubs(entries, sort_mode, read_json):
+    """Hub (id, project, path) entries in the order the Hub Tasks sort choice asks for, the same rule as the active-project listing:
+    sort=name is by title, ignoring case; anything else is by priority (lower hubPriority first, unranked after, oldest first). An unreadable record goes last."""
+    mode = (sort_mode or "priority").strip().lower()
+    def key(entry):
+        tid, _proj, path = entry
+        data = read_json(path)
+        if not isinstance(data, dict):
+            return (1, float("inf"), "\uffff", "")
+        if mode == "name":
+            return (0, 0, str(data.get("title") or tid).casefold(), "")
+        hp = data.get("hubPriority")
+        rank = hp if isinstance(hp, (int, float)) and not isinstance(hp, bool) else float("inf")
+        return (0, rank, data.get("createdAt") or "\uffff", "")
+    return sorted(entries, key=key)
+
+
 @shared_misc_bp.route("/api/queue/<state>")
 def api_queue_state(state):
     """Returns {items: [...], total: N}. Incremental loading (2026-07-26, Grimmethy:
@@ -259,6 +276,8 @@ def api_queue_state(state):
         hub_q = (request.args.get("q") or "").strip() if is_hubs else ""
         if hub_q:
             entries = _match_hubs(entries, hub_q, read_json_safe)
+        if is_hubs:
+            entries = _sort_hubs(entries, request.args.get("sort"), read_json_safe)
         unreadable = []
         total = len(entries)
         page = entries[proj_offset:proj_offset + max(proj_limit, 0)] if proj_limit is not None else entries[proj_offset:]
@@ -285,8 +304,20 @@ def api_queue_state(state):
                 "project": proj,
                 "dependsOn": resolve_page_depends_on(piece, index),
             })
+            # The needs-clarification table reads the hold (reason, question, options) from each row;
+            # without it the Detail column is empty under ?project=. Small, same as task_summary keeps.
+            if data.get("needsClarification"):
+                proj_items[-1]["needsClarification"] = data.get("needsClarification")
+            if data.get("status"):
+                proj_items[-1]["status"] = data.get("status")
             if is_hubs:
                 proj_items[-1].update(hubLabel=data.get("hubLabel"), subTaskCount=len(data.get("subTasks") or []))
+                # What the row shows beside the count (the same fields the active-project listing gives): progress, priority, stuck reason, gate.
+                from app import task_summary
+                summary = task_summary(data, tid)
+                for key in ("progress", "hubPriority", "coordinatorBlocked", "blockedReason", "integrationGate", "hubSerial", "parentHub", "createdAt", "subTasks"):
+                    if summary.get(key) is not None:
+                        proj_items[-1][key] = summary[key]
         out = {"items": proj_items, "total": total}
         if is_hubs:
             out["projects"] = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
@@ -476,30 +507,66 @@ def _compute_queue_page(qdir, state, source_filter, offset, limit):
 # lock (held across the compute) means a cold call computes once and overlapping callers
 # share that result. Separate from _summary_lock so a slow adhoc compute never blocks /api/summary.
 _ADHOC_TTL_S = 3.0
-_adhoc_state = {}  # (include_done, str(qdir)) -> (monotonic time, tasks list)
+_adhoc_state = {}  # (include_done, tuple of queue dirs) -> (monotonic time, (per_project, projectErrors, skipped))
 _adhoc_lock = threading.Lock()
 
 
 @shared_misc_bp.route("/api/adhoc-tasks")
 def api_adhoc_tasks():
-    from app import queue_dir
-    qdir = queue_dir()
-    if not qdir:
-        return jsonify({"tasks": []})
+    # Adhoc rows merged across every registered project's queue. ?project=<label> narrows
+    # to one project (other projects' rows go to filteredOut); ?project=all or absent keeps all.
+    # Unknown project -> 400 naming the registered ones. Per-project compute failures go to
+    # projectErrors and rejected records to skipped; neither stops the other projects.
+    from app import logger, read_project_registry
+    from routes.adhoc_project_merge import ALL, merge_adhoc_projects
     include_done = request.args.get("includeDone") == "1"
-    key = (include_done, str(qdir))
+    project = request.args.get("project") or ALL
+    projects = []
+    seen = set()
+    for entry in read_project_registry():
+        if not isinstance(entry, dict):
+            continue
+        label = entry.get("label")
+        pipeline = entry.get("pipelineDir")
+        if not label or not pipeline or label in seen:
+            continue
+        qdir = Path(pipeline) / "queue"
+        if not qdir.is_dir():
+            continue
+        seen.add(label)
+        projects.append({"label": label, "repoRoot": entry.get("repoRoot"), "qdir": qdir})
+    key = (include_done, tuple(str(p["qdir"]) for p in projects))
     with _adhoc_lock:
         hit = _adhoc_state.get(key)
         if hit and time.monotonic() - hit[0] < _ADHOC_TTL_S:
-            tasks = hit[1]
+            per_project, project_errors, skipped = hit[1]
         else:
-            tasks = _compute_adhoc_tasks(qdir, include_done)
-            _adhoc_state[key] = (time.monotonic(), tasks)
-    return jsonify({"tasks": tasks})
+            per_project, project_errors, skipped = {}, [], []
+            for p in projects:
+                try:
+                    rows, rejected = _compute_adhoc_tasks(p["qdir"], include_done)
+                except Exception as exc:
+                    logger.exception("adhoc tasks: project %s failed", p["label"])
+                    project_errors.append({"project": p["label"], "error": str(exc)})
+                    continue
+                per_project[p["label"]] = rows
+                skipped.extend({"project": p["label"], **r} for r in rejected)
+            _adhoc_state[key] = (time.monotonic(), (per_project, project_errors, skipped))
+    try:
+        merged = merge_adhoc_projects(
+            [{"label": p["label"], "repoRoot": p["repoRoot"]} for p in projects], per_project, project)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({
+        "tasks": merged["rows"],
+        "filteredOut": merged["filteredOut"]["items"],
+        "skipped": skipped,
+        "projectErrors": project_errors,
+    })
 
 
 def _compute_adhoc_tasks(qdir, include_done):
-    """Uncached traversal behind api_adhoc_tasks; returns the sorted list of adhoc task rows."""
+    """Uncached traversal behind api_adhoc_tasks; returns (sorted adhoc task rows, skipped records rejected by is_task_record)."""
     """Every domain:'adhoc' task across the whole pipeline, in one flat list, with
     whichever queue state it's currently sitting in -- the cross-cutting view
     api_task_anywhere already has the right traversal shape for (drafting/ first,
@@ -556,6 +623,7 @@ def _compute_adhoc_tasks(qdir, include_done):
         }
 
     tasks = []
+    skipped = []
 
     adhoc_dir = qdir / "adhoc"
     if adhoc_dir.is_dir():
@@ -569,6 +637,7 @@ def _compute_adhoc_tasks(qdir, include_done):
         for f in drafting_root.rglob("*.json"):
             data = read_json_safe(f)
             if not is_task_record(data):
+                skipped.append({"file": str(f.relative_to(qdir)), "reason": "not a task record (needs title and createdAt)"})
                 logger.warning("skipping non-task JSON in drafting scan: %s", f)
                 continue
             task_id = data.get("id", f.stem)
@@ -593,7 +662,7 @@ def _compute_adhoc_tasks(qdir, include_done):
 
     fill_dependency_status(tasks)
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
-    return tasks
+    return tasks, skipped
 
 
 # /api/summary is polled every 5s per open browser tab and used to json-parse every record in

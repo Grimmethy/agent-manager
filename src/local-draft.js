@@ -35,7 +35,7 @@
 // writes the updated task JSON back to the SAME path it was given, in place, exactly like
 // apply-task.js leaves file-moving to its own caller.
 
-const { namedFileSizes } = require('./named-file-sizes.js');
+const { namedFileSizes, stackedFileReader } = require('./named-file-sizes.js');
 const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
@@ -887,11 +887,11 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
     // from a prior implement pass. Without this, a task re-routed to plan carries its
     // old infra-error/design-question/budget-exhausted classification and the plan pass
     // output gets misclassified as infra-error on re-entry. The BLOCKER-TYPE line is
-    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
     // strip that line (and the trailing newline) so the new degenerate-plan reason is
     // the only content.
     if (typeof task.blockedReason === 'string') {
-      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
       task.blockedReason = task.blockedReason
         .split('\n')
         .filter(line => !BLOCKER_TYPE_RE.test(line))
@@ -1083,7 +1083,8 @@ async function runPlanPass(task, {
   // Deterministic, no LLM. Kill switch AGENT_MANAGER_ADHOC_PLAN_GROUNDING=false.
   let grounding = null;
   if (substanceGated) {
-    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: getConfig().repoRoot }).lines;
+    const sizeRepo = getConfig().repoRoot;
+    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: sizeRepo, readFile: stackedFileReader(task, sizeRepo) }).lines;
   }
   if (substanceGated && process.env.AGENT_MANAGER_ADHOC_PLAN_GROUNDING !== 'false') {
     try { grounding = buildPlanGrounding(task); } catch (err) { console.warn(`[adhoc-plan] buildPlanGrounding failed, proceeding without grounding | task=${task.id} | ${err.message} | ${err.stack}`); grounding = null; }
@@ -1711,6 +1712,42 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   }
   if (decomposeGate && decomposeGate.verdict === 'blocked') {
     const blockedReason = String(decomposeGate.reason || '(no detail)').slice(0, 500);
+    recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
+    appendHistoryEvent(task, 'blocked', blockedReason);
+    task.blockedStage = 'review';
+    task.blockedReason = blockedReason;
+    task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+    task.priorRejectionFeedback.push(blockedReason);
+    return { done: true, result: { succeeded: true, blocked: true, blockedReason } };
+  }
+  // Decomposition coverage (chain step 2): checkDecompositionCoverage (src/decompose-structure-check.js) runs at this gate on every draft that parses
+  // as a sub-task array. A miss re-asks the model ONCE through the same local call path the implement retries use, naming the uncovered items.
+  // The re-ask is inline with no loop, so it adds no counter and no flag. If the re-ask still misses it is blocked below, and the existing
+  // reject-retry loop (localRejectCount against MAX_LOCAL_REJECT_RETRIES) decides any further attempt. A throwing checker is advisory.
+  let coverageMiss = null;
+  try {
+    const checker = require('./decompose-structure-check.js');
+    const pieces = checker.parseSubTaskArray(task.implementResponse);
+    if (Array.isArray(pieces)) {
+      const taskText = (task.promptContext && task.promptContext.rawText) || task.rawText || '';
+      coverageMiss = checker.checkDecompositionCoverage(taskText, pieces);
+      if (coverageMiss && coverageMiss.verdict === 'blocked') {
+        const correction = `Your previous answer did not cover every numbered item of the task. ${coverageMiss.reason} Rewrite the sub-task array so that every numbered item is named by at least one piece's covers array.`;
+        task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+        task.priorRejectionFeedback.push(correction);
+        const retryResult = await ctx.maybeLocked(ctx.resolvedCallIsLocal, () => ctx.resolvedLocalCall({ prompt: `${implPrompt}\n\n${correction}`, think: ctx.profileSupportsThink && !implNoThink, temperature: RETRY_TEMPERATURE, numPredict: implNumPredict, numCtx: implNumCtx, allowEmpty: allowEmptyImplement, source: task.source, taskId: task.id, stage: 'implement-retry', isDraft: true }), 'implement-retry');
+        if (!retryResult.degenerate) task.implementResponse = retryResult.response;
+        appendHistoryEvent(task, 'implement-retry', `coverage miss -- retried once naming the uncovered item${retryResult.degenerate ? ' (retry degenerate, original answer kept)' : ''}`);
+        const retryPieces = checker.parseSubTaskArray(task.implementResponse);
+        coverageMiss = Array.isArray(retryPieces) ? checker.checkDecompositionCoverage(taskText, retryPieces) : null;
+      }
+    }
+  } catch (e) {
+    if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft, never degrade to advisory
+    coverageMiss = null;
+  }
+  if (coverageMiss && coverageMiss.verdict === 'blocked') {
+    const blockedReason = String(coverageMiss.reason || '(no detail)').slice(0, 500);
     recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
     appendHistoryEvent(task, 'blocked', blockedReason);
     task.blockedStage = 'review';

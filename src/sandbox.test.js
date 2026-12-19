@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for sandbox.js -- bwrap-backed filesystem containment for adhoc-agentic-
 // draft.js's real Bash-capable Claude CLI call. See that file's own header for the

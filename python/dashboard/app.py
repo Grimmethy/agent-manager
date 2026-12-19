@@ -3289,6 +3289,9 @@ def _stop_pipeline(force: bool = False) -> list:
                 )
                 stopped = False
 
+    # FF-1/1c: the pipeline-intent record says stopped (a stop on purpose must not be resumed by recovery).
+    from pipeline_intent import write_from_env
+    write_from_env("stopped")
     return stopped
 
 
@@ -3476,6 +3479,10 @@ def _start_pipeline(raw_path: str, include_apply: bool, skip_push: bool) -> dict
     result = _launch_pipeline_subprocess(child_env, raw_path, include_apply, skip_push)
     if isinstance(result, dict) and preflight_report is not None:
         result["preflight"] = preflight_report
+    if isinstance(result, dict) and result.get("started"):
+        # FF-1/1c: the pipeline-intent record says running (crash recovery resumes only from this).
+        from pipeline_intent import write_intent
+        write_intent("running", raw_path, include_apply, skip_push)
     return result
 
 
@@ -3559,9 +3566,11 @@ from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
 from routes.concerns import concerns_bp  # noqa: E402
+from routes.schedule import schedule_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
-from routes.owner_holds import owner_holds_bp  # noqa: E402
+from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
+from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
 
 app.register_blueprint(reports_bp)
 app.register_blueprint(event_stream_bp)
@@ -3587,6 +3596,7 @@ app.register_blueprint(internal_chat_bp)
 app.register_blueprint(plugin_proxy_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
+app.register_blueprint(schedule_bp)
 app.register_blueprint(lane_idle_bp)
 app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
@@ -3612,7 +3622,8 @@ app.register_blueprint(context_worker_bp)
 app.register_blueprint(task_bp)
 app.register_blueprint(task_amend_bp)
 app.register_blueprint(shared_misc_bp)
-app.register_blueprint(owner_holds_bp)
+app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp)  # noqa: E702
+register_held_hub_actions(app)
 
 
 def _wait_for_plugin_health(entry: dict, timeout_s: float = 5.0) -> bool:

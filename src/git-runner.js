@@ -738,6 +738,16 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
       }
       return false;
     },
+    // Plain re-push of a kept local branch after a failed push (no fetch or rebase, unlike retryPushAfterRebase): true once a push lands.
+    retryPush: (name, attempts = 2) => {
+      for (let i = 0; i < attempts; i++) {
+        try {
+          run(['push', '-u', 'origin', name]);
+          return true;
+        } catch { /* try again */ }
+      }
+      return false;
+    },
     // Pushes the main branch directly -- distinct from push(branchName) above, which
     // pushes a throwaway agent/<id> branch. Used by apply-task.js's direct-to-main path
     // for domains whose apply is a low-risk, additive-only doc append (arch_discovery,
@@ -849,6 +859,11 @@ function createFakeGitRunner(opts = {}) {
     // a test exercising the new recovery path passes opts.retryPushSucceeds: true.
     retryPushAfterRebase: (name) => {
       record('retryPushAfterRebase', name);
+      return opts.retryPushSucceeds === true;
+    },
+    // Mirrors the real adapter's retryPush: true only when opts.retryPushSucceeds is true, so every earlier push-failure test keeps its behaviour.
+    retryPush: (name) => {
+      calls.push({ name: 'retryPush', args: [name] });
       return opts.retryPushSucceeds === true;
     },
     pushMain: () => record('pushMain'),

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-test-coverage-counter.test.js -- four tests for recordTestGate:
 //   1. Three calls on one day accumulate evaluated/wouldReject/rejected correctly.

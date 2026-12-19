@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-adhoc-diff.js, run against a real throwaway git repo (same fixture
 // pattern as git-runner.test.js) -- proves a real unified diff (the exact shape
@@ -120,7 +121,7 @@ test('applyAdhocDiff does NOT set emptyDiff for a decompose parent', () => {
   const task = {
     id: 'apply-test-decompose-empty',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Piece one', rawText: 'First.' },
       { title: 'Piece two', rawText: 'Second.' },
@@ -233,7 +234,7 @@ test('applyAdhocDiff queues each sub-task and turns the parent into a coordinato
     id: 'apply-test-decompose-1',
     rawDiff: '',
     implementResponse: 'Too large. Split into three.',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Piece one', rawText: 'Do the first independently-implementable piece.' },
       { title: 'Piece two', rawText: 'Do the second independently-implementable piece.' },
@@ -281,7 +282,7 @@ test('applyAdhocDiff propagates a premiumPriority parent onto every sub-task it 
   const task = {
     id: 'apply-test-decompose-premium',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     premiumPriority: true,
     subTaskProposals: [
       { title: 'Piece one', rawText: 'First piece.' },
@@ -423,6 +424,27 @@ test('queueSubTasks folds a verification-only proposal into its `after` target\'
   assert.equal('dependsOn' in record, false, 'nothing left to depend on -- the dependency was folded away, not left dangling');
 });
 
+test('queueSubTasks: a piece folded into another hands the parent lines it covers to that piece, each line once', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const subTasks = [
+    { title: 'Add the new gate to src/foo.js', rawText: 'Add a deterministic gate.', covers: [1] },
+    { title: 'Verify the gate rejects a bad input', rawText: 'Feed it a known-bad input and confirm it is rejected.', covers: [1, 2] },
+  ];
+  queueSubTasks(subTasks, pipelineDir, 'parent-covers-1', { planResponse: 'CRITERIA:\n- gate exists\n- bad input rejected\n' });
+  const record = readQueuedAdhocTasks(pipelineDir)[0];
+  assert.deepEqual(record.promptContext.acceptanceCriteria, ['gate exists', 'bad input rejected']);
+});
+
+test('queueSubTasks: a covers number the parent has no line for is ignored, and no parent means no stated acceptance', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  queueSubTasks([{ title: 'Piece one', rawText: 'a', covers: [1, 5] }, { title: 'Piece two', rawText: 'b', covers: [] }], pipelineDir, 'parent-covers-2', { planResponse: 'CRITERIA:\n- only line\n' });
+  const one = readQueuedAdhocTasks(pipelineDir).find((t) => plain(t.title) === 'Piece one');
+  assert.deepEqual(one.promptContext.acceptanceCriteria, ['only line']);
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  queueSubTasks([{ title: 'Piece one', rawText: 'a', covers: [1] }, { title: 'Piece two', rawText: 'b' }], dir2, 'parent-covers-3', null);
+  assert.equal(readQueuedAdhocTasks(dir2).find((t) => plain(t.title) === 'Piece one').promptContext.acceptanceCriteria, undefined);
+});
+
 test('queueSubTasks folds onto the immediately PRECEDING proposal when no explicit `after` is given', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const subTasks = [
@@ -506,6 +528,46 @@ test('queueSubTasks: EVERY piece of a hub joins one chain -- a proposal with no 
   assert.deepEqual(c.dependsOn, [id(b.title)], 'the wiring piece waits for BOTH creators, via the chain');
 });
 
+test('queueSubTasks: a split whose tests piece folds into its code piece is ONE task, not a hub, and the tests text joins it', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks([
+    { title: 'Add pin lane endpoints', rawText: 'Code for the pin endpoints.', files: ['src/pins.js'] },
+    { title: 'Add tests for the pin endpoints', rawText: 'Test the pin endpoints.', files: ['src/pins.test.js'] },
+  ], pipelineDir, 'parent-solo-tests', {});
+  assert.equal(queued.hubLabel, null, 'one surviving piece is not a hub');
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].title, 'Add pin lane endpoints');
+  assert.match(tasks[0].promptContext.rawText, /TESTS FOR THIS PIECE/);
+  assert.match(tasks[0].promptContext.rawText, /Test the pin endpoints\./);
+  assert.equal(tasks[0].dependsOn, undefined);
+});
+
+test('queueSubTasks: a code piece with a tests piece and a fixture piece is still ONE task, not a hub', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks([
+    { title: 'Add pin lane endpoints', rawText: 'Code for the pin endpoints.', files: ['src/pins.js'] },
+    { title: 'Add tests for the pin endpoints', rawText: 'Test the pin endpoints.', files: ['src/pins.test.js'] },
+    { title: 'Add the pin fixture', rawText: 'Fixture for the pin endpoints.', files: ['src/fixtures/pins-real-shape.md'] },
+  ], pipelineDir, 'parent-solo-fixture', {});
+  assert.equal(queued.hubLabel, null, 'one surviving piece is not a hub');
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  assert.equal(tasks.length, 1);
+  assert.match(tasks[0].promptContext.rawText, /Test the pin endpoints\./);
+  assert.match(tasks[0].promptContext.rawText, /Fixture for the pin endpoints\./);
+});
+
+test('queueSubTasks: two real code pieces plus a tests piece still make a two-piece hub', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks([
+    { title: 'Add pin lane endpoints', rawText: 'Code for the pins.', files: ['src/pins.js'] },
+    { title: 'Add lane endpoints', rawText: 'Code for the lanes.', files: ['src/lanes.js'] },
+    { title: 'Add tests for the pins', rawText: 'Test the pins.', files: ['src/pins.test.js'] },
+  ], pipelineDir, 'parent-two-code', {});
+  assert.ok(queued.hubLabel, 'two surviving pieces stay a hub');
+  assert.equal(readQueuedAdhocTasks(pipelineDir).length, 2);
+});
+
 test('queueSubTasks: two independent `after` chains are still ONE chain, in proposal order', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const subTasks = [
@@ -556,7 +618,7 @@ test('applyAdhocDiff end-to-end: the real incident shape (comment + confirm) que
   const task = {
     id: 'apply-test-decompose-verification-fold',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Add verification comment to task-log-reconcile test', rawText: 'Add a comment documenting the noop-writer relationship.' },
       { title: 'Run the reconcile test module to confirm', rawText: 'Run `node --test src/task-log-reconcile.test.js` and confirm it exits 0.' },
@@ -577,7 +639,7 @@ test('applyAdhocDiff end-to-end: the inferred `after` becomes a real dependsOn e
   const task = {
     id: 'apply-test-decompose-inferred-after',
     rawDiff: '',
-    adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Create src/widget.js', rawText: 'Create a new module src/widget.js exporting doWidget.' },
       { title: 'Wire widget into src/app.js', rawText: "In src/app.js, add require('./widget.js') and call doWidget()." },
@@ -643,7 +705,7 @@ test('queueSubTasks with no carriedPartialDiff is unchanged', () => {
 test('applyAdhocDiff (decompose) moves the carried diff onto the first piece and does not leave a second copy on the hub record', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const diff = 'diff --git a/x.tsx b/x.tsx\n--- a/x.tsx\n+++ b/x.tsx\n@@ -1 +1 @@\n-a\n+b\n';
-  const task = { id: 'parent-carry-2', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' }, carriedPartialDiff: diff, subTaskProposals: [{ title: 'A', rawText: 'a' }, { title: 'B', rawText: 'b' }] };
+  const task = { id: 'parent-carry-2', adhocResolution: 'decompose', decomposeHub: true, promptContext: {}, carriedPartialDiff: diff, subTaskProposals: [{ title: 'A', rawText: 'a' }, { title: 'B', rawText: 'b' }] };
   const res = applyAdhocDiff({ task, repoRoot: os.tmpdir(), pipelineDir });
   assert.equal(res.coordinating, true);
   assert.equal(task.carriedPartialDiff, undefined);
@@ -655,7 +717,7 @@ test('applyAdhocDiff copies a valid prerequisiteHubs from a proposal onto that p
   const repoDir = makeRepo();
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const task = {
-    id: 'apply-test-prereq-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    id: 'apply-test-prereq-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Piece one', rawText: 'Do the first piece.' },
       { title: 'Piece two', rawText: 'Do the second piece.', prerequisiteHubs: ['HUB0006', 'not-a-hub'] },
@@ -676,7 +738,7 @@ test('applyAdhocDiff writes a proposal\'s files as a Files: line exactly once, n
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const codeish = 'Combine job types into expandable rows in python/dashboard/templates/index.html -- renderJobListTab(). Document the change.';
   const task = {
-    id: 'apply-test-files-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    id: 'apply-test-files-1', rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
     subTaskProposals: [
       { title: 'Docs piece', rawText: codeish, files: ['README.md', 'VERIFY.md'] },
       { title: 'Has own line', rawText: `${codeish}\nFiles: docs/x.md`, files: ['README.md'] },
@@ -699,7 +761,7 @@ test('applyAdhocDiff writes a proposal\'s files as a Files: line exactly once, n
 
 test('applyAdhocDiff lists owner-gated pieces in the result, and none when no piece is gated', () => {
   const repoDir = makeRepo();
-  const mk = (id, proposals) => ({ id, rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' }, subTaskProposals: proposals });
+  const mk = (id, proposals) => ({ id, rawDiff: '', implementResponse: 'Split.', adhocResolution: 'decompose', decomposeHub: true, promptContext: {}, subTaskProposals: proposals });
   const gated = applyAdhocDiff({
     task: mk('apply-test-gates-1', [
       { title: 'Plain piece', rawText: 'Do the plain thing.' },
@@ -894,7 +956,7 @@ test('applyAdhocDiff copies the parent\'s featureSlug onto every sub-task, trimm
   const run = (over) => {
     const repoDir = makeRepo();
     const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
-    applyAdhocDiff({ task: { id: 'apply-test-decompose-slug', rawDiff: '', adhocResolution: 'decompose', promptContext: { decomposedFrom: 'a-hub' },
+    applyAdhocDiff({ task: { id: 'apply-test-decompose-slug', rawDiff: '', adhocResolution: 'decompose', decomposeHub: true, promptContext: {},
       subTaskProposals: [{ title: 'Piece one', rawText: 'First piece.' }, { title: 'Piece two', rawText: 'Second piece.' }], ...over }, repoRoot: repoDir, pipelineDir });
     return readQueuedAdhocTasks(pipelineDir);
   };

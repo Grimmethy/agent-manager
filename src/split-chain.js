@@ -25,12 +25,12 @@ function markSeparate(parentTask) {
   if (parentTask) parentTask.decomposeHub = true;
 }
 
-// A REQUEST is a task nobody cut out of something else: not a hub piece, not a step of a chain, not a file-decompose parent. A request that is
-// too big leaves no hub at all (owner 2026-12-13): its earlier steps are filed as ordinary tasks and the request's own record becomes the last
-// step, so whoever filed it keeps following one id, and that id is merged only when the whole chain is.
-function isRequest(task) {
-  const ctx = (task && task.promptContext) || {};
-  return !!task && !task.stacked && !task.decomposeHub && !task.mode && !task.rescopedFromDecompose && !ctx.decomposedFrom;
+// A split leaves no hub at all (owner 2026-12-13, "every hub counts"): the earlier steps are filed as ordinary tasks and the split task's own
+// record becomes the last step, so whoever follows that id keeps following it, and it is merged only when the whole chain is. That holds for a
+// request and for a step or piece that is split again. The exceptions already belong to a hub: a piece on a hub's shared branch, a record that
+// is itself a hub, and a file-decompose parent (`mode`).
+function cutsIntoChain(task) {
+  return !!task && !task.stacked && !task.decomposeHub && !task.mode;
 }
 
 // The fields of the request's record that outlive the cut. Everything a draft or a review wrote is dropped: the last step is drafted fresh.
@@ -44,10 +44,12 @@ function becomeLastStep(task, piece) {
     ...task.promptContext,
     rawText: `${piece.promptContext.rawText}\n\nThe whole request this chain delivers, for context only (the earlier steps are already merged; do what is left of it):\n${request}`,
   };
+  if (piece.promptContext.acceptanceCriteria) task.promptContext.acceptanceCriteria = piece.promptContext.acceptanceCriteria; // the parent lines this step must meet
   if (piece.dependsOn) task.dependsOn = piece.dependsOn;
   if (piece.acceptanceCriteria) task.acceptanceCriteria = piece.acceptanceCriteria;
   if (piece.prerequisiteHubs) task.prerequisiteHubs = piece.prerequisiteHubs;
-  task.rescopedFromDecompose = true; // never split again (lib/task-leaf.js)
+  if (piece.autoDecomposeCount) task.autoDecomposeCount = piece.autoDecomposeCount; // one level deeper, so re-splits stay bounded
+  task.rescopedFromDecompose = true; // not size-checked again (lib/task-leaf.js)
 }
 
-module.exports = { becomeLastStep, isRequest, linkPiece, markSeparate, stepNote };
+module.exports = { becomeLastStep, cutsIntoChain, linkPiece, markSeparate, stepNote };

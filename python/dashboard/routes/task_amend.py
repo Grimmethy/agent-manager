@@ -213,6 +213,11 @@ def api_task_amend(state, task_id):
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)
 
+    # An unclaimed pending/adhoc task is already where a requeue would put it (the requeue view refuses it with 409
+    # "already has a task in <state>/" after the text was written, so a caller read the 409 as a failed amend, friction 2503).
+    if state in UNCLAIMED_STATES:
+        return jsonify({"ok": True, "id": task_id, "amended": True, "state": state}), 200
+
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
     return api_task_requeue(state, task_id)
 

@@ -22,7 +22,7 @@
 //   3. every entry of the lanes registry: the JSON file at AGENT_MANAGER_LANES_PATH (default <repo>/lanes.json, absent =
 //      none). See lanes.example.json and docs/agents/lanes.md. An entry with the id of an earlier lane REPLACES it.
 //
-// Registry entry: { gpu (required slug), ollamaUrl (required), model (required), id?, enabled?, preempt?, taskClasses? }
+// Registry entry: { gpu (required slug), ollamaUrl (required), model (required), id?, enabled?, preempt?, taskClasses?, profession? }
 //   id          default `worker-${gpu}`; must match /^worker-[a-z0-9]+$/.
 //   enabled     false skips the entry (kept in the file but not launched).
 //   preempt     'always' | 'age-gated' | 'never' (default 'never'): whether an interactive chat turn may kill this lane's
@@ -52,6 +52,7 @@
 //               offers this lane tasks of those sources, so a small GPU can be given only the work that fits it. A task
 //               explicitly pinned to the lane (operator action) still wins. An EMPTY list is invalid (a lane that can claim
 //               nothing is a misconfiguration, not a feature) and drops the entry.
+//   profession optional slug matching /^[a-z0-9-]+$/ (the lane's profession group on the Workers tab). Absent = the lane gets no profession row; nothing else changes.
 //
 //   reviews    optional boolean on a cloud lane (default true; absent on ollama and script lanes). It is carried on the lane object;
 //               nothing reads it yet. A non-boolean value drops the entry.
@@ -134,6 +135,23 @@ function readRegistry(env = process.env) {
   } catch (e) {
     registryError = true; warnOnce(`${file} is not valid JSON (${e.message}); ignoring it`);
     return [];
+  }
+}
+
+// Why the registry file as a whole cannot be used (unreadable, not JSON, not a lane list), or null. An absent file is fine. Callers that START lanes
+// use this to fail closed: getLanes() alone would silently carry on with the host and legacy lanes.
+function registryProblem(env = process.env) {
+  let text;
+  try {
+    text = fs.readFileSync(lanesRegistryPath(env), 'utf8');
+  } catch (e) {
+    return e.code === 'ENOENT' ? null : e.message;
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) || Array.isArray(parsed && parsed.lanes) ? null : 'not a JSON array of lanes';
+  } catch (e) {
+    return e.message;
   }
 }
 
@@ -400,7 +418,7 @@ function isSlowLane(id, env = process.env) {
   try { const l = laneById(id, env); return !!(l && l.slow); } catch { return false; }
 }
 
-module.exports = { reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath };
+module.exports = { reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem };
 
 if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);

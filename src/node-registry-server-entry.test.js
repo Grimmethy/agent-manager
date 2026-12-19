@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the standalone entry of src/node-registry-server.js (grimm-as-a-node): the service started with `node src/node-registry-server.js`
 // records node events on the lease ledger (POST /event) and reads AGENT_MANAGER_NODE_PIPELINE_DIRS. Temp dirs only, a loopback port, a spawned child.
@@ -11,10 +12,59 @@ const net = require('node:net');
 const path = require('node:path');
 const http = require('node:http');
 const { spawn, execFileSync } = require('node:child_process');
-const { parsePipelineDirs } = require('./node-registry-server.js');
+const { EventEmitter } = require('node:events');
+const { parsePipelineDirs, listenWithRetry } = require('./node-registry-server.js');
 const { registerNode } = require('./node-registry.js');
 
 const SERVER = path.join(__dirname, 'node-registry-server.js');
+
+// A server whose listen() answers from a script: an error code per attempt, or 'listening' once the script says so.
+function scriptedServer(script) {
+  const s = new EventEmitter();
+  s.calls = [];
+  s.listen = (port, host) => {
+    s.calls.push([port, host]);
+    const next = script.shift();
+    if (next) s.emit('error', Object.assign(new Error(next), { code: next }));
+    else s.emit('listening');
+  };
+  return s;
+}
+
+test('listenWithRetry waits once on EADDRNOTAVAIL, retries every 5 s and logs listening when it binds', () => {
+  const logs = [];
+  const timers = [];
+  const server = scriptedServer(['EADDRNOTAVAIL']);
+  listenWithRetry(server, 7471, '10.0.0.5', { log: (m) => logs.push(m), exit: () => assert.fail('must not exit'), setTimer: (fn, ms) => timers.push({ fn, ms }) });
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 5000);
+  timers.shift().fn();
+  assert.deepEqual(server.calls, [[7471, '10.0.0.5'], [7471, '10.0.0.5']]);
+  assert.deepEqual(logs, ['waiting for 10.0.0.5 to be assigned', 'node registry intake listening on 10.0.0.5:7471']);
+  assert.equal(timers.length, 0);
+});
+
+test('listenWithRetry logs the wait line once across repeated EADDRNOTAVAIL and keeps retrying', () => {
+  const logs = [];
+  const timers = [];
+  const server = scriptedServer(['EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'EADDRNOTAVAIL']);
+  listenWithRetry(server, 7471, '10.0.0.5', { log: (m) => logs.push(m), exit: () => assert.fail('must not exit'), setTimer: (fn, ms) => timers.push({ fn, ms }) });
+  while (timers.length) timers.shift().fn();
+  assert.equal(server.calls.length, 4);
+  assert.deepEqual(logs, ['waiting for 10.0.0.5 to be assigned', 'node registry intake listening on 10.0.0.5:7471']);
+});
+
+test('listenWithRetry exits non-zero on EADDRINUSE and schedules no retry', () => {
+  const logs = [];
+  const timers = [];
+  const exits = [];
+  const server = scriptedServer(['EADDRINUSE']);
+  listenWithRetry(server, 7471, '127.0.0.1', { log: (m) => logs.push(m), exit: (c) => exits.push(c), setTimer: (fn, ms) => timers.push({ fn, ms }) });
+  assert.deepEqual(exits, [1]);
+  assert.equal(timers.length, 0);
+  assert.equal(server.calls.length, 1);
+  assert.equal(logs.length, 1);
+});
 
 test('parsePipelineDirs splits on commas, trims, drops empty entries and answers an empty list for nothing', () => {
   assert.deepEqual(parsePipelineDirs('/a, /b ,,/c'), ['/a', '/b', '/c']);

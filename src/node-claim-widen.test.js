@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF (owner decision 2026-11-16): AGENT_MANAGER_NODE_FILTER_SOURCES and AGENT_MANAGER_NODE_ALLOW_STACKED widen what a node may take from a filtered pipeline dir
 // (src/node-claim.js). Defaults are unchanged. Helpers mirror src/node-claim.test.js.

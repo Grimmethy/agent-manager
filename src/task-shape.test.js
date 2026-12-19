@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // node:test coverage for src/task-shape.js and its three wiring points in local-agentic-write-draft.js (preliminary scope gate, leaf prompt lock, backstop).
 // The two real task records (HUB0148's parent, the GPU broker PromptForge verification) are copied verbatim from the live queue, 2026-10-15/16.
