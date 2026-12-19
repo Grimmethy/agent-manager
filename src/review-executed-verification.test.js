@@ -10,6 +10,61 @@ process.env.AGENT_MANAGER_PIPELINE_DIR = process.env.AGENT_MANAGER_PIPELINE_DIR 
 const stage = require('./review-executed-verification.js');
 const reviewTask = require('./review-task.js');
 const { reviewTask: runReviewTask } = reviewTask;
+const fs = require('node:fs');
+const path = require('node:path');
+
+// Load a fresh copy of the stage with precheckPatch replaced by a stub (the stage destructures it at load time).
+function loadStageWithPrecheck(fakePrecheck) {
+  const preFile = require.resolve('./lib/verification-patch-precheck.js');
+  const stageFile = require.resolve('./review-executed-verification.js');
+  const savedPre = require.cache[preFile];
+  const savedStage = require.cache[stageFile];
+  require.cache[preFile] = { id: preFile, filename: preFile, loaded: true, exports: { precheckPatch: fakePrecheck } };
+  delete require.cache[stageFile];
+  try {
+    return require('./review-executed-verification.js');
+  } finally {
+    delete require.cache[stageFile];
+    if (savedPre) require.cache[preFile] = savedPre; else delete require.cache[preFile];
+    if (savedStage) require.cache[stageFile] = savedStage;
+  }
+}
+
+// A directory that passes the stage's "is a git worktree" check (has a .git entry); precheck itself is stubbed.
+function fakeWorktree() {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'exec-verify-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  return dir;
+}
+
+test('patch-apply-failed: the reason names the affected file and the first stderr line, and the verifier never runs', () => {
+  const stage2 = loadStageWithPrecheck(() => ({ kind: 'patch-apply-failed',
+    detail: 'the diff does not apply to the scratch worktree: error: patch failed: src/example.js:3\nerror: src/example.js: patch does not apply',
+    conflictDetail: [{ filePath: 'src/example.js' }] }));
+  const task = Fx.task();
+  let verifyCalls = 0;
+  const result = stage2.runExecutedVerificationStage({ task, repoRoot: fakeWorktree(), pipelineDir: '/p',
+    verifyDiffFn: () => { verifyCalls += 1; return { status: 'passed', reasons: [], tests: { ran: [], passed: true, failures: [] }, commands: [] }; },
+    recordModelOutcome: () => {}, factCheckVerdict: 'pass' });
+  assert.equal(task.status, 'needs-clarification');
+  assert.equal(task.verdictCause, 'diff-not-applied');
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(task.blockedReason, 'the diff does not apply to the scratch worktree (file: src/example.js): error: patch failed: src/example.js:3');
+  assert.ok(!task.blockedReason.includes('[object Object]'));
+  assert.equal(verifyCalls, 0);
+});
+
+test('patch-apply-failed with no conflict entry and no stderr falls back to fixed text', () => {
+  const stage2 = loadStageWithPrecheck(() => ({ kind: 'patch-apply-failed',
+    detail: 'the diff does not apply to the scratch worktree: ', conflictDetail: [] }));
+  const task = Fx.task();
+  const result = stage2.runExecutedVerificationStage({ task, repoRoot: fakeWorktree(), pipelineDir: '/p',
+    verifyDiffFn: () => { throw new Error('verifier must not run'); },
+    recordModelOutcome: () => {}, factCheckVerdict: 'pass' });
+  assert.equal(task.status, 'needs-clarification');
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(task.blockedReason, 'the diff does not apply to the scratch worktree (file: unknown file): no stderr captured');
+});
 
 class Fx {
   static task(over = {}) {

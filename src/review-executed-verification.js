@@ -308,7 +308,12 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
         // HUB1161 · 4/5: diff-not-applied is not a retryable failure -- the diff cannot be
         // applied, so requeueing would just loop. Route to needs-clarification and record
         // the cause so the drafter sees why the task was not requeued.
-        const reason = `the diff does not apply to the scratch worktree: ${pre.detail || 'unknown'}`;
+        // Name the affected file and the first stderr line. precheck's detail already starts with the
+        // "does not apply" prefix, so strip it before taking the snippet to avoid repeating it.
+        const filePath = String((pre.conflictDetail && pre.conflictDetail[0] && pre.conflictDetail[0].filePath) || 'unknown file');
+        const stderrBody = detail.replace(/^the diff does not apply to the scratch worktree:\s*/, '');
+        const stderrLine = stderrBody.split('\n').map((s) => s.trim()).find(Boolean) || 'no stderr captured';
+        const reason = `the diff does not apply to the scratch worktree (file: ${filePath}): ${stderrLine}`;
         task.status = 'needs-clarification';
         task.verdictCause = 'diff-not-applied';
         task.blockedReason = reason;
