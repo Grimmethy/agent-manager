@@ -4680,6 +4680,52 @@ test('reusePriorPlanForContinuation never short-circuits the plan-critique re-pl
   });
 });
 
+test('bestPriorPlan: the plan the gate accepted (lastGoodPlan) wins over the roll recorded on the attempt before the gate', () => {
+  const { bestPriorPlan } = require('./local-draft.js');
+  const rejected = CONTINUATION_PLAN;
+  const accepted = `${CONTINUATION_PLAN}\n## Principles\nP-1: the file change wakes it\n`;
+  assert.equal(bestPriorPlan({ draftAttempts: [{ plan: { text: rejected } }], lastGoodPlan: accepted }), accepted);
+});
+
+test('bestPriorPlan: a plan cut at the attempt record cap is never reused, from the attempt record or from lastGoodPlan', () => {
+  const { bestPriorPlan } = require('./local-draft.js');
+  const { beginDraftAttempt, recordPlan, PLAN_TEXT_CAP } = require('./draft-attempt-record.js');
+  const long = `${CONTINUATION_PLAN}\n${'x'.repeat(PLAN_TEXT_CAP)}`;
+  const attempt = beginDraftAttempt({ id: 'adhoc-cap', history: [] });
+  recordPlan(attempt, { text: long });
+  assert.equal(bestPriorPlan({ draftAttempts: [attempt] }), null);
+  assert.equal(bestPriorPlan({ draftAttempts: [attempt], lastGoodPlan: attempt.plan.text }), null);
+  assert.equal(bestPriorPlan({ draftAttempts: [attempt], lastGoodPlan: long }), long, 'the whole copy is used');
+  assert.equal(bestPriorPlan({ draftAttempts: [{ plan: { text: CONTINUATION_PLAN } }, attempt] }), CONTINUATION_PLAN, 'an older whole plan beats a newer cut one');
+});
+
+test('a continuation does not reuse, ungated, a plan the principles gate already sent back', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    const skill = path.join(dir, 'principles.md');
+    fs.writeFileSync(skill, '## P-1 Triggers, not polls\nPlan question: What event wakes this?\n');
+    const prev = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+    process.env.AGENT_MANAGER_PRINCIPLES_PATH = skill;
+    delete process.env.AGENT_MANAGER_PRINCIPLES; // the file turns the gate off; this test needs it on
+    try {
+      const history = [{ stage: 'plan-rejected', detail: 'missing Principles section' }];
+      const h = continuationHarness({ history: [...history] });
+      await draftTask(h.task, h.deps);
+      assert.ok(h.stages.filter((s) => s === 'plan').length >= 1, 'the rejected plan goes through the gated plan pass');
+
+      const ok = continuationHarness({ history: [...history], lastGoodPlan: `${CONTINUATION_PLAN}\n## Principles\nP-1: the file change wakes it\n` });
+      await draftTask(ok.task, ok.deps);
+      assert.equal(ok.stages.filter((s) => s === 'plan').length, 0, 'the accepted plan is reused with no model call');
+
+      const never = continuationHarness({});
+      await draftTask(never.task, never.deps);
+      assert.equal(never.stages.filter((s) => s === 'plan').length, 0, 'a task the gate never sent back keeps its reuse');
+    } finally {
+      process.env.AGENT_MANAGER_PRINCIPLES = 'false';
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = prev;
+    }
+  });
+});
+
 // archImportImplementPrompt now asks for the exact line "no real file to adapt" when no listed file fits. The implement pass must treat
 // that as a terminal no-op (empty implementResponse, so the emptyApproval source auto-approves), not as a candidate to critique or requeue.
 async function runArchImportWithImplementAnswer(implementAnswer) {
