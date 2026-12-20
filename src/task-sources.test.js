@@ -3982,10 +3982,10 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
     const critical = require('./critical-state.js');
     const tasks = [{ id: 'premium-old', premiumPriority: true }, { id: 'plain-critical' }, { id: 'feature-piece', featureSlug: 'feature-a' }];
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
-    critical.setCritical({ type: 'task', id: 'plain-critical' }, dir);
+    critical.setCritical({ type: 'task', id: 'plain-critical', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
     critical.clearCritical(dir);
-    critical.setCritical({ type: 'feature', id: 'feature-a' }, dir);
+    critical.setCritical({ type: 'feature', id: 'feature-a', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
     critical.clearCritical(dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');

@@ -71,22 +71,30 @@ class EndToEndTest(unittest.TestCase):
         os.environ.pop("AGENT_MANAGER_CRITICAL_STATE_DIR", None)  # never the real machine-wide slot (restored by patcher.stop)
         self.client = app.app.test_client()
 
-    def test_empty_then_set_then_a_second_is_409_with_the_reason_then_clear(self):
+    def test_the_owner_adds_up_to_five_a_sixth_and_a_non_owner_are_409_with_the_reason_then_clear(self):
+        def post(kind, ident, by="operator-ui"):
+            return self.client.post("/api/critical", json={"type": kind, "id": ident, "by": by})
+
         self.assertEqual(self.client.get("/api/critical").get_json(), {"ok": True, "critical": None})
-        res = self.client.post("/api/critical", json={"type": "feature", "id": "feature-a", "by": "owner"})
+        res = post("feature", "feature-a")
         self.assertEqual(res.status_code, 200)
-        self.assertEqual((res.get_json()["state"]["type"], res.get_json()["state"]["id"], res.get_json()["state"]["setBy"]), ("feature", "feature-a", "owner"))
+        self.assertEqual((res.get_json()["state"]["type"], res.get_json()["state"]["id"], res.get_json()["state"]["setBy"]), ("feature", "feature-a", "operator-ui"))
         self.assertTrue((self.dir / "critical-state.json").exists())
-        second = self.client.post("/api/critical", json={"type": "task", "id": "adhoc-x-1796000000001"})
-        self.assertEqual(second.status_code, 409)
-        self.assertIn("feature feature-a", second.get_json()["error"])
-        self.assertIn("clear it first", second.get_json()["error"])
+        other = post("task", "adhoc-x-1796000000001", by="a session")
+        self.assertEqual(other.status_code, 409)
+        self.assertIn("recorded as a suggestion", other.get_json()["error"])
+        for n in range(2, 6):
+            self.assertEqual(post("task", f"adhoc-x-{n}").status_code, 200)
+        sixth = post("task", "adhoc-x-6")
+        self.assertEqual(sixth.status_code, 409)
+        self.assertIn("feature feature-a", sixth.get_json()["error"])
+        self.assertIn("adhoc-x-5", sixth.get_json()["error"])
         self.assertEqual(self.client.get("/api/critical").get_json()["critical"]["id"], "feature-a")
-        self.assertEqual(self.client.post("/api/critical", json={"type": "feature", "id": "feature-a"}).status_code, 200, "the same thing again is fine")
+        self.assertEqual(post("feature", "feature-a").status_code, 200, "the same thing again is fine")
         cleared = self.client.post("/api/critical/clear").get_json()
         self.assertEqual(cleared["cleared"]["id"], "feature-a")
         self.assertEqual(self.client.get("/api/critical").get_json()["critical"], None)
-        self.assertEqual(self.client.post("/api/critical", json={"type": "task", "id": "adhoc-x-1796000000001"}).status_code, 200)
+        self.assertEqual(post("task", "adhoc-x-6").status_code, 200)
 
     def test_a_bad_body_is_400_and_writes_nothing(self):
         self.assertEqual(self.client.post("/api/critical", json={"type": "task", "id": "has space"}).status_code, 400)
