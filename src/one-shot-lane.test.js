@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { startOneShotLane, cancelOneShotLane, runLane, spawnRunner, tickEnv } = require('./one-shot-lane.js');
+const { startOneShotLane, cancelOneShotLane, runLane, spawnRunner, tickEnv, gatewayUrl, gatewayModels } = require('./one-shot-lane.js');
 const { readPin } = require('./pinned-lane.js');
 const { isSwitchedOff, setPause } = require('./worker-switch.js');
 const { getLanes } = require('./lanes.js');
@@ -43,7 +43,7 @@ function runner(w, { claims = true, exited = false, log = [] } = {}) {
   };
 }
 function clock() { let t = 1000; return { now: () => t, sleep: async (ms) => { t += ms; } }; }
-const start = (w, taskId, deps) => startOneShotLane({ taskId, model: 'claude-opus-5-5', queueDir: w.queueDir, env: w.env, deps: { gateway: w.gateway, ...clock(), ...deps } });
+const start = (w, taskId, deps) => startOneShotLane({ taskId, model: 'claude-opus-5-5', queueDir: w.queueDir, env: w.env, deps: { gateway: w.gateway, listModels: async () => ['claude-opus-5-5'], ...clock(), ...deps } });
 
 test('start: a new pin-only lane on the named model takes the task, while the configured lane is left alone', async () => {
   const w = world(); w.task('t1');
@@ -94,7 +94,7 @@ test('start: a missing task, a paused machine and a machine with no cloud gatewa
   assert.match((await start(w, 'gone', { spawnRunner: runner(w) })).reason, /not in queue/);
   assert.deepEqual(w.laneIds(), []);
   w.task('t1');
-  assert.match((await start(w, 't1', { gateway: { ...w.gateway, gatewayUnitFor: () => null } })).reason, /no cloud gateway/);
+  assert.match((await start(w, 't1', { gateway: { ...w.gateway, gatewayUnitFor: () => null } })).reason, /no cloud gateway on this machine serves claude-opus-5-5/);
   setPause('node', { reason: 'site busy' }, w.env);
   assert.match((await start(w, 't1', {})).reason, /paused/);
   assert.deepEqual(w.laneIds(), []);
@@ -155,4 +155,37 @@ test('a lane that is not a one-shot lane is never removed: its switch marker sta
   fs.writeFileSync(w.d('switch', 'worker-cloud'), '{}\n');
   assert.equal(removeOneShotLane('worker-cloud', { env: w.env }), false);
   assert.equal(isSwitchedOff('worker-cloud', w.env), true);
+});
+
+// Three cloud lanes on three gateways, for the choice of which one a new lane borrows.
+function threeGateways(w) {
+  fs.writeFileSync(w.d('lanes.json'), JSON.stringify([2, 3, 4].map((n) => ({ gpu: `cloud${n}`, provider: 'cloud', ollamaUrl: `http://127.0.0.1:790${n}`, model: 'claude-haiku-5-5' }))));
+  fs.mkdirSync(w.d('units'), { recursive: true });
+  w.env.AGENT_MANAGER_SYSTEMD_USER_DIR = w.d('units');
+}
+const url = (n) => `http://127.0.0.1:790${n}`;
+const gatewaysUp = (...up) => ({ gatewayUnitFor: (l) => `gw-${l.id}.service`, isGatewayActive: (unit) => up.some((n) => unit === `gw-worker-cloud${n}.service`) });
+
+test('gateway choice: a lane whose gateway unit is not installed is passed over for a running one', async () => {
+  const w = world(); threeGateways(w);
+  assert.equal(await gatewayUrl(w.env, gatewaysUp(3), 'm', async () => ['m']), url(3));
+});
+
+test('gateway choice: a running gateway that does not list the model or does not answer is passed over', async () => {
+  const w = world(); threeGateways(w);
+  const models = async (u) => { if (u === url(2)) throw new Error('down'); return u === url(3) ? ['other'] : ['m']; };
+  assert.equal(await gatewayUrl(w.env, gatewaysUp(2, 3, 4), 'm', models), url(4));
+  assert.equal(await gatewayUrl(w.env, gatewaysUp(3), 'm', models), null);
+});
+
+test('gateway choice: with none running, the first stopped gateway whose unit file is installed', async () => {
+  const w = world(); threeGateways(w);
+  fs.writeFileSync(w.d('units', 'gw-worker-cloud3.service'), '[Service]\n');
+  assert.equal(await gatewayUrl(w.env, gatewaysUp(), 'm', async () => ['m']), url(3));
+});
+
+test('gatewayModels reads the names in /api/tags', async () => {
+  const server = require('node:http').createServer((req, res) => res.end(JSON.stringify({ models: [{ name: 'a' }, { model: 'b' }] })));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try { assert.deepEqual(await gatewayModels(`http://127.0.0.1:${server.address().port}`), ['a', 'b']); } finally { server.close(); }
 });
