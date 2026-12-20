@@ -95,6 +95,7 @@ async function generateRepoIndex(repoRoot, options = {}) {
 module.exports = { generateRepoIndex, baseRef, committed, WITHHELD };
 
 if (require.main === module) {
+  state.pinArbiter(process.env);
   generateRepoIndex(path.resolve(process.argv[2] || path.join(__dirname, '..', '..'))).then((r) => {
     for (const page of r.changed) process.stdout.write(`${page.path}\n${page.text}\n`);
     const { changed, missing, plan, lines, ...rest } = r;

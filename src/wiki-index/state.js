@@ -63,7 +63,7 @@ function pinArbiter(env) {
 const repoNameFor = (repoRoot) => namePart(path.basename(realOf(repoRoot)));
 
 // The registered repos, one per real folder: [{ name, label, repoRoot, copy? }]; copy marks a fork or copy of another project
-// ("fork": true or "copy": true in the list). Throws when the list cannot be read.
+// ("fork": true or "copy": true in the list); pipelineDir is where its task records go. Throws when the list cannot be read.
 function registeredRepos(env = process.env) {
   const file = env.AGENT_MANAGER_PROJECTS_PATH || path.join(PACKAGE_ROOT, 'projects.json');
   const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -72,7 +72,7 @@ function registeredRepos(env = process.env) {
     if (!entry || typeof entry.repoRoot !== 'string') continue;
     const real = realOf(entry.repoRoot);
     const copy = entry.fork === true || entry.copy === true;
-    if (!seen.has(real)) seen.set(real, { name: repoNameFor(real), label: entry.label || path.basename(real), repoRoot: real, ...(copy ? { copy } : {}) });
+    if (!seen.has(real)) seen.set(real, { name: repoNameFor(real), label: entry.label || path.basename(real), repoRoot: real, ...(copy ? { copy } : {}), ...(entry.pipelineDir ? { pipelineDir: entry.pipelineDir } : {}) });
   }
   return [...seen.values()];
 }

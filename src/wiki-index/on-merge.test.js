@@ -114,3 +114,34 @@ test('a merge during a run is run after it; a lock of a process that is gone is 
   fs.writeFileSync(path.join(w.env.WIKI_INDEX_STATE_DIR, 'on-merge-sample.lock'), '999999999');
   assert.strictEqual((await onBranchMerged(w.repo, { ...w.options, generate })).action, 'ran');
 });
+
+const MAP = 'docs/agents/codebase-map.md';
+
+test('a merge in a repo without a map writes one on the same branch and records which repos have none', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const row = (await onBranchMerged(w.repo, { ...w.options, env })).rows[0];
+  assert.deepStrictEqual([row.clean, row.mapWritten, row.published.action], [true, true, 'published'], JSON.stringify(row));
+  git(w.repo, 'fetch', '-q', 'origin');
+  assert.ok(git(w.repo, 'show', `origin/${row.published.branch}:${MAP}`).includes('[[doc/index/sample-root]]'));
+  const status = JSON.parse(fs.readFileSync(path.join(env.WIKI_INDEX_STATE_DIR, 'map-status.json'), 'utf8'));
+  assert.deepStrictEqual(status.repos.map((r) => [r.name, r.hasMap]), [['sample', false]]);
+});
+
+test('a map that cannot be written files the task, and the pages still go out', async (t) => {
+  const w = world(t);
+  const env = { ...w.env, WIKI_INDEX: 'on' };
+  const thrown = await runOnMerge(w.repo, { ...w.options, env, writeMap: async () => { throw new Error('planted map'); } });
+  assert.match(thrown.problems[0], /the codebase map was not written: planted map/);
+  assert.deepStrictEqual([thrown.published.action, !!thrown.friction.filed], ['published', true]);
+  const refused = await runOnMerge(w.repo, { ...w.options, env, writeMap: async () => ({ ok: false, written: false, reason: 'no plan' }) });
+  assert.match(refused.problems[0], /no plan/);
+});
+
+test('a detached run keeps the arbiter in this checkout instances folder', async (t) => {
+  const w = world(t);
+  const spawned = [];
+  const spawn = (cmd, args, options) => { spawned.push(options.env); return { on() {}, unref() {} }; };
+  await onBranchMerged(w.repo, { ...w.options, detach: true, spawn });
+  assert.strictEqual(spawned[0].AGENT_MANAGER_INSTANCES_DIR, path.join(PACKAGE_ROOT, 'instances'));
+});
