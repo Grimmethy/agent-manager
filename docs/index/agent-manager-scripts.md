@@ -6,7 +6,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## agent
 
 - `scripts/agent-manager-common-skip.test.js` -- Tests that verify the skip argument to the bash single-flight lock bypasses the Discuss-priority backoff, while non-skip calls still block.
-- `scripts/agent-manager-common.sh` -- It's a bash helper library of shared functions for the local agent-manager daemons (workers, review runner, queue watcher), covering DB mirroring, per-tick model selection, GPU broker URL resolution, and Ollama reachability checks.
+- `scripts/agent-manager-common.sh` -- Shared Bash helper library, sourced by the local worker, review-runner, and queue-watcher scripts, that defines functions for DB mirroring, per-model stats, model overrides, GPU broker URL, and Ollama reachability checks.
 
 ## apply
 
@@ -129,7 +129,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/local-worker-recorded.test.js` -- Tests that verify how the local worker script files a draft result into the done, review, or blocked queue folders based on its recorded, blocked, and succeeded flags, plus deferUntil handling in the resume pass.
 - `scripts/local-worker-review.test.js` -- This Node test file checks that the cloud review-first gate runs a pending review before the local worker claims a new draft task, by running the worker tick against a fake review runner in a temporary sandbox.
 - `scripts/local-worker-task-sources-dedupe.test.js` -- It is a Node test file that checks how local-worker.sh dedupes task-sources.js runs per pipeline directory using a time-window stamp and lock.
-- `scripts/local-worker.sh` -- It's the main loop script for a local "Ornith" worker daemon that claims pending drafts, runs ornith-client to plan and implement them, and moves each draft into the drafting folder.
+- `scripts/local-worker.sh` -- Launches and runs the "Ornith" local worker daemon, which claims pending drafts, invokes the client to plan and implement them, and tracks instance state.
 
 ## manifest
 

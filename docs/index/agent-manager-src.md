@@ -60,9 +60,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## apply
 
-- `src/apply-adhoc-diff.js` -- Applies the model-generated adhoc diff to the real repo via git apply, skipping when the diff is empty and leaving the human-gated Apply step intact.
+- `src/apply-adhoc-diff.js` -- Applies the model-generated adhoc diff to the real repo via git apply, skipping empty diffs and adding readable error context on failure.
 - `src/apply-adhoc-diff.restore.test.js` -- Tests for the restoreFilesAfterFailedApply helper, checking that failed patch applies remove stray created files and restore modified tracked files to HEAD in temp git repos.
-- `src/apply-adhoc-diff.test.js` -- Unit tests for applyAdhocDiff, verifying that real unified diffs from agentic drafts apply cleanly via git apply in throwaway repos.
+- `src/apply-adhoc-diff.test.js` -- Unit tests for applyAdhocDiff, verifying that real unified diffs from agentic drafts apply correctly via git apply to a separate repo.
 - `src/apply-branch-prep-route.js` -- Chooses and prepares the git branch for each task apply, with the default stacked-or-normal branch logic overridable through a single swap point.
 - `src/apply-branch-prep-route.test.js` -- Unit tests for the apply-branch-prep route, checking how branches are prepared (reset to main, stacked branches, targetVersion SHA handling) before applying a task.
 - `src/apply-checkpoint.js` -- Provides checkpoint helpers that record pending file writes atomically before a dirty-apply, so an interrupted write can be detected and recovered.
@@ -342,7 +342,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## dead
 
-- `src/dead-process-check.js` -- Decides which pipeline daemon instances look dead from their heartbeat files and lists the restart, kill, start, or flag actions to take.
+- `src/dead-process-check-one-shot.test.js` -- A test file that checks the watchdog never starts or restarts a one-shot worker lane, preventing a repeat of the December 2026 incident where an extra worker claimed an unrelated task.
+- `src/dead-process-check.js` -- Decides which pipeline daemon instances look dead from their heartbeat files and emits restart, kill, start, or flag actions for the bash watcher to carry out.
 - `src/dead-process-check.test.js` -- Regression tests for the dead-process watchdog, checking that healthy workers, the cooldown file, and workers whose call-child pid has exited are not wrongly restarted, and that P40 restart env is correct.
 - `src/dead-process-loop.test.js` -- Tests that verify the dead-process detection loop runs on its own timer, keeps detecting during slow sweeps, and stops when its watchdog exits.
 
@@ -764,7 +765,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## lanes
 
 - `src/lanes-one-shot.test.js` -- Tests that verify how one-shot cloud lanes, loaded from a temporary folder, are added to the lane list and handled by the lock key logic.
-- `src/lanes.js` -- Defines the pipeline's GPU worker lanes as data, read from a registry file, so each GPU endpoint gets one lane named after it.
+- `src/lanes.js` -- Defines the pipeline's GPU worker lanes as data, loaded from the host GPU, legacy P40 config, and a lanes.json registry.
 - `src/lanes.test.js` -- Unit tests for the lane registry logic, covering how 'getLanes' builds worker lanes from environment variables and a 'lanes.json' file, plus lane task-class filtering.
 
 ## lease
@@ -808,7 +809,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/local-client-resilience.test.js` -- Tests the resilience of local-client.js's call() and majorityVote() to hard call failures, such as network errors, non-200 responses, and timeouts, using a local HTTP stub server.
 - `src/local-client-side-finding.test.js` -- Tests that verify local-client.js correctly injects, extracts, and files SIDE-FINDING blocks from Ollama responses, including edge cases around opt-outs and degenerate-response detection.
 - `src/local-client-vote-tags.test.js` -- Tests that verify majorityVote in local-client.js tags each review vote with its provider (cloud or ollama) and the model used, and that caller-supplied answer formats are honored.
-- `src/local-client.js` -- A Node.js wrapper that gives callers a guarded interface to the local Ollama model, handling context and output limits, degenerate-output detection, retries, majority voting, and logging.
+- `src/local-client.js` -- Thin wrapper around the local Ollama HTTP API that adds explicit context and output limits, degenerate-output detection with retries, majority-vote judgment, and failure logging for local model calls.
 - `src/local-client.test.js` -- Unit tests for the 'detectDegenerate()' function in local-client.js, covering empty, truncated, repetitive, and garbage model outputs.
 - `src/local-draft-context-provenance.test.js` -- Test that checks a throwing context-provenance stamp in runPlanPass leaves the draft unblocked, skips setting contextProvenance, and records a non-fatal advisory history event and warning.
 - `src/local-draft-grounding-refresh.test.js` -- Tests for the draft-time grounding-refresh fallback in local-draft.js, checking that it re-grounds stale file references, keeps the retry budget, and escalates when zero or multiple files match.
@@ -878,7 +879,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/model-profile-registry.test.js` -- Tests for the model profile registry module, checking that profiles can be registered, retrieved, duplicate-rejected, cleared, and that override fields are preserved.
 - `src/model-provider.js` -- Selects whether task drafting and voting run on the local Ollama model or Claude, based on per-source settings and model profiles.
 - `src/model-provider.test.js` -- Unit tests verifying how 'model-provider.js' selects between the local and Claude backends per task source, plus reasoning-tier and model-profile precedence.
-- `src/model-resident.js` -- Ensures the local Ollama model is loaded and resident before sending work, using a single-flight warm-up lock so cold loads don't time out and get restarted.
+- `src/model-resident-cloud.test.js` -- Tests that a residency check skips cloud models entirely, sending no question, lock, or warm-up, while still warming up local models.
+- `src/model-resident.js` -- Gates each request on the local Ollama model being resident in memory, using a single-flight warm-up lock so callers never time out mid-load.
 - `src/model-resident.test.js` -- Tests that verify the 'ensureResident' logic in 'model-resident.js', which keeps the 'ornith:35b' model loaded at the correct context size and handles warm-up locking and failures.
 - `src/model-size.js` -- Computes a size tier and node scale for each workflow step's model, from the model's name or a cloud-model assumption, for the Workers graph.
 - `src/model-size.test.js` -- Tests that check how model-size.js parses parameter counts from model tags, applies tier and scale rules for local, cloud, and script models, and picks the smallest model.
@@ -914,7 +916,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## next
 
-- `src/next-claimable-task.js` -- Ranks which task a worker claims next, by priority, operator assignment, critical/premium pins, and lane scope.
+- `src/next-claimable-task.js` -- Ranks queue tasks for a worker to claim, applying operator pins, premium and critical priority, hub tiers, rotation, and node affinity.
 - `src/next-claimable-task.lane-scope.test.js` -- Unit tests for the lane scope filter, checking that tasks are matched or rejected by pinned-worker exemption, project allowlists, and raisedFrom prefixes.
 - `src/next-claimable-task.superseded.test.js` -- Tests that verify superseded records with a "superseded by" replaced-by link are skipped by the task picker, while other records, including operator-pinned ones, remain claimable.
 - `src/next-claimable-task.test.js` -- Unit tests for the next-claimable-task.js module, verifying how workers pick and rank pending tasks, including review-lane and operator-pinned assignment rules.
@@ -1048,16 +1050,17 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/ollama-health.js` -- Fail-fast pre-flight helper that checks whether the local Ollama endpoint is listening via a bare GET, so drafts fail in seconds instead of stalling.
 - `src/ollama-http-host-pause.test.js` -- Tests that verify a paused model host stops Ollama calls for lane workers, both before a request is sent and while one is in flight.
 - `src/ollama-http-lease.test.js` -- It is a Node.js test that verifies no source file outside ollama-http.js makes direct HTTP calls to Ollama's /api/generate or /api/chat endpoints, so all calls go through the GPU arbiter lease.
-- `src/ollama-http.js` -- Shared HTTP POST helper that sends every Ollama request through a GPU arbiter lease, with a 5-minute timeout and classified error codes.
+- `src/ollama-http.js` -- Shared HTTP POST helper for Ollama calls that enforces a 5-minute timeout, acquires GPU arbiter leases, and classifies failures with error codes.
 - `src/ollama-http.test.js` -- Unit tests for the 'postJson()' HTTP helper in 'ollama-http.js', covering extra headers, fresh connections, error handling, and error codes.
 - `src/ollama-proxy.js` -- A streaming pass-through proxy in front of Ollama that forwards requests unchanged and writes a per-call audit log of the calling process.
 - `src/ollama-proxy.test.js` -- Tests for the Ollama proxy in src/ollama-proxy.js, using a stub upstream server to check streaming, client aborts, body passthrough, audit logging, and error handling.
 
 ## one
 
-- `src/one-shot-lane-entries.js` -- Loads one-shot lane entries from per-entry JSON files in a folder, validates and normalizes them as cloud lanes, and deletes a finished lane's leftover files.
-- `src/one-shot-lane.js` -- Starts a new single-task lane on a named model, pins the task to it, and tears the lane down if the task fails to start.
-- `src/one-shot-lane.test.js` -- This test file checks that the one-shot lane feature starts, cancels, and refuses tasks correctly, using a temporary fake setup that never touches the real machine.
+- `src/one-shot-lane-entries.js` -- Reads one-shot lane entry JSON files from a folder, validates and fills in defaults, and returns them as cloud lanes while reporting any skipped files.
+- `src/one-shot-lane-real.test.js` -- This Node test runs a one-shot task through the real runner and local-worker.sh against a stand-in model gateway, to catch the claim and start faults seen on 2026-12-20.
+- `src/one-shot-lane.js` -- It starts a new single-task lane on a named model, pins the task to it, and tears the lane down if the task fails to start within 60 seconds.
+- `src/one-shot-lane.test.js` -- This test file checks the one-shot worker lane feature, covering starting a lane for a queued task, its timeouts and refusals, cancellation, and cleanup.
 
 ## orient
 

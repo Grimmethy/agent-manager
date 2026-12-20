@@ -15,8 +15,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## describe
 
-- `src/wiki-index/describe.js` -- Describes how the wiki-index step generates one-line file summaries via local or cloud Haiku, with safety checks and caching by blob id.
-- `src/wiki-index/describe.test.js` -- Tests the wiki-index describer: it checks that new or changed files get model-written one-line descriptions, failures are recorded as missing, and only private/local model addresses are used.
+- `src/wiki-index/describe.js` -- Writes one description line per file for index pages, using a local model or, for repos marked public, cloud Haiku.
+- `src/wiki-index/describe.test.js` -- This file is a Node.js test suite that checks how describeFiles generates one-line descriptions for files, using a fake model, temporary directories, and assertions on the results.
 
 ## files
 
@@ -76,6 +76,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## other
 
 - `src/wiki-index/fixture.js` -- Test helpers for the wiki index that build temporary git repos and provide stub versions of the wikilink command and push checker.
+- `src/wiki-index/gpu-class.test.js` -- Tests that verify how GPU-class arbiter tickets, local model calls, and turn-taking locks are routed for wiki-index model requests.
 - `src/wiki-index/local-config.test.js` -- Tests that the local JSON config file supplies the index mode and wikilink binary path, with environment variables taking precedence, and that missing, broken, or invalid config falls back to defaults.
 - `src/wiki-index/reach.js` -- Reports how many repo files are reachable within three wiki link steps from the system index, flagging islands and broken links.
 - `src/wiki-index/state.js` -- Stores the wiki index's machine-local settings, state directory, and registered repo list, read from environment variables and a config file.
