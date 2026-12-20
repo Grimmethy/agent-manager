@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { getLanes } = require('./lanes.js');
+const { ollamaLockKey, localOllamaLockKey } = require('./lib/ollama-lock-key.js');
 
 // A throwaway one-shot folder holding the given files (name -> object or raw string). Never reads the real one-shot folder.
 function oneShotFolder(files) {
@@ -56,11 +57,16 @@ test('one-shot: an empty folder adds nothing (output equals the no-folder output
   assert.deepEqual(getLanes(env(oneShotFolder({}))), getLanes(env(NO_FOLDER)));
 });
 
-test('one-shot: a lane sharing OLLAMA_URL with a registry lane is refused by the endpoint rule (registry lane kept)', () => {
+test('one-shot: a lane sharing a gateway address with a configured lane is kept, so an escalation is never dropped', () => {
   const registry = registryFile([{ gpu: 'rx580', ollamaUrl: 'http://gw.example:8080', model: 'm' }]);
-  const lanes = getLanes(env(oneShotFolder({ 'a1.json': CLOUD }), registry));
-  assert.deepEqual(lanes.map((l) => l.id), ['worker-3090', 'worker-rx580']);
-  assert.equal(lanes[1].provider, undefined, 'the kept lane is the registry lane, not the one-shot one');
+  const lanes = getLanes(env(oneShotFolder({ 'a1.json': CLOUD, 'a2.json': CLOUD }), registry));
+  assert.deepEqual(lanes.map((l) => l.id), ['worker-3090', 'worker-rx580', 'worker-once1', 'worker-once2']);
+});
+
+test('one-shot: a one-shot lane has its own lock key, so it never waits behind the lane whose gateway it shares', () => {
+  const shared = { OLLAMA_URL: 'http://gw.example:8080' };
+  assert.equal(localOllamaLockKey({ ...shared, AGENT_MANAGER_INSTANCE_ID: 'worker-rx580' }), ollamaLockKey(shared.OLLAMA_URL));
+  assert.equal(localOllamaLockKey({ ...shared, AGENT_MANAGER_INSTANCE_ID: 'worker-once7' }), `${ollamaLockKey(shared.OLLAMA_URL)}-worker-once7`);
 });
 
 test('one-shot: an invalid file is skipped and a valid sibling survives', () => {

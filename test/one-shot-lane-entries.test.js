@@ -63,13 +63,13 @@ test('a file that fails validation is skipped with a reason', () => {
   assert.deepEqual(skipped, [{ file: 'x-1.json', reason: 'preempt-must-be-never' }]);
 });
 
-test('six valid files return five entries and one over-limit skip', () => {
+test('every valid file is returned: there is no limit on one-shot lanes', () => {
   const dir = tmpDir();
   for (let i = 1; i <= 6; i++) writeEntry(dir, `item-${i}.json`, {});
   const { entries, skipped } = readOneShotEntries({ AGENT_MANAGER_ONE_SHOT_DIR: dir });
-  assert.equal(entries.length, 5);
-  assert.deepEqual(entries.map((e) => e.id), ['worker-once1', 'worker-once2', 'worker-once3', 'worker-once4', 'worker-once5']);
-  assert.deepEqual(skipped, [{ file: 'item-6.json', reason: 'over-limit' }]);
+  assert.equal(entries.length, 6);
+  assert.deepEqual(entries.map((e) => e.id), ['worker-once1', 'worker-once2', 'worker-once3', 'worker-once4', 'worker-once5', 'worker-once6']);
+  assert.deepEqual(skipped, []);
 });
 
 test('non-json files and subdirectories are ignored', () => {
