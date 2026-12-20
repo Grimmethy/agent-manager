@@ -6,6 +6,7 @@
 // Settings (environment):
 //   WIKI_INDEX                  off | dry-run | on; default dry-run (on only after three clean runs)
 //   WIKI_INDEX_STATE_DIR        default ~/.local/state/agent-manager/wiki-index
+//   WIKI_INDEX_CONFIG           repos stated public, whose descriptions cloud Haiku writes (src/wiki-index/cloud.js); default none
 //   AGENT_MANAGER_PROJECTS_PATH the projects list; default this checkout's projects.json
 
 const fs = require('fs');
