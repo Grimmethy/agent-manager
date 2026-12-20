@@ -85,7 +85,7 @@
 - [[doc/index/agent-manager-src-search-adapters|src/search/adapters/]] -- 7 files
 - [[doc/index/agent-manager-src-test|src/test/]] -- 1 file
 - [[doc/index/agent-manager-src-utils|src/utils/]] -- 2 files
-- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 24 files
+- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 25 files
 - [[doc/index/agent-manager-src-wok|src/wok/]] -- 1 file
 - [[doc/index/agent-manager-src-workers|src/workers/]] -- 3 files
 - [[doc/index/agent-manager-test|test/]] -- 169 files
