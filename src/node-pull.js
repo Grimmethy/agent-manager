@@ -227,6 +227,68 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
   }
 }
 
+// Targeted pull (FF-10): claim and fetch exactly one named task now. No debounce, no backoff state, no worker-free gate, no timer.
+// Returns { taskId, result, reason }: 'found' (written to queue/adhoc/ stamped leasedTo), 'held' (already held here or already queued), or 'refused' (wok or the request refused it; reason is the reason). Never throws.
+async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
+  const d = resolveDeps(deps);
+  const refused = (reason) => ({ taskId, result: 'refused', reason });
+  let claimed = false;
+  let claimUrl = '';
+  let token = '';
+  let nodeId = '';
+  try {
+    if (!taskId) return refused('no task id given');
+    let held = [];
+    try { held = d.heldIds(); } catch (e) { held = []; }
+    if (Array.isArray(held) && held.includes(taskId)) return { taskId, result: 'held', reason: 'already held by this node' };
+    claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
+    if (!claimUrl) return refused('AGENT_MANAGER_CLAIM_URL is not set');
+    const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+    if (!pipelineDir) return refused('AGENT_MANAGER_PIPELINE_DIR is not set');
+    nodeId = String(env.AGENT_MANAGER_NODE_ID || '').trim();
+    if (!nodeId) return refused('AGENT_MANAGER_NODE_ID is not set');
+    try {
+      token = readToken(String(env.AGENT_MANAGER_NODE_TOKEN_FILE || '').trim());
+    } catch (e) {
+      return refused('cannot read node token file');
+    }
+    const drift = checkDrift({ codeSha: d.codeSha, masterSha: d.masterSha, maxBehind: readMaxBehind(), countBehind: d.countBehind });
+    if (drift.allow === false) return refused(drift.message);
+    const res = await d.fetch(claimUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id: nodeId, task: taskId }),
+      signal: AbortSignal.timeout(CLAIM_TIMEOUT_MS),
+    });
+    if (!res || !res.ok) return refused(`claim request failed with HTTP ${res ? res.status : 'no response'}`);
+    const body = await res.json();
+    if (!body || body.ok !== true) return refused((body && body.reason) || 'claim response was not ok');
+    if (!body.task || body.task.id !== taskId) return refused(body.reason || `wok did not hand out task ${taskId}`);
+    claimed = true;
+    const remoteUrl = String((body.repo && body.repo.remoteUrl) || '').trim();
+    if (!remoteUrl) {
+      await releaseLease(d, claimUrl, token, nodeId, taskId);
+      claimed = false;
+      return refused(`claim response has no repo.remoteUrl (task ${taskId})`);
+    }
+    const ensured = await d.ensureRepo({ remoteUrl });
+    await ensureTaskTargetRepo(d, body.task, remoteUrl);
+    const record = { ...body.task, leasedTo: nodeId };
+    if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
+    else delete record.nodeRepoPath;
+    if (body.task.pinnedWorker === nodeId) {
+      try { d.archiveOldCopies(pipelineDir, taskId, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${taskId}: ${errorMessage(e)}`); }
+    }
+    if (!d.writeAdhoc(pipelineDir, record)) return { taskId, result: 'held', reason: `task ${taskId} is already queued` };
+    d.log(`node-pull: took task ${taskId} (targeted)`);
+    claimed = false;
+    return { taskId, result: 'found', reason: null };
+  } catch (e) {
+    if (claimed) await releaseLease(d, claimUrl, token, nodeId, taskId);
+    return refused(errorMessage(e));
+  }
+}
+
 // Daemon: one pull at start, then one pull per (debounced) change in queue/adhoc/ while the worker is free and not paused,
 // with pulls serialized and backoff or retryAfterSec gates honored through a single re-armed timer.
 function startDaemon({ env = process.env, deps = {} } = {}) {
@@ -376,8 +438,22 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 }
 
-module.exports = { pullOnce, makeState, startDaemon, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
+module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
 
+// Targeted pull (FF-10): node src/node-pull.js --task <id> claims and fetches that one task now and prints one JSON line { taskId, result, reason }.
+if (require.main === module && process.argv.includes('--task')) {
+  const at = process.argv.indexOf('--task');
+  const taskId = process.argv[at + 1];
+  if (!taskId || taskId.startsWith('--')) {
+    process.stderr.write('node-pull: --task needs a task id\n');
+    process.exitCode = 1;
+  } else {
+    const deps = { ensureRepo: require('./node-pull-entry.js').buildDaemonDeps(process.env).ensureRepo };
+    pullTaskOnce({ taskId, env: process.env, deps }).then((r) => {
+      process.stdout.write(JSON.stringify(r) + '\n');
+    });
+  }
+}
 if (require.main === module && process.argv.includes('--daemon')) {
   // The real dependencies (repo on demand, one claimed task at a time, pause marker, class filter) live in src/node-pull-entry.js.
   startDaemon({ env: process.env, deps: require('./node-pull-entry.js').buildDaemonDeps(process.env) });
