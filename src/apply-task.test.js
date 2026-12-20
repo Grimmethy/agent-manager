@@ -152,6 +152,21 @@ test('a pre-existing stale branch with the same name is deleted before creating 
   assert.equal(deleteCall.args[0], 'agent/test-task-1');
 });
 
+// task.firstBuild (first-build.js): the pushed branch head is written when the pushed change is the record's first build, on both push paths.
+test('the pushed branch head is kept on the first build, for a fresh push and for a kept branch pushed again', () => {
+  const digest = (t) => require('crypto').createHash('sha256').update(t).digest('hex');
+  const runner = () => ({ ...createFakeGitRunner(), headSha: (name) => `head-of-${name}` });
+  const task = baseTask();
+  task.firstBuild = { built: true, from: 'edit-set', headSha: null, sourceSha256: digest(task.implementResponse) };
+  applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: runner() });
+  assert.equal(task.firstBuild.headSha, 'head-of-agent/test-task-1');
+
+  const kept = baseTask({ pushPending: { branch: 'agent/kept' } });
+  kept.firstBuild = { built: true, from: 'edit-set', headSha: null, sourceSha256: digest(kept.implementResponse) };
+  applyTask(kept, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: { ...runner(), branchExists: () => true } });
+  assert.equal(kept.firstBuild.headSha, 'head-of-agent/kept');
+});
+
 test('skipPush ("Implement" mode): still pushes the branch (durability), but stays checked out on it instead of returning to main', () => {
   const gitRunner = createFakeGitRunner();
   const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner, skipPush: true });

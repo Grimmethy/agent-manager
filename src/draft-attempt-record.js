@@ -43,6 +43,8 @@
 // plan-reuse seed reads task.lastGoodPlan (a top-level field it maintains itself,
 // never collapsed) as its durable source, not these records.
 
+const { startAttempt, noteAttemptDiff, stampFirstBuild } = require('./first-build.js');
+
 const PLAN_TEXT_CAP = 6000;
 const RESPONSE_TEXT_CAP = 4000;
 const DIFF_TEXT_CAP = 8000;
@@ -200,7 +202,7 @@ function summariseToolCalls(toolCallLog) {
 // counting up across the task's whole life, exactly like priorRejectionFeedback.
 function beginDraftAttempt(task) {
   const prior = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
-  return {
+  const attempt = {
     at: new Date().toISOString(),
     attemptNo: prior.length + 1,
     // The lane (worker instance) that ran this attempt -- lets reject-retry-check.js steer a task away from a lane it degenerated on.
@@ -210,6 +212,8 @@ function beginDraftAttempt(task) {
     tiers: [],
     factCheckWarnings: [],
   };
+  startAttempt(task, attempt);
+  return attempt;
 }
 
 // The plan pass produced (or failed to produce) a plan. `info` is one of
@@ -334,6 +338,7 @@ function recordTier(attempt, info = {}) {
     const diff = String(info.rawDiff);
     rec.rawDiffChars = diff.length;
     rec.rawDiff = cap(diff, DIFF_TEXT_CAP);
+    noteAttemptDiff(attempt, diff);
   }
   if (info.turnsUsed != null) rec.turnsUsed = info.turnsUsed;
   const tools = summariseToolCalls(info.toolCallLog);
@@ -404,6 +409,8 @@ function finalizeDraftAttempt(task, attempt, result, { emitHistory } = {}) {
   attempt.finishedAt = new Date().toISOString();
 
   if (!task) return;
+  // Before the persist hook below, so the first build's facts reach disk with the attempt record.
+  stampFirstBuild(task, attempt);
   task.draftAttempts = Array.isArray(task.draftAttempts) ? task.draftAttempts : [];
   task.draftAttempts.push(attempt);
   collapseOldAttempts(task.draftAttempts);
