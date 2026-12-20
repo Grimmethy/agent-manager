@@ -16,139 +16,29 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const { execFileSync } = require('child_process');
 const path = require('path');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const DOC_PATH = path.join(REPO_ROOT, 'docs', 'agents', 'codebase-map.md');
 
-// The doc's own stated shorthand (see its header): a bare `app.py` means
-// python/dashboard/app.py, and a bare `*.js` filename with no directory means
-// python/dashboard/static/js/<name>.js. Every other backtick-quoted path is already
-// repo-root-relative in full.
-function resolveShorthand(citedPath) {
-  if (citedPath === 'app.py') return 'python/dashboard/app.py';
-  if (/^[A-Za-z0-9_-]+\.js$/.test(citedPath)) return path.posix.join('python/dashboard/static/js', citedPath);
-  return citedPath;
-}
+// The checks themselves live in src/codebase-map-check.js, so one definition of a fresh map exists for every repo. This file holds
+// the assertions about this repo's map, and binds the shared finders to this repo and its shorthand file.
+const check = require('./codebase-map-check.js');
+const { extractCitedPaths, extractCitedAnchors, extractCitedRanges, extractContextRows, findUnresolvedContext } = check;
 
-// Extracts every backtick-quoted, extensioned, path-shaped token from the doc. Requires
-// a recognized extension so a function-call snippet like `renderBranchesTab()` (no
-// extension) or the header's own `<name>.js` placeholder (angle brackets excluded by the
-// character class) never matches -- the doc's table format deliberately keeps file
-// citations free of trailing `()` for exactly this reason.
-// A cited path that does not exist is a stale row, EXCEPT a host-local file that git ignores (the map says so for plugins.json): it
-// exists in the live checkout but never in a clean clone or worktree, so demanding it would make this test red in every automated
-// context. Only a path git itself reports as ignored is skipped; if git is unavailable nothing is skipped.
-function isGitIgnored(relPath) {
-  try {
-    execFileSync('git', ['-C', REPO_ROOT, 'check-ignore', '-q', relPath], { stdio: 'ignore' });
-    return true;
-  } catch { return false; }
-}
+const SHORTHAND = check.loadShorthand(REPO_ROOT).rules;
+const resolveShorthand = (citedPath) => check.resolveShorthand(citedPath, SHORTHAND);
+const isGitIgnored = (relPath) => check.isGitIgnored(REPO_ROOT, relPath);
+const withShorthand = (finder) => (items, deps) => finder(items, { ...deps, resolve: resolveShorthand });
+const findMissingCitations = withShorthand(check.findMissingCitations);
+const findDriftedSymbols = withShorthand(check.findDriftedSymbols);
+const findOverrunRanges = withShorthand(check.findOverrunRanges);
 
-function findMissingCitations(cited, { exists, ignored }) {
-  const missing = [];
-  for (const citedPath of cited) {
-    const resolved = resolveShorthand(citedPath);
-    if (exists(resolved) || ignored(resolved)) continue;
-    missing.push(`${citedPath} -> ${resolved}`);
-  }
-  return missing;
-}
-
-// A citation may carry an optional anchor after the range: `path:start-end#symbol` or `path#symbol`, where symbol is a function or
-// class name or a dotted `Class.method` (see the map's "Anchors" paragraph). The suffix MUST be accepted here: the pattern below
-// matches the whole backtick span, so without it an anchored citation would not fail this test, it would silently not match and its
-// file would stop being checked at all.
-function extractCitedPaths(markdown) {
-  const backtickSpans = markdown.match(/`[^`]+`/g) || [];
-  const paths = new Set();
-  for (const span of backtickSpans) {
-    const content = span.slice(1, -1);
-    const m = content.match(/^([A-Za-z0-9_./-]+\.(?:js|py|md|json))(?::[\d,\s-]+)?(?:#[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)?$/);
-    if (m) paths.add(m[1]);
-  }
-  return [...paths];
-}
-
-// Same backtick scan as extractCitedPaths, but keeps the #symbol anchor. Only spans that carry an anchor are returned.
-function extractCitedAnchors(markdown) {
-  const backtickSpans = markdown.match(/`[^`]+`/g) || [];
-  const anchors = new Map();
-  for (const span of backtickSpans) {
-    const content = span.slice(1, -1);
-    const m = content.match(/^([A-Za-z0-9_./-]+\.(?:js|py|md|json))(?::[\d,\s-]+)?#([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)$/);
-    if (m) anchors.set(`${m[1]}#${m[2]}`, { path: m[1], symbol: m[2] });
-  }
-  return [...anchors.values()];
-}
-
-function escapeRegex(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-// Definition-shaped match, not a full parse: `function NAME`, `class NAME`, `def NAME`, `const|let|var NAME`, or `NAME(`/`NAME =`/`NAME:`
-// (method or property definitions).
-function definesSymbol(source, name) {
-  const n = escapeRegex(name);
-  return new RegExp(`(?:function|class|def|const|let|var)\\s+${n}\\b|\\b${n}\\s*[(=:]`).test(source);
-}
-
-// Returns drifted anchor rows. A dotted Class.method needs both segments. Ignored (host-local) paths and unreadable files are skipped
-// here; the existence test already reports a missing file.
-function findDriftedSymbols(anchors, { read, ignored }) {
-  const drifted = [];
-  for (const { path: citedPath, symbol } of anchors) {
-    const resolved = resolveShorthand(citedPath);
-    if (ignored(resolved)) continue;
-    const source = read(resolved);
-    if (source == null) continue;
-    const ok = symbol.split('.').every((seg) => definesSymbol(source, seg));
-    if (!ok) drifted.push(`${citedPath}#${symbol} -> ${resolved}`);
-  }
-  return drifted;
-}
+// This repo's map as the shared check answers it. The links are asked about in their own test, which needs the built resolver.
+const answer = check.checkCodebaseMap(REPO_ROOT, { wikilinkBin: '' });
 
 // Ratchet: the number of cited line ranges (one per citation, so a range cited in two rows counts twice) that run past the end of their file, as measured on master by this check. Lower it as the map worker fixes rows; never raise it. Measured figure is 18 (the task's 14 was stale).
 const KNOWN_OVERRUN_CEILING = 18;
-
-// Every path:start-end span in the doc (including the multi-range form path:5, 9-12 and anchored path:start-end#symbol spans) as { path, start, end }.
-// A single-line citation path:N yields start === end.
-function extractCitedRanges(markdown) {
-  const backtickSpans = markdown.match(/`[^`]+`/g) || [];
-  const ranges = [];
-  for (const span of backtickSpans) {
-    const content = span.slice(1, -1);
-    const m = content.match(/^([A-Za-z0-9_./-]+\.(?:js|py|md|json)):([\d,\s-]+?)(?:#[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)?$/);
-    if (!m) continue;
-    for (const part of m[2].split(',')) {
-      const r = part.trim().match(/^(\d+)(?:-(\d+))?$/);
-      if (!r) continue;
-      const start = Number(r[1]);
-      const end = r[2] === undefined ? start : Number(r[2]);
-      ranges.push({ path: m[1], start, end });
-    }
-  }
-  return ranges;
-}
-
-// Reports every cited range whose end line is past the number of lines in its resolved file. Ignored (host-local) and unreadable files are skipped.
-function findOverrunRanges(ranges, { read, ignored }) {
-  const overruns = [];
-  for (const range of ranges) {
-    const resolved = resolveShorthand(range.path);
-    if (ignored(resolved)) continue;
-    const source = read(resolved);
-    if (source == null) continue;
-    const lines = source.split('\n');
-    if (lines[lines.length - 1] === '') lines.pop();
-    if (range.end > lines.length) {
-      overruns.push(`${range.path}:${range.start}-${range.end} -> ${resolved} (file has ${lines.length} lines)`);
-    }
-  }
-  return overruns;
-}
 
 // Counted, ratcheting check: fails only above KNOWN_OVERRUN_CEILING and prints every overrun.
 test('cited line ranges past the end of their file stay within KNOWN_OVERRUN_CEILING', () => {
@@ -156,8 +46,8 @@ test('cited line ranges past the end of their file stay within KNOWN_OVERRUN_CEI
   const ranges = extractCitedRanges(markdown);
   assert.ok(ranges.length > 10, `expected to extract a substantial number of cited ranges, got ${ranges.length} -- extraction regex may be broken`);
 
-  const read = (rel) => { try { return fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'); } catch { return null; } };
-  const overruns = findOverrunRanges(ranges, { read, ignored: isGitIgnored });
+  assert.equal(answer.map, 'present');
+  const overruns = answer.overruns;
   const list = overruns.join('\n');
   assert.ok(overruns.length <= KNOWN_OVERRUN_CEILING, `${overruns.length} cited line range(s) run past the end of their file, above KNOWN_OVERRUN_CEILING=${KNOWN_OVERRUN_CEILING} -- fix the rows, then lower the ceiling:\n${list}`);
   if (overruns.length > 0) console.warn(`codebase-map.md: ${overruns.length} cited line range(s) run past the end of their file (within KNOWN_OVERRUN_CEILING=${KNOWN_OVERRUN_CEILING}):\n${list}`);
@@ -195,7 +85,8 @@ test('every file path cited in docs/agents/codebase-map.md still exists', () => 
   const cited = extractCitedPaths(markdown);
   assert.ok(cited.length > 10, `expected to extract a substantial number of cited paths, got ${cited.length} -- extraction regex may be broken`);
 
-  const missing = findMissingCitations(cited, { exists: (rel) => fs.existsSync(path.join(REPO_ROOT, rel)), ignored: isGitIgnored });
+  assert.equal(answer.map, 'present');
+  const missing = answer.missing;
   assert.deepEqual(missing, [], `codebase-map.md cites path(s) that no longer exist -- fix or remove the row:\n${missing.join('\n')}`);
 });
 
@@ -250,10 +141,8 @@ test('findMissingCitations skips a missing path only when it is git-ignored (hos
 });
 
 test('every #symbol anchor cited in docs/agents/codebase-map.md still appears in its file', () => {
-  const markdown = fs.readFileSync(DOC_PATH, 'utf8');
-  const anchors = extractCitedAnchors(markdown);
-  const read = (rel) => { try { return fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'); } catch { return null; } };
-  const drifted = findDriftedSymbols(anchors, { read, ignored: isGitIgnored });
+  assert.equal(answer.map, 'present');
+  const drifted = answer.drifted;
   assert.deepEqual(drifted, [], `codebase-map.md has #symbol anchor(s) whose symbol is no longer defined in the cited file -- fix the symbol name or move the range:\n${drifted.join('\n')}`);
 });
 
@@ -276,44 +165,6 @@ test('isGitIgnored is true for the real host-local plugins.json and false for a 
 
 // ---- Context column: slugs only, and each one resolves to exactly one page (FF-8 of context-system-core) ----
 
-const SLUG_LINK = /^\[\[((?:skill|ff|mem|doc|vault)\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*)\]\]$/;
-
-// Every data row of every table that has a `Context` header: { label, cell, slugs, bad }. `bad` lists the parts of the cell that are not a plain [[slug]] link.
-function extractContextRows(markdown) {
-  const rows = [];
-  let fromEnd = -1; // the Context column's place counted from the END of the row, so a stray `|` inside a cell does not move it
-  for (const line of markdown.split('\n')) {
-    if (!/^\s*\|/.test(line)) { fromEnd = -1; continue; }
-    const cells = line.split('|').slice(1, -1).map((c) => c.trim());
-    if (cells.length && cells.every((c) => /^:?-{2,}:?$/.test(c))) continue;
-    const at = cells.indexOf('Context');
-    if (at >= 0) { fromEnd = cells.length - 1 - at; continue; }
-    if (fromEnd < 0 || fromEnd >= cells.length) continue;
-    const cell = cells[cells.length - 1 - fromEnd];
-    const parts = cell === '\u2014' || cell === '' ? [] : cell.split(/\s+/);
-    const slugs = [];
-    const bad = [];
-    for (const part of parts) {
-      const m = part.match(SLUG_LINK);
-      if (m) slugs.push(m[1]); else bad.push(part);
-    }
-    rows.push({ label: cells[0].replace(/`/g, ''), cell, slugs, bad });
-  }
-  return rows;
-}
-
-// Pure: `resolve(slug)` answers { ok, error }. Returns one line per slug that does not resolve, naming the row.
-function findUnresolvedContext(rows, resolve) {
-  const out = [];
-  for (const r of rows) {
-    for (const slug of r.slugs) {
-      const a = resolve(slug);
-      if (!a.ok) out.push(`row "${r.label}": [[${slug}]] does not resolve (${a.error})`);
-    }
-  }
-  return out;
-}
-
 test('extractContextRows reads the Context column of each table, slugs only', () => {
   const md = ['| Tab | Note | Context |', '|---|---|---|', '| A | x | [[doc/a]] [[skill/b/c]] |', '| B | y | \u2014 |', '| C | z | see [[doc/a]] and Doc/A |', '', '| Other | Note |', '|---|---|', '| D | not a context table |'].join('\n');
   const rows = extractContextRows(md);
@@ -335,7 +186,7 @@ test('the Context column of docs/agents/codebase-map.md holds only well formed [
   const markdown = fs.readFileSync(DOC_PATH, 'utf8');
   const rows = extractContextRows(markdown);
   assert.ok(rows.length >= 20, `expected the Context column on the map's table rows, got ${rows.length} -- the header or the parser changed`);
-  const bad = rows.filter((r) => r.bad.length).map((r) => `row "${r.label}": not a plain [[slug]]: ${r.bad.join(' ')}`);
+  const bad = answer.links.malformed;
   assert.deepEqual(bad, [], 'Context cells hold [[slug]] links only:\n' + bad.join('\n'));
 });
 
@@ -345,25 +196,7 @@ const resolverMissing = !process.env.WIKILINK_BIN ? 'WIKILINK_BIN is not set (pa
     : false;
 
 test('every slug in the Context column resolves to exactly one page', { skip: resolverMissing }, () => {
-  const { spawnSync } = require('child_process');
-  const os = require('os');
-  const bin = process.env.WIKILINK_BIN;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'map-context-'));
-  try {
-    const roots = ['--root', `doc=${path.join(REPO_ROOT, 'docs')}`];
-    if (process.env.WIKILINK_SKILLS_DIR) roots.push('--root', `skill=${process.env.WIKILINK_SKILLS_DIR}`);
-    const reg = path.join(tmp, 'registry.txt');
-    const built = spawnSync(bin, [...roots, '--out', reg, 'registry-build'], { encoding: 'utf8' });
-    assert.equal(built.status, 0, 'registry-build failed: ' + built.stdout + built.stderr);
-    const resolve = (slug) => {
-      const r = spawnSync(bin, ['--registry', reg, ...roots, '--no-text', 'resolve', slug], { encoding: 'utf8' });
-      let j = {};
-      try { j = JSON.parse(r.stdout); } catch { /* an unreadable answer is a failure below */ }
-      return r.status === 0 && j.ok !== false ? { ok: true } : { ok: false, error: j.error || r.stderr.trim() || 'no answer' };
-    };
-    const problems = findUnresolvedContext(extractContextRows(fs.readFileSync(DOC_PATH, 'utf8')), resolve);
-    assert.deepEqual(problems, [], 'Context slugs that do not resolve to a page:\n' + problems.join('\n'));
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  const { links } = check.checkCodebaseMap(REPO_ROOT, { wikilinkBin: process.env.WIKILINK_BIN, skillsDir: process.env.WIKILINK_SKILLS_DIR || '' });
+  assert.equal(links.checked, true, links.reason);
+  assert.deepEqual(links.unresolved, [], 'Context slugs that do not resolve to a page:\n' + links.unresolved.join('\n'));
 });

@@ -16,7 +16,7 @@ for X," nothing else.
 `python/dashboard/static/js/<name>.js`. Every other path is repo-root-relative in full: a script under `scripts/` or a Python file under
 `python/dashboard/routes/` needs its whole path (a bare policy.js would resolve to the dashboard's static folder and fail the freshness test), and a
 file in another repo is not backticked at all, because the test only knows this tree.
-`src/codebase-map-freshness.test.js` knows both shorthand rules.
+The two rules are data in `docs/agents/codebase-map-shorthand.json`; `src/codebase-map-check.js` checks any repo's map (files, ranges, anchors, Context links) and `src/codebase-map-freshness.test.js` holds this repo's assertions on it.
 
 Design docs (not code maps) that sit alongside this one: `docs/agents/research-loop.md` covers how 'look into X' entries and concept links would become sourced research briefs, and where that loop should live.
 
