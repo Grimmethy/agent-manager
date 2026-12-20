@@ -214,3 +214,75 @@ test('P-5 gate: a skill file without P-5 behaves as before', async () => {
   assert.equal(prompts.length, 1);
   assert.equal(task.needsClarification, undefined);
 });
+
+// 2026-12-13: a plan that creates a new non-Rust module always carries the P-2 line (deterministic fix, no model call).
+const NEW_JS_STEPS = '1. Create src/widget-cache.js with the cache update function that records the new value correctly.\n'
+  + '2. Add src/widget-cache.test.js that calls the update twice and asserts the second value is kept.\n'
+  + '3. Run the test module and confirm both cases pass without touching any other behaviour at all.\n';
+const NEW_JS_PLAN = `${NEW_JS_STEPS}\n## Principles\nP-1: the file change wakes it\nnot applicable: P-2\n\nCRITERIA:\n- the test passes\n`;
+
+test('P-2: the prompt tells the planner to name the language and why', () => {
+  const block = buildPrinciplesPromptBlock(parsePrinciplesFile(SKILL));
+  assert.match(block, /the P-2 line must name the language and why.*P-2: JavaScript, because this repo is JavaScript/);
+});
+
+test('P-2: a plan creating a new .js module without a P-2 line gets one, once, before review; no model call', async () => {
+  fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+  const { task, prompts } = await draft([NEW_JS_PLAN]);
+  assert.equal(prompts.length, 1); // no send-back: the fix is deterministic
+  assert.equal(task.needsClarification, undefined);
+  assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript \(new module: src\/widget-cache\.js\)$/m);
+  assert.doesNotMatch(task.planResponse, /not applicable: P-2/);
+  assert.equal(task.plan.principles.find((p) => p.id === 'P-2').answer.startsWith('JavaScript, because this repo is JavaScript'), true);
+  assert.equal(task.plan.principles.filter((p) => p.id === 'P-2').length, 1);
+  assert.ok(task.history.some((h) => /added the P-2 line/.test(h.detail || '')));
+});
+
+test('P-2: a plan that already cites P-2 is left alone; an existing module or only a test file adds nothing', () => {
+  const { ensureP2Line } = require('./plan-principles.js');
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'old.js'), '');
+  const ids = ['P-1', 'P-2'];
+  const cited = NEW_JS_PLAN.replace('not applicable: P-2', 'P-2: JavaScript, because the repo is JS');
+  assert.equal(ensureP2Line(cited, { repoRoot: dir, knownIds: ids }).added, false);
+  const existing = NEW_JS_PLAN.replace(/widget-cache\.js/g, 'old.js');
+  assert.equal(ensureP2Line(existing, { repoRoot: dir, knownIds: ids }).added, false);
+  const testOnly = NEW_JS_PLAN.replace('Create src/widget-cache.js', 'Edit the cache').replace(/src\/widget-cache\.js/g, 'the cache');
+  assert.equal(ensureP2Line(testOnly, { repoRoot: dir, knownIds: ids }).added, false);
+  assert.equal(ensureP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ['P-1'] }).added, false); // skill file has no P-2
+  assert.equal(ensureP2Line(NEW_JS_PLAN, { repoRoot: undefined, knownIds: ids }).added, false);
+});
+
+test('P-2: a P-2 line kept when other principles share the not-applicable line', () => {
+  const { ensureP2Line } = require('./plan-principles.js');
+  const plan = NEW_JS_PLAN.replace('not applicable: P-2', 'not applicable: P-2, P-5');
+  const out = ensureP2Line(plan, { repoRoot: dir, knownIds: ['P-1', 'P-2', 'P-5'] });
+  assert.equal(out.added, true);
+  assert.match(out.text, /not applicable: P-5/);
+  assert.doesNotMatch(out.text, /not applicable:.*P-2/);
+});
+
+test('P-2: an absolute path counts as its path under the repo, and a path outside the repo is ignored', () => {
+  const { plannedNewNonRustModules } = require('./plan-principles.js');
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'old.js'), '');
+  const existing = `1. Edit ${path.join(dir, 'src', 'old.js')} to keep the value.`;
+  assert.deepEqual(plannedNewNonRustModules(existing, dir), []);
+  const created = `1. Create ${path.join(dir, 'src', 'fresh.js')} for the value.`;
+  assert.deepEqual(plannedNewNonRustModules(created, dir), ['src/fresh.js']);
+  const outside = '1. Read /srv/other-repo/src/helper.js for the pattern.';
+  assert.deepEqual(plannedNewNonRustModules(outside, dir), []);
+});
+
+test('P-2: a section-only answer after a send-back gets the P-2 line on the appended plan', async () => {
+  fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+  const first = `${NEW_JS_STEPS}\nCRITERIA:\n- the test passes\n`;
+  const sectionOnly = '## Principles\nP-1: the file change wakes it\n';
+  const { task, prompts } = await draft([first, sectionOnly]);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /Answer with ONLY the '## Principles' section/);
+  assert.equal(task.needsClarification, undefined);
+  assert.match(task.planResponse, /Create src\/widget-cache\.js/);
+  assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript/m);
+  assert.deepEqual(task.plan.principles.map((p) => p.id).sort(), ['P-1', 'P-2']);
+});

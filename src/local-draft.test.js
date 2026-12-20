@@ -1,5 +1,8 @@
 'use strict';
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
+// No stats writes from stub drafts: each default recordCall starts model-stats-db.js and commits to sqlite, hundreds of times
+// in this file, and on a busy disk that alone ran past the branch check's 300 s limit. Stubbed before local-draft.js takes it.
+require('./model-stats-client.js').recordCall = () => 'stub-call-id';
 
 // Focused tests for the real plan/implement lock split (2026-08-22, Grimmethy: "build it
 // now" -- see single-flight-lock.js's own header for the full incident this fixes). NOT
