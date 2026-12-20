@@ -32,7 +32,7 @@ function reset() { try { fs.unlinkSync(slotFile); } catch { /* none */ } }
 
 test('setCritical stores the project that holds the task', () => {
   reset();
-  const r = cs.setCritical({ type: 'task', id: 'T-CRIT', setBy: 't' }, homePipe);
+  const r = cs.setCritical({ type: 'task', id: 'T-CRIT', setBy: 'operator-ui' }, homePipe);
   assert.strictEqual(r.ok, true);
   assert.strictEqual(JSON.parse(fs.readFileSync(slotFile, 'utf8')).project, otherRepo);
   assert.strictEqual(cs.readCritical(homePipe).project, otherRepo);
