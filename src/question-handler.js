@@ -1,0 +1,143 @@
+'use strict';
+
+// The manager worker (Feature Forge 'Questions and work go up a chain...', owner 2026-12-20). A lane that claims a question runs this instead of
+// drafting a diff: one claim, one question, one model call with the holder's role page, one decision, recorded with question.decide on the claimed
+// record (answerQuestion and passUp refuse a record a lane holds). local-worker.sh then places the record with `question.js settle`.
+//
+// The model call goes through the lane's own provider (local by default). A bad reply throws and changes nothing, so the worker's normal
+// draft-failure accounting applies and a stuck question ends in blocked/, where the question list shows the reason.
+//
+// Who may deliver an answer:
+//   a manager below the CEO   no one has counted its clean answers yet, so every answer goes up to the CEO as a suggestion to confirm or correct
+//   the CEO                   delivered
+//   an owner-only kind        goes to the owner, whatever the reply says to do (the kinds are src/chain.json)
+//
+// Role page: <QUESTION_ROLE_SKILLS_DIR>/<role>/SKILL.md, else ~/.claude/skills/<role>/SKILL.md.
+
+const fs = require('fs');
+const path = require('path');
+const { registerTaskSource } = require('./task-source-registry.js');
+const { registerScriptHandler } = require('./script-handler-registry.js');
+const { appendHistoryEvent } = require('./task-history.js');
+const { readChain, nextHolder, isOwnerOnly } = require('./chain.js');
+const questions = require('./question.js');
+
+const OWNER = 'owner';
+const OTHER_KIND = 'other';
+
+function rolePageOf(role, env = process.env) {
+  const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
+  const dir = set || (env.HOME ? path.join(env.HOME, '.claude', 'skills') : '');
+  if (!dir) throw new Error('question worker: no role page folder (set QUESTION_ROLE_SKILLS_DIR or HOME)');
+  return path.join(dir, role, 'SKILL.md');
+}
+
+// A missing page is an error: a manager answering without its page would be answering from nothing.
+function readRolePage(role, env = process.env) {
+  const page = fs.readFileSync(rolePageOf(role, env), 'utf8');
+  if (role !== 'ceo') return page;
+  // The ceo page is long; the CEO worker already picks the sections it decides by. Required here, not at the top: concern-handler loads this file.
+  return require('./concern-handler.js').skillSections(page) || page;
+}
+
+function buildPrompt(task, page) {
+  const q = task.question;
+  const trail = q.passes.map((p) => `- ${p.from} passed it to ${p.to}: ${p.reason}${p.recommendation ? `\n  Suggested answer: ${p.recommendation}` : ''}`);
+  return [
+    `You are the ${q.holder}. Answer ONE question, or pass it up. Do not do the work it is about.`,
+    '',
+    '=== YOUR ROLE PAGE ===',
+    page,
+    '',
+    '=== PAST ANSWERS ===',
+    '(no saved answers yet)',
+    '',
+    `=== THE QUESTION, from a ${q.fromRole} ===`,
+    `Title: ${task.title}`,
+    task.promptContext.rawText,
+    '',
+    '=== WHAT HAS HAPPENED TO IT ===',
+    trail.length ? trail.join('\n') : '(nothing yet)',
+    '',
+    '=== REPLY ===',
+    `First give "kind": one of ${readChain().ownerOnlyKinds.join(', ')}, or ${OTHER_KIND}. Every kind except ${OTHER_KIND} is for the owner to decide.`,
+    'Then choose exactly one "action":',
+    '- "answer": give "answer" (what the asker should do) and "basis" (the rule, past answer or fact in the text above that settles it).',
+    '- "up": you cannot settle it from what is above. Give "reason" and "recommendation" (the answer you would give).',
+    'If a suggested answer is above, confirm it by answering with it, or correct it by answering differently.',
+    'Use only facts written above. Do not invent numbers, dates, names or rules.',
+    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."}',
+  ].join('\n');
+}
+
+const text = (value) => (typeof value === 'string' ? value.trim() : '');
+
+function need(decision, field) {
+  if (!text(decision[field])) throw new Error(`question worker: the reply has no "${field}"`);
+  return text(decision[field]);
+}
+
+// The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }. Throws on anything else.
+function parseReply(response) {
+  const s = String(response || '');
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start === -1 || end <= start) throw new Error('question worker: the reply held no JSON object');
+  const reply = JSON.parse(s.slice(start, end + 1));
+  const kind = need(reply, 'kind');
+  if (kind !== OTHER_KIND && !isOwnerOnly(kind)) throw new Error(`question worker: unknown kind "${kind}"`);
+  const action = need(reply, 'action');
+  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis') };
+  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation') };
+  throw new Error(`question worker: unknown action "${action}" (one of answer, up)`);
+}
+
+// Records a checked reply on the claimed record. Returns 'answered', 'suggested' or 'passed-up'.
+function record(task, reply, label) {
+  const holder = task.question.holder;
+  const by = `${holder} (${label})`;
+  const suggestion = reply.action === 'answer' ? reply.answer : reply.recommendation;
+  const up = (reason) => questions.decide(task, { action: 'up', reason, recommendation: suggestion }, { by });
+  if (isOwnerOnly(reply.kind)) {
+    // Every step to the owner is recorded, so the pass list shows the way it went.
+    while (task.question.holder !== OWNER) up(`only the owner decides this kind: ${reply.kind}`);
+    return 'passed-up';
+  }
+  if (reply.action === 'up') {
+    up(reply.reason);
+    return 'passed-up';
+  }
+  if (nextHolder(holder) !== OWNER) {
+    up(`suggested answer for checking (basis: ${reply.basis})`);
+    return 'suggested';
+  }
+  questions.decide(task, { action: 'answer', answer: reply.answer }, { by });
+  appendHistoryEvent(task, 'question-basis', reply.basis.slice(0, 200));
+  return 'answered';
+}
+
+async function handleQuestion(task, ctx = {}) {
+  if (!questions.isQuestion(task)) throw new Error('question worker: not a question record');
+  const q = task.question;
+  // Nothing for a lane to decide (answered or the owner's while the claim was on its way): settle puts it back where it belongs.
+  if (q.state === 'answered' || q.holder === OWNER) {
+    return { outcome: 'nothing-to-do', summary: `${q.state}, held by ${q.holder}`, detail: { state: q.state, holder: q.holder } };
+  }
+  const page = readRolePage(q.holder, ctx.env || process.env);
+  const provider = ctx.provider || require('./model-provider.js').providerFor(task);
+  const label = ctx.label || require('./model-provider.js').labelFor(task);
+  const response = await provider.call({ prompt: buildPrompt(task, page), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+  const holder = q.holder;
+  const outcome = record(task, parseReply(response && response.response), label);
+  return {
+    outcome,
+    summary: `${holder} ${outcome}: ${task.title}`.slice(0, 300),
+    detail: { state: task.question.state, holder: task.question.holder },
+  };
+}
+
+// No generator: questions are filed by a chat or a task, never invented by the pipeline.
+registerTaskSource(questions.SOURCE, { priority: 10, next: () => null, reportClass: 'benefit' });
+registerScriptHandler(questions.SOURCE, handleQuestion);
+
+module.exports = { handleQuestion, buildPrompt, parseReply, rolePageOf };

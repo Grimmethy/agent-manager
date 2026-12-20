@@ -279,3 +279,27 @@ test('a blank generatedForRepoRoot counts as no name: the pipeline dir is the re
     assert.deepEqual(got.repo, { root: w.pipe, remoteUrl: 'https://example.invalid/pipe.git' });
   } finally { w.restore(); }
 });
+
+test('a question is never offered to a node from the dispatch queue: given back, the next entry is taken', () => {
+  const w = world(['q1', 't2'], { q1: { source: 'role_question' }, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 't2');
+    assert.equal(skipped[0].reason, 'question-stays-on-primary');
+    assert.equal(readQueue().find((e) => e.taskId === 'q1').claimedBy, undefined);
+    assert.equal(w.rec('q1').leasedTo, undefined);
+  } finally { w.restore(); }
+});
+
+test('a question is never leased to a node, even when stamped for it: the next task is taken', () => {
+  const w = world([], { q1: { source: 'role_question', pinnedWorker: 'node-a' }, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { dispatchQueue: false, skipped });
+    assert.equal(got.task.id, 't2');
+    assert.ok(skipped.some((s) => s.taskId === 'q1' && s.reason === 'question-stays-on-primary'));
+    assert.equal(w.rec('q1').leasedTo, undefined);
+    assert.deepEqual(listLeases(w.env).map((l) => l.taskId), ['t2']);
+  } finally { w.restore(); }
+});

@@ -16,6 +16,8 @@
 // eligibleForNode holds (source 'manual', not stacked, domain in AGENT_MANAGER_NODE_FILTER_DOMAINS (default ['adhoc', 'default']),
 // and filed for this repo or unscoped). Other tasks there are recorded in skipped as 'not-eligible-for-node'.
 // Pipeline dirs not listed in AGENT_MANAGER_NODE_FILTERED_DIRS are unfiltered, exactly as before.
+// A question (source 'role_question') is never offered to a node, in any dir: its answer is recorded in the record itself, which would stay on the node,
+// and a node with an older checkout has no worker for it and would draft it as a code change.
 // AGENT_MANAGER_NODE_SKIP_PREMIUM (true, 1 or on, trimmed and case-insensitive; default off) refuses tasks with premiumPriority true in every pipeline dir, filtered or not.
 // `held` (array of task ids, default []) is a client-provided set of task ids this node already holds elsewhere. Tasks whose id is in `held` are skipped before
 // lendLease and recorded in skipped as {taskId, reason: 'node-holds-it'}; the counter is `heldSkips` in the return object. The 500-id cap on the request body
@@ -36,6 +38,7 @@ const { readRemoteUrl } = require('./remote-url.js');
 const { workerNode } = require('./node-affinity.js');
 const { rankPriorityResolved } = require('./rank-priority.js');
 const { dispatchClaimNext, dispatchRelease } = require('./dispatch-claim.js');
+const { SOURCE: QUESTION_SOURCE } = require('./question.js');
 
 // Node eligibility (filtered pipeline dirs only): work this node may take. By default plain manual work: not stacked hub pieces, not
 // non-manual sources, not tasks filed for another repo. Premium tasks (premiumPriority true) are refused when skipPremium is on (AGENT_MANAGER_NODE_SKIP_PREMIUM, default off). Two settings widen it (owner decision 2026-11-16, to
@@ -200,6 +203,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const { pipelineDir, file, record } = found;
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
+    if (record.source === QUESTION_SOURCE) { giveBack('question-stays-on-primary'); continue; }
     if (skipPremium && record.premiumPriority === true) { giveBack('premium-skipped'); continue; }
     if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(record, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) { giveBack('not-eligible-for-node'); continue; }
     if (nodeBlockedCount(record, claimant) >= MAX_NODE_BLOCKS) { giveBack('node-blocked-twice'); continue; }
@@ -289,6 +293,10 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         if (!task || typeof task !== 'object') continue;
         const taskId = name.replace(/\.json$/, '');
         if (seen.has(taskId)) continue;
+        if (task.source === QUESTION_SOURCE) {
+          skipped.push({ taskId, reason: 'question-stays-on-primary' });
+          continue;
+        }
         // Deliberately before seen.add (not after the classes check): an ineligible copy in a filtered dir must not
         // shadow an eligible same-id record in a later, unfiltered dir.
         // Premium gate for every pipeline dir (filtered or not), so unfiltered dirs cannot lend premium tasks when the knob is on.

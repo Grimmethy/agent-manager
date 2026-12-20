@@ -84,4 +84,6 @@ async function handleConcern(task, ctx = {}) {
 registerTaskSource(concerns.SOURCE, { priority: 10, next: () => null, reportClass: 'benefit' });
 registerScriptHandler(concerns.SOURCE, handleConcern);
 
+require('./question-handler.js'); // the manager worker: registers the 'role_question' source the same way
+
 module.exports = { handleConcern, buildPrompt, parseDecision, skillSections };
