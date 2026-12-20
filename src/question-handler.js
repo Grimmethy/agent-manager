@@ -13,6 +13,8 @@
 //   an owner-only kind        goes to the owner, whatever the reply says to do (the kinds are src/chain.json)
 //
 // Role page: <QUESTION_ROLE_SKILLS_DIR>/<role>/SKILL.md, else ~/.claude/skills/<role>/SKILL.md.
+// Beside the holder's page the prompt carries the whole principles page (every question), and the Developer page when a developer's question
+// is held by the dev-manager or the ceo, so a question a principle settles is answered and not passed up (owner 2026-12-20).
 
 const fs = require('fs');
 const path = require('path');
@@ -24,6 +26,9 @@ const questions = require('./question.js');
 
 const OWNER = 'owner';
 const OTHER_KIND = 'other';
+const PRINCIPLES_ROLE = 'principles';
+const DEVELOPER_ROLE = 'developer';
+const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -40,7 +45,16 @@ function readRolePage(role, env = process.env) {
   return require('./concern-handler.js').skillSections(page) || page;
 }
 
-function buildPrompt(task, page) {
+// The pages that go beside the holder's own: [{ title, text }]. A missing page is an error, as for the holder's page.
+function referencePages(q, env = process.env) {
+  const pages = [{ title: 'THE PRINCIPLES (cite the P-number)', text: readRolePage(PRINCIPLES_ROLE, env) }];
+  if (q.fromRole === DEVELOPER_ROLE && DEVELOPER_HOLDERS.includes(q.holder)) {
+    pages.push({ title: 'THE DEVELOPER PAGE (what a developer decides and brings up)', text: readRolePage(DEVELOPER_ROLE, env) });
+  }
+  return pages;
+}
+
+function buildPrompt(task, page, references = []) {
   const q = task.question;
   const trail = q.passes.map((p) => `- ${p.from} passed it to ${p.to}: ${p.reason}${p.recommendation ? `\n  Suggested answer: ${p.recommendation}` : ''}`);
   return [
@@ -49,6 +63,7 @@ function buildPrompt(task, page) {
     '=== YOUR ROLE PAGE ===',
     page,
     '',
+    ...references.flatMap((r) => [`=== ${r.title} ===`, r.text, '']),
     '=== PAST ANSWERS ===',
     '(no saved answers yet)',
     '',
@@ -62,8 +77,9 @@ function buildPrompt(task, page) {
     '=== REPLY ===',
     `First give "kind": one of ${readChain().ownerOnlyKinds.join(', ')}, or ${OTHER_KIND}. Every kind except ${OTHER_KIND} is for the owner to decide.`,
     'Then choose exactly one "action":',
-    '- "answer": give "answer" (what the asker should do) and "basis" (the rule, past answer or fact in the text above that settles it).',
-    '- "up": you cannot settle it from what is above. Give "reason" and "recommendation" (the answer you would give).',
+    '- "answer": give "answer" (what the asker should do) and "basis" (the rule, past answer or fact in the text above that settles it; when a principle settles it, start the basis with its number, for example P-2).',
+    '- "up": nothing in the pages above settles it. Give "reason" and "recommendation" (the answer you would give).',
+    'When a principle or an earlier decision above settles the question, ANSWER it and cite it. Pass it up only when nothing above settles it.',
     'If a suggested answer is above, confirm it by answering with it, or correct it by answering differently.',
     'Use only facts written above. Do not invent numbers, dates, names or rules.',
     'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."}',
@@ -123,10 +139,12 @@ async function handleQuestion(task, ctx = {}) {
   if (q.state === 'answered' || q.holder === OWNER) {
     return { outcome: 'nothing-to-do', summary: `${q.state}, held by ${q.holder}`, detail: { state: q.state, holder: q.holder } };
   }
-  const page = readRolePage(q.holder, ctx.env || process.env);
+  const env = ctx.env || process.env;
+  const page = readRolePage(q.holder, env);
+  const references = referencePages(q, env);
   const provider = ctx.provider || require('./model-provider.js').providerFor(task);
   const label = ctx.label || require('./model-provider.js').labelFor(task);
-  const response = await provider.call({ prompt: buildPrompt(task, page), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+  const response = await provider.call({ prompt: buildPrompt(task, page, references), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
   const holder = q.holder;
   const outcome = record(task, parseReply(response && response.response), label);
   return {
@@ -140,4 +158,4 @@ async function handleQuestion(task, ctx = {}) {
 registerTaskSource(questions.SOURCE, { priority: 10, next: () => null, reportClass: 'benefit' });
 registerScriptHandler(questions.SOURCE, handleQuestion);
 
-module.exports = { handleQuestion, buildPrompt, parseReply, rolePageOf };
+module.exports = { handleQuestion, buildPrompt, parseReply, rolePageOf, referencePages };

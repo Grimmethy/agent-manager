@@ -18,10 +18,12 @@ function sandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-question-'));
   assert.ok(root.startsWith(os.tmpdir() + path.sep), 'the sandbox must be a temp folder');
   const mk = (...p) => { const d = path.join(root, ...p); fs.mkdirSync(d, { recursive: true }); return d; };
-  const P = mk('P'); mk('repo'); mk('home'); mk('skills', 'dev-manager'); mk('P', 'instances');
+  const P = mk('P'); mk('repo'); mk('home'); mk('skills', 'dev-manager'); mk('skills', 'principles'); mk('skills', 'developer'); mk('P', 'instances');
   for (const d of [...QUEUES, 'adhoc', 'drafting']) mk('P', 'queue', d);
   mk('P', 'queue', 'drafting', 'worker-x');
   fs.writeFileSync(path.join(root, 'skills', 'dev-manager', 'SKILL.md'), '# Dev manager\n');
+  fs.writeFileSync(path.join(root, 'skills', 'principles', 'SKILL.md'), '# Principles\n');
+  fs.writeFileSync(path.join(root, 'skills', 'developer', 'SKILL.md'), '# Developer\n');
   fs.writeFileSync(path.join(P, 'task-domains.json'), '{}');
   const stub = path.join(root, 'stub.js');
   fs.writeFileSync(stub, [
