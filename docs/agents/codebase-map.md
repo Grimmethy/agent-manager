@@ -231,7 +231,8 @@ counts the files within three steps and the islands, and `src/wiki-index/state.j
 `src/wiki-index/on-merge.js`, which generates, sends the pages to main with `src/wiki-index/publish.js`, and counts again. The counts show on the Wiki links card (`src/wikilink-card.js`,
 `python/dashboard/templates/wikilink_card.html`); `src/wiki-index/stage1-check.js`, run by hand, passes when this repo has 0 islands.
 A repo with no codebase map gets one from `src/wiki-index/codebase-map.js`; a fork or copy (marked in the projects list) gets one
-page from `src/wiki-index/fork-page.js`.
+page from `src/wiki-index/fork-page.js`. `src/wiki-index/rollout.js`, run by hand once, does this for every registered repo.
+`src/wiki-index/map-status.js` records the repos without a map, shown on the same card.
 
 The Brain Dump and Concepts tabs' route lists aren't itemized yet (noted inline above)
 — add them the next time you're in that code and need the exact list.

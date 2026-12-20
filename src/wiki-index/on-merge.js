@@ -8,8 +8,10 @@
 // indexed. WIKI_INDEX=off does nothing; dry-run (default) builds pages in the state folder, publishes nothing and files nothing.
 //
 // A description that fails the privacy check is replaced, counted and logged (src/wiki-index/privacy.js).
-// A page not generated, a description missing, a branch not made or a step that throws files one premium friction task per repo,
-// not repeated while one is open. The log and counts are local; the task names no repo but this one.
+// A repo with no codebase map gets one (src/wiki-index/codebase-map.js) on the same branch as its pages, and which repos have none is
+// recorded on each merge (src/wiki-index/map-status.js).
+// A page or map not written, a description missing, a branch not made or a step that throws files one premium friction task per
+// repo, not repeated while one is open. The log and counts are local; the task names no repo but this one.
 //
 //   node src/wiki-index/on-merge.js <repo folder> --pipeline-dir <folder>
 
@@ -22,6 +24,8 @@ const { publishPages } = require('./publish.js');
 const { writeSystemIndex } = require('./system.js');
 const { measureReach } = require('./reach.js');
 const { pagePath } = require('./plan.js');
+const { writeMapIfMissing } = require('./codebase-map.js');
+const { mapStatus } = require('./map-status.js');
 const state = require('./state.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
@@ -86,10 +90,21 @@ async function runOnMerge(repoRoot, options = {}) {
     if (row.neutralized) row.neutralizedFiles = built.neutralized;
     for (const f of built.failed) problems.push(`page not generated: ${f.path || 'all'}: ${f.reason}`);
     if (built.missing.length) problems.push(`${built.missing.length} description(s) missing, first ${built.missing[0].path}: ${built.missing[0].reason}`);
+    let pages = built.changed;
+    try {
+      const map = await (options.writeMap || writeMapIfMissing)(repoRoot, { env, built, publish: false });
+      row.mapWritten = map.written;
+      if (!map.ok) problems.push(`the codebase map was not written: ${map.reason}`);
+      else if (map.written) pages = [...pages, map.page];
+    } catch (e) {
+      problems.push(`the codebase map was not written: ${String((e && e.message) || e).slice(0, 300)}`);
+    }
     if (mode === 'on') {
-      row.published = publishPages(repoRoot, built.changed, { env, pipelineDir: options.pipelineDir });
+      row.published = publishPages(repoRoot, pages, { env, pipelineDir: options.pipelineDir });
       if (!row.published.ok) problems.push(row.published.reason);
     }
+    const status = mapStatus({ env, repos: options.repos });
+    if (!status.ok) problems.push(status.reason);
     const system = writeSystemIndex(options.repos, { env });
     if (!system.ok) problems.push(system.reason);
     const reach = measureReach(repoRoot, { env });
@@ -154,12 +169,13 @@ async function runLocked(repoRoot, options = {}) {
 async function onBranchMerged(repoRoot, options = {}) {
   const env = options.env || process.env;
   if (state.indexMode(env) === 'off') return { action: 'skipped', reason: 'mode-off' };
-  if (!inScope(repoRoot)) return { action: 'skipped', reason: 'the repo has no index pages yet' };
+  // The roll-out indexes a repo for the first time, so it asks past this.
+  if (!options.force && !inScope(repoRoot)) return { action: 'skipped', reason: 'the repo has no index pages yet' };
   if (!options.detach) return runLocked(repoRoot, options);
   const child = (options.spawn || spawn)(process.execPath, [__filename, repoRoot, '--pipeline-dir', options.pipelineDir || ''], {
     detached: true,
     stdio: 'ignore',
-    env: { ...env, AGENT_MANAGER_PIPELINE_DIR: options.pipelineDir || env.AGENT_MANAGER_PIPELINE_DIR || '' },
+    env: state.pinArbiter({ ...env, AGENT_MANAGER_PIPELINE_DIR: options.pipelineDir || env.AGENT_MANAGER_PIPELINE_DIR || '' }),
   });
   child.on('error', (e) => console.error(`wiki-index on-merge did not start: ${e.message}`));
   child.unref();
@@ -173,6 +189,7 @@ if (require.main === module) {
   const at = argv.indexOf('--pipeline-dir');
   const pipelineDir = (at >= 0 && argv[at + 1]) || process.env.AGENT_MANAGER_PIPELINE_DIR;
   const repoRoot = path.resolve(argv[0] && !argv[0].startsWith('--') ? argv[0] : PACKAGE_ROOT);
+  state.pinArbiter(process.env);
   onBranchMerged(repoRoot, { pipelineDir })
     .then((r) => process.stdout.write(`${JSON.stringify(r)}\n`))
     .catch((e) => { console.error(e.message); process.exitCode = 1; });

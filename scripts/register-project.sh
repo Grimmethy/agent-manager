@@ -89,3 +89,9 @@ with open(links_path, "w") as f:
     json.dump(links, f, indent=2)
 print(f"  linked Projects/GitHub/{name}.md -> {repo_dir}")
 PYEOF
+
+# A repo with no codebase map gets one now (FF-22). It never fails the registration.
+echo "[register-project] writing a codebase map if the repo has none"
+if ! node "$SCRIPT_DIR/../src/wiki-index/codebase-map.js" "$REPO_DIR" --pipeline-dir "$PIPELINE_DIR"; then
+  echo "[register-project] the map step failed (the reason is above). The repo stays registered and the Wiki links card lists it without a map." >&2
+fi

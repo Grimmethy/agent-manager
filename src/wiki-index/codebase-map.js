@@ -14,6 +14,7 @@ const path = require('path');
 const { generateRepoIndex, baseRef, committed } = require('./generate.js');
 const { oneLine } = require('./render.js');
 const { publishPages } = require('./publish.js');
+const { mapStatus } = require('./map-status.js');
 const state = require('./state.js');
 const { MAP_REL } = require('../codebase-map-check.js');
 
@@ -81,9 +82,12 @@ if (require.main === module) {
     process.exitCode = 2;
   } else {
     state.pinArbiter(process.env);
-    const env = { ...process.env, WIKI_INDEX: state.rolloutMode(process.env), AGENT_MANAGER_PIPELINE_DIR: pipelineDir || '' };
+    // The arbiter's pipeline folder is the caller's, else this checkout's; the task record of a publish goes into the repo's own.
+    const env = { ...process.env, WIKI_INDEX: state.rolloutMode(process.env), AGENT_MANAGER_PIPELINE_DIR: process.env.AGENT_MANAGER_PIPELINE_DIR || path.resolve(__dirname, '..', '..') };
     writeMapIfMissing(path.resolve(argv[0]), { env, pipelineDir }).then((r) => {
       const { page, ...rest } = r;
+      const status = mapStatus({ env });
+      if (!status.ok) console.error(status.reason);
       process.stdout.write(`${JSON.stringify({ mode: env.WIKI_INDEX, ...rest })}\n`);
       process.exitCode = r.ok ? 0 : 1;
     }).catch((e) => { console.error(e.message); process.exitCode = 1; });
