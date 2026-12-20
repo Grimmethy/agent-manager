@@ -233,6 +233,8 @@ function switchToTab(key) {
   else if (key === 'branches') enterBranchesTab();
   else if (key === 'hygiene') enterHygieneTab();
   else renderMain();
+  // FF-1: nav-usage.js counts an open per tab-open event (and flushes the left tab's visible time).
+  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('dashboard:tab-open', { detail: { tabKey: key } }));
 }
 
 // The tab's label as drawn in the nav: its line icon (nav-icons.js) followed by the label without its old leading emoji. A tab without a known icon
