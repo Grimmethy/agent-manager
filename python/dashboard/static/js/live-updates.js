@@ -33,9 +33,9 @@ const LIVE_STREAM_URL = '/api/stream';
 const LIVE_EVENTS = ['snapshot', 'counts-changed', 'workers-changed', 'branches-changed', 'plugins-changed', 'plugin-states-changed', 'plugin-changed', 'pipeline-state-changed', 'project-build-changed', 'brain-dump-changed', 'hygiene-changed', 'branch-list-changed', 'task-records-changed', 'memory-changed', 'touchpoints-changed', 'worker-panels-changed', 'settings-changed', 'benchmark-changed', 'hardware-changed', 'tokenfold-changed', 'reports-changed', 'discovery-changed', 'project-changed'];
 const FALLBACK_POLL_MS = 5000;                  // the ONLY interval left: the full refresh while the stream is closed
 // Tabs that manage their own rendering and are never redrawn by a refresh (they keep a half-typed note, an iframe, an open folder, a click in flight).
-const SELF_RENDERING_TABS = ['schedule', 'concerns', 'project', 'brain-dump', 'filed', 'hygiene', 'promptforge', 'adforge', 'scriptforge', 'concepts', 'branches'];
+const SELF_RENDERING_TABS = ['schedule', 'wikilinks', 'concerns', 'project', 'brain-dump', 'filed', 'hygiene', 'promptforge', 'adforge', 'scriptforge', 'concepts', 'branches'];
 // Every tab with its own renderer; anything else is a plain queue-state tab (renderQueueTab), whose content is exactly what counts-changed announces.
-const NON_QUEUE_TABS = ['schedule', 'concerns', 'failures', 'workers', 'hardware', 'models', 'joblist', 'plugins', 'deepdive', 'discovery', 'branches', 'reports', 'tokenfold', 'promptforge', 'adforge',
+const NON_QUEUE_TABS = ['schedule', 'wikilinks', 'concerns', 'failures', 'workers', 'hardware', 'models', 'joblist', 'plugins', 'deepdive', 'discovery', 'branches', 'reports', 'tokenfold', 'promptforge', 'adforge',
   'scriptforge', 'adhoc', 'concepts', 'filed', 'hygiene', 'project', 'brain-dump', 'triggers'];
 
 // Tabs that show data derived from what each event announces, beyond the queue-state tabs: the completed-task and queue-record lists (counts-changed), the workers' ledgers, indexes and the

@@ -3569,7 +3569,7 @@ from routes.concerns import concerns_bp  # noqa: E402
 from routes.schedule import schedule_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
-from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
+from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp; from routes.wikilink_card import wikilink_card_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
 from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
 
 app.register_blueprint(reports_bp)
@@ -3622,7 +3622,7 @@ app.register_blueprint(context_worker_bp)
 app.register_blueprint(task_bp)
 app.register_blueprint(task_amend_bp)
 app.register_blueprint(shared_misc_bp)
-app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp)  # noqa: E702
+app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp); app.register_blueprint(wikilink_card_bp)  # noqa: E702
 register_held_hub_actions(app)
 
 

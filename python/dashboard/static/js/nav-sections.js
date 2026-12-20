@@ -8,7 +8,7 @@
 // linkKeys are tabs without a button of their own (FF-7): the Work queue page has a filter for each, and a link or a remembered tab still opens it there
 // (work-queue-page.js). The section that lists them still counts them and shows their warning dot.
 const NAV_SECTIONS = [
-  { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'concerns', 'workers', 'project'] },
+  { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'concerns', 'wikilinks', 'workers', 'project'] },
   {
     key: 'queue', label: 'Queue',
     items: ['workqueue', 'joblist'],

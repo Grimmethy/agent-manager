@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wiki links</title>
+<style>
+  /* One column, no table: a 375 px phone never scrolls sideways. */
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  h2 { font-size: 1.05em; margin: 14px 0 4px; }
+  .card { border: 1px solid #3a4150; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 720px; }
+  .card.attention { border-color: #e0a030; }
+  .meta { color: #9aa3b2; font-size: 0.9em; margin: 4px 0; }
+  .row { font-family: ui-monospace, monospace; font-size: 0.85em; white-space: pre-wrap; margin: 2px 0; }
+  .bad { color: #ff8080; white-space: pre-wrap; margin: 6px 0; }
+  input { font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; width: 100%; min-height: 44px; padding: 8px; margin-top: 8px; }
+  .buttons { display: flex; gap: 8px; margin-top: 8px; }
+  button { flex: 1; font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; min-height: 44px; padding: 8px 14px; }
+</style>
+</head>
+<body>
+<h1>Wiki links</h1>
+<div id="errors"></div>
+<div class="card" id="card"><div class="meta">Loading...</div></div>
+<div class="buttons"><button type="button" id="refresh">Refresh</button></div>
+<script>
+(function () {
+  'use strict';
+  var card = document.getElementById('card');
+  var errors = document.getElementById('errors');
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function when(text) {
+    var t = Date.parse(text);
+    return isNaN(t) ? text : new Date(t).toLocaleString();
+  }
+  function say(text) {
+    errors.textContent = '';
+    if (text) errors.appendChild(el('div', text, 'bad'));
+  }
+  function folder(f) {
+    var box = el('div');
+    box.appendChild(el('h2', f.folder));
+    if (f.state === 'checked') {
+      box.appendChild(el('div', f.dangling + ' dangling, ' + f.ambiguous + ' ambiguous, ' + f.unresolved + ' unresolved'));
+      box.appendChild(el('div', 'Checked ' + when(f.at), 'meta'));
+    } else if (f.state === 'unchecked') {
+      box.appendChild(el('div', 'Unchecked since ' + when(f.since), 'bad'));
+    } else {
+      box.appendChild(el('div', 'Unchecked: no readable check record yet', 'bad'));
+    }
+    return box;
+  }
+  function answer(batch, action, note, buttons) {
+    buttons.forEach(function (b) { b.disabled = true; });
+    say('');
+    fetch('/api/wikilink-card/batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: batch.id, action: action, note: note }) })
+      .then(function (r) { return r.json(); })
+      .then(function (data) { load(data.ok === true ? '' : data.detail || 'the answer was refused'); })
+      .catch(function (e) { load('the answer could not be sent: ' + e.message); });
+  }
+  function batchBox(batch) {
+    var box = el('div', undefined, 'card');
+    box.appendChild(el('strong', 'Link batch ' + batch.id + ' (' + batch.folder + ')'));
+    box.appendChild(el('div', batch.clean_count + ' batches of this kind approved in a row', 'meta'));
+    batch.before.forEach(function (row, i) {
+      box.appendChild(el('div', '- ' + row, 'row'));
+      box.appendChild(el('div', '+ ' + (batch.after[i] || ''), 'row'));
+    });
+    if (batch.refusal) box.appendChild(el('div', 'Refused: ' + batch.refusal, 'bad'));
+    var note = el('input');
+    note.placeholder = 'What to change (sent with Change)';
+    box.appendChild(note);
+    var row = el('div', undefined, 'buttons');
+    var buttons = ['Approve', 'Change'].map(function (label) {
+      var b = el('button', label);
+      b.type = 'button';
+      row.appendChild(b);
+      return b;
+    });
+    buttons[0].addEventListener('click', function () { answer(batch, 'approve', '', buttons); });
+    buttons[1].addEventListener('click', function () { answer(batch, 'change', note.value, buttons); });
+    box.appendChild(row);
+    return box;
+  }
+  function draw(data) {
+    card.textContent = '';
+    card.className = data.folders.some(function (f) { return f.state !== 'checked'; }) ? 'card attention' : 'card';
+    data.folders.forEach(function (f) { card.appendChild(folder(f)); });
+    card.appendChild(el('h2', 'Callers still on the old link code'));
+    card.appendChild(el('div', data.callers.length ? data.callers.join(', ') : 'none recorded'));
+    card.appendChild(data.batch ? batchBox(data.batch) : el('div', 'No link batch is waiting.', 'meta'));
+  }
+  function load(keep) {
+    say(keep);
+    fetch('/api/wikilink-card')
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data.ok !== true) throw new Error(data.detail || 'the card could not be read');
+        draw(data);
+      })
+      .catch(function (e) {
+        card.textContent = '';
+        card.className = 'card attention';
+        card.appendChild(el('div', 'Wiki links are not available: ' + e.message, 'bad'));
+      });
+  }
+  document.getElementById('refresh').addEventListener('click', function () { load(''); });
+  load('');
+})();
+</script>
+</body>
+</html>
