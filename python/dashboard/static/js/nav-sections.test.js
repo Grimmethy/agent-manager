@@ -455,6 +455,11 @@ test('renderNav keeps the sideways scroll position of the phone row when a secti
   assert.equal(scroll, 240);
 });
 
+test('the Waiting questions tab is beside Profession Concerns in the Work group', () => {
+  const work = ns.NAV_SECTIONS.find(s => s.key === 'work');
+  assert.equal(work.items.indexOf('questions'), work.items.indexOf('concerns') + 1);
+});
+
 test('the Profession Concerns tab is in the Work group, not in System', () => {
   const work = ns.NAV_SECTIONS.find(s => s.key === 'work');
   const system = ns.NAV_SECTIONS.find(s => s.key === 'system');
