@@ -269,11 +269,20 @@ function shepherdCardHtml(p) {
     + '</div>';
 }
 
+// The overseer card: what happened to the parked tasks (routes/overseer_card.py). One count per line, so it reads in one column at 375 px. No switch here.
+function overseerCardHtml(p) {
+  if (!p || p.configured !== true || !p.parked) return '';
+  const line = (label, n) => '<div class="meta" style="margin-top:4px;overflow-wrap:anywhere">' + label + ': ' + poWorkerEsc(n == null ? 'cannot be read' : n) + '</div>';
+  return '<div id="po-worker-panel-overseer" class="worker-card"><div class="row"><span class="id">🧭 overseer: parked tasks</span></div>'
+    + line('archived', p.parked.archived) + line('moved', p.parked.moved) + line('retried', p.parked.retried) + line('waiting on you', p.parked.waiting)
+    + '</div>';
+}
+
 // What renderWorkers() appends: one card per configured worker, in poWorkerOrder; nothing at all unless a worker has left a trace (ledger, trigger state or a switched-off marker).
 function renderPipelineOpsWorkersSection(payload) {
   const workers = payload && typeof payload.workers === 'object' && payload.workers ? payload.workers : {};
   const names = poWorkerOrder.filter((n) => workers[n]).concat(Object.keys(workers).filter((n) => poWorkerOrder.indexOf(n) < 0));
-  return names.map((n) => (n === 'shepherd' ? shepherdCardHtml(workers[n]) : buildPipelineOpsWorkerHtml(n, workers[n]))).join('');
+  return names.map((n) => (n === 'shepherd' ? shepherdCardHtml(workers[n]) : n === 'overseer' ? overseerCardHtml(workers[n]) : buildPipelineOpsWorkerHtml(n, workers[n]))).join('');
 }
 
 // POST the switch, then redraw the Workers tab. Returns true on success.
