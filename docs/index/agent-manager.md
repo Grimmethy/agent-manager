@@ -1,6 +1,11 @@
 # agent-manager: repo map
 
 <!-- wiki-index:start -->
+## Written about this repo
+
+- `CONTEXT.md`
+- [[doc/agents/codebase-map]]
+
 ## Areas
 
 - [[doc/index/agent-manager-root|./]] -- 22 files
@@ -16,7 +21,7 @@
 - [[doc/index/agent-manager-docs-2|docs/]] -- 23 files
 - [[doc/index/agent-manager-docs-adoption|docs/adoption/]] -- 1 file
 - [[doc/index/agent-manager-docs-adr|docs/adr/]] -- 9 files
-- [[doc/index/agent-manager-docs-agents|docs/agents/]] -- 41 files
+- [[doc/index/agent-manager-docs-agents|docs/agents/]] -- 42 files
 - [[doc/index/agent-manager-docs-agents-pressure-test-scenarios|docs/agents/pressure-test-scenarios/]] -- 1 file
 - [[doc/index/agent-manager-docs-agents-skills|docs/agents/skills/]] -- 1 file
 - [[doc/index/agent-manager-docs-agents-skills-act-as-local-agent|docs/agents/skills/act-as-local-agent/]] -- 1 file
@@ -54,7 +59,7 @@
 - [[doc/index/agent-manager-scripts-p40-vm-memory-guest|scripts/p40-vm-memory/guest/]] -- 1 file
 - [[doc/index/agent-manager-scripts-ssh|scripts/ssh/]] -- 1 file
 - [[doc/index/agent-manager-scripts-systemd|scripts/systemd/]] -- 5 files
-- [[doc/index/agent-manager-src|src/]] -- 1197 files
+- [[doc/index/agent-manager-src|src/]] -- 1199 files
 - [[doc/index/agent-manager-src-apply|src/apply/]] -- 1 file
 - [[doc/index/agent-manager-src-browser-service|src/browser-service/]] -- 5 files
 - [[doc/index/agent-manager-src-config|src/config/]] -- 2 files
@@ -85,7 +90,7 @@
 - [[doc/index/agent-manager-src-search-adapters|src/search/adapters/]] -- 7 files
 - [[doc/index/agent-manager-src-test|src/test/]] -- 1 file
 - [[doc/index/agent-manager-src-utils|src/utils/]] -- 2 files
-- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 25 files
+- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 33 files
 - [[doc/index/agent-manager-src-wok|src/wok/]] -- 1 file
 - [[doc/index/agent-manager-src-workers|src/workers/]] -- 3 files
 - [[doc/index/agent-manager-test|test/]] -- 169 files

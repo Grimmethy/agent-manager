@@ -8,6 +8,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `docs/agents/branch-relay.md` -- Wok relays a node's lent task branch from the LAN to origin via 'relayBranch' in 'src/branch-relay.js', so downstream tools see an ordinary 'agent/' branch.
 - `docs/agents/branch-verdicts.md` -- Branch verdict rules for the dashboard's Unmerged Branches tab, covering the "Needs re-verify" bucket, its reasons, settings, and the conflict-requeue behavior.
 
+## codebase
+
+- `docs/agents/codebase-map-shorthand.json` -- A JSON config file that maps regex patterns for source filenames to their target paths in the Python dashboard project, used as a codebase map shorthand.
+- `docs/agents/codebase-map.md` -- A living index mapping where each dashboard tab, backend route, and core pipeline mechanism lives in the source tree, so developers can find code paths quickly.
+
 ## multi
 
 - `docs/agents/multi-node-open-items.md` -- Open items from running grimm as a node: unverified sandbox read access, a stale registry checkout, trial-pool pipeline paths, uninstalled retry units, unencrypted LAN bearer tokens, undecided bundle transport, no-diff approvals, missing mutation checks, and cloud usage limits.
@@ -37,7 +42,6 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `docs/agents/business-agent-patterns.md` -- A reference doc listing business-agent design patterns borrowed from markfulton/ai-employees, and which of the user's repos owns each one.
 - `docs/agents/client-agnostic.md` -- Describes the client-agnostic deny-list file format, parsing rules, whole-word matching, allow-rule semantics, and dismissal record fields for 'src/denylist.js'.
 - `docs/agents/cloud-lane.md` -- Adds the design, billing rules, and setup for a "cloud lane" that routes adhoc tasks to Claude Haiku through a local Ollama-compatible gateway on a Claude subscription, plus a dial to limit how many such lanes run.
-- `docs/agents/codebase-map.md` -- The file is a guide that records where each dashboard tab, backend route, and core pipeline mechanism lives in the source tree, so developers can find that code quickly.
 - `docs/agents/domain.md` -- Guides how engineering skills should read the repo's CONTEXT.md glossary and relevant ADRs before exploring the codebase.
 - `docs/agents/io-churn-detector.md` -- The IO churn detector is a deterministic checker that flags code patterns causing Ollama to reload the resident model, with annotation and gate integration planned but not yet wired.
 - `docs/agents/issue-tracker.md` -- Explains the repo's conventions for tracking issues and PRDs as GitHub issues, using the 'gh' CLI to create, read, list, comment on, label, and close them.

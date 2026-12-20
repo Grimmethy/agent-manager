@@ -14,5 +14,5 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/templates/failures.html` -- Renders the Failures dashboard page, grouping failed pieces by cause, Grill model, or Drafting model, with Jinja templating for the HTML output.
 - `python/dashboard/templates/index.html` -- The dashboard's HTML page for the agent-manager, providing styling and layout for its navigation, header, plugin sidebars, and form controls.
 - `python/dashboard/templates/schedule.html` -- A single-page mobile-friendly dashboard that fetches '/api/schedule' and displays scheduled jobs, their run status and errors, and remaining polls.
-- `python/dashboard/templates/wikilink_card.html` -- A mobile-friendly dark-themed dashboard page that shows wiki link health checks and lets the user approve or change pending link batches.
+- `python/dashboard/templates/wikilink_card.html` -- A mobile-friendly dark-themed dashboard page that shows wiki link health (dangling, ambiguous, and broken links, plus codebase map status) and lets you approve or change link batches.
 <!-- wiki-index:end -->

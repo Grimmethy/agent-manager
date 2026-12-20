@@ -290,7 +290,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/pass-delivery-report.js` -- Reports pipeline sources whose recent pass runs produced no output, read-only, by scanning pass-runs.jsonl.
 - `scripts/plugin-import-boundary.json` -- It defines an import-boundary policy for the plugin, listing the modules that are publicly importable and the allowlisted cross-package imports permitted between hub, hygiene, and task repositories.
 - `scripts/policy-change-report.js` -- Summarizes a pipeline's queue of reviewed drafts to report how many would escalate under the policy-change routing, to decide whether to enable it.
-- `scripts/register-project.sh` -- Registers a repo with the pipeline by updating projects.json, writing task-domains.json, and linking a Second Brain project note so the dashboard sees it.
+- `scripts/register-project.sh` -- Registers a repo with the pipeline by updating projects.json, Second Brain's project link index, and task-domains, then writes a codebase map.
 - `scripts/repair-infra-sort-attempts.test.js` -- Runs the infra sort-attempts repair sweep's tests, checking that only infra-burned brain-dump entries get their sort attempts restored and that the repair is idempotent.
 - `scripts/scheduler-ensure.sh` -- Starts the scheduler and schedule-watch workers under a singleton lock, but only when a pipeline is running and the watchdog is alive.
 - `scripts/shell-syntax.test.js` -- Checks that every shell script in scripts/ parses with 'bash -n', so a syntax error can't silently stop the lane launcher from starting.

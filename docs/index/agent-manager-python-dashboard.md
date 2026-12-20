@@ -298,7 +298,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_unmerged_branch_task_log.py` -- Tests for enriching Unmerged Branches modal details by linking branch commits to their originating task logs and owning coordinator hub.
 - `python/dashboard/test_unmerged_squash_merged.py` -- Tests that the dashboard's Unmerged Branches list hides branches whose content was already squash-merged into main, by comparing file contents rather than commit ancestry.
 - `python/dashboard/test_verifier_worker.py` -- Unit tests for the Workers tab's branch-verifier card payload, using faked data and temp directories only.
-- `python/dashboard/test_wikilink_card.py` -- Tests for the wikilink card dashboard route, running its page script under Node against stand-in data and checking the API responses.
+- `python/dashboard/test_wikilink_card.py` -- Tests for the wikilink card page and its API routes, running the page's script under Node against stand-in data to check what the card displays.
 - `python/dashboard/test_windows_retired.py` -- Unit tests confirming the Windows support retired under HUB0365 stays removed: PowerShell scripts, launch.bat, and Windows-specific dashboard code paths.
 - `python/dashboard/test_work_queue_routes.py` -- Integration tests for the dashboard's work-queue API routes, exercising the real route and node data module against temporary files.
 - `python/dashboard/test_worker_project.py` -- Tests that verify the dashboard's Workers tab labels each worker's task with its project, including borrowed tasks from other projects in the idle pool.
