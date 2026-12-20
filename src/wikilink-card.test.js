@@ -7,6 +7,8 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { config, oldCallers, card, check, answer } = require('./wikilink-card.js');
+// The counts file of this machine is never read by these tests.
+process.env.WIKI_INDEX_STATE_DIR = path.join(os.tmpdir(), `wikilink-card-none-${process.pid}`);
 
 const BIN = process.env.WIKILINK_BIN;
 
@@ -210,4 +212,27 @@ test('with the real command: check, then the card counts the map', { skip: BIN ?
   fs.rmSync(path.join(w.repo, 'docs', 'agents', 'codebase-map.md'));
   assert.strictEqual(check(cfg, { callers: [] }).ok, false);
   assert.strictEqual(card(cfg).folders[0].state, 'unchecked');
+});
+
+test('the card carries the stored counts per repo, without file lists; unreadable counts are said', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  const state = path.join(w.dir, 'index-state');
+  const cfg = { ...w.cfg, reach: path.join(state, 'reach.json') };
+  assert.deepStrictEqual(card(cfg).repos, []);
+  fs.mkdirSync(state);
+  const checked = { state: 'checked', files: 3, reachable: 2, islands: 1, brokenLinks: ['doc/x'], missingDescriptions: 0, since: 'T1' };
+  fs.writeFileSync(cfg.reach, JSON.stringify({ repos: {
+    b: { ...checked, repoRoot: '/somewhere', islandPaths: ['secret.txt'] },
+    a: { state: 'unchecked', reason: 'no command', since: 'T2' },
+  } }));
+  assert.deepStrictEqual(card(cfg).repos, [{ name: 'a', state: 'unchecked', since: 'T2', reason: 'no command' }, { name: 'b', ...checked }]);
+  fs.writeFileSync(cfg.reach, '{half');
+  const [only] = card(cfg).repos;
+  assert.deepStrictEqual([only.name, only.state], ['all repos', 'unchecked']);
+  assert.ok(Date.parse(only.since));
+  assert.match(only.reason, /cannot be read/);
+});
+
+test('the counts file is the one the reach count writes', () => {
+  assert.strictEqual(config({ WIKI_INDEX_STATE_DIR: '/s/i' }).reach, '/s/i/reach.json');
 });

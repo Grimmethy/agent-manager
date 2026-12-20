@@ -58,6 +58,19 @@
     }
     return box;
   }
+  function repo(r) {
+    var box = el('div');
+    box.appendChild(el('h2', r.name));
+    if (r.state !== 'checked') {
+      box.appendChild(el('div', 'Unchecked since ' + when(r.since) + ': ' + r.reason, 'bad'));
+      return box;
+    }
+    box.appendChild(el('div', r.files + ' files, ' + r.reachable + ' reachable, ' + r.islands + ' islands', r.islands ? 'bad' : undefined));
+    if (r.missingDescriptions) box.appendChild(el('div', r.missingDescriptions + ' descriptions missing'));
+    (r.brokenLinks || []).forEach(function (slug) { box.appendChild(el('div', 'Broken link: ' + slug, 'bad')); });
+    box.appendChild(el('div', 'Since ' + when(r.since), 'meta'));
+    return box;
+  }
   function answer(batch, action, note, buttons) {
     buttons.forEach(function (b) { b.disabled = true; });
     say('');
@@ -92,8 +105,15 @@
   }
   function draw(data) {
     card.textContent = '';
-    card.className = data.folders.some(function (f) { return f.state !== 'checked'; }) ? 'card attention' : 'card';
+    var repos = Array.isArray(data.repos) ? data.repos : null;
+    var open = data.folders.some(function (f) { return f.state !== 'checked'; })
+      || !repos || repos.some(function (r) { return r.state !== 'checked' || r.islands || r.brokenLinks.length; });
+    card.className = open ? 'card attention' : 'card';
     data.folders.forEach(function (f) { card.appendChild(folder(f)); });
+    card.appendChild(el('h2', 'Files within three steps of the system index'));
+    if (!repos) card.appendChild(el('div', 'The counts are not in the card answer: not checked.', 'bad'));
+    else if (!repos.length) card.appendChild(el('div', 'No repo has been counted yet.', 'meta'));
+    else repos.forEach(function (r) { card.appendChild(repo(r)); });
     card.appendChild(el('h2', 'Callers still on the old link code'));
     card.appendChild(el('div', data.callers.length ? data.callers.join(', ') : 'none recorded'));
     card.appendChild(data.batch ? batchBox(data.batch) : el('div', 'No link batch is waiting.', 'meta'));
