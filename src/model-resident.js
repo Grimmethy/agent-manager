@@ -36,6 +36,7 @@ function isResident(models, model, numCtx) {
 
 async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post = postJson, withLock = sfl.withLock, now = Date.now, log = console.error }) {
   if (!instancesDir || !model || !url) return { skipped: 'not-configured' };
+  if (/^claude[-:]/i.test(model)) return { skipped: 'cloud-model' };   // nothing to load: a warm-up would only spend a request and queue every lane on one lock
   const key = `${url}|${model}|${numCtx || ''}`;
   if ((cache.get(key) || 0) > now()) return { resident: true, waitedMs: 0, cached: true };
   const first = await readPs(url, fetchFn);
