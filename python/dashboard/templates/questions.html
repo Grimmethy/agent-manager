@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waiting questions</title>
+<style>
+  /* One column, no table: a 375 px phone never scrolls sideways. */
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { background: #15171c; color: #e6e8ec; font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 10px; overflow-wrap: anywhere; }
+  h1 { font-size: 1.2em; margin: 0 0 8px; }
+  h2 { font-size: 1em; margin: 16px 0 4px; }
+  button, input, textarea { font: inherit; font-size: 16px; color: inherit; background: #20242c; border: 1px solid #3a4150; border-radius: 8px; min-height: 44px; padding: 8px 10px; width: 100%; margin: 4px 0; }
+  textarea { min-height: 96px; }
+  button:disabled { opacity: 0.5; }
+  .card { border: 1px solid #3a4150; border-radius: 10px; padding: 10px; margin: 8px 0; max-width: 720px; }
+  .card.yours { border-color: #e0a030; }
+  .meta { color: #9aa3b2; font-size: 0.88em; margin: 4px 0; }
+  .body { white-space: pre-wrap; margin: 8px 0; }
+  .pass { border-left: 3px solid #3a4150; padding-left: 8px; margin: 8px 0; font-size: 0.93em; white-space: pre-wrap; }
+  .suggested { border: 1px solid #5b9dff; background: #1d2b45; border-radius: 8px; padding: 8px; margin: 8px 0; white-space: pre-wrap; }
+  summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+  .error { color: #ff8080; }
+  .done { color: #7fd58a; }
+</style>
+</head>
+<body>
+<h1>Waiting questions</h1>
+<p class="done" id="done" role="status" hidden></p>
+<p class="error" id="error" role="alert" hidden></p>
+<div id="list">Loading...</div>
+<button type="button" id="refresh">Refresh</button>
+<script>
+(function () {
+  'use strict';
+  var SEND_LIMIT_MS = 5000;
+  var NAMES = { owner: 'you', ceo: 'CEO', 'dev-manager': 'Dev manager', developer: 'Developer' };
+  var questions = [];
+  var drafts = {};   // id -> what is typed, so a redraw or a failed send never loses it
+
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+  function name(role) { return NAMES[role] || role; }
+  function when(iso) {
+    var date = new Date(iso);
+    if (isNaN(date.getTime())) return 'an unknown time';
+    var minutes = Math.max(0, Math.round((Date.now() - date.getTime()) / 60000));
+    var age = minutes < 60 ? minutes + ' min' : minutes < 2880 ? Math.round(minutes / 60) + ' h' : Math.round(minutes / 1440) + ' days';
+    return date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' (' + age + ')';
+  }
+  function say(id, message) {
+    var box = document.getElementById(id);
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+  function answerOf(response) {
+    return response.json().catch(function () { return {}; }).then(function (json) {
+      if (!response.ok) throw new Error(json.error || json.description || ('request failed (' + response.status + ')'));
+      return json;
+    });
+  }
+  function send(url, body) {
+    var stop = new AbortController();
+    var timer = setTimeout(function () { stop.abort(); }, SEND_LIMIT_MS);
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: stop.signal })
+      .then(answerOf)
+      .catch(function (e) {
+        if (e.name === 'AbortError') throw new Error('No reply within 5 seconds. It may still have been saved: tap Refresh to check.');
+        throw e;
+      })
+      .finally(function () { clearTimeout(timer); });
+  }
+  function load() {
+    return fetch('/api/questions').then(answerOf)
+      .then(function (json) { questions = json.questions; say('error', ''); draw(); })
+      .catch(function (e) {
+        say('error', 'Could not load the questions: ' + e.message);
+        if (!questions.length) document.getElementById('list').textContent = '';
+      });
+  }
+
+  // Sends one owner action. On failure the card stays as it is, with the typed text and the reason.
+  function act(q, verb, body, card, sent) {
+    var buttons = card.querySelectorAll('button');
+    var problem = card.querySelector('.problem');
+    buttons.forEach(function (b) { b.disabled = true; });
+    problem.hidden = true;
+    say('done', '');
+    send('/api/questions/' + encodeURIComponent(q.id) + '/' + verb, body)
+      .then(function () {
+        delete drafts[q.id];
+        say('done', sent + ': ' + q.title);
+        window.scrollTo(0, 0);
+        return load();
+      })
+      .catch(function (e) {
+        problem.textContent = 'Not sent. ' + e.message;
+        problem.hidden = false;
+        buttons.forEach(function (b) { b.disabled = false; });
+      });
+  }
+
+  function textField(q, key, placeholder, tag) {
+    var input = document.createElement(tag);
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', placeholder);
+    input.value = (drafts[q.id] && drafts[q.id][key]) || '';
+    input.addEventListener('input', function () {
+      drafts[q.id] = drafts[q.id] || {};
+      drafts[q.id][key] = input.value;
+    });
+    return input;
+  }
+  function button(text, onTap) {
+    var node = el('button', text);
+    node.type = 'button';
+    node.addEventListener('click', onTap);
+    return node;
+  }
+  function suggestionOf(q) {
+    for (var i = q.passes.length - 1; i >= 0; i -= 1) {
+      if (q.passes[i].recommendation) return q.passes[i];
+    }
+    return null;
+  }
+
+  function card(q) {
+    var box = el('div', undefined, 'card' + (q.holder === 'owner' ? ' yours' : ''));
+    if (q.unreadable) {
+      box.appendChild(el('strong', q.id));
+      box.appendChild(el('div', 'This question cannot be read: ' + q.reason, 'error'));
+      return box;
+    }
+    box.appendChild(el('strong', q.title));
+    box.appendChild(el('div', 'From ' + name(q.fromRole) + ' · filed ' + when(q.filedAt), 'meta'));
+    box.appendChild(el('div', 'Held by ' + name(q.holder) + ' since ' + when(q.since), 'meta holder'));
+    box.appendChild(el('div', q.body, 'body'));
+    q.passes.forEach(function (p) {
+      var line = name(p.from) + ' passed it to ' + name(p.to) + ', ' + when(p.at) + '\nWhy: ' + p.reason;
+      if (p.recommendation) line += '\nRecommends: ' + p.recommendation;
+      box.appendChild(el('div', line, 'pass'));
+    });
+    if (q.stuck) box.appendChild(el('div', 'The worker could not decide: ' + q.stuck, 'error'));
+    if (q.where === 'working') {
+      box.appendChild(el('div', 'A lane is working on this question now, so it takes no answer until the lane is done. Tap Refresh in a moment.', 'error'));
+    }
+    var busy = q.where === 'working';
+    var suggested = suggestionOf(q);
+    if (suggested) {
+      box.appendChild(el('div', 'Suggested by ' + name(suggested.from) + ':\n' + suggested.recommendation, 'suggested'));
+      var accept = button('Accept this answer', function () {
+        act(q, 'answer', { answer: suggested.recommendation }, box, 'Answer sent');
+      });
+      accept.disabled = busy;
+      box.appendChild(accept);
+    }
+    var answer = textField(q, 'answer', 'Your answer', 'textarea');
+    box.appendChild(answer);
+    var go = button('Send answer', function () {
+      act(q, 'answer', { answer: answer.value }, box, 'Answer sent');
+    });
+    go.disabled = busy;
+    box.appendChild(go);
+    if (q.holder !== 'owner') {
+      var more = el('details');
+      more.appendChild(el('summary', 'Pass it up instead'));
+      var reason = textField(q, 'reason', 'Why it goes up', 'input');
+      more.appendChild(reason);
+      var up = button('Pass up', function () {
+        act(q, 'up', { reason: reason.value }, box, 'Passed up');
+      });
+      up.disabled = busy;
+      more.appendChild(up);
+      box.appendChild(more);
+    }
+    var problem = el('div', undefined, 'error problem');
+    problem.setAttribute('role', 'alert');
+    problem.hidden = true;
+    box.appendChild(problem);
+    return box;
+  }
+
+  function group(list, title, items) {
+    if (!items.length) return;
+    list.appendChild(el('h2', title + ' (' + items.length + ')'));
+    items.forEach(function (q) { list.appendChild(card(q)); });
+  }
+  function draw() {
+    var list = document.getElementById('list');
+    list.textContent = '';
+    group(list, 'Cannot be read', questions.filter(function (q) { return q.unreadable; }));
+    group(list, 'Waiting on you', questions.filter(function (q) { return q.holder === 'owner'; }));
+    group(list, 'Held further down the chain', questions.filter(function (q) { return !q.unreadable && q.holder !== 'owner'; }));
+    if (!questions.length) list.appendChild(el('p', 'No question is waiting.', 'meta'));
+  }
+  document.getElementById('refresh').addEventListener('click', function () {
+    say('done', '');
+    load();
+  });
+  load();
+}());
+</script>
+</body>
+</html>
