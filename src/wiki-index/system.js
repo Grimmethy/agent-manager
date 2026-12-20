@@ -1,0 +1,50 @@
+'use strict';
+
+// The one system index: the start of the three-step walk. It links each indexed repo's map page [[doc/index/<repo>]].
+// It names every registered repo, so it lives in the state folder outside the repos and is never committed.
+//
+//   node src/wiki-index/system.js     writes it and prints the answer
+
+const fs = require('fs');
+const path = require('path');
+const state = require('./state.js');
+const { pagePath, pageSlug } = require('./plan.js');
+
+const systemIndexPath = (env = process.env) => path.join(state.stateDir(env), 'system-index.md');
+
+const plain = (text) => String(text).replace(/[[\]|#\r\n`]/g, ' ').trim();
+
+// repos: [{ name, label?, repoRoot }] or undefined for the projects list. options: { env?, now? }
+// -> { ok, path, indexed: [names], notIndexed: [{ name, since, reason }] } | { ok: false, reason }
+function writeSystemIndex(repos, options = {}) {
+  const env = options.env || process.env;
+  const now = (options.now || (() => new Date().toISOString()))();
+  const sinceFile = path.join(state.stateDir(env), 'not-indexed.json');
+  try {
+    const list = repos || state.registeredRepos(env);
+    let since = {};
+    try { since = state.readJson(sinceFile, {}); } catch { /* unreadable: the dates start again from now */ }
+    const indexed = [];
+    const notIndexed = [];
+    for (const repo of list) {
+      if (fs.existsSync(path.join(repo.repoRoot, pagePath(repo.name)))) indexed.push(repo);
+      else notIndexed.push({ name: repo.name, since: since[repo.name] || now, reason: 'it has no map page' });
+    }
+    const lines = ['# System index', ''];
+    for (const repo of indexed) lines.push(`- [[${pageSlug(repo.name)}|${plain(repo.label || repo.name)}]]`);
+    if (notIndexed.length) lines.push('', '## Not indexed', '', ...notIndexed.map((r) => `- ${plain(r.name)} -- not indexed since ${r.since}: ${r.reason}`));
+    state.writeText(systemIndexPath(env), `${lines.join('\n')}\n`);
+    state.writeJson(sinceFile, Object.fromEntries(notIndexed.map((r) => [r.name, r.since])));
+    return { ok: true, path: systemIndexPath(env), indexed: indexed.map((r) => r.name), notIndexed };
+  } catch (e) {
+    return { ok: false, reason: `the system index was not written: ${e.message}` };
+  }
+}
+
+module.exports = { writeSystemIndex, systemIndexPath };
+
+if (require.main === module) {
+  const out = writeSystemIndex();
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+  process.exitCode = out.ok ? 0 : 1;
+}
