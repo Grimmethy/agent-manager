@@ -63,6 +63,42 @@ The table is written after each of the four runs, so an interrupted session keep
 node scripts/measure-llama-server.js --restore --lane <lane id> --instances-dir <pipeline instances dir> --state /tmp/measure-llama-server.json
 ```
 
+## Ollama-only API inventory (FF-2)
+
+Read-only inventory of every Ollama-specific endpoint and field the pipeline's local workers and local client use. Evidence is `path:line` from this pass; anything not read in this pass is marked **verify**.
+
+| API or field | Call sites (path:line) | Ollama-only | llama-server equivalent |
+|---|---|---|---|
+| `POST /api/generate` (plain plan/implement path) | `src/local-client.js:367` (body), `src/ollama-http.js` (`postJson` transport) | yes | `POST /completion` or `/v1/completions` |
+| `POST /api/chat` (agentic tool loop) | `src/local-tool-client.js:9` (header), `:886` (`postJson`), `:899` (`postJsonStream`), `:1108` (turn wrapper) | yes | `POST /v1/chat/completions` |
+| `keep_alive` (residency, incl. value `0` for unload) | `src/local-client.js:367` (body); `src/local-tool-client.js` imports `KEEP_ALIVE` from `local-client.js` (require block) | yes | none; residency moves to the supervisor |
+| `think` (reasoning on/off) | `src/local-client.js:318` (`callOnce`, default `think = true`), `:367` (body), `:298-310` (retry without `think`) | yes | none; **verify** llama-server reasoning flags |
+| `THINK_UNSUPPORTED_RE` / `does not support thinking` 400 handling | `src/local-client.js:293` (regex), `:287-291` (comment), `:306`, `:310` | yes (message text is Ollama's) | none; port the retry rule to the supervisor client |
+| `options.num_ctx`, `options.num_batch`, `options.num_predict`, `options.temperature`, `options.repeat_penalty` | `src/local-client.js` (options object, ~`:360-366`); `src/local-tool-client.js` `CHAT_OPTIONS` (require block) | no for the field names, yes for the `options` envelope | llama-server flags (`-c`, `-b`, `-n`) at start-up |
+| `format` (grammar-constrained JSON) | `src/local-client.js:374` (`body.format`) | yes (Ollama grammar) | `grammar` / `json_schema` on llama-server; **verify** |
+| `images` (vision input) | `src/local-client.js` (`body.images`, just after `:374`) | yes (base64 array in `/api/generate`) | **verify** multimodal support of the model |
+| `tools` and `tool_calls` | `src/local-tool-client.js:837` (normalises one `/api/chat` turn to `{content, tool_calls}`); request-side `tools` array **verify** | yes (Ollama response shape) | OpenAI-style `tool_calls` on `/v1/chat/completions`; compare in FF-1 |
+| `done_reason` | prior grep reported 20 hits in `src`; not read in this pass | **verify** | `finish_reason` on the OpenAI-style response |
+| `GET /api/tags` (model listing) | `src/lane-endpoint-health.js:7` (`PROBE_PATH`), `src/node-lane-feed.js:41`, `src/one-shot-lane.js:87`, `src/search/prior-art-overflow.js:12` (comment, probe is used) | yes | `GET /v1/models` |
+| `GET /api/ps` (resident model and VRAM) | `src/forge-mode.js:121`, `src/gpu-guard.js:216`, `src/lane-health.js:122` | yes | none in llama-server; supervisor must report residency itself |
+| Chat template applied server-side | not confirmed in this pass | **verify** | `--chat-template` / `--jinja` on llama-server |
+
+Notes:
+
+- The `/api/` grep in `src` is noisy: most hits are test fixtures (`src/*.test.js`). Only production call sites are listed above.
+- The unload path (`/api/generate` with `keep_alive: 0`) was reported by the orientation pass but not re-read here. **verify** before the supervisor design relies on it.
+- `ORNITH_KEEP_ALIVE` (legacy env name read by `KEEP_ALIVE`) was reported at `src/local-client.js:182` and `:172` by the orientation pass; not re-read here. **verify**.
+
+### Gaps
+
+1. `think` has no direct llama-server equivalent in the current client. The 400 fallback at `src/local-client.js:287-310` depends on Ollama's exact error text.
+2. `keep_alive` and the never-expire behaviour (`NEVER_EXPIRE` export) must move from the client to the supervisor.
+3. `GET /api/ps` is used by three production modules (`forge-mode.js`, `gpu-guard.js`, `lane-health.js`). Each needs a replacement residency signal from the supervisor.
+4. Tool-call output format (`tool_calls` normalisation at `src/local-tool-client.js:837`) must be checked against llama-server's OpenAI-style output. This is the FF-1 comparison.
+5. The `format` grammar and `images` fields are Ollama request fields. Each needs a llama-server check before migration.
+6. The chat template for qwen models is applied server-side by Ollama. It is still open whether llama-server's `--jinja` path produces the same prompt. Unresolved.
+7. `ORNITH_KEEP_ALIVE` must be carried into supervisor config, not hard-coded. **verify** its current definition.
+
 ## Open questions
 
 1. Do the pipeline's local workers depend on any ollama-only API (chat template, tool calls, keep_alive, model listing)?
