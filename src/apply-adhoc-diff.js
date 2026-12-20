@@ -174,6 +174,12 @@ function referencesFileAsCode(text, basename) {
   return re.test(String(text));
 }
 
+// The earlier pieces a proposal says it builds on: `after` as one index or a list of indices, read as given (anything else is no link).
+function afterIndices(sub) {
+  const raw = sub ? sub.after : undefined;
+  return (Array.isArray(raw) ? raw : [raw]).filter((n) => Number.isInteger(n));
+}
+
 function inferMissingAfterLinks(subTasks) {
   // Keyed on the file's BASENAME, not its full path -- a wiring sub-task typically
   // `require()`s/`import`s the module by a relative path ("./draft-file-guard.js"), while
@@ -187,7 +193,7 @@ function inferMissingAfterLinks(subTasks) {
     if (!createdBy.has(basename)) createdBy.set(basename, i);
   });
   return subTasks.map((sub, i) => {
-    if (Number.isInteger(sub.after)) return sub; // the model already made this call -- leave it
+    if (afterIndices(sub).length) return sub; // the model already made this call -- leave it
     for (const [basename, j] of createdBy) {
       if (j < i && typeof sub.rawText === 'string' && referencesFileAsCode(sub.rawText, basename)) {
         return { ...sub, after: j };
@@ -295,10 +301,10 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   // `after` indices name positions in the ORIGINAL proposal list; re-map them onto the admitted list.
   // A link to a refused piece is dropped -- that piece is never queued, so there is nothing to wait on.
   const remappedRaw = admittedRaw.map((sub) => {
-    if (!Number.isInteger(sub.after)) return sub;
-    const mapped = admittedFromRaw.get(sub.after);
+    if (!afterIndices(sub).length) return sub;
+    const mapped = afterIndices(sub).map((n) => admittedFromRaw.get(n)).filter((n) => n !== undefined);
     const { after, ...rest } = sub;
-    return mapped === undefined ? rest : { ...rest, after: mapped };
+    return mapped.length ? { ...rest, after: Array.isArray(after) ? mapped : mapped[0] } : rest;
   });
   const subTasks = inferMissingAfterLinks(remappedRaw);
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
@@ -370,9 +376,31 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
   const chainTotal = (nested ? (Number(nested.total) || firstSeq) - 1 : 0) + survivingIndices.length;
   const seqOf = new Map();
   const prevOf = new Map();
+  // Independent pieces (parallel pieces): when the proposal gives any dependency information, each piece waits only for the pieces it names in
+  // `after` (all of them merged), plus any earlier piece that names the same file. A piece naming none starts its own branch from main. A proposal with
+  // no dependency information at all, and a nested split on a hub's shared branch, keep the chain above.
+  const depsOf = new Map(); // surviving index -> surviving indices it waits for
+  const independent = !nested && survivingIndices.some((i) => afterIndices(subTasks[i]).length > 0);
+  if (independent) {
+    const filesOf = (i) => validProposalFiles(filesWithFolded(subTasks[i], testsFoldedInto.get(i))) || [];
+    survivingIndices.forEach((i) => {
+      const deps = new Set();
+      for (const a of afterIndices(subTasks[i])) {
+        let target = a;
+        while (foldTargets.has(target)) target = foldTargets.get(target);
+        if (target >= 0 && target < i) deps.add(target);
+      }
+      const mine = filesOf(i);
+      for (const j of survivingIndices.filter((n) => n < i)) {
+        if (filesOf(j).some((f) => mine.includes(f))) deps.add(j);
+      }
+      depsOf.set(i, [...deps]);
+    });
+  }
   survivingIndices.forEach((i, k) => {
     seqOf.set(i, firstSeq + k);
-    if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
+    if (independent) { if (depsOf.get(i).length) prevOf.set(i, depsOf.get(i)[0]); }
+    else if (k > 0) prevOf.set(i, survivingIndices[k - 1]);
   });
 
   // Test-dependency edges (src/lib/test-dependencies.js): a "tests" child is linked to the
@@ -444,6 +472,11 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     const declared = validProposalFiles(filesWithFolded(sub, testsFoldedInto.get(i)));
     if (declared && !/^Files:/im.test(record.promptContext.rawText)) record.promptContext.rawText += `\nFiles: ${declared.join(', ')}`;
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
+    if (independent) {
+      // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
+      const waits = [...new Set([...(depsOf.get(i) || []).map((j) => ids[j]), ...(testDep ? [testDep] : [])])];
+      if (waits.length) record.dependsOn = waits; else delete record.dependsOn;
+    }
     const extra = extraCriteria.get(i);
     if (extra && extra.length) record.acceptanceCriteria = extra;
     // The first step of a plain chain waits for whatever the request itself waited for.
@@ -811,4 +844,5 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
   }
 }
 
-module.exports = { applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply };
+module.exports = {
+  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply };

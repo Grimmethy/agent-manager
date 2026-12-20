@@ -261,13 +261,13 @@ test('applyAdhocDiff queues each sub-task and turns the parent into a coordinato
     assert.equal(q.promptContext.decomposedFrom, 'apply-test-decompose-1');
     assert.ok(q.promptContext.rawText.length > 0);
   }
-  // One hub = one chain (2026-09-20): every piece depends on the one before it, whether or not the model wrote an `after` for it.
+  // A proposal that gives dependency information is read as given: only piece three (after piece one) waits; pieces one and two start on their own.
   const first = queued.find((t) => plain(t.title) === 'Piece one');
   const second = queued.find((t) => plain(t.title) === 'Piece two');
   const third = queued.find((t) => plain(t.title) === 'Piece three');
   assert.equal(first.dependsOn, undefined);
-  assert.deepEqual(second.dependsOn, [first.id]);
-  assert.deepEqual(third.dependsOn, [second.id]);
+  assert.equal(second.dependsOn, undefined);
+  assert.deepEqual(third.dependsOn, [first.id]);
 });
 
 // premiumPriority propagation (2026-09-07, Grimmethy: "This decompose should be the
@@ -508,7 +508,7 @@ test('queueSubTasks: a split files separate tasks chained by dependsOn, with no 
   assert.equal(parent.decomposeHub, true);
 });
 
-test('queueSubTasks: EVERY piece of a hub joins one chain -- a proposal with no `after` is not left independent (PF function-length-fix-ac-2 nested hub)', () => {
+test('queueSubTasks: a piece with no `after` in a proposal that links others starts on its own; the wiring piece waits only for the piece it names', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   // The real shape: two independent creators and a wiring piece that only names the FIRST ("after piece 0").
   const subTasks = [
@@ -524,8 +524,8 @@ test('queueSubTasks: EVERY piece of a hub joins one chain -- a proposal with no 
   const [a, b, c] = subTasks.map((x) => t(x.title));
   assert.ok([a, b, c].every((x) => x.stacked === undefined), 'no shared branch');
   assert.equal(a.dependsOn, undefined);
-  assert.deepEqual(b.dependsOn, [id(a.title)], 'the unlinked middle piece now waits for the first');
-  assert.deepEqual(c.dependsOn, [id(b.title)], 'the wiring piece waits for BOTH creators, via the chain');
+  assert.equal(b.dependsOn, undefined, 'the unlinked middle piece does not wait for the first');
+  assert.deepEqual(c.dependsOn, [id(a.title)], 'the wiring piece waits for the creator it names');
 });
 
 test('queueSubTasks: a split whose tests piece folds into its code piece is ONE task, not a hub, and the tests text joins it', () => {
@@ -568,7 +568,7 @@ test('queueSubTasks: two real code pieces plus a tests piece still make a two-pi
   assert.equal(readQueuedAdhocTasks(pipelineDir).length, 2);
 });
 
-test('queueSubTasks: two independent `after` chains are still ONE chain, in proposal order', () => {
+test('queueSubTasks: two independent `after` chains stay two chains, each step waiting only for its own earlier step', () => {
   const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
   const subTasks = [
     { title: 'Chain1 Step A', rawText: 'a1' },
@@ -579,7 +579,10 @@ test('queueSubTasks: two independent `after` chains are still ONE chain, in prop
   queueSubTasks(subTasks, pipelineDir, 'parent-stack-3', {});
   const tasks = readQueuedAdhocTasks(pipelineDir);
   const order = subTasks.map((s) => tasks.find((x) => plain(x.title) === s.title));
-  for (let i = 1; i < order.length; i += 1) assert.deepEqual(order[i].dependsOn, [order[i - 1].id]);
+  assert.equal(order[0].dependsOn, undefined);
+  assert.deepEqual(order[1].dependsOn, [order[0].id]);
+  assert.equal(order[2].dependsOn, undefined, 'the second chain does not wait on the first');
+  assert.deepEqual(order[3].dependsOn, [order[2].id]);
 });
 
 test('queueSubTasks: a NESTED hub (the parent is itself a stacked piece) continues its parent\'s branch and takes its slot in the sequence', () => {
@@ -1208,4 +1211,70 @@ test('applyAdhocDiff reproduces HUB0122-02 scenario with test file', () => {
   // Should have both the sibling's comment AND the new test method
   assert.ok(finalContent.includes('by grill master'), 'sibling comment should survive');
   assert.ok(finalContent.includes('test_grill'), 'new test method should be applied');
+});
+
+// Parallel pieces: independent pieces get their own branch (no wait), `after` is read as given, a proposal with no dependency information still chains.
+function queueAndRead(subTasks, parentId) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const queued = queueSubTasks(subTasks, dir, parentId, {});
+  const byTitle = (title) => readQueuedAdhocTasks(dir).find((t) => plain(t.title) === title);
+  const idOf = (title) => queued.find((q) => plain(q.title) === title).id;
+  return { byTitle, idOf };
+}
+const sixPieces = () => [
+  { title: 'Foundation one', rawText: 'a' },
+  { title: 'Foundation two', rawText: 'b' },
+  { title: 'Use three', rawText: 'c', after: [0, 1] },
+  { title: 'Use four', rawText: 'd', after: [0, 1] },
+  { title: 'Use five', rawText: 'e', after: 1 },
+  { title: 'Use six', rawText: 'f', after: [0] },
+];
+
+test('queueSubTasks: pieces with no `after` start on their own, and a piece waits only for the pieces it names', () => {
+  const { byTitle, idOf } = queueAndRead(sixPieces(), 'parent-par-1');
+  assert.equal(byTitle('Foundation one').dependsOn, undefined);
+  assert.equal(byTitle('Foundation two').dependsOn, undefined, 'a foundation does not wait on the piece before it');
+  assert.deepEqual(byTitle('Use three').dependsOn, [idOf('Foundation one'), idOf('Foundation two')]);
+  assert.deepEqual(byTitle('Use four').dependsOn, [idOf('Foundation one'), idOf('Foundation two')]);
+  assert.deepEqual(byTitle('Use five').dependsOn, [idOf('Foundation two')]);
+  assert.deepEqual(byTitle('Use six').dependsOn, [idOf('Foundation one')]);
+  for (const t of ['Foundation one', 'Use three', 'Use six']) assert.equal(byTitle(t).stacked, undefined, 'every piece has its own branch');
+});
+
+test('queueSubTasks: a proposal that gives no dependency information at all still chains as before', () => {
+  const { byTitle, idOf } = queueAndRead([{ title: 'One', rawText: 'a' }, { title: 'Two', rawText: 'b' }, { title: 'Three', rawText: 'c' }], 'parent-par-2');
+  assert.equal(byTitle('One').dependsOn, undefined);
+  assert.deepEqual(byTitle('Two').dependsOn, [idOf('One')]);
+  assert.deepEqual(byTitle('Three').dependsOn, [idOf('Two')]);
+});
+
+test('queueSubTasks: two pieces naming the same file are linked, never parallel', () => {
+  const { byTitle, idOf } = queueAndRead([
+    { title: 'Base', rawText: 'a\nFiles: src/shared.js', files: ['src/shared.js'] },
+    { title: 'Side', rawText: 'b', after: 0, files: ['src/other.js'] },
+    { title: 'Same file', rawText: 'c', files: ['src/shared.js'] },
+  ], 'parent-par-3');
+  assert.equal(byTitle('Base').dependsOn, undefined, 'only the later piece waits, never the earlier one');
+  assert.equal(byTitle('Side').dependsOn.length, 1);
+  assert.deepEqual(byTitle('Same file').dependsOn, [idOf('Base')]);
+});
+
+test('queueSubTasks: a link to a piece that was refused or folded away is dropped, not left dangling', () => {
+  const { byTitle } = queueAndRead([
+    { title: 'Add the thing', rawText: 'a' },
+    { title: 'Add another thing', rawText: 'b', after: 5 },
+    { title: 'Add third thing', rawText: 'c', after: 0 },
+  ], 'parent-par-4');
+  assert.equal(byTitle('Add another thing').dependsOn, undefined);
+});
+
+test('queueSubTasks: an `after` that points at itself or a later piece is ignored, so a link can never make a cycle', () => {
+  const { byTitle, idOf } = queueAndRead([
+    { title: 'Add first', rawText: 'a', after: 1 },
+    { title: 'Add second', rawText: 'b', after: 1 },
+    { title: 'Add third', rawText: 'c', after: 0 },
+  ], 'parent-par-5');
+  assert.equal(byTitle('Add first').dependsOn, undefined);
+  assert.equal(byTitle('Add second').dependsOn, undefined);
+  assert.deepEqual(byTitle('Add third').dependsOn, [idOf('Add first')]);
 });
