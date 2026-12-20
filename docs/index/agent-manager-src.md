@@ -253,7 +253,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## codebase
 
-- `src/codebase-map-freshness.test.js` -- Checks that the hand-maintained codebase map's cited files and symbol anchors still exist, with a ratcheted limit on stale line ranges.
+- `src/codebase-map-check.js` -- The script checks whether a repo's codebase map is still accurate by verifying cited files, line ranges, symbol anchors, and wiki links, and reports problems.
+- `src/codebase-map-check.test.js` -- This test file checks that the codebase-map checker correctly reports freshness, missing files, drifted symbols, line-range overruns, malformed or unresolved links, and shorthand rules.
+- `src/codebase-map-freshness.test.js` -- Checks that the codebase map doc's cited files, symbol anchors, and line ranges still exist and stay within a ratcheted overrun ceiling.
 - `src/codebase-map-grounding.js` -- Matches a task's text against the file paths cited in a codebase map document and returns the most relevant ones.
 
 ## concept
@@ -445,7 +447,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## draft
 
-- `src/draft-attempt-record.js` -- Records one append-only entry per draft attempt on a task, capturing its plan, implement tiers, fact-check warnings, and final verdict, with older entries collapsed to slim summaries.
+- `src/draft-attempt-record.js` -- This file is a JavaScript module that keeps an append-only, per-attempt record of each draft run's plans, implementation tiers, and verdicts on a task, with older records collapsed to slim summaries.
 - `src/draft-attempt-record.test.js` -- This is a Node.js test file for the draft-attempt-record module, checking how draft attempts, plans, implementations, critiques, and tool-call logs are recorded and capped.
 - `src/draft-file-guard.js` -- Blocks drafts that claim nonexistent, non-create-target files by checking edit lists after stripping the code they write.
 - `src/draft-file-guard.test.js` -- Test suite for draft-file-guard.js, checking that missingFileCheck flags nonexistent file paths in drafts while exempting create targets, Group-B fixture bodies, and code snippets like r.json() calls.
@@ -742,8 +744,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## known
 
-- `src/known-fixed-failures.js` -- Lists known-fixed failure classes so tasks parked by those failures can be requeued once the fix ships, with each entry defining how its matching tasks are identified.
-- `src/known-fixed-failures.test.js` -- Test file that verifies re-admission rules for known-fixed failure entries in known-fixed-failures.js, so previously blocked tasks re-run only when their underlying issue is actually resolved.
+- `src/known-fixed-failures.js` -- Lists source files whose recorded failure classes have fixes merged, so stuck tasks can be requeued for another attempt.
+- `src/known-fixed-failures.test.js` -- Test file that verifies re-admission rules for previously-parked known-fixed failure entries in known-fixed-failures.js.
 
 ## lane
 
@@ -817,9 +819,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/local-draft-serial-intent-gate.test.js` -- This test file checks that the pre-dispatch gate's serial-intent check for the sequential-await-in-loop rule behaves correctly across shadow, on, and off modes and leaves other rules and malformed input unaffected.
 - `src/local-draft-skip-named-change.test.js` -- This test file checks that the local draft planner skips the planning model call only when every acceptance criterion names an existing file, and otherwise records the decision in the task history.
 - `src/local-draft.diff` -- This diff adds recovery logic that salvages complete sub-candidates from truncated split-mode JSON responses from the implement model and retries with smaller output when recovery fails.
-- `src/local-draft.js` -- A Node.js draft step that runs claimed tasks through plan, implement, critique, and revision passes on the local model, then reports the result without moving files.
+- `src/local-draft.js` -- Runs a claimed task through plan, implement, critique, and revision passes on the local model, then files the result into queue/review or queue/blocked.
 - `src/local-draft.test.diff` -- Adds Jest-style tests for 'parseCandidateSplit' covering truncated split responses, checking recovery of complete sub-candidates versus returning invalid when fewer than two can be recovered.
-- `src/local-draft.test.js` -- This file is a focused test suite that checks the new plan/implement lock split in the local draft logic, using injected stubs so it never touches a real lockfile or makes real model calls.
+- `src/local-draft.test.js` -- This file is a focused test suite that verifies the plan/implement lock split in the draft task logic, using injected stubs so it never touches a real lockfile or model call.
 - `src/local-throughput.js` -- It tracks this machine's recent real Ollama generation throughput per endpoint and model, so timeout calibration matches actual hardware speed instead of a stale constant.
 - `src/local-throughput.test.js` -- It's a Node test suite that checks how the local-throughput module records and retrieves per-endpoint, per-model tokens-per-second estimates for Ollama timeouts.
 - `src/local-tool-client-depends-on.test.js` -- Tests for the queue_reviewed_task tool's dependsOn support, checking that valid dependencies are recorded and unknown or completed ones are handled correctly.
@@ -1156,8 +1158,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/plan-grounding.test.js` -- Tests that the plan-grounding module builds repo context for tasks by reading anchor files and grep hits, with cleanup of temp folders.
 - `src/plan-loader.js` -- Loads and validates JSON plan content, checking that it has a valid targets array, and returns the parsed plan with its metadata.
 - `src/plan-missing-file-gate.test.js` -- Tests that verify the plan target guard allows create-marked targets (new or existing files) and blocks unmarked missing targets with actionable feedback.
-- `src/plan-principles.js` -- Reads the principles skill and builds the prompt block for FF-2, then checks that each code-change plan answers the principles that apply.
-- `src/plan-principles.test.js` -- Tests that verify the plan-principles prompt block, skill-file loader, section parser, and draftTask's send-back and clarification behavior for planning principles.
+- `src/plan-principles.js` -- Ensures each code-change plan answers the plan question of every applicable repository principle, parsing the principles skill file and checking the plan's Principles section.
+- `src/plan-principles.test.js` -- Tests for the plan-principles module, checking that principles prompts, parsing, loading, and draft send-back behavior work as intended.
 - `src/plan-schema.js` -- Defines the JSON-style schema and validation functions for plan targets, which are repository file paths with an optional boolean "create" flag.
 - `src/plan-step-split.js` -- Splits a task's own numbered plan steps into sequential sub-task pieces, without any model call, as a fallback when decomposition fails.
 - `src/plan-step-split.test.js` -- This test file checks that the plan-step splitter turns numbered plan steps into ordered sub-tasks, handles alternate numbering, caps splits at five pieces, and reads the repair environment flag.
@@ -1752,8 +1754,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## wikilink
 
-- `src/wikilink-card.js` -- The file is a Node.js dashboard script that runs the wikilink command to check codebase maps and produce the "wikilink" link card that shows wiki link counts per repo.
-- `src/wikilink-card.test.js` -- Node tests for the wikilink card module, covering configuration, legacy link-caller detection, and the check routine.
+- `src/wikilink-card.js` -- The dashboard's link card for the wikilink command: it checks the codebase maps and shows the resulting counts and records, and takes approve or change answers.
+- `src/wikilink-card.test.js` -- It's a Node test file that checks the wikilink-card helper: its config defaults, error messages when the wikilink command is missing, finding old link callers, and the check routine that copies the map and validates it.
 
 ## wire
 
