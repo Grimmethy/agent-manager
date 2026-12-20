@@ -233,6 +233,23 @@ test('the card carries the stored counts per repo, without file lists; unreadabl
   assert.match(only.reason, /cannot be read/);
 });
 
+test('the card lists repos without a map and failing maps from the recorded status, and says unknown with the reason', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: null } });
+  const cfg = { ...w.cfg, maps: path.join(w.dir, 'map-status.json') };
+  assert.match(card(cfg).maps.reason, /no map status has been recorded/);
+  const failures = { files: ['a -> a'], ranges: [], links: [] };
+  fs.writeFileSync(cfg.maps, JSON.stringify({ at: 'T3', repos: [
+    { name: 'a', state: 'read', hasMap: false, missingSince: 'T1' },
+    { name: 'b', state: 'read', hasMap: true, failures },
+    { name: 'c', state: 'read', hasMap: true, failures: { files: [], ranges: [], links: [] }, linksUnchecked: 'no command' },
+    { name: 'd', state: 'unreadable', reason: 'gone' }, { name: 'e', state: 'copy' },
+  ] }));
+  assert.deepStrictEqual(card(cfg).maps, { state: 'known', at: 'T3', missing: [{ name: 'a', since: 'T1' }], failing: [{ name: 'b', ...failures }],
+    unchecked: [{ name: 'c', reason: 'no command' }, { name: 'd', reason: 'gone' }] });
+  fs.writeFileSync(cfg.maps, '{half');
+  assert.match(card(cfg).maps.reason, /cannot be read/);
+});
+
 test('the counts file is the one the reach count writes', () => {
   assert.strictEqual(config({ WIKI_INDEX_STATE_DIR: '/s/i' }).reach, '/s/i/reach.json');
 });
