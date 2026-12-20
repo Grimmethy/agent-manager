@@ -3,7 +3,7 @@
 
 // The wikilink link card (Feature Forge 'WikiLinks callers in agent-manager' FF-4): the dashboard's side of the wikilink command.
 //
-//   node src/wikilink-card.js card            the card as one JSON line, read from the check records
+//   node src/wikilink-card.js card            the card as one JSON line; checked again first when a page was added, moved or removed
 //   node src/wikilink-card.js check           checks the codebase maps now; the run writes the records the card reads
 //   node src/wikilink-card.js answer          {"id":"b1","action":"approve"|"change","note":"..."} on stdin
 //
@@ -19,6 +19,7 @@
 //   WIKILINK_MAP_REPO   the repo folder whose map is checked; default this repo
 //   WIKILINK_SKILLS_DIR the skills folder the map's [[skill/...]] links point into; default ~/.claude/skills
 
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -73,8 +74,28 @@ function run(cfg, args) {
 
 const rootArgs = (cfg) => ['--root', `doc=${cfg.docs}`, '--root', `skill=${cfg.skills}`];
 
-// Only the map's folder is checked, so only its row is shown; the skills row holds empty pages and would read as a checked folder.
+// What a check depends on: the map's text, which pages exist, and the command itself. A page added, moved or removed changes it.
+function pageStamp(cfg) {
+  const hash = crypto.createHash('sha1');
+  const add = (value) => hash.update(`${value}\n`);
+  try { const bin = fs.statSync(cfg.bin); add(`${bin.size} ${bin.mtimeMs}`); } catch { add('no command'); }
+  try { add(fs.readFileSync(path.join(cfg.repo, MAP_REL), 'utf8')); } catch { add('no map'); }
+  for (const dir of [path.join(cfg.repo, 'docs'), cfg.skillsFrom]) eachPage(dir, (rel) => add(rel));
+  return hash.digest('hex');
+}
+
+// The card, checked again first when what it was checked from has changed (the change is the trigger; there is no timer).
 function card(cfg = config()) {
+  if (cfg.bin) {
+    let last = '';
+    try { last = fs.readFileSync(path.join(cfg.state, 'pages.stamp'), 'utf8'); } catch { /* never checked */ }
+    if (last !== pageStamp(cfg)) check(cfg);
+  }
+  return readCard(cfg);
+}
+
+// Only the map's folder is checked, so only its row is shown; the skills row holds empty pages and would read as a checked folder.
+function readCard(cfg) {
   const answer = run(cfg, ['--records', cfg.records, ...rootArgs(cfg), 'card']);
   if (answer.ok !== true || !Array.isArray(answer.folders)) return answer;
   const folders = answer.folders.filter((f) => String(f.folder).startsWith('doc:')).map((f) => ({ ...f, folder: 'Codebase map' }));
@@ -82,14 +103,14 @@ function card(cfg = config()) {
   return { ...answer, folders, batch };
 }
 
-// An empty file for every markdown page under `from` (linked folders followed, hidden ones left out), at the same place under `to`.
-function emptyPages(from, to, seen = new Set()) {
+// Every markdown page under `from`, as a path relative to it (linked folders followed once, hidden ones left out), in name order.
+function eachPage(from, page, rel = '', seen = new Set()) {
   let names;
   try {
     const real = fs.realpathSync(from);
     if (seen.has(real)) return;
     seen.add(real);
-    names = fs.readdirSync(from);
+    names = fs.readdirSync(from).sort();
   } catch {
     return;
   }
@@ -97,12 +118,17 @@ function emptyPages(from, to, seen = new Set()) {
     if (name.startsWith('.') || name === 'node_modules') continue;
     let stat;
     try { stat = fs.statSync(path.join(from, name)); } catch { continue; }
-    if (stat.isDirectory()) emptyPages(path.join(from, name), path.join(to, name), seen);
-    else if (name.endsWith('.md')) {
-      fs.mkdirSync(to, { recursive: true });
-      fs.writeFileSync(path.join(to, name), '');
-    }
+    if (stat.isDirectory()) eachPage(path.join(from, name), page, path.join(rel, name), seen);
+    else if (name.endsWith('.md')) page(path.join(rel, name));
   }
+}
+
+// An empty file for each of those pages, at the same place under `to`.
+function emptyPages(from, to) {
+  eachPage(from, (rel) => {
+    fs.mkdirSync(path.join(to, path.dirname(rel)), { recursive: true });
+    fs.writeFileSync(path.join(to, rel), '');
+  });
 }
 
 // Rebuilds the two folders from nothing, so a removed page is gone and a stale map is never counted as checked.
@@ -127,6 +153,7 @@ function copyMap(cfg) {
 // Registry, validate, and a proposal when no batch is waiting. The records are written by the command as each run ends.
 function check(cfg = config(), { callers = oldCallers() } = {}) {
   if (!cfg.bin) return run(cfg, []);
+  const stamp = pageStamp(cfg);
   const missing = copyMap(cfg);
   if (missing.length) {
     // A registry that cannot be read makes the run mark the folder unchecked since its last good check.
@@ -143,13 +170,14 @@ function check(cfg = config(), { callers = oldCallers() } = {}) {
   const failed = [built, checked].find((a) => a.ok !== true);
   if (failed) return { ok: false, detail: failed.detail || failed.error, missing };
   let errors = checked.record_errors || [];
-  const now = card(cfg);
+  const now = readCard(cfg);
   if (now.ok === true && !now.batch) {
     const proposed = run(cfg, [...keep, 'propose']);
     if (proposed.ok !== true) return { ok: false, detail: proposed.detail || proposed.error, missing };
     errors = errors.concat(proposed.record_errors || []);
   }
   if (errors.length) return { ok: false, detail: `the check records could not be written: ${errors.join('; ')}`, missing };
+  fs.writeFileSync(path.join(cfg.state, 'pages.stamp'), stamp);
   return { ok: true, links: checked.links, counts: checked.counts, missing };
 }
 

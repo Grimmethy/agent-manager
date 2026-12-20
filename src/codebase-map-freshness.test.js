@@ -340,7 +340,11 @@ test('the Context column of docs/agents/codebase-map.md holds only well formed [
 });
 
 // Resolves through the one resolver: build a registry from the repo's docs and the skills folder, then ask it. Runs only where WIKILINK_BIN is set.
-test('every slug in the Context column resolves to exactly one page', { skip: process.env.WIKILINK_BIN ? false : 'WIKILINK_BIN is not set (path of the built wikilink command), so the resolver cannot be run here' }, () => {
+const resolverMissing = !process.env.WIKILINK_BIN ? 'WIKILINK_BIN is not set (path of the built wikilink command), so the resolver cannot be run here'
+  : !fs.existsSync(process.env.WIKILINK_BIN) ? `WIKILINK_BIN names no file (${process.env.WIKILINK_BIN}), so the resolver cannot be run here: build the wikilink command`
+    : false;
+
+test('every slug in the Context column resolves to exactly one page', { skip: resolverMissing }, () => {
   const { spawnSync } = require('child_process');
   const os = require('os');
   const bin = process.env.WIKILINK_BIN;
