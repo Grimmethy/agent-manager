@@ -1,0 +1,10 @@
+{
+  "managers": {
+    "developer": "dev-manager",
+    "dev-manager": "ceo",
+    "ceo": "owner"
+  },
+  "noManager": "ceo",
+  "top": "owner",
+  "ownerOnlyKinds": ["money", "outward-facing", "permanent-delete", "product-choice", "loosening-a-check"]
+}

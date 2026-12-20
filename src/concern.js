@@ -185,9 +185,10 @@ function checkId(id) {
   return id;
 }
 
-function dispatch(opts) {
+// question.js uses this too, with its own event name.
+function dispatch(opts, event = 'concern') {
   return {
-    add: opts.enqueue || ((record, pipelineDir) => require('./dispatch-enqueue.js').enqueueTask(record.id, pipelineDir, { event: 'concern' })),
+    add: opts.enqueue || ((record, pipelineDir) => require('./dispatch-enqueue.js').enqueueTask(record.id, pipelineDir, { event })),
     remove: opts.dequeue || ((id) => require('../scripts/dispatch-cleanup.js').removeTaskFromQueue(id)),
   };
 }
@@ -312,7 +313,7 @@ function list(pipelineDir) {
   return [...out.values()].sort((a, b) => String(a.filedAt).localeCompare(String(b.filedAt)));
 }
 
-module.exports = { SOURCE, ACTIONS, NEUTRAL_GREY, roles, professions, readProfessions, newRecord, decide, place, file, act, settle, list, isConcern, dirFor };
+module.exports = { SOURCE, ACTIONS, NEUTRAL_GREY, roles, professions, readProfessions, newRecord, decide, place, file, act, settle, list, isConcern, dirFor, dispatch };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
