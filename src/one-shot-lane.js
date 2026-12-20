@@ -58,10 +58,28 @@ function spawnRunner(laneId, env) {
   };
 }
 
-// The gateway address a new lane borrows: that of the first configured cloud lane that has a gateway unit.
-function gatewayUrl(env, gateway) {
-  const lane = getLanes(env).find((l) => l.provider === 'cloud' && !l.oneShot && gateway.gatewayUnitFor(l, env));
-  return lane ? lane.env.OLLAMA_URL : null;
+// The models a lane's gateway lists (GET <url>/api/tags). Bounded: a gateway that does not answer in 5 s serves nothing.
+async function gatewayModels(url) {
+  const res = await fetch(`${url}/api/tags`, { signal: AbortSignal.timeout(5000) });
+  const body = await res.json();
+  return (body && Array.isArray(body.models) ? body.models : []).map((m) => String((m && (m.name || m.model)) || ''));
+}
+
+// The gateway address a new lane borrows. Each configured cloud lane names a gateway unit, but a lane can name a unit that is not installed (the first lane on the
+// primary machine does, so every start failed there), and a gateway that does not list the model runs its own model without saying so. So: the first RUNNING gateway
+// that lists the model; else the first stopped one whose unit file is installed (the pin starts it); else none.
+async function gatewayUrl(env, gateway, model, listModels) {
+  const stopped = [];
+  for (const lane of getLanes(env)) {
+    if (lane.provider !== 'cloud' || lane.oneShot) continue;
+    const unit = gateway.gatewayUnitFor(lane, env);
+    if (!unit) continue;
+    const url = lane.env.OLLAMA_URL;
+    if (!gateway.isGatewayActive(unit, { env })) { stopped.push({ unit, url }); continue; }
+    try { if ((await listModels(url)).includes(model)) return url; } catch { /* does not answer: not this one */ }
+  }
+  const idle = stopped.find((s) => fs.existsSync(path.join(gw.unitDir(env), s.unit)));
+  return idle ? idle.url : null;
 }
 
 function writeEntry(model, url, env, now) {
@@ -101,13 +119,13 @@ function removeLane(laneId, taskId, { env, queueDir, gateway, reason }) {
 async function startOneShotLane({ taskId, model, queueDir, project, env = process.env, deps = {} }) {
   const d = {
     gateway: gw, pin: pinTaskToLane, spawnRunner, now: Date.now,
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)), limitMs: START_LIMIT_MS, ...deps,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)), limitMs: START_LIMIT_MS, listModels: gatewayModels, ...deps,
   };
   const refuse = (reason, laneId = null) => ({ started: false, reason, laneId });
   if (!taskId || !model) return refuse('a task id and a model are required');
   if (readPause('node', env) || readPause('global', env)) return refuse('this machine is paused');
-  const url = gatewayUrl(env, d.gateway);
-  if (!url) return refuse('no cloud gateway is configured on this machine');
+  const url = await gatewayUrl(env, d.gateway, model, d.listModels);
+  if (!url) return refuse(`no cloud gateway on this machine serves ${model}`);
 
   const laneId = writeEntry(model, url, env, d.now);
   let pin;
@@ -173,6 +191,6 @@ async function main(argv) {
   return out.started || out.cancelled ? 0 : 1;
 }
 
-module.exports = { startOneShotLane, cancelOneShotLane, runLane, spawnRunner, tickEnv };
+module.exports = { startOneShotLane, cancelOneShotLane, runLane, spawnRunner, tickEnv, gatewayUrl, gatewayModels };
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { console.log(JSON.stringify({ started: false, reason: e.message })); process.exitCode = 1; });
