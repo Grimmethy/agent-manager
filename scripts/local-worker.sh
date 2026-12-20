@@ -12,6 +12,8 @@ export AGENT_MANAGER_INSTANCE_ID="$INSTANCE_ID"                                 
 # second daemon, so it skips the duplicate-instance check, the "starting" heartbeat and the startup reclaim, and it never sleeps or borrows.
 ONCE=false
 [[ "${2:-}" == "--once" ]] && ONCE=true
+# A one-shot lane (worker-once<n>) exists for ONE pinned task and only its own runner may run it (--once, LOCAL_WORKER_PIN_ONLY=1). Started any other way (the watchdog did, 2026-12-20) it would claim any task, so it stops here.
+if [[ "$INSTANCE_ID" =~ ^worker-once[0-9]+$ ]] && ! { "$ONCE" && [[ "${LOCAL_WORKER_PIN_ONLY:-}" == 1 ]]; }; then printf '[worker-%s] a one-shot lane is run only by its own runner; not starting\n' "$INSTANCE_ID" >&2; exit 0; fi
 # Every heartbeat this lane writes carries the DAEMON's pid (write_heartbeat_file), not a borrowed child's, so dead-process-check never sees a
 # dead pid between borrowed ticks.
 if ! "$ONCE"; then export AGENT_MANAGER_DAEMON_PID="$$"; fi
@@ -903,6 +905,7 @@ pinned_project_draft() {
 # Recursion guard: a borrowed tick must not itself borrow (CRITICAL_BORROW_TICKS > 0 means we are in a borrowed tick).
 # Backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS (default 300, 0 = no backoff). If the critical task is stuck in another project, skip borrowing for the backoff period.
 borrow_critical_from_project() {
+  [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick never leaves its task for a critical one
   if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
   local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
   if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
@@ -1274,7 +1277,7 @@ while :; do                                                                     
   # best eligible task; the in-flight throttle is bounded by the number of live lanes (generation-throttle.js).
   # A premium-only borrowed tick seeds only when this project's adhoc/ or derived/ holds premium work (task-selection.js then generates it
   # first), so borrowing a premium tick never generates regular work in another project.
-  if ! "$PREMIUM_ONLY" || node "${PACKAGE_SRC_DIR}/pool-projects.js" --has-premium "$PIPELINE_DIR" worker-seed 2>>"$LOG_FILE"; then
+  if [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] && { ! "$PREMIUM_ONLY" || node "${PACKAGE_SRC_DIR}/pool-projects.js" --has-premium "$PIPELINE_DIR" worker-seed 2>>"$LOG_FILE"; }; then   # a pin-only tick generates nothing (a run takes 37+ s of the 60 s start limit)
     # Several lanes tick on one project and each one walked the whole generation ladder (a node start with its module load, about 0.14 CPU-s, plus three git probes of the
     # candidate docs) a few seconds after the last: 13 runs in 75 s for ONE idle lane, ~100 child processes a minute (CPU analysis 2026-11-07). A run that another lane (or this one)
     # finished for the same pipeline within AGENT_MANAGER_TASK_SOURCES_DEDUPE_SECS (default 60, 0 = off) has nothing new to find, so this tick skips it. The stamp is a file holding the

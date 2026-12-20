@@ -117,10 +117,11 @@ function readOneShotEntries(env = process.env) {
 
 // Delete what a finished one-shot lane leaves behind: its entry file, its switch marker and its heartbeat file. A lane that is not a
 // one-shot lane is left alone. Missing files are fine.
-function removeOneShotLane(laneId, { env = process.env, pipelineDir } = {}) {
+function removeOneShotLane(laneId, { env = process.env, pipelineDir, instancesDir = env.AGENT_MANAGER_INSTANCES_DIR } = {}) {
   if (!ONE_SHOT_ID_RE.test(String(laneId))) return false;
   const files = [path.join(oneShotDir(env), `${laneId}.json`), path.join(switchDir(env), laneId)];
   if (pipelineDir) files.push(path.join(pipelineDir, 'instances', `${laneId}.json`));
+  if (instancesDir) files.push(path.join(instancesDir, `${laneId}.json`));
   for (const f of files) {
     try { fs.unlinkSync(f); } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }

@@ -118,11 +118,13 @@ test('run: the lane is removed once its task has left it', async () => {
   assert.equal(fs.existsSync(w.d('switch', out.laneId)), false);
 });
 
-test('run: a task still drafting keeps its lane', async () => {
+test('run: a task the tick left drafting goes back to the queue, because nothing runs the lane after its one tick', async () => {
   const w = world(); w.task('t1');
   const out = await start(w, 't1', { spawnRunner: runner(w) });
   runLane(out.laneId, { env: w.env, gateway: w.gateway, tick: () => {} });
-  assert.deepEqual(w.laneIds(), [out.laneId]);
+  assert.deepEqual(w.laneIds(), []);
+  assert.equal(w.read('pending', 't1').pinnedWorker, undefined);
+  assert.equal(fs.existsSync(w.d('queue', 'drafting', out.laneId, 't1.json')), false);
 });
 
 test('tickEnv: the project of the task decides where the tick works', () => {
@@ -136,7 +138,7 @@ test('tickEnv: the project of the task decides where the tick works', () => {
 });
 
 test('the runner kill never signals a pid of 1 or less and targets its own group', () => {
-  const r = spawnRunner('worker-once0', { ...process.env, AGENT_MANAGER_PINNED_LANES_DIR: '/nonexistent', AGENT_MANAGER_ONE_SHOT_DIR: '/nonexistent', AGENT_MANAGER_DISABLED_WORKERS_DIR: '/nonexistent', HOME: os.tmpdir(), PATH: '/nonexistent' });
+  const r = spawnRunner('worker-once0', { ...process.env, AGENT_MANAGER_PINNED_LANES_DIR: '/nonexistent', AGENT_MANAGER_ONE_SHOT_DIR: '/nonexistent', AGENT_MANAGER_DISABLED_WORKERS_DIR: '/nonexistent', HOME: os.tmpdir(), HOME_LOGS: fs.mkdtempSync(path.join(os.tmpdir(), 'one-shot-log-')), PATH: '/nonexistent' });
   const seen = [];
   r.kill((pid) => seen.push(pid));
   assert.ok(seen.every((pid) => pid < -1));

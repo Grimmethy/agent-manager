@@ -16,6 +16,7 @@
 //   node src/one-shot-lane.js run <laneId>          (internal: the detached runner)
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const { getLanes } = require('./lanes.js');
@@ -31,13 +32,16 @@ const POLL_MS = 500;
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(String(p)); } };
 
+const homeInstancesDir = (env) => env.AGENT_MANAGER_INSTANCES_DIR || path.join(env.AGENT_MANAGER_PIPELINE_DIR || env.AGENT_MANAGER_REPO_ROOT || REPO, 'instances');
+
 // The environment the tick runs in: the task's project, the new lane's own variables, and pin-only so it can take no other task.
 function tickEnv(lane, project, env) {
   const out = { ...env };
   if (project) {
     const entry = registeredProjects({ projectsPath: env.AGENT_MANAGER_PROJECTS_PATH || undefined }).find((p) => real(p.repoRoot) === real(project));
     if (entry) {
-      const { set, unset } = poolEnvFor(entry, path.join(entry.pipelineDir, 'instances'));
+      // Heartbeats go to the HOME instances dir, as for a borrowed tick: the watchdog's orphan check and the Workers tab read only that one.
+      const { set, unset } = poolEnvFor(entry, homeInstancesDir(env));
       for (const k of unset) delete out[k];
       Object.assign(out, set);
     }
@@ -45,8 +49,28 @@ function tickEnv(lane, project, env) {
   return { ...out, ...lane.env, AGENT_MANAGER_INSTANCE_ID: lane.id, LOCAL_WORKER_PIN_ONLY: '1' };
 }
 
+// The lane's log: the same file the tick's own $LOG_FILE is (scripts/local-worker.sh), so what the runner and the tick print is not lost.
+function laneLog(laneId, env) {
+  const dir = env.HOME_LOGS || path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'logs');
+  return path.join(dir, `local-worker-${laneId}.log`);
+}
+
+// -> an append fd on the lane's log, or 'ignore' when it cannot be opened: a log that fails never stops a start.
+function openLaneLog(laneId, env) {
+  try {
+    fs.mkdirSync(path.dirname(laneLog(laneId, env)), { recursive: true });
+    return fs.openSync(laneLog(laneId, env), 'a');
+  } catch { return 'ignore'; }
+}
+
+function note(laneId, env, text) {
+  try { fs.appendFileSync(laneLog(laneId, env), `${new Date().toISOString()} [one-shot ${laneId}] ${text}\n`); } catch { /* the answer still says it */ }
+}
+
 function spawnRunner(laneId, env) {
-  const child = spawn(process.execPath, [__filename, 'run', laneId], { cwd: REPO, env, detached: true, stdio: 'ignore' });
+  const fd = openLaneLog(laneId, env);
+  const child = spawn(process.execPath, [__filename, 'run', laneId], { cwd: REPO, env, detached: true, stdio: ['ignore', fd, fd] });
+  if (fd !== 'ignore') fs.closeSync(fd);
   child.unref();
   let exited = false;
   child.on('exit', () => { exited = true; });
@@ -100,7 +124,8 @@ function writeEntry(model, url, env, now) {
 function removeLane(laneId, taskId, { env, queueDir, gateway, reason }) {
   const pin = readPin(laneId, env);
   if (pin) settlePin(pin, { env, gateway, force: true });
-  removeOneShotLane(laneId, { env, pipelineDir: pin && pin.pipelineDir });
+  removeOneShotLane(laneId, { env, pipelineDir: pin && pin.pipelineDir, instancesDir: homeInstancesDir(env) });
+  note(laneId, env, `removed: ${reason}`);
   const dir = (pin && pin.queueDir) || queueDir;
   if (!dir || !taskId) return;
   const drafting = path.join(dir, 'drafting', laneId, `${taskId}.json`);
@@ -140,15 +165,19 @@ async function startOneShotLane({ taskId, model, queueDir, project, env = proces
   const lane = getLanes(env).find((l) => l.id === laneId);
   const runner = d.spawnRunner(laneId, tickEnv(lane, project, env));
   const drafting = path.join(pin.queueDir, 'drafting', laneId, `${taskId}.json`);
-  const started = () => fs.existsSync(drafting) || (!readPin(laneId, env));
+  // Claimed = the task is drafting on this lane, or the pin is gone AND the task has left the waiting folders. A missing pin alone is not a claim: the runner
+  // removes the pin when its tick took nothing, and that was answered as started (2026-12-20).
+  const waiting = () => ['pending', 'adhoc'].some((stage) => fs.existsSync(path.join(pin.queueDir, stage, `${taskId}.json`)));
+  const started = () => fs.existsSync(drafting) || (!readPin(laneId, env) && !waiting());
   const deadline = d.now() + d.limitMs;
   while (d.now() < deadline) {
     if (started()) return { started: true, reason: null, laneId };
-    if (runner.exited()) break;
+    if (runner.exited() || !readPin(laneId, env)) break;
     await d.sleep(POLL_MS);   // bounded wait for the claim: at most limitMs, then the lane is undone
   }
   if (started()) return { started: true, reason: null, laneId };
-  const reason = runner.exited() ? 'the lane ended without taking the task' : `the task was not drafting within ${Math.round(d.limitMs / 1000)} seconds`;
+  const ended = runner.exited() || !readPin(laneId, env);
+  const reason = ended ? `the lane ended without taking the task (see ${laneLog(laneId, env)})` : `the task was not drafting within ${Math.round(d.limitMs / 1000)} seconds`;
   runner.kill();
   removeLane(laneId, taskId, { env, queueDir: pin.queueDir, gateway: d.gateway, reason });
   return refuse(reason, laneId);
@@ -161,14 +190,15 @@ function cancelOneShotLane(taskId, { env = process.env, gateway = gw } = {}) {
   return { cancelled: true, reason: null, laneId: pin.laneId };
 }
 
-// The detached runner: one tick, then end the lane. A task the tick left waiting goes back to the queue unstamped; one still drafting is left to the lane.
-function runLane(laneId, { env = process.env, gateway = gw, tick = (id) => spawnSync('bash', [path.join(REPO, 'scripts', 'local-worker.sh'), id, '--once'], { cwd: REPO, env, stdio: 'ignore' }) } = {}) {
+// The detached runner: one tick, then end the lane. Nothing runs the lane after this tick, so a task the tick left waiting OR still drafting goes back to the queue.
+function runLane(laneId, { env = process.env, gateway = gw, tick = (id) => spawnSync('bash', [path.join(REPO, 'scripts', 'local-worker.sh'), id, '--once'], { cwd: REPO, env, stdio: 'inherit' }) } = {}) {
   tick(laneId);
   const pin = readPin(laneId, env);
   if (!pin) { removeOneShotLane(laneId, { env }); return { settled: true }; }
   const result = settlePin(pin, { env, gateway });
   if (result.settled) return result;
-  if (result.position === 'waiting') removeLane(laneId, pin.taskId, { env, queueDir: pin.queueDir, gateway, reason: 'the tick ended without taking the task' });
+  const why = { waiting: 'the tick ended without taking the task', working: 'the tick ended with the task unfinished' }[result.position];
+  if (why) removeLane(laneId, pin.taskId, { env, queueDir: pin.queueDir, gateway, reason: why });
   return result;
 }
 

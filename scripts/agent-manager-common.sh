@@ -183,7 +183,7 @@ cloud_settle_pin() {
 # No timer or loop here: the caller's tick is the trigger.
 lane_take_review() {
   local id="${1:-}"
-  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" ]] || return 1
+  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick does its one task, never a review
   [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
   [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
