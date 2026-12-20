@@ -15,15 +15,26 @@ modelProvider.providerFor = () => ({
 });
 
 const questions = require('./question.js');
-const { handleQuestion, parseReply, rolePageOf } = require('./question-handler.js');
+const { handleQuestion, parseReply, rolePageOf, referencePages } = require('./question-handler.js');
 const { getScriptHandler } = require('./script-handler-registry.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
 
 const CEO_PAGE = '# CEO\n## Purpose\nCEOPURPOSE\n## Weights\nSECRETWEIGHT\n## How the owner decides\nfew questions\n';
 
+const P2_PARAGRAPH = '**P-2 Prefer Rust and lower-level languages.** A few lines added to an existing Python or Node file is itself the stated reason.';
+const PRINCIPLES_PAGE = `# Principles\n## The principles\n${P2_PARAGRAPH}\n**P-4 Failures have a response.** PRINCIPLE-FOUR\n`;
+const DEVELOPER_PAGE = '# Developer\n## Purpose\nDEVELOPERPURPOSE\n## Weights\nDEVELOPERLATER\n';
+
 function pages() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-pages-'));
-  for (const [role, page] of [['dev-manager', '# Dev manager\nDEVPAGE\n'], ['ceo', CEO_PAGE]]) {
+  assert.ok(dir.startsWith(os.tmpdir() + path.sep), 'the scratch pages must be a temp folder');
+  const all = [
+    ['dev-manager', '# Dev manager\nDEVPAGE\n'],
+    ['ceo', CEO_PAGE],
+    ['principles', PRINCIPLES_PAGE],
+    ['developer', DEVELOPER_PAGE],
+  ];
+  for (const [role, page] of all) {
     fs.mkdirSync(path.join(dir, role));
     fs.writeFileSync(path.join(dir, role, 'SKILL.md'), page);
   }
@@ -192,4 +203,73 @@ test('a question that needs nothing from a lane is left alone, with no model cal
 test('the role page path comes from the setting, else the installed skill', () => {
   assert.strictEqual(rolePageOf('dev-manager', { HOME: '/h' }), path.join('/h', '.claude', 'skills', 'dev-manager', 'SKILL.md'));
   assert.strictEqual(rolePageOf('ceo', { HOME: '/h', QUESTION_ROLE_SKILLS_DIR: '/s' }), path.join('/s', 'ceo', 'SKILL.md'));
+});
+
+const RUST_QUESTION = {
+  title: 'Rust for a small change',
+  body: 'does a few-line change to an existing Python file need a reason for not using Rust in the plan?',
+};
+
+test('the dev manager prompt for the Rust question holds the P-2 paragraph and the Developer page', async () => {
+  const seen = [];
+  await run(claimed(RUST_QUESTION), ANSWER, seen);
+  const prompt = seen[0].prompt;
+  assert.ok(prompt.includes(RUST_QUESTION.body));
+  assert.ok(prompt.includes(P2_PARAGRAPH));
+  assert.match(prompt, /PRINCIPLE-FOUR/);
+  assert.match(prompt, /DEVELOPERPURPOSE/);
+  assert.match(prompt, /DEVELOPERLATER/);
+  assert.ok(prompt.indexOf(P2_PARAGRAPH) > prompt.indexOf('DEVPAGE'));
+});
+
+test('the CEO prompt holds the principles and, for a developer question, the Developer page', async () => {
+  const task = claimed(RUST_QUESTION);
+  await run(task, UP);
+  const seen = [];
+  await run(task, ANSWER, seen);
+  assert.match(seen[0].prompt, /You are the ceo/);
+  assert.ok(seen[0].prompt.includes(P2_PARAGRAPH));
+  assert.match(seen[0].prompt, /DEVELOPERPURPOSE/);
+  assert.doesNotMatch(seen[0].prompt, /SECRETWEIGHT/);
+});
+
+test('a question from the dev manager gets the principles but not the Developer page', async () => {
+  const task = claimed({ ...RUST_QUESTION, fromRole: 'dev-manager' });
+  const seen = [];
+  await run(task, ANSWER, seen);
+  assert.match(seen[0].prompt, /You are the ceo/);
+  assert.ok(seen[0].prompt.includes(P2_PARAGRAPH));
+  assert.doesNotMatch(seen[0].prompt, /DEVELOPERPURPOSE/);
+});
+
+test('the reply text tells the model to answer and cite what settles the question', async () => {
+  const seen = [];
+  await run(claimed(RUST_QUESTION), ANSWER, seen);
+  assert.match(seen[0].prompt, /start the basis with its number, for example P-2/);
+  assert.match(seen[0].prompt, /ANSWER it and cite it\. Pass it up only when nothing above settles it\./);
+  assert.match(seen[0].prompt, /"up": nothing in the pages above settles it/);
+});
+
+test('a missing principles page or Developer page stops the run before any model call', async () => {
+  for (const missing of ['principles', 'developer']) {
+    const env = pages();
+    fs.rmSync(path.join(env.QUESTION_ROLE_SKILLS_DIR, missing), { recursive: true });
+    const seen = [];
+    await assert.rejects(run(claimed(RUST_QUESTION), ANSWER, seen, env), /ENOENT/, missing);
+    assert.strictEqual(seen.length, 0, missing);
+  }
+});
+
+test('the reference pages come from the page folder setting', () => {
+  const env = pages();
+  const task = claimed(RUST_QUESTION);
+  const titles = referencePages(task.question, env).map((r) => r.title.split(' (')[0]);
+  assert.deepStrictEqual(titles, ['THE PRINCIPLES', 'THE DEVELOPER PAGE']);
+  const ceoTask = claimed({ ...RUST_QUESTION, fromRole: 'dev-manager' });
+  assert.deepStrictEqual(referencePages(ceoTask.question, env).map((r) => r.title.split(' (')[0]), ['THE PRINCIPLES']);
+});
+
+test('a real model call from the question prompt path is refused', async () => {
+  const provider = modelProvider.providerFor();
+  await assert.rejects(provider.call({ prompt: 'x' }, 1), /real model call was attempted/);
 });
