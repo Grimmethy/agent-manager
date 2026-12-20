@@ -25,6 +25,7 @@ class QuestionsRouteTest(unittest.TestCase):
         os.environ["HOME"] = self.tmp.name
         os.environ["AGENT_MANAGER_CONCERNS_DIR"] = self.tmp.name
         os.environ["AGENT_MANAGER_DISPATCH_ENQUEUE"] = "off"
+        os.environ["AGENT_MANAGER_CHAT_PLUGIN_URL"] = ""   # no chat plugin here, so no test can post to the live one
         os.environ["AGENT_MANAGER_DISPATCH_QUEUE"] = str(Path(self.tmp.name) / "dispatch.json")
         app = Flask(__name__, template_folder=str(Path(__file__).resolve().parents[1] / "templates"))
         app.register_blueprint(concerns.concerns_bp)
@@ -78,7 +79,9 @@ class QuestionsRouteTest(unittest.TestCase):
                                 json={"answer": "Use 7420.", "by": "ceo"})
         self.assertEqual(done.get_json()["state"], "answered")
         self.assertEqual(self.record(question_id)["answer"]["by"], "owner")
-        self.assertEqual(self.listed(), [])
+        # A chat asked and this pipeline has no chat plugin address: it stays listed, only as not delivered.
+        [left] = self.listed()
+        self.assertEqual(left["undelivered"], "no chat plugin address is configured")
 
         again = self.client.post(f"/api/questions/{question_id}/answer", headers=PAGE, json={"answer": "No."})
         self.assertEqual(again.status_code, 409)

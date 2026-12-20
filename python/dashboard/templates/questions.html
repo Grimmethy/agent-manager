@@ -140,6 +140,11 @@
     box.appendChild(el('div', 'From ' + name(q.fromRole) + ' · filed ' + when(q.filedAt), 'meta'));
     box.appendChild(el('div', 'Held by ' + name(q.holder) + ' since ' + when(q.since), 'meta holder'));
     box.appendChild(el('div', q.body, 'body'));
+    if (q.undelivered !== undefined) {
+      box.appendChild(el('div', 'Answered, but the chat has not got the answer: ' + q.undelivered, 'error'));
+      box.appendChild(el('div', 'It is tried again the next time a question is filed, answered or passed up.', 'meta'));
+      return box;
+    }
     q.passes.forEach(function (p) {
       var line = name(p.from) + ' passed it to ' + name(p.to) + ', ' + when(p.at) + '\nWhy: ' + p.reason;
       if (p.recommendation) line += '\nRecommends: ' + p.recommendation;
@@ -194,8 +199,10 @@
     var list = document.getElementById('list');
     list.textContent = '';
     group(list, 'Cannot be read', questions.filter(function (q) { return q.unreadable; }));
-    group(list, 'Waiting on you', questions.filter(function (q) { return q.holder === 'owner'; }));
-    group(list, 'Held further down the chain', questions.filter(function (q) { return !q.unreadable && q.holder !== 'owner'; }));
+    var open = questions.filter(function (q) { return !q.unreadable && q.undelivered === undefined; });
+    group(list, 'Answer not delivered to the chat', questions.filter(function (q) { return q.undelivered !== undefined; }));
+    group(list, 'Waiting on you', open.filter(function (q) { return q.holder === 'owner'; }));
+    group(list, 'Held further down the chain', open.filter(function (q) { return q.holder !== 'owner'; }));
     if (!questions.length) list.appendChild(el('p', 'No question is waiting.', 'meta'));
   }
   document.getElementById('refresh').addEventListener('click', function () {
