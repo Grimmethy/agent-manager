@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { pullOnce, makeState, startDaemon } = require('./node-pull.js');
+const { pullOnce, pullTaskOnce, makeState, startDaemon } = require('./node-pull.js');
 
 // The documented values, written out so a changed constant in node-pull.js fails the tests: 30 s backoff doubling, 2 s debounce.
 const BACKOFF_FIRST_MS = 30000;
@@ -575,4 +575,63 @@ test('an unstamped claim leaves the old copies where they are', async (t) => {
   assert.equal(out.task.id, 't-plain');
   assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'blocked', 't-plain.json')), true);
   assert.equal(fs.existsSync(path.join(pipelineDir, 'held')), false);
+});
+
+// FF-10 targeted pull: fetch and the other side effects are injected, so no test reaches a live claim URL.
+function taskEnv(t, dir) {
+  const tokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(tokenDir, { recursive: true, force: true }));
+  const tokenFile = path.join(tokenDir, 'token');
+  fs.writeFileSync(tokenFile, 'tok\n');
+  return { AGENT_MANAGER_CLAIM_URL: 'stub://claim', AGENT_MANAGER_PIPELINE_DIR: dir, AGENT_MANAGER_NODE_ID: 'node-a', AGENT_MANAGER_NODE_TOKEN_FILE: tokenFile };
+}
+
+test('pullTaskOnce found: claims the named task and writes it to adhoc stamped leasedTo', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0001', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0001', title: 'x' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) };
+    },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0001', result: 'found', reason: null });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body, { id: 'node-a', task: 'HUB0001' });
+  assert.equal(written.length, 1);
+  assert.equal(written[0].leasedTo, 'node-a');
+});
+
+test('pullTaskOnce refused: wok refuses the named task and its reason is returned unchanged', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0002', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: null, reason: 'leased to another node' }) }),
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0002', result: 'refused', reason: 'leased to another node' });
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce held: a task this node already holds is not claimed again', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let fetched = 0;
+  const out = await pullTaskOnce({ taskId: 'HUB0003', env: taskEnv(t, dir), deps: {
+    heldIds: () => ['HUB0003'],
+    fetch: async () => { fetched += 1; throw new Error('must not claim'); },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0003', result: 'held', reason: 'already held by this node' });
+  assert.equal(fetched, 0);
 });
