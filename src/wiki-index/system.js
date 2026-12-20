@@ -10,6 +10,7 @@ const path = require('path');
 const state = require('./state.js');
 const { pagePath, pageSlug } = require('./plan.js');
 const { forkPagePath, forkSlug } = require('./fork-page.js');
+const FEATURE_SLUG = 'doc/feature-status';
 
 const systemIndexPath = (env = process.env) => path.join(state.stateDir(env), 'system-index.md');
 
@@ -35,6 +36,8 @@ function writeSystemIndex(repos, options = {}) {
     }
     const lines = ['# System index', ''];
     for (const repo of indexed) lines.push(`- [[${repo.copy ? forkSlug(repo.name) : pageSlug(repo.name)}|${plain(repo.label || repo.name)}]]`);
+    // The feature status page (src/wiki-index/feature-status.js), once it exists on this machine.
+    if (fs.existsSync(path.join(state.stateDir(env), 'feature-status', 'feature-status.md'))) lines.push(`- [[${FEATURE_SLUG}|Feature status]]`);
     if (notIndexed.length) lines.push('', '## Not indexed', '', ...notIndexed.map((r) => `- ${plain(r.name)} -- not indexed since ${r.since}: ${r.reason}`));
     state.writeText(systemIndexPath(env), `${lines.join('\n')}\n`);
     state.writeJson(sinceFile, Object.fromEntries(notIndexed.map((r) => [r.name, r.since])));

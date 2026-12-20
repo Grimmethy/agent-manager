@@ -26,6 +26,7 @@ const { measureReach } = require('./reach.js');
 const { pagePath } = require('./plan.js');
 const { writeMapIfMissing } = require('./codebase-map.js');
 const { mapStatus } = require('./map-status.js');
+const { writeFeatureStatus } = require('./feature-status.js');
 const state = require('./state.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
@@ -128,6 +129,18 @@ async function runOnMerge(repoRoot, options = {}) {
   return row;
 }
 
+// Never stops the merge's own work; a failure is logged with the other rows of on-merge.log.
+function refreshFeatureStatus(env, options) {
+  let out;
+  try { out = writeFeatureStatus({ env, repos: options.repos }); } catch (e) { out = { ok: false, reason: String(e.message) }; }
+  if (out.ok && out.skipped) return out;
+  try {
+    fs.mkdirSync(state.stateDir(env), { recursive: true });
+    fs.appendFileSync(path.join(state.stateDir(env), 'on-merge.log'), `${JSON.stringify({ at: new Date().toISOString(), featureStatus: out })}\n`);
+  } catch (e) { console.error(`wiki-index on-merge: the log was not written: ${e.message}`); }
+  return out;
+}
+
 const lockPath = (repoRoot, env) => path.join(state.stateDir(env), `on-merge-${state.repoNameFor(repoRoot)}.lock`);
 const running = (pid) => Number.isInteger(pid) && pid > 0 && fs.existsSync(`/proc/${pid}`);
 
@@ -169,6 +182,8 @@ async function runLocked(repoRoot, options = {}) {
 async function onBranchMerged(repoRoot, options = {}) {
   const env = options.env || process.env;
   if (state.indexMode(env) === 'off') return { action: 'skipped', reason: 'mode-off' };
+  // A merge is also when a checklist line is ticked: the feature status page is read again, whichever repo merged.
+  refreshFeatureStatus(env, options);
   // The roll-out indexes a repo for the first time, so it asks past this.
   if (!options.force && !inScope(repoRoot)) return { action: 'skipped', reason: 'the repo has no index pages yet' };
   if (!options.detach) return runLocked(repoRoot, options);
@@ -182,7 +197,7 @@ async function onBranchMerged(repoRoot, options = {}) {
   return { action: 'started' };
 }
 
-module.exports = { onBranchMerged, runOnMerge, fileFriction, inScope };
+module.exports = { refreshFeatureStatus, onBranchMerged, runOnMerge, fileFriction, inScope };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
