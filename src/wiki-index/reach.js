@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { listFiles } = require('./files.js');
-const { INDEX_DIR, namePart } = require('./plan.js');
+const { INDEX_DIR, namePart, pageSlug } = require('./plan.js');
 const { listedPaths } = require('./render.js');
 const { writeSystemIndex, systemIndexPath } = require('./system.js');
 const state = require('./state.js');
@@ -57,7 +57,8 @@ function walkFolder(repoRoot, files, systemIndex, env) {
   return { root, docs };
 }
 
-function walk(bin, root, docs) {
+// The system index also links every other repo's page: from there only this repo's own map is walked or counted as broken.
+function walk(bin, root, docs, ownSlug) {
   const registry = path.join(root, 'registry.txt');
   const roots = ['--root', `doc=${docs}`];
   const built = wikilink(bin, [...roots, '--out', registry, 'registry-build']);
@@ -74,7 +75,7 @@ function walk(bin, root, docs) {
       // Rows of a page at this step are one step further on.
       listed.push(...listedPaths(text));
       for (const slug of docLinks(text)) {
-        if (seen.has(slug)) continue;
+        if (seen.has(slug) || (step === 0 && slug !== ownSlug)) continue;
         const got = wikilink(bin, ['--registry', registry, ...roots, '--no-text', 'resolve', slug]);
         if (got.ok !== true) { broken.add(slug); continue; }
         seen.add(slug);
@@ -133,7 +134,7 @@ function measureReach(repoRoot, options = {}) {
     }
     const made = walkFolder(repoRoot, listed.files, systemIndexPath(env), env);
     root = made.root;
-    const found = walk(bin, made.root, made.docs);
+    const found = walk(bin, made.root, made.docs, pageSlug(repoName));
     record = { state: 'checked', ...count(listed.files, found), brokenLinks: found.broken, missingDescriptions: missingCount(repoName, env), checkedAt: now };
   } catch (e) {
     record = { state: 'unchecked', reason: String(e.message).slice(0, 300), checkedAt: now };

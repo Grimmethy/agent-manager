@@ -74,6 +74,8 @@ async function generateRepoIndex(repoRoot, options = {}) {
   });
   if (out.neutralized.length) console.warn(`wiki-index: ${out.neutralized.length} description(s) withheld by the privacy check`);
 
+  out.plan = plan.pages;
+  out.lines = lines;
   const ref = baseRef(repoRoot);
   for (const page of plan.pages) {
     out.pages.push(page.path);
@@ -95,7 +97,7 @@ module.exports = { generateRepoIndex, baseRef, committed, WITHHELD };
 if (require.main === module) {
   generateRepoIndex(path.resolve(process.argv[2] || path.join(__dirname, '..', '..'))).then((r) => {
     for (const page of r.changed) process.stdout.write(`${page.path}\n${page.text}\n`);
-    const { changed, missing, ...rest } = r;
+    const { changed, missing, plan, lines, ...rest } = r;
     process.stdout.write(`${JSON.stringify({ ...rest, changed: changed.map((c) => c.path), missingDescriptions: missing.length })}\n`);
     process.exitCode = r.ok ? 0 : 1;
   }).catch((e) => { console.error(e.message); process.exitCode = 1; });

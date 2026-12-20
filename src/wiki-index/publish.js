@@ -16,6 +16,8 @@ const state = require('./state.js');
 
 const REJECTED = ['needs-work', 'discard'];
 const PAGE_PATH = new RegExp(`^${INDEX_DIR}/[a-z0-9-]+\\.md$`);
+// The one other file published: a codebase map written for a repo that had none. It is left out when main already has one.
+const MAP_REL = 'docs/agents/codebase-map.md';
 const commitMessage = (repoName) => `Wiki index pages of ${repoName}`;
 const branchPrefix = (repoName) => `agent/adhoc-wiki-index-pages-of-${repoName}-`;
 
@@ -72,7 +74,7 @@ function publishPages(repoRoot, pages, options = {}) {
   const env = options.env || process.env;
   const stamp = (options.now || Date.now)();
   if (!pages.length) return { ok: true, action: 'none' };
-  const stray = pages.find((p) => !PAGE_PATH.test(p.path));
+  const stray = pages.find((p) => p.path !== MAP_REL && !PAGE_PATH.test(p.path));
   if (stray) return { ok: false, reason: `only pages under ${INDEX_DIR}/ are published, not ${stray.path}` };
   if (!options.pipelineDir) return { ok: false, reason: 'no pipeline folder for the task record' };
   const repoName = state.repoNameFor(repoRoot);
@@ -94,12 +96,15 @@ function publishPages(repoRoot, pages, options = {}) {
     // No checkout: only the pages are written there, so no other file of the repo is copied.
     git(repoRoot, ['worktree', 'add', '-q', '--detach', '--no-checkout', worktree, `refs/remotes/origin/${base}`]);
     git(worktree, ['reset', '-q']);
-    for (const page of pages) {
+    const hasMap = spawnSync('git', ['-C', repoRoot, 'cat-file', '-e', `refs/remotes/origin/${base}:${MAP_REL}`]).status === 0;
+    const writing = hasMap ? pages.filter((p) => p.path !== MAP_REL) : pages;
+    if (!writing.length) return { ok: true, action: 'none' };
+    for (const page of writing) {
       const to = path.join(worktree, page.path);
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.writeFileSync(to, page.text);
     }
-    git(worktree, ['add', '--', ...pages.map((p) => p.path)]);
+    git(worktree, ['add', '--', ...writing.map((p) => p.path)]);
     const changed = git(worktree, ['diff', '--cached', '--name-only']).split('\n').filter(Boolean);
     if (!changed.length) return { ok: true, action: 'none' };
     git(worktree, ['commit', '-q', '-m', commitMessage(repoName)]);
