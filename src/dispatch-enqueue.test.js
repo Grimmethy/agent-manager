@@ -226,3 +226,13 @@ test('no timer, poll or retry loop in the enqueue code', () => {
     assert.doesNotMatch(fs.readFileSync(f, 'utf8'), /setInterval|setTimeout|while\s*\(\s*true/);
   }
 });
+
+test('a question gets no node lane type', () => {
+  const t = setup();
+  try {
+    const record = { id: 'question-q-1', source: 'role_question' };
+    fs.writeFileSync(path.join(t.A.pipelineDir, 'queue', 'pending', `${record.id}.json`), JSON.stringify(record));
+    assert.strictEqual(enqueueTask(record.id, 'projA').added, true);
+    assert.deepStrictEqual(entriesFor(record.id)[0].laneTypes, ['ornith']);
+  } finally { t.restore(); }
+});

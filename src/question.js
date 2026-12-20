@@ -2,7 +2,7 @@
 
 // Questions that go up the chain (Feature Forge 'Questions and work go up a chain...', owner 2026-12-20). A question is a queue record
 // (source 'role_question'). This file is the only writer of a question's state. A person or a chat uses the CLI; the manager worker
-// (question-handler.js, not built yet) uses decide() on the record a lane claimed and local-worker.sh then runs `settle`.
+// (question-handler.js) uses decide() on the record a lane claimed and local-worker.sh then runs `settle`.
 //
 // Record:
 //   id, domain/source 'role_question', title, promptContext.rawText (the question), humanQueued, createdAt, status, history
@@ -18,8 +18,11 @@
 //   waiting, held by a role, and a worker is registered for 'role_question'   queue/pending/    (a lane can claim it, one question per claim)
 //   waiting, held by the owner, or no worker registered yet                   queue/questions/  (no lane claims it)
 //   answered                                                                  queue/done/       (stays on disk)
+// A node is never lent a question (node-claim.js, node-stamp-task.js): its answer would stay on the node.
 // The second condition matters: a record in pending/ whose source has no script worker would be drafted by a lane as a code change.
 // `release` moves the held records to pending/ once the worker exists.
+//
+// The manager worker is question-handler.js; local-worker.sh runs `release` once when a lane starts.
 //
 // CLI (JSON on stdout): node question.js file '<json>' | list | answer '<json>' | up '<json>' | release | settle <record file>
 //   file {fromRole, chatId, title, body}   answer {id, by, answer}   up {id, by, reason, recommendation}
@@ -247,15 +250,19 @@ function listOpen(opts = {}) {
   return out.sort((a, b) => String(a.filedAt || '').localeCompare(String(b.filedAt || '')));
 }
 
-// Offers the held questions to the lanes: every one in questions/ that a lane may now claim moves to pending/. Returns the ids moved.
+// Offers the questions no lane can see: every one in questions/ or done/ that belongs somewhere else moves there (an answered one belongs in done/). questions/ holds
+// those filed before the worker existed; done/ those a lane finished without settling them. Returns the ids moved.
 function release(opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const moved = [];
-  for (const file of questionFiles(path.join(pipelineDir, 'queue', 'questions'))) {
-    const { record } = readRecord(file);
-    if (!record || !laneMayClaim(record.question, opts)) continue;
-    place(pipelineDir, record, file, opts);
-    moved.push(record.id);
+  for (const from of ['questions', 'done']) {
+    for (const file of questionFiles(path.join(pipelineDir, 'queue', from))) {
+      const { record } = readRecord(file);
+      if (!record || dirFor(record.question, opts) === from) continue;
+      delete record.terminalDisposition;
+      place(pipelineDir, record, file, opts);
+      moved.push(record.id);
+    }
   }
   return moved;
 }

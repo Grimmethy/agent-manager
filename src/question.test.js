@@ -313,3 +313,29 @@ test('the command line files, lists, passes up and answers, printing JSON', () =
   assert.strictEqual(bad.status, 1);
   assert.match(bad.stderr, /not open to change/);
 });
+
+test('release also places a waiting question a lane left in done/, and leaves answered ones there', () => {
+  const box = sandbox();
+  const stuck = ask(box, { title: 'stuck' });
+  const owners = ask(box, { title: 'owners' });
+  const finished = ask(box, { title: 'finished' });
+  questions.answerQuestion(finished.id, { by: 'owner', answer: 'y' }, box.opts);
+  const done = path.join(box.dir, 'queue', 'done');
+  const move = (record) => fs.writeFileSync(path.join(done, `${record.id}.json`), JSON.stringify(record));
+  const passed = box.read('pending', stuck.id);
+  questions.decide(passed, { action: 'up', reason: 'r' }, { by: 'dev-manager' });
+  passed.terminalDisposition = 'recorded';
+  move(passed);
+  fs.rmSync(path.join(box.dir, 'queue', 'pending', `${stuck.id}.json`));
+  const owned = box.read('pending', owners.id);
+  questions.decide(owned, { action: 'up', reason: 'r' }, { by: 'dev-manager' });
+  questions.decide(owned, { action: 'up', reason: 'r' }, { by: 'ceo' });
+  move(owned);
+  fs.rmSync(path.join(box.dir, 'queue', 'pending', `${owners.id}.json`));
+  assert.deepStrictEqual(questions.release(box.opts).sort(), [owners.id, stuck.id].sort());
+  assert.deepStrictEqual(box.where(stuck.id), ['pending']);
+  assert.deepStrictEqual(box.where(owners.id), ['questions']);
+  assert.deepStrictEqual(box.where(finished.id), ['done']);
+  assert.strictEqual(box.read('pending', stuck.id).terminalDisposition, undefined);
+  assert.deepStrictEqual(questions.release(box.opts), []);
+});

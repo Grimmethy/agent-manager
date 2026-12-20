@@ -277,6 +277,10 @@ rm -f "$draft_out"
     if [[ "$name" == concern-* ]]; then
       node "${PACKAGE_SRC_DIR}/concern.js" settle "${QUEUE_DIR}/done/${name}" >&2 || printf '[worker-%s] could not place concern %s; it stays in done/ and shows on the Concerns page\n' "$INSTANCE_ID" "$task_id" >&2
     fi
+    # Questions: an answered one stays in done/; a passed-up one goes back to pending/ for the next holder, or to questions/ for the owner.
+    if [[ "$name" == question-* ]]; then
+      node "${PACKAGE_SRC_DIR}/question.js" settle "${QUEUE_DIR}/done/${name}" >&2 || printf '[worker-%s] could not place question %s; it stays in done/ and is offered again when a lane next starts\n' "$INSTANCE_ID" "$task_id" >&2
+    fi
   elif [[ "$draft_succeeded" == "true" ]] && node "${PACKAGE_SRC_DIR}/node-outbox.js" is-node; then
     # Multi-node (piece 7b): a worker on a NODE (AGENT_MANAGER_NODE_ID set and not wok) stops after the draft. The drafted record waits in queue/node-outbox/ for
     # src/node-package-send.js to ship it to wok, whose own queue/review/ runs the ordinary review, apply, verifier and merge. A wok worker never takes this branch.
@@ -658,6 +662,10 @@ if ! "$ONCE"; then
   reclaim_result="$(node "${PACKAGE_SRC_DIR}/reclaim-orphaned-drafts.js" "$INSTANCE_ID" 2>>"$LOG_FILE")"
 else
   reclaim_result=''   # a borrowed tick never reclaims: the lane's daemon is alive, and the watchdog sweeps that project's orphans
+fi
+# Questions that no lane can see yet (filed before the question worker existed, or left in done/ unsettled) are offered to the lanes, once per lane start.
+if ! "$ONCE"; then
+  AGENT_MANAGER_PIPELINE_DIR="$PIPELINE_DIR" node "${PACKAGE_SRC_DIR}/question.js" release >>"$LOG_FILE" 2>&1 || printf '[worker-%s] could not offer the held questions to the lanes (see %s)\n' "$INSTANCE_ID" "$LOG_FILE" >&2
 fi
 # Plain grep on the raw JSON, not a second node subprocess -- confirmed live: a FORCE_COLOR
 # set in the parent environment (this daemon inherited it from an interactive launch shell)
