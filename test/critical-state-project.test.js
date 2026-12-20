@@ -8,6 +8,8 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+// The verifier, checker and merger run tests with agent-manager.env: the real machine-wide critical list must never be read, written or cleared here.
+delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-project-'));
 const homePipe = path.join(root, 'home', 'pipeline');
