@@ -7,6 +7,7 @@
 // while it runs is noted and runs after it. Until a repo has index pages (the roll-out makes them), only this checkout's repo is
 // indexed. WIKI_INDEX=off does nothing; dry-run (default) builds pages in the state folder, publishes nothing and files nothing.
 //
+// A description that fails the privacy check is replaced, counted and logged (src/wiki-index/privacy.js).
 // A page not generated, a description missing, a branch not made or a step that throws files one premium friction task per repo,
 // not repeated while one is open. The log and counts are local; the task names no repo but this one.
 //
@@ -81,6 +82,8 @@ async function runOnMerge(repoRoot, options = {}) {
   try {
     const built = await (options.generate || generateRepoIndex)(repoRoot, { env, call: options.call });
     row.changed = built.changed.length;
+    row.neutralized = (built.neutralized || []).length;
+    if (row.neutralized) row.neutralizedFiles = built.neutralized;
     for (const f of built.failed) problems.push(`page not generated: ${f.path || 'all'}: ${f.reason}`);
     if (built.missing.length) problems.push(`${built.missing.length} description(s) missing, first ${built.missing[0].path}: ${built.missing[0].reason}`);
     if (mode === 'on') {

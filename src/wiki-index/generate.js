@@ -13,7 +13,8 @@ const { spawnSync } = require('child_process');
 const { listFiles } = require('./files.js');
 const { planPages, namePart } = require('./plan.js');
 const { describeFiles } = require('./describe.js');
-const { renderPage } = require('./render.js');
+const { renderPage, oneLine } = require('./render.js');
+const { privacyHits } = require('./privacy.js');
 const state = require('./state.js');
 
 const git = (repoRoot, args) => spawnSync('git', ['-C', repoRoot, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -33,13 +34,17 @@ function committed(repoRoot, ref, rel) {
 
 const filesOf = (page) => (page.kind === 'map' ? page.files : page.sections.flatMap((s) => s.files));
 
+// Stands in for a description that fails the privacy check.
+const WITHHELD = 'description withheld by the privacy check';
+
 // options: { env?, repoName?, call? }
-// -> { ok, mode, repoName, pages: [paths], changed: [{ path, text }], failed: [{ path, reason }], missing: [...] }
+// -> { ok, mode, repoName, pages: [paths], changed: [{ path, text }], failed: [{ path, reason }], missing: [...],
+//      neutralized: [{ path, categories }] }
 async function generateRepoIndex(repoRoot, options = {}) {
   const env = options.env || process.env;
   const mode = state.indexMode(env);
   const repoName = namePart(options.repoName || '') || state.repoNameFor(repoRoot);
-  const out = { ok: true, mode, repoName, pages: [], changed: [], failed: [], missing: [] };
+  const out = { ok: true, mode, repoName, pages: [], changed: [], failed: [], missing: [], neutralized: [] };
   if (mode === 'off') return out;
   const fail = (page, reason) => { out.ok = false; out.failed.push({ path: page, reason }); return out; };
 
@@ -58,6 +63,16 @@ async function generateRepoIndex(repoRoot, options = {}) {
   out.missing = described.missing;
   if (!described.ok) out.refused = described.reason;
   const lines = Object.fromEntries(Object.entries(described.lines).filter(([, v]) => v.line).map(([p, v]) => [p, v.line]));
+  // Checked as the page will show them. The stored line is kept, so a changed rule applies on the next run.
+  const paths = Object.keys(lines);
+  const checked = privacyHits(paths.map((p) => oneLine(lines[p])), env);
+  if (!checked.ok) return fail(null, checked.reason);
+  checked.hits.forEach((hits, i) => {
+    if (!hits.length) return;
+    lines[paths[i]] = WITHHELD;
+    out.neutralized.push({ path: paths[i], categories: [...new Set(hits.map((h) => h.category))] });
+  });
+  if (out.neutralized.length) console.warn(`wiki-index: ${out.neutralized.length} description(s) withheld by the privacy check`);
 
   const ref = baseRef(repoRoot);
   for (const page of plan.pages) {
@@ -75,7 +90,7 @@ async function generateRepoIndex(repoRoot, options = {}) {
   return out;
 }
 
-module.exports = { generateRepoIndex, baseRef, committed };
+module.exports = { generateRepoIndex, baseRef, committed, WITHHELD };
 
 if (require.main === module) {
   generateRepoIndex(path.resolve(process.argv[2] || path.join(__dirname, '..', '..'))).then((r) => {

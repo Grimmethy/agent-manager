@@ -8,12 +8,12 @@ const { generateRepoIndex, baseRef } = require('./generate.js');
 const { writeSystemIndex, systemIndexPath } = require('./system.js');
 const { measureReach, reachFile, docLinks } = require('./reach.js');
 const { indexMode, registeredRepos, repoNameFor } = require('./state.js');
-const { tempDir, git, put, makeRepo, fakeWikilink } = require('./fixture.js');
+const { tempDir, git, put, makeRepo, fakeWikilink, fakeChecker } = require('./fixture.js');
 
 function world(t, files = { 'readme.md': '# s\n', 'src/a.js': 'a\n', 'src/b.js': 'b\n', 'img/x.bin': Buffer.from([0, 1]) }) {
   const dir = tempDir(t, 'gen');
   const repo = makeRepo(path.join(dir, 'sample'), files);
-  const env = { WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), AGENT_MANAGER_PIPELINE_DIR: '/unused', WIKILINK_BIN: fakeWikilink(dir) };
+  const env = { WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), AGENT_MANAGER_PIPELINE_DIR: '/unused', WIKILINK_BIN: fakeWikilink(dir), ...fakeChecker(dir) };
   const call = async (opts) => ({ response: `About ${/File: (.*)/.exec(opts.prompt)[1]}.` });
   return { dir, repo, env, call };
 }
