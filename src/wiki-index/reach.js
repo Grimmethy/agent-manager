@@ -20,6 +20,7 @@ const state = require('./state.js');
 
 const MAX_STEPS = 3;
 const SYSTEM_PAGE = 'system-index.md';
+const FEATURE_SLUG = 'doc/feature-status';
 const reachFile = (env = process.env) => path.join(state.stateDir(env), 'reach.json');
 
 // The doc links of a page; text in code spans and fenced blocks is not read, as the wikilink command does not read it.
@@ -54,6 +55,11 @@ function walkFolder(repoRoot, files, systemIndex, env) {
     if (file.folder === INDEX_DIR) { try { text = fs.readFileSync(path.join(repoRoot, file.path), 'utf8'); } catch { /* gone from the checkout: an empty page */ } }
     fs.writeFileSync(to, text);
   }
+  // The feature status pages are local to the machine and linked from the system index: walked with it, never counted as repo files.
+  const statusDir = path.join(state.stateDir(env), 'feature-status');
+  for (const name of fs.existsSync(statusDir) ? fs.readdirSync(statusDir) : []) {
+    if (/^feature-status(-\d+)?\.md$/.test(name)) fs.copyFileSync(path.join(statusDir, name), path.join(docs, name));
+  }
   return { root, docs };
 }
 
@@ -75,7 +81,7 @@ function walk(bin, root, docs, ownSlug) {
       // Rows of a page at this step are one step further on.
       listed.push(...listedPaths(text));
       for (const slug of docLinks(text)) {
-        if (seen.has(slug) || (step === 0 && slug !== ownSlug)) continue;
+        if (seen.has(slug) || (step === 0 && slug !== ownSlug && slug !== FEATURE_SLUG)) continue;
         const got = wikilink(bin, ['--registry', registry, ...roots, '--no-text', 'resolve', slug]);
         if (got.ok !== true) { broken.add(slug); continue; }
         seen.add(slug);
