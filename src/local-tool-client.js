@@ -557,7 +557,7 @@ function turnLock(instancesDir, fn) {
 // keeps the original 240s value unchanged.
 const IS_P40_ENDPOINT = !!process.env.AGENT_MANAGER_P40_OLLAMA_URL && OLLAMA_URL === process.env.AGENT_MANAGER_P40_OLLAMA_URL;
 // 2026-10-17: any lane marked `slow` in src/lanes.js (the P40, or a registry lane with "slow": true) gets the long request timeout too.
-const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL);
+const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL) || /^claude[-:]/i.test(MODEL || ''); // a Claude model answers only when the whole turn is done (2026-12-20)
 const P40_REQUEST_TIMEOUT_MS = 900_000;
 // The client's silence time (a setting, see client-silence.js): the socket timeout restarts on every byte, so a streaming endpoint is not cut off.
 const REQUEST_TIMEOUT_MS = require('./client-silence.js').resolveSilenceMs(process.env, IS_SLOW_ENDPOINT ? P40_REQUEST_TIMEOUT_MS : 240_000);
