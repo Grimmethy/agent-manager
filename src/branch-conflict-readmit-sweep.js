@@ -201,6 +201,11 @@ async function sweepBranchConflicts({
       } catch (e) {
         console.error(`size-refactor-on-merge: ${e && e.message ? e.message : e}`);
       }
+      try {                                                // and regenerate the wiki index pages and counts, in its own process (dry-run by default)
+        await require('./wiki-index/on-merge').onBranchMerged(repoRoot, { env, pipelineDir, detach: true });
+      } catch (e) {
+        console.error(`wiki-index-on-merge: ${e && e.message ? e.message : e}`);
+      }
     }
     summary.journal.fullScan = fullScan;
     if (fullScan || mergeEvent) {

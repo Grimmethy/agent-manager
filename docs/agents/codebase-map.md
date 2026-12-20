@@ -227,7 +227,8 @@ Wiki index (every file within three steps of one system index): `src/wiki-index/
 decides the repo map and area pages under docs/index/, `src/wiki-index/render.js` writes one page between its two marker lines.
 `src/wiki-index/describe.js` asks the local model for one line per changed file, `src/wiki-index/generate.js` builds one repo's pages in the
 state folder (`WIKI_INDEX` off, dry-run or on), `src/wiki-index/system.js` writes the system index outside the repos, `src/wiki-index/reach.js`
-counts the files within three steps and the islands, and `src/wiki-index/state.js` holds the settings.
+counts the files within three steps and the islands, and `src/wiki-index/state.js` holds the settings. On a merge the readmit sweep starts
+`src/wiki-index/on-merge.js`, which generates, sends the pages to main with `src/wiki-index/publish.js`, and counts again.
 
 The Brain Dump and Concepts tabs' route lists aren't itemized yet (noted inline above)
 — add them the next time you're in that code and need the exact list.
