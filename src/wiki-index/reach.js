@@ -3,8 +3,9 @@
 // How many files of a repo are reachable within three steps of the system index, and which are islands.
 //
 // The walk: the system index (step 0) -> pages it links (1) -> pages they link (2) -> files their rows list, or pages they link (3).
-// Each link is resolved by the wikilink command (WIKILINK_BIN). The counts are stored per repo in the state folder; a repo that
-// could not be checked is stored as unchecked with the reason, never as 0 islands.
+// Each link is resolved by the wikilink command (WIKILINK_BIN, or the local config's "wikilinkBin"). The counts are stored per repo in
+// the state folder; a repo that could not be checked is stored as unchecked with the reason, never as 0 islands, and never over
+// counts from an earlier check.
 //
 //   node src/wiki-index/reach.js [repo folder]     prints the counts; exit 1 while there are islands or it could not check
 
@@ -105,6 +106,8 @@ const condition = (r) => (r.state !== 'checked' ? 'unchecked' : r.islands || r.b
 function store(repoName, record, env, now) {
   const all = state.readJson(reachFile(env), { repos: {} });
   const old = all.repos[repoName];
+  // The earlier counts stay; the caller still gets 'unchecked' with the reason.
+  if (record.state !== 'checked' && old && old.state === 'checked') return record;
   record.since = old && condition(old) === condition(record) ? old.since : now;
   all.repos[repoName] = record;
   state.writeJson(reachFile(env), all);
@@ -120,7 +123,8 @@ function measureReach(repoRoot, options = {}) {
   let root = null;
   let record;
   try {
-    if (!env.WIKILINK_BIN) throw new Error('the wikilink command is not set up: WIKILINK_BIN is not set');
+    const bin = state.wikilinkBin(env);
+    if (!bin) throw new Error('the wikilink command is not set up: WIKILINK_BIN is not set');
     const listed = listFiles(repoRoot);
     if (!listed.ok) throw new Error(listed.reason);
     if (!fs.existsSync(systemIndexPath(env))) {
@@ -129,7 +133,7 @@ function measureReach(repoRoot, options = {}) {
     }
     const made = walkFolder(repoRoot, listed.files, systemIndexPath(env), env);
     root = made.root;
-    const found = walk(env.WIKILINK_BIN, made.root, made.docs);
+    const found = walk(bin, made.root, made.docs);
     record = { state: 'checked', ...count(listed.files, found), brokenLinks: found.broken, missingDescriptions: missingCount(repoName, env), checkedAt: now };
   } catch (e) {
     record = { state: 'unchecked', reason: String(e.message).slice(0, 300), checkedAt: now };
