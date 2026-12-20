@@ -30,6 +30,7 @@ const { readProjects } = require('./pool-projects.js');
 const { isDependencySatisfied } = require('./task-sources.js');
 const { workerNode, claimableOnNode } = require('./node-affinity.js');
 const { setWorkerModelOverride } = require('./worker-model-override.js');
+const { removeOneShotLane } = require('./one-shot-lane-entries.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -207,6 +208,7 @@ function settlePin(pin, { env = process.env, gateway = gw, force = false, onSett
   const restoreError = restoreModel();                      // 3. the lane's own model again
   if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: !leftRunning, error: restoreError };
   try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  removeOneShotLane(pin.laneId, { env, pipelineDir: pin.pipelineDir });   // 4. a one-shot lane ends with its task
   const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: !leftRunning };
   if (typeof onSettled === 'function') onSettled(pin, result);
   return result;

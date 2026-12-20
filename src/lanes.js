@@ -330,21 +330,21 @@ function getLanes(env = process.env, overrides = undefined) {
     }
   });
   // One-shot lanes (src/one-shot-lane-entries.js): one cloud-shaped entry per JSON file in the one-shot folder, read on each call (no timer).
-  // Each goes through laneFromEntry, exactly like a registry entry, so the endpoint rule below covers it. A one-shot entry never replaces a lane.
+  // Each goes through laneFromEntry, exactly like a registry entry. It is exempt from the shared-endpoint rule below. A one-shot entry never replaces a lane.
   const oneShot = readOneShotEntries(env);
   for (const s of oneShot.skipped) warnOnce(`one-shot lane file ${s.file} skipped: ${s.reason}`);
   oneShot.entries.forEach((raw, i) => {
     const lane = laneFromEntry(raw, i);
     if (!lane) return;
     if (lanes.some((l) => l.id === lane.id)) { warnOnce(`one-shot lane ${lane.id} collides with a configured lane; skipped`); return; }
-    lanes.push(lane);
+    lanes.push({ ...lane, oneShot: true });
   });
   // A lane's Ollama endpoint is what the GPU arbiter serializes on (src/lib/ollama-lock-key.js): two lanes on one endpoint would
   // share one lock and one GPU, so refuse the later one rather than silently double-booking a card.
   const seen = new Map();
   const distinct = lanes.filter((l) => {
     const url = l.env.OLLAMA_URL;
-    if (!url) return true;
+    if (!url || l.oneShot) return true;   // a one-shot lane shares a cloud gateway and has its own lock key (ollama-lock-key.js)
     if (seen.has(url)) { warnOnce(`lane ${l.id} shares its Ollama endpoint ${url} with ${seen.get(url)}; skipped`); return false; }
     seen.set(url, l.id);
     return true;

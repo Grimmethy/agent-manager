@@ -12,15 +12,16 @@
 // otherwise the file is skipped.
 //
 // Failures never throw. Each bad file goes to `skipped` as { file, reason } for the caller to report.
-// At most MAX_ENTRIES valid entries are returned (owner limit, 2026-12-19); later valid files are
-// reported as skipped with reason 'over-limit'.
+// There is no limit on how many entries are returned: each escalation and each critical item gets its own lane (owner 2026-12-19).
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { switchDir } = require('./worker-switch.js');
+
+const ONE_SHOT_ID_RE = /^worker-once\d+$/;
 
 const DEFAULT_SEGMENTS = ['.local', 'state', 'agent-manager', 'one-shot-lanes'];
-const MAX_ENTRIES = 5;
 const CONTEXT_TOKENS_MIN = 8192;
 const CONTEXT_TOKENS_MAX = 1000000;
 const CONTEXT_TOKENS_DEFAULT = 160000;
@@ -108,14 +109,22 @@ function readOneShotEntries(env = process.env) {
       skipped.push({ file: name, reason: result.reason });
       return;
     }
-    if (entries.length >= MAX_ENTRIES) {
-      skipped.push({ file: name, reason: 'over-limit' });
-      return;
-    }
     entries.push(result.entry);
   });
 
   return { entries, skipped };
 }
 
-module.exports = { readOneShotEntries, oneShotDir, MAX_ENTRIES };
+// Delete what a finished one-shot lane leaves behind: its entry file, its switch marker and its heartbeat file. A lane that is not a
+// one-shot lane is left alone. Missing files are fine.
+function removeOneShotLane(laneId, { env = process.env, pipelineDir } = {}) {
+  if (!ONE_SHOT_ID_RE.test(String(laneId))) return false;
+  const files = [path.join(oneShotDir(env), `${laneId}.json`), path.join(switchDir(env), laneId)];
+  if (pipelineDir) files.push(path.join(pipelineDir, 'instances', `${laneId}.json`));
+  for (const f of files) {
+    try { fs.unlinkSync(f); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  }
+  return true;
+}
+
+module.exports = { readOneShotEntries, oneShotDir, removeOneShotLane, ONE_SHOT_ID_RE };
