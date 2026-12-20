@@ -11,10 +11,12 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { detectDefaultBranch } = require('../git-runner.js');
 const { INDEX_DIR, namePart } = require('./plan.js');
+const { privacyHits } = require('./privacy.js');
 const state = require('./state.js');
 
 const REJECTED = ['needs-work', 'discard'];
 const PAGE_PATH = new RegExp(`^${INDEX_DIR}/[a-z0-9-]+\\.md$`);
+const commitMessage = (repoName) => `Wiki index pages of ${repoName}`;
 const branchPrefix = (repoName) => `agent/adhoc-wiki-index-pages-of-${repoName}-`;
 
 function git(cwd, args) {
@@ -55,6 +57,15 @@ function writeRecord(pipelineDir, repoRoot, id, repoName, pages, at) {
   state.writeJson(path.join(pipelineDir, 'queue', 'done', `${id}.json`), record);
 }
 
+// -> null when every page passes the privacy check, else the reason. The reason names places and categories, never the matched words.
+function refusedByPrivacy(repoName, pages, env) {
+  // The path is checked as the first line of each page; the commit message carries the repo name.
+  const checked = privacyHits([...pages.map((p) => `${p.path}\n${p.text}`), commitMessage(repoName)], env);
+  if (!checked.ok) return `nothing is published: ${checked.reason}`;
+  const where = checked.hits.flatMap((hits, i) => hits.map((h) => (i < pages.length ? `${pages[i].path} line ${h.line - 1} [${h.category}]` : `the commit message [${h.category}]`)));
+  return where.length ? `nothing is published: the privacy check has ${where.length} hit(s): ${where.slice(0, 5).join(', ')}` : null;
+}
+
 // pages: [{ path, text }]. options: { env?, pipelineDir, now?() in milliseconds }
 // -> { ok: true, action: 'none' | 'waiting' | 'published', branch? } | { ok: false, reason }
 function publishPages(repoRoot, pages, options = {}) {
@@ -65,6 +76,8 @@ function publishPages(repoRoot, pages, options = {}) {
   if (stray) return { ok: false, reason: `only pages under ${INDEX_DIR}/ are published, not ${stray.path}` };
   if (!options.pipelineDir) return { ok: false, reason: 'no pipeline folder for the task record' };
   const repoName = state.repoNameFor(repoRoot);
+  const refused = refusedByPrivacy(repoName, pages, env);
+  if (refused) return { ok: false, reason: refused };
   let worktree = null;
   try {
     git(repoRoot, ['remote', 'get-url', 'origin']);
@@ -89,7 +102,7 @@ function publishPages(repoRoot, pages, options = {}) {
     git(worktree, ['add', '--', ...pages.map((p) => p.path)]);
     const changed = git(worktree, ['diff', '--cached', '--name-only']).split('\n').filter(Boolean);
     if (!changed.length) return { ok: true, action: 'none' };
-    git(worktree, ['commit', '-q', '-m', `Wiki index pages of ${repoName}`]);
+    git(worktree, ['commit', '-q', '-m', commitMessage(repoName)]);
     git(worktree, ['push', '-q', 'origin', `HEAD:refs/heads/agent/${id}`]);
     writeRecord(options.pipelineDir, repoRoot, id, repoName, changed, new Date(stamp).toISOString());
     return { ok: true, action: 'published', branch: `agent/${id}` };

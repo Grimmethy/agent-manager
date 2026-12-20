@@ -84,4 +84,4 @@ function listedPaths(text) {
   return out;
 }
 
-module.exports = { renderPage, listedPaths, START, END };
+module.exports = { renderPage, listedPaths, oneLine, START, END };

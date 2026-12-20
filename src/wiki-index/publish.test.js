@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { publishPages } = require('./publish.js');
-const { tempDir, git, put, makeRepo } = require('./fixture.js');
+const { tempDir, git, put, makeRepo, fakeChecker } = require('./fixture.js');
 
 function world(t) {
   const dir = tempDir(t, 'publish');
@@ -19,7 +19,7 @@ function world(t) {
   git(repo, 'push', '-q', 'origin', 'main');
   git(repo, 'fetch', '-q', 'origin');
   const pipelineDir = path.join(dir, 'pipeline');
-  const options = { env: { WIKI_INDEX_STATE_DIR: path.join(dir, 'state') }, pipelineDir, now: () => 1000 };
+  const options = { env: { WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), ...fakeChecker(dir) }, pipelineDir, now: () => 1000 };
   return { dir, origin, repo, pipelineDir, options };
 }
 const PAGE = { path: 'docs/index/sample.md', text: '# m\n' };

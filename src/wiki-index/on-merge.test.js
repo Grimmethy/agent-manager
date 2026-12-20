@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { onBranchMerged, runOnMerge, fileFriction, inScope } = require('./on-merge.js');
-const { tempDir, git, put, makeRepo, fakeWikilink } = require('./fixture.js');
+const { tempDir, git, put, makeRepo, fakeWikilink, fakeChecker } = require('./fixture.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 
@@ -27,7 +27,7 @@ function world(t) {
   const projects = path.join(dir, 'projects.json');
   fs.writeFileSync(projects, JSON.stringify([{ repoRoot: PACKAGE_ROOT, pipelineDir: own, domainsPath: path.join(own, 'task-domains.json') }]));
   const env = {
-    WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), AGENT_MANAGER_PIPELINE_DIR: pipelineDir, AGENT_MANAGER_PROJECTS_PATH: projects, WIKILINK_BIN: fakeWikilink(dir),
+    WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), AGENT_MANAGER_PIPELINE_DIR: pipelineDir, AGENT_MANAGER_PROJECTS_PATH: projects, WIKILINK_BIN: fakeWikilink(dir), ...fakeChecker(dir),
   };
   const call = async () => ({ response: 'Does a thing.' });
   const options = { env, pipelineDir, call, repos: [{ name: 'sample', repoRoot: repo }] };

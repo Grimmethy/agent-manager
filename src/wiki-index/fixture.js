@@ -54,4 +54,20 @@ if (args.includes('registry-build')) {
   return bin;
 }
 
-module.exports = { tempDir, git, put, makeRepo, fakeWikilink };
+// A stand-in for push_check.py with the same three functions: it flags the word PRIVATEWORD. -> the env that selects it.
+function fakeChecker(dir) {
+  const file = path.join(dir, 'push_check_stub.py');
+  fs.writeFileSync(file, `
+def rules_path():
+    return None
+
+def load_rules(path):
+    return None
+
+def scan_text(text, rules, where):
+    return [(where, n, 'names', 'PRIVATEWORD') for n, line in enumerate(text.splitlines(), 1) if 'PRIVATEWORD' in line]
+`);
+  return { WIKI_INDEX_PUSH_CHECK: file };
+}
+
+module.exports = { tempDir, git, put, makeRepo, fakeWikilink, fakeChecker };

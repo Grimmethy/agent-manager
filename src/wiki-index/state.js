@@ -8,6 +8,7 @@
 //   WIKI_INDEX_STATE_DIR        default ~/.local/state/agent-manager/wiki-index
 //   WIKI_INDEX_CONFIG           repos stated public, whose descriptions cloud Haiku writes (src/wiki-index/cloud.js); default none
 //   AGENT_MANAGER_PROJECTS_PATH the projects list; default this checkout's projects.json
+//   WIKI_INDEX_PUSH_CHECK       the privacy checker, push_check.py; nothing is published without it (src/wiki-index/privacy.js)
 
 const fs = require('fs');
 const os = require('os');
