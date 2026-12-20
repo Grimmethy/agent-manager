@@ -1054,8 +1054,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## one
 
 - `src/one-shot-lane-entries.js` -- Loads one-shot lane entries from per-entry JSON files in a folder, validates and normalizes them as cloud lanes, and deletes a finished lane's leftover files.
-- `src/one-shot-lane.js` -- Starts a fresh single-task lane on a chosen model, pins the task to it, and tears the lane down if the task fails to start drafting within 60 seconds.
-- `src/one-shot-lane.test.js` -- Tests that a one-shot worker lane can be started, cancelled, and cleaned up on a temporary fake setup, checking that its task is claimed, refused, or returned correctly.
+- `src/one-shot-lane.js` -- Starts a new single-task lane on a named model, pins the task to it, and tears the lane down if the task fails to start.
+- `src/one-shot-lane.test.js` -- This test file checks that the one-shot lane feature starts, cancels, and refuses tasks correctly, using a temporary fake setup that never touches the real machine.
 
 ## orient
 
