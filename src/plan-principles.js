@@ -87,6 +87,9 @@ function buildPrinciplesPromptBlock({ principles, draftNote }) {
     ...(principles.some((p) => p.id === 'P-5')
       ? ["If the plan adds new state a person would ask about (a state file, a ledger or jsonl, a queue folder, a record field holding a status, count or timestamp), the P-5 line must read 'P-5: shows in <tab, card or strip line, one column at 375 px>' or 'P-5: no person would ask: <reason>'."]
       : []),
+    ...(principles.some((p) => p.id === 'P-2')
+      ? ["If the plan creates a new module in a language other than Rust (a new .js, .py or .sh file), the P-2 line must name the language and why, drawn from the repo: for example 'P-2: JavaScript, because this repo is JavaScript'."]
+      : []),
     'Name only the principles above. Do not copy their text into the plan, however large the plan is.',
   ].join('\n');
 }
@@ -125,6 +128,72 @@ function stripPrinciplesSection(planText) {
   if (!range) return String(planText || '');
   lines.splice(range[0], range[1] - range[0]);
   return lines.join('\n');
+}
+
+// P-2 (2026-12-13): a plan that creates a new higher-level-language module always carries the P-2 line, whether or not
+// the planner wrote it. The review fails a diff that adds such a module when the plan did not cite P-2.
+const P2_SOURCE_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)$/i;
+const P2_TEST_RE = /(?:^|\/)(?:tests?|__tests__|test-fixtures?)\/|\.(?:test|spec)\.[a-z]+$|(?:^|\/)test_[^/]*$|_test\.[a-z]+$/i;
+const P2_PATH_RE = /[A-Za-z0-9_.][A-Za-z0-9_./-]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)\b/g;
+
+// The language of the repo the plan is for, from its manifest; null when it cannot be told.
+function repoLanguage(repoRoot) {
+  if (!repoRoot) return null;
+  const has = (f) => fs.existsSync(path.join(repoRoot, f));
+  if (has('Cargo.toml')) return null; // a Rust repo: P-2 is not at issue
+  if (has('package.json')) return 'JavaScript';
+  if (has('pyproject.toml') || has('requirements.txt') || has('setup.py')) return 'Python';
+  return null;
+}
+
+function languageOfFile(file) {
+  if (/\.(?:ts|tsx)$/i.test(file)) return 'TypeScript';
+  if (/\.(?:js|mjs|cjs|jsx)$/i.test(file)) return 'JavaScript';
+  if (/\.py$/i.test(file)) return 'Python';
+  return 'shell';
+}
+
+// Paths in the plan's steps (Principles section left out) that are non-test higher-level source files absent from the repo checkout.
+function plannedNewNonRustModules(planText, repoRoot) {
+  if (!repoRoot) return [];
+  const found = [];
+  const steps = stripPrinciplesSection(planText);
+  const root = path.resolve(repoRoot) + path.sep;
+  for (const m of steps.matchAll(P2_PATH_RE)) {
+    let file = m[0].replace(/^\.\//, '');
+    // The match drops a leading '/': an absolute path counts only inside this repo, as the path under it.
+    if (steps[m.index - 1] === '/') {
+      const absolute = `/${file}`;
+      if (!absolute.startsWith(root)) continue;
+      file = absolute.slice(root.length);
+    }
+    if (!file.includes('/') || P2_TEST_RE.test(file) || found.includes(file)) continue;
+    if (!fs.existsSync(path.join(repoRoot, file))) found.push(file);
+  }
+  return found;
+}
+
+// The plan with a P-2 answer added once, or the plan unchanged. Returns { text, added }.
+function ensureP2Line(planText, { repoRoot, knownIds }) {
+  if (!knownIds.includes('P-2')) return { text: planText, added: false };
+  const parsed = parsePrinciplesSection(planText, knownIds);
+  if (!parsed.found || parsed.principles.some((p) => p.id === 'P-2')) return { text: planText, added: false };
+  const modules = plannedNewNonRustModules(planText, repoRoot);
+  if (!modules.length) return { text: planText, added: false };
+  const repoLang = repoLanguage(repoRoot) || languageOfFile(modules[0]);
+  const lang = languageOfFile(modules[0]);
+  const why = lang === repoLang ? `this repo is ${repoLang}` : `the repo's existing code is ${repoLang}`;
+  const line = `P-2: ${lang}, because ${why} (new module: ${modules.slice(0, 3).join(', ')})`;
+  const lines = String(planText).split('\n');
+  const range = sectionRange(lines);
+  const body = lines.slice(range[0] + 1, range[1]).map((l) => {
+    // 'not applicable: P-2, P-5' must no longer name P-2.
+    if (!/^\s*[-*]?\s*(?:\*\*)?not applicable\s*:/i.test(l)) return l;
+    const kept = l.replace(/\bP-2\b\s*,?\s*/g, '').replace(/,\s*$/, '');
+    return /P-\d+/.test(kept.split(':').slice(1).join(':')) ? kept : null;
+  }).filter((l) => l !== null);
+  lines.splice(range[0] + 1, range[1] - range[0] - 1, line, ...body);
+  return { text: lines.join('\n'), added: true };
 }
 
 // problem.planText: the first plan was finished and only lacks the section, so ask for the section alone. Rewriting the whole plan is what
@@ -171,7 +240,7 @@ function preparePlanPrompt(task, planPrompt, { applies, repoRoot, appendHistoryE
 // roll's { response, degenerate }. Stores task.plan.principles on success. After two misses it
 // stamps task.needsClarification and returns { needsClarification: true }.
 // task.principlesSendBack survives a killed worker, so a restart cannot grant a second send-back.
-async function enforcePrinciples(task, { loaded, planText, replan, appendHistoryEvent, isThin = () => false }) {
+async function enforcePrinciples(task, { loaded, planText, replan, appendHistoryEvent, isThin = () => false, repoRoot }) {
   const ids = loaded.principles.map((p) => p.id);
   let parsed = parsePrinciplesSection(planText, ids);
   let problem = planProblem(planText, ids, parsed);
@@ -210,11 +279,18 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
     appendHistoryEvent(task, 'needs-clarification', problem.reason);
     return { needsClarification: true };
   }
+  // One deterministic fix before the review: add the P-2 line a new non-Rust module needs.
+  const p2 = ensureP2Line(replacement || planText, { repoRoot, knownIds: ids });
+  if (p2.added) {
+    replacement = p2.text;
+    parsed = parsePrinciplesSection(replacement, ids);
+    appendHistoryEvent(task, 'advisory', 'plan step added the P-2 line: the plan creates a new non-Rust module and did not cite P-2');
+  }
   task.plan = { ...(task.plan || {}), principles: parsed.principles };
   return { needsClarification: false, replacement };
 }
 
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
+  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
 };
