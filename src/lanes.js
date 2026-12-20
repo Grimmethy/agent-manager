@@ -65,6 +65,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { tierFromModel } = require('./capability-ledger.js');
 const { readWorkerModelOverrides } = require('./worker-model-override.js');
+const { readOneShotEntries } = require('./one-shot-lane-entries.js');
 
 const REPO = path.resolve(__dirname, '..');
 const LANE_ID_RE = /^worker-[a-z0-9]+$/;
@@ -327,6 +328,16 @@ function getLanes(env = process.env, overrides = undefined) {
     } else {
       lanes.push(lane);
     }
+  });
+  // One-shot lanes (src/one-shot-lane-entries.js): one cloud-shaped entry per JSON file in the one-shot folder, read on each call (no timer).
+  // Each goes through laneFromEntry, exactly like a registry entry, so the endpoint rule below covers it. A one-shot entry never replaces a lane.
+  const oneShot = readOneShotEntries(env);
+  for (const s of oneShot.skipped) warnOnce(`one-shot lane file ${s.file} skipped: ${s.reason}`);
+  oneShot.entries.forEach((raw, i) => {
+    const lane = laneFromEntry(raw, i);
+    if (!lane) return;
+    if (lanes.some((l) => l.id === lane.id)) { warnOnce(`one-shot lane ${lane.id} collides with a configured lane; skipped`); return; }
+    lanes.push(lane);
   });
   // A lane's Ollama endpoint is what the GPU arbiter serializes on (src/lib/ollama-lock-key.js): two lanes on one endpoint would
   // share one lock and one GPU, so refuse the later one rather than silently double-booking a card.
