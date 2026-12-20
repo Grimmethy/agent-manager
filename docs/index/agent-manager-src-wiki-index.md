@@ -56,7 +56,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## other
 
 - `src/wiki-index/fixture.js` -- Test helpers for the wiki index that build temporary git repos and provide stub versions of the wikilink command and push checker.
-- `src/wiki-index/reach.js` -- Measures how many repo files are reachable within three wiki-link steps from the system index, recording islands and broken links per repo.
-- `src/wiki-index/state.js` -- Stores the wiki index's machine-local settings and registered-repo list, kept outside repos, plus JSON/text file read and write helpers.
+- `src/wiki-index/local-config.test.js` -- Tests that the local JSON config file supplies the index mode and wikilink binary path, with environment variables taking precedence, and that missing, broken, or invalid config falls back to defaults.
+- `src/wiki-index/reach.js` -- Measures how many wiki files a repo can reach within three link steps of the system index, and flags unreachable islands.
+- `src/wiki-index/state.js` -- Stores the wiki index's machine-local settings, state directory, and registered repo list, read from environment variables and a local config file.
 - `src/wiki-index/system.js` -- Writes the system index, a state-folder file linking each indexed repo's map page and listing repos that lack one.
 <!-- wiki-index:end -->
