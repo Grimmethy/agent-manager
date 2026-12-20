@@ -2,7 +2,8 @@
 
 Aggregates five sources into a single list of rows the owner cares about:
 
-  1. Stalled holds (HOLD-FOR-OWNER outcomes from the stalled-task worker's ledger)
+  1. Parked holds (HOLD-FOR-OWNER outcomes from the stalled-task worker's ledger, or with OVERSEER_OWNER_HOLDS=on the
+     overseer ledger's owner questions)
   2. Needs-Work holds (HOLD-FOR-OWNER outcomes from the needswork worker's ledger)
   3. Awaiting-confirm tasks (queue/awaiting-confirm/*.json owned by the current user)
   4. Hub ownerGates (hubs in coordinating phase with an open ownerGate)
@@ -78,6 +79,79 @@ def needswork_ledger_path(env=None):
         env.get("NEEDSWORK_LEDGER_PATH")
         or os.path.join(STATE_DIR, "needswork-ledger.jsonl")
     )
+
+
+# Parked holds from the overseer ledger (Feature Forge FF-39). Off by default: OVERSEER_OWNER_HOLDS=on reads them there instead of the stalled
+# ledger; dry-run keeps the stalled rows and only says how many the overseer ledger would give.
+def overseer_holds_mode(env):
+    m = str(env.get("OVERSEER_OWNER_HOLDS") or "").strip().lower()
+    return m if m in ("on", "dry-run") else "off"
+
+
+def overseer_ledger_path(env=None):
+    env = os.environ if env is None else env
+    return str(env.get("AGENT_MANAGER_OVERSEER_LEDGER") or "").strip() or os.path.join(
+        env.get("HOME") or os.path.expanduser("~"), ".local", "state", "agent-manager", "overseer-ledger.jsonl"
+    )
+
+
+def _queue_dirs(env):
+    """{project label: its queue folder} from the registered projects."""
+    path = env.get("AGENT_MANAGER_PROJECTS_PATH") or str(Path(__file__).resolve().parents[3] / "projects.json")
+    with open(path) as fh:
+        entries = json.load(fh)
+    return {e["label"]: Path(e.get("pipelineDir") or e["repoRoot"]) / "queue" for e in entries if isinstance(e, dict) and e.get("repoRoot")}
+
+
+def _still_parked(qdir, row):
+    ids = {str(row.get("key") or ""), str(row.get("taskId") or "")} - {""}
+    return any((qdir / state / f"{i}.json").is_file() for state in ("needs-clarification", "blocked") for i in ids)
+
+
+def _read_overseer_holds(env):
+    """One row per task the overseer asks the owner about and that is still parked. The newest row gives the text, the first one the age,
+    so a question asked again each day stays one row that keeps ageing."""
+    asked, since = {}, {}
+    with open(overseer_ledger_path(env), errors="replace") as fh:
+        for line in fh:
+            if '"ASK-OWNER"' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("outcome") != "ASK-OWNER" or not r.get("repo") or not r.get("key"):
+                continue
+            key = (r["repo"], r["key"])
+            asked[key] = r
+            since.setdefault(key, r.get("at"))
+    queues = _queue_dirs(env)
+    now = time.time()
+    holds = []
+    for key, r in asked.items():
+        qdir = queues.get(key[0])
+        if r.get("action") == "bot-answer" or qdir is None or not _still_parked(qdir, r):
+            continue
+        ts = _parse_ts(since[key])
+        holds.append(
+            {
+                "source": "stalled",
+                "taskId": r.get("taskId") or r["key"],
+                "project": r["repo"],
+                "question": r.get("reason"),
+                "mode": r.get("mode", "dry-run"),
+                "ageS": max(0, int(now - ts)) if ts is not None else None,
+                "at": since[key],
+            }
+        )
+    return holds
+
+
+def _read_parked_holds(env):
+    """Source 1, from whichever ledger the switch names."""
+    if overseer_holds_mode(env) == "on":
+        return _safe(lambda: _read_overseer_holds(env), [])
+    return _read_stalled_holds(env)
 
 
 def _parse_ts(s):
@@ -272,6 +346,8 @@ def build_owner_holds(env=None):
         hub_index_path(env),
         switch_dir_path(env),
     ]
+    if overseer_holds_mode(env) != "off":
+        stale_paths.append(overseer_ledger_path(env))
     qdir = queue_dir(env) / "awaiting-confirm"
     if qdir.is_dir():
         for f in qdir.iterdir():
@@ -283,7 +359,7 @@ def build_owner_holds(env=None):
         return _switch_cache["value"]
 
     all_rows = []
-    all_rows.extend(_read_stalled_holds(env))
+    all_rows.extend(_read_parked_holds(env))
     all_rows.extend(_read_needswork_holds(env))
     all_rows.extend(_read_awaiting_confirm(env))
     all_rows.extend(_read_hub_owner_gates(env))
@@ -306,6 +382,9 @@ def build_owner_holds(env=None):
             },
             "rows": all_rows,
         }
+
+    if overseer_holds_mode(env) == "dry-run":
+        value = dict(value, overseerParked=len(_safe(lambda: _read_overseer_holds(env), [])))
 
     _switch_cache["key"] = key
     _switch_cache["value"] = value
