@@ -47,3 +47,13 @@ test('damaged markers leave the page as it is and name it', () => {
     assert.deepStrictEqual(listedPaths(old), []);
   }
 });
+
+test('the repo map links what is written about the repo: a docs page as a wiki link, another file as a row', () => {
+  const { planPages } = require('./plan.js');
+  const files = ['CONTEXT.md', 'docs/agents/codebase-map.md', 'src/a.js'].map((p) => ({ path: p, folder: p.split('/').slice(0, -1).join('/'), kind: 'text' }));
+  const [map] = planPages('s', files).pages;
+  assert.deepStrictEqual(map.notes, ['CONTEXT.md', 'docs/agents/codebase-map.md']);
+  const { text } = renderPage(map, {});
+  assert.ok(text.includes('- `CONTEXT.md`\n'), text);
+  assert.ok(text.includes('- [[doc/agents/codebase-map]]\n'), text);
+});

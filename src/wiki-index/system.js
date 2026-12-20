@@ -9,12 +9,13 @@ const fs = require('fs');
 const path = require('path');
 const state = require('./state.js');
 const { pagePath, pageSlug } = require('./plan.js');
+const { forkPagePath, forkSlug } = require('./fork-page.js');
 
 const systemIndexPath = (env = process.env) => path.join(state.stateDir(env), 'system-index.md');
 
 const plain = (text) => String(text).replace(/[[\]|#\r\n`]/g, ' ').trim();
 
-// repos: [{ name, label?, repoRoot }] or undefined for the projects list. options: { env?, now? }
+// repos: [{ name, label?, repoRoot, copy? }] or undefined for the projects list. options: { env?, now? }
 // -> { ok, path, indexed: [names], notIndexed: [{ name, since, reason }] } | { ok: false, reason }
 function writeSystemIndex(repos, options = {}) {
   const env = options.env || process.env;
@@ -27,11 +28,13 @@ function writeSystemIndex(repos, options = {}) {
     const indexed = [];
     const notIndexed = [];
     for (const repo of list) {
-      if (fs.existsSync(path.join(repo.repoRoot, pagePath(repo.name)))) indexed.push(repo);
-      else notIndexed.push({ name: repo.name, since: since[repo.name] || now, reason: 'it has no map page' });
+      // A fork or copy is indexed by its one page in the state folder; an own repo by the map page it holds.
+      const page = repo.copy ? forkPagePath(repo.name, env) : path.join(repo.repoRoot, pagePath(repo.name));
+      if (fs.existsSync(page)) indexed.push(repo);
+      else notIndexed.push({ name: repo.name, since: since[repo.name] || now, reason: repo.copy ? 'it has no fork page' : 'it has no map page' });
     }
     const lines = ['# System index', ''];
-    for (const repo of indexed) lines.push(`- [[${pageSlug(repo.name)}|${plain(repo.label || repo.name)}]]`);
+    for (const repo of indexed) lines.push(`- [[${repo.copy ? forkSlug(repo.name) : pageSlug(repo.name)}|${plain(repo.label || repo.name)}]]`);
     if (notIndexed.length) lines.push('', '## Not indexed', '', ...notIndexed.map((r) => `- ${plain(r.name)} -- not indexed since ${r.since}: ${r.reason}`));
     state.writeText(systemIndexPath(env), `${lines.join('\n')}\n`);
     state.writeJson(sinceFile, Object.fromEntries(notIndexed.map((r) => [r.name, r.since])));

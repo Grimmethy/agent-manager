@@ -31,10 +31,14 @@ function fileRow(file, descriptions) {
   return line ? `- ${code(file)} -- ${line}` : `- ${code(file)}`;
 }
 
+// A page under docs/ is a wiki link; a file outside it is a row naming its path.
+const noteRow = (file) => (/^docs\/[^[\]|#]+\.md$/.test(file) ? `- [[doc/${file.slice(5, -3)}]]` : `- ${code(file)}`);
+
 function generatedLines(page, descriptions) {
   const out = [];
   const part = (title, rows) => { if (rows.length) out.push(`## ${title}`, '', ...rows, ''); };
   if (page.kind === 'map') {
+    part('Written about this repo', (page.notes || []).map(noteRow));
     part('Areas', page.areas.map((a) => `- [[${a.slug}|${linkText(folderName(a.folder))}]] -- ${plural(a.count, 'file')}`));
     part('Folders of binary or data files', page.folderRows.map((r) => coveredRow(r.folder, r.count)));
     part('Files with no area page', page.files.map((f) => fileRow(f, descriptions)));

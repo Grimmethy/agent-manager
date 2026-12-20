@@ -6,6 +6,8 @@
 // that holds nothing else has that row on the map page. There is no page size number.
 
 const INDEX_DIR = 'docs/index';
+// What a repo already says about itself: linked from its repo map page and never rewritten.
+const HAND_PAGES = ['CONTEXT.md', 'docs/agents/codebase-map.md'];
 
 // Lower case letters, digits and single dashes only, so the page's slug is its file name.
 function namePart(text) {
@@ -86,6 +88,7 @@ function planPages(repoName, files) {
     areas: used.map((a) => ({ slug: pageSlug(a.name), folder: a.folder, count: a.count })),
     folderRows: folderRows.sort((a, b) => byText(a.folder, b.folder)),
     files: unplaced.sort(byText),
+    notes: HAND_PAGES.filter((p) => files.some((f) => f.path === p)),
   };
   const areaPages = used.map((a) => ({
     kind: 'area',
