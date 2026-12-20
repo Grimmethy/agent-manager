@@ -6,9 +6,9 @@
 // (see the "Worker Queue Under One GPU" analysis). The arbiter is built ON TOP of
 // single-flight-lock.js's kernel flock (still the real mutual exclusion); what it adds:
 //
-//   1. PRIORITY CLASSES. interactive > review > draft > audit. A waiter proceeds only
-//      when no ticket of a HIGHER class exists and it holds the earliest ticket of its
-//      OWN class. Lower classes never block a higher one -- they yield.
+//   1. PRIORITY CLASSES. critical > interactive > review > draft > audit. A waiter goes only when nobody holds the GPU, no HIGHER class waits and it is the
+//      earliest of its OWN class; lower classes yield. Critical = the request names it or AGENT_MANAGER_GPU_CLASS=critical is set; it never interrupts
+//      running work.
 //   2. CROSS-PROCESS CANCELLATION. cancelBelow(cls) marks every lower-class ticket
 //      `cancelRequested` and SIGKILLs any that is actively holding; the holder's daemon
 //      requeues its task. This replaces _preempt_pipeline_for_chat's heartbeat/pidfile/
@@ -52,7 +52,7 @@ const sfl = require('./single-flight-lock.js');
 // Compat shim (2026-09-02): the bash reviewer (agent-manager-common.sh) still checks
 // single-flight-lock.js's .discuss-waiting/ markers to yield for a user-interactive
 // waiter. Until the reviewer moves onto the arbiter, an `interactive`-class ticket also
-// drops one of those markers so that check keeps working with no bash change. Remove this
+// (critical too) drops one of those markers so that check keeps working with no bash change. Remove this
 // shim (and the bash check) in the stage that migrates the reviewer.
 //
 // The marker MUST be re-touched well inside single-flight-lock.js's DISCUSS_MARKER_FRESH_MS
@@ -63,7 +63,7 @@ const sfl = require('./single-flight-lock.js');
 // riding the caller's slower ticket-touch interval.
 const COMPAT_REFRESH_MS = 5_000;
 function interactiveCompatMarker(instancesDir, cls) {
-  if (cls !== 'interactive') return { refresh() {}, remove() {} };
+  if (cls !== 'interactive' && cls !== 'critical') return { refresh() {}, remove() {} };
   let m = null;
   try { m = sfl.dropPriorityMarker(instancesDir); } catch (err) { console.warn('interactiveCompatMarker: dropPriorityMarker failed:', err); m = null; }
   const iv = m ? setInterval(() => {
@@ -79,7 +79,7 @@ function interactiveCompatMarker(instancesDir, cls) {
   };
 }
 
-const CLASS_RANK = Object.freeze({ interactive: 0, review: 1, draft: 2, audit: 3, direct: 4 });
+const CLASS_RANK = Object.freeze({ critical: -1, interactive: 0, review: 1, draft: 2, audit: 3, direct: 4 });
 const DEFAULT_CLASS = 'draft';
 
 const TICKETS_DIRNAME = '.gpu-tickets';
@@ -97,6 +97,7 @@ function overallTimeoutMs() {
 function classRank(cls) {
   return Object.prototype.hasOwnProperty.call(CLASS_RANK, cls) ? CLASS_RANK[cls] : CLASS_RANK[DEFAULT_CLASS];
 }
+const effectiveClass = (cls) => (process.env.AGENT_MANAGER_GPU_CLASS === 'critical' ? 'critical' : cls); // set for one critical task's run
 
 // Same key-suffix scheme single-flight-lock.js uses, so the ticket dir and the lockfile
 // for a given key stay side by side and consistently named. `key` is the resolved
@@ -167,7 +168,6 @@ function patchTicket(fp, patch) {
   if (!cur) return;
   try { writeTicketAtomic(fp, { ...cur, ...patch }); } catch (err) { console.warn(`[gpu-arbiter] ticket write failed (best-effort, continuing) fp=${fp} state=${JSON.stringify({ ...cur, ...patch }).slice(0, 200)} err=${err.message}`); }
 }
-
 function nowIso() { return new Date().toISOString(); }
 
 // Synchronous sleep -- this module blocks the calling process by design, same as
@@ -214,7 +214,7 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
         err.gpuArbiterCancelled = true;
         throw err;
       }
-      const higherExists = tickets.some((t) => t._name !== name && t.pid !== process.pid && classRank(t.cls) < myRank);
+      const higherExists = tickets.some((t) => t._name !== name && t.pid !== process.pid && (t.holding || classRank(t.cls) < myRank)); // a holder too: never queue in the flock
       // A ticket owned by THIS pid at our own class (typically a holdPlace() place-holder
       // for a chat tool loop, or a re-added ticket after a sweep) is not a competitor --
       // this process already has its spot.
@@ -295,7 +295,7 @@ function acquireFlockWithCompat(instancesDir, key, cls, fp) {
 function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = null, phase = null, onCancel = null } = {}) {
   // lockKey overrides model as the actual serialization key when a caller passes one
   // (see this file's own header) -- model is still carried on the ticket as metadata.
-  const key = lockKey || model;
+  const key = lockKey || model; cls = effectiveClass(cls);
   const ticket = createTicket(instancesDir, { cls, key, model, taskId, phase });
   const { fp, name, myRank } = ticket;
   const ticketId = name.replace(/\.json$/, '');
@@ -368,7 +368,7 @@ async function withGpu(instancesDir, opts, fn) {
 // holder is a stand-in -- scripts/gpu-arbiter-cli.js `hold` keeps the ticket alive on behalf
 // of a non-Node runner. Metadata only: liveness still follows the ticket's own pid.
 function holdPlace(instancesDir, { cls = 'interactive', model, lockKey, taskId = null, phase = 'session', ownerPid = null } = {}) {
-  const key = lockKey || model;
+  const key = lockKey || model; cls = effectiveClass(cls);
   const dir = ticketsDir(instancesDir, key);
   fs.mkdirSync(dir, { recursive: true });
   const seq = String(Date.now()).padStart(16, '0');
@@ -390,7 +390,7 @@ function holdPlace(instancesDir, { cls = 'interactive', model, lockKey, taskId =
 // requeues its drafting task -- same net effect as the old preempt). Returns
 // [{ pid, cls, taskId, action }].
 function cancelBelow(instancesDir, model, cls) {
-  const myRank = classRank(cls);
+  const myRank = cls === 'critical' ? Infinity : classRank(cls); // a critical request never interrupts running work
   const affected = [];
   for (const t of liveTickets(instancesDir, model)) {
     if (classRank(t.cls) <= myRank) continue;
