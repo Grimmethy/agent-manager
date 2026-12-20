@@ -5,6 +5,9 @@
 //
 // Settings (environment):
 //   WIKI_INDEX                  off | dry-run | on; default dry-run (on only after three clean runs)
+//   WIKILINK_BIN                the built wikilink command
+// When WIKI_INDEX or WIKILINK_BIN is unset, the local config (WIKI_INDEX_CONFIG, default ~/.config/agent-manager/wiki-index.json under
+// the environment's HOME) gives "mode" and "wikilinkBin", so a process started with an older environment still has them. A variable wins.
 //   WIKI_INDEX_STATE_DIR        default ~/.local/state/agent-manager/wiki-index
 //   WIKI_INDEX_CONFIG           repos stated public, whose descriptions cloud Haiku writes (src/wiki-index/cloud.js); default none
 //   AGENT_MANAGER_PROJECTS_PATH the projects list; default this checkout's projects.json
@@ -17,8 +20,23 @@ const { namePart } = require('./plan.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 
+// -> the config's text value for `key`, or ''. An environment with no HOME and no WIKI_INDEX_CONFIG reads no config.
+function localSetting(env, key) {
+  const file = env.WIKI_INDEX_CONFIG || (env.HOME ? path.join(env.HOME, '.config', 'agent-manager', 'wiki-index.json') : '');
+  if (!file) return '';
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'))[key];
+    return typeof value === 'string' ? value.trim() : '';
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.warn(`wiki-index: ${file} cannot be read, so its "${key}" is not used: ${e.message}`);
+    return '';
+  }
+}
+
+const wikilinkBin = (env = process.env) => env.WIKILINK_BIN || localSetting(env, 'wikilinkBin');
+
 function indexMode(env = process.env) {
-  const mode = String(env.WIKI_INDEX || '').trim().toLowerCase();
+  const mode = String(env.WIKI_INDEX || localSetting(env, 'mode')).trim().toLowerCase();
   return mode === 'off' || mode === 'on' ? mode : 'dry-run';
 }
 
@@ -64,4 +82,4 @@ function writeText(file, text) {
 
 const writeJson = (file, value) => writeText(file, `${JSON.stringify(value, null, 1)}\n`);
 
-module.exports = { indexMode, stateDir, repoNameFor, registeredRepos, readJson, writeText, writeJson, realOf };
+module.exports = { indexMode, wikilinkBin, stateDir, repoNameFor, registeredRepos, readJson, writeText, writeJson, realOf };
