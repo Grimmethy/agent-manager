@@ -24,6 +24,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { reachFile } = require('./wiki-index/reach.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..');
 const MAP_REL = path.join('docs', 'agents', 'codebase-map.md');
@@ -44,6 +45,7 @@ function config(env = process.env) {
     records: path.join(state, 'records'),
     batches: path.join(state, 'batches'),
     ledger: path.join(state, 'ledger.tsv'),
+    reach: reachFile(env),
     repo: env.WIKILINK_MAP_REPO || PACKAGE_ROOT,
     skillsFrom: env.WIKILINK_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
   };
@@ -91,7 +93,27 @@ function card(cfg = config()) {
     try { last = fs.readFileSync(path.join(cfg.state, 'pages.stamp'), 'utf8'); } catch { /* never checked */ }
     if (last !== pageStamp(cfg)) check(cfg);
   }
-  return readCard(cfg);
+  const answer = readCard(cfg);
+  return answer.ok === true ? { ...answer, repos: repoCounts(cfg) } : answer;
+}
+
+// The counts per repo that src/wiki-index/reach.js stored: numbers, names and link slugs only, no file text and no file list.
+function repoCounts(cfg) {
+  let changed = null;
+  try {
+    changed = fs.statSync(cfg.reach).mtime.toISOString();
+    const stored = JSON.parse(fs.readFileSync(cfg.reach, 'utf8')).repos;
+    return Object.keys(stored).sort().map((name) => {
+      const r = stored[name] || {};
+      if (r.state !== 'checked') return { name, state: 'unchecked', since: r.since || changed, reason: r.reason || 'no readable count' };
+      const { state, files, reachable, islands, brokenLinks, missingDescriptions, since } = r;
+      return { name, state, files, reachable, islands, brokenLinks, missingDescriptions, since };
+    });
+  } catch (e) {
+    // No file yet: nothing has been counted. A file that is there and cannot be read is said, with since when.
+    if (e.code === 'ENOENT') return [];
+    return [{ name: 'all repos', state: 'unchecked', since: changed, reason: `the stored counts cannot be read: ${e.message.slice(0, 200)}` }];
+  }
 }
 
 // Only the map's folder is checked, so only its row is shown; the skills row holds empty pages and would read as a checked folder.

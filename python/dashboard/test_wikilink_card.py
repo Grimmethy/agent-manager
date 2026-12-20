@@ -1,13 +1,32 @@
 """Tests for routes/wikilink_card.py: the script is stood in for, the routes are the real ones on a small app."""
 import json
+import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from flask import Flask
 
-from routes import wikilink_card
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from routes import wikilink_card  # noqa: E402
+
+# Runs the page's own script over a stand-in document and prints every line of text the card shows.
+_DRAW = r"""
+const [script, data] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const node = () => ({ children: [], textContent: '', className: '', appendChild(c) { this.children.push(c); }, addEventListener() {} });
+const nodes = { card: node(), errors: node(), refresh: node() };
+global.document = { getElementById: (id) => nodes[id], createElement: node };
+global.fetch = () => Promise.resolve({ json: () => Promise.resolve(data) });
+eval(script);
+setImmediate(() => {
+  const out = [];
+  const walk = (n) => { if (n.textContent) out.push([n.textContent, n.className]); n.children.forEach(walk); };
+  walk(nodes.card);
+  console.log(JSON.stringify({ card: nodes.card.className, rows: out }));
+});
+"""
 
 
 class WikilinkCardRoutes(unittest.TestCase):
@@ -28,6 +47,33 @@ class WikilinkCardRoutes(unittest.TestCase):
         self.assertIn('content="width=device-width, initial-scale=1"', page)
         for label in ("Approve", "Change", "Callers still on the old link code", "Unchecked since"):
             self.assertIn(label, page)
+
+    def _drawn(self, **data):
+        page = self.client.get("/wikilink-card").get_data(as_text=True)
+        script = page.split("<script>")[1].split("</script>")[0]
+        answer = {"ok": True, "folders": [], "callers": [], "batch": None, **data}
+        done = subprocess.run([shutil.which("node"), "-e", _DRAW], input=json.dumps([script, answer]), capture_output=True, text=True, check=True)
+        drawn = json.loads(done.stdout)
+        return drawn["card"], [text for text, _ in drawn["rows"]]
+
+    def test_the_counts_are_rows_per_repo(self):
+        repos = [
+            {"name": "one", "state": "checked", "files": 9, "reachable": 7, "islands": 2, "brokenLinks": ["doc/x"], "missingDescriptions": 1, "since": "T1"},
+            {"name": "two", "state": "unchecked", "since": "T2", "reason": "no command"},
+        ]
+        card, rows = self._drawn(repos=repos)
+        self.assertEqual(card, "card attention")
+        for row in ("one", "9 files, 7 reachable, 2 islands", "1 descriptions missing", "Broken link: doc/x", "Since T1", "two", "Unchecked since T2: no command"):
+            self.assertIn(row, rows)
+        many = [{**repos[0], "name": "r%d" % i, "islands": 0, "brokenLinks": []} for i in range(40)]
+        card, rows = self._drawn(repos=many)
+        self.assertEqual((card, sum(r.endswith("0 islands") for r in rows)), ("card", 40))
+
+    def test_absent_or_empty_counts_are_said_in_words(self):
+        card, rows = self._drawn()
+        self.assertEqual(card, "card attention")
+        self.assertIn("The counts are not in the card answer: not checked.", rows)
+        self.assertIn("No repo has been counted yet.", self._drawn(repos=[])[1])
 
     def test_the_card_is_the_scripts_answer(self):
         with self._answering('{"ok":true,"folders":[],"callers":[],"batch":null}\n'):
