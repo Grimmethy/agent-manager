@@ -1091,7 +1091,7 @@ async function renderMain() {
     else if (activeTab === 'branches') await renderBranchesTab();
     else if (activeTab === 'reports') await renderReportsTab();
     else if (activeTab === 'concerns') renderConcernsTab();
-    else if (activeTab === 'failures') renderFailuresTab();
+    else if (activeTab === 'failures') renderFailuresTab(); else if (activeTab === 'wikilinks') renderWikilinksTab();
     else if (activeTab === 'schedule') renderScheduleTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
