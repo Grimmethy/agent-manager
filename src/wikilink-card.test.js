@@ -166,6 +166,37 @@ test('the command line answers one JSON line and says so in its exit code', () =
   assert.match(JSON.parse(bad.stdout).detail, /JSON object/);
 });
 
+test('a card load checks again only when the map or the set of pages changed', (t) => {
+  const w = world(t, { card: { ok: true, folders: [], callers: [], batch: {} } });
+  const checks = () => w.calls().filter((c) => c.includes('validate')).length;
+  card(w.cfg);
+  card(w.cfg);
+  assert.strictEqual(checks(), 1);
+  fs.writeFileSync(path.join(w.repo, 'docs', 'agents', 'new.md'), 'x');
+  card(w.cfg);
+  assert.strictEqual(checks(), 2);
+  fs.writeFileSync(path.join(w.repo, 'docs', 'agents', 'new.md'), 'edited text, same pages');
+  card(w.cfg);
+  assert.strictEqual(checks(), 2);
+  fs.mkdirSync(path.join(w.dir, 'skills-src', 's'), { recursive: true });
+  fs.writeFileSync(path.join(w.dir, 'skills-src', 's', 'SKILL.md'), 'x');
+  card(w.cfg);
+  assert.strictEqual(checks(), 3);
+  fs.appendFileSync(path.join(w.repo, 'docs', 'agents', 'codebase-map.md'), 'more\n');
+  card(w.cfg);
+  assert.strictEqual(checks(), 4);
+  fs.appendFileSync(w.cfg.bin, '\n// rebuilt\n');
+  card(w.cfg);
+  assert.strictEqual(checks(), 5);
+});
+
+test('a check that did not finish is run again by the next card load', (t) => {
+  const w = world(t, { validate: { ok: false, detail: 'x' }, card: { ok: true, folders: [], callers: [], batch: null } });
+  assert.strictEqual(card(w.cfg).ok, true);
+  card(w.cfg);
+  assert.strictEqual(w.calls().filter((c) => c.includes('validate')).length, 2);
+});
+
 test('with the real command: check, then the card counts the map', { skip: BIN ? false : 'WIKILINK_BIN is not set (path of the built wikilink command), so the real command cannot be run here' }, (t) => {
   const w = world(t);
   const cfg = { ...w.cfg, bin: BIN };
@@ -173,7 +204,6 @@ test('with the real command: check, then the card counts the map', { skip: BIN ?
   fs.writeFileSync(path.join(w.repo, 'docs', 'agents', 'here.md'), '# Here [[doc/nothing]]\n');
   fs.mkdirSync(path.join(w.dir, 'skills-src', 'x'), { recursive: true });
   fs.writeFileSync(path.join(w.dir, 'skills-src', 'x', 'SKILL.md'), 'x');
-  assert.strictEqual(card(cfg).folders[0].state, 'never');
   assert.strictEqual(check(cfg, { callers: ['note-graph builder'] }).ok, true);
   const now = card(cfg);
   assert.deepStrictEqual([now.folders.length, now.folders[0].state, now.folders[0].dangling, now.callers], [1, 'checked', 1, ['note-graph builder']]);
