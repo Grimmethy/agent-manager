@@ -32,6 +32,14 @@
 // drain step (the _pause-node marker with source wok, then stop.sh and launch.sh once every lane is idle); in dry-run the audit line only says 'would drain and restart the pipeline
 // because <paths>'. options.drain ({requestPipelineRestart, drainStep}) replaces the module in tests. options.run(cmd, args) -> {code, out, err} replaces systemctl in tests.
 //
+// Publishing the node code bundle (FF-13, "every merge to master publishes by itself"). Gate AGENT_MANAGER_LIVE_CHECKOUT_SYNC=on (default dry-run), separate from the
+// sync gate above. The trigger is the watchdog's existing run of src/branch-conflict-readmit-sweep.js (it runs when a task record, a verdict or a remote ref changed, and
+// on that sweep gate's safety net), which calls publishFromSweep: fetch, then publish origin/master when it differs from the published sha. It sees every way master moves
+// (dashboard merge, merge loop, a hand merge or push, a push from another clone at the next run). Publishing only: nothing is restarted or merged here.
+//   HOLD   while the file AGENT_MANAGER_CODE_PUBLISH_HOLD (default ~/handoff/am-watch/HOLD-PUBLISH on this machine) exists, a new sha is not published.
+//   GAP    a new sha waits AGENT_MANAGER_CODE_PUBLISH_GAP_MIN (default 25, the gap the hand publish script used: a node pauses to apply each one) after the last
+//          publish (the mtime of latest.json); the next sweep run after that publishes the newest master.
+//
 // CLI: node src/live-checkout-sync.js <repo-dir> [--pipeline-dir DIR] [--mode on|dry-run]
 
 const { execFileSync, spawnSync } = require('node:child_process');
@@ -40,7 +48,8 @@ const path = require('node:path');
 const { checkDrift } = require('./live-checkout-drift');
 const { notify } = require('./notify');
 const { writeJsonAtomicSync } = require('./atomic-write');
-const { publishCode } = require('./node-code-publish');
+const os = require('node:os');
+const { publishCode, readPublished } = require('./node-code-publish');
 const { restartActions } = require('./live-checkout-restart-rule');
 const liveDrain = require('./live-checkout-drain');
 
@@ -50,6 +59,8 @@ const GIT_TIMEOUT_MS = 10_000;
 const DEFAULT_UNITS = ['am-node-registry.service', 'am-package-intake.service'];
 const RESTART_TIMEOUT_MS = 60_000;
 const SHOWN_PATHS = 5;
+const DEFAULT_PUBLISH_GAP_MIN = 25;
+const PUBLISHED_REPO = 'agent-manager';
 
 function mode(env) {
   const v = String(env && env.AGENT_MANAGER_LIVE_SYNC || 'off').toLowerCase();
@@ -301,6 +312,30 @@ function publishMode(env) {
 
 const PUBLISH_FAILED_KEY = 'code-publish:failed';
 
+function publishDir(pipelineDir, env) {
+  return env.AGENT_MANAGER_CODE_PUBLISH_DIR || path.join(pipelineDir, 'code-publish');
+}
+
+function holdPath(env) {
+  return env.AGENT_MANAGER_CODE_PUBLISH_HOLD || path.join(env.HOME || os.homedir(), 'handoff', 'am-watch', 'HOLD-PUBLISH');
+}
+
+function gapMs(env) {
+  const raw = String(env.AGENT_MANAGER_CODE_PUBLISH_GAP_MIN || '').trim();
+  const n = Number(raw);
+  return (raw && Number.isFinite(n) && n >= 0 ? n : DEFAULT_PUBLISH_GAP_MIN) * 60000;
+}
+
+// Why a sha that differs from the published one is not published now: 'held', 'deferred' or null.
+function publishBlock(outDir, published, headSha, env, now) {
+  if (!headSha || (published && published.sha === headSha)) return null;
+  if (fs.existsSync(holdPath(env))) return 'held';
+  if (!published) return null;
+  let last;
+  try { last = fs.statSync(path.join(outDir, 'latest.json')).mtimeMs; } catch (_) { return null; }
+  return now - last < gapMs(env) ? 'deferred' : null;
+}
+
 // Runs after the branch_merged sync. Fetches origin, then either records a dry-run line or publishes the code bundle.
 // Never throws; a failure is audited, notified once until the next success, and the drain continues.
 async function publishAfterFetch(repoDir, pipelineDir, options) {
@@ -323,22 +358,45 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
     return { action: 'publish', mode: 'dry-run', sha8 };
   }
 
+  const outDir = publishDir(pipelineDir, env);
+  const headRef = git(repoDir, ['rev-parse', 'origin/master']);
+  const headSha = headRef.code === 0 ? headRef.out.trim() : '';
+  const published = readPublished(outDir, PUBLISHED_REPO);
+  const blocked = publishBlock(outDir, published, headSha, env, options.now || Date.now());
+  if (blocked) {
+    const sha8 = headSha.slice(0, 8);
+    // One audit line per sha and reason, one notice per hold: a later run in the same state writes nothing.
+    const state = readStateObject(statePath);
+    if (state.codePublishBlocked !== `${blocked}:${sha8}`) {
+      appendAudit(auditPath, { action: `publish-${blocked}`, mode: 'on', message: `${blocked} ${sha8} of origin/master` });
+      writeStateFields(statePath, { codePublishBlocked: `${blocked}:${sha8}` });
+    }
+    if (blocked === 'held' && !state.codePublishHeld) {
+      try {
+        await notifyFn({ level: 'summary', key: 'code-publish:held', title: 'code publish held', text: `Master ${sha8} is not published to the nodes while ${holdPath(env)} exists.` });
+      } catch (_) { /* a notify failure must not stop the run */ }
+      writeStateFields(statePath, { codePublishHeld: true });
+    }
+    return { action: `publish-${blocked}`, mode: 'on', sha8, published: false };
+  }
+
   let res = null;
   let failure = null;
   try {
-    res = publishCode({ repoDir, pipelineDir });
+    res = publishCode({ repoDir, pipelineDir, outDir });
   } catch (err) {
     failure = (err && err.message) || String(err);
   }
 
   const state = readStateObject(statePath);
+  if (state.codePublishHeld || state.codePublishBlocked) writeStateFields(statePath, { codePublishHeld: false, codePublishBlocked: '' });
 
   if (failure === null) {
     const sha8 = String(res.sha || '').slice(0, 8);
-    const published = res.reason === 'published';
-    appendAudit(auditPath, { action: 'publish', mode: 'on', message: `published ${sha8} ${published}`, reason: res.reason });
+    const done = res.reason === 'published';
+    if (done) appendAudit(auditPath, { action: 'publish', mode: 'on', message: `published ${sha8} ${done}`, reason: res.reason });
     if (state.codePublishFailed) writeStateFields(statePath, { codePublishFailed: false });
-    return { action: 'publish', mode: 'on', sha8, published };
+    return { action: 'publish', mode: 'on', sha8, published: done };
   }
 
   appendAudit(auditPath, { action: 'publish-error', mode: 'on', error: failure });
@@ -356,6 +414,16 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
     writeStateFields(statePath, { codePublishFailed: true });
   }
   return { action: 'publish-error', error: failure };
+}
+
+const realOf = (p) => { try { return fs.realpathSync(p); } catch (_) { return path.resolve(p); } };
+
+// The sweep's publish step. It runs only for the checkout this code runs from: the watchdog also sweeps other projects, whose master is not the node code.
+async function publishFromSweep(repoDir, pipelineDir, options = {}) {
+  const env = options.env || process.env;
+  if (publishMode(env) !== 'on') return { action: 'skipped', reason: 'publish-not-on' };
+  if (realOf(repoDir) !== realOf(options.codeRoot || path.resolve(__dirname, '..'))) return { action: 'skipped', reason: 'not-the-code-checkout' };
+  return publishAfterFetch(repoDir, pipelineDir, options);
 }
 
 const queueEvents = require('./queue-events');
@@ -381,7 +449,7 @@ async function onBranchMerged(repoDir, options = {}) {
   return { ...result, publish };
 }
 
-module.exports = { syncLiveCheckout, onBranchMerged, mode, defaultGit, readLastState, writeLastState, appendAudit, sendNotice };
+module.exports = { syncLiveCheckout, onBranchMerged, publishFromSweep, mode, defaultGit, readLastState, writeLastState, appendAudit, sendNotice };
 
 if (require.main === module) {
   const args = process.argv.slice(2);
@@ -398,34 +466,10 @@ if (require.main === module) {
     if (args[i] === '--mode' && args[i + 1]) { envOverride.AGENT_MANAGER_LIVE_SYNC = args[++i]; }
   }
   const env = { ...process.env, ...envOverride };
-  const publishReconcileStep = async (repo, pipeDir, envVars) => {
-    // Once per reconcile cycle. Gate AGENT_MANAGER_LIVE_CHECKOUT_SYNC, default 'dry-run'.
-    const gate = String(envVars.AGENT_MANAGER_LIVE_CHECKOUT_SYNC || 'dry-run').toLowerCase();
-    const audit = path.join(pipeDir, AUDIT_FILE);
-    if (gate !== 'on') {
-      const head = defaultGit(repo, ['rev-parse', 'origin/master']);
-      const sha8 = head.code === 0 ? head.out.trim().slice(0, 8) : 'unknown';
-      appendAudit(audit, { action: 'publish', mode: 'dry-run', message: `would publish ${sha8} of origin/master` });
-      return;
-    }
-    const { publishCode } = require('./node-code-publish');
-    const { recordCorrection } = require('./queue-events');
-    try {
-      const res = publishCode({ repoDir: repo, pipelineDir: pipeDir });
-      const sha8 = String(res.sha || '').slice(0, 8);
-      const published = res.reason === 'published';
-      appendAudit(audit, { action: 'publish', mode: 'on', message: `published ${sha8} ${published}`, reason: res.reason });
-      if (published) recordCorrection(pipeDir, 'live-checkout-sync', 1);
-    } catch (err) {
-      const failure = (err && err.message) || String(err);
-      appendAudit(audit, { action: 'publish-error', mode: 'on', error: failure });
-      try {
-        await require('./notify').notify({ level: 'summary', key: 'code-publish:failed', title: 'code publish failed', text: `Code bundle publish failed: ${failure}` });
-      } catch (_) { /* a notify failure must not stop the cycle */ }
-    }
-  };
   syncLiveCheckout(repoDir, { env, pipelineDir }).then(async (result) => {
-    await publishReconcileStep(repoDir, pipelineDir, env);
+    const publish = await publishAfterFetch(repoDir, pipelineDir, { env });
+    // A publish this reconcile made is one no event announced.
+    if (publish.published === true) queueEvents.recordCorrection(pipelineDir, 'live-checkout-sync', 1);
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   }).catch((err) => {
     process.stderr.write(`error: ${err.message}\n`);
