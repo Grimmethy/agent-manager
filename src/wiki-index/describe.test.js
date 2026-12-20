@@ -74,6 +74,39 @@ test('nothing is sent to a cloud or outside address, or without the arbiter fold
   assert.strictEqual(model.asked.length, 0);
 });
 
+test('a note with only a title and one short line is described by its own words, without the model', async (t) => {
+  const dir = world(t, {
+    'README.md': '# widget-client\n\nCreated by a generator.\n',
+    'TITLE.md': '# widget-client\n',
+  });
+  const model = fake([]);
+  const out = await describeFiles(list('README.md', 'TITLE.md'), {}, { repoRoot: dir, env, call: model.call });
+  assert.strictEqual(out.lines['README.md'].line, 'a note that only says "Created by a generator."');
+  assert.strictEqual(out.lines['TITLE.md'].line, 'a note with a title and no other text');
+  assert.strictEqual(model.asked.length, 0);
+});
+
+test('a longer note, a marked-up line and a code file still go to the model', async (t) => {
+  const dir = world(t, {
+    'two.md': '# a\n\nFirst line.\nSecond line.\n',
+    'long.md': `# a\n\n${'word '.repeat(21)}\n`,
+    'link.md': '# a\n\nSee [[doc/index/a]].\n',
+    'run.sh': '# a comment\necho hi\n',
+  });
+  const model = fake(['A.', 'B.', 'C.', 'D.']);
+  await describeFiles(list('two.md', 'long.md', 'link.md', 'run.sh'), {}, { repoRoot: dir, env, call: model.call });
+  assert.strictEqual(model.asked.length, 4);
+});
+
+test('the model is told to state only what the text shows and to infer nothing from names', async (t) => {
+  const dir = world(t, { 'a.js': 'a' });
+  const model = fake(['A.']);
+  await describeFiles(list('a.js'), {}, { repoRoot: dir, env, call: model.call });
+  const { prompt } = model.asked[0];
+  assert.match(prompt, /State only what the file text itself says or shows/);
+  assert.match(prompt, /Never infer what a file or project is for from its file name, folder, repo name or a title/);
+});
+
 test('private addresses are this machine and its network only', () => {
   for (const url of ['http://localhost:1', 'http://127.0.0.1:1', 'http://10.1.2.3', 'http://192.168.1.2', 'http://172.20.0.1', 'http://100.80.1.14:1', 'http://box:1', 'http://box.local', 'http://[::1]:1']) {
     assert.strictEqual(isPrivateHost(url), true, url);
