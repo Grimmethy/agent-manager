@@ -202,13 +202,19 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
 const MAX_429_ATTEMPTS = 5;
 const BASE_429_DELAY_MS = 1000;
 
+// The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
+// AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
+function defaultLeaseClass(env = process.env) {
+  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : 'direct';
+}
+
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, cls) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
   // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
   // headers are merged into the request AFTER extraHeaders so callers can override.
-  const leaseCls = (opts && opts.cls) || 'direct';
+  const leaseCls = (opts && opts.cls) || defaultLeaseClass();
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
@@ -342,7 +348,7 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opt
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
   // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
   // headers are merged into the request AFTER extraHeaders so callers can override.
-  const leaseCls = (opts && opts.cls) || 'direct';
+  const leaseCls = (opts && opts.cls) || defaultLeaseClass();
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;

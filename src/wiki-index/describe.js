@@ -10,6 +10,30 @@ const fs = require('fs');
 const path = require('path');
 const { isCloudEndpoint } = require('../lanes.js');
 const cloud = require('./cloud.js');
+const sfl = require('../single-flight-lock.js');
+const { sharedInstancesDir } = require('../instances-dir.js');
+
+// Owner 2026-12-19: this work comes first. A local call leases the model as 'review' (src/gpu-arbiter.js): ahead of the background
+// lanes' calls ('direct'), behind critical and interactive ones. It never cancels a running call.
+const GPU_CLASS = 'review';
+// The arbiter's order is strict and a waiting call gives up after 600 s, so lower classes need a turn: after every YIELD_EVERY calls
+// no wiki-index call asks for the model for YIELD_MS (longer than the arbiter's 400 ms re-check). A call is about 2 s of model time.
+const YIELD_EVERY = 10;
+const YIELD_MS = 1000;
+const TURN_LOCK = 'wiki-index-turn';
+
+// One local call at a time over all wiki-index runs, so a second run does not fill the first one's gap.
+function takingTurns(call, { instancesDir, lock = sfl.withLock, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  let calls = 0;
+  return (...args) => lock(instancesDir, async () => {
+    try {
+      return await call(...args);
+    } finally {
+      calls += 1;
+      if (calls % YIELD_EVERY === 0) await sleep(YIELD_MS);
+    }
+  }, TURN_LOCK);
+}
 
 // The opening part of a file, which holds its header comment; enough for a one-line summary and well inside the model's context.
 const EXCERPT_CHARS = 6000;
@@ -93,7 +117,11 @@ async function describeFiles(files, previous = {}, options = {}) {
   if (refusal) {
     for (const file of todo.filter((f) => !isPublic(f))) miss(file, refusal);
   }
-  const call = options.call || ((...args) => require('../local-client.js').call(...args));
+  let call = options.call;
+  if (!call) {
+    const model = (...args) => require('../local-client.js').call(...args);
+    call = env.AGENT_MANAGER_PIPELINE_DIR ? takingTurns(model, { instancesDir: sharedInstancesDir(env.AGENT_MANAGER_PIPELINE_DIR) }) : model;
+  }
   const down = { local: null, cloud: (gateway && gateway.reason) || null };
   let asked = 0;
   for (const file of todo) {
@@ -110,7 +138,7 @@ async function describeFiles(files, previous = {}, options = {}) {
         // What goes to the cloud is read from git by blob id, never from the working tree.
         const result = where === 'cloud'
           ? await cloud.callGateway(gateway, { prompt: promptFor(file.path, cloud.blobText(options.repoRoot, file.sha).slice(0, EXCERPT_CHARS)) }, options.cloudPost)
-          : await call({ prompt: promptFor(file.path, content.text), think: false, temperature: 0.2, source: 'wiki-index', allowSideFindings: false }, 1);
+          : await call({ prompt: promptFor(file.path, content.text), think: false, temperature: 0.2, source: 'wiki-index', allowSideFindings: false, gpuClass: GPU_CLASS }, 1);
         const line = result && !result.degenerate ? firstLine(result.response) : '';
         if (line) lines[file.path] = { sha: file.sha, line };
         else miss(file, 'the model answered no usable line');
@@ -127,4 +155,4 @@ async function describeFiles(files, previous = {}, options = {}) {
   return answer(refusal ? { ok: false, reason: refusal, asked } : { asked });
 }
 
-module.exports = { describeFiles, isPrivateHost, EXCERPT_CHARS };
+module.exports = { describeFiles, isPrivateHost, takingTurns, EXCERPT_CHARS, GPU_CLASS, YIELD_EVERY, YIELD_MS };
