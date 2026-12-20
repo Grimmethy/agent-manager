@@ -223,5 +223,8 @@ Size caps: `scripts/size-ratchet-check.js` lists files and functions over their 
 refactor task per offending file; `src/size-refactor-on-merge.js` runs that for the files each merge changed (queue-events consumer `size-refactor`,
 dry-run by default) and has the `--catch-up` pass. See `docs/agents/size-ratchet.md` and `docs/agents/queue-events.md`.
 
+Wiki index (every file within three steps of one system index): `src/wiki-index/files.js` lists what git tracks, `src/wiki-index/plan.js`
+decides the repo map and area pages under docs/index/, `src/wiki-index/render.js` writes one page between its two marker lines.
+
 The Brain Dump and Concepts tabs' route lists aren't itemized yet (noted inline above)
 — add them the next time you're in that code and need the exact list.
