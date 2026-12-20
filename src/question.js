@@ -12,6 +12,7 @@
 //     state   'waiting' | 'answered',
 //     passes  [{ at, by, from, to, reason, recommendation }],
 //     answer  null | { text, by, at }
+//     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
 //   }
 //
 // Where a record lives:
@@ -32,6 +33,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { nextHolder } = require('./chain.js');
 const concerns = require('./concern.js');
+const notify = require('./question-notify.js');
 
 const SOURCE = 'role_question';
 const PREFIX = 'question-';
@@ -123,6 +125,8 @@ function place(pipelineDir, record, fromFile, opts = {}) {
   const queue = concerns.dispatch(opts, 'question');
   const dir = dirFor(record.question, opts);
   const target = recordPath(pipelineDir, dir, record.id);
+  const q = record.question;
+  if (q.state === 'answered' && q.chatId && !q.delivery) q.delivery = { state: 'pending', at: new Date().toISOString(), attempts: 0, reason: '' };
   writeJsonAtomicSync(target, record);
   if (fromFile && path.resolve(fromFile) !== path.resolve(target)) fs.rmSync(fromFile, { force: true });
   // Remove and add again, so a passed-up question goes to the back of the queue. A dispatch problem never undoes what is on disk.
@@ -222,7 +226,41 @@ function view(record, where) {
   };
 }
 
-// Every question not yet answered, oldest first. One that cannot be read is listed as { id, where, unreadable: true, reason }, first.
+// Delivery: an answer to a question a chat asked is sent back to that chat (question-notify.js). place() marks it pending, so it is on disk
+// before anything is sent, and deliverPending() sends. Every command that changes a question ends with deliverPending(), so one that failed is
+// tried again at the next such event. There is no timer. The chat plugin takes each question id once.
+const delivered = (q) => Boolean(q.delivery) && q.delivery.state === 'delivered';
+
+// Sends every answer its chat does not have yet. A closed chat is not tried again. When nothing answers, the rest are marked without being
+// tried, so one dead chat plugin costs one time limit. Returns the ids delivered.
+async function deliverPending(opts = {}) {
+  const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+  const send = opts.deliver || notify.deliver;
+  const sent = [];
+  let down = null;
+  for (const file of questionFiles(path.join(pipelineDir, 'queue', 'done'))) {
+    const { record } = readRecord(file);
+    if (!record) continue;
+    const q = record.question;
+    if (q.state !== 'answered' || !q.chatId || delivered(q) || (q.delivery && q.delivery.state === 'closed')) continue;
+    let result;
+    try {
+      result = down || await send(record, { pipelineDir });
+    } catch (e) {
+      result = { ok: false, reason: `delivery failed: ${(e && e.message) || e}` };
+    }
+    if (result.unreachable) down = result;
+    const state = result.ok ? 'delivered' : result.closed ? 'closed' : 'failed';
+    const attempts = ((q.delivery && q.delivery.attempts) || 0) + 1;
+    q.delivery = { state, at: new Date().toISOString(), attempts, reason: result.ok ? '' : String(result.reason || 'not delivered') };
+    appendHistoryEvent(record, `question-answer-${state}`, (q.delivery.reason || `sent to ${q.chatId}`).slice(0, 200));
+    writeJsonAtomicSync(file, record);
+    if (result.ok) sent.push(record.id);
+  }
+  return sent;
+}
+
+// Every question not yet answered, and every answered one whose chat could not be given the answer (it carries `undelivered`), oldest first. One that cannot be read is listed as { id, where, unreadable: true, reason }, first.
 function listOpen(opts = {}) {
   const queue = path.join(opts.pipelineDir || defaultPipelineDir(), 'queue');
   const seen = new Set();
@@ -234,6 +272,10 @@ function listOpen(opts = {}) {
     seen.add(id);
     if (error) out.push({ id, where, unreadable: true, reason: error });
     else if (record.question.state !== 'answered') out.push(view(record, where));
+    else {
+      const d = record.question.delivery;
+      if (d && (d.state === 'failed' || d.state === 'closed')) out.push({ ...view(record, where), undelivered: d.reason });
+    }
   };
   const drafting = path.join(queue, 'drafting');
   let lanes = [];
@@ -260,7 +302,7 @@ function release(opts = {}) {
   return moved;
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, decide, place, settle, release, isQuestion, dirFor };
+module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, decide, place, settle, release, deliverPending, isQuestion, dirFor };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
@@ -278,6 +320,10 @@ if (require.main === module) {
     else if (command === 'settle') result = { placed: settle(argument) };
     else throw new Error('usage: question.js file <json> | list | answer <json> | up <json> | release | settle <record file>');
     process.stdout.write(JSON.stringify(result));
+    // The decision is saved and printed. A delivery problem is recorded on the question, never reported as this command failing.
+    if (command !== 'list') {
+      deliverPending().catch((e) => console.error(`question: could not deliver the answers: ${e && e.message ? e.message : e}`));
+    }
   } catch (e) {
     console.error(e && e.message ? e.message : String(e));
     process.exit(1);

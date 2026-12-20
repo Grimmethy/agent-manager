@@ -299,6 +299,7 @@ test('the command line files, lists, passes up and answers, printing JSON', () =
     AGENT_MANAGER_PIPELINE_DIR: box.dir,
     AGENT_MANAGER_DISPATCH_QUEUE: path.join(box.dir, 'dispatch-queue.json'),
     AGENT_MANAGER_DISPATCH_ENQUEUE: 'off',
+    AGENT_MANAGER_CHAT_PLUGIN_URL: '',
   };
   const cli = path.join(__dirname, 'question.js');
   const run = (...args) => JSON.parse(execFileSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' }));
@@ -308,7 +309,10 @@ test('the command line files, lists, passes up and answers, printing JSON', () =
   assert.strictEqual(up.question.holder, 'ceo');
   const answered = run('answer', JSON.stringify({ id: filed.id, by: 'ceo', answer: 'yes' }));
   assert.strictEqual(answered.question.state, 'answered');
-  assert.deepStrictEqual(run('list'), []);
+  // It was asked by a chat and this pipeline has no chat plugin address: it stays listed, only as not delivered.
+  const left = run('list');
+  assert.strictEqual(left.length, 1);
+  assert.strictEqual(left[0].undelivered, 'no chat plugin address is configured');
   const bad = spawnSync(process.execPath, [cli, 'answer', '{"id":"question-none-1","by":"owner","answer":"y"}'], { env, encoding: 'utf8' });
   assert.strictEqual(bad.status, 1);
   assert.match(bad.stderr, /not open to change/);

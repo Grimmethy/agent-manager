@@ -179,3 +179,12 @@ test('the dashboard menu opens the page and a refresh never redraws it', () => {
     assert.match(live, new RegExp(`const ${list} = \\[[^\\]]*'questions'`));
   }
 });
+
+test('an answer the chat did not get is listed with the reason and takes no answer', async () => {
+  const p = await page([question({ holder: 'owner', where: 'done', undelivered: 'the chat plugin did not answer' })], ok);
+  const text = p.ids.list.textContent;
+  assert.match(text, /Answer not delivered to the chat \(1\)/);
+  assert.match(text, /Answered, but the chat has not got the answer: the chat plugin did not answer/);
+  assert.doesNotMatch(text, /Waiting on you/);
+  assert.equal(p.button('Send answer'), undefined);
+});
