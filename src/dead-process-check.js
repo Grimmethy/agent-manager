@@ -68,7 +68,7 @@ const RESTART_COOLDOWN_SECONDS = 120; // don't re-restart the same instanceId ag
 function restartTargetFor(instanceId, env = process.env) {
   if (instanceId.startsWith('worker-')) {
     const lane = laneById(instanceId, env);
-    if (!lane) return null;
+    if (!lane || lane.oneShot) return null;   // a one-shot lane is started by its own runner (pin-only); a restart from here ran without that (2026-12-20)
     const hasEnv = Object.keys(lane.env).length > 0;
     return { script: 'local-worker.sh', args: [instanceId], pidfileName: `${instanceId}.pid`, ...(hasEnv ? { env: lane.env } : {}) };
   }
@@ -152,7 +152,7 @@ function startMissingActions({ present, cooldowns, now, dryRun, env = process.en
     return actions;
   }
 
-  const desired = desiredLanes || getLanes(env);
+  const desired = (desiredLanes || getLanes(env)).filter((l) => !l.oneShot);
   const plan = reconcileLanes({ desiredLanes: desired, liveSet: { liveLanes: present }, env });
   const wanted = new Set(plan.actions.filter((a) => a.type === 'start').map((a) => a.lane));
   // reconcileLanes names a reviewer only together with its lane's start; a live lane whose reviewer is missing needs it too.

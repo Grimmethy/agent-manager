@@ -435,7 +435,7 @@ if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);
   const lanes = getLanes();
   if (flag === '--ids') {
-    for (const l of lanes) console.log(l.id);
+    for (const l of lanes) if (!l.oneShot) console.log(l.id);   // launch.sh starts these; a one-shot lane is run by its own runner
   } else if (flag === '--reviewers') {
     // "<reviewerId> <workerLaneId>" for every reviewer daemon EXCEPT the host's plain `reviewer` (launch.sh starts that one itself).
     for (const l of lanes) if (l.reviewer && !l.local) console.log(`${l.reviewerId} ${l.id}`);

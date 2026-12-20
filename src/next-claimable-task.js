@@ -155,8 +155,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   if (process.env.LOCAL_WORKER_PIN_ONLY === '1') {
     const { waitingOrWorkingPin } = require('./pinned-lane.js');
     const pin = waitingOrWorkingPin(instanceId, process.env);
-    if (!pin) return [];
-    return [`${pin.taskId}.json`];
+    const name = pin && `${pin.taskId}.json`;   // same row shape as below: the worker asks withPremium, and a bare string read as 'undefined' (2026-12-20)
+    return !pin ? [] : [opts.withPremium ? { name, premium: !!(readTaskSafe(path.join(pendingDir, name)).task || {}).premiumPriority } : name];
   }
   // The task files come through the RAM cache (queue-cache.js): a tick that finds the directory unchanged reads no task file. names() is [] for an
   // unreadable directory, like the readdir it replaces; with nothing listed nothing below could be returned or recorded, so stop here (this early return is an optimisation: the result is [] either way).
