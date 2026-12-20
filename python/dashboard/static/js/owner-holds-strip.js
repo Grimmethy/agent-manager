@@ -49,7 +49,7 @@ function buildOwnerHoldsStripHtml(body) {
   }
   return '<div class="owner-holds-strip" style="margin-bottom:12px;padding:8px 12px;background:rgba(224,169,64,.1);border:1px solid var(--warn);border-radius:6px;">' +
     '<div style="font-weight:600;font-size:12px;color:var(--warn);margin-bottom:4px">Owner holds (' + ownerHoldsStripEsc(body.total != null ? body.total : rows.length) + ')</div>' +
-    '<ul style="margin:0;padding-left:18px;font-size:12px;line-height:1.6">' + items + '</ul>' +
+    '<ul style="margin:0;padding-left:18px;font-size:12px;line-height:1.6;overflow-wrap:anywhere">' + items + '</ul>' +
     '</div>';
 }
 
