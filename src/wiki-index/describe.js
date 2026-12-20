@@ -1,17 +1,21 @@
 'use strict';
 
-// One line per file for the index pages, written by the local model only.
+// One line per file for the index pages, written by the local model, or by cloud Haiku for a repo this machine states is public
+// (src/wiki-index/cloud.js; default local).
 //
-// The call goes through src/local-client.js, so the GPU arbiter leases it. A file is asked again only when its blob id changed. A
-// cloud endpoint, or any address outside this machine and the private network, is refused before anything is sent.
+// A local call goes through src/local-client.js, so the GPU arbiter leases it. A file is asked again only when its blob id changed.
+// For a local call, a cloud endpoint or any address outside this machine and the private network is refused before anything is sent.
 
 const fs = require('fs');
 const path = require('path');
 const { isCloudEndpoint } = require('../lanes.js');
+const cloud = require('./cloud.js');
 
 // The opening part of a file, which holds its header comment; enough for a one-line summary and well inside the model's context.
 const EXCERPT_CHARS = 6000;
 const DEFAULT_URL = 'http://localhost:11434';
+// A gateway that refuses (spent budget, full queue) or is silent: the remaining files are not asked in this run.
+const CLOUD_DOWN = /HTTP (429|502|503)|timed out|not Haiku|switched off/i;
 // The model cannot be reached at all (or a Forge run holds the GPU): the remaining files are not asked in this run.
 const UNREACHABLE = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ECONNRESET|Forge|paused|model not found/i;
 
@@ -52,7 +56,7 @@ function contentOf(repoRoot, file) {
 }
 
 // files: [{ path, sha }]. previous: the lines of the last run, { path: { sha, line } | { sha, missingSince, reason } }.
-// options: { repoRoot, call?, env?, onProgress?(lines), now? }
+// options: { repoRoot, call?, env?, onProgress?(lines), now?, cloudPost?, cloudGet? }
 // -> { ok, lines, missing: [{ path, since, reason }], asked, reason? }
 async function describeFiles(files, previous = {}, options = {}) {
   const env = options.env || process.env;
@@ -76,40 +80,51 @@ async function describeFiles(files, previous = {}, options = {}) {
     asked: 0,
     ...extra,
   });
+  // Public repo (stated in local config): a file whose content the remote default branch holds goes to cloud Haiku.
+  const published = todo.length && cloud.statedPublic(options.repoRoot, env) ? cloud.publishedBlobs(options.repoRoot) : new Set();
+  const isPublic = (file) => published.has(`${file.sha}\t${file.path}`);
+  const gateway = todo.some(isPublic) ? await cloud.findGateway(env, options.cloudGet) : null;
   let refusal = null;
-  if (todo.length && (isCloudEndpoint(url, env) || !isPrivateHost(url))) refusal = `the model endpoint ${url} is not on this network: no file text is sent`;
-  // Without the pipeline folder the call would not be leased by the GPU arbiter.
-  else if (todo.length && !options.call && !env.AGENT_MANAGER_PIPELINE_DIR) refusal = 'AGENT_MANAGER_PIPELINE_DIR is not set, so the GPU arbiter cannot lease the call: nothing is sent';
-  if (refusal) {
-    for (const file of todo) miss(file, refusal);
-    return answer({ ok: false, reason: refusal });
+  if (todo.some((f) => !isPublic(f))) {
+    if (isCloudEndpoint(url, env) || !isPrivateHost(url)) refusal = `the model endpoint ${url} is not on this network: no file text is sent`;
+    // Without the pipeline folder the call would not be leased by the GPU arbiter.
+    else if (!options.call && !env.AGENT_MANAGER_PIPELINE_DIR) refusal = 'AGENT_MANAGER_PIPELINE_DIR is not set, so the GPU arbiter cannot lease the call: nothing is sent';
   }
-  const call = options.call || require('../local-client.js').call;
-  let down = null;
+  if (refusal) {
+    for (const file of todo.filter((f) => !isPublic(f))) miss(file, refusal);
+  }
+  const call = options.call || ((...args) => require('../local-client.js').call(...args));
+  const down = { local: null, cloud: (gateway && gateway.reason) || null };
   let asked = 0;
   for (const file of todo) {
+    const where = isPublic(file) ? 'cloud' : 'local';
+    if (where === 'local' && refusal) continue;
     const content = contentOf(options.repoRoot, file.path);
     if (content.line) {
       lines[file.path] = { sha: file.sha, line: content.line };
-    } else if (content.reason || down) {
-      miss(file, content.reason || down);
+    } else if (content.reason || down[where]) {
+      miss(file, content.reason || down[where]);
     } else {
       asked += 1;
       try {
-        const result = await call({ prompt: promptFor(file.path, content.text), think: false, temperature: 0.2, source: 'wiki-index', allowSideFindings: false }, 1);
+        // What goes to the cloud is read from git by blob id, never from the working tree.
+        const result = where === 'cloud'
+          ? await cloud.callGateway(gateway, { prompt: promptFor(file.path, cloud.blobText(options.repoRoot, file.sha).slice(0, EXCERPT_CHARS)) }, options.cloudPost)
+          : await call({ prompt: promptFor(file.path, content.text), think: false, temperature: 0.2, source: 'wiki-index', allowSideFindings: false }, 1);
         const line = result && !result.degenerate ? firstLine(result.response) : '';
         if (line) lines[file.path] = { sha: file.sha, line };
         else miss(file, 'the model answered no usable line');
       } catch (e) {
         const reason = `the model call failed: ${String((e && e.message) || e).slice(0, 200)}`;
         miss(file, reason);
-        if (UNREACHABLE.test(`${e && e.name} ${e && e.nodeCode} ${reason}`)) down = reason;
+        const why = `${e && e.name} ${e && e.nodeCode} ${reason}`;
+        if (UNREACHABLE.test(why) || (where === 'cloud' && CLOUD_DOWN.test(why))) down[where] = reason;
       }
     }
     // Saved after each model answer, so a stopped run keeps the lines it got.
     if (options.onProgress && !content.line) options.onProgress(lines);
   }
-  return answer({ asked });
+  return answer(refusal ? { ok: false, reason: refusal, asked } : { asked });
 }
 
 module.exports = { describeFiles, isPrivateHost, EXCERPT_CHARS };
