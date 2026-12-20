@@ -99,6 +99,50 @@ Notes:
 6. The chat template for qwen models is applied server-side by Ollama. It is still open whether llama-server's `--jinja` path produces the same prompt. Unresolved.
 7. `ORNITH_KEEP_ALIVE` must be carried into supervisor config, not hard-coded. **verify** its current definition.
 
+## FF-3 supervisor (built, dormant)
+
+Status: **dormant**. The supervisor is built and tested, but nothing in production starts it and no caller points at it yet. The reason is that the FF-1 table above still reads "not measured", and this plan says nothing is wired before it is filled. The local client, tool client, `/api/ps` readers, Forge mode, the GPU guard and the GPU arbiter are unchanged and still talk to Ollama.
+
+Files:
+
+- `src/llama-spec.js`: the explicit llama-server command line (`llamaSpec`). It is shared with `scripts/measure-llama-server.js`.
+- `src/llama-supervisor-config.js`: reads and checks the config file named by `LLAMA_SUPERVISOR_CONFIG`. A missing field stops the start with its name. No number has a default.
+- `src/llama-supervisor.js`: the state machine for one named model. States are `idle | loading | loaded | unloading | failed`, each with model, since and reason.
+  - Readiness comes from llama-server's own `server is listening on` line. The end comes from the child's `exit` event.
+  - A dead child is reported as `failed` and never restarted.
+  - A load of a different model while one is loaded or loading is refused with `conflict`.
+- `src/llama-supervisor-server.js`: the Ollama-shaped endpoint.
+- `scripts/llama-supervisor.js`: the entry point. It loads nothing at start, and SIGTERM or SIGINT unloads the child before exit.
+- `docs/lean-local-model-server/supervisor-config.example.json`: placeholder config.
+- Tests: `test/llama-supervisor.test.js` and `test/llama-spec.test.js` (fake spawn, loopback fake upstream).
+
+Config fields: `listen.host`, `listen.port`, `upstreamPort`, `llamaServerBin`, `keepAlive` (optional; takes over `ORNITH_KEEP_ALIVE`, stored and reported only, never acted on), and `models.<name>`. Each model has `blobPath`, `ctxSize`, `gpuLayers`, `mmap`, `cacheTypeK`, `cacheTypeV`, and optionally `extraArgs`, `batch` and `gpu`.
+
+Endpoints:
+
+- `POST /supervisor/load {model}`, `POST /supervisor/unload`, `GET /supervisor/status`: the only way a model loads or unloads.
+- `GET /api/ps`: the loaded model (`name`, `model`, `size` = blob size on disk), or `{models: []}`.
+- `GET /api/tags`: the configured models.
+- `POST /api/generate` and `POST /api/chat`: forwarded to llama-server.
+  - Non-raw requests go to `/v1/chat/completions`, so the chat template applies. Raw generate goes to `/completion`.
+  - Streaming is re-emitted as Ollama NDJSON.
+  - A request for another model gets 409. With nothing loaded, it gets 503 with state, since and reason.
+  - `options.num_ctx`, `keep_alive` and the other load-time fields are dropped.
+  - A request with no prompt or messages (including `gpu-arbiter.unloadLane`'s `{keep_alive: 0}`) is answered at once and changes nothing.
+- Not mapped yet: `think`, `images`, `context`, and VRAM (`size_vram`) in `/api/ps`. `gpu-guard.js` reads `size_vram`, so it would read 0 behind the supervisor until this is added.
+
+Fix task: fill the FF-1 table at the top of this plan by running `scripts/measure-llama-server.js` on the host. Wiring of the supervisor waits on it.
+
+Milestones (later stages, not built now):
+
+- **Wire residency:** point the `/api/ps` readers at the supervisor `listen` URL via config, and add `size_vram`.
+- **Explicit unload:** replace `gpu-arbiter.unloadLane`'s `{keep_alive: 0}` post with `POST /supervisor/unload`. Forge mode and the GPU broker call `/supervisor/load`.
+- **Keep-alive retired:** `src/keep-alive.js` becomes a no-op behind the supervisor, and is archived, not deleted.
+- **Tool-call parity:** compare `/api/chat` tool-call output against the fork's qwen parser. This is the open question in "What it replaces and keeps".
+- **`think`, `images`, `format` parity:** check each against llama-server before callers move (FF-2 gaps 1 and 5).
+- **Dashboard card:** a supervisor state card (state, model, since, reason from `GET /supervisor/status`), one column at 375 px.
+- **Run as a service:** a host service unit started on boot. It is a process, not a timer.
+
 ## Open questions
 
 1. Do the pipeline's local workers depend on any ollama-only API (chat template, tool calls, keep_alive, model listing)?
