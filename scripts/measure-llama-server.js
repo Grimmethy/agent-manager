@@ -69,7 +69,8 @@ const shell = (cmd, args) => [cmd, ...args].map(quote).join(' ');
 // dd with count=0 and the nocache flag reads nothing and drops only this file's pages from the page cache; it needs no root.
 const evictArgs = (blob) => [`if=${blob}`, 'iflag=nocache', 'count=0'];
 
-const gpuEnv = (gpu) => (gpu === undefined ? {} : { CUDA_VISIBLE_DEVICES: String(gpu) });
+// The llama-server command line is shared with the FF-3 supervisor (src/llama-supervisor.js).
+const { llamaSpec, gpuEnv } = require('../src/llama-spec.js');
 
 function ollamaSpec({ bin, port, store, gpu, ctx }) {
   return {
@@ -81,17 +82,6 @@ function ollamaSpec({ bin, port, store, gpu, ctx }) {
       OLLAMA_LOAD_TIMEOUT: '30m',             // an HDD load is slow, not stuck
       ...gpuEnv(gpu),
     },
-  };
-}
-
-function llamaSpec({ bin, port, blob, gpu, ctx, batch, extra }) {
-  return {
-    cmd: bin, port,
-    // Not just "server is listening": llama-server also logs "HTTP server is listening, hostname ..." BEFORE it loads the model.
-    ready: /server is listening on /i,
-    args: ['-m', blob, '--host', '127.0.0.1', '--port', String(port), '--ctx-size', String(ctx), '--parallel', '1',
-      ...(batch ? ['--batch-size', String(batch), '--ubatch-size', String(batch)] : []), '--jinja', ...extra],
-    env: gpuEnv(gpu),
   };
 }
 
