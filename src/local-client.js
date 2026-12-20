@@ -299,22 +299,23 @@ function withoutThink(body) {
   void think;
   return rest;
 }
-async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED }) {
+async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED, gpuClass }) {
+  const lease = gpuClass ? [{ cls: gpuClass }] : []; // the arbiter class of this call; none = postJson's own default
   const key = `${url}|${body.model}`;
   const target = `${url}/api/generate`;
   const sent = (body.think && unsupported.has(key)) ? withoutThink(body) : body;
   try {
-    return await post(target, sent, timeoutMs, headers);
+    return await post(target, sent, timeoutMs, headers, ...lease);
   } catch (e) {
     if (sent.think && isThinkUnsupportedError(e)) {
       unsupported.add(key);
-      return post(target, withoutThink(sent), timeoutMs, headers);
+      return post(target, withoutThink(sent), timeoutMs, headers, ...lease);
     }
     throw e;
   }
 }
 
-async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post } = {}) {
+async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post, gpuClass } = {}) {
   // Forge exclusion (2026-10-14): never START a model call while PromptForge's comfyui-lease is held -- it would reload the model
   // PromptForge just evicted. Checked here, before any prompt building, in-flight lock or network I/O. See gpu-guard.js ForgePauseError.
   // A lease may be scoped to certain endpoints (gpu-guard.js leaseHeldFor): only a call to a leased card is refused, the other cards' lanes carry on.
@@ -405,7 +406,7 @@ async function callOnce({ prompt, images, think = true, temperature = 0.4, numCt
   // default/global scope when omitted, same as it always did before this existed.
   if (source) tokenFoldHeaders['X-TokenFold-Scope'] = source;
   try {
-    const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post });
+    const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post, gpuClass });
     localThroughput.recordSample(instancesDir, { evalCount: result.eval_count, evalDurationNs: result.eval_duration, endpoint: OLLAMA_URL, model: lockModel });
     emitter.emit('local-model-ready');
     // 2026-08-23, Grimmethy: "we need a way to differentiate 'working' from 'loading'...
