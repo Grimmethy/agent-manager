@@ -40,8 +40,9 @@ const poWorkerInfo = {
   atomizer: { label: '⚛️ task atomizer', does: 'built on src/worker-kit.js (HUB0014, docs/task-atomizer.md): replays a loop\'s model stages on smaller models and files the next step: lower a stage, split it, or ask the owner' },
   featuremanager: { label: '🧭 feature manager', does: 'built on src/worker-kit.js: decides the next step for each feature and records it in the ledger' },
   yield: { label: '🎯 first-pass report', does: 'reports how many builds pass on the first try, why the others fail, and which stopped records would pass now (no model call)' },
+  deadend: { label: '🪦 dead-end register', does: 'lists every open stopped task and needs-work branch with its cause, age and responder (no model call)' },
 };
-const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager', 'yield'];
+const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager', 'yield', 'deadend'];
 
 function poWorkerLabel(name) {
   return poWorkerInfo[name] ? poWorkerInfo[name].label : name;
@@ -195,6 +196,32 @@ function poWorkerInvestigationHtml(inv) {
     + models.map((m) => line(poWorkerEsc(m.model) + ': ' + poWorkerInt(m.closedAlone) + ' closed alone, ' + poWorkerInt(m.failed) + ' failed')).join(''));
 }
 
+// The dead-end register card's figures (payload.register, routes/deadend_register_card.py): the total, the oldest age, one line per cause and per responder. Stacked
+// lines that wrap, no table and nothing on hover, so it reads on a phone without opening the card.
+function poWorkerRegisterHtml(r) {
+  if (!r) return '';
+  const line = (html) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere">' + html + '</div>';
+  const block = (html) => '<div class="po-worker-register" style="margin-top:6px">' + html + '</div>';
+  if (r.state !== 'ok' && r.state !== 'stale') {
+    return block(line('<span class="badge warn">no data yet</span> ' + (r.state === 'missing' ? 'There is no register file.' : 'The register file cannot be read.'))
+      + line(r.lastGoodAt ? 'Last good read: ' + poWorkerEsc(r.lastGoodAt) : 'No good read since the dashboard started.'));
+  }
+  const c = r.card;
+  const written = 'register written ' + poWorkerEsc(poWorkerAge(r.ageS)) + ' ago';
+  const stale = r.state === 'stale' ? '<span class="badge warn">stale</span> Something changed after this register was started. ' : '';
+  const rows = (list, key) => list.map((i) => line(poWorkerInt(i.count) + ' × ' + poWorkerEsc(i[key]))).join('');
+  const skipped = Number(r.counts.projectsSkipped) || 0;
+  const unreadable = Number(r.counts.unreadableRecords) || 0;
+  return block(line('<strong>' + poWorkerInt(c.total) + ' open cases</strong>')
+    + line(stale + written)
+    + (c.oldest ? line('Oldest: ' + poWorkerEsc(poWorkerAge(c.oldest.ageS)) + ' (' + poWorkerEsc(c.oldest.cause) + ')') : '')
+    + (skipped ? line('<span class="badge warn">incomplete</span> projects skipped: ' + poWorkerInt(skipped)) : '')
+    + (unreadable ? line('<span class="badge warn">unreadable</span> records that cannot be read: ' + poWorkerInt(unreadable)) : '')
+    + r.ledgers.filter((l) => l.state !== 'ok').map((l) => line('<span class="badge warn">ledger ' + poWorkerEsc(l.state) + '</span> ' + poWorkerEsc(l.tool) + (l.why ? ': ' + poWorkerEsc(l.why) : ''))).join('')
+    + (c.byCause.length ? line('By cause:') + rows(c.byCause, 'cause') : '')
+    + (c.byResponder.length ? line('By responder:') + rows(c.byResponder, 'responder') : ''));
+}
+
 function buildPipelineOpsWorkerHtml(name, p) {
   if (!p || !p.configured) return '';
   const off = !!(p.switch && p.switch.disabled === true);
@@ -210,7 +237,7 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const toggle = '<div class="meta" style="margin-top:4px">' + (open ? '▾ Hide history' : '▸ Show history') + (p.decisions !== undefined ? ' (' + poWorkerInt(p.decisions) + ' decisions)' : '') + '</div>';
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
-  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation);
+  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation) + poWorkerRegisterHtml(p.register);
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
     + head + report + meta + holds + toggle + detail
     // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
