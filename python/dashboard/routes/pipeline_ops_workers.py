@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request
 
+from routes.overseer_card import overseer_card
 from routes.verifier_worker import _parse_ts, read_ledger_tail
 from routes.worker_trigger import read_trigger
 from routes.yield_report_card import read_investigation, read_report
@@ -174,7 +175,12 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers")
 def api_pipeline_ops_workers():
     """The card payloads of every pipeline-ops worker for the Workers tab: {workers: {<name>: payload}}. See build_worker."""
-    return jsonify({"workers": {name: build_worker(name) for name in WORKERS}})
+    workers = {name: build_worker(name) for name in WORKERS}
+    # The overseer is not a worker-kit worker (no switch here): its card is only there once it has parked-task rows to count (routes/overseer_card.py).
+    card = overseer_card()
+    if card["configured"]:
+        workers["overseer"] = card
+    return jsonify({"workers": workers})
 
 
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers/<name>/enabled", methods=["POST"])
