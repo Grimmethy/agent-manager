@@ -71,6 +71,24 @@
     box.appendChild(el('div', 'Since ' + when(r.since), 'meta'));
     return box;
   }
+  // Repos without a codebase map, then what is wrong in the maps that exist. Every row is shown.
+  function maps(box, m) {
+    box.appendChild(el('h2', 'Codebase maps'));
+    if (!m || m.state !== 'known') {
+      box.appendChild(el('div', 'Which repos have a codebase map is unknown: ' + (m ? m.reason : 'it is not in the card answer'), 'bad'));
+      return;
+    }
+    box.appendChild(el('div', m.missing.length + ' repos without a map', m.missing.length ? 'bad' : undefined));
+    m.missing.forEach(function (r) { box.appendChild(el('div', r.name + ': no map since ' + when(r.since))); });
+    m.failing.forEach(function (r) {
+      box.appendChild(el('h2', r.name + ': map failures'));
+      r.files.forEach(function (row) { box.appendChild(el('div', 'File: ' + row, 'row')); });
+      r.ranges.forEach(function (row) { box.appendChild(el('div', 'Range: ' + row, 'row')); });
+      r.links.forEach(function (row) { box.appendChild(el('div', 'Link: ' + row, 'row')); });
+    });
+    m.unchecked.forEach(function (r) { box.appendChild(el('div', r.name + ': not checked: ' + r.reason, 'bad')); });
+    box.appendChild(el('div', 'Recorded ' + when(m.at), 'meta'));
+  }
   function answer(batch, action, note, buttons) {
     buttons.forEach(function (b) { b.disabled = true; });
     say('');
@@ -107,13 +125,15 @@
     card.textContent = '';
     var repos = Array.isArray(data.repos) ? data.repos : null;
     var open = data.folders.some(function (f) { return f.state !== 'checked'; })
-      || !repos || repos.some(function (r) { return r.state !== 'checked' || r.islands || r.brokenLinks.length; });
+      || !repos || repos.some(function (r) { return r.state !== 'checked' || r.islands || r.brokenLinks.length; })
+      || !data.maps || data.maps.state !== 'known' || data.maps.missing.length || data.maps.failing.length;
     card.className = open ? 'card attention' : 'card';
     data.folders.forEach(function (f) { card.appendChild(folder(f)); });
     card.appendChild(el('h2', 'Files within three steps of the system index'));
     if (!repos) card.appendChild(el('div', 'The counts are not in the card answer: not checked.', 'bad'));
     else if (!repos.length) card.appendChild(el('div', 'No repo has been counted yet.', 'meta'));
     else repos.forEach(function (r) { card.appendChild(repo(r)); });
+    maps(card, data.maps);
     card.appendChild(el('h2', 'Callers still on the old link code'));
     card.appendChild(el('div', data.callers.length ? data.callers.join(', ') : 'none recorded'));
     card.appendChild(data.batch ? batchBox(data.batch) : el('div', 'No link batch is waiting.', 'meta'));

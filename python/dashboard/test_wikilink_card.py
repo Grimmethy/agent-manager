@@ -66,7 +66,7 @@ class WikilinkCardRoutes(unittest.TestCase):
         for row in ("one", "9 files, 7 reachable, 2 islands", "1 descriptions missing", "Broken link: doc/x", "Since T1", "two", "Unchecked since T2: no command"):
             self.assertIn(row, rows)
         many = [{**repos[0], "name": "r%d" % i, "islands": 0, "brokenLinks": []} for i in range(40)]
-        card, rows = self._drawn(repos=many)
+        card, rows = self._drawn(repos=many, maps={"state": "known", "at": "T", "missing": [], "failing": [], "unchecked": []})
         self.assertEqual((card, sum(r.endswith("0 islands") for r in rows)), ("card", 40))
 
     def test_absent_or_empty_counts_are_said_in_words(self):
@@ -74,6 +74,39 @@ class WikilinkCardRoutes(unittest.TestCase):
         self.assertEqual(card, "card attention")
         self.assertIn("The counts are not in the card answer: not checked.", rows)
         self.assertIn("No repo has been counted yet.", self._drawn(repos=[])[1])
+
+    def test_repos_without_a_map_are_counted_then_listed_then_the_failures(self):
+        missing = [{"name": "m%d" % i, "since": "T%d" % i} for i in range(30)]
+        failure = {
+            "name": "one",
+            "files": ["a.js -> a.js"],
+            "ranges": ["b.js:1-9"],
+            "links": ["row x: [[doc/y]]"],
+        }
+        unchecked = {"name": "two", "reason": "no command"}
+        maps = {"state": "known", "at": "T9", "missing": missing, "failing": [failure], "unchecked": [unchecked]}
+        card, rows = self._drawn(repos=[], maps=maps)
+        self.assertEqual(card, "card attention")
+        start = rows.index("30 repos without a map")
+        listed = rows[start + 1:start + 31]
+        self.assertEqual(listed, ["m%d: no map since T%d" % (i, i) for i in range(30)])
+        expected = [
+            "one: map failures",
+            "File: a.js -> a.js",
+            "Range: b.js:1-9",
+            "Link: row x: [[doc/y]]",
+            "two: not checked: no command",
+        ]
+        for row in expected:
+            self.assertIn(row, rows)
+        self.assertGreater(rows.index("one: map failures"), start)
+        self.assertGreater(start, rows.index("Files within three steps of the system index"))
+
+    def test_an_unknown_map_status_is_said_in_words(self):
+        card, rows = self._drawn(repos=[], maps={"state": "unknown", "reason": "nothing recorded"})
+        self.assertEqual(card, "card attention")
+        self.assertIn("Which repos have a codebase map is unknown: nothing recorded", rows)
+        self.assertIn("Which repos have a codebase map is unknown: it is not in the card answer", self._drawn(repos=[])[1])
 
     def test_the_card_is_the_scripts_answer(self):
         with self._answering('{"ok":true,"folders":[],"callers":[],"batch":null}\n'):

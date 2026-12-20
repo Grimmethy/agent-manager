@@ -25,6 +25,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { reachFile } = require('./wiki-index/reach.js');
+const { mapStatusFile } = require('./wiki-index/map-status.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..');
 const MAP_REL = path.join('docs', 'agents', 'codebase-map.md');
@@ -46,6 +47,7 @@ function config(env = process.env) {
     batches: path.join(state, 'batches'),
     ledger: path.join(state, 'ledger.tsv'),
     reach: reachFile(env),
+    maps: mapStatusFile(env),
     repo: env.WIKILINK_MAP_REPO || PACKAGE_ROOT,
     skillsFrom: env.WIKILINK_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
   };
@@ -94,7 +96,7 @@ function card(cfg = config()) {
     if (last !== pageStamp(cfg)) check(cfg);
   }
   const answer = readCard(cfg);
-  return answer.ok === true ? { ...answer, repos: repoCounts(cfg) } : answer;
+  return answer.ok === true ? { ...answer, repos: repoCounts(cfg), maps: mapCounts(cfg) } : answer;
 }
 
 // The counts per repo that src/wiki-index/reach.js stored: numbers, names and link slugs only, no file text and no file list.
@@ -113,6 +115,24 @@ function repoCounts(cfg) {
     // No file yet: nothing has been counted. A file that is there and cannot be read is said, with since when.
     if (e.code === 'ENOENT') return [];
     return [{ name: 'all repos', state: 'unchecked', since: changed, reason: `the stored counts cannot be read: ${e.message.slice(0, 200)}` }];
+  }
+}
+
+// The repos without a codebase map and the maps with something wrong, as src/wiki-index/map-status.js last recorded them: names,
+// dates, cited paths and slugs, no file text.
+function mapCounts(cfg) {
+  try {
+    const { at, repos } = JSON.parse(fs.readFileSync(cfg.maps, 'utf8'));
+    const some = (f) => f && (f.files.length || f.ranges.length || f.links.length);
+    return {
+      state: 'known',
+      at,
+      missing: repos.filter((r) => r.hasMap === false).map((r) => ({ name: r.name, since: r.missingSince })),
+      failing: repos.filter((r) => some(r.failures)).map((r) => ({ name: r.name, ...r.failures })),
+      unchecked: repos.filter((r) => r.state === 'unreadable' || r.linksUnchecked).map((r) => ({ name: r.name, reason: r.reason || r.linksUnchecked })),
+    };
+  } catch (e) {
+    return { state: 'unknown', reason: e.code === 'ENOENT' ? 'no map status has been recorded yet' : `the map status cannot be read: ${e.message.slice(0, 200)}` };
   }
 }
 
