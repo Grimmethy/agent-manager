@@ -498,6 +498,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // Checkout an EXISTING branch (stacked file-decompose: move N+1 rides on top of the
     // branch move N already committed to, so it must not reset it away).
     checkoutBranch: (name) => run(['checkout', name]),
+    // The commit a local branch points at, or null. Read only.
+    headSha: (name) => {
+      try { return String(run(['rev-parse', '--verify', `refs/heads/${name}`])).trim() || null; } catch (e) { return null; }
+    },
     branchExists: (name) => {
       try { run(['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]); return true; }
       catch { return false; }

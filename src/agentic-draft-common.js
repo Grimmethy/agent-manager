@@ -604,6 +604,9 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
 
   try {
+    // The commit the draft starts from, for task.firstBuild (first-build.js).
+    try { task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim(); } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
+
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
     if (typeof task.priorPartialDiff === 'string' && task.priorPartialDiff.trim()) {
