@@ -9,6 +9,7 @@ const os = require('os');
 const path = require('path');
 const { loadPrinciples } = require('./principles.js');
 const { detectInPlan, checkP5 } = require('./visible-state-detector.js');
+const { parseCriteriaBlock } = require('./acceptance-criteria.js');
 
 const MISSING_REASON = 'missing Principles section';
 const P5_REASON = 'missing P-5 visibility answer';
@@ -126,7 +127,12 @@ function stripPrinciplesSection(planText) {
   return lines.join('\n');
 }
 
+// problem.planText: the first plan was finished and only lacks the section, so ask for the section alone. Rewriting the whole plan is what
+// came back as a stub with no section; enforcePrinciples appends a section-only answer to the plan.
 function sendBackPrompt(planPrompt, problem) {
+  if (problem && problem.reason === MISSING_REASON && problem.planText) {
+    return `${planPrompt}\n\nThis is your plan for this task:\n\n${problem.planText}\n\nIt was sent back: ${MISSING_REASON}. Do not write the plan again. Answer with ONLY the '## Principles' section described above, starting with the line '## Principles'.`;
+  }
   if (problem && problem.reason !== MISSING_REASON) {
     return `${planPrompt}\n\nYour previous plan was sent back: ${problem.reason}. ${problem.detail} Write the whole plan again, including the '## Principles' section described above.`;
   }
@@ -143,6 +149,14 @@ function planProblem(planText, ids, parsed) {
     if (!r.ok) return { reason: P5_REASON, detail: r.message };
   }
   return null;
+}
+
+// Would the gate accept this plan as it stands? True when the check is off or has no principles to hold a plan to.
+function passesGate(planText, { repoRoot } = {}) {
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.length) return true;
+  const ids = read.principles.map((p) => p.id);
+  return !planProblem(planText, ids, parsePrinciplesSection(planText, ids));
 }
 
 // Appends the block to a plan prompt. loaded is null when this plan is not checked.
@@ -165,7 +179,8 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
   if (problem && !task.principlesSendBack) {
     task.principlesSendBack = true;
     appendHistoryEvent(task, 'plan-rejected', problem.reason);
-    const second = await replan(problem);
+    const finished = problem.reason === MISSING_REASON && !isThin(planText) && parseCriteriaBlock(planText).length > 0;
+    const second = await replan(finished ? { ...problem, planText } : problem);
     if (second && !second.degenerate) {
       const text = second.response;
       const secondParsed = parsePrinciplesSection(text, ids);
@@ -201,5 +216,5 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, preparePlanPrompt, sendBackPrompt, enforcePrinciples,
+  parsePrinciplesSection, stripPrinciplesSection, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
 };

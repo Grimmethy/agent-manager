@@ -117,6 +117,11 @@ function cap(text, max) {
   return `${s.slice(0, max)}\n... [truncated ${s.length - max} more chars]`;
 }
 
+// True when cap() cut this text. A cut plan has lost its tail (the '## Principles' section, the CRITERIA: block), so it is not a plan to reuse.
+function isCappedText(text) {
+  return /\n\.\.\. \[truncated \d+ more chars\]\s*$/.test(String(text || ''));
+}
+
 // Replaces the value part of anything that looks like a credential with [redacted]: Authorization / Bearer headers, token= password= passwd= secret= api_key=
 // assignments, a value after --password or --token, sk- keys, and any run of 40 or more hex / base64url characters (long task slugs are caught by that last rule too,
 // which is an accepted loss). Run BEFORE a cut, so a secret that straddles the cut point cannot survive as an unrecognisable fragment.
@@ -445,6 +450,7 @@ module.exports = {
   PREVIEW_CAP,
   ERROR_TEXT_CAP,
   PLAN_TEXT_CAP,
+  isCappedText,
   RESPONSE_TEXT_CAP,
   DIFF_TEXT_CAP,
   MAX_FULL_ATTEMPTS,

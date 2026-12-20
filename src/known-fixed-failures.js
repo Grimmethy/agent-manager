@@ -451,6 +451,20 @@ const KNOWN_FIXED = [
       } catch { return false; }
     },
   },
+  {
+    // 2026-12-20: tasks parked on 'missing Principles section' after a plan pass that was fed an earlier attempt's plan: the copy cut at the
+    // attempt record's cap (its Principles section and CRITERIA: block gone) or the roll the gate had already rejected. Re-admits only those;
+    // a task whose plan was a first-time stub has a different cause and keeps waiting.
+    id: 'missing-principles-reused-plan',
+    fixedIn: 'agent-manager (bestPriorPlan reuses only a whole, accepted plan; a finished plan lacking only the section is asked for the section alone, 2026-12-20)',
+    description: 'a task parked in needs-clarification for a missing Principles section whose last plan was seeded from, or reused, a prior attempt\'s plan',
+    dirs: ['needs-clarification'],
+    applies: (task) => {
+      if (!task || !task.needsClarification || task.needsClarification.reason !== 'missing Principles section') return false;
+      const last = [...(Array.isArray(task.history) ? task.history : [])].reverse().find((h) => h && h.stage === 'plan-done');
+      return !!last && /seeded from a prior plan|reused a prior attempt's plan/.test(String(last.detail));
+    },
+  },
 ];
 
 // Pure helper: does this entry apply to the given scope? Defaults to 'parked' when the entry has no appliesScope.

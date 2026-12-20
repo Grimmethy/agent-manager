@@ -272,3 +272,17 @@ test('entryAppliesToScope: guards against null/undefined entry and non-string sc
   assert.equal(entryAppliesToScope({}, null), false);
   assert.equal(entryAppliesToScope({}, 42), false);
 });
+
+test('missing-principles-reused-plan: re-admits only a park whose last plan was seeded from or reused a prior plan', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'missing-principles-reused-plan');
+  const task = (detail, reason = 'missing Principles section') => ({
+    needsClarification: { reason }, history: [{ stage: 'plan-done', detail: '1 attempt(s), 900 chars, seeded from a prior plan' }, { stage: 'plan-done', detail }],
+  });
+  assert.deepEqual(e.dirs, ['needs-clarification']);
+  assert.equal(e.applies(task("3 attempt(s), reused a prior attempt's plan (6030 chars) after two thin rolls")), true);
+  assert.equal(e.applies(task('2 attempt(s), 3578 chars, seeded from a prior plan')), true);
+  assert.equal(e.applies(task('2 attempt(s), 134 chars, re-rolled once, still thin, no prior plan to fall back on')), false, 'the last plan decides');
+  assert.equal(e.applies(task('1 attempt(s), 900 chars, seeded from a prior plan', 'design-decision')), false);
+  assert.equal(e.applies({ needsClarification: { reason: 'missing Principles section' } }), false);
+});
+

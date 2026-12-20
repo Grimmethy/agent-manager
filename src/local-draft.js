@@ -40,7 +40,7 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection } = require('./plan-principles.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate } = require('./plan-principles.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
@@ -56,6 +56,7 @@ const { checkTask: checkAlreadyExists } = require('./already-exists-check.js'); 
 const { detectSerialIntent } = require('./serial-intent.js');
 const {
   beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordTier, finalizeDraftAttempt,
+  isCappedText,
 } = require('./draft-attempt-record.js');
 const { appendTierWorkLog, pruneWorkLogs } = require('./work-log.js');
 const { providerFor, labelFor, resolveModelProfile } = require('./model-provider.js');
@@ -600,21 +601,17 @@ function planIsThin(text) {
   return numberedSteps < 2;
 }
 
-// The best plan a PRIOR attempt on this same task already produced: newest non-degenerate,
-// non-thin draftAttempts[].plan.text, else task.lastGoodPlan (kept outside the
-// draftAttempts array precisely so draft-attempt-record.js's collapse of old records can't
-// drop it). null when there is nothing worth reusing. During runPlanPass the current
-// attempt is not yet on task.draftAttempts, so this only ever sees earlier attempts.
+// The best plan a PRIOR attempt on this same task already produced: task.lastGoodPlan (kept whole, and overwritten by the plan the
+// principles gate accepted), else the newest non-degenerate, non-thin draftAttempts[].plan.text. An attempt's text is recorded BEFORE that
+// gate and cut at PLAN_TEXT_CAP, so it can be the rejected roll or have lost its tail; a cut plan is never reused, from either place.
+// null when there is nothing worth reusing.
 function bestPriorPlan(task) {
+  const usable = (text) => typeof text === 'string' && !isCappedText(text) && !planIsThin(text);
+  if (task && usable(task.lastGoodPlan)) return task.lastGoodPlan;
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   for (let i = attempts.length - 1; i >= 0; i--) {
     const plan = attempts[i] && attempts[i].plan;
-    if (plan && !plan.degenerate && typeof plan.text === 'string' && !planIsThin(plan.text)) {
-      return plan.text;
-    }
-  }
-  if (task && typeof task.lastGoodPlan === 'string' && !planIsThin(task.lastGoodPlan)) {
-    return task.lastGoodPlan;
+    if (plan && !plan.degenerate && usable(plan.text)) return plan.text;
   }
   return null;
 }
@@ -937,6 +934,9 @@ function reusePriorPlanForContinuation(task, attempt) {
   if (resolveSourceName(task) !== 'adhoc' || task.isAgenticContinuation !== true || task._planCritiqueRevised) return false;
   const plan = bestPriorPlan(task);
   if (!plan || parseCriteriaBlock(plan).length === 0) return false;
+  // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
+  const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
+  if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
   task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
   task.lastGoodPlan = plan;
   if (process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE !== 'false') applyPlanAcceptanceCriteria(task);

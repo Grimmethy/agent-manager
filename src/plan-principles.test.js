@@ -132,6 +132,37 @@ test('draft: two misses go to needs-clarification, not blocked, and nothing is i
   assert.equal(task.needsClarification.reason, MISSING_REASON);
 });
 
+const SECTION_ONLY = "## Principles\nP-1: the file change wakes it\nnot applicable: P-2\n";
+const FINISHED = `${STEPS}\nCRITERIA:\n- the test passes\n`;
+
+test('draft: a finished plan that lacks only the section is asked for the section alone, and keeps the plan', async () => {
+  const { task, prompts } = await draft([FINISHED, SECTION_ONLY]);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(FINISHED.trim()), 'the planner is shown the plan it is completing');
+  assert.match(prompts[1], /Do not write the plan again/);
+  assert.equal(task.needsClarification, undefined);
+  assert.ok(task.planResponse.includes(STEPS.trim()));
+  assert.ok(task.planResponse.includes('P-1: the file change wakes it'));
+  assert.ok(task.lastGoodPlan.includes('## Principles'), 'the reuse source holds the accepted plan');
+  assert.deepEqual(task.acceptanceCriteria, ['the test passes']);
+});
+
+test('draft: a stub or a plan without CRITERIA: is still asked for the whole plan', async () => {
+  for (const first of [STEPS, "I'll start by reading the existing files.\nCRITERIA:\n- the test passes\n"]) {
+    // a stub is thin, so the pass rolls it once more before the gate
+    const { prompts } = await draft(first === STEPS ? [first, GOOD] : [first, first, GOOD]);
+    assert.ok(prompts.every((p) => !p.includes('Do not write the plan again')), first.slice(0, 40));
+    assert.ok(prompts[prompts.length - 1].includes('Write the whole plan again'), first.slice(0, 40));
+  }
+});
+
+test('draft: a section-only send-back that brings no section still parks', async () => {
+  const { task, result, implemented } = await draft([FINISHED, 'Sure.']);
+  assert.equal(result.needsClarification, true);
+  assert.equal(implemented, 0);
+  assert.equal(task.needsClarification.reason, MISSING_REASON);
+});
+
 // FF-4: the P-5 visibility gate, run against a fixture copy of the real skill file's shape (22 principles).
 const P5_SKILL = path.join(__dirname, '..', 'test', 'fixtures', 'p5-principles-skill.md');
 const LEDGER_STEPS = '1. Open the lane module and add the retry handling for a failed claim.\n'
