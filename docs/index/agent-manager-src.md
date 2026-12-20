@@ -819,9 +819,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/local-draft-serial-intent-gate.test.js` -- This test file checks that the pre-dispatch gate's serial-intent check for the sequential-await-in-loop rule behaves correctly across shadow, on, and off modes and leaves other rules and malformed input unaffected.
 - `src/local-draft-skip-named-change.test.js` -- This test file checks that the local draft planner skips the planning model call only when every acceptance criterion names an existing file, and otherwise records the decision in the task history.
 - `src/local-draft.diff` -- This diff adds recovery logic that salvages complete sub-candidates from truncated split-mode JSON responses from the implement model and retries with smaller output when recovery fails.
-- `src/local-draft.js` -- Runs a claimed task through plan, implement, critique, and revision passes on the local model, then files the result into queue/review or queue/blocked.
+- `src/local-draft.js` -- A Node.js draft-step script that runs a claimed task through the local model's plan, implement, critique, and revision passes, then reports the result without moving files.
 - `src/local-draft.test.diff` -- Adds Jest-style tests for 'parseCandidateSplit' covering truncated split responses, checking recovery of complete sub-candidates versus returning invalid when fewer than two can be recovered.
-- `src/local-draft.test.js` -- This file is a focused test suite that verifies the plan/implement lock split in the draft task logic, using injected stubs so it never touches a real lockfile or model call.
+- `src/local-draft.test.js` -- Unit tests for the local draft pipeline in 'src/local-draft.js', focusing on how plan and implement steps take the single-flight lock, with stubbed model calls and a stubbed decompose pass.
 - `src/local-throughput.js` -- It tracks this machine's recent real Ollama generation throughput per endpoint and model, so timeout calibration matches actual hardware speed instead of a stale constant.
 - `src/local-throughput.test.js` -- It's a Node test suite that checks how the local-throughput module records and retrieves per-endpoint, per-model tokens-per-second estimates for Ollama timeouts.
 - `src/local-tool-client-depends-on.test.js` -- Tests for the queue_reviewed_task tool's dependsOn support, checking that valid dependencies are recorded and unknown or completed ones are handled correctly.
@@ -1158,8 +1158,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/plan-grounding.test.js` -- Tests that the plan-grounding module builds repo context for tasks by reading anchor files and grep hits, with cleanup of temp folders.
 - `src/plan-loader.js` -- Loads and validates JSON plan content, checking that it has a valid targets array, and returns the parsed plan with its metadata.
 - `src/plan-missing-file-gate.test.js` -- Tests that verify the plan target guard allows create-marked targets (new or existing files) and blocks unmarked missing targets with actionable feedback.
-- `src/plan-principles.js` -- Ensures each code-change plan answers the plan question of every applicable repository principle, parsing the principles skill file and checking the plan's Principles section.
-- `src/plan-principles.test.js` -- Tests for the plan-principles module, checking that principles prompts, parsing, loading, and draft send-back behavior work as intended.
+- `src/plan-principles.js` -- Reads the repository's principles skill and builds the prompt and parser that require each code-change plan to answer its applicable principles.
+- `src/plan-principles.test.js` -- Tests for the plan-principles module, covering prompt building, skill file loading, section parsing, and the draft-and-send-back flow for planned tasks.
 - `src/plan-schema.js` -- Defines the JSON-style schema and validation functions for plan targets, which are repository file paths with an optional boolean "create" flag.
 - `src/plan-step-split.js` -- Splits a task's own numbered plan steps into sequential sub-task pieces, without any model call, as a fallback when decomposition fails.
 - `src/plan-step-split.test.js` -- This test file checks that the plan-step splitter turns numbered plan steps into ordered sub-tasks, handles alternate numbering, caps splits at five pieces, and reads the repair environment flag.
