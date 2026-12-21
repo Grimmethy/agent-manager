@@ -167,7 +167,19 @@ function stubLine(file, text) {
 }
 
 // -> { line } for a file that needs no model, else { text } to ask about, else { reason }.
-function contentOf(repoRoot, file) {
+// ref: read the file from that commit (git), never from the working tree.
+function contentOf(repoRoot, file, ref) {
+  if (ref) {
+    const { spawnSync } = require('child_process');
+    const tree = spawnSync('git', ['-C', repoRoot, 'ls-tree', '-z', ref, '--', file], { encoding: 'utf8' });
+    if (tree.status !== 0 || !tree.stdout) return { reason: `the file cannot be read: not in ${ref}` };
+    if (tree.stdout.startsWith('120000')) return { line: 'a symbolic link' };
+    const shown = require('./remote-head.js').showFile(repoRoot, ref, file);
+    if (shown === null) return { reason: `the file cannot be read: not in ${ref}` };
+    if (!shown.trim()) return { line: 'an empty file' };
+    const stub = stubLine(file, shown);
+    return stub ? { line: stub } : { text: shown.slice(0, EXCERPT_CHARS) };
+  }
   const full = path.join(repoRoot, file);
   try {
     if (fs.lstatSync(full).isSymbolicLink()) return { line: 'a symbolic link' };
@@ -181,7 +193,7 @@ function contentOf(repoRoot, file) {
 }
 
 // files: [{ path, sha }]. previous: the lines of the last run, { path: { sha, line } | { sha, missingSince, reason } }.
-// options: { repoRoot, call?, env?, onProgress?(lines), now?, cloudPost?, cloudGet? }
+// options: { repoRoot, ref? (read the text from this commit), call?, env?, onProgress?(lines), now?, cloudPost?, cloudGet? }
 // -> { ok, lines, missing: [{ path, since, reason }], asked, reason? }
 async function describeFiles(files, previous = {}, options = {}) {
   const env = options.env || process.env;
@@ -279,7 +291,7 @@ async function describeFiles(files, previous = {}, options = {}) {
   for (const file of todo) {
     const where = isPublic(file) ? 'cloud' : 'local';
     if (where === 'local' && refusal) continue;
-    const content = contentOf(options.repoRoot, file.path);
+    const content = contentOf(options.repoRoot, file.path, options.ref);
     if (content.line) {
       lines[file.path] = { sha: file.sha, line: content.line };
     } else if (content.reason || down[where]) {
