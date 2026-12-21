@@ -20,42 +20,26 @@ _NC_REASONS_JSON = Path(__file__).resolve().parents[3] / "src" / "nc-reasons.jso
 with open(_NC_REASONS_JSON, encoding="utf-8") as _f:
     NC_DESIGN_DECISION_REASONS = tuple(json.load(_f))
 
-@task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>")
-def api_task_anywhere(task_id):
-    """Workers tab click-through: an instance's currentTaskId doesn't say which queue
-    state to look in (a worker's is in drafting/, review-runner's is in review/,
-    apply-runner's is in approved/) -- rather than hardcode that mapping (fragile if a
-    new instance type is added later), just search drafting first (the common case for
-    an actively 'working' instance), then every other state in order."""
-    from app import QUEUE_STATES, _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_json_safe
-    qdir = queue_dir()
-    if not qdir:
-        abort(404)
-
+def _find_task_in_queue(qdir, task_id):
+    """(task record, state it was found in) for <task_id> in ONE queue directory, or (None, None). Order: drafting/ (any lane) first, then every
+    QUEUE_STATES folder, then adhoc/ and the archives (a job-log row can point at a task that was archived or lives in adhoc/)."""
+    from app import QUEUE_STATES, read_json_safe
     drafting_root = qdir / "drafting"
     if drafting_root.is_dir():
         for candidate in drafting_root.rglob(f"{task_id}.json"):
             data = read_json_safe(candidate)
             if data:
-                return jsonify({**data, "_foundState": "drafting", "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
-
-    def _payload(data, found_state):
-        return jsonify({**data, "_foundState": found_state, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
-
+                return data, "drafting"
     for state in QUEUE_STATES:
         data = read_json_safe(qdir / state / f"{task_id}.json")
         if data:
-            return _payload(data, state)
-
-    # A job-log / recent-tasks row can point at a task that has since been archived (by the
-    # daily done-archive pass or by hand) or that lives in adhoc/ -- none of which are in
-    # QUEUE_STATES. Check those too so the row still opens.
+            return data, state
     data = read_json_safe(qdir / "adhoc" / f"{task_id}.json")
     if data:
-        return _payload(data, "adhoc")
+        return data, "adhoc"
     data = read_json_safe(qdir / "done" / "_archived_no_action" / f"{task_id}.json")
     if data:
-        return _payload(data, "archived")
+        return data, "archived"
     dated_archive_root = qdir / "done" / "_archived"
     if dated_archive_root.is_dir():
         for month_dir in sorted(dated_archive_root.iterdir(), reverse=True):
@@ -63,9 +47,46 @@ def api_task_anywhere(task_id):
                 continue
             data = read_json_safe(month_dir / f"{task_id}.json")
             if data:
-                return _payload(data, "archived")
+                return data, "archived"
+    return None, None
 
-    abort(404, description=f"task {task_id} not found in any queue state")
+
+@task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>")
+def api_task_anywhere(task_id):
+    """Workers tab click-through: an instance's currentTaskId doesn't say which queue
+    state to look in (a worker's is in drafting/, review-runner's is in review/,
+    apply-runner's is in approved/) -- rather than hardcode that mapping (fragile if a
+    new instance type is added later), just search drafting first (the common case for
+    an actively 'working' instance), then every other state in order.
+
+    Which project: ?project=<registered repoRoot> looks only in THAT project's queue (same resolve_scope the premium route uses; an unknown project is 404,
+    never a fallback). With no project the active project's queue is searched first, then every other registered project's queue, in registry order, so a
+    task of agent-manager-pipeline-ops opens from the card. The answer carries `_project` ({label, repoRoot}) for the project it was found in. A task id
+    found nowhere answers 404 with the list of queues searched."""
+    from app import _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, get_active_repo_root, queue_dir
+    import branch_projects
+    active_root = get_active_repo_root()
+    asked = request.args.get("project")
+    try:
+        scope = branch_projects.resolve_scope(asked, active_root)
+    except LookupError as e:
+        abort(404, description=str(e))
+    active_qdir = queue_dir()
+    active_label = {"label": Path(active_root).name if active_root else "active", "repoRoot": str(active_root) if active_root else None}
+    if scope:
+        candidates = [({"label": scope["label"], "repoRoot": scope["repoRoot"]}, scope["qdir"])]
+    else:
+        candidates = [(active_label, active_qdir)] if active_qdir else []
+        if not asked:
+            for p in branch_projects.registered_projects(active_root):
+                if p.get("active"):   # registered_projects flags the active project by real path; it was searched first
+                    continue
+                candidates.append(({"label": p["label"], "repoRoot": p["repoRoot"]}, Path(p["pipelineDir"]) / "queue"))
+    for project, qdir in candidates:
+        data, found_state = _find_task_in_queue(qdir, task_id)
+        if data:
+            return jsonify({**data, "_foundState": found_state, "_project": project, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+    abort(404, description=f"task {task_id} not found in any queue state; searched: " + (", ".join(str(q) for _, q in candidates) or "no queue"))
 
 
 def _registered_pipeline_adhoc_dirs():

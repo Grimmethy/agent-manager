@@ -906,8 +906,18 @@ async function openTaskAnywhere(taskId) {
     const task = await fetchJson(`/api/task-anywhere/${encodeURIComponent(taskId)}`);
     renderTaskDetailModal(task);
   } catch (e) {
-    alert('Could not load task details: ' + e.message);
+    showTaskLoadNote(taskId, e);
   }
+}
+
+// A failed load shows its reason inside the task modal (no native alert: on the phone it freezes the page until dismissed).
+function showTaskLoadNote(taskId, e) {
+  const backdrop = document.getElementById('modal-backdrop');
+  const content = document.getElementById('modal-content');
+  if (!backdrop || !content) return;
+  content.innerHTML = `<button class="close" onclick="closeDetail()">&times;</button><h2>${escapeHtml(String(taskId))}</h2>`
+    + `<p class="muted" id="task-load-error">Could not load task details: ${escapeHtml((e && e.message) || String(e))}</p>`;
+  backdrop.classList.add('open');
 }
 
 function closeDetail() {
