@@ -670,6 +670,68 @@ def api_instance_assign_task(instance_id):
     return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
 
 
+@instances_bp.route("/api/instances/<instance_id>/stop-task", methods=["POST"])
+def api_instance_stop_task(instance_id):
+    """Operator stop (2026-12-20, owner: "We need you to be able to kill a task in progress... precedent in the chat plugin which
+    force kills a GPU process"): kill the lane's in-flight model child and put its task back, with no replacement task named (assign-task
+    is the only other way to stop one). Body, all optional: taskId (must equal the lane's current task, else 409), archive (true: archive the
+    task through the archive route's own code AFTER the kill), reason (written on the history line and the archive reason), dependents
+    ('release'|'keep', passed to the archive).
+
+    Worker lanes go through the same _worker_lane_refusal as assign-task (an assignable:false heartbeat is refused, so its process is never
+    killed); the reviewer lane is also stoppable here (its task stays in review/ and is re-reviewed; an archive of it is refused by the
+    archive route while the lane's heartbeat still claims it). Any other id -> 404. An idle lane answers killed false with a message."""
+    from app import _kill_and_requeue_instance, _worker_lane_refusal, instances_dir, read_json_safe
+    if instance_id == "reviewer":
+        inst_dir = instances_dir()
+        if not (inst_dir and (inst_dir / "reviewer.json").is_file()):
+            abort(404, description="'reviewer' is not running (no heartbeat)")
+    else:
+        refusal = _worker_lane_refusal(instance_id)
+        if refusal:
+            abort(404, description=refusal)
+
+    body = request.get_json(silent=True) or {}
+    want_task = body.get("taskId")
+    archive = body.get("archive")
+    if archive is not None and not isinstance(archive, bool):
+        abort(400, description="archive must be true or false")
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        abort(400, description="reason must be text")
+    reason = (reason or "").strip()
+
+    inst_dir = instances_dir()
+    hb = (read_json_safe(inst_dir / f"{instance_id}.json") if inst_dir else None) or {}
+    current = hb.get("currentTaskId")
+    if want_task and want_task != current:
+        return jsonify({"killed": False, "taskId": current, "archived": False,
+                        "message": f"'{instance_id}' is running {current or 'nothing'}, not '{want_task}' -- nothing was stopped"}), 409
+
+    note = f"stopped by operator on {instance_id}" + (f" -- {reason}" if reason else "") + " (no retry counted)"
+    result = _kill_and_requeue_instance(instance_id, note, stage="operator-stopped")
+    out = {"killed": result["killed"], "taskId": result["taskId"], "lane": instance_id, "archived": False}
+    if not result["killed"]:
+        out["message"] = (f"'{instance_id}' has no model call in flight to stop"
+                          + (f" (it holds {result['taskId']} between passes)" if result["taskId"] else " (it is idle)"))
+        return jsonify(out)
+    out["message"] = f"stopped {result['taskId'] or 'the in-flight call'} on {instance_id}; the task is back in the queue"
+    if archive and result["taskId"]:
+        from flask import current_app
+        from routes.task import api_task_archive
+        archive_body = {"reason": reason or f"stopped and archived by operator on {instance_id}"}
+        if body.get("dependents") is not None:
+            archive_body["dependents"] = body["dependents"]
+        with current_app.test_request_context(f"/api/task/pending/{result['taskId']}/archive", method="POST", json=archive_body):
+            resp = api_task_archive("pending", result["taskId"])
+        resp, status = (resp if isinstance(resp, tuple) else (resp, 200))
+        info = resp.get_json(silent=True) or {}
+        out["archived"] = status == 200 and bool(info.get("archived"))
+        out["archive"] = info
+        out["message"] += ("; archived" if out["archived"] else f"; NOT archived: {info.get('error') or status}")
+    return jsonify(out)
+
+
 @instances_bp.route("/api/instances/<instance_id>/pin-lane", methods=["POST"])
 def api_instance_pin_lane(instance_id):
     """Pin a task to a worker lane: the lane's gateway and switch go on for that one
