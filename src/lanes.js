@@ -42,7 +42,7 @@
 //               Ollama-compatible endpoint that forwards to a cloud model), not a GPU. It is EXPLICIT and BOUNDED: it takes an OPTIONAL
 //               taskClasses allowlist (absent or null = any task source; a non-empty array = an allowlist; an empty array or non-array drops the entry), preempt must be 'never',
 //               and it cannot run a reviewer daemon. numCtx/numBatch are ignored (they describe a GPU); a cloud lane's context budget is
-//               `contextTokens` instead (whole number 8192..1000000, default 160000 -> AGENT_MANAGER_LANE_NUM_CTX). A cloud lane carries provider:'cloud'
+//               `contextTokens` instead (whole number 8192..1000000, default 80% of the model's real window (800000 for a Claude 5.x model, 160000 otherwise) -> AGENT_MANAGER_LANE_NUM_CTX). A cloud lane carries provider:'cloud'
 //               and cloud:true on its lane object; ollama lanes keep their exact shape (those keys are absent, read them as false).
 //               'script' (2026-11-02): a lane whose work is a SCRIPT HANDLER (src/script-handler-registry.js), not a model draft -- ollamaUrl is the service the script
 //               talks to (the GPU broker for the llm-tuner), `model` is optional (default 'script'). Bounded like a cloud lane (a non-empty taskClasses allowlist is REQUIRED, preempt
@@ -75,8 +75,15 @@ const PROVIDERS = ['ollama', 'cloud', 'script'];
 // (local-tool-client.js compares its token estimate with PINNED_NUM_CTX, which gpu-capacity.js reads from AGENT_MANAGER_LANE_NUM_CTX).
 // Without it a cloud lane inherited the local 24 GB card's 49152 pin, so every cloud agentic pass whose prompt starts at 24-43k tokens was
 // forced to wrap up after 2-10 turns (pipeline-history context-budget rows, 2026-12-02) and the pass ended as 'budget-exhausted' or
-// 'infra-error'. The gateway ignores num_ctx, so this only moves agent-manager's own check. Default = 80% of a 200k-token cloud window.
-const CLOUD_DEFAULT_CONTEXT_TOKENS = 160000;
+// 'infra-error'. The gateway ignores num_ctx, so this only moves agent-manager's own check. Default = 80% of the model's real window
+// (2026-12-21: every Claude 5.x model has a 1M-token window, not 200k; the flat 160000 held the cloud lanes to a sixth of it and stopped long passes on 'context').
+// An older or unknown model keeps 80% of 200k. A lane's own contextTokens still wins.
+const CLOUD_WINDOW_TOKENS = { five: 1000000, other: 200000 };
+const CLOUD_DEFAULT_SHARE = 0.8;
+function cloudDefaultContextTokens(model) {
+  const window = /^claude-(?:fable|mythos|opus|sonnet|haiku)-5(?:-|$)/i.test(String(model || '')) ? CLOUD_WINDOW_TOKENS.five : CLOUD_WINDOW_TOKENS.other;
+  return Math.floor(window * CLOUD_DEFAULT_SHARE);
+}
 const CLOUD_CONTEXT_TOKENS_MIN = 8192;
 const CLOUD_CONTEXT_TOKENS_MAX = 1000000;
 
@@ -191,7 +198,7 @@ function laneFromEntry(raw, index) {
   }
   let contextTokens = null;
   if (cloud) {
-    contextTokens = CLOUD_DEFAULT_CONTEXT_TOKENS;
+    contextTokens = cloudDefaultContextTokens(model);
     if (raw.contextTokens !== undefined && raw.contextTokens !== null) {
       if (!Number.isInteger(raw.contextTokens) || raw.contextTokens < CLOUD_CONTEXT_TOKENS_MIN || raw.contextTokens > CLOUD_CONTEXT_TOKENS_MAX) {
         warnOnce(`${where} (${id}) contextTokens must be a whole number between ${CLOUD_CONTEXT_TOKENS_MIN} and ${CLOUD_CONTEXT_TOKENS_MAX}; skipped`); return null;
@@ -429,7 +436,7 @@ function isSlowLane(id, env = process.env) {
   try { const l = laneById(id, env); return !!(l && l.slow); } catch { return false; }
 }
 
-module.exports = { reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem };
+module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem };
 
 if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);
