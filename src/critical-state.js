@@ -204,6 +204,23 @@ function compareCritical(aCritical, bCritical) {
   return aCritical === bCritical ? 0 : (aCritical ? -1 : 1);
 }
 
+// Which listed item covers this task: the index of the first item in `list` that isCritical matches (a task, a hub piece of a listed task, or a task
+// of a listed feature), or Infinity when none does. `list` may be one item, the list, or null/empty (-> Infinity).
+function criticalRank(task, list, ctx = {}) {
+  const items = Array.isArray(list) ? list : (list ? [list] : []);
+  for (let i = 0; i < items.length; i++) {
+    if (isCritical(task, items[i], ctx)) return i;
+  }
+  return Infinity;
+}
+
+// Sort helper for list ranks: a lower rank goes first (listed item 1's rows, then item 2's, ...), every listed row before an unlisted one.
+// 0 when equal, Infinity vs Infinity included (no subtraction, so no NaN).
+function compareCriticalRank(aRank, bRank) {
+  if (aRank === bRank) return 0;
+  return aRank < bRank ? -1 : 1;
+}
+
 const isOpen = (pipelineDir, id) => OPEN_FOLDERS.some((folder) => fs.existsSync(path.join(pipelineDir, 'queue', folder, `${id}.json`)));
 
 // 'done' = finished (merged, or closed with nothing to merge), 'open' = not finished, null = this pipeline has no record of it.
@@ -297,6 +314,6 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   return 2;
 }
 
-module.exports = { readCritical, readCriticalList, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+module.exports = { readCritical, readCriticalList, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
 
 if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));
