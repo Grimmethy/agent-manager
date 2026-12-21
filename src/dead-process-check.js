@@ -184,6 +184,55 @@ function startMissingActions({ present, cooldowns, now, dryRun, env = process.en
   return actions;
 }
 
+// Lane hot-plug, stop half (FF-1/1c): a worker or reviewer daemon that is no longer in lanes.json, or has enabled:false, is ended once its
+// heartbeat says idle (or disabled). A busy lane is deferred to a later tick. The host lane is never stopped. Each decision writes a lane-reconcile
+// audit line before anything is deleted. Kill switch AGENT_MANAGER_LANE_HOTPLUG=off. Returns the set of lane ids it stopped this tick.
+const STOPPABLE_STATUSES = new Set(['idle', 'disabled']);
+
+function pidfileForLane(laneId) {
+  if (laneId === 'reviewer') return 'review-runner.pid';
+  if (laneId.startsWith('reviewer-')) return `review-runner-${laneId.slice('reviewer-'.length)}.pid`;
+  return `${laneId}.pid`;
+}
+
+function stopRemovedLanes({ instancesDir, heartbeats, pidDir, env = process.env, desiredLanes = null, dryRun = false, kill = process.kill, audit = () => {} }) {
+  const stopped = new Set();
+  if (dryRun || !pidDir || env.AGENT_MANAGER_LANE_HOTPLUG === 'off') return stopped;
+  const problem = desiredLanes ? null : registryProblem(env);
+  if (problem) return stopped; // fail closed: a malformed registry stops nothing
+  const desired = desiredLanes || getLanes(env);
+
+  const protectedIds = new Set(['reviewer']);
+  if (env.AGENT_MANAGER_LOCAL_GPU) protectedIds.add(`worker-${env.AGENT_MANAGER_LOCAL_GPU}`);
+  for (const lane of desired) if (lane.local === true) protectedIds.add(lane.id);
+
+  const liveLanes = new Set([...heartbeats.keys()].filter((id) => id.startsWith('worker-') || id.startsWith('reviewer')));
+  const plan = reconcileLanes({ desiredLanes: desired, liveSet: { liveLanes }, env });
+  for (const action of plan.actions) {
+    if (action.type !== 'stop') continue;
+    const laneId = action.lane;
+    if (protectedIds.has(laneId) || stopped.has(laneId)) continue;
+    const hb = heartbeats.get(laneId);
+    if (!hb) continue;
+    if (!STOPPABLE_STATUSES.has(hb.status)) {
+      audit({ action: 'deferred', lane: laneId, reason: `not idle (status ${hb.status ?? 'unknown'}), stop deferred to a later tick` });
+      continue;
+    }
+    audit({ action: 'stop', lane: laneId, reason: `removed from lanes.json or disabled, status ${hb.status}` });
+    const pidPath = path.join(pidDir, pidfileForLane(laneId));
+    let pid = NaN;
+    try { pid = Number(fs.readFileSync(pidPath, 'utf8').trim()); } catch (e) { /* no pidfile: nothing to signal */ }
+    if (pid > 0) {
+      try { kill(pid, 'SIGTERM'); } catch (e) { if (e.code !== 'ESRCH') console.warn(`[dead-process-check] SIGTERM to ${laneId} (pid ${pid}) failed: ${e.message}`); }
+    }
+    for (const file of [path.join(instancesDir, `${laneId}.json`), pidPath]) {
+      try { fs.unlinkSync(file); } catch (e) { /* already gone */ }
+    }
+    stopped.add(laneId);
+  }
+  return stopped;
+}
+
 // dryRun (node src/dead-process-check.js --dry-run): the same actions are returned, but nothing is written or killed: no cooldown entry, no restart marker removed, no surviving draft child killed.
 async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), dryRun = false, killDraftChild = killSurvivingDraftChild, hotplug = null }) {
   const actions = [];
@@ -224,6 +273,19 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       console.warn(`[dead-process-check] skipping unreadable heartbeat: ${name} -- ${e.message}`);
       return null;
     })));
+
+  // Lane hot-plug, stop half (FF-1/1c): runs before the restart and stale rules, so a lane being stopped is not read as stale or restarted.
+  let stoppedLanes = new Set();
+  if (hotplug) {
+    try {
+      const byId = new Map();
+      names.forEach((n, i) => { if (heartbeats[i]) byId.set(n.slice(0, -'.json'.length), heartbeats[i]); });
+      stoppedLanes = stopRemovedLanes({ instancesDir, heartbeats: byId, pidDir: hotplug.pidDir, env: hotplug.env || process.env, desiredLanes: hotplug.desiredLanes, dryRun, kill: hotplug.kill, audit: hotplug.audit });
+    } catch (e) {
+      console.warn(`[dead-process-check] lane stop pass failed, restarts unaffected: ${e.message}`);
+    }
+    names.forEach((n, i) => { if (stoppedLanes.has(n.slice(0, -'.json'.length))) heartbeats[i] = null; });
+  }
 
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
@@ -322,7 +384,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
   if (hotplug) {
     const before = JSON.stringify(cooldowns);
     try {
-      const present = new Set(names.map((n) => n.slice(0, -'.json'.length)));
+      const present = new Set(names.filter((n) => !stoppedLanes.has(n.slice(0, -'.json'.length))).map((n) => n.slice(0, -'.json'.length)));
       actions.push(...startMissingActions({ ...hotplug, present, cooldowns, now, dryRun }));
     } catch (e) {
       console.warn(`[dead-process-check] lane reconcile failed, restarts unaffected: ${e.message}`);
