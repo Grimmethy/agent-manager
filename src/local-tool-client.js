@@ -1757,8 +1757,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // (accepting the narration as-is, exactly today's pre-fix behavior) rather than nudging
   // forever.
   let narrationNudges = 0;
+  let voluntaryStopNudged = false;   // a pass that stops with no edit and no RESOLUTION line is asked once to keep working before the forced summary offers it a way out
   const NARRATION_WITHOUT_TOOL_CALL_RE = /\b(let me|let's|i'll|i will|i'm going to|i am going to)\s+(check|verify|look\s+(at|into)|read|search|find|investigate|explore|examine|confirm|dig\s+into|see|grep|scan)\b/i;
   const MAX_NARRATION_NUDGES = 2;
+  const VOLUNTARY_STOP_NUDGE_MESSAGE = 'You ended your message without a RESOLUTION: line and without having edited or written any file. Your tools are still available. Keep working on the task: read what you need, make the edits and run the checks, then end with a RESOLUTION: line. Only if, after trying, the work really spans independent pieces, or needs a decision from the owner, say so with the matching RESOLUTION: line.';
   const NARRATION_NUDGE_MESSAGE = 'You just described taking an action ("let me check/look at/read/..." or similar) without actually calling the corresponding tool in this same turn. Either make the real tool call right now, or -- if you already have everything you need -- give your complete final answer now with no further hedging. Do not describe an action again without also calling it.';
 
   // CONTEXT-LOG compliance nudge (needs-clarification, adhoc-add-a-bounded-context-log-
@@ -1933,6 +1935,13 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       // near-empty one. Chat gets its own, much narrower safety net just below instead:
       // only a genuinely degenerate (empty or near-empty) final answer gets one retry,
       // and that retry never mentions RESOLUTION.
+      if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content) && !voluntaryStopNudged && turn < maxTurns - 1
+          && !toolCallLog.some((c) => c.tool === 'write_file' || c.tool === 'edit_file')) {
+        voluntaryStopNudged = true;
+        if (content.trim()) messages.push({ role: 'assistant', content });
+        messages.push({ role: 'user', content: VOLUNTARY_STOP_NUDGE_MESSAGE });
+        continue;
+      }
       if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content)) {
         // Keep the stopping message in the history: the forced turn says "Your last message ended without a RESOLUTION: line", and without this
         // push the model was shown two user messages in a row and no "last message" at all (seen in the 2026-12-03 premature-stop trajectories).
