@@ -501,3 +501,51 @@ test('a project registered under a symlinked pipeline path still matches (projec
   assert.ok(r, 'the symlinked registration must match');
   assert.strictEqual(r.repo.root, repo);
 });
+
+// Cap check (HUB0617 / HUB0801): claimNext refuses to lend once a node holds its concurrency cap of outstanding leases.
+// Each test uses its own temp nodes dir (AGENT_MANAGER_NODES_DIR), so the real ledger is never touched.
+test('at cap: claimNext returns the cap reason and takes no new lease', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '2' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    const before = listLeases(capEnv).length;
+    const res = claimNext({ nodeId: 'grimm', env: capEnv, now, pipelineDirs: [] });
+    assert.equal(res.task, null);
+    assert.equal(res.reason, 'at cap: 2 of 2 leases held');
+    assert.equal(listLeases(capEnv).length, before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('below cap: the guard does not fire (no cap reason returned)', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '3' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    assert.equal(claimNext({ nodeId: 'grimm', env: capEnv, now, pipelineDirs: [] }), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('no nodeId: the guard is skipped even when the ledger is over the cap', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '2' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    assert.equal(claimNext({ nodeId: null, claimant: 'grimm', env: capEnv, now, pipelineDirs: [] }), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
