@@ -479,23 +479,28 @@ test('FIFO: staggered waiters acquire in enqueue order', async () => {
   const outFile = path.join(dir, 'order.log');
   fs.writeFileSync(outFile, '');
   const sflPath = require.resolve('./single-flight-lock.js');
+  const qdir = queueDirPath(dir, 'k');
 
   const gate = acquire(dir, 'k'); // hold it so both waiters must queue
 
-  const mkWaiter = (label, delayMs) => require('child_process').spawn('node', ['-e', `
+  const mkWaiter = (label) => require('child_process').spawn('node', ['-e', `
     const { acquire, release } = require(${JSON.stringify(sflPath)});
     const fs = require('fs');
-    setTimeout(() => {
-      const fd = acquire(${JSON.stringify(dir)}, 'k');
-      fs.appendFileSync(${JSON.stringify(outFile)}, ${JSON.stringify(label)} + String.fromCharCode(10));
-      setTimeout(() => release(fd), 60);
-    }, ${delayMs});
+    const fd = acquire(${JSON.stringify(dir)}, 'k');
+    fs.appendFileSync(${JSON.stringify(outFile)}, ${JSON.stringify(label)} + String.fromCharCode(10));
+    setTimeout(() => release(fd), 60);
   `], { stdio: ['ignore', 'ignore', 'inherit'] });
+  // A fixed 150 ms stagger between the two spawns was a race: under load node can start the later child
+  // first. Each child is started only after the previous one's ticket is on disk, so the enqueue order is known.
+  const queued = () => (fs.existsSync(qdir) ? fs.readdirSync(qdir).filter((n) => /^\d{20}\./.test(n)).length : 0);
+  const until = async (n) => { while (queued() < n) await new Promise((r) => setTimeout(r, 20)); };
 
-  const a = mkWaiter('A', 0);
-  const b = mkWaiter('B', 150); // B enqueues clearly after A
+  const a = mkWaiter('A');
+  await until(1);
+  const b = mkWaiter('B');
+  await until(2);
 
-  setTimeout(() => release(gate), 500); // release once both are queued
+  release(gate); // both are queued
 
   await Promise.all([a, b].map((c) => new Promise((r) => c.on('exit', r))));
   assert.equal(fs.readFileSync(outFile, 'utf8').trim(), 'A\nB', 'the earlier-enqueued waiter (A) must be granted first');

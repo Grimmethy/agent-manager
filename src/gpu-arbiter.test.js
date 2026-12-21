@@ -143,25 +143,58 @@ test('holdPlace: another pid at the same class waits behind the place; the place
   }
 });
 
+// Resolve once `predicate()` is true. It re-checks every 20 ms and has no limit of its own: the test runner's
+// per-test timeout is the only bound, so a machine under load only makes the test slower, not wrong.
+async function until(predicate) {
+  while (!predicate()) await sleep(20);
+}
+
 test('status: reports the holder and the waiting queue', async () => {
   const inst = tmpInst();
-  const holder = child(`
+  // The holder keeps the lock until its stdin closes, so how long the children take to start cannot
+  // change what status sees (a fixed sleep(400) before status() was a race under load).
+  const holder = spawn(process.execPath, ['-e', `
+    const arb = require(${JSON.stringify(MOD)});
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv' });
-    setTimeout(() => { h.release(); process.exit(0); }, 1500);
-  `);
-  await sleep(400);
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
   const waiter = child(`
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'w1' });
     setTimeout(() => { h.release(); process.exit(0); }, 200);
   `);
-  await sleep(400);
+  await until(() => arb.status(inst, 'm').waiting.some((w) => w.taskId === 'w1'));
 
   const st = arb.status(inst, 'm');
   assert.equal(st.holder && st.holder.cls, 'review');
   assert.equal(st.holder.taskId, 'rv');
   assert.ok(st.waiting.some((w) => w.cls === 'draft' && w.taskId === 'w1'), JSON.stringify(st));
 
+  holder.stdin.end();
   await Promise.all([waitExit(holder), waitExit(waiter)]);
+});
+
+test('acquire: the flock holder record names the class, phase and model of the ticket that holds it', async () => {
+  const inst = tmpInst();
+  const holder = spawn(process.execPath, ['-e', `
+    const arb = require(${JSON.stringify(MOD)});
+    const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv', phase: 'verdict' });
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
+  const sfl = require('./single-flight-lock.js');
+  const rec = JSON.parse(fs.readFileSync(`${sfl.lockFilePath(inst, 'm')}.holder`, 'utf8'));
+  assert.equal(rec.pid, holder.pid);
+  assert.equal(rec.cls, 'review');
+  assert.equal(rec.phase, 'verdict');
+  assert.equal(rec.model, 'm');
+  holder.stdin.end();
+  await waitExit(holder);
+  assert.equal(fs.existsSync(`${sfl.lockFilePath(inst, 'm')}.holder`), false, 'the record is removed on release');
 });
 
 test('status: lists a place ticket under reserved (with ownerPid) -- holder and waiting unchanged', () => {
