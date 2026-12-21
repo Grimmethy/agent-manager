@@ -2756,6 +2756,47 @@ test('critique-time grounding: a NON-candidateDocFormat source with the same dra
   assert.match(task.blockedReason, /legalContent\.tsx/);
 });
 
+// 2026-12-20: one correction attempt before an ungrounded deep-dive draft is blocked (src/lib/grounding-correction.js).
+async function draftWithCorrection(id, implementResponses) {
+  let out; const prompts = [];
+  await withFixtureRepo(async (draftTask) => {
+    const { registerTaskSource, updateTaskSource, getRegisteredSource } = require('./task-source-registry.js');
+    const p = require('./prompts.js');
+    if (!getRegisteredSource('correction_source')) {
+      registerTaskSource('correction_source', { priority: 80, next: () => null, apply: () => {}, postImplementCheck: async () => ({ verdict: 'ok' }) });
+      updateTaskSource('correction_source', { buildPlanPrompt: p.archReviewPlanPrompt, buildImplementPrompt: p.archReviewImplementPrompt });
+    }
+    const task = { id, domain: 'default', source: 'correction_source', title: 'test',
+      promptContext: { candidateId: 'AC-1', title: 'x', files: [{ path: 'src/a.js', degree: 1, content: 'const x = 1;\n' }], fetchedFiles: [{ path: 'src/a.js', content: 'const x = 1;\n' }], body: 'Files: src/a.js' } };
+    let n = 0;
+    const localCall = async ({ prompt }) => {
+      prompts.push(prompt); n += 1;
+      if (n === 1) return { response: 'plan text', degenerate: null, attempts: 1 };
+      if (/NOT in it/.test(prompt)) return { response: implementResponses.shift(), degenerate: null, attempts: 1 };
+      return { response: 'Problem: `mock.timers` is misused.', degenerate: null, attempts: 1 };
+    };
+    await draftTask(task, { localCall, withLockFn: async (dir, fn) => fn() });
+    out = task;
+  });
+  return { task: out, prompts };
+}
+
+test('ungrounded citations get ONE correction attempt naming the names; a clean revision is kept and not blocked', async () => {
+  const { task, prompts } = await draftWithCorrection('correct-1', ['Problem: the timer is misused.']);
+  assert.notEqual(task.critiqueOutcome, 'grounding-failed', task.blockedReason);
+  assert.equal(task.blockedStage, undefined);
+  assert.equal(prompts.filter((p) => /NOT in it/.test(p) && /`mock\.timers`/.test(p)).length, 1);
+  assert.ok(task.history.some((e) => /grounding correction.*recheck passed/.test(String(e.detail || e.message || e.note || ''))), JSON.stringify(task.history.map((e) => e.stage)));
+});
+
+test('a revision that still cites an ungrounded name is blocked with a single Ungrounded draft message and no second attempt', async () => {
+  const { task, prompts } = await draftWithCorrection('correct-2', ['Problem: still `mock.timers`.']);
+  assert.equal(task.critiqueOutcome, 'grounding-failed');
+  assert.equal(task.blockedStage, 'review');
+  assert.match(task.blockedReason, /^Ungrounded draft: .*mock\.timers/);
+  assert.equal(prompts.filter((p) => /NOT in it/.test(p)).length, 1);
+});
+
 test('draftTask proceeds normally when the source has no postImplementCheck registered (regression guard)', async () => {
   await withFixtureRepo(async (draftTask) => {
     const task = {

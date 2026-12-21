@@ -161,6 +161,31 @@ async function runCritiqueAndRevision(task, {
       } catch (e) {
         console.warn('[local-draft] grounding check failed (advisory):', (e && e.message) || e);
       }
+      // One correction attempt before an ungrounded draft is blocked (owner 2026-12-20): name the ungrounded citations, ask the
+      // model to remove or ground them, re-run the check; only a still-ungrounded revision reaches the single block below.
+      if (groundingVerdict && groundingVerdict.verdict === 'ungrounded' && !(regEntry && regEntry.candidateDocFormat && !symbolCheckBlocks())) {
+        try {
+          const dd = require('../deep-dive-grounding-check.js');
+          const fixed = await require('./grounding-correction.js').attemptGroundingCorrection(task.implementResponse, groundingVerdict, {
+            callModel: async (prompt) => {
+              const t0 = new Date().toISOString(); const ms = Date.now();
+              const r = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt, think: profileSupportsThink, temperature: 0.2, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+              if (recordModelCall) recordModelCall({ taskId: task.id, model: labelFor(task), startedAt: t0, latencyMs: Date.now() - ms, result: r, source: task.source, stage: 'revise' });
+              return r;
+            },
+            recheck: (text) => dd.runGroundingCheck(task, text, { call: resolvedLocalCall }),
+            keepsShape: (text) => revisionKeepsAnswerShape(task, text),
+          });
+          if (fixed.revised) {
+            task.implementResponse = fixed.revised;
+            appendHistoryEvent(task, 'advisory', `grounding correction: one revision asked to remove or ground the cited names; recheck ${fixed.verdict && fixed.verdict.verdict === 'ungrounded' ? 'still ungrounded' : 'passed'}`);
+          }
+          groundingVerdict = fixed.verdict;
+        } catch (e) {
+          if (require('../gpu-guard.js').isForgePause(e)) throw e;
+          console.warn('[local-draft] grounding correction failed (advisory):', (e && e.message) || e);
+        }
+      }
       // The generic check below was written for deep_dive write-ups. On the arch candidate
       // generators (candidateDocFormat: arch_discovery/arch_import) it hard-blocked real drafts:
       // it greps backticked filenames (`legalContent.tsx` -- TS imports omit the extension, so
