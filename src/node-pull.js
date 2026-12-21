@@ -17,6 +17,8 @@ const BACKOFF_FIRST_MS = 30000;
 const BACKOFF_CAP_MS = 60000;
 // Give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger.
 const MAX_CONSECUTIVE_FAILURES = 20;
+// FF-2/2f: consecutive thrown claim-fetch failures before the wok recovery step runs (each failure from this count on runs it).
+const RECOVERY_FAILURE_THRESHOLD = 3;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
 const RETRY_AFTER_MAX_SEC = 3600;
 // Bound on the claim POST so a stuck server cannot hang a pull forever.
@@ -63,6 +65,7 @@ function resolveDeps(deps = {}) {
     codeSha: deps.codeSha || null,
     masterSha: deps.masterSha || null,
     countBehind: deps.countBehind || (() => null),
+    wokRecover: deps.wokRecover || null,
   };
 }
 
@@ -176,6 +179,19 @@ async function ensureTaskTargetRepo(d, task, claimRemoteUrl) {
   }
 }
 
+// FF-2/2f: from the 3rd consecutive thrown claim-fetch failure on, run the wok recovery step (SSH crash-recover, then Wake-on-LAN), unless a clean
+// shutdown is announced (recoveryAllowed). Never throws.
+async function maybeRecover(d, env, state) {
+  if (!d.wokRecover || state.gaveUp || (state.consecutiveFailures || 0) < RECOVERY_FAILURE_THRESHOLD) return;
+  const target = recoveryTargetFrom(env);
+  if (!recoveryAllowed(state, target, { now: d.now(), log: d.log, configuredTarget: target })) return;
+  try {
+    await d.wokRecover.recover();
+  } catch (e) {
+    d.log(`node-pull: wok recovery failed: ${errorMessage(e)}`);
+  }
+}
+
 async function pullOnce({ env = process.env, deps = {}, state = makeState() } = {}) {
   const d = resolveDeps(deps);
   if (state.gaveUp) return { error: 'gave up after consecutive failures', gaveUp: true };
@@ -234,6 +250,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     if (!body || body.ok !== true) return failure(d, state, 'claim response was not ok');
     state.backoffMs = 0;
     state.consecutiveFailures = 0;
+    if (d.wokRecover && typeof d.wokRecover.reset === 'function') d.wokRecover.reset();
     applyRegistryReply(state, body, d.now(), recoveryTargetFrom(env));
 
     if (body.task) {
@@ -267,7 +284,9 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     d.log(`node-pull: idle; wok asked to retry in ${Number.isFinite(sec) ? sec : 'unknown'} s`);
     return { task: null, retryAfterSec: body.retryAfterSec };
   } catch (e) {
-    return failure(d, state, errorMessage(e));
+    const f = failure(d, state, errorMessage(e));
+    await maybeRecover(d, env, state);
+    return f;
   }
 }
 
@@ -337,6 +356,8 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
 // with pulls serialized and backoff or retryAfterSec gates honored through a single re-armed timer.
 function startDaemon({ env = process.env, deps = {} } = {}) {
   const d = resolveDeps(deps);
+  // FF-2/2f: the real wok recovery step runs unless the caller injected one (a `wokRecover` key in deps, possibly null).
+  if (!('wokRecover' in deps)) d.wokRecover = require('./wok-recover.js').makeWokRecover({ log: d.log });
   const state = makeState();
   const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
   let debounceTimer = null;
