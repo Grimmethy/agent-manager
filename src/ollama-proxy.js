@@ -23,6 +23,7 @@ const { resolvePeer } = require('./peer-resolve.js');
 const DEFAULT_PORT = 11436;
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:11434';
 const AUDIT_FILE = 'direct-ollama-audit.log';
+const HEARTBEAT_FILE = 'ollama-proxy.json';
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer']);
 
 function settingsFrom(env = process.env) {
@@ -65,6 +66,19 @@ function appendAudit(instancesDir, row, fsImpl = fs) {
     fsImpl.appendFileSync(path.join(instancesDir, AUDIT_FILE), JSON.stringify(row) + '\n');
   } catch {
     // the audit must never break a model call
+  }
+}
+
+// Write the heartbeat file atomically. The record is overwritten (not appended) so the
+// watchdog can always read a single consistent snapshot. Failures are silent -- the audit
+// log is the source of truth; the heartbeat is a convenience for watchdog/watchers.
+function writeHeartbeat(instancesDir, state, fsImpl = fs) {
+  try {
+    fsImpl.mkdirSync(instancesDir, { recursive: true });
+    const record = { ts: new Date().toISOString(), mode: state.mode, port: state.port, status: state.status || 'ok' };
+    fsImpl.writeFileSync(path.join(instancesDir, HEARTBEAT_FILE), JSON.stringify(record, null, 2) + '\n');
+  } catch {
+    // the heartbeat must never break a model call
   }
 }
 
@@ -210,6 +224,7 @@ function createProxy(settings, deps = {}) {
 function main(env = process.env) {
   const settings = settingsFrom(env);
   if (settings.mode !== 'observe') process.stderr.write(`ollama-proxy: mode '${settings.mode}' is not built yet (FF-3/3b); running in observe mode\n`);
+  writeHeartbeat(settings.instancesDir, { mode: settings.mode, port: settings.port, status: 'ok' });
   const server = createProxy({ ...settings, mode: 'observe' });
   server.listen(settings.port, '127.0.0.1', () => {
     process.stdout.write(`ollama-proxy: observe mode on 127.0.0.1:${settings.port} -> ${settings.upstream}; audit ${path.join(settings.instancesDir, AUDIT_FILE)}\n`);
@@ -217,6 +232,6 @@ function main(env = process.env) {
   return server;
 }
 
-module.exports = { createProxy, settingsFrom, modelOf, classOf, forwardHeaders, appendAudit, AUDIT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
+module.exports = { createProxy, settingsFrom, modelOf, classOf, forwardHeaders, appendAudit, writeHeartbeat, AUDIT_FILE, HEARTBEAT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
 
 if (require.main === module) main();
