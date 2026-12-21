@@ -6,8 +6,10 @@
 // covered by the row of the folder that holds it. Every tracked path is in the answer: a record that cannot be read fails the
 // whole call with the reason, it is never skipped.
 
+const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { tempIndexDir } = require('./remote-head.js');
 
 // Files of records rather than prose or code: covered by their folder's row, like binary files.
 const DATA_FILE = /\.(jsonl|ndjson|csv|tsv)$/i;
@@ -22,9 +24,19 @@ function kindOf(mode, eol, file) {
 }
 
 // -> { ok: true, files: [{ path, folder, kind, sha }] } | { ok: false, reason, files: [] }. kind is text, binary, data or submodule.
-function listFiles(repoRoot) {
+// options.ref: list that commit's tree (read into a throwaway index file, so the repo's own index and files are not touched).
+function listFiles(repoRoot, options = {}) {
   const fail = (reason) => ({ ok: false, reason, files: [] });
-  const done = spawnSync('git', ['-C', repoRoot, 'ls-files', '-z', '--stage', '--eol'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  let scratch = null;
+  let env = process.env;
+  if (options.ref) {
+    scratch = tempIndexDir();
+    env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') };
+    const read = spawnSync('git', ['-C', repoRoot, 'read-tree', options.ref], { encoding: 'utf8', env });
+    if (read.status !== 0) { fs.rmSync(scratch, { recursive: true, force: true }); return fail(`git cannot read ${options.ref} of ${repoRoot}: ${String(read.stderr).trim().slice(0, 300)}`); }
+  }
+  const done = spawnSync('git', ['-C', repoRoot, 'ls-files', '-z', '--stage', '--eol'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, env });
+  if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
   if (done.error) return fail(`git cannot list ${repoRoot}: ${done.error.message}`);
   if (done.status !== 0) return fail(`git cannot list ${repoRoot}: ${String(done.stderr).trim().slice(0, 300)}`);
   const files = new Map();

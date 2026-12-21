@@ -267,11 +267,11 @@ function shouldSkipWait(instancesDir, key, myRank) {
 // Take the real mutex after winning the ticket queue: create the compat marker FIRST,
 // then acquire the flock; if the flock fails, undo the marker and unlink the ticket
 // before rethrowing. On success, mark the ticket as holding and hand back both handles.
-function acquireFlockWithCompat(instancesDir, key, cls, fp) {
+function acquireFlockWithCompat(instancesDir, key, cls, fp, holder) {
   const compat = interactiveCompatMarker(instancesDir, cls);
   let flockHandle;
   try {
-    flockHandle = sfl.acquire(instancesDir, key, { skipPriorityBackoff: true, rank: classRank(cls) });
+    flockHandle = sfl.acquire(instancesDir, key, { skipPriorityBackoff: true, rank: classRank(cls), holder });
   } catch (err) {
     compat.remove();
     safeUnlink(fp);
@@ -313,7 +313,7 @@ function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = n
 
   // At the head -- take the real mutex (compat marker + flock + ticket patch, with the
   // failure invariant, encapsulated in acquireFlockWithCompat).
-  const { flockHandle, compat } = acquireFlockWithCompat(instancesDir, key, cls, fp);
+  const { flockHandle, compat } = acquireFlockWithCompat(instancesDir, key, cls, fp, { cls, phase, model });
 
   let cancelled = false;
   let released = false;

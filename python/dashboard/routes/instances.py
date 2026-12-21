@@ -60,15 +60,15 @@ def lane_fields_for(instance_id, lane_defs):
 def api_instances():
     from app import (
         OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids, _heartbeat_owner_alive,
-        instances_dir, parse_hb_timestamp, read_json_safe, worker_lane_defs,
+        instances_dir, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
     )
     results = []
     seen_ids = set()
     inst_dir = instances_dir()
     if inst_dir and inst_dir.is_dir():
         for f in sorted(inst_dir.glob("*.json")):
-            data = read_json_safe(f)
-            if not data or not data.get("instanceId") or not data.get("lastHeartbeat"):
+            data = read_heartbeat_safe(f)
+            if not data or not data.get("lastHeartbeat"):
                 continue
             seen_ids.add(data["instanceId"])
             last_hb = parse_hb_timestamp(data["lastHeartbeat"])

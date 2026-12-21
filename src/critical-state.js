@@ -29,6 +29,10 @@ const { resolveFeatureSlug } = require('./feature-rank.js');
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
 const SUGGESTIONS_FILE = 'critical-suggestions.json';
+// 2026-12-21: the suggestions file is a JSON list, and sitting in the instances folder every reader that globs instances/*.json for heartbeats met it
+// (GET /api/instances answered 500, the Workers tab showed no lanes). It now lives one folder down, where no heartbeat reader looks. The old file is
+// still READ (never edited or deleted), see readSuggestions.
+const SUGGESTIONS_DIR = 'critical-suggestions';
 const OWNER = 'operator-ui'; // the setBy of the owner's own button
 // The one exception (owner 2026-12-19: "That can be an exception, it can file critical tasks"): the load-spike trigger, which triages a choked
 // system, may mark a TASK critical. Every other caller only suggests.
@@ -134,14 +138,21 @@ function describe(state) {
   return `${state.type} ${state.id} (set ${state.setAt || 'at an unknown time'}${state.setBy ? ` by ${state.setBy}` : ''})`;
 }
 
-const suggestionsPath = (pipelineDir) => path.join(path.dirname(statePath(pipelineDir)), SUGGESTIONS_FILE);
+const legacySuggestionsPath = (pipelineDir) => path.join(path.dirname(statePath(pipelineDir)), SUGGESTIONS_FILE);   // before 2026-12-21: next to the heartbeats
+const suggestionsPath = (pipelineDir) => path.join(path.dirname(statePath(pipelineDir)), SUGGESTIONS_DIR, SUGGESTIONS_FILE);
 
-// -> the requests that were not added because the owner did not make them, oldest first.
-function readSuggestions(pipelineDir) {
+function readSuggestionList(file) {
   try {
-    const list = JSON.parse(fs.readFileSync(suggestionsPath(pipelineDir), 'utf8'));
+    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
     return Array.isArray(list) ? list.filter(isItem) : [];
   } catch { return []; }
+}
+
+// -> the requests that were not added because the owner did not make them, oldest first. The new file's items, then any item only the old file has
+// (a process that still runs the old code may add to it); the next write puts all of them in the new file, so nothing in the old file is lost.
+function readSuggestions(pipelineDir) {
+  const current = readSuggestionList(suggestionsPath(pipelineDir));
+  return [...current, ...readSuggestionList(legacySuggestionsPath(pipelineDir)).filter((o) => !current.some((s) => sameItem(s, o)))];
 }
 
 // Add one item. -> { ok: true, state } or { ok: false, refused: true|false, error }. Setting a listed item again is ok and changes nothing. A request

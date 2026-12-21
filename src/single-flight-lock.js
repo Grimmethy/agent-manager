@@ -303,6 +303,45 @@ function sweepStaleTickets(qdir, staleMs, now) {
   }
 }
 
+// Holder record (2026-12-20): a sidecar file next to the lockfile, written by the
+// outermost acquire and removed on its release. It stores who holds the real flock so a
+// waiter whose timeout expires can name the holder instead of saying only "held by
+// another lane". It holds pid, class, phase, model and timestamps only -- never prompt or
+// task text.
+function holderPath(lp) {
+  return `${lp}.holder`;
+}
+
+function writeHolder(lp, info) {
+  const rec = {
+    pid: process.pid,
+    cls: (info && info.cls) || null,
+    phase: (info && info.phase) || null,
+    model: (info && info.model) || null,
+    acquiredAt: new Date().toISOString(),
+  };
+  try { fs.writeFileSync(holderPath(lp), JSON.stringify(rec)); } catch (e) { /* best-effort diagnostic only */ }
+}
+
+function clearHolder(lp) {
+  try { fs.unlinkSync(holderPath(lp)); } catch (e) { /* already gone */ }
+}
+
+// One-line description of the current holder for a timeout reason. Reads the record once.
+function describeHolder(lp) {
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(holderPath(lp), 'utf8'));
+  } catch (e) {
+    return 'holder unknown (no holder record)';
+  }
+  const tag = [rec.cls, rec.phase].filter(Boolean).join('/') || 'no class';
+  const model = rec.model ? `, model ${rec.model}` : '';
+  if (!pidAlive(rec.pid)) return `holder pid ${rec.pid} is gone (stale record, ${tag}${model})`;
+  const secs = Math.max(0, Math.round((Date.now() - Date.parse(rec.acquiredAt)) / 1000));
+  return `held by pid ${rec.pid} (${tag}${model}) for ${Number.isFinite(secs) ? secs : '?'}s`;
+}
+
 function makeTimeoutError(key, timeoutSecs, detail) {
   // execFileSync's own error message is just "Command failed: flock -w 600 3" -- it
   // doesn't say WHY, and critically doesn't contain the word "timed out" that
@@ -383,8 +422,11 @@ function acquire(instancesDir, key, opts = {}) {
 
   const staleMs = timeoutSecs * 1000 * 2;
   try {
+    let atHead = false;
     for (;;) {
       if (Date.now() >= overallDeadline) {
+        // A waiter that already reached the head was blocked by the real holder, not by the queue: name the holder.
+        if (atHead) throw makeTimeoutError(key, timeoutSecs, `held by another lane for the full wait; ${describeHolder(lp)}`);
         throw makeTimeoutError(key, timeoutSecs, 'never reached the head of the single-flight FIFO queue');
       }
       sweepStaleTickets(qdir, staleMs, Date.now());
@@ -399,6 +441,7 @@ function acquire(instancesDir, key, opts = {}) {
         sleepMs(TICKET_POLL_MS);
         continue;
       }
+      atHead = true;
 
       // We're at the head -- attempt the real flock. A non-participating bash/Python
       // caller (or a just-swept race) may still hold it; retry until the overall deadline.
@@ -409,13 +452,12 @@ function acquire(instancesDir, key, opts = {}) {
         execFileSync('flock', ['-n', String(LOCK_CHILD_FD)], { stdio: ['ignore', 'ignore', 'ignore', fd] });
       } catch (err) {
         fs.closeSync(fd);
-        if (Date.now() >= overallDeadline) {
-          throw makeTimeoutError(key, timeoutSecs, `held by another lane for the full wait (${err.message})`);
-        }
+        // The deadline is checked at the top of the loop, where a head waiter names the holder; one place builds that reason.
         sleepMs(FLOCK_RETRY_MS);
         continue; // holder still has it -- re-check the queue and retry
       }
       held.set(lp, { fd, depth: 1 });
+      writeHolder(lp, opts.holder);
       return fd;
     }
   } finally {
@@ -441,6 +483,7 @@ function release(handle) {
     if (e.fd === handle) {
       e.depth -= 1;
       if (e.depth <= 0) {
+        clearHolder(lp);
         try { fs.closeSync(e.fd); } catch (err) { /* already closed */ }
         held.delete(lp);
       }

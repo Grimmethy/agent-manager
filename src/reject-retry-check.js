@@ -39,7 +39,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const { recordAvoidedLane, describeTopTierFailure } = require('./premium-rotation.js');
 const { writeSideFindingInbox } = require('./side-finding.js');
 const { stampDeepDiveExhausted } = require('./lib/deep-dive-exhausted.js');
-const { classifyError } = require('./lib/infra-outage.js');
+const { reviewTextIsInfra } = require('./lib/infra-outage.js');
 const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
@@ -797,7 +797,7 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         // so the next plan pass knows what to avoid.
         const retryCount = Number(task.localRejectCount) || 0;
         // A review that failed on infrastructure (429, timeout, 5xx) judged nothing: it is not a rejection and uses no attempt.
-        const infraFailure = isInfraError(task) || /(?:status|http|code|error)\W{0,3}429|too many requests|rate.?limit|plan.?limit/i.test(String(task.blockedReason || '')) || classifyError({ message: String(task.blockedReason || '') }) === 'infra';
+        const infraFailure = isInfraError(task) || reviewTextIsInfra(task.blockedReason);   // a reviewer's REJECT text is content, never an outage (infra-outage.js)
         // At the cap, once: leave only the bigger lanes to claim one more redraft (reasons kept); a second rejection then escalates as before.
         let lanesNow = []; try { lanesNow = lanesOverride || require('./lanes.js').getLanes(); } catch (_) { lanesNow = []; }
         const stronger = !infraFailure && retryCount >= MAX_LOCAL_REJECT_RETRIES ? strongerTierAvoid(task, lanesNow, process.env) : null;

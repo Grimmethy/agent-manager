@@ -830,6 +830,13 @@ def read_json_safe(path: Path):
         return None
 
 
+def read_heartbeat_safe(path: Path):
+    """A lane heartbeat: the file's JSON object when it has an instanceId, else None. The instances folder also holds other
+    files (critical-suggestions.json is a list, 2026-12-21 it made /api/instances answer 500); those are not heartbeats."""
+    data = read_json_safe(path)
+    return data if isinstance(data, dict) and data.get("instanceId") else None
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -3239,9 +3246,10 @@ def _stop_pipeline(force: bool = False) -> list:
     stopped = []
     if inst_dir and inst_dir.is_dir():
         for f in inst_dir.glob("*.json"):
-            data = read_json_safe(f)
-            if data and data.get("instanceId"):
-                stopped.append(data["instanceId"])
+            data = read_heartbeat_safe(f)
+            if data is None:
+                continue   # not a heartbeat (a list, a damaged file, state): neither read for a pid nor removed
+            stopped.append(data["instanceId"])
             if os.name == "nt":
                 pid = data.get("pid") if data else None
                 if pid:

@@ -10,13 +10,14 @@ const path = require('path');
 const state = require('./state.js');
 const { pagePath, pageSlug } = require('./plan.js');
 const { forkPagePath, forkSlug } = require('./fork-page.js');
+const { resolveHead, hasFile } = require('./remote-head.js');
 const FEATURE_SLUG = 'doc/feature-status';
 
 const systemIndexPath = (env = process.env) => path.join(state.stateDir(env), 'system-index.md');
 
 const plain = (text) => String(text).replace(/[[\]|#\r\n`]/g, ' ').trim();
 
-// repos: [{ name, label?, repoRoot, copy? }] or undefined for the projects list. options: { env?, now? }
+// repos: [{ name, label?, repoRoot, copy? }] or undefined for the projects list. options: { env?, now?, fetch? (false: no git fetch) }
 // -> { ok, path, indexed: [names], notIndexed: [{ name, since, reason }] } | { ok: false, reason }
 function writeSystemIndex(repos, options = {}) {
   const env = options.env || process.env;
@@ -30,9 +31,14 @@ function writeSystemIndex(repos, options = {}) {
     const notIndexed = [];
     for (const repo of list) {
       // A fork or copy is indexed by its one page in the state folder; an own repo by the map page it holds.
-      const page = repo.copy ? forkPagePath(repo.name, env) : path.join(repo.repoRoot, pagePath(repo.name));
-      if (fs.existsSync(page)) indexed.push(repo);
-      else notIndexed.push({ name: repo.name, since: since[repo.name] || now, reason: repo.copy ? 'it has no fork page' : 'it has no map page' });
+      // An own repo is read from the remote's merged head of its base branch (a local checkout may lag it); only a repo with no
+      // origin at all is read from its own files. A remote that cannot be read is said so, never "no map page".
+      const head = repo.copy ? { kind: 'local' } : resolveHead(repo.repoRoot, { fetch: options.fetch });
+      const rel = pagePath(repo.name);
+      const found = repo.copy ? fs.existsSync(forkPagePath(repo.name, env))
+        : head.kind === 'ref' ? hasFile(repo.repoRoot, head.ref, rel) : head.kind === 'local' && fs.existsSync(path.join(repo.repoRoot, rel));
+      if (found) indexed.push(repo);
+      else notIndexed.push({ name: repo.name, since: since[repo.name] || now, reason: repo.copy ? 'it has no fork page' : head.kind === 'unreadable' ? head.reason : 'it has no map page' });
     }
     const lines = ['# System index', ''];
     for (const repo of indexed) lines.push(`- [[${repo.copy ? forkSlug(repo.name) : pageSlug(repo.name)}|${plain(repo.label || repo.name)}]]`);

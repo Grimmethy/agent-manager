@@ -193,7 +193,7 @@ function checkLinks(repoRoot, rows, { bin, skillsDir }) {
   }
 }
 
-// options: { env?, shorthand?, extensions?, wikilinkBin?, skillsDir? }
+// options: { env?, shorthand?, extensions?, wikilinkBin?, skillsDir?, ignoreRoot? (the checkout whose .gitignore says what is host-local, when repoRoot is a clean export) }
 // -> { ok, map: 'present' | 'missing' | 'unreadable', reason?, missing, drifted, overruns, links: { checked, reason?, malformed, unresolved } }
 function checkCodebaseMap(repoRoot, options = {}) {
   const env = options.env || process.env;
@@ -210,7 +210,7 @@ function checkCodebaseMap(repoRoot, options = {}) {
   const deps = {
     exists: (rel) => fs.existsSync(path.join(repoRoot, rel)),
     read: (rel) => { try { return fs.readFileSync(path.join(repoRoot, rel), 'utf8'); } catch { return null; } },
-    ignored: (rel) => isGitIgnored(repoRoot, rel),
+    ignored: (rel) => isGitIgnored(options.ignoreRoot || repoRoot, rel),
     resolve: (cited) => resolveShorthand(cited, shorthand.rules),
   };
   const missing = findMissingCitations(extractCitedPaths(markdown, extensions), deps);
