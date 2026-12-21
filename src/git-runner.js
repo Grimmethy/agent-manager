@@ -78,7 +78,14 @@ const DIRTY_CLONE_ERROR_PREFIX = 'apply clone is dirty';
  * @param {string} repoRoot - Absolute path to the git repo to operate on.
  */
 function detectDefaultBranch(repoRoot) {
-  const candidates = [process.env.AGENT_MANAGER_MAIN_BRANCH, 'main', 'master'].filter(Boolean);
+  // origin/HEAD (the remote's own default) comes before the main-then-master guess: a repo whose real default is master can also carry a stray,
+  // unrelated-history `main`, and merging into that one is refused ("unrelated histories"). Unset or dangling origin/HEAD falls through to the old order.
+  let headBranch = null;
+  try {
+    const ref = String(execFileSync('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() })).trim();
+    if (ref.startsWith('origin/')) headBranch = ref.slice('origin/'.length);
+  } catch { /* no origin/HEAD recorded */ }
+  const candidates = [process.env.AGENT_MANAGER_MAIN_BRANCH, headBranch, 'main', 'master'].filter(Boolean);
   for (const branch of candidates) {
     try {
       execFileSync('git', ['rev-parse', '--verify', `origin/${branch}`], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() });
