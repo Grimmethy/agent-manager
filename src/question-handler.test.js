@@ -140,20 +140,34 @@ test('a reply of up moves one step, with the recommendation', async () => {
   assert.strictEqual(task.question.holder, 'owner');
 });
 
-test('an owner-only kind goes to the owner from any manager, whatever the reply says to do', async () => {
+test('an owner-only kind goes one step up, whatever the reply says to do', async () => {
   for (const reply of [ANSWER, UP]) {
-    for (const fromRole of ['developer', 'dev-manager']) {
-      const task = claimed({ fromRole });
-      const res = await run(task, { ...reply, kind: 'money' });
-      assert.strictEqual(res.outcome, 'passed-up');
-      assert.strictEqual(task.question.holder, 'owner');
-      assert.strictEqual(task.question.state, 'waiting');
-      assert.strictEqual(task.question.answer, null);
-      const last = task.question.passes[task.question.passes.length - 1];
-      assert.strictEqual(last.to, 'owner');
-      assert.strictEqual(last.recommendation, 'Use 7420.');
-      assert.match(last.reason, /only the owner decides this kind: money/);
-    }
+    // A dev-manager's reply (the question is held by the dev-manager) ends held by the CEO, after one pass.
+    const fromDeveloper = claimed({ fromRole: 'developer' });
+    const r1 = await run(fromDeveloper, { ...reply, kind: 'money' });
+    assert.strictEqual(r1.outcome, 'passed-up');
+    assert.strictEqual(fromDeveloper.question.holder, 'ceo');
+    assert.strictEqual(fromDeveloper.question.state, 'waiting');
+    assert.strictEqual(fromDeveloper.question.answer, null);
+    assert.strictEqual(fromDeveloper.question.passes.length, 1);
+    const [toCeo] = fromDeveloper.question.passes;
+    assert.strictEqual(toCeo.by, 'dev-manager (local-model)');
+    assert.strictEqual(toCeo.to, 'ceo');
+    assert.strictEqual(toCeo.recommendation, 'Use 7420.');
+    assert.match(toCeo.reason, /only the owner decides this kind: money/);
+    // A CEO's reply (the question is held by the CEO) ends held by the owner, after one pass.
+    const fromDevManager = claimed({ fromRole: 'dev-manager' });
+    const r2 = await run(fromDevManager, { ...reply, kind: 'money' });
+    assert.strictEqual(r2.outcome, 'passed-up');
+    assert.strictEqual(fromDevManager.question.holder, 'owner');
+    assert.strictEqual(fromDevManager.question.state, 'waiting');
+    assert.strictEqual(fromDevManager.question.answer, null);
+    assert.strictEqual(fromDevManager.question.passes.length, 1);
+    const [toOwner] = fromDevManager.question.passes;
+    assert.strictEqual(toOwner.by, 'ceo (local-model)');
+    assert.strictEqual(toOwner.to, 'owner');
+    assert.strictEqual(toOwner.recommendation, 'Use 7420.');
+    assert.match(toOwner.reason, /only the owner decides this kind: money/);
   }
 });
 

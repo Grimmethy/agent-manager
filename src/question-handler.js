@@ -10,7 +10,7 @@
 // Who may deliver an answer:
 //   a manager below the CEO   no one has counted its clean answers yet, so every answer goes up to the CEO as a suggestion to confirm or correct
 //   the CEO                   delivered
-//   an owner-only kind        goes to the owner, whatever the reply says to do (the kinds are src/chain.json)
+//   an owner-only kind        goes one step up, whatever the reply says to do (the kinds are src/chain.json): a manager's reaches the CEO, the CEO's reaches the owner
 //
 // Role page: <QUESTION_ROLE_SKILLS_DIR>/<role>/SKILL.md, else ~/.claude/skills/<role>/SKILL.md.
 // Beside the holder's page the prompt carries the whole principles page (every question), and the Developer page when a developer's question
@@ -115,8 +115,8 @@ function record(task, reply, label) {
   const suggestion = reply.action === 'answer' ? reply.answer : reply.recommendation;
   const up = (reason) => questions.decide(task, { action: 'up', reason, recommendation: suggestion }, { by });
   if (isOwnerOnly(reply.kind)) {
-    // Every step to the owner is recorded, so the pass list shows the way it went.
-    while (task.question.holder !== OWNER) up(`only the owner decides this kind: ${reply.kind}`);
+    // One step up, recorded: a dev-manager's reply reaches the CEO, a CEO's reply reaches the owner.
+    up(`only the owner decides this kind: ${reply.kind}`);
     return 'passed-up';
   }
   if (reply.action === 'up') {
