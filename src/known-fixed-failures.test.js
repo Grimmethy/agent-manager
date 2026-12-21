@@ -286,3 +286,20 @@ test('missing-principles-reused-plan: re-admits only a park whose last plan was 
   assert.equal(e.applies({ needsClarification: { reason: 'missing Principles section' } }), false);
 });
 
+
+test('ungrounded-cited-name-correction-attempt: re-admits a task whose recorded failure is the cited-name block, nothing else', () => {
+  const e = KNOWN_FIXED.find((x) => x.id === 'ungrounded-cited-name-correction-attempt');
+  assert.ok(e, 'entry registered');
+  assert.deepEqual(e.dirs, ['blocked', 'needs-clarification']);
+  const dotted = 'Ungrounded draft: the draft cites `mock.timers`, but neither that path nor its final segment (`timers`) appears anywhere in the real fetched content of any file in this community';
+  const klass = 'Ungrounded draft: the draft cites `FooBar`, but that name does not appear anywhere in the real fetched content of any file in this community';
+  assert.equal(e.applies({ source: 'deep_dive', blockedReason: dotted }), true);
+  assert.equal(e.applies({ source: 'deep_dive', blockedReason: klass }), true);
+  assert.equal(e.applies({ source: 'manual', blockedReason: 'x', priorRejectionFeedback: [dotted] }), true, 'the stuck openhands tasks are source manual with the block in priorRejectionFeedback');
+  assert.equal(e.mislabeledAsDesign, true);
+  assert.equal(e.applies({ source: 'deep_dive', blockedReason: 'Ungrounded draft: fabricated file path(s): src/nope.js' }), false);
+  assert.equal(e.applies({ source: 'deep_dive', blockedReason: 'Plan pass degenerate: truncated' }), false);
+  assert.equal(e.applies({ source: 'deep_dive', blockedReason: dotted.replace('Ungrounded draft: ', '') }), false, 'only the harness block message, not the same words elsewhere');
+  assert.equal(e.applies({}), false);
+  assert.equal(e.applies(null), false);
+});
