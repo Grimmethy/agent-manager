@@ -8,7 +8,7 @@
 // Each file yields at most one entry, shaped like a cloud lane (see the header of src/lanes.js):
 //   provider 'cloud', cloud true, preempt 'never', id worker-once<n>.
 // Partial entries are FILLED IN, not rejected, for the optional fields: taskClasses absent or null
-// means any task source; contextTokens absent means 160000. Fields that are present must be valid,
+// means any task source; contextTokens absent means the model's default (lanes.js cloudDefaultContextTokens). Fields that are present must be valid,
 // otherwise the file is skipped.
 //
 // Failures never throw. Each bad file goes to `skipped` as { file, reason } for the caller to report.
@@ -24,7 +24,6 @@ const ONE_SHOT_ID_RE = /^worker-once\d+$/;
 const DEFAULT_SEGMENTS = ['.local', 'state', 'agent-manager', 'one-shot-lanes'];
 const CONTEXT_TOKENS_MIN = 8192;
 const CONTEXT_TOKENS_MAX = 1000000;
-const CONTEXT_TOKENS_DEFAULT = 160000;
 
 function oneShotDir(env = process.env) {
   const configured = env && env.AGENT_MANAGER_ONE_SHOT_DIR;
@@ -57,7 +56,7 @@ function toCloudEntry(raw, id) {
     if (!ok) return { reason: 'bad-taskClasses' };
     taskClasses = raw.taskClasses.slice();
   }
-  let contextTokens = CONTEXT_TOKENS_DEFAULT;
+  let contextTokens = null;   // absent: lanes.js gives the model's own default (80% of its real window)
   if (raw.contextTokens !== undefined) {
     const c = raw.contextTokens;
     if (!Number.isInteger(c) || c < CONTEXT_TOKENS_MIN || c > CONTEXT_TOKENS_MAX) {
@@ -75,7 +74,7 @@ function toCloudEntry(raw, id) {
     cloud: true,
     preempt: 'never',
     taskClasses,
-    contextTokens,
+    ...(contextTokens !== null ? { contextTokens } : {}),
   };
   return { entry };
 }
