@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { detectDefaultBranch } = require('../git-runner.js');
+const { baseRefOf } = require('./remote-head.js');
 const { INDEX_DIR, namePart } = require('./plan.js');
 const { privacyHits } = require('./privacy.js');
 const state = require('./state.js');
@@ -83,7 +84,10 @@ function publishPages(repoRoot, pages, options = {}) {
   let worktree = null;
   try {
     git(repoRoot, ['remote', 'get-url', 'origin']);
-    const base = detectDefaultBranch(repoRoot);
+    // The remote's own default (origin/HEAD), as the reading side does; main then master only when origin/HEAD is absent.
+    // detectDefaultBranch tries main first, which picked a stray main over a real master.
+    const baseRef = baseRefOf(repoRoot);
+    const base = baseRef ? baseRef.replace(/^refs\/remotes\/origin\//, '') : detectDefaultBranch(repoRoot);
     git(repoRoot, ['fetch', '-q', 'origin', base]);
     const waiting = waitingBranch(repoRoot, namePart(repoName), base, options.pipelineDir);
     if (waiting && REJECTED.includes(waiting.verdict)) return { ok: false, reason: `the earlier index branch ${waiting.branch} was rejected (${waiting.verdict})` };
