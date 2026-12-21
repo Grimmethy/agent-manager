@@ -67,7 +67,50 @@ function resolveDeps(deps = {}) {
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false };
+  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+}
+
+// Clean-shutdown gate (FF-2/2e). wok's crash-recover unit posts {event: 'shutting-down'} to the registry when it stops (src/announce-shutdown.js), and the
+// registry names it in its /claim and /heartbeat replies as shuttingDown: {id, at}. While state.wokShuttingDown is set, the node-side recovery trigger
+// (SSH crash-recover / Wake-on-LAN, FF-2 later pieces) must not act: it calls recoveryAllowed() first. The flag clears on the next successful fetch or
+// heartbeat reply (clearOnSuccess). A crash sends no event, so the flag is never set and recovery stays allowed. The target node id comes from config
+// (AGENT_MANAGER_RECOVERY_TARGET_ID); with none configured, an event from any node counts.
+function recoveryTargetFrom(env = process.env) {
+  return String((env && env.AGENT_MANAGER_RECOVERY_TARGET_ID) || '').trim() || null;
+}
+
+function onRegistryEvent(state, evt, now = Date.now(), targetId = null) {
+  if (!state || !evt || evt.event !== 'shutting-down') return false;
+  if (targetId && evt.id !== targetId) return false;
+  state.wokShuttingDown = true;
+  state.wokShuttingDownSince = typeof evt.at === 'string' && evt.at ? evt.at : new Date(now).toISOString();
+  return true;
+}
+
+function clearOnSuccess(state) {
+  if (!state) return;
+  state.wokShuttingDown = false;
+  state.wokShuttingDownSince = null;
+}
+
+function recoveryAllowed(state, targetId = null, { now = Date.now(), log = defaultLog, configuredTarget = null } = {}) {
+  if (!state || state.wokShuttingDown !== true) return true;
+  if (configuredTarget && targetId && targetId !== configuredTarget) return true;
+  state.recoverySuppressedCount = (state.recoverySuppressedCount || 0) + 1;
+  const record = { type: 'recovery-suppressed', id: targetId || configuredTarget || null, since: state.wokShuttingDownSince, at: new Date(now).toISOString() };
+  if (!Array.isArray(state.recoverySuppressed)) state.recoverySuppressed = [];
+  state.recoverySuppressed.push(record);
+  if (state.recoverySuppressed.length > 50) state.recoverySuppressed.splice(0, state.recoverySuppressed.length - 50);
+  log(`node-pull: recovery-suppressed: ${record.id || 'target'} announced a clean shutdown at ${record.since}`);
+  return false;
+}
+
+// Applies a registry reply (claim or heartbeat) to the gate: a successful reply clears the flag, then a shuttingDown it names sets it again.
+function applyRegistryReply(state, body, now = Date.now(), targetId = null) {
+  clearOnSuccess(state);
+  if (body && body.shuttingDown && typeof body.shuttingDown === 'object') {
+    onRegistryEvent(state, { event: 'shutting-down', id: body.shuttingDown.id, at: body.shuttingDown.at }, now, targetId);
+  }
 }
 
 // Records an error: 30 s on the first one, doubling on each consecutive one, capped at 60 seconds.
@@ -191,6 +234,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     if (!body || body.ok !== true) return failure(d, state, 'claim response was not ok');
     state.backoffMs = 0;
     state.consecutiveFailures = 0;
+    applyRegistryReply(state, body, d.now(), recoveryTargetFrom(env));
 
     if (body.task) {
       const remoteUrl = String((body.repo && body.repo.remoteUrl) || '').trim();
@@ -438,7 +482,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 }
 
-module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
+module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, onRegistryEvent, clearOnSuccess, recoveryAllowed, applyRegistryReply, recoveryTargetFrom, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
 
 // Targeted pull (FF-10): node src/node-pull.js --task <id> claims and fetches that one task now and prints one JSON line { taskId, result, reason }.
 if (require.main === module && process.argv.includes('--task')) {
