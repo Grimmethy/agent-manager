@@ -41,6 +41,14 @@ function classifyError(err) {
   return 'content';
 }
 
+// A blockedReason is text a person or reviewer wrote, not an error object: it counts as an outage only when it names one (429, rate or plan limit, a timeout),
+// and never when it is a reviewer's own verdict (REJECT ...), which may talk about setTimeout or request limits as part of the work it judged.
+function reviewTextIsInfra(text) {
+  const s = String(text || '');
+  if (/^\s*REJECT\b/.test(s)) return false;
+  return /(?:status|http|code|error)\W{0,3}429|too many requests|rate.?limit|plan.?limit/i.test(s) || classifyError({ message: s }) === 'infra';
+}
+
 function backoffDelayMs(attempt, opts = {}) {
   const baseMs = opts.baseMs !== undefined ? opts.baseMs : DEFAULT_BASE_MS;
   const capMs = opts.capMs !== undefined ? opts.capMs : DEFAULT_CAP_MS;
@@ -69,4 +77,4 @@ function formatGiveUpText(lastErr, cls) {
   return GIVE_UP_PREFIX + detail;
 }
 
-module.exports = { classifyError, backoffDelayMs, formatGiveUpText, TRANSPORT_CODES };
+module.exports = { classifyError, reviewTextIsInfra, backoffDelayMs, formatGiveUpText, TRANSPORT_CODES };
