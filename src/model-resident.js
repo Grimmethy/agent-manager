@@ -9,6 +9,7 @@
 // old behaviour (send the request anyway).
 const sfl = require('./single-flight-lock.js');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { NEVER_EXPIRE } = require('./keep-alive.js');
 
 const WARM_LOCK_KEY = 'model-warmup';
@@ -49,7 +50,7 @@ async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post 
       if (again && isResident(again, model, numCtx)) return;
       await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
         model, prompt: 'hi', stream: false, keep_alive: NEVER_EXPIRE, options: { num_ctx: numCtx, num_predict: 1 },
-      }, WARM_REQUEST_TIMEOUT_MS);
+      }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }));
     }, WARM_LOCK_KEY, { skipPriorityBackoff: true });
   } catch (e) {
     log(`[model-resident] warm-up of ${model} did not complete (${e.message}); sending the request anyway`);
