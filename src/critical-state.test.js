@@ -292,3 +292,21 @@ test('shared dir: the CLI run under two different pipeline dirs reads and writes
   assert.equal(run(a, off, 'status').critical.id, 'adhoc-cli-a-only-1796000000012');
   assert.equal(fs.existsSync(path.join(a, 'instances', cs.FILE_NAME)), true, 'unset: the old per-project file');
 });
+
+test('suggestions live outside the heartbeat json files; a file in the old place is read and carried into the new one, never edited', () => withInstances((dir) => {
+  const legacy = path.join(dir, 'critical-suggestions.json');
+  fs.writeFileSync(legacy, JSON.stringify([{ type: 'task', id: 'adhoc-old-1', setAt: '2026-12-20T21:52:00.000Z', setBy: 'a session' }]));
+  const before = fs.readFileSync(legacy, 'utf8');
+  assert.deepEqual(cs.readSuggestions(dir).map((s) => s.id), ['adhoc-old-1'], 'read from the old place');
+  cs.setCritical({ type: 'feature', id: 'feature-new', setBy: 'a session' }, dir, NOW);
+  assert.deepEqual(cs.readSuggestions(dir).map((s) => s.id), ['adhoc-old-1', 'feature-new'], 'nothing lost');
+  cs.setCritical({ type: 'task', id: 'adhoc-old-1', setBy: 'a session' }, dir, NOW);
+  assert.equal(cs.readSuggestions(dir).filter((s) => s.id === 'adhoc-old-1').length, 1, 'an item in both places is listed once');
+  assert.equal(fs.readFileSync(legacy, 'utf8'), before, 'the old file is untouched');
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.json')), ['critical-suggestions.json'], 'only the old file is left among the heartbeat json files');
+  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-state-'));
+  process.env.AGENT_MANAGER_INSTANCES_DIR = fresh;
+  cs.setCritical({ type: 'task', id: 'adhoc-z-9', setBy: 'a session' }, fresh, NOW);
+  assert.deepEqual(fs.readdirSync(fresh).filter((f) => f.endsWith('.json')), [], 'a new suggestion adds no *.json beside the heartbeats');
+  assert.deepEqual(cs.readSuggestions(fresh).map((s) => s.id), ['adhoc-z-9']);
+}));
