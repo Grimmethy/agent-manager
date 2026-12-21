@@ -78,6 +78,69 @@ function forwardHeaders(headers, upstreamUrl, bodyLength) {
   return out;
 }
 
+// Health routes under a reserved prefix. These are NOT forwarded -- they report
+// the proxy's own state (/__proxy/health) or probe the upstream (/__proxy/upstream-health).
+// A caller that hits the proxy port with GET /__proxy/upstream-health gets the upstream's
+// true state (reachable, latency, loaded model count) without having to know the proxy is in front.
+function handleProxyHealth(req, res, settings, now, inFlight) {
+  if (req.method !== 'GET') {
+    res.writeHead(405, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'method not allowed' }));
+    return;
+  }
+  if (req.url === '/__proxy/health') {
+    const uptime = Math.round((now() - settings.startedAt) / 1000);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      mode: settings.mode,
+      uptime,
+      inFlight: inFlight.count,
+      helperCount: inFlight.helperCount,
+    }));
+  } else if (req.url === '/__proxy/upstream-health') {
+    const reqStartTime = now();
+    inFlight.helperCount++;
+    // Forward GET /api/tags to the upstream and report what we get.
+    const upstreamReq = http.request({
+      protocol: upstreamUrl.protocol, hostname: upstreamUrl.hostname, port: upstreamUrl.port || 80,
+      method: 'GET', path: '/api/tags', headers: { host: upstreamUrl.host },
+    }, (upRes) => {
+      const chunks = [];
+      upRes.on('data', (c) => chunks.push(c));
+      upRes.on('end', () => {
+        inFlight.helperCount--;
+        const body = Buffer.concat(chunks);
+        let models = [];
+        try {
+          const parsed = JSON.parse(body.toString('utf8'));
+          models = Array.isArray(parsed?.models) ? parsed.models : [];
+        } catch { /* ignore parse errors */ }
+        res.writeHead(upRes.statusCode, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          reachable: upRes.statusCode === 200,
+          latencyMs: Math.round(now() - reqStartTime),
+          modelCount: models.length,
+          models: models.map((m) => m.name || m.model).filter(Boolean),
+        }));
+      });
+    });
+    upstreamReq.on('error', (err) => {
+      inFlight.helperCount--;
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        reachable: false,
+        latencyMs: Math.round(now() - reqStartTime),
+        modelCount: 0,
+        error: err.code || err.message,
+      }));
+    });
+    upstreamReq.end();
+  } else {
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  }
+}
+
 // createProxy(settings, { now, fsImpl, peerResolver }) -> http.Server (not listening yet).
 // The calling process is looked up at arrival (its /proc socket row exists only while the connection is open); the result is awaited before the upstream timer starts.
 function createProxy(settings, deps = {}) {
@@ -85,12 +148,19 @@ function createProxy(settings, deps = {}) {
   const fsImpl = deps.fsImpl || fs;
   const peerResolver = deps.peerResolver || resolvePeer;
   const upstreamUrl = new URL(settings.upstream);
+  const inFlight = { count: 0, helperCount: 0, startedAt: now() };
   return http.createServer((req, res) => {
+    // Route /__proxy/* before forwarding -- these are health introspection, not model calls.
+    if (req.url && req.url.startsWith('/__proxy/')) {
+      handleProxyHealth(req, res, settings, now, inFlight);
+      return;
+    }
     const peerLookup = (async () => peerResolver({ clientPort: req.socket.remotePort, proxyPort: req.socket.localPort }))()
       .catch((err) => ({ peerPid: null, resolveError: `resolver-threw: ${err.message}` }));
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
+      inFlight.count++;
       const body = Buffer.concat(chunks);
       const peer = await peerLookup;
       const started = now();
@@ -99,6 +169,7 @@ function createProxy(settings, deps = {}) {
       const finish = (status) => {
         if (logged) return;
         logged = true;
+        inFlight.count--;
         appendAudit(settings.instancesDir, {
           ts: new Date(started).toISOString(), path: req.url, model: modelOf(body), class: classOf(req.headers),
           status, waitMs: 0, holdMs: Math.max(0, now() - started), bytes,
