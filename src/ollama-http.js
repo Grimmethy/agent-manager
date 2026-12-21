@@ -208,6 +208,12 @@ function defaultLeaseClass(env = process.env) {
   return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : 'direct';
 }
 
+// A Claude model runs on no local GPU, so its call takes no GPU lease. Until 2026-12-21 every such call did: the lease key comes from a ?model= URL
+// parameter no caller sets, so all cloud lanes queued one at a time in the same default ticket queue (12 waiting, 80-480 s per model call).
+function needsGpuLease(bodyObj) {
+  return !/^claude[-:]/i.test(String((bodyObj && bodyObj.model) || ''));
+}
+
 function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, cls) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
@@ -219,7 +225,7 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
-    if (instancesDir) {
+    if (instancesDir && needsGpuLease(bodyObj)) {
       return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls));
     }
     return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls);
@@ -352,7 +358,7 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opt
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
-  if (instancesDir) {
+  if (instancesDir && needsGpuLease(bodyObj)) {
     return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
   }
   return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls);

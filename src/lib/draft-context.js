@@ -149,12 +149,14 @@ function resolveDraftContext(task, { localCall, withLockFn }) {
   // against any other local model hitting that SAME endpoint, while a call to a genuinely
   // different endpoint (e.g. the P40 VM's AGENT_MANAGER_P40_OLLAMA_URL, which sets its own
   // OLLAMA_URL for that lane) still runs fully independently, exactly as before.
+  // A Claude model behind a gateway has a bare label ('claude-haiku-5-5'), so it reads as local above; it has no GPU to queue for.
+  const isClaude = (label) => /^claude[-:]/i.test(label || '');
   const maybeLocked = (isLocal, fn, pass) => {
     if (!isLocal) return fn();
     // A multi-turn pass locks per model call inside (local-tool-client.js turnLock takes a 'draft' arbiter ticket for every turn), so it must
     // NOT hold the GPU for the whole pass: held for the pass, an interactive chat/grill turn waited behind a 20-40 min agentic write until its
     // 600 s lock deadline and ended with no reply (2026-12-06/08, the 600 s local-turn wait). Between this pass's turns the interactive place now wins.
-    if (PER_CALL_LOCKED_PASSES.has(pass)) {
+    if (PER_CALL_LOCKED_PASSES.has(pass) || isClaude(resolvedLabel)) {
       if (instanceId) writeHeartbeatFile(instancesDir, instanceId, 'working', resolvedLabel, task.id, pass);
       return fn();
     }
@@ -180,6 +182,7 @@ function resolveDraftContext(task, { localCall, withLockFn }) {
       if (instanceId) writeHeartbeatFile(instancesDir, instanceId, 'working', key, task.id, pass);
       return fn();
     };
+    if (isClaude(key)) return run();
     if (usingInjectedLock) return withLockFn(instancesDir, run, key);
     return gpuArbiter.withGpu(instancesDir, { cls: 'draft', model: key, lockKey: localOllamaLockKey(), taskId: task.id, phase: pass }, run);
   };

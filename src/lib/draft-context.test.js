@@ -187,6 +187,43 @@ test('maybeLocked: local-agentic-write runs without a whole-pass lock but still 
   }
 });
 
+test('maybeLocked / maybeLockedOn: a Claude model takes no GPU lock, a local one does', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { resolveDraftContext } = require('./draft-context.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'draft-context-claude-'));
+  const saved = { r: process.env.AGENT_MANAGER_REPO_ROOT, p: process.env.AGENT_MANAGER_PIPELINE_DIR, i: process.env.AGENT_MANAGER_INSTANCE_ID, d: process.env.AGENT_MANAGER_INSTANCES_DIR };
+  process.env.AGENT_MANAGER_REPO_ROOT = dir;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
+  delete process.env.AGENT_MANAGER_INSTANCE_ID;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = path.join(dir, 'instances');
+  try {
+    const locked = [];
+    const withLockFn = async (_d, fn, key) => { locked.push(key); return fn(); };
+    const ctx = resolveDraftContext({ id: 'adhoc-claude-lock', domain: 'adhoc', source: 'manual' }, { localCall: async () => ({ response: '' }), withLockFn });
+    assert.equal(await ctx.maybeLockedOn('claude-haiku-5-5', async () => 'c', 'critique'), 'c');
+    assert.deepEqual(locked, []);
+    await ctx.maybeLockedOn('qwen2.5:3b', async () => 'q', 'critique');
+    assert.deepEqual(locked, ['qwen2.5:3b']);
+    // A lane whose own model is Claude (the gateway lanes): a single-call pass takes no lock either.
+    const model = process.env.LOCAL_MODEL;
+    process.env.LOCAL_MODEL = 'claude-haiku-5-5';
+    try {
+      const cloud = resolveDraftContext({ id: 'adhoc-claude-lane', domain: 'adhoc', source: 'manual' }, { localCall: async () => ({ response: '' }), withLockFn });
+      assert.equal(await cloud.maybeLocked(true, async () => 'p', 'plan'), 'p');
+      assert.deepEqual(locked, ['qwen2.5:3b']);
+    } finally {
+      if (model === undefined) delete process.env.LOCAL_MODEL; else process.env.LOCAL_MODEL = model;
+    }
+  } finally {
+    for (const [k, v] of [['AGENT_MANAGER_REPO_ROOT', saved.r], ['AGENT_MANAGER_PIPELINE_DIR', saved.p], ['AGENT_MANAGER_INSTANCE_ID', saved.i], ['AGENT_MANAGER_INSTANCES_DIR', saved.d]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const rejectedSplit = () => ({
   promptContext: { raisedFrom: 'adhoc:human-filed-task' },
   adhocResolution: 'decompose',
