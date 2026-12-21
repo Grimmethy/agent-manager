@@ -30,7 +30,12 @@ function world(t, listed = true) {
   const options = {
     repoRoot: repo,
     env,
-    call: async (o) => { local.push(o.prompt); return { response: 'Local line.' }; },
+    call: async (o) => {
+      local.push(o.prompt);
+      // Two local files are one batch call; answer it the way the batch prompt asks.
+      const ids = [...o.prompt.matchAll(/ id (\d+) file: /g)].map((m) => Number(m[1]));
+      return { response: ids.length ? ids.map((id) => JSON.stringify({ id, d: 'Local line.' })).join('\n') : 'Local line.' };
+    },
     cloudGet: async () => ({ ok: true, model: 'claude-haiku-5-5' }),
     cloudPost: async (url, body) => { sent.push({ url, body }); return { model: 'claude-haiku-5-5', response: 'Cloud line.' }; },
   };
@@ -68,7 +73,8 @@ test('default is local: no config, a broken one, another folder, or no remote br
     if (config !== null) fs.writeFileSync(w.config, config);
     await describeFiles(w.files(), {}, w.options);
     assert.strictEqual(w.sent.length, 0, String(config));
-    assert.strictEqual(w.local.length, 2);
+    assert.strictEqual(w.local.length, 1, 'both local files in one batch call');
+    assert.ok(w.local[0].includes('pub.js') && w.local[0].includes('local.js'));
   }
   const w = world(t);
   git(w.repo, 'update-ref', '-d', 'refs/remotes/origin/main');
