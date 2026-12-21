@@ -1201,3 +1201,44 @@ test('prepareStackedBranch: when the merge conflicts but the rebase would not (m
   assert.ok(logged.some((l) => /conflicted; rebased onto main instead/.test(l)), 'the fallback is logged');
 });
 
+
+// A bare origin whose HEAD is master, plus a stray `main` with unrelated history: the default is master (origin/HEAD), not main.
+function makeOriginWithStrayMain() {
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayorigin-'));
+  const seedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayseed-'));
+  git(['init', '--bare', '-b', 'master', bareDir]);
+  git(['init', '-b', 'master', seedDir]);
+  git(['config', 'user.email', 'test@example.com'], seedDir);
+  git(['config', 'user.name', 'Test'], seedDir);
+  fs.writeFileSync(path.join(seedDir, 'a.txt'), 'a\n');
+  git(['add', 'a.txt'], seedDir);
+  git(['commit', '-m', 'real'], seedDir);
+  git(['push', bareDir, 'master'], seedDir);
+  git(['checkout', '--orphan', 'main'], seedDir);
+  fs.writeFileSync(path.join(seedDir, 'b.txt'), 'b\n');
+  git(['add', 'b.txt'], seedDir);
+  git(['rm', '-q', '-f', 'a.txt'], seedDir);
+  git(['commit', '-m', 'stray'], seedDir);
+  git(['push', bareDir, 'main'], seedDir);
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayclone-'));
+  git(['clone', bareDir, repoDir]);
+  return { bareDir, repoDir };
+}
+
+test('detectDefaultBranch prefers origin/HEAD (master) over a stray unrelated main', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  assert.equal(detectDefaultBranch(repoDir), 'master');
+});
+
+test('detectDefaultBranch falls back to main-then-master when origin/HEAD is unset', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  git(['remote', 'set-head', 'origin', '-d'], repoDir);
+  assert.equal(detectDefaultBranch(repoDir), 'main');
+});
+
+test('detectDefaultBranch: AGENT_MANAGER_MAIN_BRANCH still wins over origin/HEAD', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  const old = process.env.AGENT_MANAGER_MAIN_BRANCH;
+  process.env.AGENT_MANAGER_MAIN_BRANCH = 'main';
+  try { assert.equal(detectDefaultBranch(repoDir), 'main'); } finally { if (old === undefined) delete process.env.AGENT_MANAGER_MAIN_BRANCH; else process.env.AGENT_MANAGER_MAIN_BRANCH = old; }
+});
