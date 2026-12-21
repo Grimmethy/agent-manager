@@ -744,3 +744,53 @@ test('one pass of dead-process-loop.sh starts a lane added to lanes.json: heartb
   const lines = readPipelineHistory(pipeline, { type: 'lane-reconcile' });
   assert.deepEqual(lines.map((l) => [l.action, l.lane, l.reason]), [['start-missing', 'worker-rx580', 'no heartbeat']]);
 });
+
+// Lane hot-plug, stop half (FF-1/1c): a removed or disabled lane is stopped when idle; a busy lane is deferred; the host lane is never stopped; the kill switch stops nothing.
+function stopFixture(extraEnv = {}) {
+  const f = hotplugFixture([RX], extraEnv);
+  const kills = [];
+  const hotplug = { env: f.env, pidDir: f.pidDir, audit: (e) => f.audit.push(e), kill: (pid, sig) => kills.push([pid, sig]) };
+  const run = () => deadProcessCheck({ instancesDir: f.dir, cooldownPath: path.join(f.dir, '.watchdog-restart-cooldown.json'), hotplug });
+  return { ...f, kills, run };
+}
+
+test('stop: a removed idle lane gets SIGTERM, its heartbeat and pidfile are deleted, and a stop audit line is written', async () => {
+  const f = stopFixture();
+  writeHeartbeat(f.dir, 'worker-gone', { pid: 999999, status: 'idle' });
+  fs.writeFileSync(path.join(f.pidDir, 'worker-gone.pid'), '999999\n');
+  await f.run();
+  assert.deepEqual(f.kills, [[999999, 'SIGTERM']]);
+  assert.equal(fs.existsSync(path.join(f.dir, 'worker-gone.json')), false);
+  assert.equal(fs.existsSync(path.join(f.pidDir, 'worker-gone.pid')), false);
+  assert.ok(f.audit.some((e) => e.action === 'stop' && e.lane === 'worker-gone'));
+});
+
+test('stop: a removed busy lane is deferred, not signalled, and its files stay', async () => {
+  const f = stopFixture();
+  writeHeartbeat(f.dir, 'worker-gone', { pid: 999999, status: 'busy' });
+  fs.writeFileSync(path.join(f.pidDir, 'worker-gone.pid'), '999999\n');
+  await f.run();
+  assert.deepEqual(f.kills, []);
+  assert.equal(fs.existsSync(path.join(f.dir, 'worker-gone.json')), true);
+  assert.equal(fs.existsSync(path.join(f.pidDir, 'worker-gone.pid')), true);
+  assert.ok(f.audit.some((e) => e.action === 'deferred' && e.lane === 'worker-gone'));
+});
+
+test('stop: the host lane is never stopped, even when it is absent from lanes.json and idle', async () => {
+  const f = stopFixture();
+  writeHeartbeat(f.dir, 'worker-3090', { pid: 999999, status: 'idle' });
+  fs.writeFileSync(path.join(f.pidDir, 'worker-3090.pid'), '999999\n');
+  await f.run();
+  assert.deepEqual(f.kills, []);
+  assert.equal(fs.existsSync(path.join(f.dir, 'worker-3090.json')), true);
+});
+
+test('stop: AGENT_MANAGER_LANE_HOTPLUG=off stops nothing and writes no audit line', async () => {
+  const f = stopFixture({ AGENT_MANAGER_LANE_HOTPLUG: 'off' });
+  writeHeartbeat(f.dir, 'worker-gone', { pid: 999999, status: 'idle' });
+  fs.writeFileSync(path.join(f.pidDir, 'worker-gone.pid'), '999999\n');
+  await f.run();
+  assert.deepEqual(f.kills, []);
+  assert.equal(fs.existsSync(path.join(f.dir, 'worker-gone.json')), true);
+  assert.equal(f.audit.filter((e) => e.action === 'stop' || e.action === 'deferred').length, 0);
+});
