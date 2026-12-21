@@ -1127,12 +1127,12 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'I have looked around and I think the modal lives in ui.js.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file owns the header?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
-    // cap is 10 but the model quits after turn 2 -- the forced turn still fires
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    // cap is 10 but the model quits after turn 2 and again after the one-time nudge -- the forced turn still fires
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true });
     assert.equal(result.forcedSummary, true);
     assert.equal(result.forcedSummaryReason, 'voluntary-stop', 'the model stopped on its own with turns to spare -- NOT a turns-cap hit');
-    assert.equal(result.turnsUsed, 3, 'the early stop (2) plus the forced summary turn');
+    assert.equal(result.turnsUsed, 4, 'the early stop (2), the stop after the nudge (3) plus the forced summary turn');
     assert.match(result.response, /RESOLUTION: needs-human-decision/);
     const last = sentBodies[sentBodies.length - 1];
     assert.deepEqual(last.tools, []);
@@ -1142,11 +1142,36 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   });
 });
 
+test('a pass that stops with no edit and no RESOLUTION line is asked ONCE to keep working, with its tools, before any forced summary', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'I have looked around; this needs splitting.' };
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'done' } } }] };
+  await withMockedChat([toolTurn, earlyStop, edit, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-1' });
+    assert.equal(result.response, 'RESOLUTION: implemented');
+    assert.equal(result.forcedSummary, undefined, 'no forced summary: the nudge brought the work back');
+    assert.equal(fs.readFileSync(path.join(dir, 'out.txt'), 'utf8'), 'done');
+    const afterStop = sentBodies[2];
+    assert.ok(afterStop.tools && afterStop.tools.length > 0, 'the nudge turn still offers tools');
+    assert.ok(afterStop.messages.some((m) => m.role === 'user' && /still available/.test(String(m.content))), 'the nudge is in the conversation (the history array is shared, so look through it)');
+  });
+});
+
+test('a pass that already edited a file and then stops with no RESOLUTION line goes straight to the forced summary (no nudge)', async () => {
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'x' } } }] };
+  const stop = { role: 'assistant', content: 'I wrote the file.' };
+  await withMockedChat([edit, stop, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-2' });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    assert.ok(!sentBodies[sentBodies.length - 1].messages.some((m) => /still available/.test(String(m.content))), 'no nudge in the conversation');
+  });
+});
+
 test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
     assert.equal(result.forcedSummaryReason, 'voluntary-stop');
     const last = sentBodies[sentBodies.length - 1];
