@@ -81,6 +81,29 @@ echo "  command=\"$WRAPPER\",from=\"192.168.40.0/24\",$GRIMM_OPTS $grimm_key"
 if [ "$key_ok" -ne 1 ]; then
   echo "  # no valid grimm key given: set GRIMM_PUBKEY or GRIMM_PUBKEY_FILE to grimm's ed25519 .pub line (make one with: ssh-keygen -t ed25519)"
 fi
+# Wok's forced-command key for GRIMM's authorized_keys (node-ensure): WOK_PUBKEY, else the first line of WOK_PUBKEY_FILE.
+NODE_ENSURE_WRAPPER="${NODE_ENSURE_WRAPPER:-$REPO_ROOT/scripts/ssh/node-ensure-wrapper.sh}"
+WOK_FROM="${WOK_FROM:-192.168.40.0/24}"
+wok_raw=""
+if [ -n "${WOK_PUBKEY:-}" ]; then
+  wok_raw="$WOK_PUBKEY"
+elif [ -n "${WOK_PUBKEY_FILE:-}" ] && [ -r "$WOK_PUBKEY_FILE" ]; then
+  wok_raw="$(head -n 1 "$WOK_PUBKEY_FILE" || true)"
+fi
+wok_ok=0
+if [ -n "$wok_raw" ] && [[ "$wok_raw" =~ $KEY_RE ]]; then
+  case "$wok_raw" in
+    *$'\n'*) ;;
+    *) wok_ok=1 ;;
+  esac
+fi
+if [ "$wok_ok" -eq 1 ]; then wok_key="$wok_raw"; else wok_key='ssh-ed25519 <wok-public-key>'; fi
+echo "Run these yourself (node-ensure SSH path, on grimm):"
+echo "  # authorized_keys line for the grimm user, pasted on grimm (you add it; this script writes nothing):"
+echo "  command=\"$NODE_ENSURE_WRAPPER\",from=\"$WOK_FROM\",$GRIMM_OPTS $wok_key"
+if [ "$wok_ok" -ne 1 ]; then
+  echo "  # no valid wok key given: set WOK_PUBKEY or WOK_PUBKEY_FILE to wok's ed25519 .pub line"
+fi
 echo "Run these yourself (sshd LAN-only drop-in, needs root):"
 echo "  # replace @WOK_LAN_ADDR@ in the drop-in with this host's 192.168.40.x address${WOK_LAN_ADDR:+ (this host: $WOK_LAN_ADDR)} first"
 echo "  sudo install -m 0644 $REPO_ROOT/scripts/systemd/sshd-lan-only.conf /etc/ssh/sshd_config.d/sshd-lan-only.conf"

@@ -135,6 +135,16 @@ test('GRIMM_PUBKEY_FILE supplies only the first line of the grimm public key', (
   assert.ok(!r.stdout.includes('AAAAC3NzaOTHER'));
 });
 
+test('installer prints the node-ensure forced-command line for the wok key on grimm', () => {
+  const env = installerEnv({ WOK_PUBKEY: 'ssh-ed25519 AAAAC3NzaWOK wok' });
+  const r = runInstallerWith(tempDir(), env);
+  assert.strictEqual(r.status, 0, r.stderr);
+  const wrapper = path.join(REPO, 'scripts', 'ssh', 'node-ensure-wrapper.sh');
+  const expected = `command="${wrapper}",from="192.168.40.0/24",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAAC3NzaWOK wok`;
+  assert.ok(trimmedLines(r.stdout).includes(expected), r.stdout);
+  assert.strictEqual(r.stdout.trimEnd().split('\n').pop(), 'Nothing was enabled or started');
+});
+
 test('sshd-lan-only drop-in listens on the LAN address only and denies non-LAN logins', () => {
   const text = fs.readFileSync(path.join(SYSTEMD, 'sshd-lan-only.conf'), 'utf8');
   assert.ok(keys(text).some((l) => /^ListenAddress\s+(192\.168\.40\.|@WOK_LAN_ADDR@)/.test(l)));

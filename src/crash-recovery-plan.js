@@ -18,6 +18,27 @@
 // Missing or malformed fields are treated as false / empty, so missing data can never cause a resume.
 
 const LAN_BOUND = ['registry'];
+const NODE_ROLES = ['intake', 'pull', 'worker'];
+
+// 'ensure node grimm': planned only when the node's registry heartbeat (observed.nodeHeartbeat = {roles: [...]}) lacks an expected role.
+// Keyed on the set of missing role names: one role present never dismisses another missing. No nodeHeartbeat key at all = not observed, no entry.
+// A null or role-less heartbeat is recorded as skipped 'heartbeat-unknown'; a complete one as skipped 'no-missing-role'.
+function planNodeEnsure(o, actions, skipped) {
+  if (o.nodeHeartbeat === undefined) return;
+  const hb = o.nodeHeartbeat;
+  if (!hb || typeof hb !== 'object' || !Array.isArray(hb.roles)) {
+    skipped.push({ what: 'node grimm', reason: 'heartbeat-unknown' });
+    return;
+  }
+  const present = new Set(hb.roles.filter((r) => typeof r === 'string'));
+  const expected = Array.isArray(o.expectedRoles) && o.expectedRoles.length > 0 ? o.expectedRoles : NODE_ROLES;
+  const missing = expected.filter((r) => !present.has(r));
+  if (missing.length > 0) {
+    actions.push({ action: 'ensure node grimm', reason: `heartbeat shows missing role: ${missing.join(', ')}`, missing });
+  } else {
+    skipped.push({ what: 'node grimm', reason: 'no-missing-role' });
+  }
+}
 const WAITING_FOR_DASHBOARD = 'waiting for dashboard to answer';
 
 function planRecovery(observed) {
@@ -33,6 +54,9 @@ function planRecovery(observed) {
   } else if (!o.dashboardAnswers) {
     actions.push({ action: 'restart dashboard', reason: 'dashboard is active but not answering' });
   }
+
+  // 1b. grimm's missing roles do not depend on wok's dashboard, so this is checked before the gate and before anything can dismiss it.
+  planNodeEnsure(o, actions, skipped);
 
   // 2. Gate: nothing else until the dashboard answers.
   if (!o.dashboardAnswers) {
@@ -101,4 +125,4 @@ function planRecovery(observed) {
   return { actions, skipped };
 }
 
-module.exports = { planRecovery };
+module.exports = { planRecovery, NODE_ROLES };
