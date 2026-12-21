@@ -41,6 +41,12 @@ function outboxFiles(dir) {
 const BACKOFF_FILE = 'node-send-backoff.json';
 const PERMANENT_409 = ['no original record for this task', 'no lease for this task on this node'];
 const PERMANENT_AFTER = 5;
+// The intake server answers {"ok":false,"error":"<text>"} (src/package-intake-server.js); a plain-text body is accepted too.
+function isPermanent409(body) {
+  const text = String(body == null ? '' : body).trim();
+  if (PERMANENT_409.includes(text)) return true;
+  try { const parsed = JSON.parse(text); return !!parsed && PERMANENT_409.includes(parsed.error); } catch { return false; }
+}
 const positive = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
 
 // -> { name: { fails, reason, nextTryAt } }; {} when the file is missing or unreadable. Writes are best effort: a lost state only costs an earlier retry.
@@ -134,7 +140,7 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
     if (r.ok) { if (moveToSent(file, sentDir)) { sent += 1; } else fail(name, `accepted (HTTP ${r.status}) but could not be moved to node-sent`); }
     else if (r.status === 400) { const body = r.body ? String(r.body).slice(0, 300) : '(no body)'; if (moveToRefused(file, refusedDir, `HTTP 400 at ${new Date(now()).toISOString()}: ${body}`)) { refused += 1; } else fail(name, 'HTTP 400 and the refile into node-refused failed'); }
     else {
-      if (r.status === 409 && PERMANENT_409.includes(r.body)) {
+      if (r.status === 409 && isPermanent409(r.body)) {
         const entry = backoff[name] || { fails: 0, reason: '', nextTryAt: 0 };
         entry.permFails = (entry.permFails || 0) + 1;
         backoff[name] = entry;
