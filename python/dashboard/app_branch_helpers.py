@@ -29,12 +29,21 @@ def _worktree_add_timeout():
 
 
 def _detect_main_branch(repo_root):
-    """Same candidate order as src/git-runner.js's detectDefaultBranch() -- kept in sync
+    """Same candidate order as src/git-runner.js's detectDefaultBranch() (override, origin/HEAD, main, master) -- kept in sync
     by hand (same convention as the task-source-catalog duplication elsewhere in this
     file), since a Python dashboard route and a Node apply step both need to agree on
     which branch 'main' means for the same repo."""
     override = os.environ.get("AGENT_MANAGER_MAIN_BRANCH")
-    candidates = [c for c in [override, "main", "master"] if c]
+    # origin/HEAD (the remote's own default) before the main-then-master guess: a repo whose real default is master can carry a stray unrelated `main`.
+    head_branch = None
+    try:
+        head = subprocess.run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=str(repo_root), capture_output=True, text=True, timeout=10)
+        ref = head.stdout.strip() if head.returncode == 0 else ""
+        if ref.startswith("origin/"):
+            head_branch = ref[len("origin/"):]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    candidates = [c for c in [override, head_branch, "main", "master"] if c]
     for candidate in candidates:
         check = subprocess.run(
             ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{candidate}"],

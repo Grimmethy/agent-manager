@@ -76,3 +76,35 @@ test('only index pages are published, and a branch that cannot be made is said',
   assert.match(out.reason, /the index branch was not made: git remote failed/);
   assert.match(publishPages(w.repo, [PAGE], { env: w.options.env }).reason, /no pipeline folder/);
 });
+
+test('the base is the remote default branch (origin/HEAD), not a stray main', (t) => {
+  const dir = tempDir(t, 'publish-master');
+  const origin = path.join(dir, 'origin.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'master', origin]);
+  const repo = makeRepo(path.join(dir, 'sample'), { 'a.js': 'a\n' });
+  git(repo, 'config', 'user.name', 't');
+  git(repo, 'config', 'user.email', 't@example.invalid');
+  git(repo, 'remote', 'add', 'origin', origin);
+  git(repo, 'branch', '-M', 'master');
+  git(repo, 'push', '-q', 'origin', 'master');
+  // a stray, unrelated one-commit main on the remote
+  const other = makeRepo(path.join(dir, 'other'), { 'z.js': 'z\n' });
+  git(other, 'branch', '-M', 'main');
+  git(other, 'push', '-q', origin, 'main');
+  git(repo, 'fetch', '-q', 'origin');
+  git(repo, 'remote', 'set-head', 'origin', 'master');
+  const options = { env: { WIKI_INDEX_STATE_DIR: path.join(dir, 'state'), ...fakeChecker(dir) }, pipelineDir: path.join(dir, 'pipeline'), now: () => 1000 };
+  const out = publishPages(repo, [PAGE], options);
+  assert.strictEqual(out.action, 'published');
+  assert.strictEqual(git(repo, 'diff', '--name-only', 'origin/master', `origin/${out.branch}`), `${PAGE.path}\n`);
+  assert.strictEqual(git(repo, 'merge-base', 'origin/master', `origin/${out.branch}`).trim(), git(repo, 'rev-parse', 'origin/master').trim());
+});
+
+test('without origin/HEAD the base falls back to main, then master', (t) => {
+  const w = world(t);
+  spawnGitDeleteHead(w.repo);
+  const out = publishPages(w.repo, [PAGE], w.options);
+  assert.strictEqual(out.action, 'published');
+  assert.strictEqual(git(w.repo, 'diff', '--name-only', 'origin/main', `origin/${out.branch}`), `${PAGE.path}\n`);
+});
+function spawnGitDeleteHead(repo) { try { git(repo, 'remote', 'set-head', 'origin', '-d'); } catch { /* none set */ } }
