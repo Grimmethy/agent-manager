@@ -28,11 +28,18 @@ const { writeMapIfMissing } = require('./codebase-map.js');
 const { mapStatus } = require('./map-status.js');
 const { writeFeatureStatus } = require('./feature-status.js');
 const state = require('./state.js');
+const { resolveHead, hasFile } = require('./remote-head.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 const OPEN_STATES = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'awaiting-confirm', 'blocked', 'needs-clarification', 'coordinating'];
 
-const inScope = (repoRoot) => state.realOf(repoRoot) === state.realOf(PACKAGE_ROOT) || fs.existsSync(path.join(repoRoot, pagePath(state.repoNameFor(repoRoot))));
+// Has index pages: on origin's base head when the repo has an origin (the checkout may lag), else in the folder.
+function inScope(repoRoot) {
+  if (state.realOf(repoRoot) === state.realOf(PACKAGE_ROOT)) return true;
+  const rel = pagePath(state.repoNameFor(repoRoot));
+  const head = resolveHead(repoRoot);
+  return head.kind === 'ref' ? hasFile(repoRoot, head.ref, rel) : head.kind === 'local' && fs.existsSync(path.join(repoRoot, rel));
+}
 
 // The agent-manager queue the friction task goes into: this checkout's registered pipeline folder.
 function ownQueue(env) {
