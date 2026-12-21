@@ -465,6 +465,20 @@ const KNOWN_FIXED = [
       return !!last && /seeded from a prior plan|reused a prior attempt's plan/.test(String(last.detail));
     },
   },
+  {
+    // 2026-12-20: a deep-dive draft citing a dotted name absent from the fetched files (e.g. `mock.timers`) was blocked at once and failed the
+    // same way on every retry. The check stays strict; implement-critique.js now gives the draft ONE correction attempt naming the cited
+    // names before it blocks (src/lib/grounding-correction.js). Re-admits only the block message that check produces for a cited name.
+    id: 'ungrounded-cited-name-correction-attempt',
+    fixedIn: 'agent-manager (one correction attempt before an ungrounded draft is blocked, 2026-12-20)',
+    description: 'a draft blocked for citing a name that is absent from the fetched files, before the draft had a correction attempt',
+    dirs: ['blocked', 'needs-clarification'],
+    // The three stuck deep-dive tasks (openhands-29/36/42) are source 'manual' and sit in needs-clarification as 'design-decision': that label was the
+    // lane's refusal after the ungrounded block (the block text is in priorRejectionFeedback), so the entry opts out of the design-question guard.
+    mislabeledAsDesign: true,
+    applies: (task) => !!task
+      && /Ungrounded draft: the draft cites `[^`\n]+`, but (?:that name does not appear anywhere|neither that path nor its final segment)/.test(failureText(task)),
+  },
 ];
 
 // Pure helper: does this entry apply to the given scope? Defaults to 'parked' when the entry has no appliesScope.
