@@ -434,3 +434,23 @@ test('only the arbiter (and the existing reasoning bench) sends a model unload: 
     .sort();
   assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
 });
+
+test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {
+  const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
+  const sflMod = require('./single-flight-lock.js');
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'arbiter-rank-test-'));
+  const holder = sflMod.acquire(dir, undefined, { skipPriorityBackoff: true });   // the flock is taken: the arbiter call below waits in the queue
+  const { spawn } = require('child_process');
+  const code = `require(${JSON.stringify(path2.join(__dirname, 'gpu-arbiter.js'))}).acquire(${JSON.stringify(dir)}, { cls: 'review' }).release();`;
+  const child = spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
+  const qdir = sflMod.queueDirPath(dir, undefined);
+  const until = Date.now() + 10000;
+  let seen = null;
+  while (Date.now() < until && seen === null) {
+    try { const n = fs2.readdirSync(qdir)[0]; if (n) { const t = fs2.readFileSync(path2.join(qdir, n), 'utf8'); if (t !== '') seen = t; } } catch { /* not there yet */ }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  sflMod.release(holder);
+  child.kill('SIGTERM');   // the child this test started itself
+  assert.equal(seen, '1');  // 'review' is rank 1
+});

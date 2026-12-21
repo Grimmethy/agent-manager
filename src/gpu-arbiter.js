@@ -271,7 +271,7 @@ function acquireFlockWithCompat(instancesDir, key, cls, fp) {
   const compat = interactiveCompatMarker(instancesDir, cls);
   let flockHandle;
   try {
-    flockHandle = sfl.acquire(instancesDir, key, { skipPriorityBackoff: true });
+    flockHandle = sfl.acquire(instancesDir, key, { skipPriorityBackoff: true, rank: classRank(cls) });
   } catch (err) {
     compat.remove();
     safeUnlink(fp);
