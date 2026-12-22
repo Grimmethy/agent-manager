@@ -94,6 +94,7 @@ const { canonicalizeEdits } = require('./lib/find-canonicalize.js');
 const { resolveDraftContext, runStalenessFastpath, draftAdhocBranch, draftResearchBranch, runUiVisibilityFastpath } = require('./lib/draft-context.js');
 const { computePlanNumPredict, tryDeterministicScriptExtractEdit, tryDeterministicOnePassDecompose, tryDeterministicNodeModuleDecompose, tryDeterministicBlueprintDecompose, tryDeterministicLiteralEdit } = require('./lib/deterministic-extract.js');
 const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = require('./lib/implement-critique.js');
+const { should_skip_plan, log_skip_event } = require('./adhoc-repoint-gate.js');
 
 // 2026-11-04, this task: conflict check runs before implement to catch file overlap with
 // other open branches EARLY (the dashboard's _check_conflicts only runs during review, too
@@ -1950,9 +1951,20 @@ async function runDraftPasses(task, attempt, {
         return await draftResearchBranch(task, { recordModelCall, draftResearchImplementFn, isClaudePausedFn, attempt });
       }
 
-      const planOutcome = await runPlanPass(task, {
-        maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, recordModelCall,
-      });
+      let planOutcome;
+      // Adhoc repoint gate (HUB0135): a single-pair, single-file string substitution skips the
+      // plan pass entirely; the skip is recorded in history and the plan_skips_adhoc_repoint counter.
+      const repointGate = should_skip_plan(task);
+      if (repointGate.skip) {
+        task.planResponse = repointGate.planText;
+        recordPlan(attempt, { text: repointGate.planText, attempts: 0 });
+        log_skip_event(task, repointGate);
+        planOutcome = { blocked: false };
+      } else {
+        planOutcome = await runPlanPass(task, {
+          maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, projectSearchFetch, attempt, runOrientPassFn, recordModelCall,
+        });
+      }
       if (planOutcome.blocked) {
         // blockedStage must propagate here -- dropping it (the previous behavior) is
         // exactly what made a plan-pass-degenerate block invisible to reject-retry-
