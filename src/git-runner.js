@@ -526,6 +526,24 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     fetchBranch: (name) => {
       try { return run(['fetch', 'origin', name]); } catch { return ''; }
     },
+    // Batched fetch: ONE `git fetch origin <branches...>` for the whole list. Returns Map<branch, boolean>. `timeoutMs` is required and is the limit for this
+    // call; run()'s own fetch retry does not change it. Git fails the whole command when ANY listed ref is missing, so the result cannot say which ref failed:
+    // every listed branch is marked false (fail-closed) and the git error is logged to stderr.
+    fetchBranches: (targetRoot, branches, timeoutMs) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('fetchBranches: timeoutMs must be a positive number of milliseconds');
+      if (path.resolve(String(targetRoot)) !== path.resolve(repoRoot)) throw new Error(`fetchBranches: repoRoot ${targetRoot} does not match this runner's root ${repoRoot}`);
+      const list = [...new Set(branches || [])];
+      const result = new Map();
+      if (list.length === 0) return result;
+      try {
+        run(['fetch', 'origin', ...list], { timeout: timeoutMs });
+        for (const b of list) result.set(b, true);
+      } catch (e) {
+        console.error(`[git-runner] fetchBranches(${list.join(', ')}) failed: ${e && e.message}`);
+        for (const b of list) result.set(b, false);
+      }
+      return result;
+    },
     // Reset-or-create a local branch to track origin/<name> exactly (stacked decompose,
     // when the local ref is missing or stale but origin has the prior step's commit).
     checkoutTracking: (name) => run(['checkout', '-B', name, `origin/${name}`]),
@@ -808,6 +826,12 @@ function createFakeGitRunner(opts = {}) {
       return (opts.remoteBranches || []).includes(name);
     },
     fetchBranch: (name) => record('fetchBranch', name),
+    fetchBranches: (targetRoot, branches, timeoutMs) => {
+      const list = [...new Set(branches || [])];
+      record('fetchBranches', list.join(' '));
+      const failed = new Set(opts.unfetchableBranches || []);
+      return new Map(list.map((b) => [b, !failed.has(b)]));
+    },
     checkoutTracking: (name) => record('checkoutTracking', name),
     deleteBranch: (name) => record('deleteBranch', name),
     // Fake decision logic mirroring the real adapter's prepareStackedBranch (see its own
