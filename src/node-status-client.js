@@ -11,6 +11,7 @@
 const fs = require('node:fs');
 const http = require('node:http');
 const { loadNodes } = require('./node-registry.js');
+const { getNodeSettings } = require('./node-config.js');
 
 const DEFAULT_PORT = 7472;
 const REQUEST_TIMEOUT_MS = 15000;
@@ -37,6 +38,19 @@ function readToken(file) {
   try { return fs.readFileSync(String(file || ''), 'utf8').trim(); } catch (e) { return ''; }
 }
 
+// Token file for a node, read per call: the node's own tokenFile from the nodes config when it has one.
+// An unconfigured node (no nodes config env var, or no entry for it) gets the shared AGENT_MANAGER_LENDER_TOKEN_FILE.
+// Any other config problem throws, and askNode answers 'unknown'.
+function resolveTokenFile(nodeId, env) {
+  if (!String(env.AGENT_MANAGER_NODES_CONFIG || '').trim()) return env.AGENT_MANAGER_LENDER_TOKEN_FILE;
+  try {
+    return getNodeSettings(nodeId, env).tokenFile;
+  } catch (e) {
+    if (/^unknown node id: /.test(String(e && e.message))) return env.AGENT_MANAGER_LENDER_TOKEN_FILE;
+    throw e;
+  }
+}
+
 function statusUrl(address, env) {
   const port = Number(env.AGENT_MANAGER_INTAKE_PORT) || DEFAULT_PORT;
   return 'http://' + address + ':' + port + '/status';
@@ -48,7 +62,7 @@ function makeAskNode({ env = process.env, post = defaultPost, readRegistry = (e)
       const node = readRegistry(env)[nodeId];
       const address = node && typeof node.address === 'string' ? node.address.trim() : '';
       if (!ADDRESS_RE.test(address)) return 'unknown';
-      const token = readToken(env.AGENT_MANAGER_LENDER_TOKEN_FILE);
+      const token = readToken(resolveTokenFile(nodeId, env));
       if (!token) return 'unknown';
       const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token };
       const res = await post(statusUrl(address, env), headers, JSON.stringify({ taskIds: [taskId] }), REQUEST_TIMEOUT_MS);
