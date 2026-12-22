@@ -11,6 +11,7 @@ const {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection,
 } = require('./plan-principles.js');
+const { NOT_A_PLAN_NOTE, ONE_REPLY_RULE } = require('./plan-reply.js');
 
 const SKILL = `---
 name: principles
@@ -110,6 +111,7 @@ test('draft: the plan prompt carries the principles and an accepted plan stores 
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /P-1 Triggers, not polls -- What event wakes this\?/);
   assert.match(prompts[0], /DRAFT: these principles are not final/);
+  assert.ok(prompts[0].includes(ONE_REPLY_RULE), 'the first call already says there are no tools');
   assert.deepEqual(task.plan, { principles: [{ id: 'P-1', answer: 'the file change wakes it' }] });
 });
 
@@ -154,6 +156,29 @@ test('draft: a stub or a plan without CRITERIA: is still asked for the whole pla
     assert.ok(prompts.every((p) => !p.includes('Do not write the plan again')), first.slice(0, 40));
     assert.ok(prompts[prompts.length - 1].includes('Write the whole plan again'), first.slice(0, 40));
   }
+});
+
+test('draft: a reply that only announces reading is told it has no tools, on the re-roll and on the send-back', async () => {
+  const stub = "I'll start by reading the existing files.";
+  const { task, prompts } = await draft([stub, stub, GOOD]);
+  assert.equal(prompts.length, 3);
+  assert.ok(!prompts[0].includes(NOT_A_PLAN_NOTE), 'the first call is the plain prompt');
+  assert.ok(prompts[1].includes(NOT_A_PLAN_NOTE), 'the thin re-roll says why it is asked again');
+  assert.ok(prompts[2].includes(`sent back: ${MISSING_REASON}`));
+  assert.ok(prompts[2].includes(NOT_A_PLAN_NOTE), 'the send-back says the reply was not a plan');
+  assert.equal(task.needsClarification, undefined);
+});
+
+test('draft: a long reply that never reached its CRITERIA: block is told the same', async () => {
+  const roleplay = `${STEPS}\n\`\`\`bash\ncat src/cache.js\n\`\`\``;
+  const { prompts } = await draft([roleplay, GOOD]);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(NOT_A_PLAN_NOTE));
+});
+
+test('draft: a finished plan and a P-5 miss are not told they wrote no plan', async () => {
+  const { prompts } = await draft([FINISHED, SECTION_ONLY]);
+  assert.ok(prompts.every((p) => !p.includes(NOT_A_PLAN_NOTE)));
 });
 
 test('draft: a section-only send-back that brings no section still parks', async () => {

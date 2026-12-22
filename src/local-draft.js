@@ -41,6 +41,7 @@ const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
 const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate } = require('./plan-principles.js');
+const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
@@ -749,7 +750,7 @@ async function attemptSeedReroll({
     reRolled = true;
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
-    const reRoll = await callPlan(RETRY_TEMPERATURE);
+    const reRoll = await callPlan(RETRY_TEMPERATURE, NOT_A_PLAN_NOTE);
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reRoll, source: task.source, stage: 'plan' });
     }
@@ -829,7 +830,8 @@ async function runHarnessSearchStep(task, projectSearchFetch, archImportFetch) {
 function buildCallPlan(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan,
 }) {
-  const callPlan = (temperature = 0.4) => maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: planPrompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
+  // note: why the previous reply is being asked for again; the plain first call passes none.
+  const callPlan = (temperature = 0.4, note = '') => maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: note ? `${planPrompt}\n\n${note}` : planPrompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
   return { callPlan, planLen };
 }
 
