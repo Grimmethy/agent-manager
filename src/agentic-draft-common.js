@@ -26,6 +26,7 @@ const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
+const { assertOwnsPlan } = require('./adhoc-root-check.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -475,7 +476,21 @@ function agenticWorktreePaths(taskId, projectLabel) {
 // fresh. Returns { ok: true } or { ok: false, reason }. See adhoc-agentic-draft.js's own
 // original comments (2026-08-25 incidents) for why the pre-cleanup is unconditional and
 // why `fs.rmSync` is needed on top of `git worktree remove`.
-function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName) {
+// Config key (new): `adhocAnchorPaths` on the top-level config, an array of repo-relative paths that must exist in a fresh adhoc worktree.
+// Optional: when absent or not an array, no anchor check runs.
+function configuredAdhocAnchorPaths() {
+  let cfg;
+  try { cfg = getConfig(); } catch (e) {
+    // No pipeline config (e.g. AGENT_MANAGER_REPO_ROOT unset): no anchor list, so the check is skipped rather than crashing the worktree setup.
+    console.warn('createAdhocWorktree: no config for adhocAnchorPaths, skipping anchor check:', e.message);
+    return undefined;
+  }
+  const v = cfg.adhocAnchorPaths;
+  return Array.isArray(v) ? v : undefined;
+}
+
+// `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
+function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
@@ -513,6 +528,13 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
     runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${mainBranch}`], resolvedRepoRoot);
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
+  }
+  // Anchor check: the fresh worktree must contain the plan's anchor files, or it is the wrong repo. Runs before any dependency copy. The worktree is
+  // left in place for inspection. nonRetryable: the claim path blocks without counting a retry.
+  const resolvedAnchors = anchorPaths !== undefined ? anchorPaths : configuredAdhocAnchorPaths();
+  if (Array.isArray(resolvedAnchors) && resolvedAnchors.length) {
+    const owns = assertOwnsPlan({ worktreeDir, anchorPaths: resolvedAnchors });
+    if (!owns.ok) return { ok: false, reason: `anchor check failed: worktree does not own plan paths: ${owns.missing.join(', ')}`, nonRetryable: true };
   }
   // A private copy of the repo's installed node_modules, so a JS/TS draft can really run tsc / build / tests (see lib/draft-sandbox.js). Never
   // fails the worktree: without it the draft simply has no toolchain, exactly as before.
