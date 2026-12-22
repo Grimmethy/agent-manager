@@ -7,7 +7,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createProxy, modelOf, classOf, AUDIT_FILE } = require('./ollama-proxy.js');
+const { createProxy, modelOf, classOf, labelOf, AUDIT_FILE } = require('./ollama-proxy.js');
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -107,7 +107,7 @@ test('a POST body arrives byte-identical and the audit line has the right fields
   assert.strictEqual(receivedClass, 'lane');
   await waitFor(() => auditRows(h.dir).length === 1);
   const row = auditRows(h.dir)[0];
-  const base = ['bytes', 'class', 'holdMs', 'model', 'path', 'status', 'ts', 'waitMs'];
+  const base = ['badTicket', 'bytes', 'class', 'holdMs', 'model', 'path', 'status', 'ts', 'waitMs'];
   const peerKeys = row.peerPid === null ? ['peerPid', 'resolveError'] : ['parentCmd', 'peerCmd', 'peerPid'];
   assert.deepStrictEqual(Object.keys(row).sort(), [...base, ...peerKeys].sort());
   assert.strictEqual(row.peerPid, process.pid, 'the calling process is this test process');
@@ -159,4 +159,57 @@ test('a failed peer lookup still writes the audit line, with peerPid null and re
   assert.strictEqual(row.peerPid, null);
   assert.strictEqual(row.resolveError, 'no-socket-row');
   assert.ok(!('peerCmd' in row));
+});
+
+function writeTicket(dir, id, body) {
+  const d = path.join(dir, '.gpu-tickets');
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, id + '.json'), typeof body === 'string' ? body : JSON.stringify(body));
+}
+
+test('labelOf: a live same-class ticket is pipeline; other tickets are unlabelled and flagged; no header is unlabelled and not flagged', () => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'ollama-proxy-'));
+  try {
+    writeTicket(dir, '1-1.live', { pid: process.pid, cls: 'review' });
+    writeTicket(dir, '1-2.dead', { pid: 2147483646, cls: 'review' });
+    writeTicket(dir, '1-3.junk', '{not json');
+    const L = (h) => labelOf({ headers: h }, { instancesDir: dir });
+    assert.deepStrictEqual(L({ 'x-arbiter-ticket': '1-1.live', 'x-arbiter-class': 'review' }), { class: 'pipeline', badTicket: false });
+    assert.deepStrictEqual(L({ 'x-arbiter-ticket': '1-1.live', 'x-arbiter-class': 'draft' }), { class: 'unlabelled', badTicket: true });
+    assert.deepStrictEqual(L({ 'x-arbiter-ticket': '1-2.dead', 'x-arbiter-class': 'review' }), { class: 'unlabelled', badTicket: true });
+    assert.deepStrictEqual(L({ 'x-arbiter-ticket': '1-4.missing', 'x-arbiter-class': 'review' }), { class: 'unlabelled', badTicket: true });
+    assert.deepStrictEqual(L({ 'x-arbiter-ticket': '1-3.junk', 'x-arbiter-class': 'review' }), { class: 'unlabelled', badTicket: true });
+    for (const id of ['../x', 'a/b', '..', 'a\\b']) {
+      assert.deepStrictEqual(L({ 'x-arbiter-ticket': id, 'x-arbiter-class': 'review' }), { class: 'unlabelled', badTicket: true }, id);
+    }
+    assert.deepStrictEqual(L({ 'x-arbiter-class': 'review' }), { class: 'unlabelled', badTicket: false });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a live ticket is audited as pipeline; a bad ticket is audited unlabelled and flagged, and its body is forwarded unchanged', { timeout: 5000 }, async (t) => {
+  let received = null;
+  const h = await harness(t, (req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => { received = Buffer.concat(chunks); res.writeHead(200); res.end('ok'); });
+  });
+  writeTicket(h.dir, '1-9.live', { pid: process.pid, cls: 'review' });
+  const body = Buffer.from('{"model":"m","messages":[]}');
+  const send = (ticket) => new Promise((resolve, reject) => {
+    const r = http.request({ port: h.port, method: 'POST', path: '/api/chat', headers: { 'x-arbiter-class': 'review', 'x-arbiter-ticket': ticket } }, (res) => { res.resume(); res.on('end', resolve); });
+    r.on('error', reject);
+    r.end(body);
+  });
+  await send('1-9.live');
+  await send('../x');
+  await waitFor(() => auditRows(h.dir).length === 2);
+  const [live, bad] = auditRows(h.dir);
+  assert.strictEqual(live.class, 'pipeline');
+  assert.strictEqual(live.badTicket, false);
+  assert.strictEqual(bad.class, 'unlabelled');
+  assert.strictEqual(bad.badTicket, true);
+  assert.ok(received.equals(body), 'body is byte-identical');
+  await h.close();
 });

@@ -8,10 +8,11 @@
 // process and loaded model are not touched. Mode: AGENT_MANAGER_OLLAMA_PROXY_MODE = observe (default) | enforce (not built here: treated as observe and said so in the log).
 //
 // Audit: one JSON line per call appended to <instancesDir>/direct-ollama-audit.log:
-//   { ts, path, model, class, status, waitMs, holdMs, bytes, peerPid, peerCmd, parentCmd }
+//   { ts, path, model, class, badTicket, status, waitMs, holdMs, bytes, peerPid, peerCmd, parentCmd }
 //   peerPid/peerCmd/parentCmd = the calling process, resolved from /proc at request arrival (see peer-resolve.js); when resolution fails: peerPid null and resolveError instead
 //   model  = the request body's "model" field (parsed from a copy; the forwarded body is byte-identical), or null
-//   class  = the X-Arbiter-Class request header, else 'unlabelled'
+//   class  = 'pipeline' when X-Arbiter-Ticket names a live ticket of the same class (labelOf); else the X-Arbiter-Class header, else 'unlabelled'
+//   badTicket = true when an X-Arbiter-Ticket header was sent but is not valid (labelOf)
 //   waitMs = 0 in observe mode; holdMs = time from forwarding to the end of the response; bytes = response bytes streamed to the client
 // Triggered only by incoming requests: no timers, no polls.
 
@@ -52,6 +53,50 @@ function classOf(headers) {
   const v = headers && headers['x-arbiter-class'];
   const s = Array.isArray(v) ? v[0] : v;
   return typeof s === 'string' && s.trim() ? s.trim() : 'unlabelled';
+}
+
+const TICKET_ID = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
+const TICKETS_PREFIX = '.gpu-tickets';
+
+// Liveness as gpu-arbiter.js's pidAlive: a pid that exists (or is EPERM) counts as alive.
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// Ticket files live under <instancesDir>/.gpu-tickets<.key>/<id>.json (written by gpu-arbiter.js). The key suffix is not known from the header, so every matching dir is checked.
+function findTicketFile(instancesDir, id) {
+  let names;
+  try { names = fs.readdirSync(instancesDir); } catch { return null; }
+  for (const n of names) {
+    if (n !== TICKETS_PREFIX && !n.startsWith(TICKETS_PREFIX + '.')) continue;
+    const fp = path.join(instancesDir, n, id + '.json');
+    if (fs.existsSync(fp)) return fp;
+  }
+  return null;
+}
+
+// { class, badTicket } for one request. No X-Arbiter-Ticket header: unlabelled and not flagged (legacy caller). A header naming a live ticket of the same class: pipeline. Any other ticket header: unlabelled and flagged. Only reads the ticket file; never acquires a ticket.
+function labelOf(req, { instancesDir } = {}) {
+  const headers = (req && req.headers) || {};
+  const raw = headers['x-arbiter-ticket'];
+  if (raw === undefined) return { class: 'unlabelled', badTicket: false };
+  const bad = { class: 'unlabelled', badTicket: true };
+  const id = String(Array.isArray(raw) ? raw[0] : raw).trim();
+  if (!instancesDir || !TICKET_ID.test(id)) return bad;
+  try {
+    const fp = findTicketFile(instancesDir, id);
+    if (!fp) return bad;
+    const ticket = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (!ticket || typeof ticket !== 'object') return bad;
+    if (!pidAlive(ticket.pid)) return bad;
+    const h = headers['x-arbiter-class'];
+    const cls = String((Array.isArray(h) ? h[0] : h) ?? '').trim();
+    if (ticket.cls !== cls) return bad;
+    return { class: 'pipeline', badTicket: false };
+  } catch {
+    return bad;
+  }
 }
 
 // The peer fields of an audit row: the calling process when resolved, else peerPid null with the reason it failed.
@@ -176,6 +221,7 @@ function createProxy(settings, deps = {}) {
     req.on('end', async () => {
       inFlight.count++;
       const body = Buffer.concat(chunks);
+      const label = labelOf(req, { instancesDir: settings.instancesDir });
       const peer = await peerLookup;
       const started = now();
       let bytes = 0;
@@ -185,7 +231,8 @@ function createProxy(settings, deps = {}) {
         logged = true;
         inFlight.count--;
         appendAudit(settings.instancesDir, {
-          ts: new Date(started).toISOString(), path: req.url, model: modelOf(body), class: classOf(req.headers),
+          ts: new Date(started).toISOString(), path: req.url, model: modelOf(body),
+          class: req.headers['x-arbiter-ticket'] === undefined ? classOf(req.headers) : label.class, badTicket: label.badTicket,
           status, waitMs: 0, holdMs: Math.max(0, now() - started), bytes,
           ...peerFields(peer),
         }, fsImpl);
@@ -232,6 +279,6 @@ function main(env = process.env) {
   return server;
 }
 
-module.exports = { createProxy, settingsFrom, modelOf, classOf, forwardHeaders, appendAudit, writeHeartbeat, AUDIT_FILE, HEARTBEAT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
+module.exports = { createProxy, settingsFrom, modelOf, classOf, labelOf, forwardHeaders, appendAudit, writeHeartbeat, AUDIT_FILE, HEARTBEAT_FILE, DEFAULT_PORT, DEFAULT_UPSTREAM, main };
 
 if (require.main === module) main();
