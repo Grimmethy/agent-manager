@@ -14,6 +14,29 @@ test('a developer question goes to the dev manager, then the ceo, then the owner
   assert.strictEqual(nextHolder('ceo'), 'owner');
 });
 
+test('roles for one entry report to the developer, roles across entries to the dev manager', () => {
+  const managers = {
+    reviewer: 'developer',
+    'friction-handler': 'developer',
+    'feature-request-handler': 'developer',
+    'escalation-handler': 'dev-manager',
+    merger: 'dev-manager',
+    overseer: 'dev-manager',
+    developer: 'dev-manager',
+  };
+  for (const [role, manager] of Object.entries(managers)) {
+    assert.strictEqual(nextHolder(role), manager, role);
+  }
+});
+
+test('the top of the chain is as it was: dev manager, ceo, owner', () => {
+  const chain = readChain();
+  assert.strictEqual(chain.managers['dev-manager'], 'ceo');
+  assert.strictEqual(chain.managers.ceo, 'owner');
+  assert.strictEqual(chain.top, 'owner');
+  assert.strictEqual(chain.noManager, 'ceo');
+});
+
 test('a role with no manager reports to the ceo', () => {
   assert.strictEqual(nextHolder('marketing'), 'ceo');
   assert.strictEqual(nextHolder('a-role-added-later'), 'ceo');
