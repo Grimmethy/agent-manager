@@ -398,6 +398,12 @@ while :; do
           qo.update(taskId, { history: rec.history }, { pipelineDir });
         }
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.."
+    elif hold_note="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/review-call-failure.js" classify --url "${OLLAMA_URL:-}" 2>>"$LOG_FILE")"; [[ -n "$hold_note" ]]; then
+      # Wrong model URL (2026-12-19): an 'Ollama HTTP 404' that is not Ollama's own "model ... not found" means OLLAMA_URL is not a model server (script lanes
+      # worker-tuner / worker-uiconf pointed at the GPU broker and the dashboard; every vote 404'd and the task was blocked after 5). The URL is wrong, not
+      # the task: NO reviewFailureCount increment, NO infra-requeue round, NO block; the item stays in review/ and the note names the URL
+      # (src/review-call-failure.js; a node failure prints nothing and the failure is counted as before). Pinned by scripts/review-404.test.js.
+      printf '[review-%s] %s; %s stays in review/\n' "$INSTANCE_ID" "$hold_note" "$task_id" >&2
     elif quota_resume="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$file" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
       # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a review failure
       # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in review/ and the existing per-tick

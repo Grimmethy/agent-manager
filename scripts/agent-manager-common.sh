@@ -184,6 +184,10 @@ cloud_settle_pin() {
 lane_take_review() {
   local id="${1:-}"
   [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick does its one task, never a review
+  # A script lane (provider 'script', src/lanes.js sets AGENT_MANAGER_LANE_PROVIDER=script) never reviews: its OLLAMA_URL is the service its script talks to
+  # (GPU broker, dashboard), not a model server, so every vote failed 'Ollama HTTP 404' and blocked the task (2026-12-19, worker-tuner / worker-uiconf).
+  # cloud_take_review needs no such guard: its id test only admits worker-cloud / worker-cloudN.
+  [[ "${AGENT_MANAGER_LANE_PROVIDER:-}" != "script" ]] || return 1
   [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
   [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
