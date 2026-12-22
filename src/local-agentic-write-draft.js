@@ -17,7 +17,7 @@ const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 // human -- there is no Claude fallback.
 //
 // Known limits vs. the old Claude tier (accepted trade-offs): runPlanWithTools's per-turn
-// 240s ceiling and 30s-per-command run_bash timeout (so the prompt asks for TARGETED
+// 240s ceiling (a run_bash command is ended only when stuck; the prompt still asks for TARGETED
 // checks -- py_compile on changed files, one test module -- not a full suite), a smaller
 // turn budget, and the local model being materially less reliable at agentic tool use
 // (docs/pipeline-incident-2026-07-19.md). Mitigations: the isolated worktree (a bad edit
@@ -145,7 +145,7 @@ function budgetBlockEnabled() {
 
 function buildTimeBudgetLine(timeoutMs = REQUEST_TIMEOUT_MS) {
   const seconds = Math.max(1, Math.round(Number(timeoutMs) / 1000));
-  return `TIME BUDGET: each of your turns is ONE model call that is cut off after about ${seconds} seconds on this machine; a turn that thinks or writes past that is lost entirely and counts as a failed attempt, however good the answer was going to be. Keep your thinking to a few sentences, prefer calling a tool over planning at length, and split a large change into several small edit_file calls. (The number of turns is limited separately, above; each run_bash command is cut off after ~30 s.)`;
+  return `TIME BUDGET: each of your turns is ONE model call that is cut off after about ${seconds} seconds on this machine; a turn that thinks or writes past that is lost entirely and counts as a failed attempt, however good the answer was going to be. Keep your thinking to a few sentences, prefer calling a tool over planning at length, and split a large change into several small edit_file calls. (The number of turns is limited separately, above; a run_bash command has no time limit: it is ended only when it is stuck, with no output and no disk activity, so a long command must show progress as it runs.)`;
 }
 
 // RETRY_ORIENT_TURN_LIMIT (2026-09-15, brain-dump bd-1789433484128, "pipeline hardening
@@ -588,7 +588,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
         ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
         : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
-    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and time out after ~30 seconds each, so run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
+    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), so let a test run to completion and do not wrap it in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
     'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
@@ -632,7 +632,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     'If RESOLUTION: implemented -- follow with a short (2-4 sentence) plain-English summary of what you did.',
     ...(Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length ? [
-      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check.',
+      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check. ' + failsBeforeInstruction(),
     ] : []),
     '',
     'If RESOLUTION: no-changes-needed -- follow with a short summary, then an "Already covered:" block: one line per concrete object the request names, as `<object> -- <path>:<symbol>`. If you cannot fill in a real file:symbol for every object, it is NOT no-changes-needed.',
@@ -982,15 +982,17 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     }
     // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
     // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
-    const followNote = !uncapped ? checkFollowUpNote(task, result) : '';
-    const followLeft = LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
+    const followNote = checkFollowUpNote(task, result);
+    // An uncapped run (claude-*) gets the same pass with no turn cap and the repeat stop: runLimits(task, carry, true). A capped run keeps its turns-left budget.
+    const followLeft = uncapped ? Infinity : LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
+    const followLimits = uncapped ? runLimits(task, carry, true) : { maxTurns: followLeft, leafMustEdit: leafDecomposeLocked(task) };
     if (followNote && followLeft > 0) {
       const followSink = {};
       let followed = null;
       try {
         followed = await recordIfThrows(runPlan({
           prompt: `${runPrompt}\n\n${followNote}`,
-          maxTurns: followLeft,
+          ...followLimits,
           source: task.source,
           taskId: task.id,
           stage: 'agentic-write',
@@ -1000,7 +1002,6 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
           forceSummaryOnCap: true,
           orientTurnLimit,
-          leafMustEdit: leafDecomposeLocked(task),
         }), followSink, (partial) => modelStatsSafe(recordModelCall, {
           taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
           startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
@@ -1054,10 +1055,11 @@ function isPrematureBudgetExhausted(result, maxTurns) {
 // gets one more pass before review (owner 2026-12-15, first-pass stage 1: 12 of 40 rejected code drafts had a could-not-check line against 18 of 395 approved;
 // in 4 cases the draft claimed passing tests that the review's own run showed failing). Pure: result -> the note for that pass, or ''.
 const SANDBOX_LIMIT_RE = /\b(network|internet|offline|online|root|sudo|another machine|other machine|remote|browser|gpu|credentials?|secrets?|api[ -]?keys?|tokens?|live|production|server|service|dashboard|owner|human|person|phone)\b/i;
+const NOT_RUN_RE = /--\s*could not check\s*--|could not check|not run|not checked|unverified/i;
 function couldNotCheckLines(text) {
   const out = [];
   for (const line of String(text || '').split('\n')) {
-    if (!/--\s*could not check\s*--/i.test(line) && !/could not check/i.test(line)) continue;
+    if (!NOT_RUN_RE.test(line)) continue;
     if (!/^\s*(?:[-*]|\d+[.)])\s+/.test(line)) continue;
     if (SANDBOX_LIMIT_RE.test(line.replace(/--\s*could not check\s*--/i, ''))) continue;
     out.push(line.trim());
@@ -1073,6 +1075,10 @@ function editedAfterLastRun(toolCallLog) {
   });
   return lastEdit > -1 && lastEdit > lastRun;
 }
+// Shared by the follow-up note and the implement prompt: how to check a fails-before Acceptance line without any git write.
+function failsBeforeInstruction() {
+  return 'For an Acceptance line that says the test must fail before the change (fails-before): copy each old file with `git show HEAD:<path>` into a new, empty temp folder (for a new module, copy the tree without that module into it), and run the test there. Use a generated folder name, never an absolute path.';
+}
 function checkFollowUpNote(task, result) {
   if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
   const text = String((result && (result.response || result.text || result.summary)) || '');
@@ -1083,6 +1089,7 @@ function checkFollowUpNote(task, result) {
   return [
     lines.length ? `Your Acceptance block says could not check for ${lines.length} line(s) that this sandbox can run:\n${lines.map((l) => `- ${l}`).join('\n')}\nRun those checks now with run_bash and report the real result.` : '',
     stale ? 'Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.' : '',
+    failsBeforeInstruction(),
     'Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.',
   ].filter(Boolean).join('\n');
 }

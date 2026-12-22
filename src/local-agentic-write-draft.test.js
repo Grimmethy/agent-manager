@@ -902,7 +902,11 @@ test('TIME BUDGET line: buildTimeBudgetLine states the ceiling in seconds for 24
   const line = buildTimeBudgetLine(240000);
   assert.match(line, /Keep your thinking to a few sentences/);
   assert.match(line, /several small edit_file calls/);
-  assert.match(line, /~30 s/);
+  assert.match(line, /no time limit: it is ended only when it is stuck/);
+  assert.match(line, /must show progress as it runs/);
+  const prompt = freshModule().buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'the ask' } });
+  assert.match(prompt, /processor time does not count/);
+  assert.match(prompt, /do not pipe a long test run through `\| tail`/);
 });
 
 test('TIME BUDGET line: with the switch on the prompt gains exactly that line, after the TURN BUDGET line, using the lane ceiling', async () => {
@@ -1206,6 +1210,7 @@ async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list
   try {
     return await heldRepo(async () => {
       const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
       const task = { id: 'follow-1', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
       const calls = [];
       const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
@@ -1224,6 +1229,24 @@ test('could-not-check helpers: a runnable line is found, a sandbox limit is not,
   assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
   assert.equal(editedAfterLastRun([{ tool: 'read_file' }]), false);
   assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('not-run widening: not run, not checked and unverified list lines are found; a sandbox-limit line is not', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
+  assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+});
+
+test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
+  const { checkFollowUpNote, buildWriteAgenticPrompt } = freshModule();
+  const note = checkFollowUpNote({ acceptanceCriteria: ['a'] }, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  assert.match(note, /git show HEAD:/);
+  assert.match(note, /new, empty temp folder/);
+  assert.doesNotMatch(note, /revert|checkout|stash|commit|branch/i);
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /git show HEAD:/);
+  assert.match(text, /new, empty temp folder/);
 });
 
 test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
@@ -1276,4 +1299,36 @@ test('write tier: a follow-up pass that gives no RESOLUTION keeps the first resu
   ]);
   assert.equal(calls.length, 2);
   assert.match(String(res.response), /could not check/);
+});
+
+let followModel = null;
+async function withLocalModel(model, fn) {
+  followModel = model;
+  try { return await fn(); } finally { followModel = null; }
+}
+
+test('an uncapped claude-* lane with a not-run Acceptance line gets exactly one extra pass, with no turn cap and the repeat stop', async () => {
+  const { CARRY_REPEAT_STOP } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const { calls, res } = await withLocalModel('claude-haiku-5-5', () => followUpRun([
+    { response: notRun, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].maxTurns, Infinity);
+  assert.equal(calls[1].repeatStop, CARRY_REPEAT_STOP);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+});
+
+test('a line naming a real sandbox limit gets no extra pass on an uncapped lane', async () => {
+  const limit = await withLocalModel('claude-haiku-5-5', () => followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- not run -- no network here\n', turnsUsed: 6, toolCallLog: [] }]));
+  assert.equal(limit.calls.length, 1);
+});
+
+test('a local lane with no turns left gets no extra pass', async () => {
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const spent = await withLocalModel('ornith:35b', () => followUpRun([{ response: notRun, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]));
+  assert.equal(spent.calls.length, 1);
 });

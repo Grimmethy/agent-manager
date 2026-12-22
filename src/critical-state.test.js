@@ -245,6 +245,27 @@ test('command line: status, set-task, a refused set exits 3, clear', () => withI
   assert.equal(run('bogus').code, 2);
 }));
 
+test('clear with an id keeps the other items; an unknown id clears nothing and leaves the file bytes unchanged', () => withInstances((dir) => {
+  for (const id of ['adhoc-a-1', 'adhoc-b-2', 'adhoc-c-3']) cs.setCritical(owner('task', id), dir, NOW);
+  assert.equal(cs.clearCritical(dir, 'adhoc-b-2').cleared.id, 'adhoc-b-2');
+  assert.deepEqual(ids(cs.readCriticalList(dir)), ['adhoc-a-1', 'adhoc-c-3']);
+  const file = path.join(dir, cs.FILE_NAME);
+  const before = fs.readFileSync(file);
+  assert.deepEqual(cs.clearCritical(dir, 'no-such-id'), { ok: true, cleared: null });
+  assert.deepEqual(fs.readFileSync(file), before);
+}));
+
+test('command line: clear <id> keeps the others, reports the removed one and what remains', () => withInstances((dir) => {
+  const cli = path.join(__dirname, 'critical-state.js');
+  const run = (...args) => { const r = spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir, AGENT_MANAGER_PIPELINE_DIR: dir }, encoding: 'utf8' }); return { code: r.status, out: JSON.parse(r.stdout.trim().split('\n').pop()) }; };
+  for (const id of ['adhoc-a-1', 'adhoc-b-2', 'adhoc-c-3']) assert.equal(run('set-task', id, '--by', 'operator-ui').code, 0);
+  const r = run('clear', 'adhoc-b-2', '--by', 'operator-ui');
+  assert.equal(r.code, 0);
+  assert.deepEqual([r.out.ok, r.out.cleared.id], [true, 'adhoc-b-2']);
+  assert.deepEqual(r.out.remaining.map((i) => i.id), ['adhoc-a-1', 'adhoc-c-3']);
+  assert.deepEqual(run('status').out.items.map((i) => i.id), ['adhoc-a-1', 'adhoc-c-3']);
+}));
+
 test('cli status: empty state is { ok, critical: null, items: [], suggestions: [] } with keys in that order', () => withInstances((dir) => {
   let printed = '';
   assert.equal(cs.cli(['status'], { out: (s) => { printed += s; }, pipelineDir: dir }), 0);

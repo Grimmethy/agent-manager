@@ -299,6 +299,26 @@ test('P-2: an absolute path counts as its path under the repo, and a path outsid
   assert.deepEqual(plannedNewNonRustModules(outside, dir), []);
 });
 
+test('withP2Line returns the same text ensureP2Line does for a plan that needs the line', () => {
+  const { withP2Line, ensureP2Line } = require('./plan-principles.js');
+  const ids = ['P-1', 'P-2', 'P-5'];
+  const out = withP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ids });
+  assert.equal(out, ensureP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ids }).text);
+  assert.notEqual(out, NEW_JS_PLAN);
+  assert.match(out, /^P-2: /m);
+});
+
+test('withP2Line returns the plan unchanged when no new non-Rust module is planned', () => {
+  const { withP2Line } = require('./plan-principles.js');
+  const testOnly = NEW_JS_PLAN.replace('Create src/widget-cache.js', 'Edit the cache').replace(/src\/widget-cache\.js/g, 'the cache');
+  assert.equal(withP2Line(testOnly, { repoRoot: dir, knownIds: ['P-1', 'P-2'] }), testOnly);
+});
+
+test('withP2Line throws a TypeError when knownIds is omitted, rather than swallowing it', () => {
+  const { withP2Line } = require('./plan-principles.js');
+  assert.throws(() => withP2Line(NEW_JS_PLAN, { repoRoot: dir }), TypeError);
+});
+
 test('P-2: a section-only answer after a send-back gets the P-2 line on the appended plan', async () => {
   fs.writeFileSync(path.join(dir, 'package.json'), '{}');
   const first = `${NEW_JS_STEPS}\nCRITERIA:\n- the test passes\n`;

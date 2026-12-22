@@ -1,18 +1,23 @@
-"""GET /api/critical, POST /api/critical, POST /api/critical/clear: the one critical task or feature (feature critical-state, FF-3).
+"""GET /api/critical, POST /api/critical, POST /api/critical/clear: the critical items list (up to five) and suggestions (feature critical-state, FF-21).
 
-Owner, 2026-12-01: only one task or feature can be critical at a time; it is a higher priority than premium and cannot be queued in sequence.
+Owner, 2026-12-01 / list, 2026-12-19: up to five tasks or features can be critical at once; the list is a higher priority than premium and is a claim
+order only (it does not switch lanes or override any other rule). Only the owner (setBy == "operator-ui", or the load-spike trigger for tasks) adds;
+everyone else's POST is recorded as a suggestion and answered 409 with a reason.
 
-GET answers {ok, critical: null | {type, id, setAt, setBy}}.
-POST takes {"type": "task" | "feature", "id": "<task id or feature slug>", "by": "<who>" (optional)}: 200 with {ok: true, state} when the slot was
-free (or already held that same thing); 409 with {ok: false, refused: true, current, error} when another task or feature holds it (the error names
-it: the page shows that text where the person clicked); 400 for a body that is not usable.
-POST /api/critical/clear empties the slot and answers {ok: true, cleared: the old slot or null}.
+GET answers {ok, critical: items[0] | null, items: list of up to five {type, id, setAt, setBy, project?}, suggestions: list of {type, id, setAt, setBy}}.
+POST takes {"type": "task" | "feature", "id": "<task id or feature slug>", "by": "<who>" (optional)}: 200 with {ok: true, state} when the item was
+added (or already listed, unchanged); 409 with {ok: false, refused: true, current, items, error} when the list is full (the error names every listed
+item so the page shows what to clear); 409 with {ok: false, refused: true, suggested: true, error} when the caller is not the owner (the item is
+recorded as a suggestion); 400 for an unusable body.
+POST /api/critical/clear with {"id": "<task id or feature slug>"} removes that one item and answers {ok: true, cleared: the removed item}. An id is
+required (400 without one). An id that is not on the list is still ok with cleared null.
 
 The rules live in src/critical-state.js only: every route runs `node src/critical-state.js <command>`, so the two languages cannot drift. Lanes read
-the slot at their claim tick; nothing here polls or keeps a timer, and nothing here switches a lane on or changes what a lane may claim.
+the list at their claim tick; nothing here polls or keeps a timer, and nothing here switches a lane on or changes what a lane may claim.
 """
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -23,6 +28,8 @@ critical_state_bp = Blueprint("critical-state-bp", __name__)
 CRITICAL_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "critical-state.js"
 NODE_TIMEOUT_S = 15
 TYPES = {"task": "set-task", "feature": "set-feature"}
+# The same shape the JS side accepts (src/critical-state.js ID_RE). A leading dash is refused: the CLI would read it as a flag and clear every item.
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,299}")
 
 
 def _run_node(*args):
@@ -49,11 +56,24 @@ def status(run=None):
     data, code, err = _answer(run, "status")
     if data is None or code != 0:
         return {"ok": False, "error": err or (data or {}).get("error") or "status failed"}, 500
-    return data, 200
+    items = data.get("items")
+    suggestions = data.get("suggestions")
+    return {
+        "ok": data.get("ok", True) is True,
+        "critical": data.get("critical"),
+        "items": items if isinstance(items, list) else [],
+        "suggestions": suggestions if isinstance(suggestions, list) else [],
+    }, 200
 
 
 def set_critical(body, run=None):
-    """(payload, http status) for a POST body."""
+    """(payload, http status) for a POST body.
+
+    Adds one item to the critical list (up to five). Returns 200 on success,
+    409 when the list is full or the caller is not the owner, 400 for an
+    unusable body. The payload carries the full list when refused so the page
+    can show what to clear.
+    """
     if not isinstance(body, dict) or body.get("type") not in TYPES:
         return {"ok": False, "error": 'type must be "task" or "feature"'}, 400
     ident = body.get("id")
@@ -73,8 +93,14 @@ def set_critical(body, run=None):
     return {"ok": False, "error": str(data.get("error") or err or "not set")}, 400
 
 
-def clear(run=None):
-    data, code, err = _answer(run, "clear")
+def clear(ident, run=None):
+    """Remove the item with this id from the list.
+
+    The JS side answers {ok, cleared} where cleared is the removed item or null
+    (for an id not on the list). Returns (payload, 200) on success, (payload,
+    500) when the JS command fails or answers unexpectedly.
+    """
+    data, code, err = _answer(run, "clear", ident)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500
     return data, 200
@@ -94,5 +120,10 @@ def api_critical_set():
 
 @critical_state_bp.route("/api/critical/clear", methods=["POST"])
 def api_critical_clear():
-    payload, code = clear()
+    body = request.get_json(silent=True)
+    ident = body.get("id") if isinstance(body, dict) else None
+    ident = ident.strip() if isinstance(ident, str) else ""
+    if not ID_RE.fullmatch(ident):
+        return jsonify({"ok": False, "error": "id is needed: a task id or a feature slug"}), 400
+    payload, code = clear(ident)
     return jsonify(payload), code

@@ -89,7 +89,7 @@ const { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFi
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { searchTasksAllProjects, taskSummary, formatTaskHistory, windowSectionText, readTaskTool, candidateTaskFiles, archivedTaskFiles, searchTasksTool, queueReviewedTaskTool, READ_TASK_SECTIONS, MAX_SEARCH_TASK_RESULTS } = require('./local-tool-task-tools.js');
 const { findHubByLabel } = require('./hub-label-lookup.js');
-const { withToolTimeout } = require('./tool-timeout-log.js');
+const { runToolHandler } = require('./tool-timeout-log.js');
 const { searchSearxng } = require('./search/searxng-client.js');
 const { fetchWeb } = require('./web-fetch.js');
 
@@ -763,10 +763,13 @@ function withGrepDirsHint(tools) {
 // readOnlyRoots: sibling repos the implement pass may read but not write -- they are NOT in allowedRoots here (so write_file/edit_file refuse them) and run_bash
 // mounts them read-only.
 function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
+  const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots });
+  // A drafting command ends itself only when stuck (runBashTool), so executeToolCalls puts no tool time limit on it: that limit would discard the result of a long test.
+  runBash.endsOnlyWhenStuck = true;
   return {
     write_file: (args) => writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }),
     edit_file: (args) => editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }),
-    run_bash: (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots }),
+    run_bash: runBash,
     queue_reviewed_task: (args) => queueReviewedTaskTool(pipelineDir, { title: args.title, description: args.description }),
   };
 }
@@ -1329,8 +1332,7 @@ async function executeToolCalls(assistantMessage, toolCalls, toolHandlers, messa
       result = { error: `unknown tool: ${name}. Available tools: ${Object.keys(toolHandlers).join(', ')}.` };
     } else {
       try {
-        const runWithTimeout = withToolTimeout({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler: () => handler(args) });
-        result = await runWithTimeout();
+        result = await runToolHandler({ tool: name, limitMs: REQUEST_TIMEOUT_MS, handler, args });
       } catch (e) {
         result = { error: `tool ${name} failed: ${e.message}` };
       }

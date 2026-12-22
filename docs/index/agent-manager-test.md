@@ -73,6 +73,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/hub-priority-sibling-deps.test.js` -- Unit tests for the hub-priority sibling-dependency gating, checking that hubHasUnmergedEarlierSibling blocks or allows hub children based on stacked branches, dependsOn, and sibling status.
 - `test/hub-retire-gate.test.js` -- Tests for the evaluateRetire function in src/hub-retire-gate.js, checking that it returns the correct retire, ask-owner, or wait outcome for various sets of pieces.
 
+## llama
+
+- `test/llama-spec.test.js` -- The file is a Node.js test suite containing three tests that check the argv, environment variables, and ready-message pattern produced by a 'llamaSpec' builder, and that confirm the measurement script re-exports that builder.
+- `test/llama-supervisor.test.js` -- This file contains tests for a llama-server supervisor, covering argument construction, state transitions (idle, loading, loaded, failed), conflict handling, and unload behavior, using a fake spawn and local fake servers.
+
 ## local
 
 - `test/local-client-record.test.js` -- Tests that verify the local client records model call statistics only for calls its callers don't record themselves, exactly once and best-effort.
@@ -253,6 +258,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/sweep-zero-hit-arch-import.test.js` -- Its test suite checks that the sweep function closes zero-hit arch_import tasks in the blocked and parked queues as no-ops, and leaves other tasks alone.
 - `test/test-pinned-lane-off.js` -- Tests that verify the pinned-lane feature's behavior when turned off, covering task-state logging, meter handling, and gateway settling.
 - `test/transcript-index-facts.test.js` -- This test file checks the helper functions in 'src/transcript-index-facts.js', which extract Feature Forge calls, queued tasks, repo file edits, design docs, and validated decisions from transcripts.
+- `test/usage-headers.test.js` -- This test file checks that a usage-headers helper produces valid X-AM-Consumer, Task-Class, and Task-Id headers and that gateway-calling modules in src reference that helper, except for an explicit allowlist.
 - `test/validate-resolution.test.js` -- Tests that verify a resolution verdict's 'yes' answers are grounded in literal quotes, hashes, and file:line references from the evidence pack.
 - `test/verification-gate-route.test.js` -- Tests for the verification gate route helpers, checking that gate summaries render failures correctly and that failure types are classified properly.
 - `test/web-research.test.js` -- This acceptance test checks that the web-research lane answers a Node.js version question by logging real SearXNG search and web_fetch tool calls, skipping if Ollama or SearXNG isn't running.

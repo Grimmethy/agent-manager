@@ -311,7 +311,12 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
     print({ ok: true, critical: items[0] || null, items, suggestions: readSuggestions(pipelineDir) });
     return 0;
   }
-  if (cmd === 'clear') { print(clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined)); return 0; }
+  if (cmd === 'clear') {
+    // cleared = the item removed (or null), remaining = every item still listed after the clear.
+    const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined);
+    print({ ok: r.ok, cleared: r.cleared, remaining: readCriticalList(pipelineDir) });
+    return 0;
+  }
   if (cmd === 'set-task' || cmd === 'set-feature') {
     const r = setCritical({ type: cmd === 'set-task' ? 'task' : 'feature', id: arg, setBy }, pipelineDir, now());
     print(r);
