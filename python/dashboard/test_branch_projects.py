@@ -41,6 +41,9 @@ class ProjectsCase(unittest.TestCase):
         ]
         with branch_projects._lock:
             self._saved = dict(branch_projects._state)
+            for info in branch_projects._retry.values():
+                info["timer"].cancel()
+            branch_projects._retry.clear()
             branch_projects._state.update({"cache": {}, "thread": None})
             branch_projects._queue[:] = []
             branch_projects._current["root"] = None
@@ -124,7 +127,7 @@ class ProjectsCase(unittest.TestCase):
             self.join()
         self.assertEqual([r["branch"] for r in rows], ["agent/g1"])
         self.assertEqual(pending, [])
-        self.assertEqual(sorted(calls), sorted([self.roots["beta"], self.roots["gamma"]]), "each project computed once; the failure waits for the TTL")
+        self.assertEqual(sorted(calls), sorted([self.roots["beta"], self.roots["gamma"]]), "each project computed once; the failure waits for its backoff retry")
 
     def test_other_projects_use_their_own_repo_and_pipeline_dir(self):
         seen = {}

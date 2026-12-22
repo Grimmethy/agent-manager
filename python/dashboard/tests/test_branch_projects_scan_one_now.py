@@ -36,6 +36,9 @@ class ScanOneNowTests(unittest.TestCase):
             branch_projects._current['root'] = None
             branch_projects._requested.clear()
             branch_projects._served.clear()
+            for info in branch_projects._retry.values():
+                info['timer'].cancel()
+            branch_projects._retry.clear()
         self.fake_app = types.ModuleType('app')
         project = {'label': 'proj', 'repoRoot': ROOT, 'pipelineDir': ROOT, 'active': False}
         patches = [

@@ -26,6 +26,7 @@ _queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
 _current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
 _requested = {}  # real repo root -> how many scan_one_now asks were made (guarded by _lock)
 _served = {}  # real repo root -> the _requested count the last finished scan started with (guarded by _lock)
+_retry = {}  # real repo root -> {"delay": next retry delay s, "due": epoch the retry is due, "timer": threading.Timer} (guarded by _lock)
 _scan_done = threading.Condition(_lock)  # notified whenever a scan result is stored in _served
 
 # Per-project scan timeout: a single project's git fetch + per-branch work must finish within this window
@@ -128,10 +129,11 @@ def _pop_next():
 def _scan_bounded(repo_root, pipeline_dir):
     """Run one project's scan with a timeout. Returns (branches, error) tuple.
 
-    On timeout or exception, returns ([], error_string) so the queue keeps moving. The
+    On timeout or exception, returns (None, error_string): None, not [], so the caller keeps the previous list
+    instead of mistaking the failure for an empty result, and the queue keeps moving. The
     background thread for a timed-out scan is daemon and will be reaped by the interpreter;
     we do not wait for it. This is intentional: a stuck git fetch must not block the whole
-    tab. The project will be retried at the next TTL."""
+    tab. The project is retried on a backoff (see _schedule_retry_locked)."""
     import app
     result = {"branches": None, "error": None}
 
@@ -143,21 +145,44 @@ def _scan_bounded(repo_root, pipeline_dir):
             result["branches"] = branches
             result["error"] = None
         except Exception as e:  # noqa: BLE001
-            result["branches"] = []
+            result["branches"] = None
             result["error"] = f"{type(e).__name__}: {e}"
 
     t = threading.Thread(target=_target, daemon=True)
     t.start()
     t.join(timeout=BRANCH_SCAN_TIMEOUT_S)
     if t.is_alive():
-        return [], f"Scan timed out after {BRANCH_SCAN_TIMEOUT_S}s"
+        return None, f"Scan timed out after {BRANCH_SCAN_TIMEOUT_S}s"
     return result["branches"], result["error"]
+
+
+_RETRY_FIRST_S = 60.0
+
+
+def _cancel_retry_locked(root):
+    """Drop any pending retry for one root (its scan succeeded). Caller holds _lock."""
+    info = _retry.pop(root, None)
+    if info and info.get("timer") is not None:
+        info["timer"].cancel()
+
+
+def _schedule_retry_locked(root):
+    """After a failed scan: one-shot threading.Timer that re-queues the root through request_refresh. The delay starts at 60 s, doubles on each failure and is capped at
+    _ttl_seconds(). Caller holds _lock."""
+    info = _retry.get(root) or {"delay": _RETRY_FIRST_S}
+    if info.get("timer") is not None:
+        info["timer"].cancel()
+    delay = min(info["delay"], _ttl_seconds())
+    timer = threading.Timer(delay, request_refresh, args=(root,))
+    timer.daemon = True
+    timer.start()
+    _retry[root] = {"delay": min(delay * 2, _ttl_seconds()), "due": time.time() + delay, "timer": timer}
 
 
 def _refresh_stale(projects=None):
     """Background thread body: drain the queue, recomputing one project at a time until it is empty. Optional `projects` are enqueued first. The thread slot is cleared in the
-    same lock hold that finds the queue empty, so a request that enqueues meanwhile either lands in this drain or starts a new thread. A failure stamps the entry anyway
-    (keeping any previous list) so a broken repo is retried at the next TTL, not on every request."""
+    same lock hold that finds the queue empty, so a request that enqueues meanwhile either lands in this drain or starts a new thread. A failure keeps the previous list and leaves its stamp, and schedules a backoff retry
+    (see _schedule_retry_locked)."""
     import event_stream
     me = threading.current_thread()
     if projects:
@@ -173,8 +198,16 @@ def _refresh_stale(projects=None):
                 print(f"[branches] project {p['label']} failed (non-fatal): {err}", file=sys.stderr)
             with _lock:
                 previous = _state["cache"].get(p["repoRoot"]) or {}
+                if err is None:
+                    stamp = time.time()
+                    _cancel_retry_locked(p["repoRoot"])
+                else:
+                    # keep the last good list and its stamp: the entry stays due, and the retry timer re-queues the root on a backoff
+                    branches = previous.get("branches") or []
+                    stamp = previous.get("at", 0.0)
+                    _schedule_retry_locked(p["repoRoot"])
                 _state["cache"][p["repoRoot"]] = {
-                    "at": time.time(),
+                    "at": stamp,
                     "branches": branches,
                     "error": err,
                     "pipelineDir": p["pipelineDir"],
@@ -270,7 +303,9 @@ def other_project_branches(active_root, prefer_root=None):
     ttl, now = _ttl_seconds(), time.time()
     with _lock:
         cache = dict(_state["cache"])
-        stale = [p for p in others if now - (cache.get(p["repoRoot"]) or {}).get("at", 0.0) >= ttl]
+        stale = [p for p in others
+                 if now - (cache.get(p["repoRoot"]) or {}).get("at", 0.0) >= ttl
+                 and (_retry.get(p["repoRoot"]) or {}).get("due", 0.0) <= now]
         _enqueue_locked(stale, prefer_root)
         _ensure_thread_locked()
     result, pending = [], []
