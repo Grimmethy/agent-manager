@@ -53,6 +53,8 @@ class PureTest(unittest.TestCase):
 
     def test_status_and_clear_pass_the_answer_through_and_a_broken_command_is_a_500(self):
         self.assertEqual(route.status(run=fake_run('{"ok": true, "critical": null}')), ({"ok": True, "critical": None}, 200))
+        full = {"ok": True, "critical": {"type": "task", "id": "t1"}, "items": [{"type": "task", "id": "t1"}], "suggestions": [{"type": "feature", "id": "f"}]}
+        self.assertEqual(route.status(run=fake_run(json.dumps(full))), (full, 200))
         self.assertEqual(route.status(run=fake_run("", 1, "boom"))[1], 500)
         self.assertEqual(route.clear(run=fake_run('{"ok": true, "cleared": null}')), ({"ok": True, "cleared": None}, 200))
         self.assertEqual(route.clear(run=fake_run("not json"))[1], 500)
@@ -75,7 +77,7 @@ class EndToEndTest(unittest.TestCase):
         def post(kind, ident, by="operator-ui"):
             return self.client.post("/api/critical", json={"type": kind, "id": ident, "by": by})
 
-        self.assertEqual(self.client.get("/api/critical").get_json(), {"ok": True, "critical": None})
+        self.assertEqual(self.client.get("/api/critical").get_json(), {"ok": True, "critical": None, "items": [], "suggestions": []})
         res = post("feature", "feature-a")
         self.assertEqual(res.status_code, 200)
         self.assertEqual((res.get_json()["state"]["type"], res.get_json()["state"]["id"], res.get_json()["state"]["setBy"]), ("feature", "feature-a", "operator-ui"))
@@ -89,7 +91,11 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(sixth.status_code, 409)
         self.assertIn("feature feature-a", sixth.get_json()["error"])
         self.assertIn("adhoc-x-5", sixth.get_json()["error"])
-        self.assertEqual(self.client.get("/api/critical").get_json()["critical"]["id"], "feature-a")
+        status = self.client.get("/api/critical").get_json()
+        self.assertEqual(status["critical"]["id"], "feature-a")
+        self.assertEqual([i["id"] for i in status["items"]], ["feature-a", "adhoc-x-2", "adhoc-x-3", "adhoc-x-4", "adhoc-x-5"])
+        self.assertEqual(status["critical"], status["items"][0])
+        self.assertEqual([s["id"] for s in status["suggestions"]], ["adhoc-x-1796000000001"])
         self.assertEqual(post("feature", "feature-a").status_code, 200, "the same thing again is fine")
         cleared = self.client.post("/api/critical/clear").get_json()
         self.assertEqual(cleared["cleared"]["id"], "feature-a")

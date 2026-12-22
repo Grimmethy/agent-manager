@@ -328,11 +328,12 @@ function markPremiumEmpty(pipelineDir, { role = 'worker', lane = null, now = new
 
 // Borrow tasks from a specific project. `project` is one of the objects returned by poolProjects() / registeredProjects() / premiumProjects()
 // (shape: { label, repoRoot, pipelineDir, domainsPath, applyRepoRoot, grepDirs }). `opts` accepts:
-//   - onlyCritical: when true, only return tasks that cover the critical slot (task.id, hubIdForTask(task), or task.hubPieceOf matches the slot id).
-//     Requires criticalTaskId in opts.
-//   - criticalTaskId: the critical task id (used with onlyCritical to filter).
+//   - onlyCritical: when true, only return tasks covered by ANY item of the critical list (critical-state.js readCriticalList: a listed task, a piece
+//     of its hub, or a task of a listed feature), ordered by list position (item 1's rows first), then mtime/id.
+//   - criticalTaskId: optional extra task id, added to the list when it is not already listed.
+//   - criticalPipelineDir: optional dir the list is read from (default the HOME pipeline, AGENT_MANAGER_PIPELINE_DIR).
 // Returns an array of task objects read from the project's queue (pending, review, adhoc stages in that order). Empty array when the project has no
-// claimable work or when onlyCritical is true and no task matches the critical slot.
+// claimable work or when onlyCritical is true and no task is covered by a listed item (or nothing is listed).
 //
 // ---- stalled reviews (2026-11-10) ----
 // A record can sit in some project's queue/review/ with nobody reviewing it: 2026-11-10 a premium pf-backend record waited 22+ minutes because every reviewer
@@ -431,7 +432,7 @@ function premiumMayRunUnderPressure({ state, hasPremiumReview, env = process.env
 }
 
 // -> { set: {KEY: value}, unset: [KEY] } for running ONE invocation in `project`'s context from a lane whose home instances dir is
-// `homeInstancesDir`.
+// `homeInstancesDir`. AGENT_MANAGER_APPLY_MODE is 'dedicated' only when project.applyMode is exactly 'dedicated'; otherwise it is unset.
 function poolEnvFor(project, homeInstancesDir) {
   const set = {
     AGENT_MANAGER_REPO_ROOT: project.repoRoot,
@@ -442,6 +443,7 @@ function poolEnvFor(project, homeInstancesDir) {
   };
   const unset = [];
   if (project.applyRepoRoot) set.AGENT_MANAGER_APPLY_REPO_ROOT = project.applyRepoRoot; else unset.push('AGENT_MANAGER_APPLY_REPO_ROOT');
+  if (project.applyMode === 'dedicated') set.AGENT_MANAGER_APPLY_MODE = 'dedicated'; else unset.push('AGENT_MANAGER_APPLY_MODE');   // exact match only: any other value (or none) is cleared so an inherited value cannot carry over
   if (project.grepDirs) set.AGENT_MANAGER_GREP_DIRS = project.grepDirs; else unset.push('AGENT_MANAGER_GREP_DIRS');
   return { set, unset };
 }
@@ -453,8 +455,8 @@ function poolEnvArgs(project, homeInstancesDir) {
 }
 
 // borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue (pending, review, adhoc stages), oldest-first (file mtime,
-// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the task that isCritical() covers for opts.criticalTaskId (the task itself, or a
-// piece of its hub). opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
+// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the tasks isCritical() covers for EVERY item of
+// readCriticalList() (plus opts.criticalTaskId when given), sorted by criticalRank so the first-listed item is borrowed first. opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
 //
 // When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
 // pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
@@ -490,14 +492,27 @@ function borrowFromProject(project, opts = {}) {
     }
     rows.sort((a, b) => a.mtime - b.mtime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let picked = rows;
+    let criticalList = [];
     if (onlyCritical) {
-      if (!criticalTaskId) return [];
-      const { isCritical } = require('./critical-state.js');
-      const slot = { type: 'task', id: String(criticalTaskId) };
-      picked = rows.filter((r) => isCritical({ ...r.rec, id: r.id }, slot, { pipelineDir: entry.pipelineDir }));
+      const { readCriticalList, criticalRank, compareCriticalRank } = require('./critical-state.js');
+      // The critical list is global (one file for the machine, or the HOME pipeline's instances dir), never the borrowed project's own.
+      const listDir = opts.criticalPipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT;
+      criticalList = readCriticalList(listDir);
+      if (criticalTaskId && !criticalList.some((item) => item.type === 'task' && item.id === String(criticalTaskId))) {
+        criticalList = [...criticalList, { type: 'task', id: String(criticalTaskId) }];
+      }
+      if (!criticalList.length) return [];
+      const ctx = { pipelineDir: entry.pipelineDir, cache: new Map() };
+      // Rank each row by the first listed item isCritical() says covers it (Infinity = not covered, dropped); Array#sort is stable, so equal ranks keep
+      // the mtime-then-id order.
+      picked = rows
+        .map((r) => ({ r, rank: criticalRank({ ...r.rec, id: r.id }, criticalList, ctx) }))
+        .filter((x) => x.rank !== Infinity)
+        .sort((a, b) => compareCriticalRank(a.rank, b.rank))
+        .map((x) => x.r);
     }
     const tasks = picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
-    if (onlyCritical && tasks.length === 0 && criticalTaskId) {
+    if (onlyCritical && tasks.length === 0 && criticalList.length) {
       // Borrow failed: could not find any task matching the critical slot in this project.
       // Write a history event to the home project so the failure is visible alongside other audit trails.
       try {
@@ -505,7 +520,8 @@ function borrowFromProject(project, opts = {}) {
         if (homePipelineDir) {
           const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
           require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
-            criticalTaskId,
+            criticalTaskId: criticalTaskId || criticalList[0].id,
+            criticalIds: criticalList.map((item) => item.id),
             criticalProject: entry.label || path.basename(entry.pipelineDir),
             homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
             timestamp: new Date().toISOString(),

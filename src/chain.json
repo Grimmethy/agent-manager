@@ -1,6 +1,12 @@
 {
   "managers": {
     "developer": "dev-manager",
+    "reviewer": "developer",
+    "friction-handler": "developer",
+    "feature-request-handler": "developer",
+    "escalation-handler": "dev-manager",
+    "merger": "dev-manager",
+    "overseer": "dev-manager",
     "dev-manager": "ceo",
     "ceo": "owner"
   },

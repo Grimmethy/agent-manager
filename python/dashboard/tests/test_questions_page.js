@@ -161,7 +161,7 @@ test('a send with no reply is given up at 5 seconds with the answer kept', async
 test('a question a lane holds says why and takes no action', async () => {
   const p = await page([question({ where: 'working' })], ok);
   assert.match(p.card().textContent, /A lane is working on this question now/);
-  assert.deepStrictEqual(p.card().querySelectorAll('button').map((b) => b.disabled), [true, true, true]);
+  assert.deepStrictEqual(p.card().querySelectorAll('button').map((b) => b.disabled), [true, true, true, true]);
 });
 
 test('the owner is at the top, so a question the owner holds has no pass up', async () => {
@@ -187,4 +187,28 @@ test('an answer the chat did not get is listed with the reason and takes no answ
   assert.match(text, /Answered, but the chat has not got the answer: the chat plugin did not answer/);
   assert.doesNotMatch(text, /Waiting on you/);
   assert.equal(p.button('Send answer'), undefined);
+});
+
+test('a question the owner holds can be closed with a typed reason', async () => {
+  const p = await page([question({ holder: 'owner' })], ok);
+  const reason = p.card().all().find((c) => c.tag === 'input' && c.placeholder === 'Why it is closed');
+  type(reason, 'a test question');
+  p.button('Close question').fire('click');
+  await settle();
+  assert.deepStrictEqual(p.posts, [{ url: '/api/questions/question-a/close', body: { reason: 'a test question' } }]);
+  assert.match(p.ids.done.textContent, /Closed: Which port/);
+});
+
+test('a refused close keeps the typed reason and says why', async () => {
+  const p = await page([question({ holder: 'owner' })], refused('question: reason is required'));
+  const field = () => p.card().all().find((c) => c.tag === 'input' && c.placeholder === 'Why it is closed');
+  p.button('Close question').fire('click');
+  await settle();
+  assert.deepStrictEqual(p.posts[0].body, { reason: '' });
+  assert.match(p.problem().textContent, /Not sent\. question: reason is required/);
+  assert.equal(p.button('Close question').disabled, false);
+  type(field(), 'duplicate');
+  p.ids.refresh.fire('click');
+  await settle();
+  assert.equal(field().value, 'duplicate');
 });

@@ -377,6 +377,31 @@ test('AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER and _MS change the threshold and the
 });
 
 for (const text of ['no original record for this task', 'no lease for this task on this node']) {
+  test(`the real intake answer {"ok":false,"error":"${text}"} parks the record after five answers, like the plain text`, async () => {
+    const s = setup();
+    put(s, 'a.json', REC('a'));
+    let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+    const now = () => t;
+    const post = async () => ({ status: 409, body: JSON.stringify({ ok: false, error: text }) });
+    for (let i = 1; i <= 5; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
+    assert.deepEqual(fs.readdirSync(s.outbox), [], 'the record left the outbox');
+    assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-refused')).sort(), ['a.json', 'a.json.reason.txt']);
+    const sixth = await run(s, { post, now });
+    assert.equal(sixth.code, 0, 'the unit would not end failed');
+  });
+}
+
+test('a 409 JSON answer with another error is still an ordinary failure, not parked', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  const post = async () => ({ status: 409, body: JSON.stringify({ ok: false, error: 'busy, try later' }) });
+  for (let i = 1; i <= 6; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json'], 'still in the outbox');
+});
+
+for (const text of ['no original record for this task', 'no lease for this task on this node']) {
   test(`five permanent 409 answers saying ${text} park the record in node-refused and a sixth run does not send it`, async () => {
     const s = setup();
     put(s, 'a.json', REC('a'));

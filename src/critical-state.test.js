@@ -233,7 +233,7 @@ test('the audit line is written once per task and lane, not once per tick', () =
 test('command line: status, set-task, a refused set exits 3, clear', () => withInstances((dir) => {
   const cli = path.join(__dirname, 'critical-state.js');
   const run = (...args) => { const r = spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, AGENT_MANAGER_INSTANCES_DIR: dir, AGENT_MANAGER_PIPELINE_DIR: dir }, encoding: 'utf8' }); return { code: r.status, out: JSON.parse(r.stdout.trim().split('\n').pop()) }; };
-  assert.deepEqual(run('status'), { code: 0, out: { ok: true, critical: null } });
+  assert.deepEqual(run('status'), { code: 0, out: { ok: true, critical: null, items: [], suggestions: [] } });
   const set = run('set-task', 'adhoc-five-1796000000005', '--by', 'operator-ui');
   assert.deepEqual([set.code, set.out.ok, set.out.state.setBy], [0, true, 'operator-ui']);
   const second = run('set-feature', 'feature-a');
@@ -243,6 +243,32 @@ test('command line: status, set-task, a refused set exits 3, clear', () => withI
   assert.equal(run('clear', 'feature-a', '--by', 'operator-ui').out.cleared.id, 'feature-a');
   assert.equal(run('clear', '--by', 'operator-ui').out.cleared.id, 'adhoc-five-1796000000005');
   assert.equal(run('bogus').code, 2);
+}));
+
+test('cli status: empty state is { ok, critical: null, items: [], suggestions: [] } with keys in that order', () => withInstances((dir) => {
+  let printed = '';
+  assert.equal(cs.cli(['status'], { out: (s) => { printed += s; }, pipelineDir: dir }), 0);
+  const out = JSON.parse(printed);
+  assert.deepEqual(out, { ok: true, critical: null, items: [], suggestions: [] });
+  assert.deepEqual(Object.keys(out), ['ok', 'critical', 'items', 'suggestions']);
+}));
+
+test('cli status: every item in the order added, critical is the first one, and the suggestions', () => withInstances((dir) => {
+  assert.equal(cs.setCritical(owner('task', 'adhoc-first-1'), dir, NOW).ok, true);
+  assert.equal(cs.setCritical(owner('feature', 'feature-second'), dir, NOW).ok, true);
+  assert.equal(cs.setCritical(owner('task', 'adhoc-third-3'), dir, NOW).ok, true);
+  assert.equal(cs.setCritical({ type: 'task', id: 'adhoc-asked-4', setBy: 'a session' }, dir, NOW).suggested, true);
+  let printed = '';
+  assert.equal(cs.cli(['status'], { out: (s) => { printed += s; }, pipelineDir: dir }), 0);
+  const out = JSON.parse(printed);
+  assert.deepEqual(Object.keys(out), ['ok', 'critical', 'items', 'suggestions']);
+  assert.equal(out.ok, true);
+  assert.deepEqual(ids(out.items), ['adhoc-first-1', 'feature-second', 'adhoc-third-3']);
+  assert.deepEqual(out.critical, out.items[0]);
+  assert.deepEqual(out.items, JSON.parse(JSON.stringify(cs.readCriticalList(dir))));
+  assert.deepEqual(out.suggestions, JSON.parse(JSON.stringify(cs.readSuggestions(dir))));
+  assert.deepEqual(ids(out.suggestions), ['adhoc-asked-4']);
+  assert.equal(out.suggestions[0].setBy, 'a session');
 }));
 
 // ---- one slot for the whole machine: AGENT_MANAGER_CRITICAL_STATE_DIR (2026-12-02, FF-8) ----

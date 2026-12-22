@@ -65,14 +65,45 @@ test('start: two calls give two lanes, with no limit', async () => {
   assert.equal(w.laneIds().length, 7);
 });
 
+test('start: all other lanes busy still gives a new lane at once, and the busy lanes are left alone', async () => {
+  const w = world();
+  fs.writeFileSync(w.env.AGENT_MANAGER_LANES_PATH, JSON.stringify([
+    { gpu: 'cloud', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7999', model: 'claude-haiku-5-5' },
+    { gpu: 'cloudb', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7998', model: 'claude-haiku-5-5' },
+    { gpu: 'cloudc', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7997', model: 'claude-haiku-5-5' },
+  ]));
+  const busy = getLanes(w.env).filter((l) => !l.oneShot).map((l) => l.id);
+  assert.ok(busy.length >= 3);
+  for (const id of busy) {
+    fs.mkdirSync(w.d('queue', 'drafting', id), { recursive: true });
+    fs.writeFileSync(w.d('queue', 'drafting', id, `busy-${id}.json`), JSON.stringify({ id: `busy-${id}`, history: [] }));
+  }
+  w.task('t1');
+  const out = await start(w, 't1', { spawnRunner: runner(w) });
+  assert.equal(out.started, true);
+  assert.match(out.laneId, /^worker-once\d+$/);
+  assert.ok(!busy.includes(out.laneId));
+  assert.ok(fs.existsSync(w.d('queue', 'drafting', out.laneId, 't1.json')));
+  for (const id of busy) {
+    assert.ok(fs.existsSync(w.d('queue', 'drafting', id, `busy-${id}.json`)));
+    assert.equal(readPin(id, w.env), null);
+  }
+});
+
 test('start: not drafting within 60 seconds undoes everything and the task is back, unstamped', async () => {
   const w = world(); w.task('t1');
   const log = [];
   const c = clock();
   const from = c.now();
+  const before = w.read('pending', 't1');
   const out = await start(w, 't1', { ...c, spawnRunner: runner(w, { claims: false, log }) });
   assert.equal(out.started, false);
   assert.match(out.reason, /60 seconds/);
+  // The task is unchanged: same state (pending) and same pinnedWorker as before the call; the lane entry is gone.
+  assert.ok(fs.existsSync(w.d('queue', 'pending', 't1.json')));
+  assert.equal(fs.existsSync(w.d('queue', 'drafting', out.laneId, 't1.json')), false);
+  assert.equal(w.read('pending', 't1').pinnedWorker, before.pinnedWorker);
+  assert.equal(fs.existsSync(w.d('once', `${out.laneId}.json`)), false);
   assert.ok(c.now() - from >= 60000);
   assert.ok(log.some((l) => l.killed === out.laneId));
   assert.equal(w.read('pending', 't1').pinnedWorker, undefined);

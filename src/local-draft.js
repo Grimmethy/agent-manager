@@ -41,6 +41,8 @@ const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
 const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate } = require('./plan-principles.js');
+const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
+const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
@@ -749,7 +751,7 @@ async function attemptSeedReroll({
     reRolled = true;
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
-    const reRoll = await callPlan(RETRY_TEMPERATURE);
+    const reRoll = await callPlan(RETRY_TEMPERATURE, NOT_A_PLAN_NOTE);
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reRoll, source: task.source, stage: 'plan' });
     }
@@ -828,9 +830,40 @@ async function runHarnessSearchStep(task, projectSearchFetch, archImportFetch) {
 // unchanged. Pulled out so "how the plan is called" is one named unit.
 function buildCallPlan(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan,
+  attempt = null, sendBack = false,
 }) {
-  const callPlan = (temperature = 0.4) => maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: planPrompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
+  // note: why the previous reply is being asked for again; the plain first call passes none.
+  const callPlan = async (temperature = 0.4, note = '') => {
+    const prompt = note ? `${planPrompt}\n\n${note}` : planPrompt;
+    const kind = sendBack ? 'principles-send-back' : note ? 'thin-re-roll' : temperature === RETRY_TEMPERATURE ? 'binding-re-plan' : 'first';
+    const startedMs = Date.now();
+    const keep = (outcome) => keepPlanCall(task, attempt, {
+      kind, prompt, temperature, startedMs, local: resolvedCallIsLocal, numPredict: planNumPredict, think: profileSupportsThink, allowEmpty: allowEmptyPlan, tools: !!researchPlanTools, ...outcome,
+    });
+    let result;
+    try {
+      result = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
+    } catch (error) {
+      if (!isForgePause(error)) keep({ error });
+      throw error;
+    }
+    keep({ result });
+    return result;
+  };
   return { callPlan, planLen };
+}
+
+// Keeps one plan call's prompt and reply (src/plan-call-record.js). A call that could not be kept is noted in the task history too; the plan goes on.
+function keepPlanCall(task, attempt, info) {
+  if (!attempt) return;
+  try {
+    const entry = recordPlanCall(attempt, { ...info, pipelineDir: getConfig().pipelineDir, taskId: task.id, source: task.source, model: labelFor(task) });
+    if (!entry.stored || !entry.promptStored) {
+      appendHistoryEvent(task, 'advisory', `plan call ${entry.n} not stored: ${entry.why || entry.promptWhy}`);
+    }
+  } catch (err) {
+    appendHistoryEvent(task, 'advisory', `plan call not stored: ${String((err && err.message) || err).slice(0, 200)}`);
+  }
 }
 
 // Extracted from runPlanPass (HUB0094 · 2/2): the initial plan roll + its recordModelCall
@@ -1167,7 +1200,7 @@ async function runPlanPass(task, {
   const planNumPredict = computePlanNumPredict(task) + (principles ? 60 * principles.principles.length : 0);
   // callPlan closure + planLen (HUB0094 · 2/2): extracted from this function into
   // buildCallPlan above -- same behavior, now a single named unit.
-  const { callPlan, planLen } = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan });
+  const { callPlan, planLen } = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan, attempt });
 
   // Initial roll + recordModelCall bookkeeping (HUB0094 · 2/2): extracted into
   // executePlanRolls above -- same behavior, now a single named unit.
@@ -1226,7 +1259,7 @@ async function runPlanPass(task, {
       loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
       repoRoot: task.generatedForRepoRoot || getConfig().repoRoot,
       replan: async (problem) => {
-        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan });
+        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan, attempt, sendBack: true });
         const startedAt = new Date().toISOString();
         const startMs = Date.now();
         const second = await again.callPlan(RETRY_TEMPERATURE);

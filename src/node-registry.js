@@ -136,8 +136,8 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
     pauseRules: spec.pauseRules && typeof spec.pauseRules === 'object' ? spec.pauseRules : (previous.pauseRules || {}),
     lastSeen: previous.lastSeen || null,
     lanes: Array.isArray(spec.lanes) ? spec.lanes : (previous.lanes || []),
-    hourlyPrice: numberOrNull(spec.hourlyPrice),
-    startTimeout: positiveNumber(spec.startTimeout, 'startTimeout'),
+    hourlyPrice: spec.hourlyPrice === undefined ? (previous.hourlyPrice ?? null) : numberOrNull(spec.hourlyPrice),
+    startTimeout: spec.startTimeout === undefined ? (previous.startTimeout ?? null) : positiveNumber(spec.startTimeout, 'startTimeout'),
     capabilities,
   };
   nodes[spec.id] = record;
@@ -342,7 +342,8 @@ function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n
   if (cmd === 'list') { log(JSON.stringify(listNodes(env))); return 0; }
   if (cmd === 'register') {
     const f = flags(rest);
-    const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    // An absent --providers flag is undefined, so registerNode keeps the stored list instead of clearing it.
+    const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
     const capabilities = parseCapabilitiesFlag(f.capabilities);
     const { record, token } = registerNode({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap, capabilities }, env, { rotate: f.rotate === true });
     log(JSON.stringify({ record, token }));

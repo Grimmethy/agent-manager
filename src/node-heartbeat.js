@@ -24,6 +24,7 @@
 //   globalPause false  the global pause is cleared ONLY when its source is "wok"; one set by anyone else stays.
 // A POST that cannot be made, a non-2xx answer or a reply that is not JSON changes nothing and still exits 0: wok being unreachable must neither pause nor
 // unpause this machine (the 3 minute expiry covers it). Missing settings are a usage error (exit 2) so a timer shows the unit as failed.
+// --require-reply (default off): exit 1 with one stderr line when the heartbeat is not confirmed (sent:false: wok unreachable or a non-2xx answer). The exit-0 rule above applies only when the flag is absent.
 
 const fs = require('fs');
 const os = require('os');
@@ -274,6 +275,8 @@ async function skillsAfterHeartbeat(result, env, err, deps = {}) {
   }
 }
 async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n`), err = (s) => process.stderr.write(`${s}\n`), deps = {}) {
+  const argv = deps.argv || process.argv.slice(2);
+  const requireReply = argv.includes('--require-reply');
   const result = await (deps.runOnce || runOnce)({ env });
   if (result.usage) {
     err(result.error);
@@ -284,6 +287,10 @@ async function main(env = process.env, out = (s) => process.stdout.write(`${s}\n
   await feedAfterHeartbeat(env, err, deps.feedLanes, result);
   await handBackAfterHeartbeat(result, env, err, deps.handBack);
   await skillsAfterHeartbeat(result, env, err, deps.skills || {});
+  if (requireReply && result.sent === false) {
+    err(result.reason);
+    return 1;
+  }
   return 0;
 }
 
