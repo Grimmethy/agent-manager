@@ -690,3 +690,71 @@ test('pullTaskOnce held: a task this node already holds is not claimed again', a
   assert.deepEqual(out, { taskId: 'HUB0003', result: 'held', reason: 'already held by this node' });
   assert.equal(fetched, 0);
 });
+
+// --- resume from a gave-up state on a heartbeat.okMarker event (no timers) ---
+
+async function gaveUpDaemon(t, fetchFn) {
+  const { env, root } = setup(t);
+  const marker = path.join(root, 'ok-marker');
+  const cfg = nodesConfigWith(t, { pull: { giveUpAfterFailures: 1 }, heartbeat: { okMarker: marker } });
+  const timers = fakeTimers();
+  const watchers = [];
+  const fetches = [];
+  const log = [];
+  const daemon = startDaemon({
+    env: { ...env, AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg },
+    deps: {
+      now: clock().now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, log: (m) => log.push(m), wokRecover: null,
+      watch: (p, cb) => { const w = { path: p, cb, closed: false, close() { w.closed = true; }, on() {} }; watchers.push(w); return w; },
+      fetch: async (...a) => { fetches.push(a); return fetchFn(fetches.length); },
+    },
+  });
+  t.after(() => daemon.stop());
+  await settle();
+  return { daemon, timers, watchers, fetches, marker, log };
+}
+
+const okReply = { ok: true, status: 200, json: async () => ({ ok: true, task: null, retryAfterSec: 0 }) };
+
+test('a gave-up daemon resumes on a marker event when the fetch succeeds, with no timer armed before the resume', async (t) => {
+  const h = await gaveUpDaemon(t, (n) => (n === 1 ? { ok: false, status: 503 } : okReply));
+  assert.equal(h.fetches.length, 1, 'first pull failed and gave up');
+  assert.equal(h.timers.timers.length, 0, 'zero timers scheduled once gave up');
+  const w = h.watchers.find((x) => x.path === h.marker);
+  assert.ok(w, 'the marker file is watched');
+  w.cb();
+  w.cb();
+  await settle();
+  assert.equal(h.fetches.length, 2, 'exactly one fetch for the resume');
+  assert.ok(h.log.some((m) => /resumed from gave-up/.test(m)));
+  assert.ok(h.timers.timers.every((x) => x.ms === 10 * 60 * 1000), 'only the normal-path safety timer is armed afterwards');
+  w.cb();
+  await settle();
+  assert.equal(h.fetches.length, 2, 'no resume fetch when not gave-up');
+});
+
+test('a failed resume stays gave-up and schedules no timer', async (t) => {
+  const h = await gaveUpDaemon(t, () => ({ ok: false, status: 503 }));
+  const w = h.watchers.find((x) => x.path === h.marker);
+  w.cb();
+  await settle();
+  assert.equal(h.fetches.length, 2, 'one fetch for the resume');
+  assert.ok(h.log.some((m) => /still gave up/.test(m)));
+  assert.equal(h.timers.timers.length, 0);
+  w.cb();
+  await settle();
+  assert.equal(h.fetches.length, 3, 'each marker event is one more attempt');
+  h.daemon.trigger();
+  await settle();
+  assert.equal(h.fetches.length, 3, 'a normal trigger still does nothing while gave-up');
+});
+
+test('stop() closes the marker watcher and a later marker event fetches nothing', async (t) => {
+  const h = await gaveUpDaemon(t, () => ({ ok: false, status: 503 }));
+  const w = h.watchers.find((x) => x.path === h.marker);
+  h.daemon.stop();
+  assert.equal(w.closed, true);
+  w.cb();
+  await settle();
+  assert.equal(h.fetches.length, 1);
+});
