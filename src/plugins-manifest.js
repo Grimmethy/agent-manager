@@ -50,4 +50,24 @@ function enabledRegisterPaths(manifest) {
     .map((p) => p.registerPath.trim());
 }
 
-module.exports = { PLUGINS_MANIFEST_PATH, readPluginsManifest, enabledRegisterPaths };
+// Like readPluginsManifest, but says why there is no usable manifest: { manifest, error }. error is null on success, otherwise a
+// short string beginning 'missing', 'unreadable' or 'not an array'. readPluginsManifest is unchanged and still used by existing callers.
+function readPluginsManifestResult(filePath = PLUGINS_MANIFEST_PATH) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (e) {
+    const missing = e && e.code === 'ENOENT';
+    return { manifest: null, error: missing ? `missing: ${filePath}` : `unreadable: ${filePath}: ${(e && e.message) || e}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    return { manifest: null, error: `unreadable: ${filePath} is not valid JSON` };
+  }
+  if (!Array.isArray(parsed)) return { manifest: null, error: `not an array: ${filePath}` };
+  return { manifest: parsed, error: null };
+}
+
+module.exports = { PLUGINS_MANIFEST_PATH, readPluginsManifest, readPluginsManifestResult, enabledRegisterPaths };
