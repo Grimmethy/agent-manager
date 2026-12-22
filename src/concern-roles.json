@@ -11,5 +11,7 @@
   { "id": "accountant", "label": "Accountant", "colour": "#7A7A2A" },
   { "id": "student", "label": "Student" },
   { "id": "teacher", "label": "Teacher" },
+  { "id": "escalation-handler", "label": "Escalation Handler", "colour": "#5B93F0" },
+  { "id": "cletus-handler", "label": "Cletus Handler", "colour": "#B8962E" },
   { "id": "conversational", "label": "Conversational", "colour": "#FFFFFF", "chatsOnly": true }
 ]
