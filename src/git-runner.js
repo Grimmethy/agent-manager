@@ -827,6 +827,7 @@ function createFakeGitRunner(opts = {}) {
     },
     fetchBranch: (name) => record('fetchBranch', name),
     fetchBranches: (targetRoot, branches, timeoutMs) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('fetchBranches: timeoutMs must be a positive number of milliseconds');
       const list = [...new Set(branches || [])];
       record('fetchBranches', list.join(' '));
       const failed = new Set(opts.unfetchableBranches || []);

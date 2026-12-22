@@ -81,3 +81,41 @@ test('a repoRoot that differs from the runner root throws', () => {
   const runner = createRealGitRunner(work);
   assert.throws(() => runner.fetchBranches(os.tmpdir(), ['agent/a'], 30000), /does not match/);
 });
+
+// Advances origin's agent/a past the clone's remote-tracking ref, so a real fetch would visibly change origin/agent/a.
+function advanceOriginAgentA(work) {
+  const bare = git(work, ['remote', 'get-url', 'origin']).trim();
+  const pusher = path.join(path.dirname(work), 'pusher');
+  git(path.dirname(work), ['clone', '-q', bare, pusher]);
+  git(pusher, ['checkout', '-q', '-B', 'agent/a', 'origin/agent/a']);
+  fs.writeFileSync(path.join(pusher, 'NEW.md'), 'y\n');
+  git(pusher, ['add', 'NEW.md']);
+  git(pusher, ['commit', '-q', '-m', 'advance']);
+  git(pusher, ['push', '-q', 'origin', 'agent/a']);
+}
+
+function remoteSha(work, name) {
+  return git(work, ['rev-parse', `refs/remotes/origin/${name}`]).trim();
+}
+
+test('a valid timeoutMs does run the fetch (control for the guard cases)', () => {
+  const work = makeClone();
+  const before = remoteSha(work, 'agent/a');
+  advanceOriginAgentA(work);
+  const m = createRealGitRunner(work).fetchBranches(work, ['agent/a'], 30000);
+  assert.equal(m.get('agent/a'), true);
+  assert.notEqual(remoteSha(work, 'agent/a'), before);
+});
+
+for (const [label, value] of [
+  ['omitted', undefined], ['0', 0], ['-1', -1], ['NaN', NaN], ['Infinity', Infinity], ['the string 5000', '5000'],
+]) {
+  test(`timeoutMs ${label} is rejected with TypeError before any fetch`, () => {
+    const work = makeClone();
+    const before = remoteSha(work, 'agent/a');
+    advanceOriginAgentA(work);
+    const runner = createRealGitRunner(work);
+    assert.throws(() => runner.fetchBranches(work, ['agent/a'], value), TypeError);
+    assert.equal(remoteSha(work, 'agent/a'), before);
+  });
+}
