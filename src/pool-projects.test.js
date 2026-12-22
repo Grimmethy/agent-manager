@@ -89,13 +89,32 @@ test('poolEnvFor sets the project paths, PINS the lane\'s home instances dir, an
   assert.equal(p.set.AGENT_MANAGER_REPO_ROOT, plain.repoRoot);
   assert.equal(p.set.AGENT_MANAGER_INSTANCES_DIR, home);
   assert.equal(p.set.AGENT_MANAGER_BORROWING_FROM, 'plain');
-  assert.deepEqual(p.unset.sort(), ['AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_GREP_DIRS']);
+  assert.deepEqual(p.unset.sort(), ['AGENT_MANAGER_APPLY_MODE', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_GREP_DIRS']);
   const r = poolEnvFor(rich, home);
   assert.equal(r.set.AGENT_MANAGER_APPLY_REPO_ROOT, '/x/apply');
   assert.equal(r.set.AGENT_MANAGER_GREP_DIRS, 'src,docs');
-  assert.deepEqual(r.unset, []);
+  assert.deepEqual(r.unset, ['AGENT_MANAGER_APPLY_MODE']);
   const args = poolEnvArgs(plain, home);
   assert.ok(args.includes('-u') && args.includes('AGENT_MANAGER_APPLY_REPO_ROOT') && args.includes(`AGENT_MANAGER_INSTANCES_DIR=${home}`));
+});
+
+test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated; every other value or none clears it', () => {
+  const base = { repoRoot: '/r', pipelineDir: '/p', domainsPath: '/d', label: 'x' };
+  const home = '/home/instances';
+  const dedicated = poolEnvFor({ ...base, applyMode: 'dedicated' }, home);
+  assert.equal(dedicated.set.AGENT_MANAGER_APPLY_MODE, 'dedicated');
+  assert.ok(!dedicated.unset.includes('AGENT_MANAGER_APPLY_MODE'));
+  for (const applyMode of ['in-place', 'Dedicated', ' dedicated', '']) {
+    const e = poolEnvFor({ ...base, applyMode }, home);
+    assert.ok(!('AGENT_MANAGER_APPLY_MODE' in e.set), `set for applyMode ${JSON.stringify(applyMode)}`);
+    assert.ok(e.unset.includes('AGENT_MANAGER_APPLY_MODE'), `unset for applyMode ${JSON.stringify(applyMode)}`);
+  }
+  const none = poolEnvFor(base, home);
+  assert.ok(!('AGENT_MANAGER_APPLY_MODE' in none.set));
+  assert.ok(none.unset.includes('AGENT_MANAGER_APPLY_MODE'));
+  assert.ok(poolEnvArgs({ ...base, applyMode: 'dedicated' }, home).includes('AGENT_MANAGER_APPLY_MODE=dedicated'));
+  const off = poolEnvArgs({ ...base, applyMode: 'in-place' }, home);
+  assert.ok(off.some((t, i) => t === '-u' && off[i + 1] === 'AGENT_MANAGER_APPLY_MODE'));
 });
 
 test('sharedInstancesDir follows the pipeline dir by default and is pinned by AGENT_MANAGER_INSTANCES_DIR', () => {

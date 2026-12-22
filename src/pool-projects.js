@@ -431,7 +431,7 @@ function premiumMayRunUnderPressure({ state, hasPremiumReview, env = process.env
 }
 
 // -> { set: {KEY: value}, unset: [KEY] } for running ONE invocation in `project`'s context from a lane whose home instances dir is
-// `homeInstancesDir`.
+// `homeInstancesDir`. AGENT_MANAGER_APPLY_MODE is 'dedicated' only when project.applyMode is exactly 'dedicated'; otherwise it is unset.
 function poolEnvFor(project, homeInstancesDir) {
   const set = {
     AGENT_MANAGER_REPO_ROOT: project.repoRoot,
@@ -442,6 +442,7 @@ function poolEnvFor(project, homeInstancesDir) {
   };
   const unset = [];
   if (project.applyRepoRoot) set.AGENT_MANAGER_APPLY_REPO_ROOT = project.applyRepoRoot; else unset.push('AGENT_MANAGER_APPLY_REPO_ROOT');
+  if (project.applyMode === 'dedicated') set.AGENT_MANAGER_APPLY_MODE = 'dedicated'; else unset.push('AGENT_MANAGER_APPLY_MODE');   // exact match only: any other value (or none) is cleared so an inherited value cannot carry over
   if (project.grepDirs) set.AGENT_MANAGER_GREP_DIRS = project.grepDirs; else unset.push('AGENT_MANAGER_GREP_DIRS');
   return { set, unset };
 }
