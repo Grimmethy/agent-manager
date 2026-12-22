@@ -631,6 +631,7 @@ async function callUnrecorded(opts, maxRetries = 2) {
       result = await callOnce(callOpts);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // not a failure: no retry, no hard-failure audit (the lease is still held on every attempt)
+      if (e && e.code === 'model-unavailable') throw e;   // the arbiter holds the load (src/model-resident.js): a retry would only be refused again
       lastError = e;
       hardFailures += 1;
       priorHardFailures.push({

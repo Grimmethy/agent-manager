@@ -84,6 +84,15 @@ async function runVoteAndDecide(ctx) {
   // 2026-12-07: zero counted votes means no reviewer read the change. That is a reviewer fault, never an approval and never a
   // content block: throw a 'review-inconclusive' error so review-runner.sh treats it like an infra failure (the task stays in
   // review/ for another round, bounded by its infra-requeue limit) instead of the adhoc pass-through approving it unread.
+  // 2026-12-21 (OOM-kill restart loop): a vote that failed because the local model could not be loaded (the arbiter held the load, or the
+  // server was killed under it -- src/model-resident.js ModelUnavailableError) is not a reviewer's opinion. Without a confident majority
+  // among the counted votes, the change was not reviewed: throw review-inconclusive with that reason so review-runner.sh keeps the task
+  // in review/ instead of blocking it (or passing an adhoc task through) as if the work were wrong.
+  const unavailable = (voteResult.voteErrors || []).map(String).filter((m) => /model unavailable|process has terminated: signal: killed/i.test(m));
+  if (unavailable.length && (!voteResult.realVoteCount || !voteResult.confident || !voteResult.verdict)) {
+    throw new Error(`review-inconclusive: model unavailable, not reviewed: ${unavailable[0].replace(/^model unavailable:\s*/i, '')} (${voteSummary})`);
+  }
+
   if (!voteResult.realVoteCount) {
     throw new Error(`review-inconclusive: no vote was counted (${voteSummary}) -- reviewer fault, the change was not read; retry`);
   }
