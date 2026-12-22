@@ -279,6 +279,93 @@ def api_task_detail(state, task_id):
     return jsonify({**data, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id), "_replacedBy": replaced_by_for(qdir, task_id)})
 
 
+_HOLD_STATES = ('pending', 'adhoc')
+
+
+def _read_task_json(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_task_json_atomic(path, data):
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix='.hold-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _hold_cas_update(qdir, state, task_id, expected_hold, new_hold, event):
+    # Compare-and-set: rewrite the task only if its hold still equals the value the caller read.
+    path = qdir / state / f'{task_id}.json'
+    current = _read_task_json(path)
+    if current is None:
+        abort(404)
+    if current.get('hold') != expected_hold:
+        abort(409, description=f'{task_id} hold changed while this request ran; retry')
+    current['hold'] = new_hold
+    current.setdefault('history', []).append(event)
+    _write_task_json_atomic(path, current)
+    return current
+
+
+@task_bp.route("/api/task/<state>/<task_id>/hold", methods=["POST"])
+def api_task_hold(state, task_id):
+    # Places a hold on a pending or adhoc task. Body: {"reason": str, "owner": str}, both required.
+    # Writes hold = {id, active, reason, owner, setAt, skipCount: 0} and appends one history event of type 'hold'.
+    body = request.get_json(silent=True) or {}
+    if state not in _HOLD_STATES:
+        abort(409, description=f'holds apply only to pending or adhoc tasks, not {state}')
+    reason = str(body.get('reason') or '').strip()
+    owner = str(body.get('owner') or '').strip()
+    if not reason or not owner:
+        abort(400, description='reason and owner are required')
+    qdir, _scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    current = _read_task_json(qdir / state / f'{task_id}.json')
+    if current is None:
+        abort(404)
+    prior = current.get('hold')
+    if isinstance(prior, dict) and prior.get('active'):
+        abort(409, description=f'{task_id} already has an active hold')
+    now = datetime.now(timezone.utc).isoformat()
+    new_hold = {'id': task_id, 'active': True, 'reason': reason, 'owner': owner, 'setAt': now, 'skipCount': 0}
+    event = {'type': 'hold', 'stage': 'hold', 'at': now, 'detail': f'held by {owner}: {reason}'}
+    _hold_cas_update(qdir, state, task_id, prior, new_hold, event)
+    return jsonify({'id': task_id, 'hold': new_hold})
+
+
+@task_bp.route("/api/task/<state>/<task_id>/release", methods=["POST"])
+def api_task_release(state, task_id):
+    # Sets hold.active to false and appends one history event of type 'release'. 409 when no active hold exists.
+    body = request.get_json(silent=True) or {}
+    if state not in _HOLD_STATES:
+        abort(409, description=f'holds apply only to pending or adhoc tasks, not {state}')
+    qdir, _scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    current = _read_task_json(qdir / state / f'{task_id}.json')
+    if current is None:
+        abort(404)
+    prior = current.get('hold')
+    if not (isinstance(prior, dict) and prior.get('active')):
+        abort(409, description=f'{task_id} has no active hold to release')
+    now = datetime.now(timezone.utc).isoformat()
+    new_hold = {**prior, 'active': False}
+    event = {'type': 'release', 'stage': 'release', 'at': now, 'detail': 'hold released'}
+    _hold_cas_update(qdir, state, task_id, prior, new_hold, event)
+    return jsonify({'id': task_id, 'hold': new_hold})
+
+
 @task_bp.route("/api/task/<state>/<task_id>/archive", methods=["POST"])
 def api_task_archive(state, task_id):
     """Manual archive (Job Status > Blocked/Done tabs, per-row button): moves the task file
