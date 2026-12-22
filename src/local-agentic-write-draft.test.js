@@ -1210,6 +1210,7 @@ async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list
   try {
     return await heldRepo(async () => {
       const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
       const task = { id: 'follow-1', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
       const calls = [];
       const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
@@ -1298,4 +1299,36 @@ test('write tier: a follow-up pass that gives no RESOLUTION keeps the first resu
   ]);
   assert.equal(calls.length, 2);
   assert.match(String(res.response), /could not check/);
+});
+
+let followModel = null;
+async function withLocalModel(model, fn) {
+  followModel = model;
+  try { return await fn(); } finally { followModel = null; }
+}
+
+test('an uncapped claude-* lane with a not-run Acceptance line gets exactly one extra pass, with no turn cap and the repeat stop', async () => {
+  const { CARRY_REPEAT_STOP } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const { calls, res } = await withLocalModel('claude-haiku-5-5', () => followUpRun([
+    { response: notRun, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].maxTurns, Infinity);
+  assert.equal(calls[1].repeatStop, CARRY_REPEAT_STOP);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+});
+
+test('a line naming a real sandbox limit gets no extra pass on an uncapped lane', async () => {
+  const limit = await withLocalModel('claude-haiku-5-5', () => followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- not run -- no network here\n', turnsUsed: 6, toolCallLog: [] }]));
+  assert.equal(limit.calls.length, 1);
+});
+
+test('a local lane with no turns left gets no extra pass', async () => {
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const spent = await withLocalModel('ornith:35b', () => followUpRun([{ response: notRun, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]));
+  assert.equal(spent.calls.length, 1);
 });

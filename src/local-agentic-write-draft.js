@@ -982,15 +982,17 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     }
     // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
     // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
-    const followNote = !uncapped ? checkFollowUpNote(task, result) : '';
-    const followLeft = LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
+    const followNote = checkFollowUpNote(task, result);
+    // An uncapped run (claude-*) gets the same pass with no turn cap and the repeat stop: runLimits(task, carry, true). A capped run keeps its turns-left budget.
+    const followLeft = uncapped ? Infinity : LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
+    const followLimits = uncapped ? runLimits(task, carry, true) : { maxTurns: followLeft, leafMustEdit: leafDecomposeLocked(task) };
     if (followNote && followLeft > 0) {
       const followSink = {};
       let followed = null;
       try {
         followed = await recordIfThrows(runPlan({
           prompt: `${runPrompt}\n\n${followNote}`,
-          maxTurns: followLeft,
+          ...followLimits,
           source: task.source,
           taskId: task.id,
           stage: 'agentic-write',
@@ -1000,7 +1002,6 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
           forceSummaryOnCap: true,
           orientTurnLimit,
-          leafMustEdit: leafDecomposeLocked(task),
         }), followSink, (partial) => modelStatsSafe(recordModelCall, {
           taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
           startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
