@@ -97,14 +97,18 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## next
 
+- `test/next-claimable-task-hold.test.js`
 - `test/next-claimable-task.node-id.test.js` -- Tests that pickClaimableTasks honors an explicit nodeId over the AGENT_MANAGER_NODE_ID environment variable, falling back to env or the wok owner when omitted.
 - `test/next-staleness-audit-task.test.js` -- Tests that verify the staleness-audit task picker handles file:line title references and abstract titles correctly, using temporary pipeline directories.
 
 ## node
 
 - `test/node-config.test.js` -- Tests that verify per-node settings lookup from a nodes config file, including unknown-id and missing-config error handling.
+- `test/node-heartbeat-exit.test.js`
 - `test/node-registry-all-projects.test.js` -- Tests that the node registry hands out claimed tasks from all registered project pipelines by default and excludes denied projects.
+- `test/node-registry-merge.test.js`
 - `test/node-registry-register.test.js` -- Tests that verify re-registering a node in the node registry keeps previously stored fields like address, cores, RAM, GPU, providers, and concurrency cap unless explicitly overwritten.
+- `test/node-status-client-per-node.test.js`
 
 ## pinned
 
@@ -165,6 +169,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/side-finding-atomic-write.test.js` -- Tests that writing side-finding inbox entries creates one intact sf-*.json file per finding, leaves no temp leftovers, fails silently, and skips writing when no pipelineDir is given.
 - `test/side-finding-atomic.test.js` -- Tests that a side-finding inbox write is atomic, covering successful writes, non-fatal failures on a bad inbox path, and no partial files after an injected ENOSPC error.
 
+## stale
+
+- `test/stale-code.test.js` -- Unit tests for the staleCodeState function in src/stale-code.js, verifying that its 24-hour threshold returns current, stale, or unknown correctly.
+- `test/stale-premise.test.js`
+
 ## staleness
 
 - `test/staleness-audit-archive-verdict.test.js` -- Tests that verify how the staleness audit's archive and investigate verdicts update blocked original tasks, using temporary pipeline directories.
@@ -192,6 +201,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/agent-slug.test.js` -- Tests that the agentSlug function extracts the last path segment from POSIX and Windows-style paths, handling trailing separators and bare or separator-only inputs.
 - `test/agentic-draft-common.test.js` -- Tests that verify 'detectPrerequisiteStop' in the agentic-draft-common module correctly flags real prerequisite stops (STOP lines and "must go to needs-clarification") while ignoring descriptive mentions and BLOCKER-TYPE lines.
 - `test/atomizer-attempts.test.js` -- Tests for the atomizer-attempts module, checking how it folds ledger rows into attempts and loads failing cases, skipped records, and CLI output.
+- `test/attempt-stop-reason.test.js`
 - `test/batch-write-bypass-audit.test.js` -- Test file that pins the current behavior where sweep() files one adhoc child per filled spec section without calling generationThrottled, so any future pacing change must update it.
 - `test/blocked-drain.zero-hit.test.js` -- This test file checks that the blocked-task drain requeues non-zero-hit tasks while suppressing only one of the zero-hit tasks, and that arch_import zero-hit tasks are marked no-op.
 - `test/branch-retention-gate.test.js` -- Tests that verify the retentionVerdict function in the branch-retention gate returns 'merged', 'unmerged', or 'unknown' correctly based on whether a branch is on master.
@@ -212,6 +222,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/distinctive-phrases.test.js` -- Tests that the distinctive-phrases module returns the expected phrases, respects the multiLine option, and is re-exported unchanged by text-similarity.
 - `test/domain-apply-route.unregister.test.js` -- Tests that the domain-apply route's unregisterDomainApply function removes registered domains, returns correct booleans, and rejects invalid input.
 - `test/done-compact.test.js` -- Tests for the done-compact module, checking that worklog compaction works on research and retry fixtures, leaves dry runs untouched, and logs every skipped task.
+- `test/escalation-check.test.js`
 - `test/evidence-pack.test.js` -- Test suite for src/evidence-pack.js, checking that cited file paths and identifiers are looked up safely in temporary git repos.
 - `test/executed-verification-rendering.test.js` -- Tests that verify the failure-message rendering helpers (renderFailureText, failedEntries, summarizeRunnerFailures) in src/lib/verification-failure-text.js.
 - `test/expiry-sweep-premium.test.js` -- Tests that verify sweepExpiry keeps the premium priority fields intact when moving expired pipeline tasks to archive or approved folders.
@@ -240,8 +251,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/orient-pass-record.test.js` -- Tests that verify runOrientPass records one model_calls row per orient-pass model call, and that skipped, failing, or id-less runs record nothing.
 - `test/owner-gates.test.js` -- Tests that verify a blocked task escalated from needs-clarification is protected from owner-gate dismissal, even without recent history.
 - `test/pin-off-lane.test.js` -- Tests that a pinned task on an off cloud lane either switches the lane on or fails early with a clear reason, and that the lane-off error matches the worker script's regex.
+- `test/planner-section-check.test.js`
 - `test/pool-claim-index.test.js` -- Node.js test suite verifying the pool claim index module's scan-tracking behavior: dirty flags, recorded signatures, and corrupt-state recovery.
 - `test/prefilter-audit.test.js` -- Tests that a prefilter audit module records dismissed sync-IO findings to a JSONL sink and tracks per-rule counts, including error cases.
+- `test/premise-cross-repo.test.js`
 - `test/prepareStackedBranch.notBlocked.test.js` -- Regression tests confirming a behind-master stacked branch isn't left blocked with the "stale point of master" error during 'prepareStackedBranch' (HUB1154).
 - `test/price-refresh-agent.test.js` -- Tests the price-refresh agent's fake bridge for pacing, the 60-visit cap, challenge and not_connected handling, and result shape.
 - `test/principles.test.js` -- Unit tests for the 'extractField' and 'loadPrinciples' functions in src/principles.js, checking that they correctly parse labeled fields from principle text blocks.
@@ -253,7 +266,6 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/resolve-primary-dirs.test.js` -- Tests that verify 'resolvePrimaryDirs' in the grep-codebase tool rejects escaping, absolute, and dotdot paths while accepting valid subpaths of allowed directories.
 - `test/run-cmd.test.js` -- This test file checks that the 'runCmd' helper in 'src/run-cmd.js' runs shell commands and reports their output, exit codes, working-directory failures, and timeouts (including killing the spawned process).
 - `test/rx580-automation.test.js` -- Unit tests for the RX580 automation module, checking how it decides to enable or disable the RX580 based on cloud limit status, hysteresis, and manual overrides.
-- `test/stale-code.test.js` -- Unit tests for the staleCodeState function in src/stale-code.js, verifying that its 24-hour threshold returns current, stale, or unknown correctly.
 - `test/stalled-task-worker.test.js` -- It's a Node.js test suite for the StalledTaskWorker, checking how it resolves bare filenames, detects truncated plans, generates retry prompts, and records dismissal history.
 - `test/sweep-zero-hit-arch-import.test.js` -- Its test suite checks that the sweep function closes zero-hit arch_import tasks in the blocked and parked queues as no-ops, and leaves other tasks alone.
 - `test/test-pinned-lane-off.js` -- Tests that verify the pinned-lane feature's behavior when turned off, covering task-state logging, meter handling, and gateway settling.
