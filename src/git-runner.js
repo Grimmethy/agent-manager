@@ -526,6 +526,28 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     fetchBranch: (name) => {
       try { return run(['fetch', 'origin', name]); } catch { return ''; }
     },
+    // Batched fetch: ONE `git fetch origin <branches...>` for the whole list. Contract: fetchBranches(repoRoot, branches, timeoutMs) -> Promise<Map<branch, boolean>>.
+    // timeoutMs is required and bounds this fetch call (it overrides run()'s per-attempt limit). Git fails the whole command when ANY listed ref is
+    // missing, so the result cannot say which ref failed: every listed branch is marked false (fail-closed) and the git error is logged to stderr.
+    fetchBranches: async (targetRoot, branches, timeoutMs) => {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('fetchBranches: timeoutMs must be a positive number of milliseconds');
+      if (path.resolve(String(targetRoot)) !== path.resolve(repoRoot)) throw new Error(`fetchBranches: repoRoot ${targetRoot} does not match this runner's root ${repoRoot}`);
+      if (!Array.isArray(branches)) throw new TypeError('fetchBranches: branches must be an array of branch names');
+      for (const b of branches) {
+        if (typeof b !== 'string' || b === '' || b.startsWith('-')) throw new TypeError(`fetchBranches: invalid branch name ${JSON.stringify(b)}`);
+      }
+      const list = [...new Set(branches)];
+      const result = new Map();
+      if (list.length === 0) return result;
+      try {
+        run(['fetch', 'origin', ...list], { timeout: timeoutMs });
+        for (const b of list) result.set(b, true);
+      } catch (e) {
+        console.error(`[git-runner] fetchBranches(${list.join(', ')}) failed: ${e && e.message}`);
+        for (const b of list) result.set(b, false);
+      }
+      return result;
+    },
     // Reset-or-create a local branch to track origin/<name> exactly (stacked decompose,
     // when the local ref is missing or stale but origin has the prior step's commit).
     checkoutTracking: (name) => run(['checkout', '-B', name, `origin/${name}`]),
