@@ -4949,3 +4949,77 @@ test('draftTask: kill switch AGENT_MANAGER_CONTEXT_PROVENANCE=false removes the 
     }
   });
 });
+
+// Add acceptance test for checklist-skipped .py module plan: the checklist skip stores plan text that carries the P-2 line when it creates a new .py module.
+function p2SkillAndTask(dir, id) {
+  const skill = path.join(dir, 'principles-p2.md');
+  fs.writeFileSync(skill, '## P-2 Language\nPlan question: Which language, and why?\n');
+  fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+  const task = {
+    id, domain: 'adhoc', source: 'manual', title: 'new python helper', promptContext: {
+      rawText: 'add a python helper',
+      acceptanceCriteria: [
+        'The file `scripts/new_helper.py` exists and `python3 scripts/new_helper.py` exits 0',
+        'The file `docs/helper.md` contains the text `new_helper`',
+        'The file `src/index.js` contains `new_helper` and `node src/index.js` exits 0',
+      ],
+    },
+  };
+  return { skill, task };
+}
+
+test('checklist skip: a plan that creates a new .py module carries the P-2 line, passes the gate and calls no model', async () => {
+  await withFixtureRepo(async (draftTask, dir) => {
+    const { skill, task } = p2SkillAndTask(dir, 'adhoc-checklist-py-p2');
+    const prev = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+    const prevOn = process.env.AGENT_MANAGER_PRINCIPLES;
+    process.env.AGENT_MANAGER_PRINCIPLES_PATH = skill;
+    delete process.env.AGENT_MANAGER_PRINCIPLES;
+    try {
+      const { runPlanPass } = require('./local-draft.js');
+      const { beginDraftAttempt } = require('./draft-attempt-record.js');
+      const { passesGate } = require('./plan-principles.js');
+      let modelCalls = 0;
+      const localCall = async () => { modelCalls += 1; return { response: PLAN_STUB, degenerate: null, attempts: 1 }; };
+      const out = await runPlanPass(task, { maybeLocked: async (d, fn) => fn(), resolvedLocalCall: localCall, attempt: beginDraftAttempt(task) });
+      assert.equal(out.blocked, false);
+      assert.equal(modelCalls, 0, 'no model call');
+      assert.ok(task.history.some((h) => h.stage === 'plan-done' && /deterministic checklist/.test(h.detail)));
+      assert.match(task.planResponse, /^\s*P-2: Python, because .*scripts\/new_helper\.py/m);
+      assert.equal(task.lastGoodPlan, task.planResponse);
+      assert.equal(passesGate(task.planResponse, { repoRoot: dir }), true);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = prev;
+      process.env.AGENT_MANAGER_PRINCIPLES = prevOn === undefined ? 'false' : prevOn;
+    }
+  });
+});
+
+test('checklist skip: when withP2Line throws, p2-line-failed is recorded and the plan pass runs instead', async () => {
+  const pp = require('./plan-principles.js');
+  const realWith = pp.withP2Line;
+  pp.withP2Line = () => { throw new Error('boom'); };
+  try {
+    await withFixtureRepo(async (draftTask, dir) => {
+      const { skill, task } = p2SkillAndTask(dir, 'adhoc-checklist-py-p2-throw');
+      const prev = process.env.AGENT_MANAGER_PRINCIPLES_PATH;
+      const prevOn = process.env.AGENT_MANAGER_PRINCIPLES;
+      process.env.AGENT_MANAGER_PRINCIPLES_PATH = skill;
+      delete process.env.AGENT_MANAGER_PRINCIPLES;
+      try {
+        const { reusePriorPlanForContinuation } = require('./local-draft.js');
+        const { beginDraftAttempt } = require('./draft-attempt-record.js');
+        const { runPlanPass } = require('./local-draft.js');
+        let modelCalls = 0;
+        const localCall = async () => { modelCalls += 1; return { response: PLAN_STUB, degenerate: null, attempts: 1 }; };
+        await runPlanPass(task, { maybeLocked: async (d, fn) => fn(), resolvedLocalCall: localCall, attempt: beginDraftAttempt(task) }).catch(() => {});
+        assert.ok(task.history.some((h) => h.stage === 'p2-line-failed' && /boom/.test(h.detail)));
+        assert.ok(!task.history.some((h) => /skipped plan pass: deterministic checklist/.test(h.detail || '')), 'the checklist skip did not complete');
+        assert.equal(typeof reusePriorPlanForContinuation, 'function');
+      } finally {
+        if (prev === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = prev;
+        process.env.AGENT_MANAGER_PRINCIPLES = prevOn === undefined ? 'false' : prevOn;
+      }
+    });
+  } finally { pp.withP2Line = realWith; }
+});

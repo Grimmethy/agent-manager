@@ -40,7 +40,7 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate } = require('./plan-principles.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, withP2Line, parsePrinciplesSection, plannedNewNonRustModules } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
@@ -764,19 +764,23 @@ async function attemptSeedReroll({
   if (stillThin && seedPlan) {
     // Thin rolls, but a real plan from a prior attempt exists -- reuse it verbatim rather
     // than hand the implement tiers a stub with no map.
-    task.planResponse = capPlanForTask(task, seedPlan, appendHistoryEvent, ruleId, expectedDisposition);
-    task.lastGoodPlan = seedPlan;
-    recordPlan(attempt, { text: seedPlan, attempts: totalAttempts, reRolled, seededFromPrior: true });
+    // No fall-through here (this is the plan pass): on a p2-line-failed the seed plan is kept as it was.
+    const seedText = withP2LineForPlan(task, seedPlan) ?? seedPlan;
+    task.planResponse = capPlanForTask(task, seedText, appendHistoryEvent, ruleId, expectedDisposition);
+    task.lastGoodPlan = seedText;
+    recordPlan(attempt, { text: seedText, attempts: totalAttempts, reRolled, seededFromPrior: true });
     appendHistoryEvent(task, 'plan-done', `${totalAttempts} attempt(s), reused a prior attempt's plan (${seedPlan.length} chars) after ${reRolled ? 'two thin rolls' : 'a thin roll'}`);
     return { planResult, totalAttempts, reRolled, stillThin, seededFromPrior: true };
   }
 
-  task.planResponse = capPlanForTask(task, planResult.response, appendHistoryEvent, ruleId, expectedDisposition);
+  // On a p2-line-failed the model's plan text is kept as it was.
+  const modelPlanText = withP2LineForPlan(task, planResult.response) ?? planResult.response;
+  task.planResponse = capPlanForTask(task, modelPlanText, appendHistoryEvent, ruleId, expectedDisposition);
   // Fix 2b: keep the last good plan outside draftAttempts (so record collapse can't drop
   // it -- it is the seed source for any later retry). Never store a thin one.
-  if (!stillThin) task.lastGoodPlan = planResult.response;
+  if (!stillThin) task.lastGoodPlan = modelPlanText;
   recordPlan(attempt, {
-    text: planResult.response,
+    text: modelPlanText,
     attempts: totalAttempts,
     ...(reRolled ? { reRolled: true } : {}),
     ...(seedPlan ? { seededFromPrior: true } : {}),
@@ -956,6 +960,27 @@ function applyPlanAcceptanceCriteria(task) {
   task.acceptanceCriteriaSource = ac.source;
 }
 
+// P-2 routing: every plan text stored on a task goes through withP2Line (src/plan-principles.js). Returns the plan text with the P-2 line added when
+// it creates a new non-Rust module, or null when withP2Line threw (a p2-line-failed history event is recorded then). withP2Line does nothing for a
+// plan without a '## Principles' section, so with addSection (the skipped and reused plans, which are never gated) a section answering nothing but
+// P-2 is put in front of the text when a new module is planned.
+function withP2LineForPlan(task, text, { addSection = false } = {}) {
+  try {
+    const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+    const read = readPrinciples({ repoRoot });
+    if (!read || !read.principles.length) return text;
+    const knownIds = read.principles.map((p) => p.id);
+    let planText = text;
+    if (addSection && knownIds.includes('P-2') && !parsePrinciplesSection(text, knownIds).found && plannedNewNonRustModules(text, repoRoot).length) {
+      planText = `## Principles\nnot applicable: ${knownIds.join(', ')}\n\n${text}`;
+    }
+    return withP2Line(planText, { repoRoot, knownIds });
+  } catch (e) {
+    appendHistoryEvent(task, 'p2-line-failed', `withP2Line threw: ${String(e && e.message || e).slice(0, 200)}`);
+    return null;
+  }
+}
+
 // Agentic-continuation plan reuse (2026-10-16): an adhoc task that already ran an agentic implement pass and was requeued as a continuation
 // (isAgenticContinuation, priorPartialDiff) keeps its plan (lastGoodPlan survives the requeue) and its orientNotes, yet the plan pass ran again
 // on every attempt -- and kept ending in 'Plan pass degenerate: truncated' (the extend-the-merged-doc task: six blocked attempts, ~33k-char prompt,
@@ -970,10 +995,12 @@ function reusePriorPlanForContinuation(task, attempt) {
   // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
   const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
   if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
-  task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
-  task.lastGoodPlan = plan;
+  const planText = withP2LineForPlan(task, plan, { addSection: true });
+  if (planText === null) return false; // p2-line-failed is recorded: fall through to the model plan pass
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
   if (process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE !== 'false') applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text: plan, seededFromPrior: true });
+  recordPlan(attempt, { text: planText, seededFromPrior: true });
   appendHistoryEvent(task, 'plan-done', 'reused the prior plan for an agentic continuation -- no model call');
   return true;
 }
@@ -999,7 +1026,8 @@ function isDeterministicChecklist(task) {
 function skipPlanForDeterministicChecklist(task, attempt) {
   if (!isDeterministicChecklist(task)) return false;
   const { criteria } = resolveAcceptanceCriteria(task);
-  const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
+  const text = withP2LineForPlan(task, `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`, { addSection: true });
+  if (text === null) return false; // p2-line-failed is recorded: fall through to the model plan pass
   task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
   task.lastGoodPlan = text;
   applyPlanAcceptanceCriteria(task);
@@ -1049,7 +1077,8 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   const evt = d.skip ? 'plan-skipped-named-change' : 'plan-not-skipped-named-change';
   appendHistoryEvent(task, 'plan-skip-named-change', `${evt}: reason=${d.reason} targets=${JSON.stringify(d.targets)} unmatched=${JSON.stringify(d.unmatched.map((c) => c.slice(0, 120)))} criteria=${JSON.stringify(criteria.map((c) => c.slice(0, 120)))}`);
   if (!d.skip) return false;
-  const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
+  const text = withP2LineForPlan(task, `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`, { addSection: true });
+  if (text === null) return false; // p2-line-failed is recorded: fall through to the model plan pass
   task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
   task.lastGoodPlan = text;
   applyPlanAcceptanceCriteria(task);
@@ -1244,9 +1273,10 @@ async function runPlanPass(task, {
     // A degenerate re-roll carries no usable plan -- keep the previous one.
     if (!reRoll.degenerate) {
       acceptedPlanText = reRoll.response;
-      task.planResponse = capPlanForTask(task, reRoll.response, appendHistoryEvent, ruleId, expectedDisposition);
+      const reRollText = withP2LineForPlan(task, reRoll.response) ?? reRoll.response; // null = p2-line-failed recorded, keep the roll as it was
+      task.planResponse = capPlanForTask(task, reRollText, appendHistoryEvent, ruleId, expectedDisposition);
       // Keep the seed source (lastGoodPlan) consistent with the plan we now accept.
-      if (!planIsThin(reRoll.response)) task.lastGoodPlan = reRoll.response;
+      if (!planIsThin(reRoll.response)) task.lastGoodPlan = reRollText;
     }
     if (planImportBindingProblem(task)) {
       appendHistoryEvent(task, 'plan-accepted-after-rejection', `import-binding cap: ${bindingProblem.code}`);
@@ -1269,8 +1299,9 @@ async function runPlanPass(task, {
     });
     if (gate.needsClarification) return { blocked: false, needsClarification: true };
     if (gate.replacement) {
-      task.planResponse = capPlanForTask(task, gate.replacement, appendHistoryEvent, ruleId, expectedDisposition);
-      if (!planIsThin(gate.replacement)) task.lastGoodPlan = gate.replacement;
+      const replacementText = withP2LineForPlan(task, gate.replacement) ?? gate.replacement; // null = p2-line-failed recorded, keep the gate's text
+      task.planResponse = capPlanForTask(task, replacementText, appendHistoryEvent, ruleId, expectedDisposition);
+      if (!planIsThin(gate.replacement)) task.lastGoodPlan = replacementText;
     }
   }
 
@@ -2035,8 +2066,9 @@ async function draftTask(task, deps = {}) {
     task.preDispatchGate = { ruleId: gateHit.ruleId, verdict: 'archive', reason: gateHit.reason };
     appendHistoryEvent(task, 'pre-dispatch-gate', `rule "${gateHit.ruleId}" verdict 'archive' -- ${gateHit.reason}`);
     const draft = buildGateFalsePositiveDraft(gateHit, task);
-    task.planResponse = draft.plan;
-    task.lastGoodPlan = draft.plan;
+    const draftPlanText = withP2LineForPlan(task, draft.plan) ?? draft.plan; // null = p2-line-failed recorded, keep the fixed text
+    task.planResponse = draftPlanText;
+    task.lastGoodPlan = draftPlanText;
     task.implementResponse = draft.implementResponse;
     task.critiqueOutcome = 'no-issues';
     appendHistoryEvent(task, 'plan-done', 'pre-dispatch gate verdict, no model call');
