@@ -1,7 +1,7 @@
 """The Workers tab's cards for the agent-manager-pipeline-ops workers built on src/worker-kit.js: the poll scout (`scout`) and, as they are built, the merge-ready checker (`checker`), the
 merger (`merger`), the idle-cost steward (`steward`), the hub worker (`hub`) and the task atomizer (`atomizer`, docs/task-atomizer.md in that repo, 2026-11-13) (docs/poll-scout-worker.md
 in that repo, 2026-11-04), and the first-pass report (`yield`, src/yield-report.js, 2026-12-13), whose card also shows its latest report (routes/yield_report_card.py), and the dead-end register (`deadend`,
-src/dead-end-register.js), whose card also shows the open cases (routes/deadend_register_card.py).
+src/dead-end-register.js), whose card also shows the open cases (routes/deadend_register_card.py) and the owner batch (routes/deadend_owner_batch_card.py).
 
 Like the branch verifier and the Needs-Work worker they are NOT lanes: each is a CLI that the agent-manager watchdog triggers (a `watchdogScripts` entry in plugins.json starts a detached
 drain when its input changed). One generic route reads what they leave behind, keyed by worker name, so a new worker is a name in WORKERS, not a new route:
@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request
 
+from routes.deadend_owner_batch_card import read_owner_batch, read_owner_batch_page
 from routes.deadend_register_card import read_register
 from routes.overseer_card import overseer_card
 from routes.verifier_worker import _parse_ts, read_ledger_tail
@@ -126,6 +127,8 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
     if not rows and trigger_state is None and not switch.get("disabled") and (report is None or report["state"] == "missing") and no_register:
         return {"configured": False, "name": name}
 
+    owner_batch = read_owner_batch(env, _state_dir(env), now) if name == "deadend" else None
+
     ds = safe(lambda: decisions(rows), [])
     last_ts = max([t for t in (_parse_ts(r.get("at")) for r in rows) if t is not None], default=None)
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
@@ -159,6 +162,7 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
         **({"report": report} if report is not None else {}),
         **({"investigation": investigation} if investigation is not None else {}),
         **({"register": register} if register is not None else {}),
+        **({"ownerBatch": owner_batch} if owner_batch is not None else {}),
         "configured": True,
         "name": name,
         "mode": last_mode,
@@ -187,6 +191,17 @@ def api_pipeline_ops_workers():
     if card["configured"]:
         workers["overseer"] = card
     return jsonify({"workers": workers})
+
+
+@pipeline_ops_workers_bp.route("/api/pipeline-ops-workers/deadend/batch")
+def api_deadend_owner_batch():
+    """One page of one cause of the dead-end owner batch (?cause=&page=), read only. See routes/deadend_owner_batch_card.py."""
+    env = _env(None)
+    page = request.args.get("page", default=1, type=int)
+    got = read_owner_batch_page(env, _state_dir(env), time.time(), request.args.get("cause", ""), page)
+    if got["state"] == "unknown-cause":
+        return jsonify({"error": "the owner batch has no such cause"}), 404
+    return jsonify(got)
 
 
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers/<name>/enabled", methods=["POST"])
