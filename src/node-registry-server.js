@@ -30,6 +30,7 @@
 // reply, so a node that applied the pause cannot echo it back. Every heartbeat is followed by sweepStale(), so one node's heartbeat checks all the others.
 //
 // Settings: AGENT_MANAGER_NODES_BIND (default 127.0.0.1; set it to the LAN address to accept other machines), AGENT_MANAGER_NODES_PORT (default 7471).
+// AGENT_MANAGER_SKILLS_DIR: on the registry host, this checkout of the skills repo is fast-forwarded to the sha each POST /skills-sha records (unset means no pull).
 // Run: node src/node-registry-server.js
 
 const fs = require('fs');
