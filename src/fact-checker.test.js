@@ -1496,3 +1496,125 @@ test('checkGroundedValues still flags a shell variable that is only read, never 
 test('checkGroundedValues does not read a comparison after if as a declaration', () => {
   assert.deepEqual(brief(checkGroundedValues(shellDiff('if NAME_Q == "a"; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Q' }]);
 });
+
+// 2026-12-21, narrowed on the owner's yes: web addresses and bare product names are not fabricated paths.
+const { preValidateCitedPaths } = require('./fact-checker.js');
+
+test('preValidateCitedPaths ignores a bare capitalised ".js" product name that is not in the repo', () => {
+  const repoRoot = makeRepo();
+  const names = [
+    'Node.js',
+    'Babylon.js',
+    'Next.js',
+    'D3.js',
+    'QuestForge.js',
+  ];
+  for (const name of names) {
+    const out = preValidateCitedPaths(`Built with ${name}. See \`${name}\`.`, repoRoot);
+    assert.deepEqual(out, { valid: true, failures: [] }, name);
+  }
+});
+
+test('preValidateCitedPaths ignores a token inside a web address', () => {
+  const repoRoot = makeRepo();
+  const addresses = [
+    'https://github.com/pistacchio/steller.js',
+    'http://example.org/lib/anime.js',
+    'git+ssh://git@example.org/owner/tool.py',
+    '//github.com/pistacchio/steller.js',
+    '[repo](https://github.com/owner/repo/blob/main/src/x.js)',
+    '"//cdn.example.org/a/vendor.json"',
+    'https://example.org/view?file=notes.md',
+  ];
+  for (const address of addresses) {
+    const out = preValidateCitedPaths(`Source: ${address} -- worth a look.`, repoRoot);
+    assert.deepEqual(out, { valid: true, failures: [] }, address);
+  }
+});
+
+test('preValidateCitedPaths still flags lowercase names, folders and other extensions', () => {
+  const repoRoot = makeRepo();
+  const tokens = [
+    'steller.js',
+    'anime.js',
+    'Calamari/BehaviorTree.js',
+    './Missing.js',
+    'src\\Missing.js',
+    'Vue.config.js',
+    'My-Widget.js',
+    'My_Widget.js',
+    'node.js',
+    '_Node.js',
+    'App.tsx',
+    'App.jsx',
+    'Main.py',
+    'Package.json',
+    'github.com/pistacchio/steller.js',
+    'src//missing.js',
+  ];
+  for (const token of tokens) {
+    const out = preValidateCitedPaths(`Edit ${token} now.`, repoRoot);
+    assert.deepEqual(out.failures, [`fabricated path: ${token}`], token);
+  }
+});
+
+test('preValidateCitedPaths still flags every citation that has a line number', () => {
+  const repoRoot = makeRepo();
+  const out = preValidateCitedPaths('See Node.js:12 and //src/missing.js:3 here.', repoRoot);
+  assert.deepEqual(out.failures, [
+    'fabricated path: Node.js:12',
+    'fabricated path: //src/missing.js:3',
+  ]);
+});
+
+test('preValidateCitedPaths still checks a path written next to a web address', () => {
+  const repoRoot = makeRepo();
+  const draft = [
+    'https://example.org/a.js,src/gone-one.js',
+    '(https://example.org/b.js)gone-two.js',
+    'https://example.org/c.js;gone-three.js',
+    'https://example.org/d.js|gone-four.js',
+    '<https://example.org/e.js>gone-five.js',
+    '`https://example.org/f.js`gone-six.js',
+    '"https://example.org/g.js"gone-seven.js',
+    "'https://example.org/h.js'gone-eight.js",
+    '[https://example.org/i.js]gone-nine.js',
+    '{https://example.org/j.js}gone-ten.js',
+    'https://example.org/k.js gone-eleven.js',
+  ].join('\n');
+  const out = preValidateCitedPaths(draft, repoRoot);
+  assert.deepEqual(out.failures, [
+    'fabricated path: src/gone-one.js',
+    'fabricated path: gone-two.js',
+    'fabricated path: gone-three.js',
+    'fabricated path: gone-four.js',
+    'fabricated path: gone-five.js',
+    'fabricated path: gone-six.js',
+    'fabricated path: gone-seven.js',
+    'fabricated path: gone-eight.js',
+    'fabricated path: gone-nine.js',
+    'fabricated path: gone-ten.js',
+    'fabricated path: gone-eleven.js',
+  ]);
+});
+
+test('preValidateCitedPaths flags a path that is also named inside a web address', () => {
+  const repoRoot = makeRepo();
+  const out = preValidateCitedPaths('https://example.org/src/gone.js and src/gone.js', repoRoot);
+  assert.deepEqual(out.failures, ['fabricated path: src/gone.js']);
+});
+
+test('preValidateCitedPaths keeps the line check for a capitalised name that is in the repo', () => {
+  const repoRoot = makeRepo();
+  fs.writeFileSync(path.join(repoRoot, 'src', 'Widget.js'), '// one line');
+  assert.equal(preValidateCitedPaths('Widget.js', repoRoot).valid, true);
+  const out = preValidateCitedPaths('Widget.js:99', repoRoot);
+  assert.equal(out.valid, false);
+  assert.match(out.failures[0], /^line number out of range: Widget\.js:99/);
+});
+
+test('checkFilePaths is unchanged: it still reports a product name as not found', () => {
+  const repoRoot = makeRepo();
+  const [check] = checkFilePaths('Built with Node.js.', repoRoot);
+  assert.equal(check.exists, false);
+});

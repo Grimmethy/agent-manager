@@ -593,6 +593,17 @@ test('decompose-loop flag, Files: path exists -> requeued to adhoc/ (bucket E)',
   assert.equal(moved.ncTriageBucketAttempts.E, 1);
 });
 
+test('decompose-loop flag, premise naming only a product and a web address -> requeued, not stamped invalid', async () => {
+  const dir = makePipeline();
+  held(dir, baseTask('tdecomp-names', {
+    stalenessFlag: { reason: 'decompose-loop' },
+    promptContext: { rawText: 'Decompose the Node.js server, as in https://github.com/owner/repo/blob/main/server.js shows.' },
+  }));
+  const s = await needsClarificationTriage(args(dir));
+  assert.equal(s.requeued, 1);
+  assert.ok(exists(at(dir, 'adhoc', 'tdecomp-names.json')));
+});
+
 // Real corpus text, 2026-09-07: adhoc-extract-29-functions-to-analytics-and-discovery-js
 // wrote a complete extraction script, ran out of turn/context budget before running it,
 // and explicitly disclaimed any design uncertainty -- but sailed past CREATE_TASK_RE into

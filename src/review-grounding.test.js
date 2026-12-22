@@ -100,6 +100,24 @@ test('preValidationGate blocks a fabricated cited path for a source that registe
   assert.equal(Fx.auditLines(pipelineDir).length, 1);
 });
 
+test('preValidationGate passes product names and web addresses and still blocks a lowercase name', () => {
+  const { repoRoot, pipelineDir } = Fx.fixture();
+  clearRegistry();
+  registerTaskSource('rg_pre', { priority: 5, next: () => null, preValidateCitedPaths: true });
+  const gate = (implementResponse) => grounding.preValidationGate({
+    task: Fx.task({ source: 'rg_pre', implementResponse }),
+    repoRootForCheck: repoRoot,
+    factCheckExtraRoots: [],
+    pipelineDir,
+    recordModelOutcome: () => {},
+  });
+  const passed = gate('Uses Node.js and Babylon.js, see https://github.com/pistacchio/steller.js for more.');
+  const blocked = gate('Uses Node.js and steller.js.');
+  clearRegistry();
+  assert.equal(passed, null);
+  assert.match(blocked.blockedReason, /pre-validation: fabricated path: steller\.js$/);
+});
+
 test('preValidationGate passes a source that does not register the pre-validation', () => {
   const { repoRoot, pipelineDir } = Fx.fixture();
   clearRegistry();

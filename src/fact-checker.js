@@ -924,6 +924,16 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
   return { unconfirmedCitations, warnings };
 }
 
+// 2026-12-21, narrowed on the owner's yes: 24 open records were blocked only on names such as "fabricated path: Node.js" /
+// "Babylon.js" / "Next.js", and others on the tail of a web address ("//github.com/owner/repo/x.js"). Two shapes are no
+// longer read as a fabricated path, by preValidateCitedPaths only and only for a token without a line number:
+//   - a token inside a web address: a URL with a scheme, or one starting with "//" (the address ends at whitespace, a
+//     quote, a bracket, a comma, ";" or "|", so a path written after it is still checked);
+//   - a bare product name: no folder, a capital letter, letters/digits, ".js" (checked only after it failed to resolve).
+// Lowercase names, anything with a folder, other extensions and every "path:NN" citation are checked as before.
+const WEB_ADDRESS_RE = /(?:\b[A-Za-z][A-Za-z0-9+.\-]*:\/\/|(?<![A-Za-z0-9_.\-/\\:])\/\/)[^\s"'`<>()[\]{},;|]*/g;
+const LIBRARY_NAME_RE = /^[A-Z][A-Za-z0-9]*\.js$/;
+
 // Pre-fact-check gate for project_search / arch_import (2026-09-08 brain-dump request):
 // those two sources' implement drafts are plain prose citing specific files and line
 // numbers as evidence for a claim, not a Group B diff -- checkDraft's own fabricated-path
@@ -942,7 +952,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
   const createModeTargets = extractCreateModeTargets(draftText);
 
   const lineCitations = [...new Set((draftText.match(FILE_LINE_CITATION_RE) || []).filter((t) => !t.includes('://')))];
-  const barePaths = extractFilePaths(draftText);
+  const barePaths = extractFilePaths(draftText.replace(WEB_ADDRESS_RE, ' '));
   const seenPaths = new Set();
 
   for (const token of lineCitations) {
@@ -971,7 +981,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
   for (const claimedPath of barePaths) {
     if (seenPaths.has(claimedPath) || createModeTargets.has(claimedPath)) continue;
     const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
-    if (!resolvedPath) failures.push(`fabricated path: ${claimedPath}`);
+    if (!resolvedPath && !LIBRARY_NAME_RE.test(claimedPath)) failures.push(`fabricated path: ${claimedPath}`);
   }
 
   return { valid: failures.length === 0, failures };
