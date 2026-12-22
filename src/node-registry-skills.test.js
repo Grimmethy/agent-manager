@@ -112,3 +112,102 @@ test('a node behind the pushed skills for over N minutes gets one notice per epi
     assert.equal(s.notices.some((n) => /^node-behind/.test(n.key)), false);
   } finally { await s.close(); }
 });
+
+// HUB1331 2/3: recording a sha pulls the skills checkout to it, off the reply path (the hook is in src/node-registry.js recordSkillsSha).
+const { skillsPullSettled } = require('./node-registry.js');
+const { execFileSync } = require('node:child_process');
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' } }).trim();
+}
+
+// A local bare origin with one commit, and a clone of it standing in for the skills checkout. No network.
+function skillsCheckout() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skills-pull-'));
+  const origin = path.join(root, 'origin.git');
+  const seed = path.join(root, 'seed');
+  const checkout = path.join(root, 'checkout');
+  git(root, 'init', '-q', '--bare', origin);
+  git(origin, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  git(root, 'init', '-q', seed);
+  git(seed, 'checkout', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(seed, 'README.md'), 'one\n');
+  git(seed, 'add', '.');
+  git(seed, 'commit', '-q', '-m', 'one');
+  git(seed, 'push', '-q', origin, 'HEAD:refs/heads/main');
+  git(root, 'clone', '-q', origin, checkout);
+  return { root, origin, seed, checkout };
+}
+
+// Pushes one new commit to the origin (from the seed clone) and returns its sha.
+function pushNewCommit(s, name) {
+  fs.writeFileSync(path.join(s.seed, name), name + '\n');
+  git(s.seed, 'add', '.');
+  git(s.seed, 'commit', '-q', '-m', name);
+  git(s.seed, 'push', '-q', s.origin, 'HEAD:refs/heads/main');
+  return git(s.seed, 'rev-parse', 'HEAD');
+}
+
+// Commits locally in the checkout so it no longer matches the origin.
+function commitLocally(checkout) {
+  fs.writeFileSync(path.join(checkout, 'local.txt'), 'local\n');
+  git(checkout, 'add', '.');
+  git(checkout, 'commit', '-q', '-m', 'local');
+  return git(checkout, 'rev-parse', 'HEAD');
+}
+
+// Sets AGENT_MANAGER_SKILLS_DIR for the duration of fn (the hook reads it at call time), then restores it.
+async function withSkillsDir(dir, fn) {
+  const before = process.env.AGENT_MANAGER_SKILLS_DIR;
+  process.env.AGENT_MANAGER_SKILLS_DIR = dir;
+  try { await fn(); } finally {
+    if (before === undefined) delete process.env.AGENT_MANAGER_SKILLS_DIR;
+    else process.env.AGENT_MANAGER_SKILLS_DIR = before;
+  }
+}
+
+test('recordSkillsSha pulls the skills checkout to the recorded sha', async () => {
+  const s = skillsCheckout();
+  try {
+    const { env } = setup();
+    const next = pushNewCommit(s, 'two.txt');
+    assert.notEqual(git(s.checkout, 'rev-parse', 'HEAD'), next);
+    await withSkillsDir(s.checkout, async () => {
+      assert.deepEqual(recordSkillsSha(next, 'grimm', env, T0), { sha: next, at: new Date(T0).toISOString(), by: 'grimm' });
+      await skillsPullSettled();
+    });
+    assert.equal(git(s.checkout, 'rev-parse', 'HEAD'), next);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('a diverged skills checkout: recordSkillsSha still returns, the pull fails quietly and HEAD keeps its local commit', async () => {
+  const s = skillsCheckout();
+  try {
+    const { env } = setup();
+    const local = commitLocally(s.checkout);
+    const next = pushNewCommit(s, 'two.txt');
+    await withSkillsDir(s.checkout, async () => {
+      assert.deepEqual(recordSkillsSha(next, 'grimm', env, T0), { sha: next, at: new Date(T0).toISOString(), by: 'grimm' });
+      await skillsPullSettled();
+    });
+    assert.equal(git(s.checkout, 'rev-parse', 'HEAD'), local);
+  } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
+});
+
+test('POST /skills-sha still replies 200 when the skills checkout is diverged', async () => {
+  const s = await start();
+  const co = skillsCheckout();
+  try {
+    commitLocally(co.checkout);
+    const next = pushNewCommit(co, 'two.txt');
+    await withSkillsDir(co.checkout, async () => {
+      const r = await s.post('/skills-sha', { id: 'grimm', sha: next });
+      assert.equal(r.status, 200);
+      assert.equal(r.body.sha, next);
+      await skillsPullSettled();
+    });
+  } finally {
+    await s.close();
+    fs.rmSync(co.root, { recursive: true, force: true });
+  }
+});

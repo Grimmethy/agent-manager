@@ -45,6 +45,7 @@ const crypto = require('crypto');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { readPublished } = require('./node-code-publish.js');
+const { fastForwardSkills } = require('./skills-checkout.js');
 
 const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const HEARTBEAT_STATES = ['up', 'off'];
@@ -197,11 +198,24 @@ function escalationFields(report, cap) {
 
 const skillsFile = (env) => path.join(nodesDir(env), 'skills.json');
 
+// The most recent skills checkout pull started by recordSkillsSha (HUB1331 2/3). Never awaited on the reply path; exposed so callers and tests can wait for it.
+let pendingSkillsPull = Promise.resolve();
+const skillsPullSettled = () => pendingSkillsPull;
+
 // Records the skills-repo sha a session pushed last. Throws on a sha that is not 40 lowercase hex characters. -> {sha, at, by}
 function recordSkillsSha(sha, by, env = process.env, now = Date.now()) {
   if (!codeShaOrNull(sha)) throw new Error('sha must be 40 lowercase hex characters');
   const entry = { sha, at: new Date(now).toISOString(), by: String(by || 'unknown').slice(0, 64) };
   writeJsonAtomicSync(skillsFile(env), entry);
+  // HUB1331 2/3: pull the skills checkout to the sha just recorded. Read AGENT_MANAGER_SKILLS_DIR at call time; not awaited; a failure is logged, never thrown to the caller.
+  try {
+    const dir = String(process.env.AGENT_MANAGER_SKILLS_DIR || '').trim();
+    pendingSkillsPull = Promise.resolve(fastForwardSkills({ dir, sha })).catch((err) => {
+      console.error(`skills-checkout: pull to ${sha} failed: ${err && err.message}`);
+    });
+  } catch (err) {
+    console.error(`skills-checkout: pull to ${sha} failed: ${err && err.message}`);
+  }
   return entry;
 }
 
@@ -366,4 +380,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, skillsPullSettled, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
