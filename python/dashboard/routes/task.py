@@ -366,6 +366,48 @@ def api_task_release(state, task_id):
     return jsonify({'id': task_id, 'hold': new_hold})
 
 
+def _find_drafting_lane_file(drafting, task_id):
+    # The record file for task_id inside queue/drafting/<lane>/, or None. A lane counts only when <task_id>.json is a FILE in it;
+    # an empty lane (or a lane that merely exists) is skipped, so the write can never land in a lane that does not hold the record.
+    if not drafting.is_dir():
+        return None
+    for lane in sorted(drafting.iterdir()):
+        candidate = lane / f"{task_id}.json"
+        if lane.is_dir() and candidate.is_file():
+            return candidate
+    return None
+
+
+@task_bp.route("/api/task/drafting/<task_id>/stop", methods=["POST"])
+def api_task_drafting_stop(task_id):
+    """Asks the drafting worker to stop after the current pass: sets stopAfterPass true on the task record and appends one history event
+    of type 'stop'. Repeated stops keep the flag true and append another event. 404 for an unknown id or when no lane holds the record;
+    500 when the record cannot be read (nothing written); 409 when the record leaves its lane between the lookup and the write.
+    Known limit: the re-check and the atomic replace are not one locked step, so a lane move in that narrow gap can still race;
+    the response is the record as written, not a proof that the stop reached the worker."""
+    body = request.get_json(silent=True) or {}
+    qdir, _scope = _qdir_for_request(body)
+    if not qdir:
+        abort(404)
+    path = _find_drafting_lane_file(qdir / "drafting", task_id)
+    if path is None:
+        abort(404, description=f"'{task_id}' not found in any drafting lane")
+    current = _read_task_json(path)
+    if current is None:
+        abort(500, description=f"'{task_id}' record could not be read; nothing changed")
+    now = datetime.now(timezone.utc).isoformat()
+    current["stopAfterPass"] = True
+    current.setdefault("history", []).append({
+        "type": "stop", "stage": "stop", "at": now,
+        "detail": "stop requested: halt after the current drafting pass",
+    })
+    # Re-check just before the write: if the lane moved the file meanwhile, do not recreate it in the old lane.
+    if not path.is_file():
+        abort(409, description=f"'{task_id}' left its drafting lane while this request ran; retry")
+    _write_task_json_atomic(path, current)
+    return jsonify(current)
+
+
 @task_bp.route("/api/task/<state>/<task_id>/archive", methods=["POST"])
 def api_task_archive(state, task_id):
     """Manual archive (Job Status > Blocked/Done tabs, per-row button): moves the task file
