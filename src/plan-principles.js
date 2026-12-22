@@ -197,6 +197,11 @@ function ensureP2Line(planText, { repoRoot, knownIds }) {
   return { text: lines.join('\n'), added: true };
 }
 
+// The plan text with the P-2 line added when a new non-Rust module is created. Errors propagate to the caller.
+function withP2Line(planText, { repoRoot, knownIds }) {
+  return ensureP2Line(planText, { repoRoot, knownIds }).text;
+}
+
 // problem.unfinished: the first reply was not a plan (a stub, or no CRITERIA: block), so say so and why instead of only naming the missing section.
 // problem.planText: the first plan was finished and only lacks the section, so ask for the section alone. Rewriting the whole plan is what
 // came back as a stub with no section; enforcePrinciples appends a section-only answer to the plan.
@@ -297,5 +302,5 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
+  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
 };
