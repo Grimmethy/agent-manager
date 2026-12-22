@@ -427,3 +427,35 @@ test('isInfraError: guards null / undefined / non-object input', () => {
 test('isInfraError: empty object is false', () => {
   assert.equal(isInfraError({}), false);
 });
+
+test('plan-truncated classifies truncated plan passes as model-side, RETRYABLE', () => {
+  const result = classifyBlockedTask({ blockedReason: 'Plan pass degenerate: truncated' });
+  assert.deepEqual(result, { category: 'plan-truncated', faultSide: 'model', retryable: true, classifierName: 'plan-truncated' });
+});
+
+test('plan-truncated matches case-insensitively', () => {
+  const result = classifyBlockedTask({ blockedReason: 'PLAN PASS DEGENERATE: TRUNCATED' });
+  assert.equal(result.category, 'plan-truncated');
+  assert.equal(result.retryable, true);
+});
+
+test('genuine degenerate plan output stays plan-quality and NON-retryable (regression guard, passes before and after)', () => {
+  const result = classifyBlockedTask({ blockedReason: 'Plan pass degenerate: repeated tokens' });
+  assert.equal(result.category, 'plan-quality');
+  assert.equal(result.retryable, false);
+  assert.equal(result.classifierName, 'plan-pass-degenerate');
+});
+
+test('plan-truncated entry returns null for genuine degenerate output', () => {
+  assert.equal(findClassifier('plan-truncated').classify({ blockedReason: 'plan pass degenerate: repeated tokens' }), null);
+});
+
+test('plan-pass-degenerate entry returns null for truncation text', () => {
+  assert.equal(findClassifier('plan-pass-degenerate').classify({ blockedReason: 'Plan pass degenerate: truncated' }), null);
+});
+
+test('plan-pass-degenerate and isDegeneratePlanPass both exclude truncation text', () => {
+  const { isDegeneratePlanPass } = require('./blocked-task-classifiers.js');
+  assert.equal(isDegeneratePlanPass({ blockedReason: 'Plan pass degenerate: truncated' }), false);
+  assert.equal(isDegeneratePlanPass({ blockedReason: 'Plan pass degenerate: repeated tokens' }), true);
+});

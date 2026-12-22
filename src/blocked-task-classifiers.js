@@ -388,7 +388,7 @@ const CLASSIFIERS = [
     // from plan-quality (a complete but inadequate plan) which genuinely cannot be fixed
     // by retry. Classified as faultSide:'model', retryable:true: a retry is the right
     // recovery, not a human decision.
-    name: 'plan-pass-degenerate-truncated',
+    name: 'plan-truncated',
     classify(task) {
       if (/plan pass degenerate: truncated/i.test(String(task.blockedReason || ''))) {
         return { category: 'plan-truncated', faultSide: 'model', retryable: true };
@@ -404,7 +404,9 @@ const CLASSIFIERS = [
     // degenerate plan (the same model will produce the same degenerate output).
     name: 'plan-pass-degenerate',
     classify(task) {
-      if (/plan pass degenerate/i.test(String(task.blockedReason || ''))) {
+      const reason = String(task.blockedReason || '');
+      if (/truncated/i.test(reason)) return null;
+      if (/plan pass degenerate/i.test(reason)) {
         return { category: 'plan-quality', faultSide: 'model', retryable: false };
       }
       return null;
@@ -459,7 +461,8 @@ function findClassifier(name) {
 // (HUB0822 · 1/3) and tests (HUB0822 · 3/3). Detects 'Plan pass degenerate' in
 // blockedReason -- a plan-quality issue, not an infra-error.
 function isDegeneratePlanPass(task) {
-  return /plan pass degenerate/i.test(String(task.blockedReason || ''));
+  const reason = String(task.blockedReason || '');
+  return /plan pass degenerate/i.test(reason) && !/truncated/i.test(reason);
 }
 
 // HUB0957 · 2/2: the exact wording an ungrounded-path report must keep. `<path>` is the
