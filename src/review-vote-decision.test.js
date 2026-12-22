@@ -257,3 +257,22 @@ test('a very long reasoning is trimmed to a readable length', () => {
   assert.ok(r.endsWith('...'));
   assert.equal(voteDecision.rejectReason(undefined), '');
 });
+
+test('votes that failed because the model was unavailable keep the task in review (review-inconclusive), never a blocked not-approved result', async () => {
+  const reason = 'model unavailable: held: m:35b needs ~17.0 GB to load, 12.0 GB available';
+  const vote = { confident: false, verdict: null, votes: Fx.votes(['APPROVE'], ['ok']), realVoteCount: 1, requestedVotes: 3, voteErrors: [reason, reason] };
+  const ctx = Fx.ctx(vote);
+  await assert.rejects(() => voteDecision.runVoteAndDecide(ctx), (e) => {
+    assert.match(e.message, /^review-inconclusive: model unavailable, not reviewed: held: m:35b needs ~17\.0 GB/);
+    return true;
+  });
+  assert.equal(ctx.outcomes.length, 0);
+  assert.equal(ctx.task.history.some((h) => h.stage === 'blocked'), false);
+  // an adhoc source does not pass through either
+  const ctx2 = Fx.ctx(vote, { task: Fx.task({ source: 'adhoc' }), decideInconclusiveOutcome: () => ({ passThrough: true }) });
+  await assert.rejects(() => voteDecision.runVoteAndDecide(ctx2), /model unavailable, not reviewed/);
+  assert.equal(ctx2.task.reviewCaveat, undefined);
+  // a raw killed-server reply counts the same
+  const killed = { ...vote, realVoteCount: 0, votes: [], voteErrors: ['Ollama HTTP 500: llama-server process has terminated: signal: killed'] };
+  await assert.rejects(() => voteDecision.runVoteAndDecide(Fx.ctx(killed)), /review-inconclusive: model unavailable, not reviewed/);
+});

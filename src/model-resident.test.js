@@ -68,6 +68,61 @@ test('a positive answer is cached so a burst costs one /api/ps', async () => {
   assert.equal(h.calls.ps, 1);
 });
 
+// Load gate + kill hold (2026-12-21): fake memory, fake HTTP and a temp instancesDir, so nothing reaches ollama or /proc.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const arb = require('./gpu-arbiter.js');
+const memOf = (mb) => () => ({ availableMb: mb, swapFreeMb: null, swapTotalMb: null });
+const tmpInst = () => fs.mkdtempSync(path.join(os.tmpdir(), 'model-resident-guard-'));
+
+test('three concurrent callers against an OOM-killed load: exactly one load, killCount 1, every caller gets model-unavailable', async () => {
+  const inst = tmpInst();
+  let warm = 0; let chain = Promise.resolve();
+  const fetchFn = async () => ({ ok: true, json: async () => ({ models: [] }) });
+  const post = async () => {
+    warm += 1;
+    const e = new Error('Ollama HTTP 500: {"error":"llama-server process has terminated: signal: killed"}');
+    e.code = 'OLLAMA_HTTP_ERROR'; e.statusCode = 500; e.serverKilled = true;
+    throw e;
+  };
+  const withLock = (dir, fn) => { const run = chain.then(fn); chain = run.catch(() => {}); return run; };
+  const base = { url: 'http://x:1', model: MODEL, numCtx: 49152, instancesDir: inst, fetchFn, post, withLock, log: () => {}, readMem: memOf(18 * 1024), requiredMb: 0 };
+  const results = await Promise.allSettled([R.ensureResident(base), R.ensureResident(base), R.ensureResident(base)]);
+  assert.equal(warm, 1, 'one load per kill, not one per caller');
+  for (const r of results) {
+    assert.equal(r.status, 'rejected');
+    assert.equal(r.reason.code, 'model-unavailable');
+    assert.match(r.reason.message, /killed/);
+  }
+  const st = arb.status(inst, MODEL).loadGuard;
+  assert.equal(st.killCount, 1);
+  assert.equal(st.held, true);
+  assert.match(st.line, /^load held since .*\(kills 1\)$/);
+});
+
+test('a load the gate refuses makes no HTTP load call at all', async () => {
+  const inst = tmpInst();
+  const h = harness({ psSequence: [[], []] });
+  await assert.rejects(() => R.ensureResident({ ...h.args, instancesDir: inst, readMem: memOf(10 * 1024), requiredMb: 17 * 1024 }),
+    (e) => { assert.equal(e.code, 'model-unavailable'); assert.match(e.reason, /needs ~17\.0 GB to load, 10\.0 GB available/); return true; });
+  assert.equal(h.calls.warm.length, 0);
+});
+
+test('after a kill, a later request with more memory loads and clears the hold', async () => {
+  const inst = tmpInst();
+  arb.recordLoadKill({ instancesDir: inst, model: MODEL, memAvailableMb: 18 * 1024 });
+  const h1 = harness({ psSequence: [[], []] });
+  await assert.rejects(() => R.ensureResident({ ...h1.args, instancesDir: inst, readMem: memOf(18 * 1024), requiredMb: 0 }), /model unavailable/);
+  assert.equal(h1.calls.warm.length, 0);
+  const h2 = harness({ psSequence: [[], []] });
+  const r = await R.ensureResident({ ...h2.args, instancesDir: inst, readMem: memOf(24 * 1024), requiredMb: 0 });
+  assert.equal(r.resident, true);
+  assert.equal(h2.calls.warm.length, 1);
+  assert.equal(arb.status(inst, MODEL).loadGuard.held, false);
+  assert.equal(arb.status(inst, MODEL).loadGuard.killCount, 1);
+});
+
 test('degrades instead of throwing: unreachable /api/ps, no instancesDir, failed warm-up', async () => {
   const h1 = harness({ psSequence: [null] });
   assert.equal((await R.ensureResident(h1.args)).skipped, 'ps-unreachable');
