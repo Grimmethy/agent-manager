@@ -9,6 +9,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { detectTruncatedImplementResponse } = require('./validate-implement-truncation.js');
 const { classifyNullOutcome } = require('./advisory-null-outcome.js');
 const { isHubChildTask } = require('./review-executed-verification.js');
+const { findStubMarkers } = require('./draft-stub-check.js');
 
 // A source declaring deterministicReview replaces the whole LLM majority-vote path with a
 // mechanical validate function (brain_dump_sort: parse the classification JSON, check the
@@ -51,6 +52,22 @@ function truncationGuard({ task, recordModelOutcome }) {
     return { succeeded: true, verdict: 'blocked', blockedReason: truncationCheck.reason, blockedStage: 'review', factCheckVerdict: 'skipped' };
   }
   return null;
+}
+
+// Draft stub check (step 2 of 6): a draft that leaves a stub or placeholder is blocked here, before the fact-check and vote run. Skipped for sources
+// with a deterministic validator, whose output is structured data rather than code.
+function stubMarkerGate({ task, recordModelOutcome }) {
+  const rawImplementResponse = task.implementResponse || '';
+  if (!rawImplementResponse.trim() || deterministicReviewValidator(resolveSourceName(task))) return null;
+  const hits = findStubMarkers(rawImplementResponse.split('\n').map((text, i) => ({ line: i + 1, text })));
+  if (!hits.length) return null;
+  const hit = hits[0];
+  const file = task.file || 'draft';
+  const reason = `Stub left in draft: ${file} line ${hit.lineNo} contains '${hit.marker}': ${hit.line.trim()}`;
+  task.reviewProvider = 'deterministic-stub-gate';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict: 'skipped' };
 }
 
 function deterministicValidatorGate({ task, recordModelOutcome, secondBrainDir, repoRoot }) {
@@ -140,11 +157,11 @@ function commentOnlyGate({ task, recordModelOutcome }) {
 
 // ctx: { task, recordModelOutcome, secondBrainDir, repoRoot }.
 function runEarlyGates(ctx) {
-  for (const gate of [truncationGuard, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate]) {
+  for (const gate of [truncationGuard, stubMarkerGate, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate]) {
     const result = gate(ctx);
     if (result) return result;
   }
   return null;
 }
 
-module.exports = { deterministicReviewValidator, truncationGuard, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate, runEarlyGates };
+module.exports = { deterministicReviewValidator, truncationGuard, stubMarkerGate, deterministicValidatorGate, nullOutcomeGate, commentOnlyGate, runEarlyGates };

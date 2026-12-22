@@ -1,6 +1,6 @@
 'use strict';
 
-// Draft stub check (step 1 of 6): pure detection helpers for the review step. Nothing imports this module yet; later steps wire it in.
+// Draft stub check (step 1 of 6): pure detection helpers for the review step. src/review-early-gates.js imports it (stubMarkerGate); later steps wire in the rest.
 //
 // findStubMarkers(addedLines): added lines that read like a stub or placeholder. Comment lines are NOT skipped (TODO lives in comments).
 // findAcceptanceFailures(draftText): Acceptance-block lines that report FAIL, or one hit when the block cannot be found.

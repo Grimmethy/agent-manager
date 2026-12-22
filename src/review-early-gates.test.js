@@ -108,6 +108,22 @@ test('end to end through reviewTask: the registered validator receives the secon
   assert.deepEqual(seen, { secondBrainDir, repoRoot });
 });
 
+test('stubMarkerGate blocks a placeholder left in a drafted function, naming the line; a clean draft passes', () => {
+  const draft = ['function listChildren(node) {', '  // For now, return a placeholder', '  return { children: [] };', '}'].join('\n');
+  const ctx = Fx.ctx({ task: Fx.task({ implementResponse: draft }) });
+  const result = gates.stubMarkerGate(ctx);
+  assert.equal(result.verdict, 'blocked');
+  assert.equal(result.factCheckVerdict, 'skipped');
+  assert.equal(ctx.task.reviewProvider, 'deterministic-stub-gate');
+  assert.equal(ctx.outcomes[0].outcome, 'rejected');
+  assert.match(result.blockedReason, /line 2/);
+  assert.match(result.blockedReason, /placeholder/);
+  assert.equal(gates.stubMarkerGate(Fx.ctx({ task: Fx.task({ implementResponse: 'function listChildren(node) {\n  return { children: [] };\n}' }) })), null);
+  const early = gates.runEarlyGates(Fx.ctx({ task: Fx.task({ implementResponse: draft }) }));
+  assert.equal(early.verdict, 'blocked');
+  assert.match(early.blockedReason, /line 2/);
+});
+
 test('the early-gates module does not require review-task.js (no import cycle)', () => {
   const { buildGraph } = require('../scripts/import-cycles.js');
   const graph = buildGraph(path.join(__dirname, '..'));
