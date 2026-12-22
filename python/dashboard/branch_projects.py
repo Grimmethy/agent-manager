@@ -10,12 +10,17 @@ all active-project scoped). The one write is the same one the active project mak
 
 Standalone like branch_verdicts.py: app.py imports the route modules, so everything from app.py is imported lazily inside functions.
 """
+import copy
 import os
 import sys
 import threading
 import time
 
+from branch_cache_store import load_cache, save_cache
+
 _lock = threading.Lock()
+_seeded = False  # one-time lazy seed flag (guarded by _lock)
+_persist = {"path": None}  # where the cache is saved; set by the seed (guarded by _lock)
 _state = {"cache": {}, "thread": None}  # cache: real repo root -> {"at": epoch, "branches": [...], "error": str|None}
 _queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
 _current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
@@ -179,6 +184,13 @@ def _refresh_stale(projects=None):
                 _served[p["repoRoot"]] = started
                 _scan_done.notify_all()
                 _current["root"] = None
+            if err is None and _persist["path"]:
+                with _lock:
+                    snapshot = copy.deepcopy(_state["cache"])
+                try:
+                    save_cache(_persist["path"], snapshot)
+                except OSError as e:
+                    print(f"[branches] could not save the other-project branch cache (non-fatal): {e}", file=sys.stderr)
             if event_stream.digest(branches) != event_stream.digest(previous.get("branches")):
                 event_stream.announce("branch-list-changed", project=p["repoRoot"])
     finally:
@@ -227,9 +239,34 @@ def project_scan_states(active_root):
     return out
 
 
+def _cache_path(active_root):
+    """Path of the one scan-level cache file: <active project's pipelineDir>/branch-projects-cache.json. None when there is no active project."""
+    active = next((p for p in registered_projects(active_root) if p["active"]), None)
+    return os.path.join(active["pipelineDir"], "branch-projects-cache.json") if active else None
+
+
+def _seed_cache(active_root):
+    """One-time lazy seed, run on the first call of other_project_branches (never at import): load the persisted cache and mark every entry stale (at = 0) so the next refresh recomputes it. A missing or corrupt file yields an empty cache."""
+    global _seeded
+    with _lock:
+        if _seeded:
+            return
+        _seeded = True
+    path = _cache_path(active_root)
+    if not path:
+        return
+    loaded = {k: v for k, v in load_cache(path).items() if isinstance(v, dict)}
+    for entry in loaded.values():
+        entry["at"] = 0
+    with _lock:
+        _state["cache"] = loaded
+        _persist["path"] = path
+
+
 def other_project_branches(active_root, prefer_root=None):
     """({project tag -> branches}, pending labels). Never blocks on git: returns the cache and queues anything stale for the refresh thread. prefer_root, if stale, goes to the front."""
     others = [p for p in registered_projects(active_root) if not p["active"]]
+    _seed_cache(active_root)
     ttl, now = _ttl_seconds(), time.time()
     with _lock:
         cache = dict(_state["cache"])
