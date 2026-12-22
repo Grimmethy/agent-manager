@@ -18,7 +18,9 @@
 //     merged (or archived with no action), a feature once its checklist has no open item and each of its tasks is finished that way.
 //
 // CLI: node src/critical-state.js status | set-task <task id> [--by who] | set-feature <slug> [--by who] | clear [<id>] [--by who]
-//      Each prints one JSON object; set exits 3 when refused.
+//      Each prints one JSON object; set exits 3 when refused. status prints { ok, critical, items, suggestions }: items = every listed item in the
+//      order added (readCriticalList), critical = items[0] or null (kept so readers of the old single-slot shape keep working), suggestions = the
+//      requests recorded but not added because the owner did not make them (readSuggestions).
 
 const fs = require('fs');
 const path = require('path');
@@ -303,7 +305,12 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   const byIdx = argv.indexOf('--by');
   const setBy = byIdx >= 0 ? argv[byIdx + 1] : undefined;
   const print = (o) => out(`${JSON.stringify(o)}\n`);
-  if (cmd === 'status') { print({ ok: true, critical: readCritical(pipelineDir) }); return 0; }
+  if (cmd === 'status') {
+    // critical = the first item (kept for consumers that only know the single slot), items = the whole list, suggestions = the non-owner requests.
+    const items = readCriticalList(pipelineDir);
+    print({ ok: true, critical: items[0] || null, items, suggestions: readSuggestions(pipelineDir) });
+    return 0;
+  }
   if (cmd === 'clear') { print(clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined)); return 0; }
   if (cmd === 'set-task' || cmd === 'set-feature') {
     const r = setCritical({ type: cmd === 'set-task' ? 'task' : 'feature', id: arg, setBy }, pipelineDir, now());
