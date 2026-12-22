@@ -302,7 +302,7 @@ test('consecutive errors double the backoff up to a 60 second cap and stay there
   assert.deepEqual(waits, [30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000]);
 });
 
-test('after MAX_CONSECUTIVE_FAILURES errors the pull gives up and sends no further claim', async (t) => {
+test('after the default 20 consecutive errors the pull gives up and sends no further claim', async (t) => {
   const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' });
   const c = clock();
   const state = makeState();
@@ -328,6 +328,61 @@ test('a huge retryAfterSec is clamped to one hour', async (t) => {
   };
   await pullOnce({ env: { ...env, AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' }, deps, state });
   assert.equal(state.nextAllowedAt - c.now(), 3600 * 1000);
+});
+
+// --- fetch-failure logging and the give-up bound (pull.giveUpAfterFailures in the nodes config) ---
+
+function nodesConfigWith(t, body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-cfg-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'nodes.json');
+  fs.writeFileSync(file, JSON.stringify(body));
+  return file;
+}
+
+test('a fetch-failure log line carries the error code and message', async (t) => {
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' });
+  const logged = [];
+  const deps = {
+    now: clock().now,
+    log: (m) => logged.push(m),
+    fetch: async () => { const e = new Error('connect refused'); e.code = 'ECONNREFUSED'; throw e; },
+  };
+  await pullOnce({ env, deps, state: makeState() });
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /ECONNREFUSED: connect refused/);
+});
+
+test('a URL in a fetch error is logged without its query string or credentials', async (t) => {
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' });
+  const logged = [];
+  const deps = {
+    now: clock().now,
+    log: (m) => logged.push(m),
+    fetch: async () => { throw new Error('request to https://user:s3cret@git.example.test/x?token=abc123 failed'); },
+  };
+  await pullOnce({ env, deps, state: makeState() });
+  assert.equal(logged.length, 1);
+  assert.ok(!logged[0].includes('abc123'), 'the query string is not logged');
+  assert.ok(!logged[0].includes('s3cret'), 'the credentials are not logged');
+  assert.ok(logged[0].includes('https://git.example.test/x'), 'the host and path are kept');
+});
+
+test('pull.giveUpAfterFailures = 3 in the nodes config gives up on the third consecutive failure', async (t) => {
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 3 } });
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg });
+  const c = clock();
+  const state = makeState();
+  let calls = 0;
+  const deps = { now: c.now, log: noLog, fetch: async () => { calls += 1; return { ok: false, status: 503 }; } };
+  await pullOnce({ env, deps, state });
+  await pullOnce({ env, deps, state });
+  assert.equal(state.gaveUp, false, 'not given up after two failures');
+  await pullOnce({ env, deps, state });
+  assert.equal(state.gaveUp, true);
+  assert.equal(calls, 3);
+  assert.ok(!Number.isNaN(Date.parse(state.gaveUpSince)), 'gaveUpSince is an ISO timestamp');
+  assert.match(state.lastFailureReason, /HTTP 503/);
 });
 
 // --- the request body never carries an empty classes list (HUB0416 corrective) ---

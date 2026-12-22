@@ -15,8 +15,8 @@ const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
 const BACKOFF_CAP_MS = 60000;
-// Give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger.
-const MAX_CONSECUTIVE_FAILURES = 20;
+// Default give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger. Overridden by pull.giveUpAfterFailures in the nodes config (giveUpAfterFailuresFrom).
+const DEFAULT_GIVE_UP_AFTER_FAILURES = 20;
 // FF-2/2f: consecutive thrown claim-fetch failures before the wok recovery step runs (each failure from this count on runs it).
 const RECOVERY_FAILURE_THRESHOLD = 3;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
@@ -66,11 +66,41 @@ function resolveDeps(deps = {}) {
     masterSha: deps.masterSha || null,
     countBehind: deps.countBehind || (() => null),
     wokRecover: deps.wokRecover || null,
+    giveUpAfter: DEFAULT_GIVE_UP_AFTER_FAILURES,
   };
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+}
+
+// Give-up bound from the nodes config: the top-level "pull" key, {"pull": {"giveUpAfterFailures": N}}, in the file named by AGENT_MANAGER_NODES_CONFIG.
+// An unset env var, a missing or unparseable file, an absent key, or a value that is not a positive integer gives DEFAULT_GIVE_UP_AFTER_FAILURES.
+// Never throws: it is read on the failure path, which must not throw.
+function giveUpAfterFailuresFrom(env = process.env) {
+  try {
+    const configPath = String((env && env.AGENT_MANAGER_NODES_CONFIG) || '').trim();
+    if (!configPath) return DEFAULT_GIVE_UP_AFTER_FAILURES;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const pull = parsed && typeof parsed === 'object' ? parsed.pull : null;
+    if (!pull || typeof pull !== 'object') return DEFAULT_GIVE_UP_AFTER_FAILURES;
+    const value = pull.giveUpAfterFailures;
+    return Number.isInteger(value) && value > 0 ? value : DEFAULT_GIVE_UP_AFTER_FAILURES;
+  } catch (e) {
+    return DEFAULT_GIVE_UP_AFTER_FAILURES;
+  }
+}
+
+// Strips the query string, fragment and user:pass@ credentials from every http(s) URL in a log line, so a token or password in a URL never reaches the log.
+function redactForLog(text) {
+  return String(text).replace(/(https?:\/\/)([^\s\/?#@]*@)?([^\s?#]*)(\?[^\s#]*)?(#\S*)?/gi, (m, scheme, userinfo, rest) => scheme + rest);
+}
+
+// The reason a thrown error is recorded with: its code (when it has one) and its message.
+function failureReasonOf(e) {
+  const msg = errorMessage(e);
+  const code = e && e.code ? String(e.code) : '';
+  return code ? `${code}: ${msg}` : msg;
 }
 
 // Clean-shutdown gate (FF-2/2e). wok's crash-recover unit posts {event: 'shutting-down'} to the registry when it stops (src/announce-shutdown.js), and the
@@ -118,16 +148,20 @@ function applyRegistryReply(state, body, now = Date.now(), targetId = null) {
 
 // Records an error: 30 s on the first one, doubling on each consecutive one, capped at 60 seconds.
 function failure(d, state, error) {
+  const reason = redactForLog(error);
+  state.lastFailureReason = reason;
   state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
-  if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+  const bound = d.giveUpAfter || DEFAULT_GIVE_UP_AFTER_FAILURES;
+  if (state.consecutiveFailures >= bound) {
     state.gaveUp = true;
-    d.log(`node-pull: ${error}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
-    return { error, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
+    state.gaveUpSince = new Date(d.now()).toISOString();
+    d.log(`node-pull: ${reason}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
+    return { error: reason, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
   }
   state.backoffMs = state.backoffMs ? Math.min(BACKOFF_CAP_MS, state.backoffMs * 2) : BACKOFF_FIRST_MS;
   state.nextAllowedAt = d.now() + state.backoffMs;
-  d.log(`node-pull: ${error}; next attempt in ${state.backoffMs} ms`);
-  return { error, nextAllowedAt: state.nextAllowedAt };
+  d.log(`node-pull: ${reason}; next attempt in ${state.backoffMs} ms`);
+  return { error: reason, nextAllowedAt: state.nextAllowedAt };
 }
 
 function readToken(file) {
@@ -194,6 +228,7 @@ async function maybeRecover(d, env, state) {
 
 async function pullOnce({ env = process.env, deps = {}, state = makeState() } = {}) {
   const d = resolveDeps(deps);
+  d.giveUpAfter = giveUpAfterFailuresFrom(env);
   if (state.gaveUp) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
@@ -284,7 +319,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     d.log(`node-pull: idle; wok asked to retry in ${Number.isFinite(sec) ? sec : 'unknown'} s`);
     return { task: null, retryAfterSec: body.retryAfterSec };
   } catch (e) {
-    const f = failure(d, state, errorMessage(e));
+    const f = failure(d, state, failureReasonOf(e));
     await maybeRecover(d, env, state);
     return f;
   }
