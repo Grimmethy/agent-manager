@@ -632,7 +632,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     'If RESOLUTION: implemented -- follow with a short (2-4 sentence) plain-English summary of what you did.',
     ...(Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length ? [
-      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check.',
+      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check. ' + failsBeforeInstruction(),
     ] : []),
     '',
     'If RESOLUTION: no-changes-needed -- follow with a short summary, then an "Already covered:" block: one line per concrete object the request names, as `<object> -- <path>:<symbol>`. If you cannot fill in a real file:symbol for every object, it is NOT no-changes-needed.',
@@ -1054,10 +1054,11 @@ function isPrematureBudgetExhausted(result, maxTurns) {
 // gets one more pass before review (owner 2026-12-15, first-pass stage 1: 12 of 40 rejected code drafts had a could-not-check line against 18 of 395 approved;
 // in 4 cases the draft claimed passing tests that the review's own run showed failing). Pure: result -> the note for that pass, or ''.
 const SANDBOX_LIMIT_RE = /\b(network|internet|offline|online|root|sudo|another machine|other machine|remote|browser|gpu|credentials?|secrets?|api[ -]?keys?|tokens?|live|production|server|service|dashboard|owner|human|person|phone)\b/i;
+const NOT_RUN_RE = /--\s*could not check\s*--|could not check|not run|not checked|unverified/i;
 function couldNotCheckLines(text) {
   const out = [];
   for (const line of String(text || '').split('\n')) {
-    if (!/--\s*could not check\s*--/i.test(line) && !/could not check/i.test(line)) continue;
+    if (!NOT_RUN_RE.test(line)) continue;
     if (!/^\s*(?:[-*]|\d+[.)])\s+/.test(line)) continue;
     if (SANDBOX_LIMIT_RE.test(line.replace(/--\s*could not check\s*--/i, ''))) continue;
     out.push(line.trim());
@@ -1073,6 +1074,10 @@ function editedAfterLastRun(toolCallLog) {
   });
   return lastEdit > -1 && lastEdit > lastRun;
 }
+// Shared by the follow-up note and the implement prompt: how to check a fails-before Acceptance line without any git write.
+function failsBeforeInstruction() {
+  return 'For an Acceptance line that says the test must fail before the change (fails-before): copy each old file with `git show HEAD:<path>` into a new, empty temp folder (for a new module, copy the tree without that module into it), and run the test there. Use a generated folder name, never an absolute path.';
+}
 function checkFollowUpNote(task, result) {
   if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
   const text = String((result && (result.response || result.text || result.summary)) || '');
@@ -1083,6 +1088,7 @@ function checkFollowUpNote(task, result) {
   return [
     lines.length ? `Your Acceptance block says could not check for ${lines.length} line(s) that this sandbox can run:\n${lines.map((l) => `- ${l}`).join('\n')}\nRun those checks now with run_bash and report the real result.` : '',
     stale ? 'Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.' : '',
+    failsBeforeInstruction(),
     'Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.',
   ].filter(Boolean).join('\n');
 }

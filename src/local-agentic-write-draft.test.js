@@ -1230,6 +1230,24 @@ test('could-not-check helpers: a runnable line is found, a sandbox limit is not,
   assert.equal(editedAfterLastRun(undefined), false);
 });
 
+test('not-run widening: not run, not checked and unverified list lines are found; a sandbox-limit line is not', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
+  assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+});
+
+test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
+  const { checkFollowUpNote, buildWriteAgenticPrompt } = freshModule();
+  const note = checkFollowUpNote({ acceptanceCriteria: ['a'] }, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  assert.match(note, /git show HEAD:/);
+  assert.match(note, /new, empty temp folder/);
+  assert.doesNotMatch(note, /revert|checkout|stash|commit|branch/i);
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /git show HEAD:/);
+  assert.match(text, /new, empty temp folder/);
+});
+
 test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
   const { buildWriteAgenticPrompt } = freshModule();
   const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
