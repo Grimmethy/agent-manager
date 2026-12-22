@@ -518,4 +518,4 @@ function runDeterministicGates(base) {
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, DEFERRED_WORK_RES, missingCodeShapeGate, testCoverageGate, runDeterministicGates };
