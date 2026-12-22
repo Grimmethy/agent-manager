@@ -6,12 +6,59 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { CHAIN_FILE, readChain, nextHolder, isOwnerOnly } = require('./chain.js');
+const { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly } = require('./chain.js');
 
 test('a developer question goes to the dev manager, then the ceo, then the owner', () => {
   assert.strictEqual(nextHolder('developer'), 'dev-manager');
   assert.strictEqual(nextHolder('dev-manager'), 'ceo');
   assert.strictEqual(nextHolder('ceo'), 'owner');
+});
+
+test('roles for one entry report to the developer, roles across entries to the dev manager', () => {
+  const managers = {
+    reviewer: 'developer',
+    'friction-handler': 'developer',
+    'feature-request-handler': 'developer',
+    'escalation-handler': 'dev-manager',
+    merger: 'dev-manager',
+    overseer: 'dev-manager',
+    developer: 'dev-manager',
+  };
+  for (const [role, manager] of Object.entries(managers)) {
+    assert.strictEqual(nextHolder(role), manager, role);
+  }
+});
+
+test('the top of the chain is as it was: dev manager, ceo, owner', () => {
+  const chain = readChain();
+  assert.strictEqual(chain.managers['dev-manager'], 'ceo');
+  assert.strictEqual(chain.managers.ceo, 'owner');
+  assert.strictEqual(chain.top, 'owner');
+  assert.strictEqual(chain.noManager, 'ceo');
+});
+
+test('a handler with an entry slug is held by that entry\'s developer', () => {
+  assert.strictEqual(holderFor('reviewer', 'some-entry'), 'developer:some-entry');
+  assert.strictEqual(holderFor('friction-handler', ' some-entry '), 'developer:some-entry');
+});
+
+test('a handler without an entry slug is held by the general developer', () => {
+  assert.strictEqual(holderFor('reviewer'), 'developer');
+  assert.strictEqual(holderFor('reviewer', ''), 'developer');
+  assert.strictEqual(holderFor('reviewer', '   '), 'developer');
+  assert.strictEqual(holderFor('reviewer', null), 'developer');
+});
+
+test('a role whose manager is not the developer keeps its own manager, slug or not', () => {
+  assert.strictEqual(holderFor('developer', 'some-entry'), 'dev-manager');
+  assert.strictEqual(holderFor('merger', 'some-entry'), 'dev-manager');
+  assert.strictEqual(holderFor('a-role-added-later', 'some-entry'), 'ceo');
+});
+
+test('holderFor reads the table it is given', () => {
+  const chain = readChain();
+  chain.managers.marketing = 'developer';
+  assert.strictEqual(holderFor('marketing', 'some-entry', chain), 'developer:some-entry');
 });
 
 test('a role with no manager reports to the ceo', () => {

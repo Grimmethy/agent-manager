@@ -206,6 +206,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/chain-cut-at-queue.js` -- Plans an ordered list of steps for a newly queued task using a local model, falling back to a failure flag and log entry if planning fails.
 - `src/chain-cut-at-queue.test.js` -- Tests that verify planChainAtQueue splits a queued task into a chain of steps and handles planner failures, invalid output, and busy-model cases.
+- `src/chain.js` -- Exports functions that return the next holder up a chain from developer to owner, and check owner-only question kinds.
+- `src/chain.json` -- A JSON file mapping managers and reporting chains (developer to dev-manager to ceo to owner), a "noManager" value of "ceo", a "top" value of "owner", and a list of "ownerOnlyKinds" including money, outward-facing, permanent-delete, product-choice, and loosening-a-check.
+- `src/chain.test.js` -- This test file checks a role-based escalation chain, where developer questions go to the dev manager, then the CEO, then the owner, and it verifies owner-only decision kinds and that a replacement chain file changes the results.
 
 ## chat
 
@@ -276,7 +279,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/concern-handler.js` -- It's the handler that lets the CEO worker decide what happens to a single concern by making one model call, then applies that decision through concern.js.
 - `src/concern-handler.test.js` -- Tests that verify the CEO concern handler: its script-handler registration, how it builds its prompt from the skill's goals and owner sections, how it parses and applies the model's decision, and how it rejects unusable answers.
 - `src/concern-roles.json` -- A JSON array of concern-role definitions, each with an id, display label, and optional colour and chatsOnly flag, used to categorise or style user roles.
-- `src/concern.js` -- Single-sentence summary of the file's purpose: it manages CEO concern records in the task queue, handling filing, routing, refiling, and state changes through a shared decision function.
+- `src/concern.js` -- Defines CEO concern records, queue items to split or hand to a role; this file alone writes their state.
 - `src/concern.test.js` -- Tests for the concern.js module, covering how concerns are filed, handed between roles, refiled, flagged, and broken into pieces.
 
 ## config
@@ -1258,6 +1261,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/proposal-files.js` -- Validates and normalizes the 'files' list on a decompose proposal (dedupe, trim, drop invalid paths, cap at 12) so it can safely become the piece's 'Files:' scope line.
 - `src/proposal-files.test.js` -- Tests for the 'validProposalFiles' helper, checking that it trims, deduplicates, filters invalid entries, and caps the list of proposal file paths.
+
+## question
+
+- `src/question.js` -- This file is a JavaScript module that routes questions up a chain of roles, with a question record moving between queue directories depending on its state and holder.
+- `src/question.test.js` -- This file is a Node.js test suite that checks how questions are filed, passed up through holders, and released to lanes in a temporary scratch pipeline.
 
 ## queue
 
