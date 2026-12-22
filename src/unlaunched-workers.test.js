@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -111,6 +112,76 @@ test('CLI with an unreadable manifest prints an error and an empty items list', 
   const payload = JSON.parse(out);
   assert.deepEqual(payload.items, []);
   assert.match(payload.error, /^not an array/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Real temp-dir fixture plugin: bin/ holds the named files; git stays stubbed.
+function fixturePlugin(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unl-'));
+  fs.mkdirSync(path.join(dir, 'bin'));
+  for (const f of files) fs.writeFileSync(path.join(dir, 'bin', f), '');
+  return { dir, registerPath: path.join(dir, 'register.js') };
+}
+const FIXTURE_FILES = ['feature-rank-trigger.js', 'checker-trigger.js', 'foo-trigger.test.js', 'helper.js'];
+
+test('temp-dir plugin: only the trigger missing from watchdogScripts is unlaunched, with a since; .test.js and helper.js ignored', () => {
+  const { dir, registerPath } = fixturePlugin(FIXTURE_FILES);
+  try {
+    const { git } = fakeGit();
+    const entries = [{ name: 'p1', registerPath, enabled: true, watchdogScripts: ['bin/checker-trigger.js'] }];
+    const items = findUnlaunchedTriggers({ entries, git });
+    assert.equal(items.length, 1);
+    assert.equal(items[0].script, 'feature-rank-trigger.js');
+    assert.equal(items[0].state, 'unlaunched');
+    assert.equal(items[0].since, '2026-02-03T04:05:06+00:00');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('temp-dir plugin: the same trigger under watchdogScriptsOff is off with its reason', () => {
+  const { dir, registerPath } = fixturePlugin(FIXTURE_FILES);
+  try {
+    const { git } = fakeGit();
+    const entries = [{ name: 'p1', registerPath, enabled: true, watchdogScripts: ['bin/checker-trigger.js'], watchdogScriptsOff: { 'bin/feature-rank-trigger.js': { reason: 'not ready', since: '2026-01-01T00:00:00Z' } } }];
+    const items = findUnlaunchedTriggers({ entries, git });
+    assert.deepEqual(items, [{ plugin: 'p1', script: 'feature-rank-trigger.js', state: 'off', since: '2026-01-01T00:00:00Z', reason: 'not ready' }]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('temp-dir plugin: enabled:false reports every trigger as off', () => {
+  const { dir, registerPath } = fixturePlugin(FIXTURE_FILES);
+  try {
+    const { git } = fakeGit();
+    const entries = [{ name: 'p1', registerPath, enabled: false, watchdogScripts: ['bin/checker-trigger.js'] }];
+    const items = findUnlaunchedTriggers({ entries, git });
+    assert.deepEqual(items.map((i) => [i.script, i.state]), [['checker-trigger.js', 'off'], ['feature-rank-trigger.js', 'off']]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('temp-dir plugin: a throwing git still reports the item with since null; no bin/ gives no items', () => {
+  const { dir, registerPath } = fixturePlugin(FIXTURE_FILES);
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'unl-'));
+  try {
+    const { git } = fakeGit({ fail: true });
+    const items = findUnlaunchedTriggers({ entries: [{ name: 'p1', registerPath, enabled: true, watchdogScripts: ['bin/checker-trigger.js'] }], git });
+    assert.equal(items.length, 1);
+    assert.equal(items[0].script, 'feature-rank-trigger.js');
+    assert.equal(items[0].since, null);
+    assert.deepEqual(findUnlaunchedTriggers({ entries: [{ name: 'p2', registerPath: path.join(bare, 'register.js'), enabled: true, watchdogScripts: [] }], git }), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(bare, { recursive: true, force: true });
+  }
+});
+
+test('CLI with a manifest that is not valid JSON prints an error and an empty items list', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unlaunched-test-'));
+  const bad = path.join(dir, 'plugins.json');
+  fs.writeFileSync(bad, '{not json');
+  const script = path.join(__dirname, 'unlaunched-workers.js');
+  const out = execFileSync(process.execPath, [script, '--json', '--plugins', bad], { encoding: 'utf8' });
+  const payload = JSON.parse(out);
+  assert.deepEqual(payload.items, []);
+  assert.match(payload.error, /not valid JSON/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
