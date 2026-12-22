@@ -12,6 +12,16 @@ function tempEnv() {
   return { AGENT_MANAGER_NODES_DIR: dir, HOME: dir };
 }
 
+// For each blank spec value, re-registering keeps the stored value of that field.
+function assertBlankKeeps(field, stored, blanks) {
+  for (const blank of blanks) {
+    const env = tempEnv();
+    registerNode({ id: 'node-blank', [field]: stored }, env);
+    const { record } = registerNode({ id: 'node-blank', [field]: blank }, env);
+    assert.deepStrictEqual(record[field], stored, `${field} = ${JSON.stringify(blank)} should keep ${JSON.stringify(stored)}`);
+  }
+}
+
 test('re-registering with no address keeps the old address', () => {
   const env = tempEnv();
   registerNode({ id: 'node-a', address: '10.0.0.5' }, env);
@@ -45,4 +55,43 @@ test('an explicit hourlyPrice in the spec overwrites the stored one', () => {
   registerNode({ id: 'node-e', hourlyPrice: 0.42 }, env);
   const { record } = registerNode({ id: 'node-e', hourlyPrice: 0.9 }, env);
   assert.strictEqual(record.hourlyPrice, 0.9);
+});
+
+test('a blank address (empty or null) keeps the stored address', () => {
+  assertBlankKeeps('address', '10.0.0.6', ['', null]);
+});
+
+test('a blank gpu (empty or null) keeps the stored gpu', () => {
+  assertBlankKeeps('gpu', 'RTX 3090', ['', null]);
+});
+
+test('a blank cores (empty or null) keeps the stored cores', () => {
+  assertBlankKeeps('cores', 4, ['', null]);
+});
+
+test('a blank ramGb (empty or null) keeps the stored ramGb', () => {
+  assertBlankKeeps('ramGb', 15, ['', null]);
+});
+
+test('a blank concurrencyCap (empty or null) keeps the stored concurrencyCap', () => {
+  assertBlankKeeps('concurrencyCap', 2, ['', null]);
+});
+
+test('a blank hourlyPrice (empty or null) keeps the stored hourlyPrice', () => {
+  assertBlankKeeps('hourlyPrice', 0.42, ['', null]);
+});
+
+test('a blank startTimeout (empty or null) keeps the stored startTimeout', () => {
+  assertBlankKeeps('startTimeout', 90, ['', null]);
+});
+
+test('a blank allowedProviders (empty list or null) keeps the stored list', () => {
+  assertBlankKeeps('allowedProviders', ['cloud', 'local'], [[], null]);
+});
+
+test('a non-blank cores still replaces the stored one, and a non-positive one still throws', () => {
+  const env = tempEnv();
+  registerNode({ id: 'node-g', cores: 4 }, env);
+  assert.strictEqual(registerNode({ id: 'node-g', cores: 8 }, env).record.cores, 8);
+  assert.throws(() => registerNode({ id: 'node-g', cores: -1 }, env), /cores must be a positive number/);
 });
