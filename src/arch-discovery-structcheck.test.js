@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for arch-discovery-structcheck.js -- see its own header comment for the real
 // incident this exists to catch (a Revision pass producing fluent refusal text instead of

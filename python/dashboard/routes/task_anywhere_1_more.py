@@ -2,6 +2,7 @@ from flask import Blueprint, abort, jsonify, request, session
 
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 
 # The app.py helpers these views call (QUEUE_STATES, _call_discuss, _files_touched_for, _find_live_task_file, _incoming_task_links, _outgoing_task_links, _resolve_discuss_session, _resolve_under_second_brain, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_brain_dump_entries, read_json_safe, second_brain_dir, write_brain_dump_entries) are
 # imported lazily inside each view: app.py imports THIS module to register the
@@ -12,42 +13,33 @@ import json
 
 task_anywhere_1_more_bp = Blueprint("task-anywhere-1-more-bp", __name__)
 
-@task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>")
-def api_task_anywhere(task_id):
-    """Workers tab click-through: an instance's currentTaskId doesn't say which queue
-    state to look in (a worker's is in drafting/, review-runner's is in review/,
-    apply-runner's is in approved/) -- rather than hardcode that mapping (fragile if a
-    new instance type is added later), just search drafting first (the common case for
-    an actively 'working' instance), then every other state in order."""
-    from app import QUEUE_STATES, _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, queue_dir, read_json_safe
-    qdir = queue_dir()
-    if not qdir:
-        abort(404)
+# The needs-clarification reasons handled as a design decision: loaded once at import from src/nc-reasons.json, the committed export of
+# DESIGN_DECISION_REASONS in src/nc-reasons.js (regenerate command is documented there; src/nc-reasons.test.js catches drift).
+# <repo>/python/dashboard/routes/this_file.py -> parents[3] is the repo root.
+_NC_REASONS_JSON = Path(__file__).resolve().parents[3] / "src" / "nc-reasons.json"
+with open(_NC_REASONS_JSON, encoding="utf-8") as _f:
+    NC_DESIGN_DECISION_REASONS = tuple(json.load(_f))
 
+def _find_task_in_queue(qdir, task_id):
+    """(task record, state it was found in) for <task_id> in ONE queue directory, or (None, None). Order: drafting/ (any lane) first, then every
+    QUEUE_STATES folder, then adhoc/ and the archives (a job-log row can point at a task that was archived or lives in adhoc/)."""
+    from app import QUEUE_STATES, read_json_safe
     drafting_root = qdir / "drafting"
     if drafting_root.is_dir():
         for candidate in drafting_root.rglob(f"{task_id}.json"):
             data = read_json_safe(candidate)
             if data:
-                return jsonify({**data, "_foundState": "drafting", "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
-
-    def _payload(data, found_state):
-        return jsonify({**data, "_foundState": found_state, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
-
+                return data, "drafting"
     for state in QUEUE_STATES:
         data = read_json_safe(qdir / state / f"{task_id}.json")
         if data:
-            return _payload(data, state)
-
-    # A job-log / recent-tasks row can point at a task that has since been archived (by the
-    # daily done-archive pass or by hand) or that lives in adhoc/ -- none of which are in
-    # QUEUE_STATES. Check those too so the row still opens.
+            return data, state
     data = read_json_safe(qdir / "adhoc" / f"{task_id}.json")
     if data:
-        return _payload(data, "adhoc")
+        return data, "adhoc"
     data = read_json_safe(qdir / "done" / "_archived_no_action" / f"{task_id}.json")
     if data:
-        return _payload(data, "archived")
+        return data, "archived"
     dated_archive_root = qdir / "done" / "_archived"
     if dated_archive_root.is_dir():
         for month_dir in sorted(dated_archive_root.iterdir(), reverse=True):
@@ -55,9 +47,46 @@ def api_task_anywhere(task_id):
                 continue
             data = read_json_safe(month_dir / f"{task_id}.json")
             if data:
-                return _payload(data, "archived")
+                return data, "archived"
+    return None, None
 
-    abort(404, description=f"task {task_id} not found in any queue state")
+
+@task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>")
+def api_task_anywhere(task_id):
+    """Workers tab click-through: an instance's currentTaskId doesn't say which queue
+    state to look in (a worker's is in drafting/, review-runner's is in review/,
+    apply-runner's is in approved/) -- rather than hardcode that mapping (fragile if a
+    new instance type is added later), just search drafting first (the common case for
+    an actively 'working' instance), then every other state in order.
+
+    Which project: ?project=<registered repoRoot> looks only in THAT project's queue (same resolve_scope the premium route uses; an unknown project is 404,
+    never a fallback). With no project the active project's queue is searched first, then every other registered project's queue, in registry order, so a
+    task of agent-manager-pipeline-ops opens from the card. The answer carries `_project` ({label, repoRoot}) for the project it was found in. A task id
+    found nowhere answers 404 with the list of queues searched."""
+    from app import _files_touched_for, _incoming_task_links, _outgoing_task_links, _task_cost_summary, _task_input_summary, _work_log_for, get_active_repo_root, queue_dir
+    import branch_projects
+    active_root = get_active_repo_root()
+    asked = request.args.get("project")
+    try:
+        scope = branch_projects.resolve_scope(asked, active_root)
+    except LookupError as e:
+        abort(404, description=str(e))
+    active_qdir = queue_dir()
+    active_label = {"label": Path(active_root).name if active_root else "active", "repoRoot": str(active_root) if active_root else None}
+    if scope:
+        candidates = [({"label": scope["label"], "repoRoot": scope["repoRoot"]}, scope["qdir"])]
+    else:
+        candidates = [(active_label, active_qdir)] if active_qdir else []
+        if not asked:
+            for p in branch_projects.registered_projects(active_root):
+                if p.get("active"):   # registered_projects flags the active project by real path; it was searched first
+                    continue
+                candidates.append(({"label": p["label"], "repoRoot": p["repoRoot"]}, Path(p["pipelineDir"]) / "queue"))
+    for project, qdir in candidates:
+        data, found_state = _find_task_in_queue(qdir, task_id)
+        if data:
+            return jsonify({**data, "_foundState": found_state, "_project": project, "_costSummary": _task_cost_summary(task_id), "_filesTouched": _files_touched_for(data), "_requestInput": _task_input_summary(data), "_workLog": _work_log_for(task_id), "_incomingLinks": _incoming_task_links(task_id), "_outgoingLinks": _outgoing_task_links(task_id)})
+    abort(404, description=f"task {task_id} not found in any queue state; searched: " + (", ".join(str(q) for _, q in candidates) or "no queue"))
 
 
 def _registered_pipeline_adhoc_dirs():
@@ -96,7 +125,7 @@ def api_task_set_premium_priority(task_id):
     drafting, adhoc, ...) -- an operator flagging a task that's mid-retry-cycle (like the
     file-decompose move this feature was built for, which was cycling blocked <-> pending
     for hours) needs to be able to set this BEFORE it's back in pending/, not only once
-    it happens to be there. Body: {"enabled": true|false}, defaults to true.
+    it happens to be there. Body: {"enabled": true|false} defaults to true when the body has no field at all; "premium" is accepted as the same field; any other field is refused with 400.
 
     Provenance (display only, claim order never reads it): setting records premiumSetBy
     ("operator-ui" by default; the body may say "by": "operator-bulk") and premiumSetAt (ISO)
@@ -105,9 +134,14 @@ def api_task_set_premium_priority(task_id):
     must post here with "by": "operator-bulk"."""
     from app import _find_live_task_file, get_active_repo_root, queue_dir, read_json_safe
     body = request.get_json(silent=True) or {}
-    enabled = body.get("enabled", True)
-    if not isinstance(enabled, bool):
-        abort(400, description='"enabled" must be a JSON boolean')
+    unknown = sorted(k for k in body if k not in ("enabled", "premium", "by", "project"))
+    if unknown:
+        abort(400, description='unknown field(s) %s; the body takes "enabled" (or its alias "premium"), "by" and "project"' % ", ".join(unknown))
+    # Only a body with NO field at all reads as the documented default (turn premium on). A body with a field the route does not know, or a wrong field
+    # name (before the alias existed {"premium": false} switched premium ON), is refused instead of silently reading the default.
+    enabled = body["enabled"] if "enabled" in body else body.get("premium", True)
+    if not isinstance(enabled, bool) or ("premium" in body and "enabled" in body and body["premium"] is not body["enabled"]):
+        abort(400, description='"enabled" must be a JSON boolean (and "premium", when also sent, must say the same)')
     by = body.get("by", "operator-ui")
     if by not in ("operator-ui", "operator-bulk"):
         abort(400, description='"by" must be "operator-ui" or "operator-bulk"')
@@ -217,6 +251,54 @@ def api_task_link(task_id):
     })
     target.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return jsonify({"id": task_id, "added": True, "links": links})
+
+
+@task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>/depends-on", methods=["POST"])
+def api_task_depends_on(task_id):
+    """Add or remove a task ID from this task's `dependsOn` list (a list of strings on the
+    record, not a link kind). Body: {"taskId": "<id to add/remove>", "remove": true|false
+    (optional)}.
+
+    Idempotent: adding an already-present ID does nothing (answers 200, dependsOn unchanged);
+    removing an absent ID does nothing. Pass ?project=<repoRoot> to reach another registered
+    project's queue. Refuses self-reference (taskId == task_id) and unknown target taskIds
+    with a 4xx and a message."""
+    from app import _find_live_task_file, get_active_repo_root, queue_dir, read_json_safe
+    body = request.get_json(silent=True) or {}
+    other = body.get("taskId")
+    if not isinstance(other, str) or not other.strip():
+        abort(400, description='"taskId" is required')
+    other = other.strip()
+    if other == task_id:
+        abort(400, description='"taskId" must not be the same as the source task')
+
+    remove = bool(body.get("remove", False))
+
+    import branch_projects
+    try:
+        scope = branch_projects.resolve_scope(request.args.get("project") or body.get("project"), get_active_repo_root())
+    except LookupError as e:
+        abort(404, description=str(e))
+    qdir = scope["qdir"] if scope else queue_dir()
+    if not qdir:
+        abort(404)
+    target = _find_live_task_file(qdir, task_id)
+    if not target:
+        abort(404, description=f"'{task_id}' not found in any queue state")
+    data = read_json_safe(target)
+    if not data:
+        abort(500, description="could not read the task file")
+
+    # Verify the target task (the one being depended on) actually exists.
+    other_target = _find_live_task_file(qdir, other)
+    if not other_target:
+        abort(400, description=f"task '{other}' not found")
+
+    # The one dependsOn edit (dependency_move.edit_depends_on): the re-file move on archive / hub retire makes the same edit.
+    from dependency_move import edit_depends_on
+    depends_on = edit_depends_on(target, data, remove=[other] if remove else [], add=[] if remove else [other],
+                                 detail=f"{'removed' if remove else 'added'} depends-on: {other}")
+    return jsonify({"id": task_id, "dependsOn": depends_on})
 
 
 @task_anywhere_1_more_bp.route("/api/task-anywhere/<task_id>/hub-priority", methods=["POST"])
@@ -356,7 +438,7 @@ def api_discuss_end(session_id):
                 ctx = held_task.setdefault("promptContext", {})
                 ctx["rawText"] = f"{ctx.get('rawText', '')}\n\n[Discussed {stamp}]: {summary}"
                 nc = held_task.setdefault("needsClarification", {})
-                if nc.get("reason") == "design-decision":
+                if nc.get("reason") in NC_DESIGN_DECISION_REASONS:
                     # 2026-08-24 (adhoc-agentic-draft.js's RESOLUTION: needs-human-
                     # decision): a real product/design question, not path_prefetch_
                     # resolve's ambiguous-file-path picker -- this task never had

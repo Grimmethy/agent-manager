@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A pipeline whose task-domains.json lacks a task's domain (2026-10-26: questforge, sparforge, lead-call-desk, uxforge were provisioned with
 // only "default") used to fail every adhoc review with "Unknown task domain: adhoc (valid: default)". review-runner.sh counted that as a failed

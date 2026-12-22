@@ -51,7 +51,7 @@ function carryPremiumFields(source, dest) {
 }
 
 function sweepExpiry({ pipelineDir, sources, now = new Date(), dryRun = false, force = false } = {}) {
-  const summary = { sources: 0, checked: 0, archived: 0, released: 0, skipped: 0, errors: 0, throttled: false };
+  const summary = { sources: 0, checked: 0, archived: 0, released: 0, skipped: 0, errors: 0, throttled: false, claimedMidSweep: 0, dismissed: [] };
   if (!enabled() || !pipelineDir) return summary;
   const queueDir = path.join(pipelineDir, 'queue');
   const statePath = path.join(queueDir, STATE_FILE);
@@ -98,7 +98,7 @@ function sweepExpiry({ pipelineDir, sources, now = new Date(), dryRun = false, f
       try {
         fs.mkdirSync(stagingDir, { recursive: true });
         const staged = path.join(stagingDir, name);
-        try { fs.renameSync(src, staged); } catch (e) { if (e.code === 'ENOENT') { summary.skipped += 1; continue; } throw e; }   // a worker claimed it meanwhile
+        try { fs.renameSync(src, staged); } catch (e) { if (e.code === 'ENOENT') { summary.skipped += 1; summary.claimedMidSweep += 1; summary.dismissed.push({ id: item.id, action: item.action, source: source.name, reason: 'claimed-by-worker-mid-sweep' }); console.warn(`[expiry-sweep] ${item.id}: claimed by a worker mid-sweep, not archived`); continue; } throw e; }   // a worker claimed it meanwhile
         try {
           const task = readJson(staged);
           if (!task) { fs.renameSync(staged, src); summary.skipped += 1; continue; }

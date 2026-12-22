@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A worker that yields its tick because host RAM is exhausted (mem_pressure_high) now records that in its heartbeat: status paused, pass ram. Before this the hold was only a log line,
 // so nothing could count lanes "held for RAM" (feature cloud-agent-pool, the cloud-dial counts). Real --once ticks in a sandbox; the memory-pressure marker is a private file.

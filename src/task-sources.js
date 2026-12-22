@@ -16,7 +16,6 @@ const { generationThrottled, makeGenerationBlocker, liveLaneCount } = require('.
 const path = require('path');
 const crypto = require('crypto');
 const { execSync, execFileSync } = require('child_process');
-const { detectDefaultBranch } = require('./git-runner.js');
 const { registerTaskSource, getRegisteredSources, getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
 const { reasoningTierFor } = require('./model-provider.js');
 const { sourceEligibleHere } = require('./lib/source-scope.js');
@@ -26,8 +25,12 @@ const { findExistingWorkForEntry, linkEntryToExistingWork } = require('./brain-d
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { writeJsonAtomicSync: writeBrainDumpAtomic } = require('./atomic-write.js');
 const { rotationDemoted } = require('./premium-rotation.js');
+const { readCritical, readCriticalList, isCritical, compareCritical, criticalRank, compareCriticalRank } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
+const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the claim order's band rule, shared with next-claimable-task.js (FF-1/1d)
+const { dependencyState, defaultReleaseSignals, isEmptyImplementedNoop, findMergedReplacement } = require('./dependency-release.js'); // the one read-only "is this dependency finished" rule
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
+require('./concern-handler.js'); // CEO Concerns: registers the 'ceo_concern' source and its worker (no model-drafted diff)
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
 const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-assembly.js');
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
@@ -81,87 +84,6 @@ function readIfExists(filePath) {
 // queue/done/ alone would let a dependent task draft against code that doesn't have the
 // dependency's fix yet, reproducing the exact staleness bug this feature exists to
 // prevent.
-// Process-lifetime memo: nextAdhocTask() calls isDependencySatisfied() once per unclaimed
-// adhoc candidate per source-generator tick, so an un-memoized git call per check would be
-// a subprocess per candidate per tick. A dep that's on main stays on main; a dep that
-// isn't will be re-checked on the NEXT process (the watchdog re-execs node per sweep), so
-// caching only the positive answer for the process lifetime is safe and enough.
-const _depOnMainBranchMemo = new Map();
-
-function depWorkIsOnMainBranch(repoRoot, depId) {
-  if (_depOnMainBranchMemo.get(depId)) return true;
-  let onMain = false;
-  try {
-    const mainBranch = detectDefaultBranch(repoRoot);
-    // Every apply-task.js commit carries a `Task: <id> (<domain>/<source>)` trailer (see
-    // its commitMessage). If origin/<mainBranch> has a commit with this task's trailer,
-    // the dependency's code really is merged -- whether or not `mergedAt` was ever stamped
-    // (a hand-merge via `git` in a worktree, rather than the dashboard's merge button,
-    // never stamps it) and whether or not the agent/<id> branch still exists (it's
-    // deleted on merge). --fixed-strings so the id's own characters aren't a regex.
-    const out = execFileSync('git', [
-      '-C', repoRoot, 'log', `origin/${mainBranch}`, '-n', '1',
-      '--fixed-strings', `--grep=Task: ${depId} (`, '--format=%H',
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).trim();
-    onMain = out.length > 0;
-  } catch {
-    onMain = false; // no repoRoot, git missing, origin ref not fetched -- treat as unsatisfied
-  }
-  if (onMain) _depOnMainBranchMemo.set(depId, true);
-  return onMain;
-}
-
-// Terminal dispositions meaning "no code is EVER coming from this specific task record,
-// but the underlying need is considered resolved" -- 2026-09-19, [[ghost-in-the-machine]]
-// incident (concept-ghost-in-the-machine-0dbeea): before this, the ONLY two signals
-// isDependencySatisfied recognized were `mergedAt` and `stacked.branch` -- so a
-// dependency resolved through ANY other real terminal path (a human manually marking a
-// stuck needs-clarification task done, a review dismissing a false positive, an apply
-// concluding no change was needed) left every dependent waiting for a merge that would
-// never happen. Confirmed live: two real tasks sat completely untouched for 6-9 days
-// this way -- the dashboard's "mark as done" action (routes/task.py) moved the file to
-// done/ without ever stamping a real terminalDisposition, so nothing downstream could
-// tell "genuinely resolved" apart from "still blocked". Same reasoning hub-priority.js's
-// SIBLING_RESOLVED_STATUSES already applies to hub sibling sequencing, applied here to
-// the identical class of deadlock on a dependsOn edge instead.
-const NO_CODE_COMING_DISPOSITIONS = new Set(['noop', 'dismissed', 'filed', 'abandoned', 'superseded', 'aged-out', 'recorded']);
-
-// Default dependency-release predicate (S1 of the hub-tasks extraction, 2026-09-23) -- the
-// exact checks this function inlined before the hook existed. Resolved through the
-// DEPENDENCY's own registered source (its record shape decides what "released" means, e.g.
-// a stacked hub kernel's own semantics), via `dependencyRelease.releaseSignals(record)` on
-// that registration; falls back to this bundle when the source hasn't declared one.
-// A done record that claims to be a noop for an implemented adhoc draft, but carries no branch,
-// no mergedAt and no diff. Nothing ever landed, so it must not release dependents. Without this
-// guard the 'noop' disposition in NO_CODE_COMING_DISPOSITIONS released them anyway.
-function isEmptyImplementedNoop(record) {
-  if (!record || typeof record !== 'object') return false;
-  if (record.terminalDisposition !== 'noop') return false;
-  if (record.adhocResolution !== 'implemented') return false;
-  if (record.branch || record.mergedAt) return false;
-  return typeof record.rawDiff !== 'string' || record.rawDiff.trim() === '';
-}
-
-// Default dependency-release predicate (S1 of the hub-tasks extraction, 2026-09-23) -- the
-// exact checks this function inlined before the hook existed. Resolved through the
-// DEPENDENCY's own registered source (its record shape decides what "released" means, e.g.
-// a stacked hub kernel's own semantics), via `dependencyRelease.releaseSignals(record)` on
-// that registration; falls back to this bundle when the source hasn't declared one.
-function defaultReleaseSignals(record) {
-  // 'applied-direct' commits straight to main (directToMain sources) -- the code is
-  // already there just as surely as a 'merged' mergedAt stamp says it is.
-  if (record && (record.mergedAt || record.terminalDisposition === 'applied-direct')) return true;
-  if (isEmptyImplementedNoop(record)) return false;
-  if (record && NO_CODE_COMING_DISPOSITIONS.has(record.terminalDisposition)) return true;
-  // Stacked file-decompose child (file-decompose-to-hub.js `mode: 'stacked'`): the whole
-  // stack commits onto ONE shared branch and merges to main as a single unit later, so a
-  // per-step merge to main is NEVER the release signal for the next step. Reaching
-  // queue/done/ means this move's diff is committed on the shared branch -- that IS "the
-  // previous step is done", which is all the next step waits on.
-  if (record && record.stacked && record.stacked.branch) return true;
-  return false;
-}
-
 const DEFAULT_DEPENDENCY_RELEASE = { releaseSignals: defaultReleaseSignals };
 
 function releaseSignalsForRecord(record) {
@@ -179,82 +101,26 @@ function releaseSignalsForRecord(record) {
   return defaultReleaseSignals(record);
 }
 
-// A NESTED hub (a piece that was itself decomposed) keeps its record in queue/coordinating/ until the whole stacked branch merges, so it never reaches
-// done/ and the lookups below can never find it (2026-10-23, chat plugin HUB0003: piece 1 became sub-hub HUB0004 with all three pieces built on the shared
-// stacked branch; pieces 2-5 dependsOn it and waited for ever, 0 of 5 built). Same rule the stacked exemption in defaultReleaseSignals applies to a done/ record:
-// the code is committed on the SHARED branch, which is all the next step reads. So a coordinating record that carries a stacked.branch and whose pieces are
-// ALL finished (pending-merge, done, merged, applied-direct, or one of the no-code-coming dispositions) releases its dependents. Fail-closed: no record, no
-// stacked branch, no pieces, or one open or blocked piece is not satisfied.
-const NESTED_HUB_PIECE_DONE = new Set(['pending-merge', 'done', 'merged', 'applied-direct', 'gone', ...NO_CODE_COMING_DISPOSITIONS]);
-function nestedHubBuilt(pipelineDir, depId) {
-  try {
-    const rec = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'coordinating', `${depId}.json`), 'utf8'));
-    if (!rec || !rec.stacked || !rec.stacked.branch) return false;
-    const subs = Array.isArray(rec.subTasks) ? rec.subTasks : [];
-    return subs.length > 0 && subs.every((sub) => sub && typeof sub.status === 'string' && NESTED_HUB_PIECE_DONE.has(sub.status));
-  } catch { return false; }
-}
-
+// The rule itself is read-only and lives in dependency-release.js (every other reader uses it). This adds the one write: a merge found only by the
+// commit trailer is stamped on the done record, so the dashboard and every later check agree.
 function isDependencySatisfied(pipelineDir, depId) {
-  const trimmed = (depId || '').trim();
-  if (!trimmed) return true; // a blank/malformed entry blocks nothing -- not this function's job to validate authoring mistakes
-  if (nestedHubBuilt(pipelineDir, trimmed)) return true;
-  const candidates = [
-    path.join(pipelineDir, 'queue', 'done', `${trimmed}.json`),
-    path.join(pipelineDir, 'queue', 'done', '_archived_no_action', `${trimmed}.json`),
-  ];
-  // Also look in queue/done/_archived/<YYYY-MM>/<depId>.json where the daily done-archive
-  // pass moves completed records. Without this the dependency gate never sees a predecessor
-  // that has been archived (2026-11-09: 12 adhoc tasks in queue/adhoc/ were stuck forever
-  // because their dependsOn predecessor had been moved into _archived/ by the daily pass).
-  // Newest month first so the most recent archive is tried before older ones.
-  const archivedDir = path.join(pipelineDir, 'queue', 'done', '_archived');
-  try {
-    const months = fs.readdirSync(archivedDir).filter((entry) => {
-      try { return fs.statSync(path.join(archivedDir, entry)).isDirectory(); } catch { return false; }
-    }).sort().reverse();
-    for (const month of months) {
-      const candidate = path.join(archivedDir, month, `${trimmed}.json`);
-      if (fs.existsSync(candidate)) candidates.push(candidate);
+  const state = dependencyState(pipelineDir, depId, {
+    releaseSignals: releaseSignalsForRecord,
+    repoRoot: () => { try { return getConfig().repoRoot || null; } catch { return null; } },
+  });
+  const data = state.record;
+  if (state.via === 'trailer' && !data.mergedAt) {
+    data.mergedAt = new Date().toISOString();
+    data.mergedAtSource = 'reconciled-from-commit-trailer';
+    // Close the task log too (task-disposition.js) -- a merge detected here is a real
+    // terminal disposition, not just a field the dependency gate reads.
+    if (data.terminalDisposition !== 'merged') {
+      appendHistoryEvent(data, 'merged', `on origin/<main> (reconciled from commit trailer by the dependency gate)`);
+      data.terminalDisposition = 'merged';
     }
-  } catch { /* no _archived directory -- adds nothing, fail silently */ }
-  for (const candidate of candidates) {
-    try {
-      const data = JSON.parse(fs.readFileSync(candidate, 'utf8'));
-      if (releaseSignalsForRecord(data)) return true;
-    } catch {
-      // not found here, or unparseable -- try the next candidate location / fall through
-    }
+    try { fs.writeFileSync(state.file, JSON.stringify(data, null, 2)); } catch { /* stamp is best-effort; the true return is what matters */ }
   }
-
-  // `mergedAt` isn't stamped -- but the dependency's task record IS in done/, and the work
-  // may still be on origin/<mainBranch> from a hand-merge that bypassed the dashboard's
-  // stamp. Reconcile against the commit trailer; stamp the record so the dashboard and
-  // every later check agree. Only when the done record exists -- a dep still mid-pipeline
-  // has no business being probed by git.
-  let repoRoot;
-  try { ({ repoRoot } = getConfig()); } catch { repoRoot = null; }
-  if (repoRoot) {
-    for (const candidate of candidates) {
-      let data;
-      try { data = JSON.parse(fs.readFileSync(candidate, 'utf8')); } catch { continue; }
-      if (!data) continue;
-      if (!depWorkIsOnMainBranch(repoRoot, trimmed)) return false;
-      if (!data.mergedAt) {
-        data.mergedAt = new Date().toISOString();
-        data.mergedAtSource = 'reconciled-from-commit-trailer';
-        // Close the task log too (task-disposition.js) -- a merge detected here is a real
-        // terminal disposition, not just a field the dependency gate reads.
-        if (data.terminalDisposition !== 'merged') {
-          appendHistoryEvent(data, 'merged', `on origin/<main> (reconciled from commit trailer by the dependency gate)`);
-          data.terminalDisposition = 'merged';
-        }
-        try { fs.writeFileSync(candidate, JSON.stringify(data, null, 2)); } catch { /* stamp is best-effort; the true return is what matters */ }
-      }
-      return true;
-    }
-  }
-  return false;
+  return state.released;
 }
 
 // softDependsOn (2026-09-12, screaminggoatclubmt: "There really needs to be a better way
@@ -405,7 +271,8 @@ function pendingReadinessMap() {
 // is NOT `alwaysAllowed` in getNextTask() and does NOT preempt every deterministic
 // source the way genuine adhoc does. next-claimable-task.js ranks it at 48, not adhoc's
 // 10 + the bot penalty.
-function nextAdhocLikeTask({ dir, sourceOverride }) {
+// onlyId: consider just that one record (promoteAdhocTask), under every gate below.
+function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
   const { pipelineDir } = getConfig();
   const adhocDir = path.join(pipelineDir, 'queue', dir);
   let entries;
@@ -457,8 +324,10 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
   // the next hub on its own. `hubKeyCache` shares one read of each coordinating file
   // across the whole scan.
   const hubKeyCache = new Map();
+  const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
+  const criticalList = readCriticalList(pipelineDir);   // every critical item in list order, read once per pick (src/critical-state.js)
   const files = entries
-    .filter((e) => e.isFile() && e.name.endsWith('.json'))
+    .filter((e) => e.isFile() && e.name.endsWith('.json') && (!onlyId || e.name === `${onlyId}.json`))
     .map((e) => {
       const full = path.join(adhocDir, e.name);
       const mtime = fs.statSync(full).mtimeMs;
@@ -472,9 +341,20 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
         : { isHubWork: false, hubKey: { isHubChild: false } };
       const isPremium = !!(parsed && parsed.premiumPriority);
       // A premium task that keeps getting blocked rotates behind fresh premium work (premium-rotation.js).
-      return { full, mtime, parsed, isPremium, demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey };
+      // Feature rank (FF-1/1d): looked up live, null when the task has no featureSlug or there is no usable map.
+      return { full, mtime, parsed, isPremium, critical: isCritical(parsed, criticalList, { pipelineDir, cache: featureSlugCache }), criticalItemRank: criticalRank(parsed, criticalList, { pipelineDir, cache: featureSlugCache }), demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
     })
     .sort((a, b) => {
+      // Critical before premium, then by list position (item 1's tasks, then item 2's): the list-position ranking shared with
+      // src/next-claimable-task.js (FF-17), via critical-state.js criticalRank / compareCriticalRank.
+      const byCritical = compareCritical(a.critical, b.critical);
+      if (byCritical !== 0) return byCritical;
+      const byCriticalItem = compareCriticalRank(a.criticalItemRank, b.criticalItemRank);
+      if (byCriticalItem !== 0) return byCriticalItem;
+      // The same band rule as pickClaimableTasks (src/feature-rank.js compareFeatureBand): premium, then ranked by rank, then unranked. A ranked
+      // task therefore goes before an unranked hub child. Inside a band the order below is the one of before.
+      const byBand = compareFeatureBand({ premium: a.isPremium, rank: a.featureRank }, { premium: b.isPremium, rank: b.featureRank });
+      if (byBand !== 0) return byBand;
       if (a.isPremium !== b.isPremium) return a.isPremium ? -1 : 1;
       if (a.demoted !== b.demoted) return a.demoted ? 1 : -1;
       if (a.isHubWork !== b.isHubWork) return a.isHubWork ? -1 : 1;
@@ -567,6 +447,19 @@ function nextAdhocTask() {
 
 function nextDerivedTask() {
   return nextAdhocLikeTask({ dir: 'derived', sourceOverride: 'derived_task' });
+}
+
+// Moves ONE ready task from queue/adhoc/ to queue/pending/ for a lane the dispatch queue offered it to (scripts/local-worker.sh dispatch_claim_tick).
+// Seeding takes one task per run and only for a project a lane happens to tick, so a ready task could wait there for days while lanes turned it away.
+// Same gates and record as seeding (seeding's node lease applies to core-scope sources only, which adhoc is not). Returns the pending file, or
+// null when the record stays where it is (no id, not in adhoc/, not ready, or already queued by another process).
+function promoteAdhocTask(taskId) {
+  if (!taskId) return null;   // without an id the pick below would take whichever task ranks first
+  const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
+  if (!task || taskIdExistsInQueue(task.id)) return null;
+  const file = writeTask(task);
+  fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
+  return file;
 }
 
 // --- Source: research_task (Brain Dump #1 follow-up, 2026-08-17) -- notes brain_dump_sort
@@ -1326,7 +1219,10 @@ function nextBrainDumpSortTask() {
   // nothing to act on, because generation itself had stopped dead. Same "skip an
   // in-queue one and keep looking" loop nextArchImportTask/nextUnusedExportTask already
   // use for their own oldest-first selection.
+  // Owner-captured entries (no raisedBy) first, oldest first inside each group (2026-12-07: 21 owner notes waited behind 453 machine-filed
+  // findings, and the owner's brain dumps 2890-2901 were sorted only after their sort tasks were set premium by hand).
   const eligible = entries.filter(isBrainDumpEntrySortable);
+  eligible.sort((a, b) => (a.raisedBy ? 1 : 0) - (b.raisedBy ? 1 : 0));   // Array.prototype.sort is stable: file order is kept inside each group
   // Existing-work check (2026-10-18, see brain-dump-existing-work.js): an entry whose work is already a task -- queued,
   // done or archived -- is linked to that task instead of being sorted again (no classification spent). Bounded per call.
   let chosen = null;
@@ -1347,6 +1243,7 @@ function nextBrainDumpSortTask() {
     id: taskId,
     domain: 'brain_dump_sort',
     source: 'brain_dump_sort',
+    ...(chosen.raisedBy ? {} : { ownerCaptured: true }),   // ranked one place ahead of machine-filed sorts (src/rank-priority.js effectivePriority)
     title: `Sort brain dump entry: ${chosen.rawText.slice(0, 80)}`,
     promptContext: {
       brainDumpEntryId: chosen.id,
@@ -1573,7 +1470,7 @@ function nextPathPrefetchResolveTask() {
 const ADHOC_BLIND_PLAN_GUIDANCE = 'The PLAN section above was drafted BLIND, by an earlier and separate pass, before any real investigation happened -- true for EVERY adhoc task here, regardless of how it ultimately resolved (implemented, decomposed, or otherwise). It is exploratory scratch work, not the deliverable, and may itself be rough, incomplete, wrong, or even contain broken/truncated example code. NEVER reject over a problem in the PLAN itself (a syntax error in an illustrative snippet there, a design the real work ends up doing differently, a file or approach it guessed at that turned out wrong) -- judge ONLY the actual IMPLEMENT draft below, produced after real investigation.';
 const ADHOC_GROUNDED_PLAN_GUIDANCE = 'The PLAN section above was drafted with PARTIAL file access -- a deterministic grep plus the specific files the task names -- before the full agentic implementation. You MAY weigh whether the PLAN tracked the task\'s stated requirements, but still judge PRIMARILY the IMPLEMENT draft below (produced after real investigation), and NEVER reject solely over rough or broken illustrative code in the PLAN.';
 const ADHOC_DIFF_GROUNDED_GUIDANCE = "This is an adhoc task: the IMPLEMENT draft comes from a real agentic pass that ran Read/Grep/Glob/Bash against the actual repo and produced the real `git diff` shown (see the DIFF section of the implement draft). Grounded investigation is frequently more accurate than the blind plan that preceded it -- do NOT reject the implement draft merely because it touches different files, a different number of files, or a narrower/broader scope than the plan named; that is the expected, normal outcome of the plan being wrong about something the real investigation then corrected, not a sign of an over-broad or off-task draft. Judge the diff against the TASK's actual request and the real repo state (fact-check/grounding above), not against the plan's stated scope. Reject only if the diff itself is wrong given the real repo state, contradicts the task's actual ask, or the draft's own RESOLUTION/summary text is inconsistent with what the diff actually does.";
-const ADHOC_DECOMPOSE_GUIDANCE = 'This is an adhoc task the drafter chose to DECOMPOSE rather than implement directly: it judged the task too large/broad to implement confidently in one pass and produced a JSON array of smaller sub-tasks instead of a diff -- there is deliberately no code or diff here, and that is NOT a reason to reject. Judge ONLY the actual DECOMPOSITION in the IMPLEMENT draft below. COVERAGE IS THE MAIN TEST: take the ORIGINAL REQUEST shown above and enumerate every concrete deliverable it names -- each endpoint, function, config knob, file, UI element, behavior. For EACH one, point at the specific sub-task that delivers it. If even one named deliverable is not covered by any sub-task, REJECT -- a decompose that keeps the peripheral pieces (a data file, a test) but drops the core change (the endpoint/function the task is actually about) is the single most common failure of this path and must not be approved. Then: is each sub-task concrete and independently implementable on its own (not still vague, not itself obviously too large)? Is the JSON well-formed with a real title and a self-contained rawText for each entry? Reject if a deliverable was dropped, a sub-task is too vague/large to actually help, or the JSON itself is malformed -- never because of something in the PLAN, and never merely because no code was written. NOTE: if the draft summary says an earlier pass already implemented part of the work, that partial work is NOT carried forward -- the sub-tasks must still cover it.';
+const ADHOC_DECOMPOSE_GUIDANCE = 'This is an adhoc task the drafter chose to DECOMPOSE rather than implement directly: it judged the task too large/broad to implement confidently in one pass and produced a structured array of smaller sub-tasks instead of a diff -- there is deliberately no code or diff here, and that is NOT a reason to reject. The IMPLEMENT draft below shows those sub-tasks as a NUMBERED LIST (each piece: its title, then its text) rendered by the pipeline from the structured array that will be filed; the line STRUCTURED SUB-TASKS ON THE RECORD after it says whether that array is valid and how many pieces it holds. A numbered list is the EXPECTED shape here: never reject because the draft is a list or prose rather than JSON. Judge ONLY the actual DECOMPOSITION in the IMPLEMENT draft below. COVERAGE IS THE MAIN TEST: take the ORIGINAL REQUEST shown above and enumerate every concrete deliverable it names -- each endpoint, function, config knob, file, UI element, behavior. For EACH one, point at the specific sub-task that delivers it. If even one named deliverable is not covered by any sub-task, REJECT -- a decompose that keeps the peripheral pieces (a data file, a test) but drops the core change (the endpoint/function the task is actually about) is the single most common failure of this path and must not be approved. Then: is each sub-task concrete and independently implementable on its own (not still vague, not itself obviously too large)? Does each numbered piece have a real title and self-contained text? Reject if a deliverable was dropped, a sub-task is too vague/large to actually help, or the STRUCTURED SUB-TASKS line says the record holds no valid array -- never because of something in the PLAN, never because the pieces are shown as a numbered list, and never merely because no code was written. NOTE: if the draft summary says an earlier pass already implemented part of the work, that partial work is NOT carried forward -- the sub-tasks must still cover it.';
 const ADHOC_DECOMPOSE_COMPLETENESS_QUESTION = 'Enumerate every concrete deliverable in the ORIGINAL REQUEST -- for each, which sub-task delivers it? Is any named deliverable (especially the core change the task is about, not just peripheral files/tests) left uncovered?';
 const ADHOC_NO_CHANGES_GUIDANCE = "This is an adhoc task the drafter resolved as no-changes-needed: it claims the request is ALREADY implemented and proposes no diff. Your job is a COVERAGE check, not a code review. Take the TASK's actual request and list every concrete thing it names -- each UI element, endpoint, data field, file, and observable behavior (e.g. \"tag images NSFW\", \"the NSFW checkbox\", \"hide tagged images\"). For EACH one, confirm it is actually present in the CURRENT code shown above -- \"LIVE current repo content\", the \"REQUEST OBJECTS -- current repo state\" grep block, and the draft's own \"Already covered:\" citations. REJECT if: the draft has no \"Already covered:\" block, or it is missing a line for something the request names, or a cited file:symbol does not actually do what the request asks, or the citation only covers a SUBSET / an EARLIER version / a RELATED-BUT-DIFFERENT surface (a same-named feature acting on a different object -- e.g. an \"NSFW toggle\" that gates prompt DATA when the request is about gallery IMAGES). A base feature existing is NOT the same as the requested EXTENSION existing. Approve only if every named object is genuinely, currently covered.";
 const ADHOC_NO_CHANGES_COMPLETENESS_QUESTION = 'Does the current code (LIVE content + the REQUEST OBJECTS grep block + the draft’s "Already covered:" citations) actually implement EVERY concrete object/endpoint/field/behavior the task names -- or does it only cover a subset, an earlier version, or a related-but-different surface?';
@@ -1591,7 +1488,7 @@ function brainDumpSortReviewValidate(task, { secondBrainDir } = {}) {
 }
 const DEEP_DIVE_REVIEW_GUIDANCE = 'This is a deep-dive task: reject an item only if it references a file, function, or behavior NOT present in the given community file content above, or if its Rating/Rationale plainly contradicts what the given files actually show. Do NOT reject an item merely because it is rated Ignore -- an honest "considered and does not apply, here is why" is exactly as valid an outcome as a Use or Adapt rating, same as an architecture-discovery task finding zero real issues.';
 const PROJECT_SEARCH_REVIEW_GUIDANCE = 'This is a project-search task: the drafter was told it is correct to report zero findings when none of the real, harness-fetched GitHub/HuggingFace search results were genuinely useful -- do not reject a draft merely for reporting no findings. Only reject an empty result if the draft invents a project/URL not present in the actual search results given to it, or if the search results plainly did contain something usable that the draft ignored.';
-const STALENESS_AUDIT_REVIEW_GUIDANCE = 'This is a staleness-audit task: the implement draft is DELIBERATELY an advisory prose report, not code or a diff -- there is nothing to implement here, the whole point is a grounded opinion on whether an old flagged task is still worth chasing. Hedged, uncertain language ("inconclusive," "cannot confirm," "needs further investigation") is the EXPECTED and CORRECT way to report a genuinely inconclusive finding -- do NOT reject it under the generic hedging rule above; that rule exists for tasks asking for real content the model is dodging, not for a task whose deliverable IS a calibrated judgment call. IMPORTANT: a RECOMMENDATION: archive verdict now has a REAL, AUTOMATIC effect once you approve this report -- it moves the original flagged task out of the queue for good, with no further human check. If it recommends "archive," it must EARN it, not assert it: either it names a specific commit that implemented the original request (a real hash the fact-check above confirms), OR it shows the current code covers EVERY concrete thing the original task names (each named UI element / endpoint / data field / behavior, with a real file:symbol). REJECT an "archive" that rests on loosely-related code, a same-named feature acting on a different object, or the bare fact that the pipeline could not build the task (fabrication-repeat / retries-exhausted are "stuck," not "resolved") -- reject it the same as you would a fabricated code change. "worth a fresh investigation" carries no such risk (it takes no action at all), so hold it to the normal calibrated-judgment bar only. Reject only if: it lacks an explicit RECOMMENDATION line, it contradicts the real harness search results shown above (claims a match was found when harnessHits is empty, or vice versa), it fabricates a claim about the original flagged task not present in the evidence text it was given, or it recommends "archive" without a verifiable cited commit or a full per-object coverage match in the real evidence above.';
+const STALENESS_AUDIT_REVIEW_GUIDANCE = 'This is a staleness-audit task: the implement draft is DELIBERATELY an advisory prose report, not code or a diff -- there is nothing to implement here, the whole point is a grounded opinion on whether an old flagged task is still worth chasing. Hedged, uncertain language ("inconclusive," "cannot confirm," "needs further investigation") is the EXPECTED and CORRECT way to report a genuinely inconclusive finding -- do NOT reject it under the generic hedging rule above; that rule exists for tasks asking for real content the model is dodging, not for a task whose deliverable IS a calibrated judgment call. IMPORTANT: a RECOMMENDATION: archive verdict now has a REAL, AUTOMATIC effect once you approve this report -- it stamps a `stalenessFlag` (disposition `retire`) on the original flagged task and leaves the file in place; a human must then click Archive (to retire) or Keep (to dismiss) on the dashboard. The audit does NOT move or delete anything on its own. If it recommends "archive," it must EARN it, not assert it: either it names a specific commit that implemented the original request (a real hash the fact-check above confirms), OR it shows the current code covers EVERY concrete thing the original task names (each named UI element / endpoint / data field / behavior, with a real file:symbol). REJECT an "archive" that rests on loosely-related code, a same-named feature acting on a different object, or the bare fact that the pipeline could not build the task (fabrication-repeat / retries-exhausted are "stuck," not "resolved") -- reject it the same as you would a fabricated code change. "worth a fresh investigation" carries no such risk (it takes no action at all), so hold it to the normal calibrated-judgment bar only. Reject only if: it lacks an explicit RECOMMENDATION line, it contradicts the real harness search results shown above (claims a match was found when harnessHits is empty, or vice versa), it fabricates a claim about the original flagged task not present in the evidence text it was given, or it recommends "archive" without a verifiable cited commit or a full per-object coverage match in the real evidence above.';
 const STALENESS_AUDIT_COMPLETENESS_QUESTION = 'Does it contain a genuine three-part analysis (does the concern still hold, was the original fabrication finding genuine, and an explicit RECOMMENDATION), grounded in the real harness search results shown above rather than invented?';
 
 const PIPELINE_FORENSICS_REVIEW_GUIDANCE = 'This is a pipeline_forensics task: the implement draft is DELIBERATELY an advisory prose report -- a RANKED root-cause analysis of why a class of pipeline tasks keeps failing -- not code or a diff. There is nothing to implement here. Judge it on: (1) does it rank concrete causes and, for each, state a real COUNTERFACTUAL ("if this alone were fixed, the failing case WOULD / WOULD NOT have shipped, because ...")? (2) does it actually CONTRAST the failing tasks with the named winner tasks in the evidence, rather than analysing the failures in isolation? (3) is every cited file a real src/ path from the harness hits or the tier->file map in the evidence -- not an invented module name? (4) is the RECOMMENDED FOLLOW-UP FIX a change to THIS PIPELINE, scoped and with an acceptance check, not a re-attempt of the failed task or a hand-built version of the feature it was trying to build? "NO CLEAR ROOT CAUSE" is a valid, correct outcome when the evidence genuinely does not support one -- do NOT reject it under the hedging rule. Likewise, when the evidence shows ZERO winner tasks available to contrast against, a CONTRAST section that plainly says so (e.g. "0 contrast winner task(s) -- there are no successful sibling tasks to contrast against") is a valid, correct terminal outcome (the CORRECT, REQUIRED behavior), not a violation of requirement (2) -- do not reject a draft for failing to contrast against winners that do not exist in the evidence it was given; only reject a contrast section that fabricates a divergence the evidence cannot support. Reject only if: it invents a file/symbol not in the evidence, it contradicts the evidence (claims a tier did something the draftAttempts/worklog show it did not), it proposes hand-building the failed feature instead of fixing the pipeline, or it asserts a root cause with no counterfactual and no contrast when winner tasks WERE actually available in the evidence.';
@@ -2549,7 +2446,7 @@ function nextSecondBrainOpportunitiesTask() {
 // shape -- a write-up fabricating a specific class/function/architecture detail
 // contradicting the real community file content it was given. See
 // deep-dive-grounding-check.js's own header for the incident.
-registerTaskSource('deep_dive', { priority: taskPriority('deep_dive', 82), next: nextDeepDiveTask, emptyApproval: true, skipImplementWhenNoRealFiles: true, reviewGuidance: DEEP_DIVE_REVIEW_GUIDANCE, reportClass: 'benefit', postImplementCheck: runDeepDiveGroundingCheck });
+registerTaskSource('deep_dive', { priority: taskPriority('deep_dive', 82), gate: () => require('./deep-dive-switch.js').deepDiveEnabled(), next: nextDeepDiveTask, emptyApproval: true, skipImplementWhenNoRealFiles: true, reviewGuidance: DEEP_DIVE_REVIEW_GUIDANCE, reportClass: 'benefit', postImplementCheck: runDeepDiveGroundingCheck });
 registerTaskSource('project_search', {
   priority: taskPriority('project_search', 85), next: nextProjectSearchTask, emptyApproval: true, preValidateCitedPaths: true, reviewGuidance: PROJECT_SEARCH_REVIEW_GUIDANCE, reportClass: 'benefit', harnessSearch: 'projectSearch',
   // Interchangeable searches pile up if generation ever leaks (1,196 queued 2026-10-20 to 10-23): keep the newest per project, archive the rest (expiry-sweep.js).
@@ -3043,12 +2940,13 @@ function writeTask(task) {
 
 module.exports = {
   getNextTask, writeTask, taskIdExistsInQueue, isBrainDumpEntrySortable,
-  nextTroubleLogTask, nextAdhocTask, nextDerivedTask, nextSecondBrainTask,
+  nextTroubleLogTask, nextAdhocTask, nextDerivedTask, promoteAdhocTask, nextSecondBrainTask,
   nextCandidateFulfillmentTask, windowFetchedFileContent, nextProjectSearchTask,
   nextDeepDiveTask, nextBrainDumpSortTask,
   nextPathPrefetchResolveTask, nextResearchTask,
   parseStrongLeadsFromIndex,
   isTaskReady, pendingReadinessMap, isDependencySatisfied, isSoftDependencySatisfied, isEmptyImplementedNoop,
+  findMergedReplacement,
   listSecondBrainTopLevel,
   nextPipelineSelfAuditTask, markPipelineSelfAuditReported,
   nextPipelineForensicsTask, markPipelineForensicsReported,
@@ -3093,6 +2991,14 @@ if (require.main === module) {
     const map = {};
     for (const source of getRegisteredSources()) map[source.name] = source.priority;
     console.log(JSON.stringify(map));
+    return;
+  }
+
+  // `node task-sources.js --promote-adhoc <taskId>`: exit 0 when that one task moved from adhoc/ to pending/ (promoteAdhocTask), 1 when it stays.
+  if (process.argv[2] === '--promote-adhoc') {
+    const file = promoteAdhocTask(process.argv[3]);
+    if (file) console.log(`queued: ${file}`);
+    process.exitCode = file ? 0 : 1;
     return;
   }
 
@@ -3217,7 +3123,22 @@ if (require.main === module) {
     }
   }
   if (fs.existsSync(pendingDir)) {
-    for (const f of fs.readdirSync(pendingDir)) if (f.endsWith('.json')) inFlightFiles.push(path.join(pendingDir, f));
+    const pendingFiles = fs.readdirSync(pendingDir).filter((f) => f.endsWith('.json')).map((f) => path.join(pendingDir, f));
+    const nodeId = process.env.AGENT_MANAGER_NODE_ID;
+    if (nodeId) {
+      const { claimableOnNode } = require('./node-affinity.js');
+      const { laneAllowsSource, getLanes } = require('./lanes.js');
+      const localLanes = getLanes().filter((lane) => lane.local);
+      inFlightFiles.push(...pendingFiles.filter((file) => {
+        let task;
+        try { task = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return true; }
+        if (task === null || typeof task !== 'object') return true;
+        if (!claimableOnNode(task, nodeId)) return false;
+        return Array.isArray(localLanes) && localLanes.some((lane) => laneAllowsSource(lane, task.source));
+      }));
+    } else {
+      inFlightFiles.push(...require('./pending-in-flight.js').claimablePendingFiles(pendingFiles));
+    }
   }
   const instancesDir = sharedInstancesDir(pipelineDir);
   const alreadyPending = generationThrottled(inFlightFiles.length, instancesDir);
@@ -3352,7 +3273,11 @@ if (require.main === module) {
       console.log('pending/ already has work queued, not adding another task');
     } else if (!task) {
       console.log('no eligible task found (all registered sources exhausted or malformed)');
+    } else if (task.source === 'manual' && taskIdExistsInQueue(task.id)) {
+      // A lane offered this adhoc task moved it while this run was choosing: writing it again would leave one id in two folders.
+      console.log(`${task.id} is already queued, not writing it again`);
     } else {
+      require('./node-generated-lease.js').applyGeneratedLease(task);
       const file = writeTask(task);
       console.log(`queued: ${file}`);
       if (task.source === 'pipeline_self_audit') markPipelineSelfAuditReported(task);

@@ -1,11 +1,12 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { drainStep, finishDrain, readLaneStatuses } = require('./node-code-drain.js');
+const { drainStep, finishDrain, readLaneStatuses, workerUnits } = require('./node-code-drain.js');
 const { PENDING_FILE } = require('./node-code-restart.js');
 
 const NEW_SHA = `aaaaaaaa${'b'.repeat(32)}`;
@@ -308,5 +309,246 @@ test('finishDrain with AGENT_MANAGER_REPO_ROOT unset audits launch.sh as a failu
     assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'failed');
     assert.strictEqual(f.calls.run.length, 0);
     assert.strictEqual(f.calls.notify.length, 1);
+  });
+});
+
+// --- node code sync: no-pipeline node, dead-lane heartbeat, named failed step (HUB1183, carried) ---
+const { checkNoPipeline } = require('./node-code-drain-no-pipeline.js');
+const { isPidAlive } = require('./pid-check.js');
+
+test('checkNoPipeline needs a node id AND the explicit off switch', () => {
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), true);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'grimm' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: '', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: '0', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' } }), false);
+  assert.strictEqual(checkNoPipeline({ env: { AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'on' } }), false);
+});
+
+test('isPidAlive: this process is alive, an impossible pid and junk are not', () => {
+  assert.strictEqual(isPidAlive(process.pid), true);
+  assert.strictEqual(isPidAlive(2 ** 22 + 12345), false);
+  for (const junk of [null, undefined, 0, -5, 1.5, 'abc', NaN]) assert.strictEqual(isPidAlive(junk), false);
+});
+
+test('finishDrain on a node with no pipeline still restarts the units, skips only launch.sh and audits it as skipped', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const env = onEnv({ AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' });
+    delete env.AGENT_MANAGER_REPO_ROOT;
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, [['systemctl', '--user', 'restart', 'am-node-pull.service']]);
+    assert.strictEqual(f.calls.notify.length, 0);
+    assert.strictEqual(f.calls.clearPause, 1);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'instances', PENDING_FILE)), false);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(audit.length, 2);
+    assert.strictEqual(audit[1].step, 'launch.sh');
+    assert.strictEqual(audit[1].result, 'skipped');
+    assert.strictEqual(audit[1].reason, 'no pipeline on this node');
+  });
+});
+
+test('finishDrain without the off switch still fails launch.sh when the repo root is unset, even on a node', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false });
+    const f = finishFakes();
+    const env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_NODE_ID: 'grimm' };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'failed');
+    assert.strictEqual(f.calls.notify.length, 1);
+  });
+});
+
+test('finishDrain on a no-pipeline node still reports a failed unit restart', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' }, failUnit: 'bad.service' });
+    const env = onEnv({ AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off', AGENT_MANAGER_CODE_RESTART_UNITS: 'bad.service' });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'failed');
+    assert.strictEqual(f.calls.notify.length, 1);
+  });
+});
+
+test('finishDrain dry-run on a no-pipeline node audits launch.sh as skipped and runs nothing', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes();
+    const env = onEnv({ AGENT_MANAGER_CODE_PULL: 'dry-run', AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'dry-run');
+    assert.strictEqual(f.calls.run.length, 0);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(audit.find((l) => l.step === 'launch.sh').result, 'skipped');
+  });
+});
+
+test('finishDrain on a no-pipeline node with a pipeline-rule match restarts the worker units and skips launch.sh', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: true });
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_REPO_ROOT: '/repo', AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off', AGENT_MANAGER_CODE_RESTART_WORKER_UNITS: 'am-node-worker-cloud4.service, am-node-worker-cloud5.service' };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, [
+      ['systemctl', '--user', 'restart', 'am-node-worker-cloud4.service'],
+      ['systemctl', '--user', 'restart', 'am-node-worker-cloud5.service'],
+    ]);
+    assert.strictEqual(f.calls.clearPause, 1);
+    const audit = fs.readFileSync(path.join(dir, 'instances', 'code-restart.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(audit.find((l) => l.step === 'launch.sh').result, 'skipped');
+  });
+});
+
+test('finishDrain on a node with a pipeline runs launch.sh and adds no worker restarts', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false });
+    const f = finishFakes();
+    const env = onEnv({ AGENT_MANAGER_CODE_RESTART_WORKER_UNITS: 'am-node-worker-cloud4.service' });
+    finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    assert.deepStrictEqual(f.calls.run, [['/repo/scripts/launch.sh']]);
+  });
+});
+
+test('finishDrain on a no-pipeline node with the worker setting unset restarts no workers', () => {
+  withDir((dir) => {
+    writeRecord(dir, { units: false, pipeline: true });
+    const f = finishFakes();
+    const env = { AGENT_MANAGER_CODE_PULL: 'on', AGENT_MANAGER_NODE_ID: 'grimm', AGENT_MANAGER_CODE_RESTART_PIPELINE: 'off' };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, []);
+    assert.strictEqual(f.calls.notify.length, 0);
+  });
+});
+
+test('workerUnits reads the comma-separated setting and defaults to none', () => {
+  assert.deepStrictEqual(workerUnits({}), []);
+  assert.deepStrictEqual(workerUnits({ AGENT_MANAGER_CODE_RESTART_WORKER_UNITS: ' a.service , ,b.service' }), ['a.service', 'b.service']);
+});
+
+test('the failed-restart notice names the step that failed', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' }, failUnit: 'bad.service' });
+    const env = onEnv({ AGENT_MANAGER_CODE_RESTART_UNITS: 'bad.service, good.service' });
+    finishDrain({ pipelineDir: dir, env, now: NOW, run: f.run, notify: f.notify, pauses: f.pauses });
+    assert.match(f.calls.notify[0].text, /restart bad\.service/);
+    assert.doesNotMatch(f.calls.notify[0].text, /restart good\.service/);
+  });
+});
+
+function writeBeat(dir, name, beat) {
+  fs.mkdirSync(path.join(dir, 'instances'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'instances', name), JSON.stringify(beat));
+}
+
+test('readLaneStatuses reports a lane whose process is gone as disabled, however it was left', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-gone.json', { status: 'working', pid: 2 ** 22 + 777, daemonPid: 2 ** 22 + 778, lastHeartbeat: '2026-12-03T01:01:26.334Z' });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['disabled']);
+  });
+});
+
+test('readLaneStatuses never touches a live lane, even with a very old heartbeat', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-live.json', { status: 'working', pid: process.pid, lastHeartbeat: '2020-01-01T00:00:00.000Z' });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+  });
+});
+
+test('readLaneStatuses keeps a lane busy while its wrapper (daemonPid) is alive even if its pid is gone', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-wrapped.json', { status: 'working', pid: 2 ** 22 + 779, daemonPid: process.pid });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+  });
+});
+
+test('readLaneStatuses leaves a heartbeat with no pid exactly as it reports', () => {
+  withDir((dir) => {
+    writeBeat(dir, 'worker-nopid.json', { status: 'working' });
+    assert.deepStrictEqual(readLaneStatuses(dir), ['working']);
+  });
+});
+
+test('a drain blocked only by a dead lane heartbeat becomes ready', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    writeBeat(dir, 'worker-gone.json', { status: 'working', pid: 2 ** 22 + 777 });
+    writeBeat(dir, 'worker-idle.json', { status: 'idle', pid: process.pid });
+    const f = fakes({ draft: false });
+    assert.strictEqual(drainStep({ pipelineDir: dir, env: onEnv(), now: NOW, pauses: f.pauses, drafts: f.drafts, notify: f.notify }), 'ready');
+  });
+});
+
+test('isPidAlive counts a process we may not signal (EPERM) as alive and any other error as gone', () => {
+  const real = process.kill;
+  try {
+    process.kill = () => { const e = new Error('not permitted'); e.code = 'EPERM'; throw e; };
+    assert.strictEqual(isPidAlive(4242), true);
+    process.kill = () => { const e = new Error('no such process'); e.code = 'ESRCH'; throw e; };
+    assert.strictEqual(isPidAlive(4242), false);
+  } finally {
+    process.kill = real;
+  }
+});
+
+// --- finishDrain records restartAttemptedAt on the rollback marker through the REAL rollback module (carried): the wiring no test covered ---
+
+test('every name node-code-drain imports from node-code-rollback is exported there', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'node-code-drain.js'), 'utf8');
+  const m = /const \{([^}]+)\} = require\('\.\/node-code-rollback\.js'\);/.exec(src);
+  assert.ok(m, 'the import line was not found');
+  const rollback = require('./node-code-rollback.js');
+  for (const name of m[1].split(',').map((x) => x.trim()).filter(Boolean)) assert.notEqual(rollback[name], undefined, `node-code-rollback does not export ${name}`);
+});
+
+test('finishDrain writes restartAttemptedAt on a real rollback marker before the first command runs, and still runs every step', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const marker = { previous: 'a'.repeat(40), target: NEW_SHA, deadline: '2026-11-16T12:10:00.000Z', restartDone: false, state: 'applying' };
+    fs.writeFileSync(path.join(dir, 'instances', 'code-rollback.json'), JSON.stringify(marker));
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    const seen = [];
+    const run = (cmd, args) => {
+      seen.push(JSON.parse(fs.readFileSync(path.join(dir, 'instances', 'code-rollback.json'), 'utf8')).restartAttemptedAt || null);
+      return f.run(cmd, args);
+    };
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.deepStrictEqual(f.calls.run, [['systemctl', '--user', 'restart', 'am-node-pull.service'], ['/repo/scripts/launch.sh']]);
+    const after = JSON.parse(fs.readFileSync(path.join(dir, 'instances', 'code-rollback.json'), 'utf8'));
+    assert.strictEqual(after.restartAttemptedAt, new Date(NOW).toISOString());
+    assert.deepStrictEqual(seen, [new Date(NOW).toISOString(), new Date(NOW).toISOString()], 'the time is on the marker before each command');
+    assert.strictEqual(after.target, NEW_SHA, 'the rest of the marker is untouched');
+    assert.strictEqual(after.restartDone, false);
+  });
+});
+
+test('finishDrain with no rollback marker still runs every step and returns restarted', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.strictEqual(f.calls.run.length, 2);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'instances', 'code-rollback.json')), false, 'no marker is created out of nothing');
+  });
+});
+
+test('finishDrain survives an unreadable rollback marker (best effort) and still runs the steps', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    fs.writeFileSync(path.join(dir, 'instances', 'code-rollback.json'), '{not json');
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.strictEqual(f.calls.run.length, 2);
+  });
+});
+
+test('a rollback marker that cannot be written (best effort) never stops the restart', () => {
+  withDir((dir) => {
+    writeRecord(dir);
+    const marker = { previous: 'a'.repeat(40), target: NEW_SHA, deadline: '2026-11-16T12:10:00.000Z', restartDone: false, state: 'applying' };
+    fs.writeFileSync(path.join(dir, 'instances', 'code-rollback.json'), JSON.stringify(marker));
+    fs.mkdirSync(path.join(dir, 'instances', 'code-rollback.json.tmp')); // the marker write goes through this name: a directory there makes it throw
+    const f = finishFakes({ pause: { source: 'code-sync' } });
+    assert.strictEqual(finishDrain({ pipelineDir: dir, env: onEnv(), now: NOW, run: f.run, notify: f.notify, pauses: f.pauses }), 'restarted');
+    assert.strictEqual(f.calls.run.length, 2);
   });
 });

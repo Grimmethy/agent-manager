@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // getConfig() throws without AGENT_MANAGER_REPO_ROOT (it comes from agent-manager.env on a live host), and
 // grepCodebase swallows that into zero matches -- so these tests only passed in a shell that happened to export

@@ -1,5 +1,10 @@
 // Link to the agent-run trajectory page (routes/trajectories.py, brain-dump 1892): one helper for the task detail
 // modal and the Workers card so both point at the same page.
+
+// The needs-clarification reasons treated as a design decision: aliased from the global DESIGN_DECISION_REASONS in nc-reasons.js (which must load before this script). Aliased to NC_DESIGN_DECISION_REASONS so the
+// existing callers below (renderClarificationPicker) keep working without a rename pass.
+var NC_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
+
 function trajectoryLinkHtml(taskId) {
   return `<a href="/trajectory/${encodeURIComponent(taskId)}" target="_blank" rel="noopener" title="Agent-run trajectories: every recorded tool-loop run of this task as a timeline">trajectories</a>`;
 }
@@ -194,7 +199,15 @@ function renderSubTaskChecklist(task) {
 function renderRelatedTasks(task) {
   const outgoing = Array.isArray(task._outgoingLinks) ? task._outgoingLinks : [];
   const incoming = Array.isArray(task._incomingLinks) ? task._incomingLinks : [];
-  if (!outgoing.length && !incoming.length) return '';
+  const replaces = Array.isArray(task.replaces) ? task.replaces : [];
+  const replacesHtml = replaces.length
+    ? `<div class="field-label">Replaces</div><div class="task-history">${replaces.map((id) => `<div class="task-history-row">${taskLink(id)}</div>`).join('')}</div>`
+    : '';
+  const replacedBy = Array.isArray(task._replacedBy) ? task._replacedBy : [];
+  const replacedByHtml = replacedBy.length
+    ? `<div class="field-label">Replaced by</div><div class="task-history">${replacedBy.map((r) => `<div class="task-history-row">${taskLink(r.id)} <span class="meta">${escapeHtml(r.merged ? 'merged' : 'not merged')}</span></div>`).join('')}</div>`
+    : '';
+  if (!outgoing.length && !incoming.length) return replacesHtml + replacedByHtml;
   const row = (id, type, label) =>
     `<div class="task-history-row">${taskLink(id)} <span class="meta">${escapeHtml(type)}${label ? ` — ${escapeHtmlBright(label)}` : ''}</span></div>`;
   let html = `<div class="field-label">Related Tasks</div><div class="task-history">`;
@@ -207,7 +220,7 @@ function renderRelatedTasks(task) {
       + incoming.map((l) => row(l.sourceId, l.type, l.label)).join('');
   }
   html += `</div>`;
-  return html;
+  return replacesHtml + html + replacedByHtml;
 }
 
 function renderTaskDetailModal(task) {
@@ -233,6 +246,10 @@ function renderTaskDetailModal(task) {
     + `<button type="button" class="secondary" id="task-send-to-chat">Send to Chat</button> `
     + `<button type="button" class="${premiumOn ? 'action' : 'secondary'}" id="task-premium-priority" title="${premiumOn ? 'Currently claimed ahead of everything else in the queue, every pass, until turned off or the task completes. Click to turn off.' : 'Always claim this task first, every pass, regardless of source or age -- stays on until you turn it off or the task completes.'}">${premiumOn ? '★ Premium Priority (on)' : '☆ Set Premium Priority'}</button>`
     + (premiumProvenanceText(task, Date.now()) ? ` <span class="muted" id="task-premium-provenance">${escapeHtml(premiumProvenanceText(task, Date.now()))}</span>` : '')
+    // Critical (critical-control.js): ONE task or feature at a time, above premium. Drawn disabled until GET /api/critical answers (wired below).
+    + ` <button type="button" class="secondary" id="task-critical" disabled title="Reading the critical slot...">⚐ Critical</button>`
+    + ` <span class="muted" id="task-critical-note"></span>`
+    + `<div id="task-critical-error" class="muted" role="alert" style="display:none;color:#b3402e;margin-top:4px"></div>`
     + `</div>`;
   // Retire hub (HUB0441 3/3): only a coordinating hub gets the button. The panel stays hidden until clicked; the client sends the whole
   // sub-task list unfiltered and the server (routes/task.py api_hub_retire) decides which children are safe to archive.
@@ -382,6 +399,7 @@ function renderTaskDetailModal(task) {
   // section and the timeline is the only hint anything ran. Say it explicitly.
   const emptyPlan = !task.planResponse && /plan pass degenerate/i.test(task.blockedReason || '');
   const emptyImpl = !task.implementResponse && /implement pass degenerate/i.test(task.blockedReason || '');
+  if (typeof principlesDetailHtml === 'function') html += principlesDetailHtml(task);
   if (task.planResponse) html += `<div class="field-label">Plan</div><pre>${escapeHtmlBright(task.planResponse)}</pre>`;
   else if (emptyPlan) html += `<div class="field-label">Plan</div><pre class="meta">(the plan pass returned an empty response — nothing was drafted; see Blocked Reason above)</pre>`;
   if (task.implementResponse && !reportShown) html += `<div class="field-label">Implement</div><pre>${escapeHtmlBright(task.implementResponse)}</pre>`;
@@ -491,7 +509,52 @@ function renderTaskDetailModal(task) {
       }
     };
   }
+  wireTaskCriticalControl(task);
   armTaskDetailAutoRefresh(task);
+}
+
+// The Critical button of the task modal. Reads the slot once when the modal is drawn, then: Set posts this task, Clear empties the slot. A refusal
+// (another task or feature is critical: HTTP 409) is shown as text under the buttons, where the person clicked, and nothing else changes.
+async function wireTaskCriticalControl(task) {
+  const btn = document.getElementById('task-critical');
+  if (!btn || !task || !task.id) return;
+  const note = document.getElementById('task-critical-note');
+  const errorBox = document.getElementById('task-critical-error');
+  const showError = (text) => { if (errorBox) { errorBox.textContent = text || ''; errorBox.style.display = text ? '' : 'none'; } };
+  const draw = (critical) => {
+    const state = criticalControlState(task, critical);
+    btn.textContent = state.label;
+    btn.title = state.title;
+    btn.className = state.on ? 'action' : 'secondary';
+    btn.dataset.criticalMode = state.mode;
+    btn.disabled = false;
+    if (note) note.textContent = criticalNoteText(task, critical);
+    btn.onclick = async () => {
+      btn.disabled = true;
+      showError('');
+      try {
+        const res = state.action === 'clear'
+          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+          : await fetch('/api/critical', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'task', id: task.id, by: 'operator-ui' }) });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409) { showError(data.error || 'Refused: another task or feature is critical.'); draw(data.current || critical); return; }
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        showToast(state.action === 'clear' ? 'Critical cleared' : 'Critical set: every lane that is on takes this task first', 'info');
+        draw(state.action === 'clear' ? null : (data.state || null));
+      } catch (e) {
+        showError('Could not change the critical state: ' + e.message);
+        btn.disabled = false;
+      }
+    };
+  };
+  try {
+    const res = await fetch('/api/critical');
+    const data = await res.json();
+    if (!res.ok || data.ok !== true) throw new Error(data.error || `HTTP ${res.status}`);
+    if (document.getElementById('task-critical') === btn) draw(data.critical || null);   // the modal may have been redrawn meanwhile
+  } catch (e) {
+    btn.title = 'The critical slot could not be read: ' + e.message;
+  }
 }
 
 function stopTaskDetailAutoRefresh() {
@@ -530,7 +593,7 @@ function renderDesignDecisionPicker(task) {
   const nc = task.needsClarification;
   let html = `<div class="field-label">⚠ Needs a Human Decision</div>`;
   html += `<div class="meta">The agentic draft investigated this for real and has genuine open questions it shouldn't guess at:</div>`;
-  html += `<div class="grill-session" style="margin-top:8px; white-space:pre-wrap">${escapeHtmlBright(nc.openQuestions || '')}</div>`;
+  html += `<div class="grill-session" style="margin-top:8px; white-space:pre-wrap">${escapeHtmlBright(nc.openQuestions || '')}</div>${typeof NcPriorReasons === 'undefined' ? '' : NcPriorReasons.block(task, escapeHtmlBright)}`;
 
   // Multiple-choice shortcut (2026-08-24, Grimmethy: "build in some multiple choice
   // options into the task log... reduce the friction caused by pausing the pipeline to
@@ -566,7 +629,7 @@ function renderClarificationPicker(task) {
   // so only an explicit click within THIS task's own session ever picks Claude.
   const nc = task.needsClarification;
   providerChoices['clarify-discuss-provider'] = 'local';
-  if (nc.reason === 'design-decision') return renderDesignDecisionPicker(task);
+  if (NC_DESIGN_DECISION_REASONS.includes(nc.reason)) return renderDesignDecisionPicker(task);
   let html = `<div class="field-label">⚠ Needs Clarification</div>`;
   // LLM-assisted fallback suggestion (path_prefetch_resolve, hybrid design 2026-08-16) --
   // shown FIRST and most prominent, since accepting it is the one-click path that's the
@@ -843,8 +906,18 @@ async function openTaskAnywhere(taskId) {
     const task = await fetchJson(`/api/task-anywhere/${encodeURIComponent(taskId)}`);
     renderTaskDetailModal(task);
   } catch (e) {
-    alert('Could not load task details: ' + e.message);
+    showTaskLoadNote(taskId, e);
   }
+}
+
+// A failed load shows its reason inside the task modal (no native alert: on the phone it freezes the page until dismissed).
+function showTaskLoadNote(taskId, e) {
+  const backdrop = document.getElementById('modal-backdrop');
+  const content = document.getElementById('modal-content');
+  if (!backdrop || !content) return;
+  content.innerHTML = `<button class="close" onclick="closeDetail()">&times;</button><h2>${escapeHtml(String(taskId))}</h2>`
+    + `<p class="muted" id="task-load-error">Could not load task details: ${escapeHtml((e && e.message) || String(e))}</p>`;
+  backdrop.classList.add('open');
 }
 
 function closeDetail() {

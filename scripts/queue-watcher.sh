@@ -12,6 +12,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # applied to every daemon; logs [common] ERROR and exits if missing).
 source "${SCRIPT_DIR}/orc-common.sh"
 source "${SCRIPT_DIR}/lib/start-singleton-bg.sh"
+source "${SCRIPT_DIR}/lib/plugin-watchdog-loop.sh"
+source "${SCRIPT_DIR}/lib/heartbeat-loop.sh"
+source "${SCRIPT_DIR}/lib/dead-process-loop.sh"
+source "${SCRIPT_DIR}/lib/sweep-durations.sh"    # `node` now records how long each script in PACKAGE_SRC_DIR took (sweep-duration/<name>.txt in the watchdog logs)
 
 readonly INSTANCE_ID="${1:-watchdog}"    # same naming as PowerShell's $env:InstanceID per-daemon.
 
@@ -39,9 +43,14 @@ PID_DIR="${HOME}/.local/state/agent-manager/pids"
 mkdir -p "$PID_DIR" 2>/dev/null
 # Shared with python/dashboard/app.py (proactive_sweep_lock_path): whoever starts the proactive decompose sweep takes this lock first.
 PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
+BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
+STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
+FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
+REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
 
-# HOME_LOGS: temp dir for watchdog status logs (same shape PS pipeline-doctor.ps1 uses).
-HOME_LOGS="$(mktemp -d)"
+# HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
+HOME_LOGS="${AGENT_MANAGER_WATCHDOG_LOG_DIR:-${HOME}/.local/state/agent-manager/watchdog-logs}"
+mkdir -p "$HOME_LOGS" 2>/dev/null || true
 
 echo '[queue-watcher] loaded env, HOME_LOGS='"$HOME_LOGS" >&2
 echo "[queue-watcher] instance=$INSTANCE_ID waiting ${ORC_TICK_SECS:-60}s for first tick." >&2
@@ -57,110 +66,22 @@ resolve_plugin_root() {
   node "${PACKAGE_SRC_DIR}/resolve-plugin-root.js" "$1" 2>/dev/null
 }
 
+# Plugin watchdog scripts (2026-11-02, ADR-0024 interim clock hook): every enabled plugins.json entry that declares "watchdogScripts" gets those scripts run each
+# tick, with a timeout and failure isolation (scripts/run-plugin-watchdog-scripts.sh; AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables). They have their OWN
+# loop since 2026-12-14: behind the sweeps below a slow pass stopped every trigger for over an hour.
+start_plugin_watchdog_loop "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh" "$$"
+# The watchdog's heartbeat has its own loop too (2026-12-14: one pass of the sweeps below took over an hour and the heartbeat read stale for all of it).
+start_heartbeat_loop "$$" "$INSTANCE_ID" "$STARTED_AT"
+# Dead-process detection and restart has its own loop as well (a dead lane stayed dead while a pass of sweeps ran for an hour).
+start_dead_process_loop "$$"
+trap 'kill "$PLUGIN_WATCHDOG_LOOP_PID" "$HEARTBEAT_LOOP_PID" "$DEAD_PROCESS_LOOP_PID" 2>/dev/null' EXIT
+
 # Infinite polling loop — bash while : form identical to PowerShell's while ($true).
 while :; do
     printf '[watchdog] %s tick: checking pending items for staleness\n' "${INSTANCE_ID}" >&2
-    write_heartbeat_file "$INSTANCE_ID" "idle" "" "" "" "$STARTED_AT"   # previously never called anywhere in this script -- same "invisible to the dashboard even while alive" gap as the other two daemons.
+    # (the heartbeat is written by start_heartbeat_loop above, not once per pass)
 
-    # Dead-process detection + restart: a daemon instance whose heartbeat has gone stale
-    # (pid confirmed gone, or -- workers only -- pid alive but stuck well past a normal
-    # call) gets killed if still lingering and relaunched, same pidfile convention
-    # launch.sh itself uses so stop.sh stays accurate afterward. Port of
-    # queue-watchdog.ps1's Invoke-DeadProcessCheck; decision logic (staleness/zombie/
-    # cooldown) lives in dead-process-check.js, OS-level kill/spawn stays here in bash
-    # where the rest of this pipeline's process control already lives. Without this,
-    # nothing on Linux ever recovers from worker-1/reviewer crashing -- confirmed
-    # 2026-08-14: repeated manual restarts were the ONLY thing keeping this pipeline
-    # running for most of that day's development.
-    while IFS= read -r action_line; do
-      [[ -n "$action_line" ]] || continue
-      action_kind="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.action||"")}catch(e){}')"
-      action_instance="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.instanceId||"")}catch(e){}')"
-      action_pid="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.pid||"")}catch(e){}')"
-      action_reason="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.reason||"")}catch(e){}')"
-
-      if [[ "$action_kind" == "flag" ]]; then
-        printf '[watchdog] %s looks dead (%s) but no restart rule matches -- flagging only.\n' "$action_instance" "$action_reason" >&2
-        continue
-      fi
-
-      # kill-orphan (2026-08-24, pipeline hardening): dead-process-check.js's own
-      # findOrphanedModelCallProcesses() -- a `node local-draft.js` reparented to pid 1
-      # (its real daemon parent confirmed gone) still holding real resources (the GPU
-      # single-flight lock, most critically) with nothing left waiting on its result.
-      # No script/pidfileName fields on this action kind at all -- just kill and move on,
-      # never fall through to the restart logic below which expects those fields.
-      if [[ "$action_kind" == "kill-orphan" && -n "$action_pid" ]]; then
-        kill -9 "$action_pid" 2>/dev/null
-        printf '[watchdog] killed orphaned model-call process pid %s (%s)\n' "$action_pid" "$action_reason" >&2
-        continue
-      fi
-
-      action_script="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.script||"")}catch(e){}')"
-      action_pidfile_name="$(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.pidfileName||"")}catch(e){}')"
-      mapfile -t action_args < <(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));(o.args||[]).forEach(a=>console.log(a))}catch(e){}')
-      # env (2026-09-07, Grimmethy: "the p40 has 2 tasks running on it and the gtx is
-      # idle" -- root-caused live to THIS restart path: worker-p40/worker-reasoning-p40
-      # need the OLLAMA_URL/LOCAL_MODEL env launch.sh's own start_bg() wraps them in
-      # (routes to the P40 passthrough VM's own Ollama instead of the host's), but this
-      # restart path used to spawn a bare `bash local-worker.sh <id>` with none of that --
-      # confirmed live: a watchdog-restarted worker-p40 silently fell back to the HOST's
-      # model, fighting worker-1/reviewer for the host GPU's lock instead of ever
-      # touching the P40 again. dead-process-check.js's restartTargetFor() now includes
-      # this lane's own env when applicable (empty/absent for every other instance,
-      # exactly as before); KEY=VALUE pairs here, not JSON, so this becomes a plain `env`
-      # prefix below -- same shape action_args already uses for the same reason.
-      mapfile -t action_env_pairs < <(echo "$action_line" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));Object.entries(o.env||{}).forEach(([k,v])=>console.log(`${k}=${v}`))}catch(e){}')
-
-      if [[ "$action_kind" == "restart-after-kill" && -n "$action_pid" ]]; then
-        # Last-moment recheck: dead-process-check.js decided this instance was dead,
-        # but a manual restart (launch.sh / stop.sh / agent-manager) may have raced in
-        # between that decision and this spawn. If the pidfile now holds a live pid,
-        # someone already restarted it -- skip to avoid a duplicate.
-        if [[ -n "$action_pidfile_name" && -f "$PID_DIR/$action_pidfile_name" ]]; then
-          _recheck_pid="$(cat "$PID_DIR/$action_pidfile_name" 2>/dev/null)"
-          if [[ -n "$_recheck_pid" ]] && kill -0 "$_recheck_pid" 2>/dev/null; then
-            printf '[watchdog] %s pidfile held by live pid %s -- skipping restart (manual restart raced in)\n' \
-              "$action_instance" "$_recheck_pid" >&2
-            continue
-          fi
-        fi
-
-        kill -9 "$action_pid" 2>/dev/null    # zombie: the pid is still real and running (that's the whole problem) -- force-kill before restarting, or it keeps squatting the drafting claim/heartbeat file identity alongside the fresh replacement.
-
-        # Verify the kill actually took before spawning a replacement -- confirmed live
-        # 2026-08-26/27: a real duplicate worker-1 (spawned right here, believing the
-        # original was a zombie) survived alongside its supposedly-killed predecessor
-        # for over an hour, completely undetected, because this line never checked
-        # whether action_pid actually died before moving on. Doubled GPU contention
-        # from the two lanes independently drafting the same tasks is what caused that
-        # night's whole run of blocked tasks (empty draft responses misclassified as
-        # "infra outage"). SIGKILL can't be caught or ignored, so if the pid is still
-        # here a moment later, action_pid was never the right target in the first
-        # place (already stale/reused by the time dead-process-check.js read it) --
-        # proceeding to spawn a replacement anyway recreates the exact incident.
-        # Refuses instead of silently pressing on; a human should look at a pid that
-        # won't die, not get a silent second daemon.
-        kill_confirmed=false
-        for _ in 1 2 3 4 5; do
-          kill -0 "$action_pid" 2>/dev/null || { kill_confirmed=true; break; }
-          sleep 1
-        done
-        if ! "$kill_confirmed"; then
-          printf '[watchdog] REFUSING to restart %s -- kill -9 on pid %s did not take effect after 5s (still alive). Spawning a replacement now would create a duplicate daemon (confirmed live 2026-08-27: exactly this ran undetected for over an hour). Skipping this restart; investigate pid %s manually.\n' "$action_instance" "$action_pid" "$action_pid" >&2
-          continue
-        fi
-      fi
-
-      if [[ ${#action_env_pairs[@]} -gt 0 ]]; then
-        nohup env "${action_env_pairs[@]}" bash "${SCRIPT_DIR}/${action_script}" "${action_args[@]}" > "${LOG_DIR}/${action_instance}.log" 2>&1 &
-      else
-        nohup bash "${SCRIPT_DIR}/${action_script}" "${action_args[@]}" > "${LOG_DIR}/${action_instance}.log" 2>&1 &
-      fi
-      new_pid=$!
-      echo "$new_pid" > "${PID_DIR}/${action_pidfile_name}"
-      printf '[watchdog] restarted %s (was pid %s, %s) -- new pid %s via %s\n' "$action_instance" "$action_pid" "$action_reason" "$new_pid" "$action_script" >&2
-    done < <(node "${PACKAGE_SRC_DIR}/dead-process-check.js" 2>>"${HOME_LOGS}/dead-process-check.log")
+    # Dead-process detection + restart runs on its own loop (start_dead_process_loop above; scripts/lib/dead-process-loop.sh), not once per pass behind the sweeps below.
 
     # Lane health probe (src/lane-health.js): one tiny generation per idle lane every ~10 min, so a lane that is up but crawling (2026-10-17: RX 580 memory
     # clock stuck at 300 MHz, 0.6 tok/s) is flagged as degraded instead of looking like a task that is too big. Self-throttled and run in the background (a probe of a crawling lane can take its full timeout); kill switch AGENT_MANAGER_LANE_HEALTH=off.
@@ -235,8 +156,8 @@ while :; do
     # fixed by hand-merged PRs): src/known-fixed-failures.js lists failure classes whose fix has landed; this requeues, once, each
     # blocked / needs-clarification task that failed on one BEFORE the fix went live. Cheap (two small readdirs). Kill switch
     # AGENT_MANAGER_FIX_SIGNATURE_SWEEP=false.
-    fix_signature_result="$(node "${PACKAGE_SRC_DIR}/fix-signature-sweep.js" 2>>"${HOME_LOGS}/fix-signature-sweep.log")"
-    printf '[watchdog] fix-signature-sweep: %s\n' "$fix_signature_result" >&2
+    # Run DETACHED and single-instance (2026-12-02, measured: 18.5 s per run inside the tick, where all 14 triggers wait): start_singleton_bg, its summary goes to its log.
+    start_singleton_bg "$FIX_SIGNATURE_LOCK" "${HOME_LOGS}/fix-signature-sweep.log" node "${PACKAGE_SRC_DIR}/fix-signature-sweep.js"
 
     # Derived-finding premise sweep (2026-09-21, PF: 33 of 35 abandoned tasks died within 12 h, median 1.3 h -- findings about a fast-moving project go
     # stale before they are worked). Deterministic, no model: retires a derived_task whose raising task was abandoned, or whose cited files are ALL
@@ -287,12 +208,19 @@ while :; do
     else redo_supersede_result="$(node "${PACKAGE_SRC_DIR}/redo-supersede-sweep.js" 2>>"${HOME_LOGS}/redo-supersede-sweep.log")"; fi
     printf '[watchdog] redo-supersede-sweep: %s\n' "$redo_supersede_result" >&2
 
+    # Pinned cloud lanes (2026-12-01): a lane pinned to one task (POST /api/pin-task) is on only until that task has left it. This settles every pin whose task
+    # has left: the lane's switch goes off, then its gateway stops. With no pin record it is one directory listing; it never waits on a model.
+    pinned_lane_settle_result="$(node "${PACKAGE_SRC_DIR}/pinned-lane-cli.js" settle 2>>"${HOME_LOGS}/pinned-lane-settle.log")"
+    printf '[watchdog] pinned-lane-settle: %s\n' "$pinned_lane_settle_result" >&2
+
     # Brain-dump reconcile (HUB0226): closes a brain-dump entry when a task that names it has merged or been superseded. Why a poll and not an event: tasks reach
     # done/ from the dashboard merge route (python), apply-task (node) and sweeps, so there is no single writer to announce; the one signal all of them leave is the
     # mtime of queue/done (plus the brain dump file's own mtime). Idle cost: two stat calls and this node start; reconcile only runs when one moved, and a 6 hour
     # full run counts what the mtimes missed. AGENT_MANAGER_BRAIN_DUMP_RECONCILE=off|dry-run|on (default dry-run). See brain-dump-reconcile-sweep.js.
-    brain_dump_reconcile_result="$(node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js" 2>>"${HOME_LOGS}/brain-dump-reconcile-sweep.log")"
-    printf '[watchdog] brain-dump-reconcile-sweep: %s\n' "$brain_dump_reconcile_result" >&2
+    # Run DETACHED and single-instance (2026-12-02, measured: a run took 20 to 28 minutes at 100% CPU, three times in one day, and ran INLINE in this tick, so all 14
+    # triggers (merger, manager, drains) and the restart of dead lanes waited behind it). start_singleton_bg takes a kernel lock (a second tick never starts a second copy)
+    # and the sweep's one JSON summary line goes to its log, like the proactive sweep below.
+    start_singleton_bg "$BRAIN_DUMP_RECONCILE_LOCK" "${HOME_LOGS}/brain-dump-reconcile-sweep.log" node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js"
 
     # Expiry sweep (2026-09-24, change_review flood): retires a QUEUED task whose subject went stale while it waited, for any source that
     # declares an `expiry` hook on its registration (change_review: a review of a commit older than its recency window). Source-agnostic --
@@ -374,8 +302,11 @@ while :; do
     # directly; medium ones get a local CONFIRM/DENY vote. A human retires or keeps it from
     # the dashboard. Cheap unless something actually trips a criterion. Disable with
     # AGENT_MANAGER_ADHOC_STALENESS_FLAG=false.
-    adhoc_stale_result="$(node "${PACKAGE_SRC_DIR}/adhoc-staleness-flag.js" 2>>"${HOME_LOGS}/adhoc-staleness-flag.log")"
-    printf '[watchdog] adhoc-staleness-flag: %s\n' "$adhoc_stale_result" >&2
+    # DETACHED (2026-12-02, measured inside the tick: adhoc-staleness-flag 253 s, needs-clarification-triage 70 s and once a 15 minute hang, while all 14 triggers
+    # and the dead-lane respawn waited): the flag and then the triage run as ONE chain under one lock (the triage needs the flag fresh, see below), started through
+    # start_singleton_bg; a second tick finds the lock held and starts nothing, and a hung triage can block only this chain, never the tick. Each script's output goes
+    # to its own log as before.
+    start_singleton_bg "$STALENESS_TRIAGE_LOCK" "${HOME_LOGS}/staleness-triage-chain.log" bash -c 'node "$1/adhoc-staleness-flag.js" >>"$2/adhoc-staleness-flag.log" 2>&1; node "$1/needs-clarification-triage.js" >>"$2/needs-clarification-triage.log" 2>&1' _ "$PACKAGE_SRC_DIR" "$HOME_LOGS"
 
     # Context-trim sweep: queue/blocked/ candidate-fulfillment tasks (observability_fix,
     # arch_review, performance_fix, ...) ground on a file snapshot taken once at
@@ -417,8 +348,7 @@ while :; do
     # Runs AFTER adhoc-staleness-flag (so the flag is fresh) and skips the decompose-loop
     # subset (autoroute below owns it) + the exhausted subset (blocked-drain owns it).
     # Disable with AGENT_MANAGER_NC_TRIAGE=false.
-    nc_triage_result="$(node "${PACKAGE_SRC_DIR}/needs-clarification-triage.js" 2>>"${HOME_LOGS}/needs-clarification-triage.log")"
-    printf '[watchdog] needs-clarification-triage: %s\n' "$nc_triage_result" >&2
+    # (started above, in the same detached chain as adhoc-staleness-flag, right after it)
 
     # product_spec -> coordinator-hub bridge: brownfield product_spec only writes spec DOCS
     # (Docs/PRODUCT_SPEC.md sections). For a request that sets `buildHub: true`, once every
@@ -513,11 +443,6 @@ while :; do
       start_singleton_bg "$PROACTIVE_LOCK" "${HOME_LOGS}/proactive-file-decompose-sweep.log" node "${_hygiene_src}/proactive-file-decompose-sweep.js"
     fi
 
-    # Plugin watchdog scripts (2026-11-02, ADR-0024 interim clock hook): every enabled plugins.json entry that declares "watchdogScripts" gets those scripts run
-    # once per tick, with a timeout and failure isolation, so a new plugin trigger needs no hardcoded block here. See scripts/run-plugin-watchdog-scripts.sh.
-    # AGENT_MANAGER_PLUGIN_WATCHDOG_SCRIPTS=off disables.
-    HOME_LOGS="$HOME_LOGS" PACKAGE_SRC_DIR="$PACKAGE_SRC_DIR" bash "${SCRIPT_DIR}/run-plugin-watchdog-scripts.sh"
-
     # merged-work-sweep (2026-09-18): wires verify-merged-work.js -- built 2026-09-16,
     # never previously called from anywhere -- into a periodic pass. Cheaply pre-filters
     # queue/done/ tasks claiming terminalDisposition:'merged' down to the ones whose
@@ -579,6 +504,10 @@ while :; do
     if [[ -n "$done_archive_output" ]]; then
       printf '[watchdog] %s\n' "$done_archive_output" >&2
     fi
+
+    # Repository upkeep (src/repo-upkeep.js): a full `git gc` for a registered repo whose automatic gc is stuck or has too many loose objects. Detached and
+    # single-instance at idle priority (a run can take minutes). Off until `touch ~/.local/state/agent-manager/repo-upkeep/enabled`.
+    start_singleton_bg "$REPO_UPKEEP_LOCK" "${HOME_LOGS}/repo-upkeep.log" node "${PACKAGE_SRC_DIR}/repo-upkeep.js"
 
     # Daily project-graph rebuild (Grimmethy, 2026-08-19: "This should be a daily task so
     # that the review steps keep up with the project" -- graph.json/community-coverage.json
@@ -661,12 +590,16 @@ while :; do
 
         if [[ "$age" -gt ${ORC_STALE_SECS:-86400} ]]; then
             stale_count=$((stale_count + 1))
-            printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
-                "$(basename "$file")" "$age" >&2
-            # Mirror PowerShell's Out-File to HOME_LOGS/stale/$id_age.txt
+            # One line per task, written (and warned about) only when it is new or the record was replaced. The old code copied the whole record into a new file
+            # named by its age on every tick (176149 files, 6.8 GB, 2026-12-14).
             mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
-            printf '%s\n%s\n' "$age" "$(cat "$file" 2>/dev/null)" \
-                >"$HOME_LOGS/stale/${INSTANCE_ID}_${age}s.txt"
+            _stale_report="$HOME_LOGS/stale/$(basename "$file" .json).txt"
+            _stale_line="created=${_created_at_raw} record=${file}"
+            if [[ "$(cat "$_stale_report" 2>/dev/null)" != "$_stale_line" ]]; then
+                printf '%s\n' "$_stale_line" >"$_stale_report"
+                printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
+                    "$(basename "$file")" "$age" >&2
+            fi
         else
             processed_count=$((processed_count + 1))
             printf '[watchdog] %s: %ds old (ok)\n' "$(basename "$file")" "$age" >&2

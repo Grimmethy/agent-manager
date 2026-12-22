@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for adhoc tier-3 (local write-agentic). The worktree + resolveAgenticDraft path
 // is covered by agentic-draft-common.test.js; here we fake the whole worktree run
@@ -294,6 +295,15 @@ test('write tier: the default advisory mode does not block a soft-marker task an
       delete process.env.AGENT_MANAGER_EXTERNAL_DEP_MODE;
     }
   });
+});
+
+test('the implement prompt offers BLOCKER-TYPE: missing-prerequisite and defines it', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const prompt = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
+  assert.match(prompt, /BLOCKER-TYPE: missing-prerequisite/);
+  assert.match(prompt, /missing-prerequisite: code, a file or an earlier piece this task needs is not on this branch yet/);
+  assert.match(prompt, /VERY NEXT line MUST be exactly one of these four/);
+  assert.match(prompt, /BLOCKER-TYPE: infra-error/);
 });
 
 test('write tier: buildWriteAgenticPrompt asks for real edits + targeted checks + the 4 RESOLUTION verbs', async () => {
@@ -790,9 +800,9 @@ test('write tier: the implement pass hands the registered plugin repos to the to
   ]));
   // Pin the apply clone to its own dir: a harness that points AGENT_MANAGER_APPLY_REPO_ROOT at the tmpdir (the review sandbox does) would otherwise contain the sibling, and a repo inside the apply clone is rightly excluded.
   const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'law-apply-'));
-  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_PROJECTS_REGISTRY_PATH'];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  Object.assign(process.env, { AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'no-registry.json'), AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
   delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
   for (const m of ['./plugins-manifest.js', './accessible-roots.js', './agentic-draft-common.js']) delete require.cache[require.resolve(m)];
   const adc = require('./agentic-draft-common.js');
@@ -947,4 +957,323 @@ test('write tier: a Forge pause thrown from the pass is rethrown, an ordinary er
     adc.runAgenticDraftInWorktree = realRun;
     delete require.cache[require.resolve('./local-agentic-write-draft.js')];
   }
+});
+
+// --- In-pass resume on premature budget-exhausted (HUB1146) --------------------------------------------------------------------------
+// The resume logic lives in the doRun closure inside draftAdhocViaLocalAgenticWrite. We test it
+// by stubbing runPlan (the model-call boundary) and verifying the resume happens exactly once
+// and only when the model tags budget-exhausted prematurely (under 80% of maxTurns).
+
+// Holds the repo env for the WHOLE async body (withRepo restores it at the first yield, which the resume's await always is).
+async function heldRepo(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1146-resume-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'hub1146-apply-'));
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try { return await fn(); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    for (const d of [dir, applyClone]) fs.rmSync(d, { recursive: true, force: true });
+  }
+}
+
+test('write tier: premature budget-exhausted at turn 4 triggers one resume, task completes', async () => {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    // Bypass git worktree setup: run the doRun closure directly with a fake worktree dir
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: !/RESOLUTION: implemented/.test(r.response), blockedReason: 'turn budget exhausted: budget-exhausted', response: r.response };
+  };
+  try {
+    await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite, LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+      console.log('LOCAL_AGENTIC_WRITE_MAX_TURNS:', LOCAL_AGENTIC_WRITE_MAX_TURNS);
+      const task = { id: 'resume-1', source: 'manual', promptContext: { rawText: 'do it' } };
+      let callCount = 0;
+      const runPlan = async (opts) => {
+        callCount += 1;
+        console.log('runPlan call', callCount, 'turnsUsed:', opts.maxTurns);
+        if (callCount === 1) {
+          // First call: tag budget-exhausted at turn 4 (under 80% of 35 = 28)
+          return {
+            response: 'BLOCKER-TYPE: budget-exhausted\n\nI ran out of turns',
+            turnsUsed: 4,
+          };
+        } else {
+          // Second call (resume): complete the task
+          return {
+            response: 'RESOLUTION: implemented\n\nDone',
+            turnsUsed: 2,
+          };
+        }
+      };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      console.log('Result:', res);
+      console.log('callCount:', callCount);
+      assert.equal(callCount, 2, 'exactly one resume call');
+      assert.equal(res.succeeded, true);
+      assert.equal(res.blocked, false);
+      assert.equal(task.agenticContinuationCount, undefined, 'no continuation counted for in-pass resume');
+    });
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+  }
+});
+
+test('write tier: budget-exhausted tagged twice ends the pass, no second resume', async () => {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    // Bypass git worktree setup: run the doRun closure directly with a fake worktree dir
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: !/RESOLUTION: implemented/.test(r.response), blockedReason: 'turn budget exhausted: budget-exhausted', response: r.response };
+  };
+  try {
+    await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const task = { id: 'resume-2', source: 'manual', promptContext: { rawText: 'do it' } };
+      let callCount = 0;
+      const runPlan = async (opts) => {
+        callCount += 1;
+        // Both calls tag budget-exhausted prematurely
+        return {
+          response: 'BLOCKER-TYPE: budget-exhausted\n\nI ran out of turns',
+          turnsUsed: 4,
+        };
+      };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      assert.equal(callCount, 2, 'exactly two calls: initial + one resume');
+      assert.equal(res.succeeded, true);
+      assert.equal(res.blocked, true);
+      assert.match(res.blockedReason, /budget-exhausted|turn budget/i);
+    });
+  } finally {
+    adc.runAgenticDraftInWorktree = realRun;
+  }
+});
+
+// HUB0959-02: the gate reads what the task asks for (externalStateScope), and a git-remote hit also needs an imperative action form.
+test('HUB0959-02: a git push described only in SAW prose does not block when WANTED asks for a local change', () => {
+  const { detectExternalDependency, classifyExternalDependency } = freshModule();
+  const rawText = 'SAW (2026-12-08): the push to origin failed after a good commit; git push origin main returned 403.\nWANTED: retry the failed step in src/apply.js and log the attempt count.\nACCEPTANCE: node --test src/apply.test.js passes.';
+  const task = { title: 'Retry the push step', promptContext: { rawText } };
+  assert.equal(detectExternalDependency(task, { mode: 'block' }), null);
+  assert.equal(classifyExternalDependency(task), null);
+});
+
+test('HUB0959-02: a git push asked for in WANTED still blocks', () => {
+  const { detectExternalDependency } = freshModule();
+  const rawText = 'SAW: the branch is ready.\nWANTED: git push origin main once the edit is committed.';
+  assert.equal(detectExternalDependency({ title: 'Publish the branch', promptContext: { rawText } }, { mode: 'advisory' }), 'a git remote operation');
+});
+
+test('HUB0959-02: a bare mention of a git remote (no action form) does not block', () => {
+  const { detectExternalDependency } = freshModule();
+  for (const rawText of ['read which URL git remote reports for origin and show it on the card', 'the git remote named origin points at the HDD mirror']) {
+    assert.equal(detectExternalDependency({ promptContext: { rawText } }, { mode: 'block' }), null, rawText);
+  }
+});
+
+test('HUB0959-02: the git-remote marker carries isGitRemoteAction as its confirm check; the other markers have none', () => {
+  const { EXTERNAL_DEP_MARKERS } = freshModule();
+  const { isGitRemoteAction } = require('./external-state-scope.js');
+  const git = EXTERNAL_DEP_MARKERS.find((m) => m.label === 'a git remote operation');
+  assert.equal(git.confirm, isGitRemoteAction);
+  assert.deepEqual(EXTERNAL_DEP_MARKERS.filter((m) => m.confirm).map((m) => m.label), ['a git remote operation']);
+});
+
+test('HUB0959-02: the other markers also read only the scoped ask', () => {
+  const { detectExternalDependency } = freshModule();
+  const describedOnly = 'SAW: last week someone tried to deploy to production by hand.\nWANTED: add a unit test for parseConfig in src/config.js.';
+  assert.equal(detectExternalDependency({ promptContext: { rawText: describedOnly } }, { mode: 'block' }), null);
+  const asked = 'SAW: the plugin has no home.\nWANTED: create a new repo for the plugin.';
+  assert.equal(detectExternalDependency({ promptContext: { rawText: asked } }, { mode: 'advisory' }), 'creating a new repo');
+});
+
+test('HUB0959-02: a structured acceptance field is part of the scope', () => {
+  const { detectExternalDependency } = freshModule();
+  const task = { title: 'Ship it', promptContext: { rawText: 'SAW: nothing external here.\nWANTED: tidy src/a.js.', acceptance: ['git push origin main after the tests pass'] } };
+  assert.equal(detectExternalDependency(task, { mode: 'advisory' }), 'a git remote operation');
+});
+
+// Escalation carries (owner 2026-12-10: no turn limit for Sonnet and Opus carries).
+test('a carry run (the lane on claude-sonnet-*/claude-opus-*) has no turn cap, the repeat stop and no nudges; every other run is unchanged', () => {
+  const m = freshModule();
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-sonnet-5-5' }), true);
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-opus-5-5' }), true);
+  assert.equal(m.isCarryRun({ carryModel: 'claude-opus-5-5' }, { LOCAL_MODEL: 'claude-haiku-5-5' }), false, 'a stale carryModel on a requeued task does not lift a Haiku lane\'s limits');
+  assert.equal(m.isCarryRun({ carryModel: 'claude-sonnet-5-5' }, { LOCAL_MODEL: 'ornith:35b' }), false);
+  for (const model of ['claude-haiku-5-5', 'ornith:35b', '', undefined]) assert.equal(m.isCarryRun({}, { LOCAL_MODEL: model }), false, String(model));
+  assert.equal(m.isCarryRun({ carryModel: 'claude-haiku-5-5' }, {}), false);
+  assert.deepEqual(m.runLimits({}, true), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+  assert.equal(m.CARRY_REPEAT_STOP, 3);
+  assert.deepEqual(m.runLimits({ promptContext: {} }, false), { maxTurns: m.LOCAL_AGENTIC_WRITE_MAX_TURNS, repeatStop: 0, nudgeToEditEarly: true, leafMustEdit: false });
+  const src = fs.readFileSync(path.join(__dirname, 'local-agentic-write-draft.js'), 'utf8');
+  assert.match(src, /const carry = isCarryRun\(task\);\n  if \(process\.env\.AGENT_MANAGER_SCOPE_GATE !== 'false' && !carry\)/, 'no pre-implementation scope gate for a carry');
+  assert.match(src, /\.\.\.runLimits\(task, carry, uncapped\),/, 'the implement run takes its limits from runLimits');
+  assert.match(src, /if \(!uncapped && !resumedThisPass && isPrematureBudgetExhausted/, 'no budget resume for an uncapped run (every carry is one)');
+  assert.match(src, /const uncapped = carry \|\| isUncappedRun\(\);/);
+});
+
+test('a carry prompt says there is no turn limit and asks for the whole implementation; the normal prompt keeps the turn budget and the split advice', () => {
+  const m = freshModule();
+  const task = { title: 'T', promptContext: { rawText: 'do x' } };
+  const carry = m.buildWriteAgenticPrompt(task, { carry: true });
+  assert.match(carry, /NO TURN LIMIT/);
+  assert.match(carry, /This is an escalation/);
+  assert.doesNotMatch(carry, /TURN BUDGET|turn budget is limited|TOO LARGE/);
+  const normal = m.buildWriteAgenticPrompt(task, {});
+  assert.match(normal, /TURN BUDGET: you have about 35 turns/);
+  assert.match(normal, /turn budget is limited/);
+  assert.match(normal, /TOO LARGE/);
+  assert.doesNotMatch(normal, /NO TURN LIMIT|This is an escalation/);
+});
+
+// Owner 2026-12-10: "Maybe we should start running haiku without a turn limit. We should absolutely track how many turns it takes though."
+test('every claude-* lane (Haiku too) runs uncapped with the repeat stop and no turn nudges; local models keep the cap; only Sonnet/Opus get the escalation extras', () => {
+  const m = freshModule();
+  for (const model of ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5']) assert.equal(m.isUncappedRun({ LOCAL_MODEL: model }), true, model);
+  for (const model of ['ornith:35b', 'ornith-p40:35b', 'qwen3-vl:8b-instruct', '', undefined]) assert.equal(m.isUncappedRun({ LOCAL_MODEL: model }), false, String(model));
+  assert.equal(m.isCarryRun({}, { LOCAL_MODEL: 'claude-haiku-5-5' }), false, 'Haiku is uncapped but not an escalation');
+  assert.deepEqual(m.runLimits({ promptContext: {} }, false, true), { maxTurns: Infinity, repeatStop: m.CARRY_REPEAT_STOP, nudgeToEditEarly: false, leafMustEdit: false });
+  const leaf = { promptContext: { decomposedFrom: 'p' }, rescopedFromDecompose: true };
+  assert.equal(m.runLimits(leaf, false, true).leafMustEdit, m.runLimits(leaf, false, false).leafMustEdit, 'a Haiku leaf keeps its leaf push');
+  assert.equal(m.runLimits(leaf, true, true).leafMustEdit, false, 'a carry does not');
+  const task = { title: 'T', promptContext: { rawText: 'do x' } };
+  const haiku = m.buildWriteAgenticPrompt(task, { uncapped: true });
+  assert.match(haiku, /NO TURN LIMIT/);
+  assert.doesNotMatch(haiku, /TURN BUDGET|turn budget is limited|This is an escalation/);
+  assert.match(haiku, /TOO LARGE/, 'the split advice stays for Haiku');
+});
+
+test('implementTurnsOf records turns, model, cap and what stopped the run; the implement-done line shows it', () => {
+  const m = freshModule();
+  assert.deepEqual(m.implementTurnsOf({ turnsUsed: 13 }, null, { LOCAL_MODEL: 'claude-haiku-5-5' }), { turnsUsed: 13, model: 'claude-haiku-5-5', cap: null, stoppedBy: null });
+  assert.deepEqual(m.implementTurnsOf({ turnsUsed: 36, forcedSummary: true, forcedSummaryReason: 'turns' }, 35, { LOCAL_MODEL: 'ornith:35b' }), { turnsUsed: 36, model: 'ornith:35b', cap: 35, stoppedBy: 'turns' });
+  assert.deepEqual(m.implementTurnsOf({ turnsUsed: 4, forcedSummary: true, forcedSummaryReason: 'repeat' }, null, {}), { turnsUsed: 4, model: null, cap: null, stoppedBy: 'repeat' });
+  assert.equal(m.implementTurnsOf(null, null, {}).turnsUsed, null);
+  const { turnsNote } = require('./lib/draft-context.js');
+  assert.equal(turnsNote({ implementTurns: { turnsUsed: 13, cap: null, stoppedBy: null } }), ', 13 turn(s), no cap');
+  assert.equal(turnsNote({ implementTurns: { turnsUsed: 35, cap: 35, stoppedBy: 'turns' } }), ', 35 turn(s) of 35, stopped: turns');
+  assert.equal(turnsNote({ implementTurns: { turnsUsed: null } }), '');
+  assert.equal(turnsNote({}), '');
+  const src = fs.readFileSync(path.join(__dirname, 'local-agentic-write-draft.js'), 'utf8');
+  assert.match(src, /task\.implementTurns = implementTurnsOf\(result, uncapped \? null : LOCAL_AGENTIC_WRITE_MAX_TURNS\);\n    return result;/);
+  const dc = fs.readFileSync(path.join(__dirname, 'lib', 'draft-context.js'), 'utf8');
+  assert.equal((dc.match(/resolution=\$\{task\.adhocResolution\}\$\{turnsNote\(task\)\}/g) || []).length, 2);
+});
+
+test('external-state gate: a phrase quoted in double quotes is a mention, not a request', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'add filing checks', promptContext: { rawText } });
+  assert.equal(of('1 was read as "create a repo" when it meant the Create button.'), null);
+  assert.equal(of('1 was read as “create a repo” when it meant the Create button.'), null);
+  // a real request still blocks: unquoted, after a closed quote, or with an unpaired quote before it
+  assert.equal(of('Then create a new repo for the plugin.').severity, 'hard');
+  assert.equal(of('Press "Save", then create a repo, then "Done".').severity, 'hard');
+  assert.equal(of('A 12" board. Then create a repo for it.').severity, 'hard');
+  assert.equal(of('He said "create a repo" twice. Now create a repo for real.').severity, 'hard');
+});
+
+test('external-state gate: a button named "Create repo" and "git remote" as a noun are not requests', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'fix a screen', promptContext: { rawText } });
+  assert.equal(of('I used Repo -> Create repo -> Create now.'), null);
+  assert.equal(of('Create repo cannot make a public repo.'), null);
+  assert.equal(of('When the git remote cannot be reached, run git fetch again later.'), null);
+  for (const real of ['create a repo', 'Create the new repository', 'create new repo', 'git init repo then init a git repo']) assert.equal(of(real).severity, 'hard', real);
+  for (const real of ['git push origin main', 'git remote add origin /tmp/x', 'git remote set-url origin /tmp/x']) assert.equal(of(real).label, 'a git remote operation', real);
+});
+
+// --- one more pass before review for a runnable could-not-check, or an edit after the last run (owner 2026-12-15, first-pass stage 1) ---------------------
+const IMPLEMENTED_COULD_NOT = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- could not check -- no time\n';
+const IMPLEMENTED_PASS = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- PASS 3 pass\n';
+
+// Runs the drafter with scripted runPlan answers; returns { calls: [opts], res, task }.
+async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list shows held rows'] }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const task = { id: 'follow-1', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
+      const calls = [];
+      const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      return { calls, res, task };
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('could-not-check helpers: a runnable line is found, a sandbox limit is not, and an edit after the last run is seen', () => {
+  const { couldNotCheckLines, editedAfterLastRun } = freshModule();
+  assert.equal(couldNotCheckLines(IMPLEMENTED_COULD_NOT).length, 1);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. it posts -- curl the live dashboard -- could not check -- no network here\n').length, 0);
+  assert.equal(couldNotCheckLines(IMPLEMENTED_PASS).length, 0);
+  assert.equal(editedAfterLastRun([{ tool: 'run_bash' }, { tool: 'edit_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
+  assert.equal(editedAfterLastRun([{ tool: 'read_file' }]), false);
+  assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /run AFTER your last edit/);
+  assert.match(text, /ONLY for what this sandbox cannot do/);
+});
+
+test('write tier: a runnable could-not-check gets one more pass, and the corrected answer is the one used', async () => {
+  const { calls, res } = await followUpRun([
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.equal(res.succeeded, true);
+  assert.match(String(res.response), /PASS 3 pass/);
+  assert.doesNotMatch(String(res.response), /could not check/);
+  assert.ok(calls[1].maxTurns > 0);
+});
+
+test('write tier: an edit after the last run gets one more pass; a run after the last edit does not', async () => {
+  const stale = await followUpRun([
+    { response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'run_bash' }, { tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 2, toolCallLog: [{ tool: 'run_bash' }] },
+  ]);
+  assert.equal(stale.calls.length, 2);
+  assert.match(stale.calls[1].prompt, /last edit came after your last command/);
+  const fresh = await followUpRun([{ response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] }]);
+  assert.equal(fresh.calls.length, 1);
+});
+
+test('write tier: no more pass for a sandbox-limit could-not-check, a task without acceptance criteria, or when no turns are left', async () => {
+  const limit = await followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- could not check -- no network here\n', turnsUsed: 6, toolCallLog: [] }]);
+  assert.equal(limit.calls.length, 1);
+  const none = await followUpRun([{ response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [] }], {});
+  assert.equal(none.calls.length, 1);
+  const notDone = await followUpRun([{ response: 'RESOLUTION: needs-human-decision\n\nWhich file?\n\nAcceptance:\n1. x -- run it -- could not check -- no time\n', turnsUsed: 6, toolCallLog: [] }]);
+  assert.equal(notDone.calls.length, 1, 'only a draft that says implemented is followed up');
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const spent = await followUpRun([{ response: IMPLEMENTED_COULD_NOT, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]);
+  assert.equal(spent.calls.length, 1);
+});
+
+test('write tier: a follow-up pass that gives no RESOLUTION keeps the first result, and the follow-up runs once only', async () => {
+  const { calls, res } = await followUpRun([
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [] },
+    { response: 'I am not sure what to do.', turnsUsed: 2, toolCallLog: [] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.match(String(res.response), /could not check/);
 });

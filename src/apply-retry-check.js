@@ -41,6 +41,7 @@ const { fileGhostDebt } = require('./ghost-debt.js');
 const { decideFindingResolved } = require('./premise-recheck-decision.js');
 const { alreadyEscalatedSinceLastReadmission } = require('./reject-retry-check.js');
 const { classifyPatchFailure } = require('./patch-failure-classifier.js');
+const { clearRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 
 const MAX_APPLY_RETRIES = 2;
 
@@ -110,7 +111,11 @@ const APPLY_NETWORK_MAX_RELEASES = 4;
 // path-config mismatch that had nothing to do with the draft's content -- the exact same
 // "treating infrastructure like a draft failure" mistake this whole check exists to
 // prevent for the three shapes above. Same fix shape, one more real shape covered.
-const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following files would be overwritten|cannot rebase: you have unstaged changes|is outside repository at/i;
+// 2026-12-05: also matches git's "error: pathspec '...' did not match any file(s) known to git" -- a candidate-doc
+// path resolved against the wrong root, so git cannot find the path it was given. Like the "is outside repository" shape above,
+// this is a path-config mismatch, not a draft-content problem, so it is held for an infra fix instead of burning a redraft retry.
+const { releaseDirtyCloneBlocks } = require('./dirty-clone-release.js');
+const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following files would be overwritten|cannot rebase: you have unstaged changes|is outside repository at|did not match any file/i;
 // 2026-09-26: a git subprocess hitting git-runner.js's 60s cap ("spawnSync git ETIMEDOUT", or its annotated form "git <cmd> timed out
 // after <n>ms") is also infrastructure -- the apply clone sits on the same rotational disk as the model files (IO pressure avg300 ~13%),
 // and 23 such timeouts across 3 days hit already-approved drafts (arch_discovery community-12 burned all 2 apply retries on it and was
@@ -118,7 +123,10 @@ const INFRA_APPLY_RE = /apply clone is dirty|local changes to the following file
 // can recur every time, so it is bounded: after APPLY_TIMEOUT_MAX_RELEASES releases it is left in a retryable state (NOT needs-clarification)
 // with the fetch timeout recorded as its reason, so the watchdog picks it up again automatically once git connectivity returns. The redraft
 // counter is never touched for this failure class -- redrafting cannot fix a network timeout, and burning retries on it masks the real cause.
-const GIT_TIMEOUT_RE = /spawnSync git ETIMEDOUT|\bgit [\w-]+[^\n]{0,80} timed out after \d+ms/i;
+// 2026-11-17: a short GitHub DNS outage ('fatal: unable to access ...: Could not resolve host: github.com', about 3 minutes) blocked an approved apply and
+// answered the merge route with an unexplained 500; nothing retried it until apply-retry-check was run by hand. The same four git network messages
+// below are the same class as a timeout (the connection, not the draft, failed), so they take this same bounded no-redraft release path.
+const GIT_TIMEOUT_RE = /spawnSync git ETIMEDOUT|\bgit [\w-]+[^\n]{0,80} timed out after \d+ms|Could not resolve host|Temporary failure in name resolution|Connection timed out|Connection refused/i;
 const APPLY_TIMEOUT_MAX_RELEASES = 4;
 function isGitTimeoutApplyFailure(task) {
   return isApplyFailure(task) && GIT_TIMEOUT_RE.test(String(task.blockedReason || ''))
@@ -222,6 +230,18 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
       // applyRetryCount: the failure says nothing about this task, so it neither burns a retry nor gets redrafted.
       if (isInfraApplyFailure(task)) {
         if (approvedDirResolved && isApplyCloneClean()) {
+    // Repo-level apply hold (set by apply-task.js on unattributable dirt): cleared only here,
+    // once the apply clone is verifiably clean on a subsequent apply attempt. No timers.
+    const holdRepo = getConfig().applyRepoRoot;
+    if (holdRepo && getRepoApplyHold(holdRepo)) clearRepoApplyHold(holdRepo);
+          releaseDirtyCloneBlocks(repoRoot || getConfig().repoRoot, {
+            listBlocked: () => names.filter((n) => n !== name).flatMap((n) => { try { return [JSON.parse(fs.readFileSync(path.join(blockedDir, n), 'utf8'))]; } catch { return []; } }),
+            saveRecord: (rec) => {
+              fs.mkdirSync(approvedDirResolved, { recursive: true });
+              fs.writeFileSync(path.join(approvedDirResolved, `${rec.id}.json`), JSON.stringify(rec, null, 2));
+              fs.unlinkSync(path.join(blockedDir, `${rec.id}.json`));
+            },
+          });
           step = 'record';
           if (isGitTimeoutApplyFailure(task)) task.applyTimeoutReleases = (Number(task.applyTimeoutReleases) || 0) + 1;
           delete task.blockedReason;
@@ -354,12 +374,46 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
             task.applyRetryNote = `stale context: ${classification.detail} -- redraft against current code`;
           } else if (classification.classification === 'malformed_hunk') {
             task.applyRetryNote = `malformed hunk: ${classification.detail} -- regenerate the edit`;
+          } else if (classification.classification === 'missing_file') {
+            // Missing file: do NOT retry (a deleted file won't reappear), escalate with
+            // the missing path named clearly so a human can decide whether to archive or
+            // re-draft with a different target. This prevents the stalled-task worker's
+            // "patch does not apply" bucket from catching tasks that are genuinely
+            // editing a file that no longer exists.
+            if (needsClarificationDir && !alreadyEscalatedSinceLastReadmission(task)) {
+              step = 'record';
+              task.needsClarification = {
+                reason: 'missing-file',
+                openQuestions: [
+                  `Apply failed because the patch references a file that does not exist in the repo: ${classification.detail}`,
+                  `The file "${classification.detail.match(/does not exist in the repo: (.+)$/)?.[1] || 'unknown'}" is missing. Confirm whether it was deleted (archive this task) or whether the task should target a different file (requeue with corrected scope).`,
+                ],
+              };
+              appendHistoryEvent(task, 'needs-clarification', `escalated: missing file (${classification.detail})`);
+              if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:missing-file', pipelineDir });
+              step = 'write';
+              fs.mkdirSync(needsClarificationDir, { recursive: true });
+              fs.writeFileSync(path.join(needsClarificationDir, name), JSON.stringify(task, null, 2));
+              step = 'unlink';
+              fs.unlinkSync(filePath);
+              summary.exhausted++;
+              continue;
+            }
           }
         } catch (classifyErr) {
           // Classification is best-effort; a failure here should not block the retry.
           console.warn('[apply-retry-check] patch classification failed:', classifyErr.message);
         }
       }
+
+      // Skip retry for missing_file -- a deleted file won't reappear, and retrying
+      // only burns a redraft cycle on a task that structurally cannot apply. The
+      // classification block above already escalated missing_file to needs-clarification
+      // if it was detected; if we reach here, the classifier didn't detect it (e.g.
+      // the file exists in the repo but not in the apply clone), so fall through to
+      // the normal retry logic.
+      // (No-op guard: the missing_file branch above uses `continue`, so we only reach
+      // here if classification was not missing_file or the escalation was skipped.)
 
       // Approved record hit a transient network error at apply: re-apply the approved result (never redraft it). Bounded by its own counter,
       // which never touches applyRetryCount, so a long outage cannot burn the redraft budget.
@@ -368,7 +422,6 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
           const reason = String(task.blockedReason || '').slice(0, 200);
           task.applyNetworkReleases = (Number(task.applyNetworkReleases) || 0) + 1;
           delete task.blockedReason;
-          delete task.blockedStage;
           task.status = 'approved';
           appendHistoryEvent(task, 'approved', `apply retried after ${reason}`);
           fs.mkdirSync(approvedDirResolved, { recursive: true });
@@ -391,7 +444,7 @@ function applyRetryCheck({ blockedDir, pendingDir, needsClarificationDir, approv
         // this existed) are exactly the ones stuck right now.
         if (needsClarificationDir && !alreadyEscalatedSinceLastReadmission(task)) {
           step = 'record';
-          task.needsClarification = { reason: 'design-decision', openQuestions: buildExhaustedApplyQuestion(task) };
+          task.needsClarification = { reason: 'apply-failed', openQuestions: buildExhaustedApplyQuestion(task) };
           if (!alreadyStamped) appendHistoryEvent(task, 'exhausted', `${retryCount}/${MAX_APPLY_RETRIES} apply retries used`);
           appendHistoryEvent(task, 'needs-clarification', 'escalated to a human after exhausting apply retries');
           if (pipelineDir) fileGhostDebt({ task, reasonText: task.blockedReason, site: 'apply-retry-check:retry-cap-exhausted', pipelineDir });

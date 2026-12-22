@@ -29,6 +29,9 @@
 // honors an isCreateTarget stamp on an individual flag, in case a caller passes flags
 // built without that suppression already applied.
 
+const fs = require('fs');
+const path = require('path');
+
 const { forbiddenPathBlockNamesOwnTarget } = require('./lib/reject-retry-check.js');
 
 // Flag types that mean "the draft cited a file/path that does not resolve to a real
@@ -134,7 +137,20 @@ function recordText(task) {
   const parts = [task.modelCallStats, task.modelStats, task.stats, task.abCallId, task.history];
   const present = parts.filter((p) => p !== undefined && p !== null);
   if (present.length === 0) return null;
-  return JSON.stringify(present);
+  try {
+    // replacer throws on functions so they are never silently dropped (which would
+    // truncate the record and let a wrong cost claim slip through as a substring
+    // match). The same try/catch also catches circular-reference TypeErrors and any
+    // other non-serializable value (e.g. BigInt) -- all fail closed to null.
+    return JSON.stringify(present, (key, value) => {
+      if (typeof value === 'function') {
+        throw new TypeError(`recordText: cannot serialize function at "${key}"`);
+      }
+      return value;
+    });
+  } catch (_e) {
+    return null;
+  }
 }
 
 function computeCostMatches(task) {
@@ -182,4 +198,71 @@ function computeMechanicalPreChecks(task, factCheck) {
   };
 }
 
-module.exports = { computeMechanicalPreChecks };
+/**
+ * Validate that plan targets exist in the repository, respecting the `create` field.
+ *
+ * Targets marked with `create: true` are skipped (they are new files the plan intends
+ * to create, so their absence is expected). Targets without `create` (or with
+ * `create: false`) must already exist on disk at the given `repo` root, or they are
+ * reported as missing-file problems.
+ *
+ * This is the deterministic, model-free counterpart to the fact-checker's own
+ * `missing-file` flag: it runs on the plan's own declared targets before any review
+ * pass, catching fabricated file references one stage earlier.
+ *
+ * @param {Array<{path: string, create?: boolean}>} targets - plan targets to validate.
+ *   Each must have a `path`; `create` defaults to false.
+ * @param {string} repo - absolute path to the repository root to check against.
+ * @returns {{ valid: boolean, missing: Array<{path: string}>, createSkipped: Array<{path: string}> }}
+ *   `valid` is true when every non-create target exists; `missing` lists paths that
+ *   don't exist and aren't marked create; `createSkipped` lists paths skipped because
+ *   they are create targets.
+ */
+function validateTargets(targets, repo) {
+  const missing = [];
+  const createSkipped = [];
+
+  for (const target of targets) {
+    if (!target || typeof target.path !== 'string' || target.path.length === 0) {
+      return { valid: false, missing: [{ path: '<invalid-target>' }], createSkipped: [] };
+    }
+
+    if (target.create === true) {
+      createSkipped.push({ path: target.path });
+      continue;
+    }
+
+    const fullPath = path.isAbsolute(target.path)
+      ? target.path
+      : path.join(repo, target.path);
+
+    try {
+      fs.statSync(fullPath);
+    } catch (_e) {
+      missing.push({ path: target.path });
+    }
+  }
+
+  return {
+    valid: missing.length === 0,
+    missing,
+    createSkipped,
+  };
+}
+
+/**
+ * Test helper: build a minimal plan object from an array of targets.
+ *
+ * Mirrors the shape a real plan loader produces (a `targets` array plus an
+ * empty `text` field for the plan prose), so tests can pass it straight into
+ * plan-target-guard or other plan-consuming functions without constructing the
+ * full plan object by hand each time.
+ *
+ * @param {Array<{path: string, create?: boolean}>} targets
+ * @returns {{ targets: Array<{path: string, create?: boolean}>, text: string }}
+ */
+function createTestPlan(targets) {
+  return { targets: (targets || []).slice(), text: '' };
+}
+
+module.exports = { computeMechanicalPreChecks, validateTargets, createTestPlan };

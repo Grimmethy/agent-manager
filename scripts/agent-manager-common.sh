@@ -85,23 +85,6 @@ effective_local_model() {
   esac
 }
 
-# Manual "pause Claude" kill switch (2026-08-25 -- see src/claude-pause.js's own header
-# for the full rationale: a checkbox in the Workers tab, distinct from budget-monitor.js's
-# real rate-limit detection, so a human can proactively stop Claude spend before actually
-# hitting their weekly cap). Prints "true" (and only "true") when paused; empty otherwise,
-# same boolean-via-stdout convention get_model_override above already uses.
-get_claude_paused() {
-  local settings_path="${PACKAGE_SRC_DIR}/../dashboard-settings.json"
-  [[ -f "$settings_path" ]] || return 0
-  node -e '
-    try {
-      const fs = require("fs");
-      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (d.claudePaused === true) process.stdout.write("true");
-    } catch (e) {}
-  ' "$settings_path"
-}
-
 # gpu_broker_url -> prints the base URL of the service that answers POST /api/gpu/yield (no trailing slash). First non-empty wins:
 # AGENT_MANAGER_GPU_BROKER_URL, AGENT_MANAGER_PROMPTFORGE_URL, PROMPTFORGE_URL, then http://localhost:7430 (PromptForge's own default).
 # Shell twin of gpuBrokerUrl() in src/gpu-guard.js; scripts/gpu-broker-url.test.js pins that the two agree. Used by scripts/launch.sh.
@@ -176,10 +159,66 @@ worker_switch_message() {
 # `review-runner.sh reviewer-<gpu> --once` under this worker's own env (OLLAMA_URL = the lane's gateway, LOCAL_MODEL = its model): --once reviews one item and exits 10 when it
 # did, 0 when it found nothing; the runner's per-item claim already keeps two workers off one item. AGENT_MANAGER_CLOUD_REVIEW_RUNNER overrides the runner path (tests).
 # No timer or loop here: the caller's tick is the trigger.
+# cloud_settle_pin <instance_id> -> a cloud lane that has a pin record asks src/pinned-lane-cli.js to settle it: when the pinned task has left the lane the lane is switched
+# off and its gateway stopped within one tick, instead of waiting for the watchdog tick (which can run long). Only a worker-cloud / worker-cloudN instance WITH a record
+# spawns node; every other tick is one file test. A failure is ignored: the watchdog settles too.
+cloud_settle_pin() {
+  local id="${1:-}"
+  [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 0
+  [[ -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
+  local here out rc
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if out="$(node "${here}/../src/pinned-lane-cli.js" settle 2>&1)"; then
+    return 0
+  fi
+  rc=$?
+  printf 'pin settle failed for %s: %s; lane left on, retrying next tick\n' "$id" "$out" >&2
+  return 0
+}
+
+# lane_take_review <instance_id> -> the same one-item review as cloud_take_review, for a NON-cloud worker lane, only when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true'
+# (merge reviewers into workers, FF-2/2a: a lane does a review as one of its tasks, through the claim-safe `review-runner.sh reviewer-<gpu> --once`, the same code path and
+# vote output as today's reviewer daemon). Exit 0 when it reviewed an item (the caller ends the tick), 1 when it did nothing. With the switch off, for a cloud lane (it has its
+# own cloud_take_review) or for any id that is not a worker-<gpu> lane it returns 1 at once and spawns nothing. AGENT_MANAGER_LANE_REVIEW_RUNNER overrides the runner (tests).
+# No timer or loop here: the caller's tick is the trigger.
+lane_take_review() {
+  local id="${1:-}"
+  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick does its one task, never a review
+  [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
+  [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
+  compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  node "${here}/../src/review-unclaimed.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" >/dev/null 2>&1 || return 1
+  local runner="${AGENT_MANAGER_LANE_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  local rc=0
+  bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  [[ $rc -eq 10 ]]
+}
+
 cloud_take_review() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   [[ "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]] || return 1
+  # A lane switched on for ONE pinned task (src/pinned-lane.js, pin record in the pinned-lanes dir) does that task only: it must not spend the lane on reviews first.
+  # Exception: a pin whose kind is 'review' (src/pinned-lane.js writes kind='review' when pinning from queue/review/) IS a review pin: the lane claims and reviews exactly that item before any other review, even when AGENT_MANAGER_LANE_DOES_REVIEW is unset. Drafting pins (kind unset or 'drafting') still skip.
+  local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
+  if [[ -f "$pin_file" ]]; then
+    local pin_kind pinned_task_id
+    pin_kind="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.kind||'');" "$pin_file" 2>/dev/null)" || pin_kind=""
+    if [[ "$pin_kind" == "review" ]]; then
+      pinned_task_id="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(p.taskId||'');" "$pin_file" 2>/dev/null)" || pinned_task_id=""
+      if [[ -n "$pinned_task_id" && -f "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/${pinned_task_id}.json" ]]; then
+        # Make the pinned item the oldest so the runner picks it first: "claim and review exactly that item before any other review".
+        touch -t "$(date -r "$pin_file" +%Y%m%d%H%M.%S 2>/dev/null || date +%Y%m%d%H%M.%S)" "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/${pinned_task_id}.json" 2>/dev/null || true
+      else
+        return 1
+      fi
+    else
+      return 1
+    fi
+  fi
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
   local here
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -195,6 +234,10 @@ cloud_take_review() {
 # worker-cloudN instance is ever asked; every other worker returns 1 at once. With no dial file (today's state) it returns 1 without spawning node. With a file it asks
 # `node src/cloud-dial.js is-off <id>` only when the dial file or lanes.json is newer than a per-instance stamp, and otherwise reuses the last answer (CLOUD_DIAL_LAST), so
 # a steady dial costs no spawn per tick. Any node failure counts as NOT off (a broken dial must never stall the swarm). No timer or loop: the caller's tick is the trigger.
+# A PINNED lane runs past the dial (the pin feature, src/pinned-lane.js, switches a lane on for one task, and the node lane feeder pins stamped tasks to node lanes): when the
+# lane has a pin record and `node src/cloud-dial.js is-off-unless-pinned <id>` answers 2 (off, but its pin is waiting or working), the lane is NOT turned off this tick. While a pin
+# record exists the cached answer is ignored (a pin made after an 'off' was cached must not be hidden) and the last answer is cleared when the lane runs on a pin, so the first tick
+# after the pin is settled asks the dial again. A lane with no pin record behaves exactly as before.
 cloud_dial_off() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
@@ -203,12 +246,20 @@ cloud_dial_off() {
   dial="${AGENT_MANAGER_CLOUD_DIAL_PATH:-${HOME}/.local/state/agent-manager/cloud-dial.json}"
   lanes="${AGENT_MANAGER_LANES_PATH:-${here}/../lanes.json}"
   stamp="${CLOUD_DIAL_STAMP:-${TEMP_DIR:-/tmp}/cloud-dial-${id}.stamp}"
+  local pinfile="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
   if [[ ! -f "$dial" ]]; then CLOUD_DIAL_LAST=""; return 1; fi
-  if [[ -n "${CLOUD_DIAL_LAST:-}" && ! "$dial" -nt "$stamp" && ! "$lanes" -nt "$stamp" ]]; then
+  if [[ ! -f "$pinfile" && -n "${CLOUD_DIAL_LAST:-}" && ! "$dial" -nt "$stamp" && ! "$lanes" -nt "$stamp" ]]; then
     [[ "$CLOUD_DIAL_LAST" == "off" ]]; return
   fi
   touch "$stamp" 2>/dev/null || true
-  if node "${here}/../src/cloud-dial.js" is-off "$id" >/dev/null 2>&1; then CLOUD_DIAL_LAST="off"; return 0; fi
+  if node "${here}/../src/cloud-dial.js" is-off "$id" >/dev/null 2>&1; then
+    if [[ -f "$pinfile" ]]; then
+      local pin_rc=0
+      node "${here}/../src/cloud-dial.js" is-off-unless-pinned "$id" >/dev/null 2>&1 || pin_rc=$?
+      if (( pin_rc == 2 )); then CLOUD_DIAL_LAST=""; return 1; fi
+    fi
+    CLOUD_DIAL_LAST="off"; return 0
+  fi
   CLOUD_DIAL_LAST="on"; return 1
 }
 
@@ -656,15 +707,25 @@ test_review_rejection() {
 # tracker (Workers tab).
 write_heartbeat_file() {
   local instance_id="$1" status="$2" model="${3:-}" task_id="${4:-}" pass="${5:-}" started_at="${6:-}"
+  # Approved currentPass values -- must match APPROVED_PASS_SET in src/heartbeat.js (HUB1142).
+  if [[ -n "$pass" ]]; then
+    case "$pass" in
+      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|site-in-use|planlimit|orient|plan-critique|implement-retry|decompose-check|candidate-premise|deep-dive-grounding|local-agentic-write) ;;
+      *) echo "write_heartbeat_file: unapproved currentPass \"$pass\"" >&2; return 1 ;;
+    esac
+  fi
   local hb_path="${INSTANCES_DIR}/${instance_id}.json"
+  local hb_js="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/src/heartbeat.js"
   mkdir -p "$INSTANCES_DIR"
   node -e '
     const fs = require("fs");
-    const [hbPath, instanceId, status, model, taskId, pass, startedAt, pid] = process.argv.slice(1);
+    const [hbPath, instanceId, status, model, taskId, pass, startedAt, pid, ledgerDir, hbJs] = process.argv.slice(1);
+    let prevStatus;
     const now = new Date().toISOString();
     let stateSince = now;
     try {
       const prev = JSON.parse(fs.readFileSync(hbPath, "utf8"));
+      prevStatus = prev.status;
       const prevKey = `${prev.status}|${prev.currentPass || ""}|${prev.currentTaskId || ""}`;
       const key = `${status}|${pass}|${taskId}`;
       if (prevKey === key && prev.stateSince && String(prev.pid) === pid) stateSince = prev.stateSince;
@@ -687,7 +748,14 @@ write_heartbeat_file() {
     // Borrowed-project label (docs/design-notes/idle-pool-borrowing.md): set only while this lane runs a task of another suite project.
     if (process.env.AGENT_MANAGER_BORROWING_FROM) hb.project = process.env.AGENT_MANAGER_BORROWING_FROM;
     fs.writeFileSync(hbPath, JSON.stringify(hb, null, 2));
-  ' "$hb_path" "$instance_id" "$status" "$model" "$task_id" "$pass" "$started_at" "${AGENT_MANAGER_DAEMON_PID:-$$}"
+    // Lane state ledger (FF-5): append one row on a real status change, reusing src/heartbeat.js appendLaneStateRow. A failed require or append never fails the heartbeat write.
+    if (ledgerDir && hbJs && (prevStatus === undefined || prevStatus !== status)) {
+      try {
+        const { appendLaneStateRow } = require(hbJs);
+        appendLaneStateRow(ledgerDir, { at: now, lane: instanceId, status, taskId: taskId || null, pass: pass || null });
+      } catch (e) { process.stderr.write("lane-state ledger append skipped: " + e.message + "\n"); }
+    }
+  ' "$hb_path" "$instance_id" "$status" "$model" "$task_id" "$pass" "$started_at" "${AGENT_MANAGER_DAEMON_PID:-$$}" "$INSTANCES_DIR" "$hb_js"
 }
 
 # Startup liveness check -- adapted from taskmesh's dead-worker detection
@@ -723,17 +791,6 @@ write_heartbeat_file() {
 # failing here must never block the tick" rule gpu-guard.js's own header documents --
 # this is a budget hint, not a correctness gate.
 check_budget_healthy() {
-  # Manual pause (2026-08-25 -- see get_claude_paused's own comment) short-circuits
-  # BEFORE the real rate-limit check: a deliberate "don't spend tokens right now" must
-  # win regardless of whether Claude Code's own transcripts say there's still headroom
-  # left -- that's the whole point of a proactive pause versus a reactive rate-limit
-  # detector. Every existing caller of this function (the plan-call budget-aware
-  # override, worker-reasoning's own whole-tick gate, review-runner.sh's per-item gate)
-  # gets pause support for free from this one chokepoint.
-  if [[ "$(get_claude_paused)" == "true" ]]; then
-    echo "Claude use is manually paused from the Workers tab"
-    return 1
-  fi
   local budget_script="${PACKAGE_SRC_DIR}/../budget-monitor.js"
   [[ -f "$budget_script" ]] || return 0
   node -e '

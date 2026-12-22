@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-deterministic-gates.js: the deterministic gates of runReview that run after the fact-check (P6.4b). Each gate directly, the runner's order and
 // outputs, and end-to-end calls through reviewTask() that pin what the call site hands the runner.
@@ -198,7 +199,7 @@ test('unaddressedCritiqueGate blocks only when the critique flagged issues and n
   assert.equal(gates.unaddressedCritiqueGate(mk({ critiqueOutcome: 'clean', revisionApplied: false })), null);
 });
 
-test('missingAcceptanceGate blocks an implemented adhoc task with criteria but no results, and honours the kill switch', () => {
+test('missingAcceptanceGate blocks an implemented adhoc task with criteria but no results, and honours the kill switch', () => withDefaultGates(() => {
   clearRegistry();
   registerTaskSource('adhoc', { priority: 5, next: () => null });
   const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['c1', 'c2'], ...over }) });
@@ -211,7 +212,7 @@ test('missingAcceptanceGate blocks an implemented adhoc task with criteria but n
   process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE = 'false';
   try { assert.equal(gates.missingAcceptanceGate(mk({})), null); } finally { delete process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE; }
   clearRegistry();
-});
+}));
 
 test('missingCodeShapeGate blocks a prose-only candidate from a source that requires code, and passes one with a fence, a diff line or named pieces', () => {
   clearRegistry();
@@ -224,6 +225,33 @@ test('missingCodeShapeGate blocks a prose-only candidate from a source that requ
   assert.equal(gates.missingCodeShapeGate(mk('### AC-1\nSolution: extract parse_header and buildFooter pieces')), null);
   assert.equal(gates.missingCodeShapeGate(mk('Prose without a candidate header.')), null);
   clearRegistry();
+});
+
+test('splitCoversGate sends back a decompose that leaves a parent acceptance line covered by no step, and only that', () => {
+  const split = (covers, over = {}) => Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- chips show\n- rows named\n',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: covers[0] }, { title: 'b', rawText: 'b', covers: covers[1] }], ...over });
+  const gap = Fx.ctx({ task: split([[1], []]) });
+  const out = gates.splitCoversGate(gap);
+  assert.equal(out.verdict, 'blocked');
+  assert.equal(out.blockedStage, 'review');
+  assert.match(out.blockedReason, /split-covers.*2\. rows named/);
+  assert.equal(gap.task.reviewProvider, 'deterministic-split-covers-reject');
+  assert.equal(gap.outcomes.length, 1);
+  assert.equal(gap.outcomes[0].outcome, 'rejected');
+  assert.equal(gap.task.history.length, 1);
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], [2]]) })), null, 'every line covered');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([undefined, undefined]) })), null, 'an older plan: no covers');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { promptContext: { rawText: 'r\nHUMAN DESIGN DECISION (d): rows moved' } }) })), null, 'a recorded decision');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { adhocResolution: undefined }) })), null, 'not a decompose');
+});
+
+test('runDeterministicGates runs the split-covers gate after the one-pass-decompose gate and before the second stage', () => {
+  const task = Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- one\n- two\n', implementResponse: 'Let me read the file first and then decide what to do about it all, long enough for length',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: [1] }, { title: 'b', rawText: 'b', covers: [] }] });
+  const c = Fx.ctx({ task });
+  const out = gates.runDeterministicGates({ task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: () => {} });
+  assert.equal(out.early.verdict, 'blocked');
+  assert.equal(task.reviewProvider, 'deterministic-split-covers-reject', 'before the non-implementation gate that the same draft would trip');
 });
 
 test('runDeterministicGates keeps the original gate order, returns the trimmed draft when nothing fires, and passes its context to the gates', () => {
@@ -301,3 +329,177 @@ test('the gates module does not require review-task.js (no import cycle)', () =>
   const graph = buildGraph(path.join(__dirname, '..'));
   assert.equal(graph.all['src/review-deterministic-gates.js'].includes('src/review-task.js'), false);
 });
+
+test('testCoverageGate FF-3: enforce honours the override line and a diff that brings a test, and report never rejects', () => {
+  const savedEnv = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  try {
+    const f = Fx.fixture();
+    const srcDir = path.join(f.repoRoot, 'src');
+    fs.mkdirSync(srcDir);
+    fs.writeFileSync(path.join(srcDir, 'x.js'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(srcDir, 'x.test.js'), 'test("x", () => {});\n');
+    const diffV = 'diff --git a/src/v.js b/src/v.js\n--- a/src/v.js\n+++ b/src/v.js\n@@ -1 +1 @@\n-a\n+b\n';
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'enforce';
+    const override = Fx.task({ rawDiff: diffV, rawText: 'Rename a variable.\nTests: none needed because it is a pure rename' });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: override, repoRootForCheck: f.repoRoot })), null, 'the override line is not rejected');
+    assert.equal(override.testCoverageGate.rejected, false);
+    assert.match(override.testCoverageGate.reason, /pure rename/, 'the reason is on the record');
+    const brings = Fx.task({ rawDiff: 'diff --git a/src/z.test.js b/src/z.test.js\n--- /dev/null\n+++ b/src/z.test.js\n@@ -0,0 +1 @@\n+test("z", () => {});\n' });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: brings, repoRootForCheck: f.repoRoot })), null, 'a diff that brings a test is not rejected');
+    assert.equal(brings.testCoverageGate.rejected, false);
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'report';
+    const rep = Fx.task({ rawDiff: diffV });
+    assert.equal(gates.testCoverageGate(Fx.ctx({ task: rep, repoRootForCheck: f.repoRoot })), null, 'report mode never rejects');
+    assert.equal(rep.testCoverageGate.wouldReject, true);
+    assert.equal(rep.testCoverageGate.rejected, false);
+  } finally {
+    if (savedEnv === undefined) delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+    else process.env.AGENT_MANAGER_REVIEW_TEST_GATE = savedEnv;
+    delete process.env.AGENT_MANAGER_REPO_ROOT;
+  }
+});
+
+test('testCoverageGate: off does nothing, report writes field without rejecting, unknown env behaves as report, no-diff skipped', () => {
+  const savedEnv = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  try {
+    // Setup: repo with a src/ folder containing a .test.js file next to x.js
+    const f = Fx.fixture();
+    const srcDir = path.join(f.repoRoot, 'src');
+    fs.mkdirSync(srcDir);
+    fs.writeFileSync(path.join(srcDir, 'x.js'), 'const a = 1;\n');
+    fs.writeFileSync(path.join(srcDir, 'x.test.js'), 'test("x", () => {});\n');
+    process.env.AGENT_MANAGER_REPO_ROOT = f.repoRoot;
+
+    // Test 1: off mode - gate returns null, no field written
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'off';
+    const task1 = Fx.task({ rawDiff: 'diff --git a/src/x.js b/src/x.js\n--- a/src/x.js\n+++ b/src/x.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx1 = Fx.ctx({ task: task1, repoRootForCheck: f.repoRoot });
+    const r1 = gates.testCoverageGate(ctx1);
+    assert.equal(r1, null, 'off mode returns null');
+    assert.equal(task1.testCoverageGate, undefined, 'off mode writes no field');
+
+    // Test 2: report mode with diff that needs a test (no test file in repo for y.js)
+    delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE; // default is 'report'
+    const task2 = Fx.task({ rawDiff: 'diff --git a/src/y.js b/src/y.js\n--- a/src/y.js\n+++ b/src/y.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx2 = Fx.ctx({ task: task2, repoRootForCheck: f.repoRoot });
+    const r2 = gates.testCoverageGate(ctx2);
+    assert.equal(r2, null, 'report mode returns null (does not reject)');
+    assert.ok(task2.testCoverageGate, 'report mode writes testCoverageGate field');
+    assert.equal(task2.testCoverageGate.mode, 'report');
+    assert.equal(task2.testCoverageGate.wouldReject, true, 'wouldReject is true when test needed');
+    assert.ok(task2.testCoverageGate.files.length > 0, 'files list is populated');
+    assert.ok(task2.testCoverageGate.reason, 'reason is populated');
+
+    // Test 3: report mode with diff that brings a test (z.test.js)
+    const task3 = Fx.task({ rawDiff: 'diff --git a/src/z.test.js b/src/z.test.js\n--- /dev/null\n+++ b/src/z.test.js\n@@ -0,0 +1 @@\n+test("z", () => {});\n' });
+    const ctx3 = Fx.ctx({ task: task3, repoRootForCheck: f.repoRoot });
+    const r3 = gates.testCoverageGate(ctx3);
+    assert.equal(r3, null);
+    assert.ok(task3.testCoverageGate);
+    assert.equal(task3.testCoverageGate.wouldReject, false, 'wouldReject is false when diff brings a test');
+
+    // Test 4: no diff (decompose plan) - skipped
+    const task4 = Fx.task({ rawDiff: '' });
+    const ctx4 = Fx.ctx({ task: task4, repoRootForCheck: f.repoRoot });
+    const r4 = gates.testCoverageGate(ctx4);
+    assert.equal(r4, null, 'no diff returns null');
+    assert.equal(task4.testCoverageGate, undefined, 'no diff writes no field');
+
+    // Test 5: unknown env value behaves as report
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'garbage';
+    const task5 = Fx.task({ rawDiff: 'diff --git a/src/w.js b/src/w.js\n--- a/src/w.js\n+++ b/src/w.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx5 = Fx.ctx({ task: task5, repoRootForCheck: f.repoRoot });
+    const r5 = gates.testCoverageGate(ctx5);
+    assert.equal(r5, null);
+    assert.ok(task5.testCoverageGate);
+    assert.equal(task5.testCoverageGate.mode, 'report', 'unknown env value treated as report');
+
+    // Test 6: enforce mode with a needed test rejects, and the note names the file and the example test
+    process.env.AGENT_MANAGER_REVIEW_TEST_GATE = 'enforce';
+    const task6 = Fx.task({ rawDiff: 'diff --git a/src/v.js b/src/v.js\n--- a/src/v.js\n+++ b/src/v.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const ctx6 = Fx.ctx({ task: task6, repoRootForCheck: f.repoRoot });
+    const r6 = gates.testCoverageGate(ctx6);
+    Fx.blockedBy(r6, 'deterministic-test-coverage', ctx6);
+    assert.match(r6.blockedReason, /^Deterministic gate: /);
+    assert.match(r6.blockedReason, /src\/v\.js/);
+    assert.match(r6.blockedReason, /src\/x\.test\.js/);
+    assert.equal(task6.testCoverageGate.mode, 'enforce');
+    assert.equal(task6.testCoverageGate.rejected, true);
+    assert.equal(task6.testCoverageGate.reason, r6.blockedReason);
+  } finally {
+    if (savedEnv === undefined) delete process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+    else process.env.AGENT_MANAGER_REVIEW_TEST_GATE = savedEnv;
+    delete process.env.AGENT_MANAGER_REPO_ROOT;
+  }
+});
+
+// Deferred-work gate (2026-12-09, agent-manager task ...1796786426662). The fixture is the real agent-manager-skills-plugin FF-1 "Rename repo" record
+// that merged as a one-line README change (its criteria, its acceptance results and its diff).
+const FF1_RENAME = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'deferred-work-ff1-rename.json'), 'utf8'));
+
+// The pipeline workers run with gate switches set (the NW and verifier workers have AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE=false), so these tests pin both switches
+// they depend on to their default (unset) and restore them, instead of inheriting the caller's environment.
+function withDefaultGates(fn) {
+  const names = ['AGENT_MANAGER_ADHOC_ACCEPTANCE_GATE', 'AGENT_MANAGER_DEFERRED_WORK_GATE'];
+  const saved = names.map((n) => process.env[n]);
+  for (const n of names) delete process.env[n];
+  try { return fn(); } finally { names.forEach((n, i) => { if (saved[i] === undefined) delete process.env[n]; else process.env[n] = saved[i]; }); }
+}
+
+test('deferredWorkGate blocks the real FF-1 rename draft (README-only diff, the remote left as "human follow-ups") before the vote, naming the deferred lines', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const ctx = Fx.ctx({ task: Fx.task({ source: 'adhoc', title: FF1_RENAME.title, adhocResolution: FF1_RENAME.adhocResolution, acceptanceCriteria: FF1_RENAME.acceptanceCriteria,
+    acceptanceResults: FF1_RENAME.acceptanceResults, rawDiff: FF1_RENAME.rawDiff }) });
+  const r = gates.deferredWorkGate(ctx);
+  Fx.blockedBy(r, 'deterministic-deferred-work', ctx);
+  assert.match(r.blockedReason, /^Deterministic gate: deferred-work -- /);
+  assert.match(r.blockedReason, /criterion: The report lists the git remote URL .* as human follow-ups/);
+  assert.match(r.blockedReason, /result: PASS\. Follow-ups: the git remote still points at the `claude-skills` repo/);
+  clearRegistry();
+}));
+
+test('deferredWorkGate: each deferral phrase fires alone; ordinary criteria, other sources, non-implemented drafts and the kill switch do not', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['The report names the remote as a manual follow-up'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: [{ result: 'PASS. Follow-ups: projects.json still names the old repo' }] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: [{ check: 'PASS. Owner follow-up: restart' }] })).verdict, 'blocked', 'check is read when result is absent');
+  assert.equal(gates.deferredWorkGate(mk({})), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['In a scratch copy outside the repo, the test still fails', '`src/a.js` does not import from a path outside the repo'] })), null);
+  const deferred = { acceptanceCriteria: ['lists X as human follow-ups'] };
+  assert.equal(gates.deferredWorkGate(mk({ ...deferred, adhocResolution: 'decompose' })), null);
+  assert.equal(gates.deferredWorkGate(mk({ ...deferred, source: 'trouble_log' })), null);
+  process.env.AGENT_MANAGER_DEFERRED_WORK_GATE = 'off';
+  try { assert.equal(gates.deferredWorkGate(mk(deferred)), null); } finally { delete process.env.AGENT_MANAGER_DEFERRED_WORK_GATE; }
+  clearRegistry();
+}));
+
+test('deferredWorkGate: a criterion that states what the program does with a case it leaves for the owner is not deferred work; handing the task\'s own work over still blocks', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question with no task text is left for the owner'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- a hard-stop answer is left to the owner, node --test src/grill-bot.test.js'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a held branch stays left for the human until a verdict is recorded'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the case is handled; the git remote is left for the owner'] })).verdict, 'blocked', 'a deferral in another clause still blocks');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question is left for the owner. Follow-ups: change the remote'] })).verdict, 'blocked', 'the other phrases still fire beside it');
+  clearRegistry();
+}));
+
+test('runDeterministicGates runs the deferred-work gate after the missing-acceptance gate and before the code-shape gate', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const base = (c) => ({ task: c.task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: c.recordModelOutcome });
+  const both = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'] }) });
+  gates.runDeterministicGates(base(both));
+  assert.equal(both.task.reviewProvider, 'deterministic-missing-acceptance', 'no acceptance results: the missing-acceptance gate fires first');
+  const deferred = Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['lists the remote as human follow-ups'], acceptanceResults: [{ result: 'PASS' }] }) });
+  const out = gates.runDeterministicGates(base(deferred));
+  assert.equal(out.early.verdict, 'blocked');
+  assert.equal(deferred.task.reviewProvider, 'deterministic-deferred-work');
+  clearRegistry();
+}));

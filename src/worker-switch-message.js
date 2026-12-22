@@ -28,7 +28,14 @@ function pauseText(scope, marker) {
 
 function switchMessage(id, env = process.env, now = Date.now()) {
   try {
-    if (id && fs.existsSync(path.join(switchDir(env), id))) return OPERATOR_TEXT;
+    if (id && fs.existsSync(path.join(switchDir(env), id))) {
+      // A lane that reached its 'on until' time says so (worker-switch.js expireIfDue writes the reason into the marker).
+      try {
+        const marker = JSON.parse(fs.readFileSync(path.join(switchDir(env), id), 'utf8'));
+        if (marker && marker.reason === 'on-until-passed') return `switched off: its 'on until' time${localTime(marker.until) ? ` (${localTime(marker.until)})` : ''} passed -- claiming nothing until it is switched back on.`;
+      } catch (e) { /* an old or unreadable marker: the operator text */ }
+      return OPERATOR_TEXT;
+    }
     for (const scope of ['node', 'global']) {
       const marker = readPause(scope, env, now);
       if (marker) return pauseText(scope, marker);

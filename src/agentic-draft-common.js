@@ -25,11 +25,13 @@ const { checkLeftoverReferences, makeGrepBase } = require('./lib/leftover-refere
 const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
+const { listProjects } = require('./chat-projects.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
 const GIT_TIMEOUT_MS = gitTimeoutMs();   // AGENT_MANAGER_GIT_TIMEOUT_MS overrides the 60 s default
 
+const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
 function runGit(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
 }
@@ -139,7 +141,7 @@ const RERUN_NOT_A_QUESTION_RE = /\bno (?:open |real |actual )?(?:design )?(?:que
 // -- a generic infra-error line -- and was retried twice for nothing, then escalated
 // with 'escalated to a human after exhausting redraft retries' (reject-retry-check.js)
 // with no sign of the real reason. The BLOCKER-TYPE line is written by the local model
-// (BLOCKER_TYPE_RE below: design-question | budget-exhausted | infra-error).
+// (BLOCKER_TYPE_RE below: design-question | budget-exhausted | infra-error | missing-prerequisite).
 //
 // A sentence that merely mentions 'needs-clarification' inside quoted task text is NOT
 // a stop -- strip quoted sections first to avoid false positives.
@@ -149,25 +151,37 @@ const RERUN_NOT_A_QUESTION_RE = /\bno (?:open |real |actual )?(?:design )?(?:que
 // blockedReason, and appending the history event.
 function detectPrerequisiteStop(text) {
   if (!text || typeof text !== 'string') return null;
+  // BLOCKER-TYPE is authoritative: a tagged block is never a prerequisite stop.
+  if (BLOCKER_TYPE_RE.test(text)) return null;
 
   const lines = text.split('\n');
   for (const line of lines) {
     const trimmed = line.trim();
+    // Descriptive list items (e.g. '- Renders a search input for needs-clarification...') are not stops.
+    if (!trimmed || trimmed.startsWith('- ')) continue;
 
-    // Check for lines starting with 'STOP' or 'PREREQUISITE' (case-insensitive)
-    if (/^(?:STOP|PREREQUISITE)\b/i.test(trimmed)) {
+    // Strip quoted spans first so mentions inside quotes never count as a stop.
+    const unquoted = trimmed.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
+
+    // A line starting STOP or PREREQUISITE is a stop instruction.
+    if (/^(?:STOP|PREREQUISITE)\b/i.test(unquoted)) {
       return trimmed.slice(0, 600);
     }
 
-    // Check for 'needs-clarification' outside quotes
-    // Remove quoted sections first to avoid false positives
-    const unquoted = trimmed.replace(/"[^"]*"/g, '').replace(/'[^']*'/g, '');
-    if (/needs-clarification\b/i.test(unquoted)) {
+    // A line saying the task must/has to/should go, be sent, or be moved to needs-clarification.
+    if (/\b(?:must|has to|should)\s+(?:go|be sent|be moved)\s+to\s+needs-clarification\b/i.test(unquoted)) {
       return trimmed.slice(0, 600);
     }
   }
 
   return null;
+}
+
+// The blocker a BLOCKER-TYPE: missing-prerequisite answer states: the text after the tag line, else the tag line itself (trimmed to 600 chars).
+function statedBlocker(text) {
+  const m = /BLOCKER-TYPE:\s*missing-prerequisite\b[^\n]*\n?([\s\S]*)/i.exec(text);
+  const after = m ? String(m[1]).trim() : '';
+  return (after || String(text).trim()).slice(0, 600);
 }
 
 // 2026-09-08, root-caused live (autodecomp-...-04-system-and-project-js): the model's own
@@ -184,7 +198,75 @@ function detectPrerequisiteStop(text) {
 // local-agentic-write-draft.js's own prompt contract now requires immediately after
 // `RESOLUTION: needs-human-decision`. When present, it is AUTHORITATIVE -- it wins over
 // both regex/structural heuristics below rather than needing to also satisfy them.
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+// Capture helper: extract the last tool call from an implement pass transcript plus
+// the model's final text, lane/sandbox state. Used when a pass is classified
+// BLOCKER-TYPE: infra-error so the evidence (failing tool, error tail, final text) is
+// kept on the task instead of lost -- without this, ~16% of cloud-lane drafts failed
+// with a content-free "infra-error" line and no way to find the recurring cause.
+// Fields are trimmed to the limits requested by the task (300 args, 600 error/finalText,
+// 2000 history-detail). `finalText` is the model's last text response (or empty string
+// if none); `lane` is the worker/lane id; `sandbox` is the sandbox state line.
+// True when one toolCallLog entry is a failed call: an error on the entry, or a result object that carries a text `error` (a refused path, an unknown tool, a thrown handler).
+function toolCallFailed(entry) {
+  if (!entry) return false;
+  if (entry.error) return true;
+  const r = entry.result;
+  return !!(r && typeof r === 'object' && !Array.isArray(r) && typeof r.error === 'string' && r.error);
+}
+
+// The error text of the LAST tool call when that call failed, else ''. A refusal such as 'root is not an accessible repo' is evidence of a missing or misdirected target.
+function lastToolFailureText(toolCallLog) {
+  const log = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const last = log[log.length - 1];
+  if (!toolCallFailed(last)) return '';
+  const raw = last.error || (last.result && last.result.error);
+  return typeof raw === 'string' ? raw : String((raw && raw.message) || '');
+}
+
+function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
+  const trim = (s, max) => {
+    if (s == null) return '';
+    const str = String(s);
+    return str.length <= max ? str : str.slice(0, max);
+  };
+  const log = Array.isArray(toolCallLog) ? toolCallLog : [];
+  if (log.length === 0) {
+    return { tool: null, note: 'no tool call in transcript' };
+  }
+  const last = log[log.length - 1];
+  const toolName = last && last.tool ? String(last.tool) : null;
+  const argsRaw = last && last.args != null ? last.args : '';
+  const argsStr = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw);
+  const resultRaw = last && (last.error || last.result || last.output);
+  // A failed tool call is { error: '...' } (src/local-tool-client.js); anything else is a result. Only a failure is stored as an error: a listing or a match list is a result,
+  // however the model then tagged the pass (2026-12-17: 6 of 9 first builds tagged infra-error had a successful last call, logged as 'a tool/environment failure').
+  const toolFailed = toolCallFailed(last);
+  let errorTail = '';
+  if (resultRaw != null && toolFailed) {
+    if (typeof resultRaw === 'string') {
+      errorTail = resultRaw;
+    } else if (resultRaw.message) {
+      errorTail = String(resultRaw.message);
+    } else if (resultRaw.error) {
+      errorTail = typeof resultRaw.error === 'string' ? resultRaw.error : String(resultRaw.error);
+    } else {
+      errorTail = JSON.stringify(resultRaw);
+    }
+  }
+  const finalTextTrimmed = trim(finalText == null ? '' : finalText, 600);
+  return {
+    tool: toolName,
+    args: trim(argsStr, 300),
+    error: trim(errorTail, 600),
+    toolFailed,
+    ...(toolFailed || resultRaw == null ? {} : { result: trim(typeof resultRaw === 'string' ? resultRaw : JSON.stringify(resultRaw), 300), note: 'the last tool call succeeded' }),
+    finalText: finalTextTrimmed,
+    lane: lane == null ? null : String(lane),
+    sandbox: sandbox == null ? null : String(sandbox),
+  };
+}
+
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
 // the agent's own report may in fact show the failure is NOT a tool/environment fault
@@ -214,6 +296,8 @@ const MISSING_TARGET_SIGNALS = [
   /not registered as an accessible root/i,
   /is not accessible from this session/i,
   /list_roots returned only the primary root/i,
+  /is not an accessible (repo|root)\b/i,
+  /not inside any accessible (repo|root)\b/i,
 ];
 
 function detectMissingTargetReport(summary) {
@@ -345,7 +429,8 @@ function formatSubTaskProposalsForReview(subTasks) {
     .map((t, i) => {
       const dep = Number.isInteger(t.after) ? ` (after piece ${t.after + 1})` : '';
       const files = Array.isArray(t.files) && t.files.length ? `\n   Files: ${t.files.join(', ')}` : '';
-      return `${i + 1}. ${t.title}${dep}\n   ${t.rawText}${files}`;
+      const covers = Array.isArray(t.covers) ? `\n   Covers parent acceptance lines: ${t.covers.length ? t.covers.join(', ') : 'none'}` : '';
+      return `${i + 1}. ${t.title}${dep}\n   ${t.rawText}${files}${covers}`;
     })
     .join('\n');
 }
@@ -373,10 +458,14 @@ function parseClarificationOptions(text) {
 
 // Resolves the standard worktree/branch names for one agentic draft. Both are
 // deterministic, derived only from task.id, so anything found at these paths on a retry
-// can only be OUR OWN stale leftover from an interrupted prior attempt.
-function agenticWorktreePaths(taskId) {
+// can only be OUR OWN stale leftover from an interrupted prior attempt. The worktree
+// folder name carries the task's project label (e.g. `${projectLabel}-adhoc-worktree-${taskId}`)
+// so the model can tell which repo it is working in -- without this, a feature-forge task
+// would get an `agent-manager-adhoc-worktree-*` path and misread it as the wrong repo.
+function agenticWorktreePaths(taskId, projectLabel) {
+  const label = projectLabel || 'agent-manager'; // fallback for legacy callers
   return {
-    worktreeDir: path.join(os.tmpdir(), `agent-manager-adhoc-worktree-${taskId}`),
+    worktreeDir: path.join(os.tmpdir(), `${label}-adhoc-worktree-${taskId}`),
     branchName: `throwaway/adhoc-${taskId}`,
   };
 }
@@ -390,7 +479,14 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
-    return { ok: false, reason: `could not fetch origin/${mainBranch} before starting adhoc worktree: ${e.message}` };
+    // A crash can leave 0-byte refs / loose objects that make every fetch fail ("bad object", "object file ... is empty"). Move them aside once and fetch again
+    // (src/lib/git-empty-files.js); the reason names what was moved, so an inconclusive review says which files broke it.
+    const heal = healAfterGitError(resolvedRepoRoot, e);
+    let err = e;
+    if (heal.moved.length) {
+      try { runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot); err = null; } catch (e2) { err = e2; }
+    }
+    if (err) return { ok: false, reason: `could not fetch origin/${mainBranch} before starting adhoc worktree: ${err.message}${heal.moved.length ? ` (after it ${describeHeal(heal)})` : ''}` };
   }
 
   try { runGit(['worktree', 'remove', '--force', worktreeDir], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup worktree remove failed', worktreeDir, e.message); }
@@ -435,10 +531,36 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
 // builds ON the edits instead of re-deriving them from a text description -- the redo is what burned each continuation's context
 // (PropertyForager wiring piece, 2026-09-20: 5 attempts, each re-applying the same imports/deletions before reaching new work). The diff is
 // captured `--full-index --binary` (bestEffortDiff), so `git apply` reproduces it exactly; git apply is all-or-nothing, so a failure leaves
-// the worktree untouched. Never throws: { applied, chars, reason }.
-function applyPartialDiff(worktreeDir, diff) {
+// the worktree untouched. Never throws: { applied, chars, reason }. Accepts an optional `versionToken` parameter for the prepare-then-apply
+// version handshake: if provided, verifies the current HEAD SHA of the target branch matches the token before applying, preventing
+// application to a stale/outdated branch state.
+function applyPartialDiff(worktreeDir, diff, options = {}) {
   const text = typeof diff === 'string' ? diff : '';
   if (!text.trim()) return { applied: false, chars: 0, reason: 'empty' };
+  
+  // Version handshake: if a versionToken is provided, verify the current HEAD SHA matches
+  // before applying the diff. This prevents applying changes to a branch that has been
+  // modified between preparation and application.
+  if (options.versionToken) {
+    const { branchName, gitRunner } = options;
+    if (branchName && gitRunner && gitRunner.revParseHead) {
+      try {
+        const currentHead = gitRunner.revParseHead(branchName);
+        if (currentHead !== options.versionToken) {
+          return { 
+            applied: false, 
+            chars: text.length, 
+            reason: `version mismatch: branch ${branchName} HEAD changed from ${options.versionToken.slice(0, 7)} to ${currentHead.slice(0, 7)} between prepare and apply` 
+          };
+        }
+      } catch (e) {
+        // If we can't verify the version, log a warning but continue with the apply
+        // (defensive: don't fail the apply if version check infrastructure is missing)
+        console.warn('[applyPartialDiff] version check failed, proceeding without verification:', e.message);
+      }
+    }
+  }
+  
   const file = path.join(os.tmpdir(), `agent-manager-partial-${process.pid}-${Date.now()}.patch`);
   try {
     fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`);
@@ -460,7 +582,7 @@ function cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName) {
 // is `(worktreeDir) => Promise<{ response, degenerate?, ... }>` -- the model call, already
 // pointed at the worktree. Returns the same shape resolveAgenticDraft does (or
 // { succeeded:false, reason } for a worktree-setup failure).
-async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repoRoot, retriedForTurnBudget = false } = {}) {
+async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repoRoot, retriedForTurnBudget = false, maxTurns } = {}) {
   const resolvedRepoRoot = repoRoot || getConfig().repoRoot;
   const mainBranch = detectDefaultBranch(resolvedRepoRoot);
   // 2026-09-08, root-caused live: a stacked task's worktree used to be built from
@@ -470,22 +592,38 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   // task (the overwhelming majority), so this falls straight through to the old behavior
   // there; it only diverges when task.stacked.branch genuinely exists on origin.
   const groundingBranch = resolveGroundingRef(task, resolvedRepoRoot) || mainBranch;
-  const { worktreeDir, branchName } = agenticWorktreePaths(task.id);
+  // Derive the project label for this repo root so the worktree name identifies the repo
+  // (otherwise a feature-forge task gets an `agent-manager-adhoc-worktree-*` path and the
+  // model thinks it's in the wrong repo). Falls back to 'agent-manager' if no project is
+  // registered for this root (shouldn't happen in practice).
+  const projects = listProjects({ activeRepoRoot: resolvedRepoRoot });
+  const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || 'agent-manager';
+  const { worktreeDir, branchName } = agenticWorktreePaths(task.id, projectLabel);
 
   const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
 
   try {
+    // The commit the draft starts from, for task.firstBuild (first-build.js).
+    try { task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim(); } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
+
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
     if (typeof task.priorPartialDiff === 'string' && task.priorPartialDiff.trim()) {
-      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff);
+      // Pass the version token from prepareApplyBranch() to verify the branch state
+      // hasn't changed between preparation and application. The version token is stored
+      // on the task by apply-task.js after prepareApplyBranch() returns.
+      const versionOptions = task.applyBranchVersion ? {
+        versionToken: task.applyBranchVersion,
+        branchName: task.stacked ? task.stacked.branch : `agent/${task.id}`,
+      } : {};
+      partialDiff = applyPartialDiff(worktreeDir, task.priorPartialDiff, versionOptions);
       appendHistoryEvent(task, 'advisory', partialDiff.applied
         ? `prior partial diff (${partialDiff.chars} chars) applied to the worktree -- the pass builds on it instead of redoing it`
         : `prior partial diff could NOT be applied to the worktree (${partialDiff.reason}) -- falling back to the text description`);
     }
     const result = await runInWorktree(worktreeDir, { partialDiff });
-    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget });
+    return resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget, maxTurns });
   } finally {
     cleanupAdhocWorktree(resolvedRepoRoot, worktreeDir, branchName);
   }
@@ -504,10 +642,42 @@ function resolveDegenerate(ctx) {
   return { succeeded: true, blocked: true, blockedReason: `Agentic implement pass degenerate: ${result.degenerate}${retriedForTurnBudget ? ' (retried once at a larger turn budget)' : ''}`, ...meta, capturedDiff: bestEffortDiff() };
 }
 
+// premature-stop (2026-12-07 carry, three cloud passes on 2026-12-03): a pass stopped on its own after a few working tool calls, with no edits, and
+// its forced final summary turn (sent without tools, see runForcedSummaryTurnBody in local-tool-client.js) claimed the pass had no tools, e.g.
+// 'I have no file read, edit, or shell tools here'. That is not an infra error and not a design question: the pass had tools. NO_TOOLS_CLAIM_RE
+// matches the three phrasings seen live ('no file read, edit, or shell tools', 'no edit or shell tools', 'no edit or write tool').
+const NO_TOOLS_CLAIM_RE = /\bno\s+(?:[a-z_-]+,?\s+){0,6}?tools?\b|\b(?:tools?|edit_file|write_file|run_bash)\s+(?:is|are|was|were)\s+(?:not\s+available|unavailable)\b/i;
+const PREMATURE_STOP_RATIO = 0.8;
+
+/** premature-stop check, shared by resolveNoResolutionForced and resolveNeedsHuman. Returns the block verdict, or null when it does not apply. */
+function detectPrematureStop(ctx, capturedDiff) {
+  const { task, result, summary, meta } = ctx;
+  if (!result || !result.forcedSummary || capturedDiff) return null;
+  const edits = (result.toolCallLog || []).filter((c) => c && /^(edit_file|write_file)$/.test(c.tool)).length;
+  if (edits > 0) return null;
+  const turnsUsed = result.turnsUsed;
+  const maxTurns = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+  if (typeof turnsUsed !== 'number' || turnsUsed >= PREMATURE_STOP_RATIO * maxTurns) return null;
+  if (!NO_TOOLS_CLAIM_RE.test(String(summary || ''))) return null;
+  task.prematureStop = { turnsUsed, maxTurns };
+  task.prematureStopNote = `The previous pass stopped after ${turnsUsed} of ${maxTurns} turns without editing and then said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Make the edits with them before summarising; only the final summary turn runs without tools.`;
+  task.retryableDraftBlock = true;
+  appendHistoryEvent(task, 'premature-stop', `${turnsUsed} of ${maxTurns} turns, no edits, forced summary claimed no tools`);
+  return {
+    succeeded: true,
+    blocked: true,
+    blockedReason: `Agentic implement pass stopped early (premature-stop): ${turnsUsed} of ${maxTurns} turns, no edits, and its forced final summary claimed it had no tools -- the pass had tools; requeued with a note, not an infra-error`,
+    ...meta,
+    capturedDiff: undefined,
+  };
+}
+
 /** Early-exit: no RESOLUTION line, but runPlanWithTools' forced final no-tools turn produced a forced summary. */
 function resolveNoResolutionForced(ctx) {
   const { task, result, summary, meta, bestEffortDiff } = ctx;
   const capturedDiff = bestEffortDiff();
+  const prematureStop = detectPrematureStop(ctx, capturedDiff);
+  if (prematureStop) return prematureStop;
   const edits = ((result && result.toolCallLog) || [])
     .filter((c) => c && /^(edit_file|write_file)$/.test(c.tool)).length;
   // The failure class this whole grounding change targets: the model spent its entire
@@ -535,18 +705,24 @@ function resolveNoResolutionForced(ctx) {
   // the pass spent its turns, the forced final turn produced NO text, and either edits landed that no diff captured or a partial diff exists. That is the same
   // budget exhaustion the explicit BLOCKER-TYPE: budget-exhausted path handles, not a question for a human. Same ladder: a partial diff continues (bounded by
   // MAX_AGENTIC_CONTINUATIONS), otherwise flag the exhaustion (sticky, which also unlocks RESOLUTION: decompose for a leaf) and requeue as a retryable block.
-  if (!String(summary || '').trim()) {
+  // 2026-12-13: a final turn that ignored the demand for a RESOLUTION: line but left a partial diff is the same cut-off, not a question (11 of the
+  // first-attempt failures 2026-12-06..13 were parked for a person this way).
+  const cutOffWithDiff = !!(result && result.forcedSummaryNonCompliant && capturedDiff);
+  // 2026-12-14 (work-queue HUB0001-09): a pass the model's CONTEXT stopped (13 of 35 turns used) is not out of turns, and running the same size again fills the context
+  // again, so it is never continued: it takes the exhaustion path below, which flags the piece for a split (sticky turnBudgetExhaustedBefore) and says why.
+  const byContext = !!(result && result.forcedSummaryReason === 'context');
+  if (!String(summary || '').trim() || cutOffWithDiff) {
     const continuations = Number(task.agenticContinuationCount) || 0;
-    if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
+    if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS && !byContext) {
       task.agenticContinuationCount = continuations + 1;
-      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn produced no text; finish from the partial diff';
+      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn gave no resolution; finish from the partial diff';
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass ran out of turns with partial work and no final text -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass ran out of turns with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
       };
@@ -557,7 +733,9 @@ function resolveNoResolutionForced(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass ran out of turns and its forced final turn produced no text -- budget exhaustion, not a design question; requeued for a smaller scope',
+      blockedReason: byContext
+        ? 'Agentic implement pass stopped because its context filled up (not because it ran out of turns) -- not a design question; requeued to be split into smaller pieces, not run again at the same size'
+        : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
@@ -713,6 +891,10 @@ function resolveNeedsHuman(ctx) {
   const capturedDiff = bestEffortDiff();
   const continuations = Number(task.agenticContinuationCount) || 0;
 
+  // Checked first: a premature stop whose forced summary claims there were no tools is often tagged BLOCKER-TYPE: infra-error, which is wrong.
+  const prematureStop = detectPrematureStop(ctx, capturedDiff);
+  if (prematureStop) return prematureStop;
+
   // 2026-10-28 (HUB0008-03): prerequisite-stop check. If the model's own text
   // contains a stop instruction (a sentence naming 'needs-clarification' or beginning
   // 'STOP', or a line starting 'PREREQUISITE'), treat it as a prerequisite stop and
@@ -721,11 +903,17 @@ function resolveNeedsHuman(ctx) {
   // we just weren't listening. reject-retry-check.js bounds retries by MAX_LOCAL_REJECT_RETRIES;
   // a prerequisite stop bypasses that entirely because retrying would just reproduce
   // the same stop (the prerequisite hasn't been satisfied).
-  const prereqStop = detectPrerequisiteStop(summary);
+  // BLOCKER_TYPE_RE is checked before the prerequisite check (it is authoritative).
+  // 2026-12-14 (work-queue HUB0001-06): a pass tagged BLOCKER-TYPE: missing-prerequisite (code, a file or an earlier piece the task needs is not on this branch yet) takes
+  // the same route, with the model's stated blocker as the reason; it is not an infra-error and carries no infraErrorDetail.
+  const taggedType = (BLOCKER_TYPE_RE.exec(summary) || [])[1];
+  const prereqStop = taggedType && taggedType.toLowerCase() === 'missing-prerequisite'
+    ? statedBlocker(summary)
+    : (BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary));
   if (prereqStop) {
     task.blockedStage = 'needs-clarification';
     task.blockedReason = prereqStop;
-    appendHistoryEvent(task, 'prerequisite-stop', { reason: prereqStop });
+    appendHistoryEvent(task, 'prerequisite-stop', prereqStop);
     return {
       succeeded: true,
       blocked: true,
@@ -747,16 +935,28 @@ function resolveNeedsHuman(ctx) {
   // heuristics' own structural gates (forcedSummary, capturedDiff) are reliable
   // predictors of "did the model mean budget exhaustion" -- the tag itself already says.
   if (blockerType === 'budget-exhausted') {
+    // Premature tag: the model said budget-exhausted after using well under the turn cap
+    // (e.g. 9 of 35). Such a tag does not spend a continuation.
+    const turnsUsedNum = ctx.result && ctx.result.turnsUsed;
+    const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
+    const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
+    if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
-      task.agenticContinuationCount = continuations + 1;
+      if (!premature) task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
+      // Defensive: the premature path never increments the counter (see the !premature guard above),
+      // so an unset field would otherwise render as 'continuation undefined/2'. Default to 0 for the
+      // display string only -- do NOT write it back onto the task (the premature path must stay
+      // increment-free so the tag keeps its 'not counted as a continuation' semantics).
+      const displayContinuations = Number(task.agenticContinuationCount) || 0;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${displayContinuations}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}`,
         ...meta,
         capturedDiff,
       };
@@ -794,7 +994,7 @@ function resolveNeedsHuman(ctx) {
   // remove the infra-error retry path for genuine tool/environment faults -- those keep
   // flowing through unchanged.
   if (blockerType === 'infra-error') {
-    const missingTarget = detectMissingTargetReport(summary);
+    const missingTarget = detectMissingTargetReport(summary) || detectMissingTargetReport(lastToolFailureText((result && result.toolCallLog) || []));
     if (missingTarget) {
       task.blockedStage = 'needs-clarification';
       task.blockedReason = `Agentic implement pass tagged BLOCKER-TYPE: infra-error but the agent's own report shows the target is missing or misdirected: ${missingTarget}`;
@@ -815,6 +1015,11 @@ function resolveNeedsHuman(ctx) {
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
+      const detail = buildInfraErrorDetail({ toolCallLog: (result && result.toolCallLog) || [], finalText: summary, lane: null, sandbox: null });
+      task.infraErrorDetail = detail;
+      const logLine = `[infra-error] ${task.id}: ${detail.tool || 'null'} -> ${detail.error || detail.note || 'no tool call'}`;
+      console.error(logLine);
+      appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error with partial work landed -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS} — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
       return {
         succeeded: true,
         blocked: true,
@@ -827,10 +1032,20 @@ function resolveNeedsHuman(ctx) {
     task.infraErrorBefore = true;
     task.infraErrorNote = summary;
     task.retryableDraftBlock = true;
+    const detail = buildInfraErrorDetail({ toolCallLog: (result && result.toolCallLog) || [], finalText: summary, lane: null, sandbox: null });
+    task.infraErrorDetail = detail;
+    const logLine = `[infra-error] ${task.id}: ${detail.tool || 'null'} -> ${detail.error || detail.note || 'no tool call'}`;
+    console.error(logLine);
+    // No tool call failed (the last one succeeded): say so, with the pass's own report, instead of calling it a tool/environment failure. The retry is unchanged.
+    const noFailure = !detail.toolFailed && detail.note === 'the last tool call succeeded';
+    const infraWhat = noFailure
+      ? `but no tool call failed (the last, ${detail.tool}, succeeded); its report: ${String(summary || '').replace(/\s+/g, ' ').trim().slice(0, 300)} -- not a design question, requeued for a clean retry`
+      : '-- a tool/environment failure, not a design question, requeued for a clean retry';
+    appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error ${infraWhat} — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass tagged BLOCKER-TYPE: infra-error -- a tool/environment failure, not a design question, requeued for a clean retry',
+      blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: infra-error ${infraWhat}`,
       ...meta,
       capturedDiff: undefined,
     };
@@ -890,7 +1105,24 @@ function resolveNeedsHuman(ctx) {
 // subTaskProposals, needsClarification) and returns a draftTask-shaped verdict. Provider-
 // neutral: reads only `result.response` / `result.degenerate` and stages the worktree's
 // diff. `retriedForTurnBudget` only tunes the "did not end with RESOLUTION" note.
-function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false }) {
+// In-process in-flight guard (no file locks, no timers). A second call for the same key
+// while one is still running returns early instead of re-running the work.
+const inFlight = new Set();
+
+function resolveAgenticDraft(task, args = {}) {
+  const key = (task && (task.id || task.target)) || null;
+  if (key !== null && inFlight.has(key)) {
+    return { succeeded: false, blocked: true, blockedReason: `resolveAgenticDraft already in flight for ${key}; duplicate call skipped`, response: '' };
+  }
+  if (key !== null) inFlight.add(key);
+  try {
+    return resolveAgenticDraftInner(task, args);
+  } finally {
+    if (key !== null) inFlight.delete(key);
+  }
+}
+
+function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retriedForTurnBudget = false, maxTurns = Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35 }) {
   const summary = (result && result.response) || '';
   // Both cleared on every outcome; set true again below only for the specific
   // draft-stage blocks a redraft could plausibly fix, which reject-retry-check.js then
@@ -901,6 +1133,8 @@ function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedFor
   //                           marker (turn-budget exhaustion OR a malformed decompose)
   task.turnBudgetExhausted = false;
   task.retryableDraftBlock = false;
+  // premature-stop note from an earlier attempt: reject-retry-check.js already showed and deleted it; never let a stale one pick the next feedback.
+  delete task.prematureStopNote;
   // draft-attempt-record.js: the caller records this tier's real output, tool activity,
   // and -- on a NON-clean outcome (degenerate / no RESOLUTION line / bad decompose) where
   // resolveAgenticDraft otherwise stages nothing -- whatever the model left in the
@@ -936,7 +1170,7 @@ function resolveAgenticDraft(task, { result, worktreeDir, modelLabel, retriedFor
   // Shared context for the three early-exit helpers (degenerate first, then the two
   // no-resolution paths) -- see resolveDegenerate / resolveNoResolutionForced /
   // resolveNoResolutionUnforced above.
-  const ctx = { task, result, worktreeDir, modelLabel, retriedForTurnBudget, summary, meta, bestEffortDiff };
+  const ctx = { task, result, worktreeDir, modelLabel, retriedForTurnBudget, summary, meta, bestEffortDiff, maxTurns };
 
   if (result && result.degenerate) {
     return resolveDegenerate(ctx);
@@ -1188,5 +1422,8 @@ module.exports = {
   SELF_DECLARED_PARTIAL_SCOPE_RE, fileSelfDeclaredPartialScopeFollowUp,
   detectPrerequisiteStop,
   detectMissingTargetReport,
+  buildInfraErrorDetail,
+  lastToolFailureText,
   MISSING_TARGET_SIGNALS,
+  detectPrematureStop, NO_TOOLS_CLAIM_RE,
 };

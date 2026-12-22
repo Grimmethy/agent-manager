@@ -1,0 +1,355 @@
+'use strict';
+
+// Questions that go up the chain (Feature Forge 'Questions and work go up a chain...', owner 2026-12-20). A question is a queue record
+// (source 'role_question'). This file is the only writer of a question's state. A person or a chat uses the CLI; the manager worker
+// (question-handler.js) uses decide() on the record a lane claimed and local-worker.sh then runs `settle`.
+//
+// Record:
+//   id, domain/source 'role_question', title, promptContext.rawText (the question), humanQueued, createdAt, status, history
+//   question: {
+//     fromRole, chatId ('' for a background task), filedAt,
+//     holder  who has it now,  since  when that holder got it,
+//     state   'waiting' | 'answered' | 'closed',
+//     passes  [{ at, by, from, to, reason, recommendation }],
+//     answer  null | { text, by, at }
+//     closed  only when the owner closed it without an answer (a test or a duplicate): { reason, by, at }
+//     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
+//   }
+//
+// Where a record lives:
+//   waiting, held by a role, and a worker is registered for 'role_question'   queue/pending/    (a lane can claim it, one question per claim)
+//   waiting, held by the owner, or no worker registered yet                   queue/questions/  (no lane claims it)
+//   answered or closed                                                        queue/done/       (stays on disk)
+// A node is never lent a question (node-claim.js, node-stamp-task.js): its answer would stay on the node.
+// The second condition matters: a record in pending/ whose source has no script worker would be drafted by a lane as a code change.
+// `release` moves the held records to pending/ once the worker exists.
+//
+// The manager worker is question-handler.js; local-worker.sh runs `release` once when a lane starts.
+//
+// CLI (JSON on stdout): node question.js file '<json>' | list | answer '<json>' | up '<json>' | close '<json>' | release | settle <record file>
+//   file {fromRole, chatId, title, body}   answer {id, by, answer}   up {id, by, reason, recommendation}   close {id, by, reason}
+// The pipeline dir is AGENT_MANAGER_PIPELINE_DIR, else this checkout.
+
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { appendHistoryEvent } = require('./task-history.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { nextHolder } = require('./chain.js');
+const concerns = require('./concern.js');
+const notify = require('./question-notify.js');
+
+const SOURCE = 'role_question';
+const PREFIX = 'question-';
+const OWNER = 'owner';
+const OPEN_DIRS = ['pending', 'questions', 'blocked', 'done'];
+const PERSON_MOVABLE = ['pending', 'questions', 'blocked', 'done'];
+
+const text = (value) => (typeof value === 'string' ? value.trim() : '');
+
+function need(value, what) {
+  if (!text(value)) throw new Error(`question: ${what} is required`);
+  return text(value);
+}
+
+function defaultPipelineDir(env = process.env) {
+  return env.AGENT_MANAGER_PIPELINE_DIR || path.join(__dirname, '..');
+}
+
+function isQuestion(record) {
+  return Boolean(record) && record.source === SOURCE && Boolean(record.question);
+}
+
+// Is a script worker registered for role_question? concern-handler.js is where the task sources load the lane workers that draft no diff.
+function workerRegistered() {
+  try {
+    require('./concern-handler.js');
+    return require('./script-handler-registry.js').getScriptHandler(SOURCE) !== undefined;
+  } catch (e) {
+    console.error(`question: could not load the lane workers, holding the question: ${e && e.message ? e.message : e}`);
+    return false;
+  }
+}
+
+function laneMayClaim(question, opts = {}) {
+  if (question.state !== 'waiting' || question.holder === OWNER) return false;
+  return (opts.workerRegistered || workerRegistered)();
+}
+
+function dirFor(question, opts = {}) {
+  if (question.state === 'answered' || question.state === 'closed') return 'done';
+  return laneMayClaim(question, opts) ? 'pending' : 'questions';
+}
+
+// Applies one decision to the record in memory. Throws, and changes nothing, on a decision that is not valid.
+// decision: { action: 'answer', answer } | { action: 'up', reason, recommendation? } | { action: 'close', reason } (the owner only)
+function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
+  if (!isQuestion(record)) throw new Error('question: not a question record');
+  const q = record.question;
+  if (q.state === 'answered') throw new Error('question: already answered');
+  if (q.state === 'closed') throw new Error('question: already closed');
+  const who = need(by, 'by');
+  const action = text(decision && decision.action);
+  if (action === 'answer') {
+    const answer = need(decision.answer, 'answer');
+    if (q.holder === OWNER && who !== OWNER) throw new Error('question: the owner holds it, only the owner answers');
+    q.answer = { text: answer, by: who, at: now };
+    q.state = 'answered';
+    record.status = 'answered';
+    appendHistoryEvent(record, 'question-answered', `${who}: ${answer}`.slice(0, 200));
+  } else if (action === 'up') {
+    const reason = need(decision.reason, 'reason');
+    const to = nextHolder(q.holder);
+    if (!to) throw new Error('question: the owner holds it, there is nobody above');
+    q.passes.push({ at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) });
+    q.holder = to;
+    q.since = now;
+    appendHistoryEvent(record, 'question-passed-up', `${who} to ${to}: ${reason}`.slice(0, 200));
+  } else if (action === 'close') {
+    if (who !== OWNER) throw new Error('question: only the owner closes a question');
+    const reason = need(decision.reason, 'reason');
+    q.closed = { reason, by: who, at: now };
+    q.state = 'closed';
+    record.status = 'closed';
+    appendHistoryEvent(record, 'question-closed', `${who}: ${reason}`.slice(0, 200));
+  } else {
+    throw new Error(`question: unknown action "${action}" (one of answer, up, close)`);
+  }
+  return record;
+}
+
+function recordPath(pipelineDir, dir, id) {
+  return path.join(pipelineDir, 'queue', dir, `${id}.json`);
+}
+
+// { record } or { error }. A file that is gone (a lane just moved it) gives neither.
+function readRecord(file) {
+  try {
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return isQuestion(record) ? { record } : { error: 'not a question record' };
+  } catch (e) {
+    return e.code === 'ENOENT' ? {} : { error: e.message };
+  }
+}
+
+// Writes the record where its state says, then makes its dispatch entry match. The one place a question is saved after a change.
+function place(pipelineDir, record, fromFile, opts = {}) {
+  const queue = concerns.dispatch(opts, 'question');
+  const dir = dirFor(record.question, opts);
+  const target = recordPath(pipelineDir, dir, record.id);
+  const q = record.question;
+  if (q.state === 'answered' && q.chatId && !q.delivery) q.delivery = { state: 'pending', at: new Date().toISOString(), attempts: 0, reason: '' };
+  writeJsonAtomicSync(target, record);
+  if (fromFile && path.resolve(fromFile) !== path.resolve(target)) fs.rmSync(fromFile, { force: true });
+  // Remove and add again, so a passed-up question goes to the back of the queue. A dispatch problem never undoes what is on disk.
+  try {
+    queue.remove(record.id);
+    if (dir === 'pending') queue.add(record, pipelineDir);
+  } catch (e) {
+    console.error(`question: the dispatch queue was not updated for ${record.id}: ${e && e.message ? e.message : e}`);
+  }
+  return target;
+}
+
+function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
+  const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+  const now = new Date().toISOString();
+  const from = need(fromRole, 'fromRole');
+  const holder = nextHolder(from);
+  if (!holder) throw new Error('question: the owner has nobody to ask');
+  const slug = need(title, 'title').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'untitled';
+  const record = {
+    id: `${PREFIX}${slug}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    domain: SOURCE,
+    source: SOURCE,
+    title: text(title),
+    promptContext: { rawText: need(body, 'body') },
+    humanQueued: true,
+    createdAt: now,
+    status: 'waiting',
+    question: { fromRole: from, chatId: text(chatId), holder, state: 'waiting', filedAt: now, since: now, passes: [], answer: null },
+  };
+  appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
+  place(pipelineDir, record, null, opts);
+  return record;
+}
+
+// A change from a person or a chat. Refused while a lane holds the question (it is then in drafting/, which is not searched).
+function change(id, decision, by, opts) {
+  if (typeof id !== 'string' || !/^question-[a-z0-9-]+$/.test(id)) throw new Error('question: bad id');
+  const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+  for (const dir of PERSON_MOVABLE) {
+    const file = recordPath(pipelineDir, dir, id);
+    const { record, error } = readRecord(file);
+    if (error) throw new Error(`question: cannot read ${file}: ${error}`);
+    if (!record) continue;
+    decide(record, decision, { by });
+    delete record.blockedReason;
+    delete record.blockedStage;
+    delete record.terminalDisposition;
+    place(pipelineDir, record, file, opts);
+    return record;
+  }
+  throw new Error('question: not open to change right now (a lane may have it, or there is no such question)');
+}
+
+function answerQuestion(id, { by, answer } = {}, opts = {}) {
+  return change(id, { action: 'answer', answer }, by, opts);
+}
+
+function passUp(id, { by, reason, recommendation } = {}, opts = {}) {
+  return change(id, { action: 'up', reason, recommendation }, by, opts);
+}
+
+// Closes a question without an answer. The record moves to done/ with the reason; nothing is deleted and the chat is sent no answer.
+function closeQuestion(id, { by, reason } = {}, opts = {}) {
+  return change(id, { action: 'close', reason }, by, opts);
+}
+
+// Run by local-worker.sh after the question worker's tick moved the record to done/: put it where its new state says.
+function settle(recordFile, opts = {}) {
+  const { record } = readRecord(recordFile);
+  if (!record) return null;
+  const pipelineDir = path.resolve(path.dirname(recordFile), '..', '..');
+  delete record.terminalDisposition;
+  return place(pipelineDir, record, recordFile, opts);
+}
+
+// The question files in one queue folder. A folder that does not exist is empty; any other error is the caller's to see.
+function questionFiles(dir) {
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  return names.filter((n) => n.startsWith(PREFIX) && n.endsWith('.json')).map((n) => path.join(dir, n));
+}
+
+function view(record, where) {
+  const q = record.question;
+  return {
+    id: record.id,
+    title: record.title,
+    body: (record.promptContext && record.promptContext.rawText) || '',
+    fromRole: q.fromRole,
+    chatId: q.chatId,
+    holder: q.holder,
+    filedAt: q.filedAt,
+    since: q.since,
+    passes: q.passes,
+    where,
+    stuck: where === 'blocked' ? String(record.blockedReason || 'the worker could not decide') : '',
+  };
+}
+
+// Delivery: an answer to a question a chat asked is sent back to that chat (question-notify.js). place() marks it pending, so it is on disk
+// before anything is sent, and deliverPending() sends. Every command that changes a question ends with deliverPending(), so one that failed is
+// tried again at the next such event. There is no timer. The chat plugin takes each question id once.
+const delivered = (q) => Boolean(q.delivery) && q.delivery.state === 'delivered';
+
+// Sends every answer its chat does not have yet. A closed chat is not tried again. When nothing answers, the rest are marked without being
+// tried, so one dead chat plugin costs one time limit. Returns the ids delivered.
+async function deliverPending(opts = {}) {
+  const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+  const send = opts.deliver || notify.deliver;
+  const sent = [];
+  let down = null;
+  for (const file of questionFiles(path.join(pipelineDir, 'queue', 'done'))) {
+    const { record } = readRecord(file);
+    if (!record) continue;
+    const q = record.question;
+    if (q.state !== 'answered' || !q.chatId || delivered(q) || (q.delivery && q.delivery.state === 'closed')) continue;
+    let result;
+    try {
+      result = down || await send(record, { pipelineDir });
+    } catch (e) {
+      result = { ok: false, reason: `delivery failed: ${(e && e.message) || e}` };
+    }
+    if (result.unreachable) down = result;
+    const state = result.ok ? 'delivered' : result.closed ? 'closed' : 'failed';
+    const attempts = ((q.delivery && q.delivery.attempts) || 0) + 1;
+    q.delivery = { state, at: new Date().toISOString(), attempts, reason: result.ok ? '' : String(result.reason || 'not delivered') };
+    appendHistoryEvent(record, `question-answer-${state}`, (q.delivery.reason || `sent to ${q.chatId}`).slice(0, 200));
+    writeJsonAtomicSync(file, record);
+    if (result.ok) sent.push(record.id);
+  }
+  return sent;
+}
+
+// Every question still waiting, and every answered one whose chat could not be given the answer (it carries `undelivered`), oldest first. One that cannot be read is listed as { id, where, unreadable: true, reason }, first.
+function listOpen(opts = {}) {
+  const queue = path.join(opts.pipelineDir || defaultPipelineDir(), 'queue');
+  const seen = new Set();
+  const out = [];
+  const add = (file, where) => {
+    const id = path.basename(file, '.json');
+    const { record, error } = readRecord(file);
+    if (seen.has(id) || (!record && !error)) return;
+    seen.add(id);
+    if (error) out.push({ id, where, unreadable: true, reason: error });
+    else if (record.question.state === 'waiting') out.push(view(record, where));
+    else if (record.question.state === 'answered') {
+      const d = record.question.delivery;
+      if (d && (d.state === 'failed' || d.state === 'closed')) out.push({ ...view(record, where), undelivered: d.reason });
+    }
+  };
+  const drafting = path.join(queue, 'drafting');
+  let lanes = [];
+  try {
+    lanes = fs.readdirSync(drafting);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  for (const lane of lanes) questionFiles(path.join(drafting, lane)).forEach((f) => add(f, 'working'));
+  for (const dir of OPEN_DIRS) questionFiles(path.join(queue, dir)).forEach((f) => add(f, dir));
+  return out.sort((a, b) => String(a.filedAt || '').localeCompare(String(b.filedAt || '')));
+}
+
+// Offers the questions no lane can see: every one in questions/ or done/ that belongs somewhere else moves there (an answered one belongs in done/). questions/ holds
+// those filed before the worker existed; done/ those a lane finished without settling them. Returns the ids moved.
+function release(opts = {}) {
+  const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+  const moved = [];
+  for (const from of ['questions', 'done']) {
+    for (const file of questionFiles(path.join(pipelineDir, 'queue', from))) {
+      const { record } = readRecord(file);
+      if (!record || dirFor(record.question, opts) === from) continue;
+      delete record.terminalDisposition;
+      place(pipelineDir, record, file, opts);
+      moved.push(record.id);
+    }
+  }
+  return moved;
+}
+
+module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor };
+
+if (require.main === module) {
+  const [command, argument] = process.argv.slice(2);
+  try {
+    let result;
+    if (command === 'file') result = fileQuestion(JSON.parse(argument));
+    else if (command === 'list') result = listOpen();
+    else if (command === 'answer') {
+      const a = JSON.parse(argument);
+      result = answerQuestion(a.id, a);
+    } else if (command === 'up') {
+      const a = JSON.parse(argument);
+      result = passUp(a.id, a);
+    } else if (command === 'close') {
+      const a = JSON.parse(argument);
+      result = closeQuestion(a.id, a);
+    } else if (command === 'release') result = { released: release() };
+    else if (command === 'settle') result = { placed: settle(argument) };
+    else throw new Error('usage: question.js file <json> | list | answer <json> | up <json> | close <json> | release | settle <record file>');
+    process.stdout.write(JSON.stringify(result));
+    // The decision is saved and printed. A delivery problem is recorded on the question, never reported as this command failing.
+    if (command !== 'list') {
+      deliverPending().catch((e) => console.error(`question: could not deliver the answers: ${e && e.message ? e.message : e}`));
+    }
+  } catch (e) {
+    console.error(e && e.message ? e.message : String(e));
+    process.exit(1);
+  }
+}

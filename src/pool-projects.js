@@ -29,6 +29,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { openQueueCache, readTaskCached } = require('./queue-cache.js');   // node built-ins only: safe to load from the bash-called CLI too
 const { unmetPrerequisiteHubs } = require('./hub-prerequisites.js');   // fs + path only: safe to load from the bash-called CLI
+const { dependencyReleased } = require('./dependency-release.js');   // built-ins and leaf modules only: safe to load from the bash-called CLI
 
 const PROJECTS_PATH = process.env.AGENT_MANAGER_PROJECTS_PATH || path.join(__dirname, '..', 'projects.json');
 
@@ -218,23 +219,13 @@ function premiumStageDirs(role, lane) {
 // home queue's adhoc/ were each held by an unmet dependsOn (their dependency sat in needs-clarification, blocked, coordinating or adhoc for 66-69 h), yet
 // hasPremium counted them, so every lane answered "home has premium work", never borrowed another repo's premium task, and last did so on 2026-10-22.
 // These helpers mirror the gates nextAdhocLikeTask (task-sources.js) applies to adhoc/ and derived/ candidates, WITHOUT loading config, the source
-// registry or git (hasPremium is called from bash on every tick). Deliberate gaps, all in the fail-closed direction or the old behaviour: no git
-// reconcile fallback (a done record that is neither stamped nor stacked reads as unreleased), no per-source dependencyRelease override, and not
-// hubOrder.siblingHolds or the derived hold (a premium task held only by those still counts, as before).
-const NO_CODE_COMING_DISPOSITIONS = new Set(['noop', 'dismissed', 'filed', 'abandoned', 'superseded', 'aged-out']);
-const NESTED_HUB_PIECE_DONE = new Set(['pending-merge', 'done', 'merged', 'applied-direct', 'gone', ...NO_CODE_COMING_DISPOSITIONS]);
+// registry (hasPremium is called from bash on every tick). dependsOn is answered by the lanes' own rule (dependency-release.js, read-only; git is
+// asked only for a done record nothing else releases). Deliberate gaps, both the old behaviour: not hubOrder.siblingHolds or the derived hold (a
+// premium task held only by those still counts, as before).
 const GATED_PREMIUM_STAGES = new Set(['adhoc', 'derived']);   // the only stages whose claim path gates on dependsOn/softDependsOn/prerequisiteHubs
 
 function readJsonSafe(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-
-// task-sources.js nestedHubBuilt: a coordinating record with a stacked branch whose pieces are all finished releases its dependents.
-function nestedHubBuilt(pipelineDir, depId) {
-  const rec = readJsonSafe(path.join(pipelineDir, 'queue', 'coordinating', `${depId}.json`));
-  if (!rec || !rec.stacked || !rec.stacked.branch) return false;
-  const subs = Array.isArray(rec.subTasks) ? rec.subTasks : [];
-  return subs.length > 0 && subs.every((sub) => sub && typeof sub.status === 'string' && NESTED_HUB_PIECE_DONE.has(sub.status));
 }
 
 const DONE_DIRS = [['done'], ['done', '_archived_no_action']];
@@ -246,21 +237,6 @@ function doneRecord(pipelineDir, depId) {
   return null;
 }
 
-// task-sources.js isDependencySatisfied + defaultReleaseSignals (minus the git fallback and the per-source override).
-function dependencyReleased(pipelineDir, depId) {
-  const id = String(depId || '').trim();
-  if (!id) return true;   // a blank or malformed entry blocks nothing
-  if (nestedHubBuilt(pipelineDir, id)) return true;
-  for (const parts of DONE_DIRS) {
-    const rec = readJsonSafe(path.join(pipelineDir, 'queue', ...parts, `${id}.json`));
-    if (!rec) continue;
-    if (rec.mergedAt || rec.terminalDisposition === 'applied-direct') return true;
-    if (NO_CODE_COMING_DISPOSITIONS.has(rec.terminalDisposition)) return true;
-    if (rec.stacked && rec.stacked.branch) return true;   // a stacked child reaching done/ is committed on the shared branch
-  }
-  return false;
-}
-
 // task-sources.js isSoftDependencySatisfied: reaching done/ at all is the signal.
 function softDependencyReleased(pipelineDir, depId) {
   const id = String(depId || '').trim();
@@ -268,9 +244,9 @@ function softDependencyReleased(pipelineDir, depId) {
 }
 
 // False when a lane could not claim this adhoc/derived premium task right now. Any unexpected error counts the task (the pre-fix behaviour).
-function premiumTaskClaimable(pipelineDir, task) {
+function premiumTaskClaimable(pipelineDir, task, cache) {   // cache: one Map per pass over a stage (dependency-release.js)
   try {
-    if (Array.isArray(task.dependsOn) && task.dependsOn.some((id) => !dependencyReleased(pipelineDir, id))) return false;
+    if (Array.isArray(task.dependsOn) && task.dependsOn.some((id) => !dependencyReleased(pipelineDir, id, { cache }))) return false;
     if (Array.isArray(task.softDependsOn) && task.softDependsOn.some((id) => !softDependencyReleased(pipelineDir, id))) return false;
     if (unmetPrerequisiteHubs(pipelineDir, task).length > 0) return false;
   } catch { return true; }
@@ -280,10 +256,11 @@ function premiumTaskClaimable(pipelineDir, task) {
 // Is there a task in `dir` (one stage directory) with a top-level premiumPriority === true that a lane could claim? `names` are its .json files and `read`
 // turns a full path into { task }: the cached reader normally, a direct read when the cache layer itself broke.
 function stageHasPremium(pipelineDir, stage, dir, names, read) {
+  const cache = new Map();
   for (const name of names) {
     const { task } = read(path.join(dir, name));
     if (!task || task.premiumPriority !== true) continue;
-    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task)) continue;   // gated premium work does not hold the tie
+    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;   // gated premium work does not hold the tie
     return true;
   }
   return false;
@@ -349,6 +326,15 @@ function markPremiumEmpty(pipelineDir, { role = 'worker', lane = null, now = new
   markEmpty(pipelineDir, { now, file, ttlMs, role: premiumRoleKey(role, lane) });
 }
 
+// Borrow tasks from a specific project. `project` is one of the objects returned by poolProjects() / registeredProjects() / premiumProjects()
+// (shape: { label, repoRoot, pipelineDir, domainsPath, applyRepoRoot, grepDirs }). `opts` accepts:
+//   - onlyCritical: when true, only return tasks covered by ANY item of the critical list (critical-state.js readCriticalList: a listed task, a piece
+//     of its hub, or a task of a listed feature), ordered by list position (item 1's rows first), then mtime/id.
+//   - criticalTaskId: optional extra task id, added to the list when it is not already listed.
+//   - criticalPipelineDir: optional dir the list is read from (default the HOME pipeline, AGENT_MANAGER_PIPELINE_DIR).
+// Returns an array of task objects read from the project's queue (pending, review, adhoc stages in that order). Empty array when the project has no
+// claimable work or when onlyCritical is true and no task is covered by a listed item (or nothing is listed).
+//
 // ---- stalled reviews (2026-11-10) ----
 // A record can sit in some project's queue/review/ with nobody reviewing it: 2026-11-10 a premium pf-backend record waited 22+ minutes because every reviewer
 // daemon was yielding its tick to host memory pressure (the broker marker said tight/critical), and NOTHING said so. stalledReviews lists the records that have
@@ -446,7 +432,7 @@ function premiumMayRunUnderPressure({ state, hasPremiumReview, env = process.env
 }
 
 // -> { set: {KEY: value}, unset: [KEY] } for running ONE invocation in `project`'s context from a lane whose home instances dir is
-// `homeInstancesDir`.
+// `homeInstancesDir`. AGENT_MANAGER_APPLY_MODE is 'dedicated' only when project.applyMode is exactly 'dedicated'; otherwise it is unset.
 function poolEnvFor(project, homeInstancesDir) {
   const set = {
     AGENT_MANAGER_REPO_ROOT: project.repoRoot,
@@ -457,6 +443,7 @@ function poolEnvFor(project, homeInstancesDir) {
   };
   const unset = [];
   if (project.applyRepoRoot) set.AGENT_MANAGER_APPLY_REPO_ROOT = project.applyRepoRoot; else unset.push('AGENT_MANAGER_APPLY_REPO_ROOT');
+  if (project.applyMode === 'dedicated') set.AGENT_MANAGER_APPLY_MODE = 'dedicated'; else unset.push('AGENT_MANAGER_APPLY_MODE');   // exact match only: any other value (or none) is cleared so an inherited value cannot carry over
   if (project.grepDirs) set.AGENT_MANAGER_GREP_DIRS = project.grepDirs; else unset.push('AGENT_MANAGER_GREP_DIRS');
   return { set, unset };
 }
@@ -467,8 +454,87 @@ function poolEnvArgs(project, homeInstancesDir) {
   return [...unset.flatMap((k) => ['-u', k]), ...Object.entries(set).map(([k, v]) => `${k}=${v}`)];
 }
 
+// borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue (pending, review, adhoc stages), oldest-first (file mtime,
+// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the tasks isCritical() covers for EVERY item of
+// readCriticalList() (plus opts.criticalTaskId when given), sorted by criticalRank so the first-listed item is borrowed first. opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
+//
+// When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
+// pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
+// homeProject, and timestamp fields. Best-effort: never breaks the caller.
+function borrowFromProject(project, opts = {}) {
+  try {
+    let entry;
+    if (project && typeof project === 'object' && project.pipelineDir) {
+      // project is a project object with pipelineDir
+      entry = { pipelineDir: project.pipelineDir, repoRoot: project.repoRoot, label: project.label };
+    } else {
+      // project is a repo root string, look it up
+      const want = real(String(project || ''));
+      entry = registeredProjects({ projectsPath: opts.projectsPath, active: opts.active }).find((p) => real(p.repoRoot) === want);
+      if (!entry) return [];
+    }
+    const { onlyCritical = false, criticalTaskId = null } = opts;
+    const stages = ['pending', 'review', 'adhoc'];
+    const rows = [];
+    for (const stage of stages) {
+      const dir = path.join(entry.pipelineDir, 'queue', stage);
+      let names;
+      try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { continue; }
+      for (const name of names) {
+        const file = path.join(dir, name);
+        let rec;
+        try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+        if (!rec || typeof rec !== 'object') continue;
+        let mtime = 0;
+        try { mtime = fs.statSync(file).mtimeMs; } catch { /* keep 0 */ }
+        rows.push({ id: String(rec.id || name.replace(/\.json$/, '')), rec, file, mtime });
+      }
+    }
+    rows.sort((a, b) => a.mtime - b.mtime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    let picked = rows;
+    let criticalList = [];
+    if (onlyCritical) {
+      const { readCriticalList, criticalRank, compareCriticalRank } = require('./critical-state.js');
+      // The critical list is global (one file for the machine, or the HOME pipeline's instances dir), never the borrowed project's own.
+      const listDir = opts.criticalPipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT;
+      criticalList = readCriticalList(listDir);
+      if (criticalTaskId && !criticalList.some((item) => item.type === 'task' && item.id === String(criticalTaskId))) {
+        criticalList = [...criticalList, { type: 'task', id: String(criticalTaskId) }];
+      }
+      if (!criticalList.length) return [];
+      const ctx = { pipelineDir: entry.pipelineDir, cache: new Map() };
+      // Rank each row by the first listed item isCritical() says covers it (Infinity = not covered, dropped); Array#sort is stable, so equal ranks keep
+      // the mtime-then-id order.
+      picked = rows
+        .map((r) => ({ r, rank: criticalRank({ ...r.rec, id: r.id }, criticalList, ctx) }))
+        .filter((x) => x.rank !== Infinity)
+        .sort((a, b) => compareCriticalRank(a.rank, b.rank))
+        .map((x) => x.r);
+    }
+    const tasks = picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
+    if (onlyCritical && tasks.length === 0 && criticalList.length) {
+      // Borrow failed: could not find any task matching the critical slot in this project.
+      // Write a history event to the home project so the failure is visible alongside other audit trails.
+      try {
+        const homePipelineDir = process.env.AGENT_MANAGER_PIPELINE_DIR;
+        if (homePipelineDir) {
+          const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
+          require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
+            criticalTaskId: criticalTaskId || criticalList[0].id,
+            criticalIds: criticalList.map((item) => item.id),
+            criticalProject: entry.label || path.basename(entry.pipelineDir),
+            homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
+            timestamp: new Date().toISOString(),
+          });
+        }
+      } catch { /* best-effort audit trail */ }
+    }
+    return tasks;
+  } catch { return []; }
+}
+
 module.exports = {
-  enabled, poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
+  enabled, poolProjects, poolEnvFor, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
   stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };

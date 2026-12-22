@@ -216,3 +216,46 @@ test('postJson works with no extraHeaders (backward compatible)', async () => {
     }
   );
 });
+
+// --- a switched-off CLOUD lane makes no further cloud call (2026-12-01) ---
+const { postJsonStream, cloudLaneOffError, guardDeps } = require('./ollama-http.js');
+const GATEWAY = 'http://127.0.0.1:7480';
+const depsFor = ({ cloud = [GATEWAY], off = ['worker-cloud2'] } = {}) => ({ isCloudEndpoint: (origin) => cloud.includes(origin), isSwitchedOff: (id) => off.includes(id) });
+
+test('cloudLaneOffError: only a lane process, only a cloud gateway, only when that lane is switched off', () => {
+  const lane = { AGENT_MANAGER_INSTANCE_ID: 'worker-cloud2' };
+  const err = cloudLaneOffError(`${GATEWAY}/api/chat`, lane, depsFor());
+  assert.equal(err.code, OLLAMA_ERROR_CODES.CONNECTION_ERROR);
+  assert.equal(err.laneSwitchedOff, true);
+  assert.match(err.message, /cloud lane worker-cloud2 is switched off: no cloud call was made/);
+  assert.equal(cloudLaneOffError(`${GATEWAY}/api/chat`, lane, depsFor({ off: [] })), null, 'the lane is on');
+  assert.equal(cloudLaneOffError('http://127.0.0.1:11434/api/chat', lane, depsFor()), null, 'a local model endpoint');
+  assert.equal(cloudLaneOffError(`${GATEWAY}/api/chat`, { AGENT_MANAGER_INSTANCE_ID: 'worker-3090' }, depsFor()), null, 'another lane, which is on');
+  assert.equal(cloudLaneOffError(`${GATEWAY}/api/chat`, {}, { isCloudEndpoint: () => true, isSwitchedOff: () => true }), null, 'not a lane process (dashboard, chat)');
+  assert.equal(cloudLaneOffError(`${GATEWAY}/api/chat`, { ...lane, AGENT_MANAGER_CLOUD_OFF_STOPS_CALLS: 'false' }, depsFor()), null, 'the kill switch');
+  assert.equal(cloudLaneOffError('not a url', lane, depsFor()), null);
+  const broken = { isCloudEndpoint: () => { throw new Error('registry unreadable'); }, isSwitchedOff: () => true };
+  assert.equal(cloudLaneOffError(`${GATEWAY}/api/chat`, lane, broken), null, 'a failing check never breaks a call');
+});
+
+test('postJson and postJsonStream: a switched-off cloud lane sends nothing; switched on again the call goes out', async () => {
+  let hits = 0;
+  const saved = { id: process.env.AGENT_MANAGER_INSTANCE_ID, cloud: guardDeps.isCloudEndpoint, off: guardDeps.isSwitchedOff };
+  let isOff = true;
+  await withServer((req, res) => { hits += 1; req.resume(); req.on('end', () => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"ok":true}\n'); }); }, async (base) => {
+    process.env.AGENT_MANAGER_INSTANCE_ID = 'worker-cloud2';
+    guardDeps.isCloudEndpoint = (origin) => origin === base;
+    guardDeps.isSwitchedOff = () => isOff;
+    try {
+      await assert.rejects(postJson(`${base}/api/chat`, { a: 1 }, 2000), (e) => e.laneSwitchedOff === true && e.code === OLLAMA_ERROR_CODES.CONNECTION_ERROR);
+      await assert.rejects(postJsonStream(`${base}/api/chat`, { a: 1 }, 2000, null, () => {}), (e) => e.laneSwitchedOff === true);
+      assert.equal(hits, 0, 'no request reached the gateway');
+      isOff = false;
+      assert.deepEqual(await postJson(`${base}/api/chat`, { a: 1 }, 2000), { ok: true });
+      assert.equal(hits, 1);
+    } finally {
+      if (saved.id === undefined) delete process.env.AGENT_MANAGER_INSTANCE_ID; else process.env.AGENT_MANAGER_INSTANCE_ID = saved.id;
+      guardDeps.isCloudEndpoint = saved.cloud; guardDeps.isSwitchedOff = saved.off;
+    }
+  });
+});

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Regression: a diff-added test title that starts with two dashes must not break the narrowed node --test run.
 // The two-argument form (--test-name-pattern, <pattern>) exits 9; the equals form runs the test. review-verify.js uses the equals form.
 // Kept in its own file so src/review-verify.test.js does not grow past its size-ratchet cap.

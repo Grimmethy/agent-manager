@@ -39,6 +39,12 @@ Follow the three converted sweeps (`src/redo-supersede-sweep.js`, `src/branch-de
 5. Call `commit()` and save the scan time only after a run with no errors. Unfinished work must be read again.
 6. Honour `AGENT_MANAGER_QUEUE_EVENTS=off` by doing the old full scan on every run and writing no journal files.
 
+## Other consumers
+
+| Consumer name | Module | Reacts to | What it does |
+|---|---|---|---|
+| `size-refactor` | `src/size-refactor-on-merge.js` | `branch_merged` | Measures only the files that changed on the checkout since the commit it saw last, checks them against the size allowlist with the check's own rule, and hands the offenders to `src/size-refactor-filer.js` (one deduped refactor task per file). Mode `AGENT_MANAGER_SIZE_REFACTOR` = `off`, `dry-run` (default: files nothing, records the would-file list) or `on`. Called from the readmit sweep's "main moved" branch; no event means no git call. It has no full-scan safety net: `node src/size-refactor-on-merge.js --catch-up [--apply] [--max-new N]` is the one-pass catch-up, run by a person. State: `size-refactor-on-merge-state.json` and `size-refactor-on-merge.log` in the pipeline dir. |
+
 ## The counter on the dashboard
 
 `/api/summary` carries `queueEvents`: `{ total, byConsumer, lastAt, journalBytes }`, read by `python/dashboard/queue_events_status.py` (two tiny file reads per refresh, no timer, never raises). `total` is how many times a safety-net pass found work no producer announced.

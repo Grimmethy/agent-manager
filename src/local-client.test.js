@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-client.js's detectDegenerate() -- pure and easy to test in
 // isolation, unlike call()/callOnce() which need real (or heavily mocked) HTTP/GPU-

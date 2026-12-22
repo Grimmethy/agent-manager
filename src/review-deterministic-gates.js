@@ -13,6 +13,7 @@ const { decideEmptyApprovalOutcome } = require('./empty-approval-decision.js');
 const { decidePremiseRecheckOutcome } = require('./premise-recheck-decision.js');
 const { isStructuredGroupBChange, looksLikeReadToolCall } = require('./lib/structured-change.js');
 const { logFactCheckAudit } = require('./review-grounding.js');
+const { uncoveredBlockReason } = require('./split-covers.js');
 const {
   isEmptyApprovalSource, isAdvisoryProseSource, isEffectivelyEmpty, validateRelocatedDraftSymbols, verifyDeterministicScriptExtractDraft,
   verifyDeterministicOnePassDecomposeDraft, NON_IMPL_PATTERNS, decodeGroupBContent, namesExtractedPieces,
@@ -148,6 +149,20 @@ function onePassDecomposeGate(ctx) {
     return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
   }
   return null;
+}
+
+// A split whose steps say what they cover (Covers: lines, src/plan-units.js) and leave a parent acceptance line covered by no step is sent back
+// (owner 2026-12-15, row 9 piece 3; src/split-covers.js). Blocked at review: reject-retry-check then redoes the split with this reason, under its
+// existing retry limit. Not applied when the request carries a recorded HUMAN DESIGN DECISION (the reviewer judges the narrowed scope) or when no
+// step has a Covers: line (an older plan).
+function splitCoversGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  const reason = uncoveredBlockReason(task);
+  if (!reason) return null;
+  task.reviewProvider = 'deterministic-split-covers-reject';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
 }
 
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
@@ -340,6 +355,111 @@ function missingAcceptanceGate(ctx) {
   return null;
 }
 
+// Phrases that hand the task's own work to a person instead of doing it (2026-12-09, agent-manager task ...1796786426662).
+const DEFERRED_WORK_RES = [
+  /\b(?:human|manual|owner|operator)[ -]follow[- ]?ups?\b/i,
+  /\bfollow[- ]?ups?\s*:/i,
+  /\bleft (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i,
+];
+
+// "left for the owner" also states what the PROGRAM does with a case it cannot decide (grill bot, review holds, carries): "a question with no task text is left for
+// the owner" is behaviour to build, not work handed over (task ...1797299836607). It is that when a thing the program handles (a question, case, request, row, record,
+// branch, entry, answer, item, verdict, hold, ticket, message) is the subject, in the same clause, of the "left for". "the folder rename is left for the owner" is not.
+const PROGRAM_CASE_LEFT_RE = /\b(?:question|case|request|row|record|branch|entry|answer|item|verdict|hold|ticket|message)s?\b[^.;:]{0,80}\b(?:is|are|stays?|gets?|remains?)\s+left (?:for|to) (?:the )?(?:owner|human|operator|user)\b/i;
+function describesProgramBehaviour(s) { return PROGRAM_CASE_LEFT_RE.test(String(s || '')); }
+
+// The acceptance criteria and acceptance results that defer the task's work to a follow-up, as short strings.
+function deferredWorkLines(task) {
+  const out = [];
+  const seen = (s) => DEFERRED_WORK_RES.some((re) => re.test(s) && !(re === DEFERRED_WORK_RES[2] && describesProgramBehaviour(s)));
+  for (const c of Array.isArray(task.acceptanceCriteria) ? task.acceptanceCriteria : []) {
+    const s = String(c || '');
+    if (seen(s)) out.push(`criterion: ${s.slice(0, 200)}`);
+  }
+  for (const a of Array.isArray(task.acceptanceResults) ? task.acceptanceResults : []) {
+    const s = a && typeof a === 'object' ? String(a.result || a.check || '') : String(a || '');
+    if (seen(s)) out.push(`result: ${s.slice(0, 200)}`);
+  }
+  return out;
+}
+
+function deferredWorkGate(ctx) {
+  const { task, factCheckVerdict, recordModelOutcome } = ctx;
+  // Deferred-work gate (2026-12-09, agent-manager task ...1796786426662): agent-manager-skills-plugin FF-1 "Rename repo" arrived with no ACCEPTANCE; the
+  // planner wrote in-repo criteria that listed the real work (the git remote, the folders) as "human follow-ups", the draft changed one README line and
+  // reported "PASS. Follow-ups: the git remote still points at the claude-skills repo", and three of three votes approved it. A draft whose own
+  // acceptance hands the task's work to a person did not do the task: block before the vote and say the work lies outside the diff, so the task is
+  // re-scoped (needs-clarification) instead of merged as a stand-in. Kill switch AGENT_MANAGER_DEFERRED_WORK_GATE=off.
+  if (String(process.env.AGENT_MANAGER_DEFERRED_WORK_GATE || '').trim().toLowerCase() === 'off') return null;
+  if (resolveSourceName(task) !== 'adhoc' || task.adhocResolution !== 'implemented') return null;
+  const lines = deferredWorkLines(task);
+  if (!lines.length) return null;
+  const reason = `Deterministic gate: deferred-work -- the draft's own acceptance hands part of the task to a follow-up instead of doing it, so the diff does not meet the task (work outside this repo needs a re-scoped task or needs-clarification, not a stand-in diff): ${lines.slice(0, 4).join(' | ')}`.slice(0, 900);
+  task.reviewProvider = 'deterministic-deferred-work';
+  recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
+  appendHistoryEvent(task, 'blocked', reason);
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+}
+
+// The example test file already in a file's folder (the one the redraft note points at), or null.
+// Uses the same listing as review-test-coverage.js: .py -> tests/ or test/ test_*.py; .js/.ts -> same folder, same extension, *.test.*.
+function exampleTestFor(filePath, repoRoot) {
+  const path = require('node:path');
+  const { defaultListFiles } = require('./review-test-coverage.js');
+  const list = defaultListFiles(repoRoot);
+  if (path.posix.extname(filePath) === '.py') {
+    for (const sub of ['tests', 'test']) {
+      const hit = list(sub).find((n) => /^test_.*\.py$/.test(n));
+      if (hit) return `${sub}/${hit}`;
+    }
+    return null;
+  }
+  const dir = path.posix.dirname(filePath);
+  const ext = path.posix.extname(filePath);
+  const hit = list(dir === '.' ? '' : dir).find((n) => /\.test\./.test(n) && path.posix.extname(n) === ext);
+  return hit ? (dir === '.' ? hit : `${dir}/${hit}`) : null;
+}
+
+// ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
+function testCoverageGate(ctx) {
+  const { task, repoRootForCheck, factCheckVerdict, recordModelOutcome } = ctx;
+  // AGENT_MANAGER_REVIEW_TEST_GATE: off | report | enforce, default report (unknown value counts as report).
+  // off: gate does nothing.
+  // report: gate NEVER rejects. Writes on the task record the field testCoverageGate = { mode: 'report', wouldReject, files, reason } and lets review go on.
+  // enforce: rejects (verdict 'blocked', same shape as the other deterministic gates) when the diff needs a test and the task text
+  //   has no 'Tests: none needed because' line. The reason is the redraft note, which names the file and an example test file.
+  // A draft with no diff (a decompose plan, a noop) is not looked at.
+  const envVal = process.env.AGENT_MANAGER_REVIEW_TEST_GATE;
+  const mode = envVal === 'off' ? 'off' : envVal === 'enforce' ? 'enforce' : 'report';
+  if (mode === 'off') return null;
+  // Skip drafts with no diff (decompose plan, noop).
+  const changedFiles = changedFilesOfDiff(task.rawDiff || '');
+  if (changedFiles.length === 0) return null;
+  const { testCoverageVerdict } = require('./review-test-coverage.js');
+  // The override line ('Tests: none needed because ...') is read from the whole task text, not just the title.
+  const taskText = [task.title, task.rawText, task.promptContext && task.promptContext.rawText].filter(Boolean).join('\n');
+  const verdict = testCoverageVerdict({
+    changedFiles: changedFiles.map((f) => ({ path: f, status: 'modified' })),
+    taskText,
+    repoRoot: repoRootForCheck,
+  });
+  const wouldReject = verdict.needsTest;
+  if (mode === 'enforce' && wouldReject) {
+    const file = verdict.files[0];
+    const example = exampleTestFor(file, repoRootForCheck);
+    const folder = require('node:path').posix.dirname(file);
+    const folderName = folder === '.' ? 'the repo root' : folder;
+    const note = `Deterministic gate: this change edits ${file} and brings no test, and ${folderName} has tests for this kind of file${example ? ` (for example ${example})` : ''}. Add or update a test in the same change, following that file. If no test is possible, the task text must say so on a line starting Tests: none needed because`;
+    task.testCoverageGate = { mode: 'enforce', wouldReject: true, rejected: true, files: verdict.files, reason: note };
+    task.reviewProvider = 'deterministic-test-coverage';
+    recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: note });
+    appendHistoryEvent(task, 'blocked', note);
+    return { succeeded: true, verdict: 'blocked', blockedReason: note, blockedStage: 'review', factCheckVerdict };
+  }
+  task.testCoverageGate = { mode, wouldReject, rejected: false, files: verdict.files, reason: verdict.reason };
+  return null;
+}
+
 // ctx: { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim }
 function missingCodeShapeGate(ctx) {
   const { task, factCheck, factCheckVerdict, repoRootForCheck, factCheckExtraRoots, groundingRef, pipelineDir, recordModelOutcome, trimmedImplResponse, effectivelyEmpty, isProposalNotClaim } = ctx;
@@ -388,14 +508,14 @@ function runDeterministicGates(base) {
     return null;
   };
   const ctx = { ...base, isProposalNotClaim };
-  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate], ctx);
+  const early1 = first([ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate], ctx);
   if (early1) return { early: early1 };
   const trimmedImplResponse = (task.implementResponse || '').trim();
   const effectivelyEmpty = isEffectivelyEmpty(trimmedImplResponse);
   const ctx2 = { ...ctx, trimmedImplResponse, effectivelyEmpty };
-  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate], ctx2);
+  const early2 = first([emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, missingCodeShapeGate, testCoverageGate], ctx2);
   if (early2) return { early: early2 };
   return { trimmedImplResponse };
 }
 
-module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, missingCodeShapeGate, runDeterministicGates };
+module.exports = { ungroundedValueGate, revertsPriorFixGate, onePassDecomposeGate, splitCoversGate, scriptExtractGate, emptyOutcomeGate, premiseRecheckGate, nonImplementationGate, fixedLiteralsGate, unaddressedCritiqueGate, missingAcceptanceGate, deferredWorkGate, deferredWorkLines, missingCodeShapeGate, testCoverageGate, runDeterministicGates };

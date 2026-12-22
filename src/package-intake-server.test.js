@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -333,6 +334,33 @@ test('a stop record for a leased task returns 200 and routes to needs-clarificat
   } finally { await srv.close(); }
 });
 
+test('a draft for a task that sits in another project\'s pipeline lands in THAT pipeline\'s queue/review, not the intake server\'s', async () => {
+  const s = setup();
+  const other = path.join(s.dir, 'other-project-pipeline');
+  s.env.AGENT_MANAGER_NODE_PIPELINE_DIRS = other;
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  fs.mkdirSync(path.join(other, 'queue', 'adhoc'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'queue', 'adhoc', 'HUB1-05-x.json'), JSON.stringify({ id: 'HUB1-05-x', title: 'T', status: 'pending' }));
+  const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: pkg });
+    assert.equal(r.status, 200);
+    assert.equal(fs.existsSync(path.join(other, 'queue', 'adhoc', 'HUB1-05-x.json')), false, 'the original is replaced');
+    const landed = JSON.parse(fs.readFileSync(path.join(other, 'queue', 'review', 'HUB1-05-x.json'), 'utf8'));
+    assert.equal(landed.status, 'needs-review');
+    assert.equal(fs.existsSync(path.join(s.env.AGENT_MANAGER_PIPELINE_DIR, 'queue', 'review', 'HUB1-05-x.json')), false, 'nothing is filed in the intake server\'s own review queue');
+  } finally { await srv.close(); }
+});
+
+test('pipelineOfOriginal reads the pipeline from <pipeline>/queue/<sub>/<name>.json and falls back for any other shape', () => {
+  const { pipelineOfOriginal } = require('./package-intake-server.js');
+  assert.equal(pipelineOfOriginal('/p/proj-pipeline/queue/adhoc/t.json', '/fb'), '/p/proj-pipeline');
+  assert.equal(pipelineOfOriginal('/p/proj-pipeline/queue/pending/t.json', '/fb'), '/p/proj-pipeline');
+  assert.equal(pipelineOfOriginal('/p/proj-pipeline/other/adhoc/t.json', '/fb'), '/fb');
+  assert.equal(pipelineOfOriginal('/t.json', '/fb'), '/fb');
+});
+
 test('a normal record still lands in queue/review unchanged: no regression for the draft path', async () => {
   const s = setup();
   lendLease('HUB1-05-x', 'grimm', { env: s.env });
@@ -463,4 +491,128 @@ test('another path under /code is still a 404 and the existing POST /package rou
     assert.equal((await call(srv.port, { method: 'GET', url: '/code', token: s.token, headers: { 'X-Node-Id': 'grimm' } })).status, 404);
     assert.equal((await call(srv.port, { token: s.token, body: s.pkg })).status, 200);
   } finally { await srv.close(); }
+});
+
+// --- FF-10: a package from a node holding a live dispatch claim is accepted, and its dispatch entry is removed ---
+
+const crypto = require('node:crypto');
+const { recordHeartbeat } = require('./node-registry.js');
+const { writeQueue, readQueue } = require('./dispatch-queue-store.js');
+
+function withDispatchQueue(entries, fn) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'intake-dispatch-')), 'dispatch-queue.json');
+  const saved = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = file;
+  const restore = () => { if (saved === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = saved; };
+  const done = (v) => { restore(); return v; };
+  try {
+    if (entries) writeQueue(entries.map((e) => ({ id: crypto.randomUUID(), project: 'p', laneTypes: ['node'], size: 'normal', reason: 'r', ...e })));
+    const out = fn(file);
+    return out && typeof out.then === 'function' ? out.then(done, (e) => { restore(); throw e; }) : done(out);
+  } catch (e) { restore(); throw e; }
+}
+const claimed = () => { const at = new Date().toISOString(); return { claimedBy: 'grimm', claimedAt: at, takenAt: at }; };
+
+test('a draft from a node with a live dispatch claim (no lease row) is filed in review and its dispatch entry is removed', async () => {
+  const s = setup();
+  recordHeartbeat({ id: 'grimm' }, s.env, Date.now());
+  seedOriginal(s, 'pending');
+  const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  await withDispatchQueue([{ taskId: 'HUB1-05-x', ...claimed() }, { taskId: 'other-task' }], async () => {
+    const srv = await start(s);
+    try {
+      const r = await call(srv.port, { token: s.token, body: pkg });
+      assert.equal(r.status, 200);
+      assert.equal(JSON.parse(fs.readFileSync(reviewFile(s), 'utf8')).status, 'needs-review');
+      assert.deepEqual(readQueue().map((e) => e.taskId), ['other-task']);
+      assert.equal(leaseFor('HUB1-05-x', s.env), null, 'no lease row is created');
+    } finally { await srv.close(); }
+  });
+});
+
+test('a stop record from a node with a live dispatch claim goes to needs-clarification and its dispatch entry is removed', async () => {
+  const s = setup();
+  recordHeartbeat({ id: 'grimm' }, s.env, Date.now());
+  seedOriginal(s, 'adhoc');
+  const pkg = buildRecordPackage({ record: STOP_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  await withDispatchQueue([{ taskId: 'HUB1-05-x', ...claimed() }], async () => {
+    const srv = await start(s);
+    try {
+      const r = await call(srv.port, { token: s.token, body: pkg });
+      assert.equal(r.status, 200);
+      assert.equal(fs.existsSync(needsClarificationFile(s)), true);
+      assert.deepEqual(readQueue(), []);
+    } finally { await srv.close(); }
+  });
+});
+
+test('a dispatch claim held by another node, a stale claim and a claim-less task are each a 409 and nothing is filed', async () => {
+  const cases = [
+    { name: 'another node', entries: [{ taskId: 'HUB1-05-x', claimedBy: 'other', claimedAt: new Date().toISOString(), takenAt: new Date().toISOString() }], seen: Date.now() },
+    { name: 'stale heartbeat', entries: [{ taskId: 'HUB1-05-x', ...claimed() }], seen: Date.now() - 3600 * 1000 },
+    { name: 'no entry', entries: [{ taskId: 'unrelated' }], seen: Date.now() },
+  ];
+  for (const c of cases) {
+    const s = setup();
+    recordHeartbeat({ id: 'grimm' }, s.env, c.seen);
+    recordHeartbeat({ id: 'other' }, s.env, Date.now());
+    const original = seedOriginal(s, 'pending');
+    const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+    await withDispatchQueue(c.entries, async () => {
+      const srv = await start(s);
+      try {
+        const r = await call(srv.port, { token: s.token, body: pkg });
+        assert.equal(r.status, 409, c.name);
+        assert.equal(fs.existsSync(original), true, c.name);
+        assert.equal(fs.existsSync(reviewFile(s)), false, c.name);
+        assert.equal(readQueue().length, c.entries.length, c.name);
+      } finally { await srv.close(); }
+    });
+  }
+});
+
+test('a draft that arrives under a lent lease also removes a leftover dispatch entry for the task', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  seedOriginal(s, 'pending');
+  const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  await withDispatchQueue([{ taskId: 'HUB1-05-x' }], async () => {
+    const srv = await start(s);
+    try {
+      assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+      assert.deepEqual(readQueue(), []);
+    } finally { await srv.close(); }
+  });
+});
+
+test('a task with no dispatch entry leaves the queue file untouched', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  seedOriginal(s, 'pending');
+  const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  await withDispatchQueue([{ taskId: 'someone-else' }], async (file) => {
+    const past = new Date('2020-01-01T00:00:00Z');
+    fs.utimesSync(file, past, past);
+    const before = fs.statSync(file).mtimeMs;
+    const srv = await start(s);
+    try {
+      assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+      assert.equal(fs.statSync(file).mtimeMs, before);
+    } finally { await srv.close(); }
+  });
+});
+
+test('an unreadable dispatch queue file never fails the intake: the draft is still filed', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  seedOriginal(s, 'pending');
+  const pkg = buildRecordPackage({ record: DRAFT, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) });
+  await withDispatchQueue(null, async (file) => {
+    fs.writeFileSync(file, '{not json');
+    const srv = await start(s);
+    try {
+      assert.equal((await call(srv.port, { token: s.token, body: pkg })).status, 200);
+      assert.equal(fs.existsSync(reviewFile(s)), true);
+    } finally { await srv.close(); }
+  });
 });

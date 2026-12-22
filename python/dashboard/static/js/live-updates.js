@@ -33,9 +33,9 @@ const LIVE_STREAM_URL = '/api/stream';
 const LIVE_EVENTS = ['snapshot', 'counts-changed', 'workers-changed', 'branches-changed', 'plugins-changed', 'plugin-states-changed', 'plugin-changed', 'pipeline-state-changed', 'project-build-changed', 'brain-dump-changed', 'hygiene-changed', 'branch-list-changed', 'task-records-changed', 'memory-changed', 'touchpoints-changed', 'worker-panels-changed', 'settings-changed', 'benchmark-changed', 'hardware-changed', 'tokenfold-changed', 'reports-changed', 'discovery-changed', 'project-changed'];
 const FALLBACK_POLL_MS = 5000;                  // the ONLY interval left: the full refresh while the stream is closed
 // Tabs that manage their own rendering and are never redrawn by a refresh (they keep a half-typed note, an iframe, an open folder, a click in flight).
-const SELF_RENDERING_TABS = ['project', 'brain-dump', 'filed', 'hygiene', 'promptforge', 'adforge', 'scriptforge', 'concepts', 'branches'];
+const SELF_RENDERING_TABS = ['schedule', 'wikilinks', 'concerns', 'questions', 'project', 'brain-dump', 'filed', 'hygiene', 'promptforge', 'adforge', 'scriptforge', 'concepts', 'branches'];
 // Every tab with its own renderer; anything else is a plain queue-state tab (renderQueueTab), whose content is exactly what counts-changed announces.
-const NON_QUEUE_TABS = ['workers', 'hardware', 'models', 'joblist', 'plugins', 'deepdive', 'discovery', 'branches', 'reports', 'tokenfold', 'promptforge', 'adforge',
+const NON_QUEUE_TABS = ['schedule', 'wikilinks', 'concerns', 'questions', 'failures', 'workers', 'hardware', 'models', 'joblist', 'plugins', 'deepdive', 'discovery', 'branches', 'reports', 'tokenfold', 'promptforge', 'adforge',
   'scriptforge', 'adhoc', 'concepts', 'filed', 'hygiene', 'project', 'brain-dump', 'triggers'];
 
 // Tabs that show data derived from what each event announces, beyond the queue-state tabs: the completed-task and queue-record lists (counts-changed), the workers' ledgers, indexes and the
@@ -54,6 +54,29 @@ const DISCOVERY_DRIVEN_TABS = ['deepdive', 'discovery'];              // discove
 // modal: refresh the open task-detail modal if it is watching a live task (the page glue does nothing when none is armed)
 const NO_PLAN = Object.freeze({ summary: false, plugins: false, nav: false, main: false, branches: false, panels: false, kick: false, modal: false, touchpoints: false });
 const PANEL_TABS = ['project', 'brain-dump', 'hygiene'];                                          // self-rendering tabs that refresh their own panels: the Project tab (pipeline-state-changed, project-build-changed) the Brain Dump tab (brain-dump-changed) and the Hygiene tab (hygiene-changed, plus the queue's counts-changed and branches-changed, which its inventory joins)
+
+// The live channel's mode from an EventSource readyState: 'sse' while OPEN (1), 'polling' otherwise.
+// CONNECTING (0) maps to 'polling' too: the browser is still retrying, so the page is not on the stream yet.
+function channelMode(readyState) { return readyState === 1 ? 'sse' : 'polling'; }
+
+const CHANNEL_LABELS = { sse: 'SSE', polling: 'polling' };
+
+// Shows the channel mode in a small chip right after the status element. Browser-only: a no-op without a document
+// or without the status element (the chip is created in JS, next to 'pipeline-status', on first use).
+function setChannelChip(mode) {
+  if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return;
+  let chip = document.getElementById('live-channel-chip');
+  if (!chip) {
+    const statusEl = document.getElementById('pipeline-status');
+    if (!statusEl || !statusEl.parentNode) return;
+    chip = document.createElement('span');
+    chip.id = 'live-channel-chip';
+    chip.className = 'live-channel-chip';
+    statusEl.parentNode.insertBefore(chip, statusEl.nextSibling);
+  }
+  chip.textContent = CHANNEL_LABELS[mode] || mode;
+  chip.setAttribute('data-channel', mode);
+}
 
 function isSelfRenderingTab(tab) { return SELF_RENDERING_TABS.includes(tab); }
 
@@ -160,6 +183,7 @@ function startLiveUpdates(deps) {
   const clearIntervalFn = deps.clearIntervalFn || clearInterval;
   const pollMs = deps.pollMs || FALLBACK_POLL_MS;
   const status = (text) => { if (deps.setStatus) deps.setStatus(text); };
+  const channel = (mode) => { if (deps.setChannel) deps.setChannel(mode); else setChannelChip(mode); };
   let closed = false;
   let fallbackTimer = null;
   let running = false;
@@ -206,7 +230,7 @@ function startLiveUpdates(deps) {
 
   function enterFallback() {
     if (fallbackTimer || closed) return;
-    status('disconnected (polling)');
+    status('stream unavailable — polling fallback');
     fallbackTimer = setIntervalFn(() => { Promise.resolve(deps.poll()).catch(() => {}); }, pollMs);
   }
 
@@ -217,9 +241,10 @@ function startLiveUpdates(deps) {
     enterFallback();
   }
   if (stream) {
-    stream.addEventListener('open', () => status('connected'));
+    stream.addEventListener('open', () => { status('connected'); channel(channelMode(stream.readyState)); });
     stream.addEventListener('error', () => {
       status('disconnected');
+      channel(channelMode(stream.readyState));
       if (stream.readyState === 2) enterFallback();     // CLOSED: the server said no (404) or the browser gave up; the browser keeps retrying while it is CONNECTING
     });
     for (const name of LIVE_EVENTS) {
@@ -244,5 +269,5 @@ function startLiveUpdates(deps) {
 
 if (typeof module !== 'undefined') module.exports = {
   LIVE_STREAM_URL, LIVE_EVENTS, FALLBACK_POLL_MS, SELF_RENDERING_TABS, NON_QUEUE_TABS, COUNT_DRIVEN_TABS, PANEL_DRIVEN_TABS, PANEL_TABS, SETTINGS_DRIVEN_TABS, BENCHMARK_DRIVEN_TABS, HARDWARE_DRIVEN_TABS, TOKENFOLD_DRIVEN_TABS, REPORTS_DRIVEN_TABS, DISCOVERY_DRIVEN_TABS, NO_PLAN,
-  isSelfRenderingTab, isQueueTab, planForEvent, mergePlans, isEmptyPlan, startLiveUpdates,
+  isSelfRenderingTab, isQueueTab, planForEvent, mergePlans, isEmptyPlan, startLiveUpdates, channelMode,
 };

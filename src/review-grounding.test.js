@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-grounding.js: the grounding + fact-check stage moved out of runReview (P6.3b). Unit tests per function, plus end-to-end calls
 // through reviewTask() that pin the arguments the call site passes (a missing argument is swallowed by the stage's try/catch blocks).

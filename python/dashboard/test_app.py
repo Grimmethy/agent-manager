@@ -11,6 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+# Trigger the live-checkout guard before importing app (which reads env/registry files)
+import test_support  # noqa: E402 F401
+
 import app  # noqa: E402
 
 

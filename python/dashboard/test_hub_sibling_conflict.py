@@ -202,5 +202,42 @@ class TestHubSiblingConflict(ApplyLockTestMixin, unittest.TestCase):
                 p.stop()
 
 
+class TestSeparateBranchPieceSiblingConflicts(unittest.TestCase):
+    """FF-3: with pieces on separate branches, only dependency or file-overlap siblings count."""
+
+    def _branches(self, deps=None):
+        hub = {
+            "id": "hub-x",
+            "pieceBranches": {"p1": "agent/a", "p2": "agent/b"},
+            "subTasks": [
+                {"id": "p1"},
+                {"id": "p2", **({"dependsOn": deps} if deps else {})},
+            ],
+        }
+        return [{"branch": "agent/a", "hub": hub}, {"branch": "agent/b", "hub": hub}]
+
+    def _annotate(self, branches, files, will_conflict=True):
+        import app_branch_helpers as h
+        fake = {"willConflict": will_conflict, "conflictFiles": [], "checked": True}
+        with mock.patch.object(h, "_branch_changed_files", side_effect=lambda r, m, br: files[br]), \
+                mock.patch.object(h, "_check_sibling_conflict", return_value=fake) as chk:
+            h._annotate_hub_sibling_conflicts("/nonexistent", branches)
+        return {b["branch"]: b["hubSiblingConflicts"] for b in branches}, chk
+
+    def test_independent_pieces_have_no_sibling_conflict(self):
+        res, chk = self._annotate(self._branches(), {"agent/a": {"x.js"}, "agent/b": {"y.js"}})
+        self.assertEqual(res, {"agent/a": [], "agent/b": []})
+        chk.assert_not_called()
+
+    def test_overlapping_files_conflict(self):
+        res, _ = self._annotate(self._branches(), {"agent/a": {"x.js"}, "agent/b": {"x.js"}})
+        self.assertEqual(res, {"agent/a": ["agent/b"], "agent/b": ["agent/a"]})
+
+    def test_dependent_piece_is_held_behind_its_prerequisite(self):
+        res, _ = self._annotate(self._branches(deps=["p1"]),
+                                {"agent/a": {"x.js"}, "agent/b": {"y.js"}}, will_conflict=False)
+        self.assertEqual(res, {"agent/a": [], "agent/b": ["agent/a"]})
+
+
 if __name__ == "__main__":
     unittest.main()

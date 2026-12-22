@@ -1,0 +1,17 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 11500 },
+  "upstreamPort": 11501,
+  "llamaServerBin": "/path/to/llama-server",
+  "keepAlive": "stored and reported only; the supervisor never unloads on a clock",
+  "models": {
+    "example-model:tag": {
+      "blobPath": "/path/to/models/blobs/sha256-<digest>",
+      "ctxSize": 8192,
+      "gpuLayers": 99,
+      "mmap": true,
+      "cacheTypeK": "f16",
+      "cacheTypeV": "f16",
+      "extraArgs": []
+    }
+  }
+}

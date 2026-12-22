@@ -1178,3 +1178,43 @@ test('gate-override: a docs-only override does not suppress a forbidden-path fin
   const p = adhocDiffSubstanceProblem(t, editDiff('src/protected.js'));
   assert.equal(p.code, 'forbidden-path');
 });
+
+// 2026-12-04 (adhoc-ff-3-3b-3b-cleanup-entry-on-task-state-change-1796383549307, blocked on `diff touches scripts/local-worker.sh (matches forbidden
+// "scripts/local-worker.sh") -- the task explicitly says not to`): the task body opens "In scripts/local-worker.sh, when task moves ...:" and puts its edit
+// verb in the list after the colon; the lane's own plan caution about ONE block of that file ("Do not touch the 3a claim block at scripts/local-worker.sh:1104")
+// then banned the whole file.
+const COLON_LIST_TEXT = [
+  'Repo: agent-manager.',
+  '',
+  'In scripts/local-worker.sh, when task moves to review/done/blocked:',
+  '- Remove its entry from dispatch queue (if present) using writeQueue with filtered entries',
+  '- Trigger: Task state change event (when task moves stage)',
+].join('\n');
+const COLON_LIST_PLAN = '1. Add the cleanup after the stage move.\nDo not touch the 3a claim block at `scripts/local-worker.sh:1104`.';
+
+test('extractDeclaredTargets: a leading "In <path>, ...:" clause whose edit verb is in the list after the colon names the target', () => {
+  const t = { ...adhoc(COLON_LIST_TEXT, COLON_LIST_PLAN), title: 'FF-3/3b 3b: Cleanup entry on task state change' };
+  assert.ok(extractDeclaredTargets(t, COLON_LIST_PLAN).includes('scripts/local-worker.sh'));
+});
+
+test('forbidden-path: a plan caution about one block of the task body\'s own "In <path>, ...:" target does not ban the file', () => {
+  const t = { ...adhoc(COLON_LIST_TEXT, COLON_LIST_PLAN), title: 'FF-3/3b 3b: Cleanup entry on task state change' };
+  assert.equal(adhocDiffSubstanceProblem(t, editDiff('scripts/local-worker.sh')), null);
+});
+
+test('forbidden-path: "Edit src/a.js. Do not touch src/b.js" still blocks a diff on src/b.js', () => {
+  const t = adhoc('Edit src/a.js. Do not touch src/b.js.');
+  const p = adhocDiffSubstanceProblem(t, editDiff('src/b.js'));
+  assert.equal(p && p.code, 'forbidden-path');
+  assert.match(p.reason, /src\/b\.js/);
+});
+
+test('extractDeclaredTargets: the colon-list rule stays narrow -- no list, a restriction-only list, or a verb outside the list adds nothing', () => {
+  const isTarget = (raw) => extractDeclaredTargets(adhoc(raw), '').includes('scripts/x.sh');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\n- Do not remove the claim block'), 'a list item that is a restriction never supplies the verb');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\nThe queue is described in the docs. Remove nothing.'), 'only list items directly after the colon count');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\n- Trigger: a task stage event'), 'a list with no edit verb adds nothing');
+  assert.ok(isTarget('In scripts/x.sh, when task moves:\n- Trigger: on change\n- Remove its entry'), 'a later item in the same list supplies the verb');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves:\nA note about the queue.\n- Remove its entry'), 'a list that starts after a plain line is not the colon clause\'s list');
+  assert.ok(!isTarget('In scripts/x.sh, when task moves.\n- Remove its entry'), 'without the colon the next list is not read');
+});

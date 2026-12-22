@@ -26,7 +26,7 @@ const { isArchivedDirName } = require('./lib/archived-dirs.js');
 // `res.json({ ok: true })`, `r.json()`, `resp.json()` in the code a draft quotes in its `find` text were read as a cited
 // file "res.json" that does not exist and blocked the draft pre-critique. No whitespace is allowed before the paren, so
 // prose like "see foo.js (the helper)" still matches.
-const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|py|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
+const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|rs|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
 const RELATIONSHIP_RE = /`([^`]+)`\s+(?:imports?|calls?|reads?\s+from|uses?)\s+`?([A-Za-z0-9_.]+)`?/gi;
 
 function extractFilePaths(text) {
@@ -179,7 +179,7 @@ function findByBasename(root, basename, maxResults = 10) {
 //                 a single match under an extraRoot when the bare walk was ambiguous)
 // A non-'exact' hit is still a REAL file -- just cited with an imprecise path. Callers use
 // resolvedVia to treat that as a citation nit, not fabrication.
-function resolveAgainstRepoDetailed(repoRoot, candidatePath, extraRoots = []) {
+function resolveAgainstRepoDetailed(repoRoot, candidatePath, extraRoots = [], gitRef) {
   const normalized = candidatePath.replace(/\\/g, '/').replace(/^\.?\//, '');
 
   const exact = path.join(repoRoot, normalized);
@@ -188,6 +188,27 @@ function resolveAgainstRepoDetailed(repoRoot, candidatePath, extraRoots = []) {
   for (const r of extraRoots) {
     const full = path.join(repoRoot, r, normalized);
     if (fs.existsSync(full)) return { resolvedPath: full, resolvedVia: 'prefix' };
+  }
+
+  // A file that exists only on a stacked task's hub branch (not in the working tree): check the
+  // git object database at the given ref. Any git failure falls through to the not-found result.
+  if (typeof gitRef === 'string' && gitRef.trim() && !gitRef.trim().startsWith('-')) {
+    const { execFileSync } = require('child_process');
+    let refOk = false;
+      try {
+        execFileSync('git', ['rev-parse', '--verify', '--quiet', gitRef], { cwd: repoRoot, stdio: 'ignore' });
+        refOk = true;
+      } catch (e) {
+        // ref unknown -- fall through to the basename walk and not-found result.
+      }
+      if (refOk) {
+        try {
+          execFileSync('git', ['cat-file', '-e', gitRef + ':' + normalized], { cwd: repoRoot, stdio: 'ignore' });
+          return { resolvedPath: path.join(repoRoot, normalized), resolvedVia: 'hub-branch' };
+        } catch (e) {
+          // file not present at that ref -- fall through.
+        }
+      }
   }
 
   const basename = path.basename(normalized);
@@ -233,7 +254,7 @@ function checkFilePaths(text, repoRoot, extraRoots = [], ref) {
         // could not confirm against the stacked ref -- fall through to the working-tree check below.
       }
     }
-    const { resolvedPath, resolvedVia, candidates } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath, resolvedVia, candidates } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, ref);
     return { claimedPath, exists: !!resolvedPath, resolvedPath, resolvedVia, candidates: candidates || [] };
   });
 }
@@ -505,7 +526,8 @@ const PLACEHOLDER_RE = /placeholder|example\.(?:com|org|net)|\bTODO\b|\bFIXME\b|
 // 2026-11-02 (stalled-task loop: intakereel annotated module constants such as `RULES: dict[str, bool] = {`, a deploy script's `readonly NAME=` / `export NAME=`): the
 // declaration also counts with a Python type annotation between the name and the `=` (`[^=\n]` keeps a `==` comparison and a dict entry out) and with the shell
 // keywords export / readonly / local / declare [-flags] (and `export const`) in front. The identifier must still be the first real token on the added line.
-const NEW_DECLARATION_RE = /^\+\s*(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
+// 2026-12-04 (grimm FF-8: `+if ! TRUST_OUT="$(...)"; then`): a shell assignment right after a leading `if`, `elif`, `while`, `until` or `!` (with an optional `!` after the keyword) is a declaration too; a name that is only read ($NAME) is still not.
+const NEW_DECLARATION_RE = /^\+\s*(?:(?:if|elif|while|until)\s+(?:!\s*)?|!\s*)?(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
 
 function extractNewlyDeclaredIdentifiers(text) {
   return new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));
@@ -544,7 +566,10 @@ function extractTemplatePlaceholders(text) {
 // `function f(url, env = process.env) { ... env.NAME ... }` (lanes.js isSlowEndpoint, capability-ledger.js, transient-retry.js). `\benv\.` still
 // matches process.env.NAME (a word boundary sits between '.' and 'e'); `myenv.NAME` does not match. A replay of all 41 historic ungrounded-field
 // blocks (2026-10-19) found none this widening would have exempted: it is about the live idiom, not past blocks.
+// 2026-12-14 (yield loop FF-2 review): a name read through a helper that is handed the environment -- setting(env, 'NAME') -- or held in a
+// `..._ENV = 'NAME'` constant is defined by the diff too; neither form is a `.env.` access or a `NAME =` declaration.
 const ENV_READ_RE = /(?:\benv\.|\benv\[\s*['"`]|\benv\.get\(\s*['"]|os\.environ\[\s*['"]|os\.environ\.get\(\s*['"]|(?:os\.)?getenv\(\s*['"])([A-Z][A-Z0-9]*_[A-Z0-9_]+)|\$\{([A-Z][A-Z0-9]*_[A-Z0-9_]+):?[-=]/g;
+const ENV_NAME_HANDED_RE = /(?:\(\s*(?:process\.)?env\s*,\s*|\b[A-Z0-9_]*_ENV\s*=\s*)['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/g;
 
 function extractEnvReadIdentifiers(text) {
   const out = new Set();
@@ -553,6 +578,7 @@ function extractEnvReadIdentifiers(text) {
     if (DIFF_META_RE.test(line)) { inDiff = true; continue; }
     if (!inDiff || !line.startsWith('+') || line.startsWith('+++')) continue;
     for (const m of line.matchAll(ENV_READ_RE)) out.add(m[1] || m[2]);
+    for (const m of line.matchAll(ENV_NAME_HANDED_RE)) out.add(m[1]);
   }
   return out;
 }
@@ -766,21 +792,27 @@ function stripVendoredDiffSections(text) {
   }).join('\n');
 }
 
-function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
+const { isCodeAddressUrl, extractStdlibConstants } = require('./fact-check-exemptions.js');
+
+function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared) {
   if (!sourceText) return [];
   const flags = [];
   const scannableText = stripUnchangedDiffLines(stripVendoredDiffSections(draftText));
   const testFixtureUrls = urlsOnlyInAddedTestFiles(draftText);
-  const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
+  if (newlyDeclared === undefined) {
+    newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
+  }
   const envReads = extractEnvReadIdentifiers(draftText);
   const testFixtureFields = fieldsOnlyInAddedTestFiles(draftText);
   const echoMarkers = extractEchoMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
+  const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
 
   const urls = [...new Set(scannableText.match(URL_RE) || [])];
   for (const raw of urls) {
     const url = raw.replace(/[.,;:]+$/, ''); // strip trailing sentence punctuation
     if (PLACEHOLDER_RE.test(url)) continue;
+    if (isCodeAddressUrl(url)) continue;   // a template the code fills in, or this machine's loopback address: code, not a cited fact
     if (testFixtureUrls.has(url)) continue;
     if (sourceText.includes(url)) continue;
     if (isNamedServiceUrl(url, sourceText)) continue;
@@ -797,6 +829,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
     if (echoMarkers.has(field)) continue;
     if (templatePlaceholders.has(field)) continue;
     if (isPlatformConstant(field)) continue;
+    if (stdlibConstants.has(field)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
     flags.push({ type: 'ungrounded-field', detail: field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
@@ -816,9 +849,9 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref) {
 // pre-flight citation gate on a perfectly legitimate citation of a real file in the
 // same sentence). Also restricts the extension to real file extensions so generic
 // words ("com", "net", "org") can never read as "a path".
-const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
+const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|rs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
 
-function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = []) {
+function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = [], gitRef) {
   const warnings = [];
   const unconfirmedCitations = [];
   // No grounding material -> nothing to strip, but the symbol-presence warning below reads the REPO (not sourceText), and local-draft's pre-filter calls
@@ -860,7 +893,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
       const fileContents = new Map();
       for (const claimedPath of citedPaths) {
         try {
-          const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+          const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
           if (resolvedPath) fileContents.set(claimedPath, fs.readFileSync(resolvedPath, 'utf8'));
         } catch { /* unreadable/unresolvable -> fail-open, no warning */ }
       }
@@ -869,7 +902,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
         // File-path identifiers are not symbols: they carry a separator, end in a real
         // file extension, or ARE one of the draft's own cited paths.
         if (identifier.includes('/') || identifier.includes('\\')) continue;
-        if (/\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)$/.test(identifier)) continue;
+        if (/\.(?:js|jsx|ts|tsx|mjs|cjs|rs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)$/.test(identifier)) continue;
         if (citedPaths.includes(identifier)) continue;
         // The cited file = the file:line citation on the SAME line as the identifier
         // (an identifier far from any citation has no cited file to check against).
@@ -904,7 +937,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
 // CREATE targets are deliberately excluded (extractCreateModeTargets) for the same reason
 // checkDraft excludes them: a path that doesn't exist YET is the normal, correct shape for
 // a create claim, not fabrication.
-function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
+function preValidateCitedPaths(draftText, repoRoot, extraRoots = [], gitRef) {
   const failures = [];
   const createModeTargets = extractCreateModeTargets(draftText);
 
@@ -918,7 +951,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
     const claimedLine = parseInt(token.slice(lastColon + 1), 10);
     seenPaths.add(claimedPath);
     if (createModeTargets.has(claimedPath)) continue;
-    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) {
       failures.push(`fabricated path: ${token}`);
       continue;
@@ -937,7 +970,7 @@ function preValidateCitedPaths(draftText, repoRoot, extraRoots = []) {
 
   for (const claimedPath of barePaths) {
     if (seenPaths.has(claimedPath) || createModeTargets.has(claimedPath)) continue;
-    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots);
+    const { resolvedPath } = resolveAgainstRepoDetailed(repoRoot, claimedPath, extraRoots, gitRef);
     if (!resolvedPath) failures.push(`fabricated path: ${claimedPath}`);
   }
 
@@ -1039,8 +1072,9 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
   const rawFileChecks = checkFilePaths(draftText, repoRoot, extraRoots, ref);
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
-  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref);
-  const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots);
+  const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
+  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared);
+  const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
   if (unconfirmedCitations.length > 0) {
@@ -1250,6 +1284,7 @@ module.exports = {
   urlsOnlyInAddedTestFiles,
   extractEnvReadIdentifiers,
   fieldsOnlyInAddedTestFiles,
+  extractNewlyDeclaredIdentifiers,
   checkDraft,
   checkFilePaths,
   checkRelationships,

@@ -18,9 +18,10 @@ function messageFor(result, stored) {
   const sha = String(result.headSha || '').slice(0, 9);
   const tests = result.checked.filter((c) => c.kind === 'tests');
   const statics = result.checked.filter((c) => c.kind === 'static');
-  const red = result.checked.filter((c) => !c.ok);
+  const red = result.checked.filter((c) => !c.ok && !/size/i.test(c.what));
+  const sizeViolations = result.checked.filter((c) => !c.ok && /size/i.test(c.what));
   const ran = result.checked.length
-    ? `${tests.length} test run(s) and ${statics.length} static scan(s) ran on ${sha}: ${red.length ? `${red.length} red (${red.map((c) => c.what).join('; ')})` : 'all green'}`
+    ? `${tests.length} test run(s) and ${statics.length} static scan(s) ran on ${sha}: ${red.length ? `${red.length} red (${red.map((c) => c.what).join('; ')})` : 'all green'}${sizeViolations.length ? `; ${sizeViolations.length} size violation(s) (not a failure)` : ''}`
     : `nothing ran on ${sha}`;
   const docs = result.docsOnly ? ' The branch changes only documentation.' : '';
   const gaps = result.notRun.length ? ` Not run: ${result.notRun.join('; ')}.` : '';

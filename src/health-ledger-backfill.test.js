@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // health-ledger-backfill.js: one row per missing day, from a seeded model-stats.db and a pipeline-history.log, through the REAL schema (health-ledger-schema.js).
 // The fixture DB uses the real model_calls column names (model-stats-db.js DDL); the CLI tests spawn the real entry point.

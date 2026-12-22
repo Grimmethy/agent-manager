@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/idle-cost-audit.py is the repeatable form of the ADR-0024 S2 measurement. It reads /proc, so the test hands it a FAKE /proc
 // tree (--proc-root) and adds processes to it while it samples:

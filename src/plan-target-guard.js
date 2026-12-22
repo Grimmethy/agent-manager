@@ -27,6 +27,8 @@
 
 const { extractDeclaredTargets } = require('./adhoc-diff-sanity.js');
 const { checkFilePaths } = require('./fact-checker.js');
+const fs = require('fs');
+const path = require('path');
 
 // Plain-prose create-mode signal: extractDeclaredTargets has no structured mode:"create"
 // marker to read (unlike a Group-B JSON diff), so a declared target that doesn't exist
@@ -57,6 +59,44 @@ const BROAD_CREATE_DIRECT_RE = /\b(?:make|makes|making|generate|generates|genera
 // 2026-11-18: "the new file <path>" / "a new <path>" / "this new <path>" -- noun-phrase framing where the path IS the thing being introduced.
 const NEW_FILE_NOUN_PHRASE_RE = /\b(?:the|a|an|this|that|our|my|its)\s+new\s+file[\s,:;(`'\"*_-]*$/i;
 const isCreateVerbBefore = (before) => CREATE_FILE_VERBS_RE.test(before) || WRITE_FILE_PHRASE_RE.test(before) || BROAD_CREATE_DIRECT_RE.test(before) || NEW_FILE_NOUN_PHRASE_RE.test(before);
+
+// Explicit create marking: a plan can say "create <path>" or "mark <path> as create" to
+// declare that a non-existent target is intended to be created, not edited. This is the
+// structured form of the same signal that isCreateVerbBefore / isExistenceAck provide as
+// heuristics: the author is telling the guard directly. Recognized at every mention so a
+// plan like "create src/a.js, create src/b.js" exempts both, and a plan like "mark
+// src/x.md as create" exempts just x.md. The path is extracted by stripping surrounding
+// punctuation/backticks/quotes and normalizing whitespace -- same shape as extractDeclaredTargets'
+// path extraction, not a new convention.
+//
+// 2026-12-09 (this task: prior-art-writer.js blocked as missing-file despite plan saying
+// "create prior-art-writer.js"): the guard must consult this set before the existence
+// check so a legitimately new file is not rejected as a missing-file error.
+const EXPLICIT_CREATE_RE = /\b(?:create|mark)\s+[`'"\*_-]*([a-zA-Z0-9_./][a-zA-Z0-9_./\-]*)[`'"\*_-]*\s*(?:as\s+create)?/gi;
+const EXPLICIT_CREATE_AS_CREATE_RE = /\bmark\s+[`'"\*_-]*([a-zA-Z0-9_./][a-zA-Z0-9_./\-]*)[`'"\*_-]*\s+as\s+create/i;
+
+function extractExplicitCreates(planText) {
+  const creates = new Set();
+  if (!planText) return creates;
+  // First pass: "mark <path> as create" -- full phrase match
+  let m;
+  const asCreateRe = new RegExp(EXPLICIT_CREATE_AS_CREATE_RE.source, 'gi');
+  while ((m = asCreateRe.exec(planText)) !== null) {
+    creates.add(m[1]);
+  }
+  // Second pass: "create <path>" -- broader, catches "create src/x.js", "create `src/x.js`",
+  // "create src/x.js as create" (idempotent with the first pass). We exclude matches that
+  // already landed via the "mark ... as create" pass to avoid double-counting, but since
+  // this is a Set that is harmless either way.
+  const createRe = new RegExp(EXPLICIT_CREATE_RE.source, 'gi');
+  while ((m = createRe.exec(planText)) !== null) {
+    // Skip if this match is part of a "mark X as create" phrase (the "mark" word precedes)
+    const before = planText.slice(Math.max(0, m.index - 10), m.index);
+    if (/\bmark\b/.test(before)) continue;
+    creates.add(m[1]);
+  }
+  return creates;
+}
 
 // every occurrence of needle in text, as start indexes (the guard used to look at the first only: 2026-10-15, a plan that quoted the task's "write ONE file" first and said
 // "one file to create" later was blocked because only the first mention was examined)
@@ -160,6 +200,93 @@ function extractExplicitTypes(planText) {
 // Local wrapper over the existing create-intent check (the shared contract's name for it).
 const isCreateIntent = (planText, targetPath, taskText) => isDeclaredCreateTarget(planText, targetPath, taskText);
 
+// A target that is a URL route of a server, not a file in the repo: it starts with '/' and either has a single segment (/failures.json,
+// /health) or follows an HTTP method or the word route/endpoint/URL in the text ('GET /api/task/<id>/archive'). Repo-relative paths never start
+// with '/', and an absolute path to a repo file (/media/...) has several folders and no such word before it, so it is still checked.
+const HTTP_ROUTE_BEFORE_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD)|\broute|\bendpoint|\bURL)[\s`'"*_(]*$/i;
+function isUrlRoute(target, text) {
+  const t = String(target || '');
+  if (!t.startsWith('/')) return false;
+  if (!t.slice(1).includes('/')) return true;
+  let i = text.indexOf(t);
+  while (i !== -1) {
+    if (HTTP_ROUTE_BEFORE_RE.test(text.slice(Math.max(0, i - 20), i))) return true;
+    i = text.indexOf(t, i + 1);
+  }
+  return false;
+}
+
+// 2026-12-10 (HUB1194): a read-only data file written by another item is not a repo target the plan is fabricating -- it is a side-input the plan must not edit.
+// Exempt when the plan itself uses a read verb near the target (read, reads, parse, parses, load, loads, opens), OR when the task text marks the path as
+// CONTRACT data / written by another item AND the target path contains a <...> placeholder, AND no plan mention of the target carries an edit or create verb.
+// Uses the same ~80-char mention window as isDeclaredCreateTarget for consistency.
+const READ_VERBS_RE = /\b(?:read|reads|parse|parses|load|loads|opens)\b/i;
+const EDIT_CREATE_VERBS_RE = /\b(?:edit|creates|create|write|writes|update|updates|modify|modifies|add|adds|delete|deletes|remove|removes|replace|replaces)\b/i;
+const PLACEHOLDER_RE = /<[^>]+>/;
+const CONTRACT_OR_OTHER_ITEM_RE = /\b(?:CONTRACT|another item)\b/i;
+function isReadOnlyDataPath(target, planText, taskText = '') {
+  const t = String(target || '');
+  const plan = String(planText || '');
+  const task = String(taskText || '');
+  if (!t) return false;
+  // Must have a placeholder to qualify under the CONTRACT/other-item branch, but not strictly required for the read-verb branch.
+  for (const idx of mentionIndexes(plan, t)) {
+    const before = plan.slice(Math.max(0, idx - 80), idx);
+    const after = plan.slice(idx + t.length, idx + t.length + 80);
+    const window = before + ' ' + after;
+    if (EDIT_CREATE_VERBS_RE.test(window)) return false;
+  }
+  let hasReadVerb = false;
+  for (const idx of mentionIndexes(plan, t)) {
+    const before = plan.slice(Math.max(0, idx - 80), idx);
+    const after = plan.slice(idx + t.length, idx + t.length + 80);
+    if (READ_VERBS_RE.test(before) || READ_VERBS_RE.test(after)) { hasReadVerb = true; break; }
+  }
+  if (hasReadVerb) return true;
+  const taskHasMarker = CONTRACT_OR_OTHER_ITEM_RE.test(task);
+  if (taskHasMarker && PLACEHOLDER_RE.test(t)) return true;
+  return false;
+}
+
+// 2026-12-04: a runtime file (the overseer's ~/.local/state/... output, $HOME, /tmp, /home, the model cache) is not a repo file, so a target that is one is not checked.
+// A target written with a runtime prefix outside repoRoot is runtime. Otherwise the target is runtime only when every mention of it in the text sits inside a
+// runtime path token (e.g. '~/.local/state/agent-manager/dispatch-queue.json' makes 'dispatch-queue.json' runtime), and no mention sits inside a repo-style path (src/x.json).
+const RUNTIME_PATH_PREFIX_RE = /^(?:~\/|\$HOME\/|\/home\/|\/tmp\/|\/media\/model-cache\/)/;
+const PATH_TOKEN_BOUNDARY_RE = /[\s`'"()<>\[\],;]/;
+function pathTokenAt(text, i) {
+  let s = i;
+  while (s > 0 && !PATH_TOKEN_BOUNDARY_RE.test(text[s - 1])) s -= 1;
+  let e = i;
+  while (e < text.length && !PATH_TOKEN_BOUNDARY_RE.test(text[e])) e += 1;
+  return text.slice(s, e);
+}
+// 2026-12-05: a non-runtime token counts as a repo hit only when its first path segment exists under repoRoot (src/x.js with a real src/ folder).
+// A token whose first segment is not in the repo ('.local/state/...' under a temp HOME) counts as neither. With no repoRoot, keep the old behaviour.
+function firstSegmentInRepo(token, repoRoot) {
+  const root = String(repoRoot || '').replace(/\/$/, '');
+  if (!root) return true;
+  const first = String(token).replace(/^\/+/, '').split('/')[0];
+  if (!first) return true;
+  return fs.existsSync(path.join(repoRoot, first));
+}
+function isRuntimePath(target, text, repoRoot = '') {
+  const t = String(target || '');
+  if (!t) return false;
+  if (RUNTIME_PATH_PREFIX_RE.test(t)) {
+    const root = String(repoRoot || '').replace(/\/$/, '');
+    return !(root && t.startsWith(root + '/'));
+  }
+  const txt = String(text || '');
+  let runtimeHits = 0;
+  let repoHits = 0;
+  for (const i of mentionIndexes(txt, t)) {
+    const token = pathTokenAt(txt, i);
+    if (RUNTIME_PATH_PREFIX_RE.test(token)) runtimeHits += 1;
+    else if (token.includes('/') && firstSegmentInRepo(token, repoRoot)) repoHits += 1;
+  }
+  return runtimeHits > 0 && repoHits === 0;
+}
+
 function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef = null) {
   let targets = [];
   try { targets = extractDeclaredTargets(task, planText); } catch { targets = []; }
@@ -172,6 +299,14 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     }
   }
   
+  // 2026-12-04: a URL route is not a repo file (a task naming 'GET /failures.json' was blocked three times as a missing-file target).
+  const routeText = `${planText || ''}\n${taskTextOf(task)}`;
+  targets = targets.filter((t) => !isUrlRoute(t, routeText));
+  // 2026-12-04: a runtime file named by its home path (e.g. ~/.local/state/... for the overseer output) is not a repo file.
+  targets = targets.filter((t) => !isRuntimePath(t, routeText, repoRoot));
+  // 2026-12-10 (HUB1194): a read-only data path written by another item is not a repo target the plan is fabricating -- it is a side-input.
+  targets = targets.filter((t) => !isReadOnlyDataPath(t, planText, taskTextOf(task)));
+
   if (!targets.length || !repoRoot) return { blocked: false };
 
   const checked = checkFilePaths(targets.join(', '), repoRoot, extraRoots);
@@ -199,11 +334,18 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   }
   
   // 2026-11-08: filter out create targets from missing check; they don't need to exist
+  // 2026-12-09 (this task): also exempt targets the plan explicitly declared as creates
+  // via "create <path>" or "mark <path> as create" syntax -- the structured form of the
+  // same signal. These are parsed once and consulted for every target, so the check is O(1)
+  // per target and does not repeat regex work.
+  const explicitCreates = extractExplicitCreates(planText);
   const missing = checked.filter((entry) => {
     if (entry.exists !== false) return false;
     if (existsOnBranch(existsAtRef, entry.claimedPath)) return false;
     // Explicit type 'create' exempts the target
     if (explicitTypes.get(entry.claimedPath) === 'create') return false;
+    // Explicit "create / mark-as-create" syntax exempts the target
+    if (explicitCreates.has(entry.claimedPath)) return false;
     // Heuristic fallback: isDeclaredCreateTarget for backward compatibility
     if (isCreateIntent(planText, entry.claimedPath, taskTextOf(task))) return false;
     return true;
@@ -270,4 +412,4 @@ function existsOnBranch(existsAtRef, claimedPath) {
   try { return existsAtRef(claimedPath) === true; } catch { return false; }
 }
 
-module.exports = { planTargetGuard, isDeclaredCreateTarget };
+module.exports = { planTargetGuard, isDeclaredCreateTarget, isUrlRoute, isRuntimePath, isReadOnlyDataPath };

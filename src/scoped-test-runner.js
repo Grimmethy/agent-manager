@@ -32,6 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
 
 // Caps keep this "scoped" in fact, not just in name -- a hot shared utility (imported
 // from dozens of files) could otherwise balloon the reverse-dependency search back
@@ -225,6 +226,13 @@ function withSandbox(fn) {
   try { return fn(sandbox); } finally { try { fs.rmSync(sandbox, { recursive: true, force: true }); } catch { /* best-effort */ } }
 }
 
+// Every suite here runs code a draft wrote, so it runs boxed (src/test-box.js). A missing program is then the box shell's exit 127.
+function execBoxed(bin, args, opts) {
+  const at = boxed(bin, args);
+  return execFileSync(at.cmd, at.args, { ...opts, ...BOXED_SPAWN });
+}
+const couldNotStart = (e) => e.code === 'ENOENT' || e.status === 127;
+
 // A timeout is NOT a failure -- confirmed live: src/local-draft.test.js's own header
 // documents it can legitimately wait on a real `flock` for up to 600s under GPU-lane
 // contention with the live pipeline (the exact condition this gate always runs under,
@@ -236,14 +244,14 @@ function withSandbox(fn) {
 function runNodeTests(repoRoot, files) {
   if (!files.length) return null;
   try {
-    withSandbox((sandbox) => execFileSync('node', ['--test', ...files], {
+    withSandbox((sandbox) => execBoxed('node', ['--test', ...files], {
       cwd: repoRoot, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox),
     }));
     return { ran: files, passed: true, failures: [] };
   } catch (e) {
     const timedOut = e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT';
     const out = `${e.stdout || ''}${e.stderr || ''}`;
-    return { ran: files, passed: timedOut || e.code === 'ENOENT' ? null : false, failures: parseNodeTestFailures(out), raw: out.slice(0, 4000), timedOut };
+    return { ran: files, passed: timedOut || couldNotStart(e) ? null : false, failures: parseNodeTestFailures(out), raw: out.slice(0, 4000), timedOut };
   }
 }
 
@@ -257,12 +265,12 @@ function runVitestTests(repoRoot, pkgRel, files) {
     return { ran: files, passed: null, failures: [], raw: `vitest is not installed for ${pkgRel || 'the repo root'} (run npm ci there)`, timedOut: false };
   }
   try {
-    withSandbox((sandbox) => execFileSync('node', args, { cwd: pkgDir, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox) }));
+    withSandbox((sandbox) => execBoxed('node', args, { cwd: pkgDir, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox) }));
     return { ran: files, passed: true, failures: [] };
   } catch (e) {
     const timedOut = e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT';
     const out = `${e.stdout || ''}${e.stderr || ''}`;
-    return { ran: files, passed: timedOut || e.code === 'ENOENT' ? null : false, failures: require('./lib/js-test-runner.js').parseVitestFailures(out), raw: out.slice(0, 4000), timedOut };
+    return { ran: files, passed: timedOut || couldNotStart(e) ? null : false, failures: require('./lib/js-test-runner.js').parseVitestFailures(out), raw: out.slice(0, 4000), timedOut };
   }
 }
 
@@ -304,14 +312,14 @@ function runPyTests(repoRoot, files, pythonBin) {
   if (!files.length) return null;
   const modules = files.map((f) => f.replace(/\.py$/, '').replace(/\//g, '.'));
   try {
-    withSandbox((sandbox) => execFileSync(pythonBin || defaultPythonBin(repoRoot), ['-m', 'unittest', ...modules], {
+    withSandbox((sandbox) => execBoxed(pythonBin || defaultPythonBin(repoRoot), ['-m', 'unittest', ...modules], {
       cwd: repoRoot, timeout: RUN_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: childEnv(sandbox),
     }));
     return { ran: files, passed: true, failures: [] };
   } catch (e) {
     const timedOut = e.signal === 'SIGTERM' || e.code === 'ETIMEDOUT';
     const out = `${e.stdout || ''}${e.stderr || ''}`;
-    return { ran: files, passed: timedOut || e.code === 'ENOENT' ? null : false, failures: parsePyTestFailures(out), raw: out.slice(0, 4000), timedOut };
+    return { ran: files, passed: timedOut || couldNotStart(e) ? null : false, failures: parsePyTestFailures(out), raw: out.slice(0, 4000), timedOut };
   }
 }
 
@@ -329,6 +337,8 @@ function runScopedTests(repoRoot, changedFiles, opts = {}) {
     return null;
   }
   if (!affected.js.length && !affected.py.length) return null;
+  const unboxable = isolationError(RUN_TIMEOUT_MS);
+  if (unboxable) { console.error(`[scoped-test-runner] no covering test was run -- ${unboxable}`); return null; }
   let jsResult = null;
   let pyResult = null;
   try { jsResult = runJsTests(repoRoot, affected.js); } catch { /* degrade below */ }

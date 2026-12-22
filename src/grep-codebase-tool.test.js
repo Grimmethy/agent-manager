@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -207,5 +208,25 @@ test('grepCodebase on a whole-repo walk skips .venv / build output but finds rep
   withConfig(dir, '.', () => {
     const files = grepCodebase({ query: 'backend-storage' }).map((h) => h.file);
     assert.deepEqual(files.sort(), ['.env.tower.example', 'Dockerfile', 'docker-compose.yml']);
+  });
+});
+
+test('grepCodebase with grepAllowedDirs ["."] accepts a relative subfolder (dir "web") and returns its hit', () => {
+  const dir = makeFixtureRepo();
+  fs.mkdirSync(path.join(dir, 'web'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'web', 'index.js'), 'const webMarker = 1;\n');
+  withConfig(dir, '.', () => {
+    const hits = grepCodebase({ query: 'webMarker', dir: 'web' });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].file, 'web/index.js');
+  });
+});
+
+test('grepCodebase with grepAllowedDirs ["."] rejects a dir that escapes the repo ("../outside")', () => {
+  const dir = makeFixtureRepo();
+  withConfig(dir, '.', () => {
+    const res = grepCodebase({ query: 'x', dir: '../outside' });
+    assert.ok(!Array.isArray(res));
+    assert.match(res.error, /may not contain '\.\.' segments/);
   });
 });

@@ -71,6 +71,31 @@ class CrossPipelinePremiumTest(unittest.TestCase):
         self.assertTrue(data.get("premiumSetBy"))
         self.assertTrue(data.get("premiumSetAt"))
 
+    def test_premium_false_clears_instead_of_turning_premium_on(self):
+        path = self._queue_in_other("cross-f")
+        self.client.post("/api/task-anywhere/cross-f/premium-priority", json={"enabled": True})
+        res = self.client.post("/api/task-anywhere/cross-f/premium-priority", json={"premium": False})
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(self._read(path).get("premiumPriority"))
+        self.assertTrue(self._read(path).get("premiumClearedAt"))
+
+    def test_a_body_with_an_unknown_field_is_refused_and_changes_nothing(self):
+        path = self._queue_in_other("cross-g")
+        for body in ({"enable": False}, {"enabled": False, "colour": "red"}, {"premium_priority": False}):
+            res = self.client.post("/api/task-anywhere/cross-g/premium-priority", json=body)
+            self.assertEqual(res.status_code, 400, body)
+            self.assertIn("unknown field", res.get_data(as_text=True))
+        self.assertNotIn("premiumPriority", self._read(path))
+
+    def test_the_file_friction_body_with_both_fields_still_works_and_disagreeing_fields_are_refused(self):
+        path = self._queue_in_other("cross-h")
+        res = self.client.post("/api/task-anywhere/cross-h/premium-priority", json={"premium": True, "enabled": True, "by": "operator-ui"})
+        self.assertEqual(res.status_code, 200)
+        self.assertIs(self._read(path)["premiumPriority"], True)
+        res = self.client.post("/api/task-anywhere/cross-h/premium-priority", json={"premium": True, "enabled": False})
+        self.assertEqual(res.status_code, 400)
+        self.assertIs(self._read(path)["premiumPriority"], True)
+
     def test_unknown_id_404s_and_names_each_searched_directory(self):
         res = self.client.post("/api/task-anywhere/no-such-task/premium-priority", json={"enabled": True})
         self.assertEqual(res.status_code, 404)

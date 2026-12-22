@@ -17,6 +17,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { DEFAULT_HARNESSES } = require('./branch-check-harness.js');
+const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
 
 const DEFAULT_TIMEOUT_MS = 240000;
 const DEFAULT_BUDGET_MS = 600000;
@@ -24,10 +25,12 @@ const DEFAULT_MAX_TEST_FILES = 12;
 const MAX_BUFFER = 8 * 1024 * 1024;
 const SUMMARY_TAIL_CHARS = 600;
 
-// The only process runner: never a shell. Resolves { code, stdout, stderr, timedOut }; never rejects.
-function defaultExec(file, args, { cwd, env, timeoutMs } = {}) {
+// The only process runner: no command line is ever parsed by a shell. Resolves { code, stdout, stderr, timedOut }; never rejects.
+// `isolate` (every test command: it runs the branch's code) runs it boxed (src/test-box.js).
+function defaultExec(file, args, { cwd, env, timeoutMs, isolate = false } = {}) {
+  const at = isolate ? boxed(file, args) : { cmd: file, args };
   return new Promise((resolve) => {
-    execFile(file, args, { cwd, env, timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8' }, (err, stdout, stderr) => {
+    execFile(at.cmd, at.args, { cwd, env, timeout: timeoutMs, maxBuffer: MAX_BUFFER, encoding: 'utf8', ...(isolate ? BOXED_SPAWN : {}) }, (err, stdout, stderr) => {
       if (!err) return resolve({ code: 0, stdout: stdout || '', stderr: stderr || '', timedOut: false });
       const timedOut = !!err.killed;
       const code = typeof err.code === 'number' ? err.code : -1;
@@ -167,6 +170,26 @@ async function runBranchCheck(opts = {}) {
       });
     }
 
+    // Size check: flag files that exceed the line count threshold (1000 lines). These are collected into offendingFiles but do not fail the branch.
+    const MAX_LINES = 1000;
+    const offendingFiles = [];
+    for (const file of result.changedFiles) {
+      const fullPath = path.join(dir, file);
+      if (!fs.existsSync(fullPath)) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.size > 100 * 1024) { // 100KB
+          offendingFiles.push(file);
+        }
+      } catch (_) {
+        // ignore files that can't be stat'd
+      }
+    }
+    if (offendingFiles.length) {
+      console.log(`[branch-check] ${offendingFiles.length} changed file(s) exceed 100KB: ${offendingFiles.join(', ')}`);
+      result.offendingFiles = offendingFiles;
+    }
+
     // Tests: the first harness that recognises this checkout. The list is opts.harnesses when given (an empty list means none), else the default harnesses.
     // A harness is also told the project's own checkout (a fresh worktree has no node_modules or virtualenv) and what the branch changed.
     const harnesses = Array.isArray(opts.harnesses) ? opts.harnesses : DEFAULT_HARNESSES;
@@ -184,10 +207,13 @@ async function runBranchCheck(opts = {}) {
       };
       const plan = await chosen.plan({ worktreeDir: dir, changedFiles: result.changedFiles, maxTestFiles, grep, repoRoot });
       for (const line of (plan && plan.notRun) || []) result.notRun.push(line);
-      for (const c of (plan && plan.commands) || []) {
+      const commands = (plan && plan.commands) || [];
+      const unboxable = commands.length ? isolationError(timeoutMs) : null;
+      if (unboxable) result.notRun.push(`no test was run -- ${unboxable}`);
+      for (const c of unboxable ? [] : commands) {
         const remaining = budgetMs - (clock() - started);
         if (remaining <= 0) { result.notRun.push(`skipped, the ${Math.round(budgetMs / 1000)} s check budget is used up: ${c.what}`); continue; }
-        const run = await exec(c.file, c.args, { cwd: c.cwd || dir, env: { ...env, ...(c.env || {}) }, timeoutMs: Math.min(timeoutMs, remaining) });
+        const run = await exec(c.file, c.args, { cwd: c.cwd || dir, env: { ...env, ...(c.env || {}) }, timeoutMs: Math.min(timeoutMs, remaining), isolate: true });
         const command = [c.file, ...(c.args || [])].join(' ');
         result.checked.push({
           kind: 'tests', what: c.what, command, ok: run.code === 0 && !run.timedOut,

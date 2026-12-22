@@ -1,0 +1,17 @@
+[
+  { "id": "ceo", "label": "CEO", "colour": "#D8C45C" },
+  { "id": "developer", "label": "Developer", "colour": "#2F6FDE" },
+  { "id": "security", "label": "Security", "colour": "#14A38B" },
+  { "id": "operator", "label": "Operator", "colour": "#2EA043" },
+  { "id": "community-manager", "label": "Community Manager", "colour": "#E86AA6" },
+  { "id": "creative", "label": "Creative", "colour": "#8A5CF5" },
+  { "id": "marketing", "label": "Marketing", "colour": "#A6E22E" },
+  { "id": "customer-service", "label": "Customer Service", "colour": "#19C6E0" },
+  { "id": "shopkeeper", "label": "Shopkeeper", "colour": "#CDB38B" },
+  { "id": "accountant", "label": "Accountant", "colour": "#7A7A2A" },
+  { "id": "student", "label": "Student" },
+  { "id": "teacher", "label": "Teacher" },
+  { "id": "escalation-handler", "label": "Escalation Handler", "colour": "#5B93F0" },
+  { "id": "cletus-handler", "label": "Cletus Handler", "colour": "#B8962E" },
+  { "id": "conversational", "label": "Conversational", "colour": "#FFFFFF", "chatsOnly": true }
+]

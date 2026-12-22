@@ -15,15 +15,12 @@
 // null and every caller's existing behavior is completely unchanged.
 
 const path = require('path');
-const { execFileSync } = require('child_process');
 const { createRealGitRunner } = require('./git-runner.js');
-
-const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
-const GIT_TIMEOUT_MS = 60_000;
-
-function runGit(args, cwd) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
-}
+// Every git call in this module goes through git-env.js runGit (AC-124, rebased 2026-12-10): one place sets the env, encoding and timeout
+// (AGENT_MANAGER_GIT_TIMEOUT_MS, read per call), and a call passes only what differs (maxBuffer, stdio). History: AC-151 (2026-11-18) moved the
+// git env to git-env.js; AC-164's redo (2026-11-19) then added refHasBlob/refExists with their own execFileSync calls, which first broke
+// (names no longer defined) and were later patched back in place; they now use runGit like the rest.
+const { runGit } = require('./git-env.js');
 
 // Returns the stacked branch's plain name (e.g. "agent/decompose-autodecomp-...") if
 // `task` is a stacked child AND that branch genuinely exists on origin right now, else
@@ -83,7 +80,7 @@ function grepAtRef(repoRoot, ref, pattern, paths) {
 // Callers must have verified the ref (refExists) first, so a git answer of non-zero here means the path is absent.
 function refHasBlob(repoRoot, ref, p) {
   try {
-    return execFileSync('git', ['cat-file', '-t', `origin/${ref}:${p}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'blob';
+    return runGit(['cat-file', '-t', `origin/${ref}:${p}`], repoRoot, { stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'blob';
   } catch (e) {
     if (e && typeof e.status === 'number' && !e.signal) return false;
     throw new Error(`resolveAtRef: git cat-file failed for origin/${ref}:${p}: ${e && e.message ? e.message : e}`, { cause: e });
@@ -93,7 +90,7 @@ function refHasBlob(repoRoot, ref, p) {
 // True when origin/<ref> resolves to a commit. Exit 1 (--quiet, unknown ref) is false; any other failure rethrows.
 function refExists(repoRoot, ref) {
   try {
-    execFileSync('git', ['rev-parse', '--verify', '--quiet', `origin/${ref}^{commit}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] });
+    runGit(['rev-parse', '--verify', '--quiet', `origin/${ref}^{commit}`], repoRoot, { stdio: ['ignore', 'pipe', 'ignore'] });
     return true;
   } catch (e) {
     if (e && e.status === 1 && !e.signal && !e.code) return false;
@@ -113,7 +110,7 @@ function resolveAtRef(repoRoot, ref, candidatePath, extraRoots = []) {
   }
   let files;
   try {
-    files = execFileSync('git', ['ls-tree', '-r', '--name-only', `origin/${ref}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 })
+    files = runGit(['ls-tree', '-r', '--name-only', `origin/${ref}`], repoRoot, { maxBuffer: 64 * 1024 * 1024 })
       .split('\n').filter(Boolean);
   } catch (e) {
     throw new Error(`resolveAtRef: git ls-tree failed for origin/${ref} (looking up ${normalized}): ${e && e.message ? e.message : e}`, { cause: e });

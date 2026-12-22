@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for restoreFilesAfterFailedApply (defined by subtask 0 in src/apply-adhoc-diff.js).
 // Contract: returns { restored: string[], removed: string[], unrestored: { file, error }[] }.

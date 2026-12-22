@@ -9,6 +9,7 @@ const { execFileSync } = require('child_process');
 const { getConfig } = require('./config.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
+const { listProjects } = require('./chat-projects.js');
 
 const MAX_READ_FILE_CHARS = 8000;
 
@@ -186,11 +187,29 @@ function listDirectoryTool(a, b) {
 
 function listRootsTool(a, readOnlyRoots = []) {
   const roots = Array.isArray(a) ? a : [getConfig().repoRoot];
+  // Look up project labels for each root so the model can tell which repo it is --
+  // without this, a task for feature-forge would show /tmp/agent-manager-adhoc-worktree-*
+  // and misread the path as the wrong repo. Falls back to the basename when no project
+  // is registered (shouldn't happen for real roots, but defensive).
+  const projects = listProjects({});
+  const primary = roots[0];
   return {
-    primary: roots[0],
-    roots: roots.map((r, i) => (readOnlyRoots.includes(r)
-      ? { path: r, name: path.basename(r), primary: false, readOnly: true }
-      : { path: r, name: path.basename(r), primary: i === 0 })),
+    primary,
+    roots: roots.map((r, i) => {
+      const isReadOnly = readOnlyRoots.includes(r);
+      // Find the project label for this root (match by realpath to handle path aliases)
+      const rReal = require('fs').realpathSync(r);
+      const project = projects.find((p) => require('fs').realpathSync(p.repoRoot) === rReal);
+      const projectLabel = project?.label || path.basename(r);
+      return {
+        path: r,
+        name: path.basename(r),
+        primary: !isReadOnly && i === 0,
+        readOnly: isReadOnly,
+        projectLabel,
+        description: isReadOnly ? `Read-only sibling: ${projectLabel}` : (i === 0 ? `Primary root for ${projectLabel}` : `Secondary root: ${projectLabel}`),
+      };
+    }),
   };
 }
 
@@ -439,6 +458,33 @@ function withApplyLock(fn) {
   }
 }
 
+// Debian and Ubuntu put the plain `cargo`/`rustc` only in /usr/lib/rust-X.Y/bin (/usr/bin has just the versioned names). The newest
+// complete toolchain there, or null. /usr is already bound read-only, so this binds nothing new.
+function rustToolchainBin(libDir = '/usr/lib') {
+  let names;
+  try { names = fs.readdirSync(libDir); } catch { return null; }
+  return names
+    .map((name) => /^rust-(\d+)\.(\d+)$/.exec(name))
+    .filter(Boolean)
+    .sort((a, b) => (b[1] - a[1]) || (b[2] - a[2]))
+    .map((m) => path.join(libDir, m[0], 'bin'))
+    .find((bin) => ['cargo', 'rustc'].every((tool) => fs.existsSync(path.join(bin, tool)))) || null;
+}
+
+// The sandboxed shell's whole environment. Explicit because --clearenv wipes it, and bash does not export its default PATH, so without
+// this every child (node, touch, ...) saw no PATH.
+function sandboxShellEnv(libDir) {
+  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' };
+  const rustBin = rustToolchainBin(libDir);
+  if (rustBin) {
+    env.PATH += `:${rustBin}`;
+    // rustc links with `cc`, a link into /etc/alternatives, which the sandbox does not have. Name gcc, which lives under /usr.
+    const arch = { x64: 'X86_64', arm64: 'AARCH64' }[process.arch];
+    if (arch) env[`CARGO_TARGET_${arch}_UNKNOWN_LINUX_GNU_LINKER`] = 'gcc';
+  }
+  return env;
+}
+
 function runBashTool(a, b) {
   const { roots: allowedRoots, args } = rootsAndArgs(a, b);
   const { command, readOnly } = args;
@@ -474,6 +520,7 @@ function runBashTool(a, b) {
       ? ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...realRoots]
       : ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...siblingRoots],
     writableBinds: readOnly ? [] : realRoots,
+    env: sandboxShellEnv(),
   });
   if (!wrapped.available) {
     // Fails CLOSED here, not open -- unlike the Claude adhoc path (a hardening layer on
@@ -501,4 +548,4 @@ function runBashTool(a, b) {
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS };

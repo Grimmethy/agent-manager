@@ -32,10 +32,11 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { prepareAdhocWorktree, applyPartialDiff, cleanupAdhocWorktree, runGit } = require('./agentic-draft-common.js');
 const { findAffectedTestFiles, parseNodeTestFailures, parsePyTestFailures } = require('./scoped-test-runner.js');
-const { wrapWithSandbox } = require('./sandbox.js');
+const { wrapWithSandbox, isolationFailure } = require('./sandbox.js');
 const { externalDependencyLinks, codeBindPaths, copyPackageNodeModules } = require('./lib/draft-sandbox.js');
 const { partitionJsTests, vitestArgs, parseVitestFailures } = require('./lib/js-test-runner.js');
 const { checkerFor, isModuleFormatAmbiguity, summarizeSyntaxError, resolvePython, checkTypeScript } = require('./lib/syntax-check.js');
+const { unwrapMessageField } = require('./lib/verification-failure-text.js');
 
 const COMMAND_TIMEOUT_MS = 120000;
 // 2026-10-07: a single `node --test` call over the covering files must be able to fit the slowest
@@ -189,6 +190,8 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
     });
     if (!wrapped.available) return { ran: false, reason: 'bwrap sandbox unavailable' };
     const r = spawnSync(wrapped.command, wrapped.args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    const unboxed = isolationFailure(r);
+    if (unboxed) return { ran: false, reason: unboxed };
     const timedOut = (r.error && r.error.code === 'ETIMEDOUT') || r.signal === 'SIGTERM';
     const fullOutput = `${r.stdout || ''}${r.stderr || ''}`;
     // Read from the FULL output: the 4000-char tail can cut the one line that names the missing module.
@@ -243,10 +246,12 @@ function capFailureMessages(failures, maxChars) {
   if (!Array.isArray(failures) || failures.length === 0) return failures;
   const result = [];
   for (let i = 0; i < failures.length; i += 1) {
-    const f = failures[i];
-    if (i === 0) {
-      // First failure: keep message intact (may be needed for context).
-      result.push({ ...f, message: f.message });
+    const raw = failures[i];
+    // An object message must reach the record as its text, never as [object Object]: unwrap it here, before capping.
+    const f = raw && typeof raw === 'object' && raw.message !== null && typeof raw.message === 'object' ? { ...raw, message: unwrapMessageField(raw.message) } : raw;
+    if (typeof f === 'string') result.push(f);   // a test NAME from a suite parser stays the same string: verifyDiff compares names with the base run's names
+    else if (i === 0) {
+      result.push({ ...f, message: f.message });   // first failure: message kept intact
     } else {
       const msg = f.message || '';
       if (msg.length > maxChars) {
@@ -722,6 +727,13 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     prepared = true;
     if (!prep || !prep.ok) return inconclusive(`could not create a scratch worktree: ${(prep && prep.reason) || 'unknown'}`);
     d.relink(repoRoot, worktreeDir);
+    // HUB1124 2/5: dry-run the patch before any apply or test. An empty or non-applying diff returns here with a kind verdict, and no test is run.
+    const pre = require('./lib/verification-patch-precheck.js').precheckPatch({ diff: rawDiff, worktree: worktreeDir, deps: d.precheck || {} });
+    if (pre.kind !== 'ok') {
+      result.kind = pre.kind;
+      result.apply = { applied: false, reason: pre.detail };
+      return inconclusive(`${pre.kind}: ${pre.detail}`);
+    }
     const applied = d.applyDiff(worktreeDir, rawDiff);
     result.apply = { applied: !!applied.applied, reason: applied.reason || null };
     if (!applied.applied) return inconclusive(`the diff does not apply to ${mainBranch} (often a slice that depends on an unmerged earlier one): ${applied.reason || 'unknown'}`);
@@ -950,18 +962,15 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       }
     }
     if (failures.length) {
-      result.status = 'failed';
-      result.reasons.push(...failures);
       // Explicit classification: this is a verification failure (deterministic gate failed after apply),
       // NOT a plan-degenerate or other upstream issue. Downstream consumers (context-outcomes.js) use
       // this to avoid misclassifying a real regression as a degenerate plan.
-      result.classification = 'verification-failure';
-      return result;
+      return { outcome: 'tests-failed', failingOutput: failures.join('\n'), evidence: null };
     }
     if (unattributable.length) return inconclusive(unattributable.join('; '));
     if (sandboxMissing && !anyExecuted) {
       const reasons = [...notRunReasons];
-      const onlySandbox = !reasons.length || reasons.every((x) => /bwrap/i.test(x));
+      const onlySandbox = !reasons.length || reasons.every((x) => x === 'bwrap sandbox unavailable');
       return inconclusive(onlySandbox ? 'the bwrap sandbox is unavailable, so nothing was executed' : `nothing was executed: ${reasons.join('; ')}`);
     }
     if (anyTimeout) {
@@ -972,7 +981,6 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     }
     const confirmed = (result.tests && result.tests.passed === true) || result.commands.some((c) => c.outcome === 'confirmed');
     if (!confirmed) return inconclusive('no covering tests and no runnable acceptance commands were found');
-    result.status = 'passed';
     // Advisory, after the verdict is settled: never changes the status.
     // Test pinning check runs before unpinned hunk check -- it reverts production changes
     // and verifies tests fail on base, providing evidence the diff is needed.
@@ -998,9 +1006,9 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (repro) result.repro = repro;
       } catch { /* advisory */ }
     }
-    return result;
+    return { outcome: 'pass', failingOutput: null, evidence: null };
   } catch (e) {
-    return inconclusive(`verification errored (${String((e && e.message) || e).slice(0, 200)})`);
+    return { outcome: 'tool-error', failingOutput: null, evidence: String((e && e.message) || e).slice(0, 200) };
   } finally {
     if (prepared) { try { d.cleanup(repoRoot, worktreeDir, branchName); } catch { /* best-effort */ } }
   }

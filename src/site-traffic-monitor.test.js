@@ -1,11 +1,12 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { config, countSiteSockets, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN } = require('./site-traffic-monitor.js');
+const { config, countSiteSockets, classifyPeer, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN } = require('./site-traffic-monitor.js');
 const { readPause, setPause } = require('./worker-switch.js');
 
 const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
@@ -17,7 +18,9 @@ function setup(extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-monitor-'));
   const env = { HOME: '/nonexistent-home', AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch'), ...extra };
   const t = { env, clock: T0, ss: IDLE_SS, load: 0.5, meminfo: 'MemAvailable: 8388608 kB\n', logs: [], sent: [], ssError: null, markerAt: null };
+  const recentFile = path.join(dir, 'recent-pauses.json');
   const monitor = createMonitor({
+    recentFile,
     env,
     markerMtime: () => t.markerAt,
     now: () => t.clock,
@@ -29,6 +32,7 @@ function setup(extra = {}) {
     log: (line) => t.logs.push(line),
     hostname: 'grimm-test',
   });
+  t.recentFile = recentFile;
   t.monitor = monitor;
   t.pass = () => monitor.pass();
   t.at = (ms) => { t.clock = T0 + ms; };
@@ -36,8 +40,8 @@ function setup(extra = {}) {
   return t;
 }
 
-test('the site ports are 8080, 3002 and 3010 and a pause lasts 10 minutes unless refreshed', () => {
-  assert.deepEqual(SITE_PORTS, [8080, 3002, 3010]);
+test('the site ports are 8080, 3002, 3010 and 3001 and a pause lasts 10 minutes unless refreshed', () => {
+  assert.deepEqual(SITE_PORTS, [8080, 3002, 3010, 3001]);
   assert.equal(PAUSE_TTL_MIN, 10);
 });
 
@@ -120,16 +124,69 @@ test('the probe marker: absent, in the future, or a visitor from the LAN all lea
   assert.equal(t.marker().source, 'site-traffic', 'a LAN visitor during the probe window still pauses');
 });
 
+test('any hosted site port (8080, 3002, 3010, 3001) sets the pause from one visit', async () => {
+  for (const port of [8080, 3002, 3010, 3001]) {
+    const t = setup();
+    t.ss = `${IDLE_SS}ESTAB 0 0 192.168.40.83:${port} 192.168.40.20:51234\n`;
+    assert.equal((await t.pass()).action, 'paused', `port ${port}`);
+    assert.equal(t.marker().source, 'site-traffic', `port ${port}`);
+  }
+});
+
+test('AGENT_MANAGER_SITE_PORTS decides which ports are covered', async () => {
+  const t = setup({ AGENT_MANAGER_SITE_PORTS: '8080,3002,3010,3001' });
+  assert.deepEqual(t.monitor.cfg.sitePorts, [8080, 3002, 3010, 3001]);
+  t.ss = `${IDLE_SS}ESTAB 0 0 192.168.40.83:3001 192.168.40.20:51234\n`;
+  assert.equal((await t.pass()).action, 'paused');
+  const u = setup({ AGENT_MANAGER_SITE_PORTS: '8080' });
+  u.ss = `${IDLE_SS}ESTAB 0 0 192.168.40.83:3002 192.168.40.20:51234\n`;
+  assert.equal((await u.pass()).sockets, 0);
+  assert.equal(u.marker(), null);
+});
+
+test('on grimm a visit inside the 10 minute idle window restarts the clock', async () => {
+  const t = setup({ AGENT_MANAGER_SITE_IDLE_MIN: '10' });
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(9 * MIN);
+  await t.pass();
+  t.ss = IDLE_SS;
+  t.at(18 * MIN);
+  assert.equal((await t.pass()).action, 'none', 'only 9 minutes since the last visit');
+  t.at(19 * MIN);
+  await t.pass();
+  assert.equal(t.marker(), null, 'the 10 minute pause expires as the 10 minute idle window ends, so the machine is resumed');
+});
+
+test('a new site-traffic pause emits node-pause once', async () => {
+  const t = setup();
+  const seen = [];
+  t.monitor.events.on('node-pause', (e) => seen.push(e));
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(10 * 1000);
+  await t.pass();
+  assert.deepEqual(seen, [{ source: 'site-traffic', paused: true }]);
+});
+
+test('the idle window defaults to 10 minutes on grimm, an explicit value wins, and other hosts keep 5', () => {
+  assert.equal(config({}, 'grimm').idleMin, 10);
+  assert.equal(config({}, 'grimm.local').idleMin, 10);
+  assert.equal(config({ AGENT_MANAGER_SITE_IDLE_MIN: '3' }, 'grimm').idleMin, 3);
+  assert.equal(config({}, 'grimm-test').idleMin, 5);
+  assert.equal(config({}, 'other').idleMin, 5);
+});
+
 test('config defaults and overrides', () => {
   assert.equal(config({ HOME: '/h' }).probeMarker, '/h/.local/state/agent-manager/site-probe-marker');
   assert.equal(config({}).probeTtlS, 12);
   assert.equal(config({ AGENT_MANAGER_SITE_PROBE_MARKER: '/x/m', AGENT_MANAGER_SITE_PROBE_TTL_S: '30' }).probeMarker, '/x/m');
   assert.equal(config({ AGENT_MANAGER_SITE_PROBE_TTL_S: '30' }).probeTtlS, 30);
-  const { probeMarker, probeTtlS, ...rest } = config({});
-  assert.deepEqual(rest, { idleMin: 5, maxLoad: 3, minFreeGb: 3, pollS: 10, stuckHours: 6, minSockets: 1 });
+  const { probeMarker, probeTtlS, ...rest } = config({}, 'test-box');
+  assert.deepEqual(rest, { sitePorts: [8080, 3002, 3010, 3001], idleMin: 5, maxLoad: 3, minFreeGb: 3, pollS: 10, stuckHours: 6, minSockets: 1 });
   const c = config({ AGENT_MANAGER_SITE_IDLE_MIN: '2', AGENT_MANAGER_SITE_MAX_LOAD: '1.5', AGENT_MANAGER_SITE_MIN_FREE_GB: '4', AGENT_MANAGER_SITE_POLL_S: '30', AGENT_MANAGER_SITE_STUCK_HOURS: '1' });
-  assert.deepEqual({ ...c, probeMarker: undefined, probeTtlS: undefined }, { idleMin: 2, maxLoad: 1.5, minFreeGb: 4, pollS: 30, stuckHours: 1, minSockets: 1, probeMarker: undefined, probeTtlS: undefined });
-  assert.equal(config({ AGENT_MANAGER_SITE_IDLE_MIN: '0' }).idleMin, 5);
+  assert.deepEqual({ ...c, probeMarker: undefined, probeTtlS: undefined }, { sitePorts: [8080, 3002, 3010, 3001], idleMin: 2, maxLoad: 1.5, minFreeGb: 4, pollS: 30, stuckHours: 1, minSockets: 1, probeMarker: undefined, probeTtlS: undefined });
+  assert.equal(config({ AGENT_MANAGER_SITE_IDLE_MIN: '0' }, 'test-box').idleMin, 5);
   assert.equal(config({ AGENT_MANAGER_SITE_MAX_LOAD: 'x' }).maxLoad, 3);
 });
 
@@ -319,7 +376,7 @@ test('steady traffic logs one line, not one per pass', async () => {
   t.ss = BUSY_SS;
   for (let i = 0; i < 10; i += 1) { t.at(i * 10 * 1000); await t.pass(); }
   assert.equal(t.logs.length, 1);
-  assert.match(t.logs[0], /^paused: site in use \(1 sockets\)$/);
+  assert.match(t.logs[0], /^paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
 });
 
 test('a graceful stop clears the pause this monitor set but leaves anyone else\'s', async () => {
@@ -369,7 +426,7 @@ test('--once prints exactly one JSON line on stdout and sends the state-change l
   assert.equal(out.length, 1);
   assert.equal(JSON.parse(out[0]).action, 'paused');
   assert.equal(err.length, 1);
-  assert.match(err[0], /^\[site-traffic\] \d{4}-\d\d-\d\dT[\d:.]+Z paused: site in use \(1 sockets\)$/);
+  assert.match(err[0], /^\[site-traffic\] \d{4}-\d\d-\d\dT[\d:.]+Z paused: site in use \(1 sockets: 192\.168\.40\.20:51234->8080 lan\)$/);
   assert.equal(readPause('node', env, Date.now()).source, 'site-traffic');
 });
 
@@ -381,4 +438,52 @@ test('--once with an idle site prints the result and logs nothing', async () => 
   await main(['--once'], env, { out: (s) => out.push(s), err: (s) => err.push(s), runSs: async () => IDLE_SS });
   assert.equal(JSON.parse(out[0]).action, 'none');
   assert.equal(err.length, 0);
+});
+
+test('two site-traffic pauses are recorded in the recent list with their durations and peers, and --recent prints them', async () => {
+  const t = setup();
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(3 * MIN);
+  t.ss = IDLE_SS;
+  await t.pass();
+  t.at(5 * MIN);
+  assert.equal((await t.pass()).action, 'resumed');
+  t.at(20 * MIN);
+  t.ss = BUSY_SS;
+  await t.pass();
+  t.at(21 * MIN);
+  t.ss = IDLE_SS;
+  await t.pass();
+  t.at(26 * MIN);
+  assert.equal((await t.pass()).action, 'resumed');
+  const recent = JSON.parse(fs.readFileSync(t.recentFile, 'utf8'));
+  assert.equal(recent.length, 2);
+  assert.deepEqual(recent.map((p) => p.durationMs), [5 * MIN, 6 * MIN]);
+  assert.equal(recent[0].start, new Date(T0).toISOString());
+  assert.equal(recent[1].end, new Date(T0 + 26 * MIN).toISOString());
+  assert.deepEqual(recent[1].peers, [{ peer: '192.168.40.20:51234', local: 8080, class: 'lan' }]);
+  const out = [];
+  assert.equal(await main(['--recent'], t.env, { out: (s) => out.push(s), err: () => {}, recentFile: t.recentFile }), 0);
+  assert.equal(out.length, 2);
+  assert.match(out[0], /300000 ms/);
+  assert.match(out[1], /360000 ms  peers: 192\.168\.40\.20:51234->8080 lan/);
+});
+
+test('a loopback probe inside its window is ignored and is not named in the pause line', async () => {
+  const t = setup();
+  t.ss = `${TUNNEL_SS}ESTAB 0 0 192.168.40.83:8080 192.168.40.20:51234\n`;
+  t.markerAt = T0 - 1000;
+  assert.equal((await t.pass()).sockets, 1);
+  assert.deepEqual(t.logs, ['paused: site in use (1 sockets: 192.168.40.20:51234->8080 lan)']);
+});
+
+test('classifyPeer: tailnet is 100.64.0.0 to 100.127.255.255, other 100.x is other, and the other classes', () => {
+  assert.equal(classifyPeer('100.63.255.255'), 'other');
+  assert.equal(classifyPeer('100.64.0.0'), 'tailnet');
+  assert.equal(classifyPeer('100.127.255.255'), 'tailnet');
+  assert.equal(classifyPeer('100.128.0.0'), 'other');
+  assert.equal(classifyPeer('[::1]'), 'loopback');
+  assert.equal(classifyPeer('fd00::5'), 'lan');
+  assert.equal(classifyPeer('8.8.8.8'), 'other');
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for fact-checker.js's file-existence resolution -- added alongside a real
 // bug fix (found live 2026-07-21): resolveAgainstRepo() only tried repoRoot,
@@ -873,6 +874,31 @@ test('checkDraft threads a ref through to still flag a genuinely fabricated fiel
     'a value that is fabricated everywhere, including on the stacked branch, must still be flagged');
 });
 
+// --- hub-branch resolution via gitRef: a file only on a stacked branch resolves --------------
+test('resolveAgainstRepoDetailed resolves a file that exists only on a hub branch via gitRef', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fact-checker-hub-'));
+  try {
+    const git = (...a) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+    git('init', '-q');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
+    git('add', 'a.txt');
+    git('commit', '-q', '-m', 'a');
+    git('checkout', '-q', '-b', 'hub');
+    fs.writeFileSync(path.join(dir, 'only-on-hub.js'), '// hub');
+    git('add', 'only-on-hub.js');
+    git('commit', '-q', '-m', 'hub');
+    git('checkout', '-q', '-');
+    assert.equal(resolveAgainstRepoDetailed(dir, 'only-on-hub.js', [], 'hub').resolvedVia, 'hub-branch');
+    assert.equal(resolveAgainstRepoDetailed(dir, 'only-on-hub.js', []).resolvedPath, null);
+    assert.equal(resolveAgainstRepoDetailed(dir, 'only-on-hub.js', [], 'no-such-ref').resolvedPath, null);
+    assert.equal(resolveAgainstRepoDetailed(dir, 'a.txt', [], 'hub').resolvedVia, 'exact');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- checkRevertsAPriorFix (2026-09-08) -------------------------------------------------
 // Root-caused live: change-review-fix-ac-1 auto-drafted (and got approved) a revert of a
 // `throw err` back to `continue`, unaware that `throw` was the deliberate resolution of an
@@ -1227,6 +1253,20 @@ test('checkGroundedValues still flags a name that only looks env-like: myenv.NAM
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONSTANT_NAME}`;'])), ['TEMPLATE_CONSTANT_NAME']);
 });
 
+test('checkGroundedValues does not flag a setting name a helper is handed with env, or an _ENV constant holds; other string arguments stay checked', () => {
+  const { checkGroundedValues } = require('./fact-checker.js');
+  const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
+  for (const line of [
+    "+    escalation: { model: setting(env, 'YIELD_ESCALATION_MODEL') },",
+    '+  const m = setting( process.env , "YIELD_ESCALATION_MODEL");',
+    "+const LEDGER_ENV = 'YIELD_ESCALATION_MODEL';",
+  ]) {
+    assert.deepEqual(flagged(envDraft([line], { prose: 'Set YIELD_ESCALATION_MODEL to pick the model.' })), [], line);
+  }
+  assert.deepEqual(flagged(envDraft(["+const v = row('INVENTED_COLUMN_NAME');"])), ['INVENTED_COLUMN_NAME']);
+  assert.deepEqual(flagged(envDraft(["+const v = setting(record, 'INVENTED_COLUMN_NAME');"])), ['INVENTED_COLUMN_NAME']);
+});
+
 // checkGroundedValues: fixture token only in an added test file ---------------------------------------
 // 2026-10-19, root-caused live: brain-dump 1891's review was blocked on SENTINEL_THOUGHT, a dummy string in its new unit test. The
 // gate already exempts a URL that lives only in the draft's own added test files (urlsOnlyInAddedTestFiles); fields had no such rule.
@@ -1384,4 +1424,75 @@ test('checkGroundedValues attaches citedValue and grounding source to an ungroun
   assert.equal(flags[0].citedValue, 'FABRICATED_CITED_FIELD_QQ');
   assert.equal(flags[0].groundingSource, sourceText);
   assert.equal(flags[0].groundingExcerpt, sourceText.slice(0, 200));
+});
+
+// 2026-11-04: acceptance criteria -- ungrounded-field failure message must include field name,
+// context, and grounding source identifier for diagnosis without rerunning the pipeline.
+test('ungrounded-field flag includes diagnostic information for all acceptance criteria', () => {
+  const draftText = 'The response includes the TEST_EXIT field for exit handling.';
+  const sourceText = 'grounding material that never mentions that field at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.equal(flags.length, 1);
+  const flag = flags[0];
+  // Field name is included
+  assert.equal(flag.type, 'ungrounded-field');
+  assert.equal(flag.detail, 'TEST_EXIT');
+  assert.equal(flag.citedValue, 'TEST_EXIT');
+  // Grounding source is included (the actual text that was searched)
+  assert.ok(flag.groundingSource, 'groundingSource must be present');
+  assert.equal(flag.groundingSource, sourceText);
+  // Grounding excerpt is included for quick diagnosis
+  assert.ok(flag.groundingExcerpt, 'groundingExcerpt must be present');
+  assert.ok(flag.groundingExcerpt.length <= 200, 'groundingExcerpt is at most 200 chars');
+  assert.ok(flag.groundingExcerpt.length > 0, 'groundingExcerpt is not empty');
+});
+
+// 2026-11-04: regression for HUB0733/HUB0840/arch-import-anomalyco-opencode-168 -- a value
+// the human named in the adhoc request must NOT be flagged as ungrounded when it appears in
+// the draft's claims. This is the core bug being fixed.
+test('adhoc draft citing a value present in rawText passes the deterministic gate', () => {
+  // Simulate what get-grounding-source.js now produces for an adhoc task with rawText
+  const rawText = 'Fix the TEST_EXIT handling in the adhoc pipeline.';
+  const sourceText = `=== ADHOC REQUEST ===\n${rawText}\n\n=== DRAFT ===\nThe TEST_EXIT field is now handled correctly in the adhoc pipeline.`;
+  const draftText = 'The TEST_EXIT field is now handled correctly in the adhoc pipeline.';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  // TEST_EXIT appears in sourceText, so it should NOT be flagged
+  assert.equal(flags.length, 0);
+});
+
+test('adhoc draft citing a value ABSENT from rawText still fails the gate', () => {
+  // Simulate what get-grounding-source.js produces for an adhoc task
+  // The rawText does NOT contain XYZZY, and neither does any other part of sourceText
+  const rawText = 'Fix the bug in the adhoc pipeline.';
+  const sourceText = `=== ADHOC REQUEST ===\n${rawText}\n\nSome other grounding text that does not mention the field.`;
+  const draftText = 'The XYZZY_NONSENSE_FIELD_999 is now handled correctly.';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  // XYZZY_NONSENSE_FIELD_999 does NOT appear in sourceText, so it SHOULD be flagged
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].type, 'ungrounded-field');
+  assert.equal(flags[0].detail, 'XYZZY_NONSENSE_FIELD_999');
+});
+
+// 2026-12-04 (friction 2240): a shell assignment after if / if ! / elif / while / until / ! is a declaration by the draft; a name that is only read still flags.
+function shellDiff(...added) {
+  return ['=== DIFF ===', 'diff --git a/scripts/provision-node.sh b/scripts/provision-node.sh', '@@ -1,0 +2,' + added.length + ' @@', ...added.map((l) => '+' + l)].join('\n');
+}
+const NO_GROUNDING = 'grounding material that mentions none of these names';
+test('checkGroundedValues exempts a shell variable assigned after `if !`', () => {
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('if ! NAME_X="$(cmd)"; then', '  exit 1', 'fi'), NO_GROUNDING)), []);
+});
+test('checkGroundedValues exempts a shell variable assigned after while, until, elif, if and a bare !', () => {
+  for (const line of ['while NAME_Y=$(read); do', 'until NAME_Y=$(read); do', 'elif NAME_Y=$(read); then', 'if NAME_Y=$(read); then', '! NAME_Y=$(read) || exit 1']) {
+    assert.deepEqual(brief(checkGroundedValues(shellDiff(line), NO_GROUNDING)), [], line);
+  }
+});
+test('checkGroundedValues still flags a shell variable that is only read, never assigned, in the diff', () => {
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('echo "$NAME_Z"'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Z' }]);
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('if [ -n "$NAME_Z" ]; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Z' }]);
+});
+test('checkGroundedValues does not read a comparison after if as a declaration', () => {
+  assert.deepEqual(brief(checkGroundedValues(shellDiff('if NAME_Q == "a"; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Q' }]);
 });
