@@ -13,6 +13,7 @@ the slot at their claim tick; nothing here polls or keeps a timer, and nothing h
 """
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -23,6 +24,8 @@ critical_state_bp = Blueprint("critical-state-bp", __name__)
 CRITICAL_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "critical-state.js"
 NODE_TIMEOUT_S = 15
 TYPES = {"task": "set-task", "feature": "set-feature"}
+# The same shape the JS side accepts (src/critical-state.js ID_RE). A leading dash is refused: the CLI would read it as a flag and clear every item.
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,299}")
 
 
 def _run_node(*args):
@@ -49,7 +52,14 @@ def status(run=None):
     data, code, err = _answer(run, "status")
     if data is None or code != 0:
         return {"ok": False, "error": err or (data or {}).get("error") or "status failed"}, 500
-    return data, 200
+    items = data.get("items")
+    suggestions = data.get("suggestions")
+    return {
+        "ok": data.get("ok", True) is True,
+        "critical": data.get("critical"),
+        "items": items if isinstance(items, list) else [],
+        "suggestions": suggestions if isinstance(suggestions, list) else [],
+    }, 200
 
 
 def set_critical(body, run=None):
@@ -73,8 +83,9 @@ def set_critical(body, run=None):
     return {"ok": False, "error": str(data.get("error") or err or "not set")}, 400
 
 
-def clear(run=None):
-    data, code, err = _answer(run, "clear")
+def clear(ident, run=None):
+    """Empty the item with this id (the JS side answers {ok, cleared}; an unknown id is ok with cleared null)."""
+    data, code, err = _answer(run, "clear", ident)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500
     return data, 200
@@ -94,5 +105,10 @@ def api_critical_set():
 
 @critical_state_bp.route("/api/critical/clear", methods=["POST"])
 def api_critical_clear():
-    payload, code = clear()
+    body = request.get_json(silent=True)
+    ident = body.get("id") if isinstance(body, dict) else None
+    ident = ident.strip() if isinstance(ident, str) else ""
+    if not ID_RE.fullmatch(ident):
+        return jsonify({"ok": False, "error": "id is needed: a task id or a feature slug"}), 400
+    payload, code = clear(ident)
     return jsonify(payload), code
