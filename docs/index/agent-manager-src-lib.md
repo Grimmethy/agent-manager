@@ -54,8 +54,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## draft
 
 - `src/lib/draft-context-images.test.js` -- This test checks that the draft context sends task images to the local Ollama model and that a missing image file makes resolution throw an error.
-- `src/lib/draft-context.js` -- Orchestrates a local draft pipeline's model calls by resolving per-task model profiles, images, side-finding settings, and provider backends for each task.
-- `src/lib/draft-context.test.js` -- Tests for the draft-context gate, checking that feature-forge pieces skip the decompose pass while other tasks still run it and handle failed or clarifying size-check responses.
+- `src/lib/draft-context.js` -- This JavaScript module, which is marked as extracted from src/local-draft.js, imports helpers and defines a turnsNote function and a resolveDraftContext function that sets up local model calls for a task.
+- `src/lib/draft-context.test.js` -- A Node.js test file that checks the runPreliminaryDecomposeGate and draftAdhocBranch functions from draft-context.js across feature-forge, adhoc, size-check, and clarification-question cases using mocked contexts.
 - `src/lib/draft-lifecycle.js` -- Shared helpers for the local draft workflow: writing task JSON atomically while keeping premium flags, checking whether Claude research drafting is enabled, and marking drafts as needing review.
 - `src/lib/draft-lifecycle.test.js` -- Tests that verify the Claude pause mechanism is removed and that research_task drafting requires both AGENT_MANAGER_CLAUDE_SOURCES and CLAUDE_CODE_OAUTH_TOKEN.
 - `src/lib/draft-sandbox.js` -- Helper module that gives agentic draft sandboxes a private copy of the repo's node_modules, or strips criteria requiring a toolchain the sandbox lacks.
@@ -126,6 +126,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/grill-model.js` -- Source file defining the Grill model labelling and grouping logic for Feature Forge tasks, used by the dashboard's Failures tab to report outcomes per Grill model.
 - `src/lib/grill-model.test.js` -- Tests for the grill-model and failure-reader modules, using temporary Feature Forge folders, pipeline records, and a friction ledger to check which model ran each feature's Grill and how failures are reported.
 
+## grounding
+
+- `src/lib/grounding-correction.js` -- A JavaScript module that makes one correction attempt for a draft blocked over ungrounded citations, by asking a model to remove or ground the flagged names, rechecking the revision, and returning the corrected text or null.
+- `src/lib/grounding-correction.test.js` -- The file is a Node.js test suite for a grounding-correction module, covering name extraction, prompt construction, correction attempts with stubbed models, and failure handling.
+
 ## harness
 
 - `src/lib/harness-search.js` -- This module is a helper that searches and refreshes a task's fetched file context, such as declared and cited source files, for candidate drafts.
@@ -134,7 +139,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## implement
 
 - `src/lib/implement-critique-find.test.js` -- Unit tests verifying that the checkFindStrings function correctly flags missing, ambiguous, or valid find strings in edit items.
-- `src/lib/implement-critique.js` -- Runs the critique and revision pass for drafted code changes, with advisory pre-checks that flag missing files and find-string problems before the critic reviews.
+- `src/lib/implement-critique.js` -- This file is a JavaScript module that extracts and runs the critique and revision steps of a draft-implementation workflow, including advisory pre-critique checks for missing file paths and find-string uniqueness.
 
 ## inert
 
@@ -143,8 +148,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## infra
 
-- `src/lib/infra-outage.js` -- Pure helper module that classifies errors as infrastructure outages or content errors, computes deterministic exponential backoff delays, and formats give-up messages.
-- `src/lib/infra-outage.test.js` -- Unit tests for the infra-outage helpers, checking that retry backoff delays grow and stay capped, that give-up text is never empty, and that errors are classified as content or infrastructure failures.
+- `src/lib/infra-outage.js` -- Helpers that classify errors as infrastructure outages or content errors, compute deterministic exponential backoff delays, and format give-up messages, with no I/O.
+- `src/lib/infra-outage.test.js` -- This test file checks backoff delay growth, error classification as content or infrastructure, give-up text formatting, and review-text outage detection for the src/lib/infra-outage.js module.
 - `src/lib/infra-recovery.js` -- Registers a handler that requeues tasks held for an infra outage (excluding content and design-question blocks) when the local model becomes ready.
 - `src/lib/infra-recovery.test.js` -- It's a Node.js test suite checking that infrastructure-held tasks are requeued only when the local-model-ready event fires, and only for infra-blocked tasks.
 

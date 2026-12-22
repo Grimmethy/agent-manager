@@ -28,7 +28,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `python/dashboard/routes/task.py` -- Flask blueprint for task-related dashboard API routes, handling requeue, archive, and project-scoped queue lookups for the task queue.
 - `python/dashboard/routes/task_amend.py` -- Flask routes for amending blocked or clarification-needed tasks, correcting pending acceptance criteria, and inserting pieces into a hub.
-- `python/dashboard/routes/task_anywhere_1_more.py` -- This Flask blueprint defines dashboard API routes for looking up a task by ID across queue states and setting or clearing a persistent premium claim-priority override on tasks.
+- `python/dashboard/routes/task_anywhere_1_more.py` -- Flask blueprint with routes that find a task by ID across project queue directories and loads design-decision reasons from JSON.
 - `python/dashboard/routes/task_anywhere_other_pipelines.py` -- Flask endpoint that lists queued tasks (pending and adhoc states) from every registered pipeline except the active one, read-only.
 
 ## test
@@ -36,6 +36,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/test_adhoc_project_merge.py` -- Unit tests verifying the 'merge_adhoc_projects' function, which combines per-project rows into one list and filters by project name using in-memory data.
 - `python/dashboard/routes/test_adhoc_route_merge.py` -- Route tests for the /api/adhoc-tasks endpoint, checking merged results across two temp projects without reading the live queue.
 - `python/dashboard/routes/test_instances.py` -- Unit tests for the pin-lane and unpin-lane '/api/instances' Flask routes, covering success, duplicate-pin, missing-ID, and unknown-instance cases.
+- `python/dashboard/routes/test_nav_usage.py` -- Tests for the tab usage store in routes/nav_usage.py, covering seven-day roll-off, atomic writes, corrupt-file recovery, concurrent posts, and restart persistence.
 - `python/dashboard/routes/test_task.py` -- Unit tests for the dashboard's needs-clarification answer flow, checking that answered tasks move to adhoc/ with the answer recorded and that invalid requests return errors.
 
 ## worker
@@ -54,7 +55,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/chat.py` -- Flask blueprint of chat API routes for the dashboard: loads, starts, injects messages into, and sends turns for a human-only system-wide chat session.
 - `python/dashboard/routes/claude_settings.py` -- Flask blueprint that exposes dashboard API endpoints for reading and writing Claude settings, the write-only OAuth token, and usage info.
 - `python/dashboard/routes/concepts.py` -- Flask blueprint of JSON API routes for the dashboard's concept registry, including ghost-telemetry audit, create, shelve, and reopen endpoints.
-- `python/dashboard/routes/concerns.py` -- Flask blueprint serving the Concerns tab, letting a person view, file, and act on CEO concerns by delegating all state changes to src/concern.js.
+- `python/dashboard/routes/concerns.py` -- This Flask blueprint serves a Concerns tab and waiting-questions page, handling concern and question records by calling the Node CLIs src/concern.js and src/question.js, with owner actions limited to requests from the dashboard's own page.
 - `python/dashboard/routes/context_worker.py` -- Its Flask blueprint serves the Workers-tab payload for the three context workers (map, memory, impact), reading their ledgers and on/off markers and writing only the Turn-off switch.
 - `python/dashboard/routes/critical_state.py` -- Flask routes that get, set, or clear the single critical task or feature slot by delegating the rules to the Node script src/critical-state.js.
 - `python/dashboard/routes/deadend_register_card.py` -- Reads the dead-end register JSON written by the pipeline-ops writer and safely returns its card, counts, and ledger figures for the Workers dashboard panel.
@@ -67,10 +68,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/hardware.py` -- Flask blueprint that proxies hardware-stats and watch-config requests to whichever plugin is active in the "hardware-tab" slot of plugins.json.
 - `python/dashboard/routes/held_hub_actions.py` -- Flask blueprint with routes to retire a held hub piece, merge built pieces, or discard a held hub's branch, recording history for each action.
 - `python/dashboard/routes/hygiene.py` -- Serves the Hygiene tab's read-only view of the active project's hygiene backlog, joining scanner findings, candidates, tasks, and a rough model-time estimate.
-- `python/dashboard/routes/instances.py` -- The file is a Flask blueprint that serves the dashboard's '/api/instances' endpoint, reporting worker heartbeat status and filling in offline placeholders for expected workers.
+- `python/dashboard/routes/instances.py` -- Defines a Flask blueprint whose /api/instances route lists worker heartbeat status, with a lane-metadata helper.
 - `python/dashboard/routes/internal_chat.py` -- Loopback-only internal API routes that let the standalone Chat plugin call this dashboard for roots, preempt, reserve, and local-turn operations instead of touching the repo's filesystem directly.
 - `python/dashboard/routes/job_types.py` -- It defines the Flask routes for the dashboard's job-types pages, including the Pipeline Map API that builds a live topology of task sources from 'task-sources.js'.
 - `python/dashboard/routes/lane_idle.py` -- Flask route that serves lane idle meter rows by running the Node script scripts/lane-idle-meter.js per request and returning its JSON.
+- `python/dashboard/routes/nav_usage.py` -- Ideally a one-sentence description of the file's contents: it is a Flask route module that stores per-tab opens and visible milliseconds in a shared JSON file, pruned to a 7-day UTC window.
 - `python/dashboard/routes/needswork_worker.py` -- Serves the Workers tab's Needs-Work worker card by reading its ledger, on/off marker, and trigger files, returning {configured: False} when none exist.
 - `python/dashboard/routes/new_task.py` -- Dashboard route that files an adhoc task into a chosen registered project's queue via a Node submit script, refusing the active project.
 - `python/dashboard/routes/nodes.py` -- Read-only dashboard route that returns the node registry as JSON by shelling out to src/node-registry.js.
