@@ -23,6 +23,7 @@ concerns_bp = Blueprint("concerns-bp", __name__)
 _PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 _CLI = _PACKAGE_ROOT / "src" / "concern.js"
 _QUESTION_CLI = _PACKAGE_ROOT / "src" / "question.js"
+_RESPONSE_QUEUE_CLI = _PACKAGE_ROOT / "src" / "response-queue-cli.js"
 _TIMEOUT_S = 25
 _OWNER = "owner"
 # A question in one of these states cannot be changed now; the page shows why.
@@ -58,6 +59,7 @@ def _body():
 @concerns_bp.errorhandler(400)
 @concerns_bp.errorhandler(403)
 @concerns_bp.errorhandler(409)
+@concerns_bp.errorhandler(502)
 @concerns_bp.errorhandler(500)
 def _json_error(error):
     return jsonify({"error": error.description}), error.code
@@ -110,6 +112,21 @@ def questions_page():
 @concerns_bp.route("/api/questions", methods=["GET"])
 def questions_list():
     return jsonify({"questions": _question("list")})
+
+
+def _response_queue():
+    """The waiting questions in handling order, from src/response-queue-cli.js. Any failure is a 502 with the reason."""
+    try:
+        return _run(cli=_RESPONSE_QUEUE_CLI, what="response queue")
+    except HTTPException as error:
+        abort(502, description=error.description)
+    except ValueError:
+        abort(502, description="response queue output was not JSON")
+
+
+@concerns_bp.route("/api/response-queue", methods=["GET"])
+def response_queue_list():
+    return jsonify({"queue": _response_queue()})
 
 
 @concerns_bp.route("/api/questions", methods=["POST"])
