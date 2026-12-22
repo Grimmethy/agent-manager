@@ -17,7 +17,7 @@ const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 // human -- there is no Claude fallback.
 //
 // Known limits vs. the old Claude tier (accepted trade-offs): runPlanWithTools's per-turn
-// 240s ceiling and 30s-per-command run_bash timeout (so the prompt asks for TARGETED
+// 240s ceiling (a run_bash command is ended only when stuck; the prompt still asks for TARGETED
 // checks -- py_compile on changed files, one test module -- not a full suite), a smaller
 // turn budget, and the local model being materially less reliable at agentic tool use
 // (docs/pipeline-incident-2026-07-19.md). Mitigations: the isolated worktree (a bad edit
@@ -145,7 +145,7 @@ function budgetBlockEnabled() {
 
 function buildTimeBudgetLine(timeoutMs = REQUEST_TIMEOUT_MS) {
   const seconds = Math.max(1, Math.round(Number(timeoutMs) / 1000));
-  return `TIME BUDGET: each of your turns is ONE model call that is cut off after about ${seconds} seconds on this machine; a turn that thinks or writes past that is lost entirely and counts as a failed attempt, however good the answer was going to be. Keep your thinking to a few sentences, prefer calling a tool over planning at length, and split a large change into several small edit_file calls. (The number of turns is limited separately, above; each run_bash command is cut off after ~30 s.)`;
+  return `TIME BUDGET: each of your turns is ONE model call that is cut off after about ${seconds} seconds on this machine; a turn that thinks or writes past that is lost entirely and counts as a failed attempt, however good the answer was going to be. Keep your thinking to a few sentences, prefer calling a tool over planning at length, and split a large change into several small edit_file calls. (The number of turns is limited separately, above; a run_bash command has no time limit: it is ended only when it is stuck, with no output and no disk activity, so a long command must show progress as it runs.)`;
 }
 
 // RETRY_ORIENT_TURN_LIMIT (2026-09-15, brain-dump bd-1789433484128, "pipeline hardening
@@ -588,7 +588,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
         ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
         : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
-    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and time out after ~30 seconds each, so run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
+    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), so let a test run to completion and do not wrap it in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
     'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
