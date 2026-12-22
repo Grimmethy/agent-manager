@@ -148,9 +148,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## pipeline
 
+- `python/dashboard/static/js/pipeline-ops-owner-batch.js` -- JavaScript code that builds HTML for an owner batch of dead-end cases grouped by cause, fetching paginated case pages from an API and escaping all displayed text.
+- `python/dashboard/static/js/pipeline-ops-owner-batch.test.js` -- A Node.js test file that runs with node --test and checks the rendering of the owner batch card, paging, escaping, and cause-tap behavior in a pipeline dashboard.
 - `python/dashboard/static/js/pipeline-ops-workers-deadend.test.js` -- Node test file that checks the dead-end register card rendering in the pipeline ops workers panel dashboard.
 - `python/dashboard/static/js/pipeline-ops-workers-overseer.test.js` -- Tests that the pipeline-ops overseer card renders four parked-item counts without a button, and that it renders nothing when no counts are configured.
-- `python/dashboard/static/js/pipeline-ops-workers-panel.js` -- Cards on the Workers tab that show status for the pipeline-ops workers (poll scout, merge-ready checker, merger, idle-cost steward, and others), built on src/worker-kit.js.
+- `python/dashboard/static/js/pipeline-ops-workers-panel.js` -- The file is a JavaScript panel of pure string-builder functions that renders status cards for pipeline-ops workers on the Workers tab.
 - `python/dashboard/static/js/pipeline-ops-workers-panel.test.js` -- This is a Node test file that checks the HTML builders for the pipeline-ops worker status panel in the dashboard's pipeline-ops-workers-panel.js script.
 - `python/dashboard/static/js/pipeline-ops-workers-yield.test.js` -- A Node.js test file that checks how the first-pass report card (the worker "yield" section) renders in pipeline-ops-workers-panel.js.
 
