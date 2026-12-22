@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -142,25 +143,58 @@ test('holdPlace: another pid at the same class waits behind the place; the place
   }
 });
 
+// Resolve once `predicate()` is true. It re-checks every 20 ms and has no limit of its own: the test runner's
+// per-test timeout is the only bound, so a machine under load only makes the test slower, not wrong.
+async function until(predicate) {
+  while (!predicate()) await sleep(20);
+}
+
 test('status: reports the holder and the waiting queue', async () => {
   const inst = tmpInst();
-  const holder = child(`
+  // The holder keeps the lock until its stdin closes, so how long the children take to start cannot
+  // change what status sees (a fixed sleep(400) before status() was a race under load).
+  const holder = spawn(process.execPath, ['-e', `
+    const arb = require(${JSON.stringify(MOD)});
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv' });
-    setTimeout(() => { h.release(); process.exit(0); }, 1500);
-  `);
-  await sleep(400);
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
   const waiter = child(`
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'w1' });
     setTimeout(() => { h.release(); process.exit(0); }, 200);
   `);
-  await sleep(400);
+  await until(() => arb.status(inst, 'm').waiting.some((w) => w.taskId === 'w1'));
 
   const st = arb.status(inst, 'm');
   assert.equal(st.holder && st.holder.cls, 'review');
   assert.equal(st.holder.taskId, 'rv');
   assert.ok(st.waiting.some((w) => w.cls === 'draft' && w.taskId === 'w1'), JSON.stringify(st));
 
+  holder.stdin.end();
   await Promise.all([waitExit(holder), waitExit(waiter)]);
+});
+
+test('acquire: the flock holder record names the class, phase and model of the ticket that holds it', async () => {
+  const inst = tmpInst();
+  const holder = spawn(process.execPath, ['-e', `
+    const arb = require(${JSON.stringify(MOD)});
+    const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv', phase: 'verdict' });
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
+  const sfl = require('./single-flight-lock.js');
+  const rec = JSON.parse(fs.readFileSync(`${sfl.lockFilePath(inst, 'm')}.holder`, 'utf8'));
+  assert.equal(rec.pid, holder.pid);
+  assert.equal(rec.cls, 'review');
+  assert.equal(rec.phase, 'verdict');
+  assert.equal(rec.model, 'm');
+  holder.stdin.end();
+  await waitExit(holder);
+  assert.equal(fs.existsSync(`${sfl.lockFilePath(inst, 'm')}.holder`), false, 'the record is removed on release');
 });
 
 test('status: lists a place ticket under reserved (with ownerPid) -- holder and waiting unchanged', () => {
@@ -342,4 +376,114 @@ test('lockKey: ticket dir/liveTickets are keyed on lockKey, not model, and the t
     assert.deepEqual(arb.liveTickets(inst, 'model-a'), []);
   });
   assert.deepEqual(arb.liveTickets(inst, 'shared-endpoint'), []);
+});
+
+// 2026-12-08 (the 600 s local-turn wait): a per-call ticket taken INSIDE a ticket this pid already holds (runPlanWithTools' per-turn
+// 'draft' ticket inside an outer withGpu) must not queue behind a higher-class waiter -- that waiter needs the flock the outer ticket holds.
+test('acquire: a nested acquire inside a ticket this pid holds proceeds at once while an interactive place of another pid waits', async () => {
+  const inst = tmpInst();
+  const holder = child(`
+    process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS = '4';
+    const outer = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'outer' });
+    process.stdout.write('ready');
+    const waitPlace = setInterval(() => {
+      if (!arb.liveTickets(${JSON.stringify(inst)}, 'm').some((t) => t.place)) return;
+      clearInterval(waitPlace);
+      const s = Date.now();
+      let inner;
+      try { inner = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'inner' }); }
+      catch (e) { process.stdout.write('|threw:' + e.message); outer.release(); process.exit(0); }
+      process.stdout.write('|inner:' + (Date.now() - s));
+      inner.release(); outer.release(); process.exit(0);
+    }, 50);
+  `);
+  await ready(holder);
+  const place = child(`
+    const p = arb.holdPlace(${JSON.stringify(inst)}, { cls: 'interactive', model: 'm', taskId: 'chat' });
+    setTimeout(() => { p.release(); process.exit(0); }, 3000);
+  `);
+  const [res] = await Promise.all([waitExit(holder), waitExit(place)]);
+  const m = /\|inner:(\d+)/.exec(res.out);
+  assert.ok(m, `the nested acquire should succeed, got: ${res.out} ${res.err}`);
+  assert.ok(Number(m[1]) < 1500, `the nested acquire waited ${m[1]}ms behind the interactive place`);
+});
+
+// ---- unloadLane (rx580 site-yield FF-2, 2026-12-09) ----
+const RX580 = { id: 'worker-rx580', gpu: 'rx580', env: { OLLAMA_URL: 'http://100.96.112.78:11434', LOCAL_MODEL: 'qwen3-vl:8b-instruct' }, model: 'qwen3-vl:8b-instruct' };
+const CLOUD = { id: 'worker-cloud3', gpu: 'cloud3', provider: 'cloud', env: { OLLAMA_URL: 'http://127.0.0.1:7460' }, model: 'claude-haiku' };
+function recorder(status) {
+  const calls = [];
+  const post = async (url, body, timeoutMs) => { calls.push({ url, body, timeoutMs }); if (status instanceof Error) throw status; return { status }; };
+  return { calls, post };
+}
+
+test('unloadLane: unloads exactly the lane model on the lane endpoint with keep_alive 0, by lane id or gpu slug', async () => {
+  for (const key of ['worker-rx580', 'rx580']) {
+    const r = recorder(200);
+    const ok = await arb.unloadLane(key, { lanes: [CLOUD, RX580], post: r.post, log: () => {} });
+    assert.equal(ok, true);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].url, 'http://100.96.112.78:11434/api/generate');
+    assert.deepEqual(r.calls[0].body, { model: 'qwen3-vl:8b-instruct', keep_alive: 0 });
+  }
+});
+
+test('unloadLane: logs one line naming the lane, the model and the result', async () => {
+  const lines = [];
+  await arb.unloadLane('rx580', { lanes: [RX580], post: recorder(200).post, log: (m) => lines.push(m) });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /worker-rx580: qwen3-vl:8b-instruct at http:\/\/100\.96\.112\.78:11434 -> unloaded/);
+});
+
+test('unloadLane: false and no call for an unknown lane or GPU, and for a cloud lane', async () => {
+  for (const key of ['worker-nope', 'p40', 'cloud3']) {
+    const r = recorder(200);
+    const lines = [];
+    assert.equal(await arb.unloadLane(key, { lanes: [CLOUD, RX580], post: r.post, log: (m) => lines.push(m) }), false);
+    assert.equal(r.calls.length, 0, key);
+    assert.equal(lines.length, 1);
+  }
+});
+
+test('unloadLane: false (never a throw) on an HTTP error or a network error', async () => {
+  assert.equal(await arb.unloadLane('rx580', { lanes: [RX580], post: recorder(500).post, log: () => {} }), false);
+  assert.equal(await arb.unloadLane('rx580', { lanes: [RX580], post: recorder(new Error('ECONNREFUSED')).post, log: () => {} }), false);
+});
+
+test('unloadLane: the real HTTP call is refused inside a test run, so no test or mutant can reach a real model', async () => {
+  const lines = [];
+  // A closed local port, never grimm: if the guard is ever removed the call fails locally instead of reaching a model.
+  const SAFE = { ...RX580, env: { ...RX580.env, OLLAMA_URL: 'http://127.0.0.1:9' } };
+  const ok = await arb.unloadLane('rx580', { lanes: [SAFE], log: (m) => lines.push(m) });
+  assert.equal(ok, false);
+  assert.match(lines[0], /refused inside a test run/);
+});
+
+test('only the arbiter (and the existing reasoning bench) sends a model unload: no other module posts keep_alive 0', () => {
+  const dir = __dirname;
+  const senders = fs.readdirSync(dir)
+    .filter((f) => f.endsWith('.js') && !f.endsWith('.test.js'))
+    .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
+    .sort();
+  assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+});
+
+test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {
+  const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
+  const sflMod = require('./single-flight-lock.js');
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'arbiter-rank-test-'));
+  const holder = sflMod.acquire(dir, undefined, { skipPriorityBackoff: true });   // the flock is taken: the arbiter call below waits in the queue
+  const { spawn } = require('child_process');
+  const code = `require(${JSON.stringify(path2.join(__dirname, 'gpu-arbiter.js'))}).acquire(${JSON.stringify(dir)}, { cls: 'review' }).release();`;
+  const child = spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
+  const qdir = sflMod.queueDirPath(dir, undefined);
+  const until = Date.now() + 10000;
+  let seen = null;
+  while (Date.now() < until && seen === null) {
+    try { const n = fs2.readdirSync(qdir)[0]; if (n) { const t = fs2.readFileSync(path2.join(qdir, n), 'utf8'); if (t !== '') seen = t; } } catch { /* not there yet */ }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  sflMod.release(holder);
+  child.kill('SIGTERM');   // the child this test started itself
+  assert.equal(seen, '1');  // 'review' is rank 1
 });

@@ -22,11 +22,22 @@ def max_entries():
         return 8192
 
 
+_reset_hooks = []
+
+
+def on_reset(hook):
+    """Register a function reset() also calls, once."""
+    if hook not in _reset_hooks:
+        _reset_hooks.append(hook)
+
+
 def reset():
     with _lock:
         _entries.clear()
         _counts.update(hits=0, misses=0, bypass=0)
         _marked.update(hits=0, misses=0)
+    for hook in list(_reset_hooks):   # caches that sit beside this one and must empty with it (branch_conflict_carry)
+        hook()
 
 
 def stats():

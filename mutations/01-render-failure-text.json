@@ -1,0 +1,8 @@
+[
+  {
+    "name": "M1: replace renderFailureText body with String(",
+    "file": "src/lib/verification-gate-route.js",
+    "find": "renderFailureText",
+    "replace": "String("
+  }
+]

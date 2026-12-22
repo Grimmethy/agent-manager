@@ -21,6 +21,12 @@ const MAX_SAMPLES = 50;
 const FRESH_MS = 30 * 60 * 1000; // a verdict older than this is not trusted either way
 const MIN_BASELINE_SAMPLES = 3;
 const PROBE_PROMPT = 'Count from 1 to 20, separated by commas, and nothing else.';
+// A probe whose request reported more load time than this had its model (re)loaded during the call: its tokens/s measured a load, not the lane.
+const LOAD_DURING_PROBE_MS = 1000;
+// The proxy port (default 11436). When the endpoint URL's port matches this, the probe must call
+// /__proxy/upstream-health instead of the lane's normal probe -- the proxy itself is healthy but
+// the upstream Ollama is down, and we need to report that specifically.
+const DEFAULT_PROXY_PORT = 11436;
 
 function num(raw, dflt) {
   if (raw === undefined || raw === '') return dflt;
@@ -104,7 +110,9 @@ async function probeEndpoint({ url, model, numCtx = DEFAULT_PINNED_NUM_CTX, numB
     const evalNs = Number(r && r.eval_duration);
     const evalCount = Number(r && r.eval_count);
     const tps = evalNs > 0 && evalCount > 0 ? evalCount / (evalNs / 1e9) : 0;
-    return { ok: tps > 0, tps, totalMs: Date.now() - started, error: tps > 0 ? null : 'no tokens reported' };
+    const loadNs = Number(r && r.load_duration);
+    const loadMs = Number.isFinite(loadNs) && loadNs >= 0 ? loadNs / 1e6 : null;
+    return { ok: tps > 0, tps, totalMs: Date.now() - started, error: tps > 0 ? null : 'no tokens reported', loadMs };
   } catch (e) {
     return { ok: false, tps: 0, totalMs: Date.now() - started, error: String((e && e.message) || e).slice(0, 120) };
   }
@@ -128,6 +136,30 @@ function laneIdleNow(instancesDir, laneId, now) {
     const age = now - Date.parse(hb.lastHeartbeat);
     return hb.status === 'idle' && Number.isFinite(age) && age >= 0 && age <= 90 * 1000;
   } catch (_) { return false; }
+}
+
+// Is this URL going through the proxy? If so, probe /__proxy/upstream-health instead of the
+// lane's normal endpoint -- the proxy answers even when Ollama is dead, and we need to report
+// the upstream's true state.
+function isProxyUrl(url, proxyPort = DEFAULT_PROXY_PORT) {
+  try {
+    const parsed = new URL(url);
+    return String(parsed.port) === String(proxyPort);
+  } catch {
+    return false;
+  }
+}
+
+// Probe the upstream through the proxy's /__proxy/upstream-health route. Returns { reachable, latencyMs, modelCount, models } or null on failure.
+async function probeUpstreamThroughProxy(proxyUrl, { fetchFn = fetch, timeoutMs = 5000 } = {}) {
+  try {
+    const res = await fetchFn(`${proxyUrl.replace(/\/$/, '')}/__proxy/upstream-health`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    const body = await res.json();
+    return { reachable: body.reachable, latencyMs: body.latencyMs, modelCount: body.modelCount, models: body.models || [] };
+  } catch (_) {
+    return null;
+  }
 }
 
 // Probe every lane that is idle and due. `lanes` come from lanes.js (the host lane has env {} and is served by process OLLAMA_URL / LOCAL_MODEL).
@@ -160,7 +192,33 @@ async function runDueProbes({ lanes, instancesDir, pipelineDir, env = process.en
       continue;
     }
     writeState(instancesDir, lane.id, { samples, probingSince: new Date(now).toISOString(), lastInconclusiveAt });
+    // If the endpoint is the proxy, probe /__proxy/upstream-health instead of the lane's normal probe.
+    // The proxy answers even when Ollama is dead, so we need to report the upstream's true state.
+    if (isProxyUrl(url)) {
+      const upstreamHealth = await probeUpstreamThroughProxy(url, { timeoutMs: cfg.timeoutMs });
+      if (!upstreamHealth) {
+        out.push({ lane: lane.id, ok: false, tps: 0, totalMs: cfg.timeoutMs, error: 'upstream unreachable through proxy' });
+        continue;
+      }
+      const sample = { at: new Date(now).toISOString(), ok: upstreamHealth.reachable, tps: 0, totalMs: upstreamHealth.latencyMs, error: null, upstreamReachable: upstreamHealth.reachable, modelCount: upstreamHealth.modelCount };
+      const next = [...samples, sample].slice(-MAX_SAMPLES);
+      writeState(instancesDir, lane.id, { samples: next });
+      const verdict = assess(next, cfg);
+      const wasDegraded = samples.length ? assess(samples, cfg).degraded : false;
+      logPipelineEvent(pipelineDir, 'lane-health', { lane: lane.id, model, ok: sample.ok, degraded: verdict.degraded, reason: verdict.reason, transition: verdict.degraded !== wasDegraded, upstreamReachable: upstreamHealth.reachable });
+      out.push({ lane: lane.id, ...sample, degraded: verdict.degraded, reason: verdict.reason });
+      continue;
+    }
     const r = await probe({ url, model, numCtx: lane.numCtx || DEFAULT_PINNED_NUM_CTX, numBatch: lane.numBatch || null, keepAlive: resolveKeepAlive(env.LOCAL_KEEP_ALIVE, env.ORNITH_KEEP_ALIVE), timeoutMs: cfg.timeoutMs });
+    // Evicted mid-probe: the model was evicted between the resident() check and the probe, so Ollama reloaded it inside the timed request and tokens/s
+    // includes the load. The request's load_duration is near zero on a resident hit, so a large one means the probe itself loaded the model.
+    // Inconclusive, not ok and not a failure, and it is logged as a history event for every dismissal.
+    if (Number.isFinite(r.loadMs) && r.loadMs > LOAD_DURING_PROBE_MS) {
+      writeState(instancesDir, lane.id, { samples, lastInconclusiveAt: new Date(now).toISOString() });
+      logPipelineEvent(pipelineDir, 'lane-health', { lane: lane.id, model, ok: false, inconclusive: true, evictedMidProbe: true, loadMs: Math.round(r.loadMs), reason: `${model} was loaded during the probe (load ${Math.round(r.loadMs)} ms), not a speed measurement` });
+      out.push({ lane: lane.id, inconclusive: true, evictedMidProbe: true, loadMs: Math.round(r.loadMs) });
+      continue;
+    }
     // A probe that failed while its model was NOT resident (or was replaced mid-probe) measured a model load, not the lane's speed: inconclusive, no sample,
     // retried after the normal interval. A failure with the model resident, or with the endpoint unreachable, is still a real failure.
     if (!r.ok) {
@@ -183,7 +241,7 @@ async function runDueProbes({ lanes, instancesDir, pipelineDir, env = process.en
   return out;
 }
 
-module.exports = { healthConfig, assess, laneDegraded, laneDegradedBetween, probeEndpoint, runDueProbes, readSamples, residentModels, PROBE_PROMPT };
+module.exports = { healthConfig, assess, laneDegraded, laneDegradedBetween, probeEndpoint, runDueProbes, readSamples, residentModels, PROBE_PROMPT, isProxyUrl, probeUpstreamThroughProxy };
 
 // CLI: `node src/lane-health.js` runs due probes (what the watchdog calls) and prints one JSON line; `--status` prints each lane's latest verdict.
 if (require.main === module) {

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/with-test-tmp.js runs a command with TMPDIR on a RAM-backed run directory, removes it however the command ends, caps its size and sweeps leftovers.
 // Every test gives the launcher its OWN base directory (AGENT_MANAGER_TEST_TMP) so nothing depends on the real /dev/shm state.

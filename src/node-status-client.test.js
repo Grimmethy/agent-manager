@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-status-client.js makeAskNode(): the URL, header and body it sends, the three answers, and 'unknown' for every failure.
 // A fake post is injected; one test runs the real default post against a loopback server. Temp HOME and token files, no network beyond 127.0.0.1.
@@ -108,4 +109,18 @@ test('the default post really talks to a node intake: bearer header, JSON body a
   const askNode = makeAskNode({ env: { ...env, AGENT_MANAGER_INTAKE_PORT: String(server.address().port) }, readRegistry: () => ({ n1: { address: '127.0.0.1' } }) });
   assert.equal(await askNode('n1', 't9'), 'merged');
   assert.deepEqual(seen, [{ url: '/status', method: 'POST', auth: 'Bearer secret-token', body: { taskIds: ['t9'] } }]);
+});
+
+test('a blocked answer comes back with the node\'s reason, capped at 300 characters', async (t) => {
+  const { env, readRegistry } = setup(t);
+  const body = JSON.stringify({ ok: true, tasks: { t1: 'blocked' }, reasons: { t1: 'z'.repeat(500) } });
+  const answer = await makeAskNode({ env, post: fakePost({ status: 200, body }).post, readRegistry })('grimm', 't1');
+  assert.equal(answer.answer, 'blocked');
+  assert.equal(answer.reason.length, 300);
+});
+
+test('a blocked answer without a reasons map has an empty reason', async (t) => {
+  const { env, readRegistry } = setup(t);
+  const answer = await makeAskNode({ env, post: fakePost(ok({ t1: 'blocked' })).post, readRegistry })('grimm', 't1');
+  assert.deepEqual(answer, { answer: 'blocked', reason: '' });
 });

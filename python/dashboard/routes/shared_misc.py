@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import os
 import string
+import hashlib
+import tempfile
 import threading
 import time
 
@@ -16,6 +18,62 @@ import time
 # pattern as routes/concepts.py, routes/second_brain.py, routes/reports.py.)
 
 shared_misc_bp = Blueprint("shared-misc-bp", __name__)
+
+# Keys the adhoc/drafting row builder (api_adhoc_tasks.task_row) reads directly from a
+# task record: the displayed title and the createdAt sort key. id, domain and dependsOn
+# are read with defaults (filename stem / None), so they are deliberately NOT required.
+_TASK_RECORD_KEYS = ("title", "createdAt")
+
+
+def is_task_record(data) -> bool:
+    """True only for a dict containing every key in _TASK_RECORD_KEYS. Guards the
+    drafting rglob scan against non-task JSON (lists, strings, partial dicts)."""
+    return isinstance(data, dict) and all(k in data for k in _TASK_RECORD_KEYS)
+
+# Queue-cache parse failures: src/queue-cache.js keeps them in the cache file's "parseFailures"
+# map (keyed by directory/file/mtime) and only for the open queue stages, never done/. This
+# mirrors the JS cacheRoot/cacheFileFor naming so Python reads the same cache file.
+_PARSE_FAILURE_OPEN_DIRS = ("pending", "adhoc", "review", "approved", "blocked", "needs-clarification")
+_QUEUE_CACHE_VERSION = 1
+
+
+def _queue_cache_file(dir_path) -> Path:
+    real = os.path.realpath(str(dir_path))
+    digest = hashlib.sha1(real.encode("utf-8")).hexdigest()[:12]
+    override = os.environ.get("AGENT_MANAGER_QUEUE_CACHE_DIR")
+    if override:
+        root = Path(override)
+    elif os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        root = Path("/dev/shm/agent-manager-queue-cache")
+    else:
+        root = Path(tempfile.gettempdir()) / "agent-manager-queue-cache"
+    return root / f"{digest}.json"
+
+
+def _parse_failure_records(qdir) -> list:
+    """Parse-failure records (dicts with file, dir, error, firstSeen) for the open queue
+    stages under qdir. Empty when the cache is disabled or nothing is recorded."""
+    if not qdir or os.environ.get("AGENT_MANAGER_QUEUE_CACHE", "").strip().lower() == "false":
+        return []
+    records = []
+    for stage in _PARSE_FAILURE_OPEN_DIRS:
+        state_dir = Path(qdir) / stage
+        if not state_dir.is_dir():
+            continue
+        try:
+            saved = json.loads(_queue_cache_file(state_dir).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, dict) or saved.get("version") != _QUEUE_CACHE_VERSION:
+            continue
+        if saved.get("dir") != os.path.realpath(str(state_dir)):
+            continue
+        failures = saved.get("parseFailures")
+        if not isinstance(failures, dict):
+            continue
+        records.extend(r for r in failures.values() if isinstance(r, dict))
+    return records
+
 
 @shared_misc_bp.route("/api/ping")
 def api_ping():
@@ -86,6 +144,15 @@ def api_alerts():
                 "body": f"Actioned entry's task is {e.get('taskStatus')} -- needs a look.",
             })
 
+    # Queue-cache parse failures: one alert per recorded unreadable/corrupt task file.
+    for rec in _parse_failure_records(qdir):
+        alerts.append({
+            "type": "parse_failure",
+            "file": rec.get("file"),
+            "directory": rec.get("dir"),
+            "error": rec.get("error"),
+        })
+
     # National-backfill event feed (progress-report.js writes alerts.json; see
     # alerts_path()). Was its own duplicate @app.route("/api/alerts") definition after
     # the 2026-08-22 master merge landed both this queue-derived feed (2c66a17) and the
@@ -128,7 +195,41 @@ def api_tasks_completed():
     limit = min(max(request.args.get("limit", 25, type=int) or 25, 1), 100)
     before = request.args.get("before")
     rows, next_cursor = _scan_recently_completed_tasks(limit, before_iso=before)
+    if next_cursor and next_cursor == before:
+        # A cursor that did not move would make the client refetch the same page forever; end pagination instead.
+        import logging
+        logging.getLogger(__name__).warning("completed-tasks cursor did not advance (%s); ending pagination", before)
+        next_cursor = None
     return jsonify({"tasks": rows, "nextCursor": next_cursor})
+
+
+def _match_hubs(entries, query, read_json):
+    """The (id, project, path) hub entries whose HUB label, record id or title contains `query`, ignoring case. An entry whose record cannot be read
+    is kept, so it is reported as unreadable instead of looking like it does not match."""
+    needle = query.casefold()
+    matched = []
+    for tid, proj, path in entries:
+        data = read_json(path)
+        if not isinstance(data, dict) or any(needle in str(v or "").casefold() for v in (tid, data.get("hubLabel"), data.get("title"))):
+            matched.append((tid, proj, path))
+    return matched
+
+
+def _sort_hubs(entries, sort_mode, read_json):
+    """Hub (id, project, path) entries in the order the Hub Tasks sort choice asks for, the same rule as the active-project listing:
+    sort=name is by title, ignoring case; anything else is by priority (lower hubPriority first, unranked after, oldest first). An unreadable record goes last."""
+    mode = (sort_mode or "priority").strip().lower()
+    def key(entry):
+        tid, _proj, path = entry
+        data = read_json(path)
+        if not isinstance(data, dict):
+            return (1, float("inf"), "\uffff", "")
+        if mode == "name":
+            return (0, 0, str(data.get("title") or tid).casefold(), "")
+        hp = data.get("hubPriority")
+        rank = hp if isinstance(hp, (int, float)) and not isinstance(hp, bool) else float("inf")
+        return (0, rank, data.get("createdAt") or "\uffff", "")
+    return sorted(entries, key=key)
 
 
 @shared_misc_bp.route("/api/queue/<state>")
@@ -143,26 +244,85 @@ def api_queue_state(state):
     if project_raw is not None:
         # Project-aware shape (HUB0485 2/2). Only taken when ?project= is supplied, so
         # existing callers of /api/queue/<state> keep the {items, total} task-summary shape.
-        from routes.queue_project_filter import collect_pieces, parse_project_param, resolve_depends_on
+        from routes.queue_project_filter import _registry, parse_project_param
+        from routes.queue_page_index import dependency_index, list_state_ids, resolve_page_depends_on
         if state not in QUEUE_STATES and state != "drafting":
             abort(404)
         try:
             project_param = parse_project_param(project_raw)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        full_store = collect_pieces("all")
+        # Map the label to concrete registry slugs before touching the index:
+        # "active" -> the active project's slug, "all" -> every registered slug,
+        # otherwise the (already validated) named slug.
+        if project_param == "active":
+            from app import _active_project_label
+            active_slug = _active_project_label()
+            registered = {e.get("label") for e in _registry() if e.get("label")}
+            # An active project missing from the registry cannot be looked up by label;
+            # queue_page_index treats the "active" sentinel as the live queue_dir().
+            project_slugs = [active_slug if active_slug in registered else "active"]
+        elif project_param == "all":
+            # One label once: the registry can list a project twice (two paths), which listed every one of its rows twice.
+            project_slugs = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
+        else:
+            project_slugs = [project_param]
+        proj_limit = request.args.get("limit", type=int)
+        proj_offset = request.args.get("offset", default=0, type=int)
+        proj_offset = max(proj_offset or 0, 0)
+        entries = sorted(list_state_ids(project_slugs, state))
+        # Hub Tasks: ?q= narrows the hubs before paging, so a match is found wherever it would have been in the list.
+        is_hubs = state == "coordinating"
+        hub_q = (request.args.get("q") or "").strip() if is_hubs else ""
+        if hub_q:
+            entries = _match_hubs(entries, hub_q, read_json_safe)
+        if is_hubs:
+            entries = _sort_hubs(entries, request.args.get("sort"), read_json_safe)
+        unreadable = []
+        total = len(entries)
+        page = entries[proj_offset:proj_offset + max(proj_limit, 0)] if proj_limit is not None else entries[proj_offset:]
+        index = dependency_index()
         proj_items = []
-        for piece in collect_pieces(project_param):
-            if piece.get("state") != state:
+        for tid, proj, path in page:
+            data = read_json_safe(path)
+            if not isinstance(data, dict):
+                if is_hubs:   # said on the page, not silently left out
+                    unreadable.append({"id": tid, "project": proj})
                 continue
+            deps = data.get("dependsOn") or []
+            piece = {
+                "id": data.get("id", tid),
+                "title": data.get("title"),
+                "state": state,
+                "project": proj,
+                "dependsOn": list(deps) if isinstance(deps, (list, tuple)) else [],
+            }
             proj_items.append({
-                "id": piece.get("id"),
-                "title": piece.get("title"),
-                "state": piece.get("state"),
-                "project": piece.get("project"),
-                "dependsOn": resolve_depends_on(piece, full_store),
+                "id": piece["id"],
+                "title": piece["title"],
+                "state": state,
+                "project": proj,
+                "dependsOn": resolve_page_depends_on(piece, index),
             })
-        return jsonify({"items": proj_items, "total": len(proj_items)})
+            # The needs-clarification table reads the hold (reason, question, options) from each row;
+            # without it the Detail column is empty under ?project=. Small, same as task_summary keeps.
+            if data.get("needsClarification"):
+                proj_items[-1]["needsClarification"] = data.get("needsClarification")
+            if data.get("status"):
+                proj_items[-1]["status"] = data.get("status")
+            if is_hubs:
+                proj_items[-1].update(hubLabel=data.get("hubLabel"), subTaskCount=len(data.get("subTasks") or []))
+                # What the row shows beside the count (the same fields the active-project listing gives): progress, priority, stuck reason, gate.
+                from app import task_summary
+                summary = task_summary(data, tid)
+                for key in ("progress", "hubPriority", "coordinatorBlocked", "blockedReason", "integrationGate", "hubSerial", "parentHub", "createdAt", "subTasks"):
+                    if summary.get(key) is not None:
+                        proj_items[-1][key] = summary[key]
+        out = {"items": proj_items, "total": total}
+        if is_hubs:
+            out["projects"] = list(dict.fromkeys(e.get("label") for e in _registry() if e.get("label")))
+            out["unreadable"] = unreadable
+        return jsonify(out)
     qdir = queue_dir()
     if not qdir:
         return jsonify({"items": [], "total": 0})
@@ -285,6 +445,33 @@ def api_queue_state(state):
         page = ordered[offset:offset + limit] if limit is not None else ordered[offset:]
         return jsonify({"items": page, "total": total})
 
+    # Cold call on a large state dir (e.g. done/) used to re-parse every record on
+    # each 5s poll -- same symptom the adhoc route already fixed. A short TTL cache
+    # keyed by (state, source_filter) plus a lock held across the compute means a
+    # cold call pays the parse cost once and overlapping callers share that result.
+    cache_key = (state, source_filter)
+    with _queue_lock:
+        hit = _queue_state_cache.get(cache_key)
+        if hit and time.monotonic() - hit[0] < _QUEUE_TTL_S:
+            entries, total = hit[1]
+        else:
+            entries, total = _compute_queue_page(qdir, state, source_filter, offset, limit)
+            _queue_state_cache[cache_key] = (time.monotonic(), (entries, total))
+    return jsonify({"items": entries, "total": total})
+
+
+# /api/queue/<state> walks a single state dir (often done/ with thousands of records),
+# parsing each JSON file on every poll. A short TTL cache keyed by (state, source_filter)
+# plus a lock held across the compute means a cold call pays the parse cost once and
+# overlapping callers share that result. Same pattern as the adhoc route cache below.
+_QUEUE_TTL_S = 3.0
+_queue_state_cache = {}  # (state, source_filter) -> (monotonic time, (entries, total))
+_queue_lock = threading.Lock()
+
+
+def _compute_queue_page(qdir, state, source_filter, offset, limit):
+    """Uncached body of the /api/queue/<state> state-dir branch."""
+    from app import read_json_safe, task_summary
     entries = []
     total = 0
     state_dir = qdir / state
@@ -312,11 +499,74 @@ def api_queue_state(state):
                 data = read_json_safe(f)
                 if data:
                     entries.append(task_summary(data, f.stem))
-    return jsonify({"items": entries, "total": total})
+    return entries, total
+
+
+# /api/adhoc-tasks walks queue/adhoc, drafting/ and every queue state, parsing each JSON
+# file, so a cold call took ~21s. A short TTL cache keyed by (includeDone, queue root) plus a
+# lock (held across the compute) means a cold call computes once and overlapping callers
+# share that result. Separate from _summary_lock so a slow adhoc compute never blocks /api/summary.
+_ADHOC_TTL_S = 3.0
+_adhoc_state = {}  # (include_done, tuple of queue dirs) -> (monotonic time, (per_project, projectErrors, skipped))
+_adhoc_lock = threading.Lock()
 
 
 @shared_misc_bp.route("/api/adhoc-tasks")
 def api_adhoc_tasks():
+    # Adhoc rows merged across every registered project's queue. ?project=<label> narrows
+    # to one project (other projects' rows go to filteredOut); ?project=all or absent keeps all.
+    # Unknown project -> 400 naming the registered ones. Per-project compute failures go to
+    # projectErrors and rejected records to skipped; neither stops the other projects.
+    from app import logger, read_project_registry
+    from routes.adhoc_project_merge import ALL, merge_adhoc_projects
+    include_done = request.args.get("includeDone") == "1"
+    project = request.args.get("project") or ALL
+    projects = []
+    seen = set()
+    for entry in read_project_registry():
+        if not isinstance(entry, dict):
+            continue
+        label = entry.get("label")
+        pipeline = entry.get("pipelineDir")
+        if not label or not pipeline or label in seen:
+            continue
+        qdir = Path(pipeline) / "queue"
+        if not qdir.is_dir():
+            continue
+        seen.add(label)
+        projects.append({"label": label, "repoRoot": entry.get("repoRoot"), "qdir": qdir})
+    key = (include_done, tuple(str(p["qdir"]) for p in projects))
+    with _adhoc_lock:
+        hit = _adhoc_state.get(key)
+        if hit and time.monotonic() - hit[0] < _ADHOC_TTL_S:
+            per_project, project_errors, skipped = hit[1]
+        else:
+            per_project, project_errors, skipped = {}, [], []
+            for p in projects:
+                try:
+                    rows, rejected = _compute_adhoc_tasks(p["qdir"], include_done)
+                except Exception as exc:
+                    logger.exception("adhoc tasks: project %s failed", p["label"])
+                    project_errors.append({"project": p["label"], "error": str(exc)})
+                    continue
+                per_project[p["label"]] = rows
+                skipped.extend({"project": p["label"], **r} for r in rejected)
+            _adhoc_state[key] = (time.monotonic(), (per_project, project_errors, skipped))
+    try:
+        merged = merge_adhoc_projects(
+            [{"label": p["label"], "repoRoot": p["repoRoot"]} for p in projects], per_project, project)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({
+        "tasks": merged["rows"],
+        "filteredOut": merged["filteredOut"]["items"],
+        "skipped": skipped,
+        "projectErrors": project_errors,
+    })
+
+
+def _compute_adhoc_tasks(qdir, include_done):
+    """Uncached traversal behind api_adhoc_tasks; returns (sorted adhoc task rows, skipped records rejected by is_task_record)."""
     """Every domain:'adhoc' task across the whole pipeline, in one flat list, with
     whichever queue state it's currently sitting in -- the cross-cutting view
     api_task_anywhere already has the right traversal shape for (drafting/ first,
@@ -341,34 +591,25 @@ def api_adhoc_tasks():
     how fast any one request actually was in isolation. done/ tasks aren't what this
     view exists to track anyway -- the whole point is active (in-progress) and stuck
     (blocked) work, both already excluded from that giant folder."""
-    from app import QUEUE_STATES, _adhoc_task_excerpt, queue_dir, read_json_safe
-    qdir = queue_dir()
-    if not qdir:
-        return jsonify({"tasks": []})
-    include_done = request.args.get("includeDone") == "1"
+    from app import QUEUE_STATES, _adhoc_task_excerpt, logger, read_json_safe
 
     def is_adhoc(data, task_id):
         return data.get("domain") == "adhoc" or task_id.startswith("adhoc-")
 
     # dependsOn visibility (2026-08-22, Grimmethy: "systematic way to prioritize what
-    # order adhoc tasks get completed in") -- mirrors task-sources.js's own
-    # isDependencySatisfied() exactly (satisfied only once mergedAt is stamped on the
-    # dependency's queue/done/ record, not just done -- see that function's comment for
-    # why reaching done/ alone isn't enough), so a human looking at this list sees the
-    # SAME "is this actually unblocked" answer the claim logic itself uses.
-    def dependency_status(depends_on):
-        if not depends_on:
-            return None
-        out = []
-        for dep_id in depends_on:
-            satisfied = False
-            for candidate in (qdir / "done" / f"{dep_id}.json", qdir / "done" / "_archived_no_action" / f"{dep_id}.json"):
-                dep_data = read_json_safe(candidate)
-                if dep_data and dep_data.get("mergedAt"):
-                    satisfied = True
-                    break
-            out.append({"id": dep_id, "satisfied": satisfied})
-        return out
+    # order adhoc tasks get completed in") -- answered by the lanes' own rule
+    # (src/dependency-release.js), so a human looking at this list sees the SAME "is this
+    # actually unblocked" answer the claim logic itself uses. Asked once for all rows.
+    def fill_dependency_status(rows):
+        import dependency_rule
+        try:
+            answers = dependency_rule.released(qdir.parent, [e["id"] for row in rows for e in row["dependsOn"] or []])
+        except RuntimeError as e:
+            logger.warning("adhoc tasks: cannot check dependencies, shown as not satisfied: %s", e)
+            return
+        for row in rows:
+            for entry in row["dependsOn"] or []:
+                entry["satisfied"] = bool(answers.get(entry["id"]))
 
     def task_row(data, task_id, state):
         return {
@@ -377,10 +618,12 @@ def api_adhoc_tasks():
             "state": state,
             "createdAt": data.get("createdAt"),
             "excerpt": _adhoc_task_excerpt(data),
-            "dependsOn": dependency_status(data.get("dependsOn")),
+            "plan": data.get("plan"),
+            "dependsOn": [{"id": str(d), "satisfied": False} for d in data.get("dependsOn") or []] or None,
         }
 
     tasks = []
+    skipped = []
 
     adhoc_dir = qdir / "adhoc"
     if adhoc_dir.is_dir():
@@ -393,7 +636,9 @@ def api_adhoc_tasks():
     if drafting_root.is_dir():
         for f in drafting_root.rglob("*.json"):
             data = read_json_safe(f)
-            if not data:
+            if not is_task_record(data):
+                skipped.append({"file": str(f.relative_to(qdir)), "reason": "not a task record (needs title and createdAt)"})
+                logger.warning("skipping non-task JSON in drafting scan: %s", f)
                 continue
             task_id = data.get("id", f.stem)
             if not is_adhoc(data, task_id):
@@ -415,8 +660,9 @@ def api_adhoc_tasks():
                 continue
             tasks.append(task_row(data, task_id, state))
 
+    fill_dependency_status(tasks)
     tasks.sort(key=lambda t: t.get("createdAt") or "", reverse=True)
-    return jsonify({"tasks": tasks})
+    return tasks, skipped
 
 
 # /api/summary is polled every 5s per open browser tab and used to json-parse every record in

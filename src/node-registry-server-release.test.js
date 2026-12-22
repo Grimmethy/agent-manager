@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the release path of src/node-registry-server.js: POST /release clears leasedTo on the task record (best effort) so a returned task
 // can be claimed again. Real lease ledger and real record files in temp dirs; the server is started on a loopback port.

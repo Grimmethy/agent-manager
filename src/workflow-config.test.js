@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/workflow-config.js. Every file the loader reads is a temporary file; the real <repo>/workflow.json is never touched.
 // Run: node --test src/workflow-config.test.js

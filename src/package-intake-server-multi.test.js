@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the multi-pipeline lookup of src/package-intake-server.js: the registry may hand tasks out of several pipelines (AGENT_MANAGER_NODE_PIPELINE_DIRS),
 // so a node's draft must find its original in any of them while the draft itself is filed in the intake's own pipeline. Temp dirs and a loopback port only.

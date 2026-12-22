@@ -1,0 +1,319 @@
+'use strict';
+
+// The CRITICAL state: up to five tasks or features that every lane offers itself before anything else (feature 'critical-state-...', FF-1 and FF-2).
+// Owner, 2026-12-01: critical fills the gap premium tasks filled and is a higher priority than premium. Owner design grill, 2026-12-19: at most 5
+// critical items, only the owner adds them, and finished items leave.
+//
+// One list, one file: <AGENT_MANAGER_CRITICAL_STATE_DIR, else the shared instances dir>/critical-state.json = the first item's own keys
+// { type: 'task' | 'feature', id, setAt, setBy, project } plus items: [every item, in the order added]. A file without `items` (the old single slot)
+// reads as a list of one, and a reader that only knows the old shape sees the first item. It lives next to the feature rank map (not in one
+// project's pipeline dir) because the list is global: lanes claim across projects.
+//   - at most AGENT_MANAGER_CRITICAL_MAX items (default 5). One more is REFUSED with a reason naming every listed item.
+//   - only the owner adds: a set request whose setBy is not 'operator-ui' is written to critical-suggestions.json and not added.
+//   - a critical TASK covers that task and, when it was split, the pieces of its hub. A critical FEATURE covers every task whose feature slug is
+//     that slug (a hub piece takes its hub's slug: feature-rank.js resolveFeatureSlug).
+//   - it is a CLAIM ORDER rule only (compareCritical: critical before premium and before feature rank, in both claim paths). It does not switch a
+//     lane on, change a model, or override a lane switch, a lane's allowlist, the cloud pass cap, review, apply or the merge checks.
+//   - no timer. A finished item leaves the list on the claim tick that sees it (clearIfTaskFinished): a task once its record in queue/done is
+//     merged (or archived with no action), a feature once its checklist has no open item and each of its tasks is finished that way.
+//
+// CLI: node src/critical-state.js status | set-task <task id> [--by who] | set-feature <slug> [--by who] | clear [<id>] [--by who]
+//      Each prints one JSON object; set exits 3 when refused.
+
+const fs = require('fs');
+const path = require('path');
+const { sharedInstancesDir } = require('./instances-dir.js');
+const { hubIdForTask } = require('./hub-priority.js');
+const { resolveFeatureSlug } = require('./feature-rank.js');
+
+const FILE_NAME = 'critical-state.json';
+const AUDIT_FILE = 'critical-claim-audit.log';
+const SUGGESTIONS_FILE = 'critical-suggestions.json';
+// 2026-12-21: the suggestions file is a JSON list, and sitting in the instances folder every reader that globs instances/*.json for heartbeats met it
+// (GET /api/instances answered 500, the Workers tab showed no lanes). It now lives one folder down, where no heartbeat reader looks. The old file is
+// still READ (never edited or deleted), see readSuggestions.
+const SUGGESTIONS_DIR = 'critical-suggestions';
+const OWNER = 'operator-ui'; // the setBy of the owner's own button
+// The one exception (owner 2026-12-19: "That can be an exception, it can file critical tasks"): the load-spike trigger, which triages a choked
+// system, may mark a TASK critical. Every other caller only suggests.
+const LOAD_SPIKE = 'load-spike-trigger';
+const DEFAULT_MAX = 5;       // owner design grill 2026-12-19: at most 5 critical items
+// The queue folders that hold a task that is not finished yet.
+const OPEN_FOLDERS = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'coordinating', 'blocked', 'needs-clarification', 'awaiting-confirm'];
+const TYPES = ['task', 'feature'];
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,299}$/;
+
+// ONE slot for the whole machine (2026-12-02, carried by hand; Feature Forge 'Critical state' FF-8): AGENT_MANAGER_CRITICAL_STATE_DIR, when set, is the
+// single folder every reader and writer uses, whatever project is active and whatever AGENT_MANAGER_INSTANCES_DIR a lane runs with. Without it the
+// slot followed sharedInstancesDir(pipelineDir) -- <pipelineDir>/instances, or the lane's AGENT_MANAGER_INSTANCES_DIR -- so switching the active
+// project silently moved the lanes to a different (empty) slot file (2026-12-02: agent-manager/instances vs agent-manager-pipeline-ops-pipeline/
+// instances). Unset keeps that old per-project behaviour, which every test relies on; the setting goes in agent-manager.env, read on each call.
+const statePath = (pipelineDir) => {
+  const shared = String(process.env.AGENT_MANAGER_CRITICAL_STATE_DIR || '').trim();
+  return path.join(shared || sharedInstancesDir(pipelineDir || process.cwd()), FILE_NAME);
+};
+
+// The registered project root whose queue holds <id>.json (pending, review or adhoc), or null. Run once per slot: at set time, or at read for an old slot
+// with no `project` key. Lazy require: pool-projects.js loads its own helpers, so a top-level require here is a cycle risk.
+// Hub pieces: a task whose `hubPieceOf` field names the critical id also counts (the critical task was split, the pieces live in the same project).
+function lookupProject(id) {
+  let projects = [];
+  try { projects = require('./pool-projects.js').registeredProjects(); } catch { return null; }
+  for (const p of projects) {
+    for (const sub of ['pending', 'review', 'adhoc']) {
+      const queueDir = path.join(p.pipelineDir, 'queue', sub);
+      try {
+        const files = fs.readdirSync(queueDir);
+        for (const f of files) {
+          if (!f.endsWith('.json')) continue;
+          const task = JSON.parse(fs.readFileSync(path.join(queueDir, f), 'utf8'));
+          if (task && typeof task === 'object') {
+            if (task.id === id) return p.repoRoot;
+            if (task.hubPieceOf === id) return p.repoRoot;
+          }
+        }
+      } catch { /* skip this dir */ }
+    }
+  }
+  return null;
+}
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`);
+  fs.renameSync(tmp, file);
+}
+
+const isItem = (s) => !!s && TYPES.includes(s.type) && typeof s.id === 'string' && ID_RE.test(s.id);
+const sameItem = (a, b) => a.type === b.type && a.id === b.id;
+
+function toItem(s) {
+  const item = { type: s.type, id: s.id, setAt: s.setAt || null, setBy: s.setBy || null };
+  if (s.project !== undefined) item.project = s.project;   // keep null (a resolved "not found") or a string; drop undefined (never looked up)
+  return item;
+}
+
+function criticalMax() {
+  const n = Number(process.env.AGENT_MANAGER_CRITICAL_MAX);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_MAX;
+}
+
+function writeList(items, pipelineDir) {
+  const file = statePath(pipelineDir);
+  if (!items.length) {
+    try { fs.unlinkSync(file); } catch { /* already empty */ }
+    return;
+  }
+  writeJson(file, { ...items[0], items });
+}
+
+// -> every critical item [{ type, id, setAt, setBy, project }], in the order added; [] when there is no file, it cannot be read, or nothing in it is valid.
+function readCriticalList(pipelineDir) {
+  let stored;
+  try {
+    const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
+    stored = (Array.isArray(s && s.items) ? s.items : [s]).filter(isItem);
+  } catch { return []; }   // nothing critical
+  let found = false;
+  const items = stored.map((s) => {
+    if (s.project !== undefined || s.type !== 'task') return toItem(s);
+    const project = lookupProject(s.id);   // an item with no project key: one lookup, written back only when found so later ticks do not scan again
+    if (!project) return toItem(s);
+    found = true;
+    return toItem({ ...s, project });
+  });
+  if (found) {
+    try { writeList(items, pipelineDir); } catch { /* keep the answer for this read */ }
+  }
+  return items;
+}
+
+// -> the first critical item, or null when nothing is critical. For callers that act on one item.
+function readCritical(pipelineDir) {
+  return readCriticalList(pipelineDir)[0] || null;
+}
+
+function describe(state) {
+  return `${state.type} ${state.id} (set ${state.setAt || 'at an unknown time'}${state.setBy ? ` by ${state.setBy}` : ''})`;
+}
+
+const legacySuggestionsPath = (pipelineDir) => path.join(path.dirname(statePath(pipelineDir)), SUGGESTIONS_FILE);   // before 2026-12-21: next to the heartbeats
+const suggestionsPath = (pipelineDir) => path.join(path.dirname(statePath(pipelineDir)), SUGGESTIONS_DIR, SUGGESTIONS_FILE);
+
+function readSuggestionList(file) {
+  try {
+    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Array.isArray(list) ? list.filter(isItem) : [];
+  } catch { return []; }
+}
+
+// -> the requests that were not added because the owner did not make them, oldest first. The new file's items, then any item only the old file has
+// (a process that still runs the old code may add to it); the next write puts all of them in the new file, so nothing in the old file is lost.
+function readSuggestions(pipelineDir) {
+  const current = readSuggestionList(suggestionsPath(pipelineDir));
+  return [...current, ...readSuggestionList(legacySuggestionsPath(pipelineDir)).filter((o) => !current.some((s) => sameItem(s, o)))];
+}
+
+// Add one item. -> { ok: true, state } or { ok: false, refused: true|false, error }. Setting a listed item again is ok and changes nothing. A request
+// that is not the owner's is recorded as a suggestion (suggested: true); an owner's request on a full list is refused and names what is listed.
+function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
+  if (!TYPES.includes(type)) return { ok: false, refused: false, error: `critical: type must be task or feature` };
+  const clean = String(id || '').trim();
+  if (!ID_RE.test(clean)) return { ok: false, refused: false, error: `critical: ${type === 'task' ? 'a task id' : 'a feature slug'} is needed (letters, digits, dots, dashes, underscores)` };
+  const list = readCriticalList(pipelineDir);
+  const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null };
+  const listed = list.find((item) => sameItem(item, state));
+  if (listed) return { ok: true, state: listed, unchanged: true };
+  if (state.setBy !== OWNER && !(state.setBy === LOAD_SPIKE && type === 'task')) {
+    writeJson(suggestionsPath(pipelineDir), [...readSuggestions(pipelineDir).filter((s) => !sameItem(s, state)), state]);
+    return { ok: false, refused: true, suggested: true, error: `refused: only the owner adds critical items. ${type} ${clean} (asked by ${state.setBy || 'an unnamed caller'}) is recorded as a suggestion and was not added.` };
+  }
+  const max = criticalMax();
+  if (list.length >= max) {
+    return { ok: false, refused: true, current: list[0], items: list, error: `refused: the critical list is full (${list.length} of ${max}): ${list.map(describe).join('; ')}. Clear one first.` };
+  }
+  if (type === 'task') {
+    const project = lookupProject(clean);
+    if (project) state.project = project;
+  }
+  writeList([...list, state], pipelineDir);
+  return { ok: true, state };
+}
+
+// Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
+function clearCritical(pipelineDir, id) {
+  const list = readCriticalList(pipelineDir);
+  const keep = id ? list.filter((item) => item.id !== id) : [];
+  const cleared = list.find((item) => !keep.includes(item)) || null;
+  if (cleared || !id) writeList(keep, pipelineDir);
+  return { ok: true, cleared };
+}
+
+// Is this task covered? `state` = one item or the list; `ctx` = { pipelineDir (the queue the task sits in), cache (hub id -> slug) } for the feature lookup.
+function isCritical(task, state, ctx = {}) {
+  if (!state || !task || typeof task !== 'object') return false;
+  if (Array.isArray(state)) return state.some((item) => isCritical(task, item, ctx));
+  if (state.type === 'task') return task.id === state.id || hubIdForTask(task) === state.id || task.hubPieceOf === state.id;
+  const slug = ctx.pipelineDir ? resolveFeatureSlug(ctx.pipelineDir, task, ctx.cache) : (typeof task.featureSlug === 'string' ? task.featureSlug.trim() : null);
+  return !!slug && slug === state.id;
+}
+
+// Sort helper for both claim paths: a critical row goes first; 0 means "no difference, use your own order".
+function compareCritical(aCritical, bCritical) {
+  return aCritical === bCritical ? 0 : (aCritical ? -1 : 1);
+}
+
+// Which listed item covers this task: the index of the first item in `list` that isCritical matches (a task, a hub piece of a listed task, or a task
+// of a listed feature), or Infinity when none does. `list` may be one item, the list, or null/empty (-> Infinity).
+function criticalRank(task, list, ctx = {}) {
+  const items = Array.isArray(list) ? list : (list ? [list] : []);
+  for (let i = 0; i < items.length; i++) {
+    if (isCritical(task, items[i], ctx)) return i;
+  }
+  return Infinity;
+}
+
+// Sort helper for list ranks: a lower rank goes first (listed item 1's rows, then item 2's, ...), every listed row before an unlisted one.
+// 0 when equal, Infinity vs Infinity included (no subtraction, so no NaN).
+function compareCriticalRank(aRank, bRank) {
+  if (aRank === bRank) return 0;
+  return aRank < bRank ? -1 : 1;
+}
+
+const isOpen = (pipelineDir, id) => OPEN_FOLDERS.some((folder) => fs.existsSync(path.join(pipelineDir, 'queue', folder, `${id}.json`)));
+
+// 'done' = finished (merged, or closed with nothing to merge), 'open' = not finished, null = this pipeline has no record of it.
+function taskFinishState(pipelineDir, id) {
+  if (isOpen(pipelineDir, id)) return 'open';
+  const done = path.join(pipelineDir, 'queue', 'done');
+  const name = `${id}.json`;
+  if (fs.existsSync(path.join(done, '_archived_no_action', name))) return 'done';
+  let months = [];
+  try { months = fs.readdirSync(path.join(done, '_archived')); } catch { /* none archived */ }
+  if (![path.join(done, name), ...months.map((m) => path.join(done, '_archived', m, name))].some((file) => fs.existsSync(file))) return null;
+  // The merged rule is dependency-release.js's, without its "a stacked piece is finished" case: that work is on a shared branch, not merged.
+  const { dependencyState, defaultReleaseSignals } = require('./dependency-release.js');
+  const merged = (record) => defaultReleaseSignals({ ...record, stacked: undefined });
+  return dependencyState(pipelineDir, id, { releaseSignals: merged }).released ? 'done' : 'open';
+}
+
+// Does an unfinished queue folder hold a task of this feature (stamped with its slug, or a piece of a hub that is)?
+function hasOpenTaskOf(pipelineDir, slug) {
+  const cache = new Map();
+  for (const folder of OPEN_FOLDERS) {
+    const dir = path.join(pipelineDir, 'queue', folder);
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { continue; }
+    for (const name of names) {
+      let task;
+      try { task = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
+      if (resolveFeatureSlug(pipelineDir, task, cache) === slug) return true;
+    }
+  }
+  return false;
+}
+
+// A feature is finished when its Feature Forge checklist has items and none is open, no task its items name is unfinished, and no unfinished queue
+// folder holds another task of it. Without a readable checklist the answer is no: its tasks cannot all be known, so the item stays listed.
+function featureFinished(slug, queuePipelineDir) {
+  let projects = [];
+  try { projects = require('./pool-projects.js').registeredProjects(); } catch { /* only the claiming pipeline is looked at */ }
+  const dir = require('./work-queue-data.js').featuresDir(process.env, projects);
+  if (!dir) return false;
+  let checklist;
+  try { checklist = fs.readFileSync(path.join(dir, slug, 'checklist.md'), 'utf8'); } catch { return false; }
+  if (/^- \[ \]/m.test(checklist) || !/^- \[x\]/m.test(checklist)) return false;
+  const pipelines = [...new Set([queuePipelineDir, ...projects.map((p) => p.pipelineDir)].map((p) => path.resolve(p)))];
+  const ids = Array.from(checklist.matchAll(/<!-- task: ([A-Za-z0-9._-]+)/g), (m) => m[1]);
+  if (ids.some((id) => pipelines.some((p) => taskFinishState(p, id) === 'open'))) return false;
+  return !pipelines.some((p) => hasOpenTaskOf(p, slug));
+}
+
+// Remove every finished item from the list. A task item is looked up in the queue being claimed from, so a task of another project is removed by that
+// project's tick. Called from the claim tick with the item it holds; returns true when THAT item was removed.
+function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
+  if (!state || !queuePipelineDir) return false;
+  const finished = readCriticalList(statePipelineDir).filter((item) => (item.type === 'task'
+    ? taskFinishState(queuePipelineDir, item.id) === 'done'
+    : featureFinished(item.id, queuePipelineDir)));
+  if (!finished.length) return false;
+  // Read again just before writing: an item the owner added while the checks ran is kept.
+  writeList(readCriticalList(statePipelineDir).filter((item) => !finished.some((f) => sameItem(f, item))), statePipelineDir);
+  return finished.some((f) => sameItem(f, state));
+}
+
+// One line in critical-claim-audit.log when a lane's claim list is headed by critical work; the same task and lane as the last line is not written
+// again. Best-effort: never affects claiming.
+function recordCriticalAudit(instancesDir, entry) {
+  try {
+    const file = path.join(instancesDir, AUDIT_FILE);
+    try {
+      const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+      const last = JSON.parse(lines[lines.length - 1]);
+      if (last.taskId === entry.taskId && last.lane === entry.lane && last.critical === entry.critical) return;
+    } catch { /* no log yet */ }
+    fs.mkdirSync(instancesDir, { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`);
+  } catch { /* best-effort */ }
+}
+
+function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = () => new Date() } = {}) {
+  const [cmd, arg] = argv;
+  const byIdx = argv.indexOf('--by');
+  const setBy = byIdx >= 0 ? argv[byIdx + 1] : undefined;
+  const print = (o) => out(`${JSON.stringify(o)}\n`);
+  if (cmd === 'status') { print({ ok: true, critical: readCritical(pipelineDir) }); return 0; }
+  if (cmd === 'clear') { print(clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined)); return 0; }
+  if (cmd === 'set-task' || cmd === 'set-feature') {
+    const r = setCritical({ type: cmd === 'set-task' ? 'task' : 'feature', id: arg, setBy }, pipelineDir, now());
+    print(r);
+    return r.ok ? 0 : (r.refused ? 3 : 2);
+  }
+  print({ ok: false, error: 'usage: critical-state.js status | set-task <task id> [--by who] | set-feature <slug> [--by who] | clear' });
+  return 2;
+}
+
+module.exports = { readCritical, readCriticalList, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+
+if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));

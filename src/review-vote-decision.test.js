@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-vote-decision.js: the vote and the approve/block decision of runReview (P6.5b). The four helpers that stay in review-task.js are injected, so the
 // unit tests drive runVoteAndDecide with stubs and watch the order of calls and what is handed on; the end-to-end tests go through reviewTask() with a
@@ -77,6 +78,14 @@ test('runVoteAndDecide waits for the local model first, then builds the prompt f
   assert.equal(opts.stage, 'review-vote');
 });
 
+test('3/3 inconclusive votes on an adhoc source pass through and mark the task reviewCaveat inconclusive-votes', async () => {
+  const vote = { confident: false, verdict: null, votes: Fx.votes(['APPROVE', 'REJECT', 'APPROVE'], ['a', 'b', 'c']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const ctx = Fx.ctx(vote, { task: Fx.task({ source: 'adhoc' }), decideInconclusiveOutcome: () => ({ passThrough: true }) });
+  const result = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(result.verdict, 'approved');
+  assert.equal(ctx.task.reviewCaveat, 'inconclusive-votes');
+});
+
 test('a confident APPROVE approves: verdict text with the first approving response, votes and errors stamped, outcome and history recorded', async () => {
   const vote = { confident: true, verdict: 'APPROVE', votes: Fx.votes(['REJECT', 'APPROVE', 'APPROVE'], ['REJECT: x', 'first approval', 'second']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
   const ctx = Fx.ctx(vote);
@@ -100,14 +109,14 @@ test('hard-failed votes are named in the summary', async () => {
   assert.match(ctx.task.localVerdict, /^Confident majority APPROVE \(votes: 2\/3 real, 1 vote\(s\) hard-failed\)/);
 });
 
-test('a confident REJECT blocks with the reason after the first REJECT: marker, and without one falls back to the summary', async () => {
+test('a confident REJECT blocks with the reasons after each REJECT: marker, and without one falls back to the summary', async () => {
   const withReason = { confident: true, verdict: 'REJECT', votes: Fx.votes(['APPROVE', 'REJECT', 'REJECT'], ['ok', 'REJECT: the claim is stale', 'REJECT: other']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
   const ctx1 = Fx.ctx(withReason);
   const r1 = await voteDecision.runVoteAndDecide(ctx1);
-  assert.deepEqual(r1, { succeeded: true, verdict: 'blocked', blockedReason: 'the claim is stale', blockedStage: 'review', factCheckVerdict: 'flagged' });
+  assert.deepEqual(r1, { succeeded: true, verdict: 'blocked', blockedReason: 'the claim is stale; other', blockedStage: 'review', factCheckVerdict: 'flagged' });
   assert.equal(ctx1.task.reviewProvider, 'local');
   assert.equal(ctx1.task.localVotes, withReason.votes);
-  assert.deepEqual(ctx1.outcomes, [{ callId: 'call-vd', outcome: 'rejected', outcomeStage: 'review', outcomeReason: 'the claim is stale' }]);
+  assert.deepEqual(ctx1.outcomes, [{ callId: 'call-vd', outcome: 'rejected', outcomeStage: 'review', outcomeReason: 'the claim is stale; other' }]);
   assert.equal(ctx1.task.history[ctx1.task.history.length - 1].stage, 'blocked');
   assert.equal(ctx1.task.localVerdict, undefined);
 
@@ -116,13 +125,13 @@ test('a confident REJECT blocks with the reason after the first REJECT: marker, 
   assert.equal(r2.blockedReason, 'REJECT (votes: 2/3 real)');
 });
 
-test('no confident majority blocks as inconclusive; a vote that is confident but names no verdict is treated the same', async () => {
-  const split = { confident: false, verdict: null, votes: Fx.votes([null, null, null], ['?', '?', '?']), realVoteCount: 0, requestedVotes: 3, voteErrors: ['e1', 'e2'] };
+test('no confident majority among REAL votes blocks as inconclusive; a vote that is confident but names no verdict is treated the same', async () => {
+  const split = { confident: false, verdict: null, votes: Fx.votes(['APPROVE', 'REJECT'], ['a', 'REJECT: b']), realVoteCount: 2, requestedVotes: 3, voteErrors: ['e1'] };
   const ctx = Fx.ctx(split);
   const r = await voteDecision.runVoteAndDecide(ctx);
   assert.equal(r.verdict, 'blocked');
   assert.equal(r.blockedStage, 'review');
-  assert.equal(r.blockedReason, 'Local-model review inconclusive, no confident majority (votes: 0/3 real, 2 vote(s) hard-failed)');
+  assert.equal(r.blockedReason, 'Local-model review inconclusive, no confident majority (votes: 2/3 real, 1 vote(s) hard-failed)');
   assert.deepEqual(ctx.outcomes, [{ callId: 'call-vd', outcome: 'rejected', outcomeStage: 'review', outcomeReason: r.blockedReason }]);
   assert.equal(ctx.task.voteErrors, split.voteErrors);
 
@@ -131,8 +140,23 @@ test('no confident majority blocks as inconclusive; a vote that is confident but
   assert.match(r2.blockedReason, /^Local-model review inconclusive/);
 });
 
-test('the inconclusive decision is asked with the resolved source name and the vote result; a pass-through approves with the caveat', async () => {
-  const split = { confident: false, verdict: null, votes: [], realVoteCount: 0, requestedVotes: 3, voteErrors: [] };
+test('ZERO counted votes is never an approval: it throws review-inconclusive (a reviewer fault, retried by review-runner), even on an adhoc source', async () => {
+  const none = { confident: false, verdict: null, votes: [], realVoteCount: 0, requestedVotes: 3, voteErrors: [], excludedVotes: [{}, {}, {}] };
+  const ctx = Fx.ctx(none, { task: Fx.task({ source: 'adhoc' }), decideInconclusiveOutcome: () => ({ passThrough: true }) });
+  await assert.rejects(() => voteDecision.runVoteAndDecide(ctx), (e) => {
+    assert.match(e.message, /^review-inconclusive: no vote was counted \(votes: 0\/3 real, 3 vote\(s\) excluded by the capability check\)/);
+    return true;
+  });
+  assert.equal(ctx.task.reviewCaveat, undefined);
+  assert.equal(ctx.outcomes.length, 0);
+  assert.equal(ctx.task.history.some((h) => h.stage === 'approved'), false);
+  // hard-failed votes only (no real one) are the same reviewer fault
+  const failed = { confident: false, verdict: null, votes: [], realVoteCount: 0, requestedVotes: 3, voteErrors: ['e1', 'e2'] };
+  await assert.rejects(() => voteDecision.runVoteAndDecide(Fx.ctx(failed)), /review-inconclusive: no vote was counted \(votes: 0\/3 real, 2 vote\(s\) hard-failed\)/);
+});
+
+test('the inconclusive decision is asked with the resolved source name and the vote result; a pass-through of a real split approves with the caveat', async () => {
+  const split = { confident: false, verdict: null, votes: Fx.votes(['APPROVE'], ['a']), realVoteCount: 1, requestedVotes: 3, voteErrors: [] };
   const ctx = Fx.ctx(split, { task: Fx.task({ source: 'adhoc' }) });
   ctx.decideInconclusiveOutcome = (name, v) => { ctx.calls.push(['decide', name, v === split]); return { passThrough: true }; };
   const r = await voteDecision.runVoteAndDecide(ctx);
@@ -144,7 +168,7 @@ test('the inconclusive decision is asked with the resolved source name and the v
   assert.match(ctx.outcomes[0].outcomeReason, /^pass-with-caveat: inconclusive votes on adhoc source \(adhoc\)$/);
   const ev = ctx.task.history[ctx.task.history.length - 1];
   assert.equal(ev.stage, 'approved');
-  assert.match(ev.detail, /^pass-with-caveat: inconclusive votes \(votes: 0\/3 real\), adhoc pass-through$/);
+  assert.match(ev.detail, /^pass-with-caveat: inconclusive votes \(votes: 1\/3 real\), adhoc pass-through$/);
 });
 
 test('end to end through reviewTask(): a confident approve reaches the module with the fact-check label and the vote options the caller path builds', async () => {
@@ -181,10 +205,10 @@ test('end to end through reviewTask(): a confident reject blocks the task with t
   const t1 = Fx.task({ id: 'vd-e2e-r', source: 'vd_e2e2', implementResponse: GOOD_EDIT });
   const r1 = await reviewTask.reviewTask(t1, { ...base, localMajorityVote: async () => reject });
   assert.equal(r1.verdict, 'blocked');
-  assert.equal(r1.blockedReason, 'it deletes the wrong file');
+  assert.equal(r1.blockedReason, 'it deletes the wrong file; same');
   assert.equal(t1.status, 'blocked');
 
-  const split = { confident: false, verdict: null, votes: [], realVoteCount: 0, requestedVotes: 3, voteErrors: [] };
+  const split = { confident: false, verdict: null, votes: Fx.votes(['APPROVE', 'REJECT'], ['ok', 'REJECT: no']), realVoteCount: 2, requestedVotes: 3, voteErrors: [] };
   const t2 = Fx.task({ id: 'vd-e2e-i', source: 'vd_e2e2', implementResponse: GOOD_EDIT });
   const r2 = await reviewTask.reviewTask(t2, { ...base, localMajorityVote: async () => split });
   clearRegistry();
@@ -196,4 +220,40 @@ test('the vote module does not require review-task.js (no import cycle)', () => 
   const { buildGraph } = require('../scripts/import-cycles.js');
   const graph = buildGraph(path.join(__dirname, '..'));
   assert.equal(graph.all['src/review-vote-decision.js'].includes('src/review-task.js'), false);
+});
+
+// A rejection's reasons reach priorRejectionFeedback (the next draft's prompt): the votes answer in JSON, not in the 'REJECT: ' form.
+const { buildFeedbackString } = require('./reject-retry-check.js');
+const jsonVote = (reasoning) => JSON.stringify({ verdict: 'REJECT', reasoning });
+const rejectVote = (verdicts, responses) => ({ confident: true, verdict: 'REJECT', votes: Fx.votes(verdicts, responses), realVoteCount: 3, requestedVotes: 3, voteErrors: [] });
+
+test('a JSON REJECT vote puts its reasoning into the blocked reason and into the feedback the redraft is shown', async () => {
+  const vote = rejectVote(['REJECT', 'APPROVE', 'APPROVE'], [jsonVote('the scorer test "goal weight" fails'), 'ok', 'ok']);
+  vote.verdict = 'REJECT';
+  const ctx = Fx.ctx(vote);
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(r.blockedReason, 'the scorer test "goal weight" fails');
+  assert.equal(buildFeedbackString({ task: { blockedReason: r.blockedReason } }), 'the scorer test "goal weight" fails');
+  assert.equal(ctx.outcomes[0].outcomeReason, 'the scorer test "goal weight" fails');
+});
+
+test('two JSON REJECT votes give both reasons; an APPROVE vote adds none; equal reasons appear once', async () => {
+  const two = rejectVote(['REJECT', 'REJECT', 'APPROVE'], [jsonVote('missing hasOpenWork is treated as truthy'), jsonVote('weight applied after summing'), jsonVote('ignored approve reason')]);
+  const r = await voteDecision.runVoteAndDecide(Fx.ctx(two));
+  assert.equal(r.blockedReason, 'missing hasOpenWork is treated as truthy; weight applied after summing');
+  const same = rejectVote(['REJECT', 'REJECT', 'REJECT'], [jsonVote('same'), jsonVote('same'), 'REJECT: same']);
+  assert.equal((await voteDecision.runVoteAndDecide(Fx.ctx(same))).blockedReason, 'same');
+});
+
+test('a plain REJECT: x vote still gives x, and a JSON vote with no reasoning falls back to the vote summary', async () => {
+  assert.equal((await voteDecision.runVoteAndDecide(Fx.ctx(rejectVote(['REJECT', 'REJECT', 'APPROVE'], ['REJECT: x', 'no marker', 'ok'])))).blockedReason, 'x');
+  const empty = rejectVote(['REJECT', 'REJECT', 'APPROVE'], [jsonVote(''), '{"verdict":"REJECT"}', 'ok']);
+  assert.equal((await voteDecision.runVoteAndDecide(Fx.ctx(empty))).blockedReason, 'REJECT (votes: 3/3 real)');
+});
+
+test('a very long reasoning is trimmed to a readable length', () => {
+  const r = voteDecision.rejectReason(jsonVote('a'.repeat(5000)));
+  assert.equal(r.length, 2000);
+  assert.ok(r.endsWith('...'));
+  assert.equal(voteDecision.rejectReason(undefined), '');
 });

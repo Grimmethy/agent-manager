@@ -31,6 +31,7 @@ const CAVEATS = [
   'a task still in flight is in no state directory and is not counted',
 ];
 const EXCLUDED_DISPOSITIONS = new Set(['noop', 'dismissed', 'abandoned', 'filed']);
+// An independent definition for outcome classification, not a mirror of STALL_STAGES in src/queue-events.js (the two sets overlap but answer different questions).
 const RETRY_STAGES = new Set(['requeued', 'blocked', 'needs-clarification']);
 
 // Reads queue/<state>/*.json whose file mtime is at or after minMtimeMs (a stat before the parse: the done directory holds thousands of records).
@@ -74,8 +75,12 @@ function blockedClass(task) {
 const validStamp = (task) => !!(task && task.contextProvenance && typeof task.contextProvenance === 'object' && !Array.isArray(task.contextProvenance));
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
+// Grounding cells only: a stamp with applicable:false (no grounding was run, e.g. arch_import) is left out of these, but still counts in the stamped totals.
+const GROUNDING_FEATURES = new Set(['anchorFileCount', 'grepHitFileCount', 'orientRan', 'mapFileCount']);
+
 const FEATURES = {
   anchorFileCount: (p) => { const n = num(p.anchorFileCount); return n === null ? null : (n === 0 ? '0' : n <= 2 ? '1-2' : '3+'); },
+  mapFileCount: (p) => { const n = num(p.mapFileCount); return n === null ? null : (n === 0 ? '0' : n <= 2 ? '1-2' : '3+'); },
   grepHitFileCount: (p) => { const n = num(p.grepHitFileCount); return n === null ? null : (n === 0 ? '0' : '1+'); },
   orientRan: (p) => (typeof p.orientRan === 'boolean' ? String(p.orientRan) : null),
   priorRejectionCount: (p) => { const n = num(p.priorRejectionCount); return n === null ? null : (n === 0 ? '0' : '1+'); },
@@ -138,6 +143,7 @@ function joinContextOutcomes({ pipelineDir, sinceMs = DEFAULT_SINCE_MS, nowMs = 
     for (const [feature, bucketOf] of Object.entries(FEATURES)) {
       const groups = {};
       for (const item of s.items) {
+        if (GROUNDING_FEATURES.has(feature) && item.task.contextProvenance.applicable === false) continue;
         const b = bucketOf(item.task.contextProvenance);
         if (b === null) continue;
         (groups[b] = groups[b] || []).push(item);

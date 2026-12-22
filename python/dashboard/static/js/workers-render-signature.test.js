@@ -141,27 +141,42 @@ test('wiring: index.html loads the module right after workers-tab.js and renderW
   const tab = html.indexOf('/static/js/workers-tab.js'), sig = html.indexOf('/static/js/workers-render-signature.js');
   assert.ok(tab > 0 && sig > tab);
   const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
-  const ask = src.indexOf('workersCanSkipRender(renderSignature, isPoll, main)'), draw = src.indexOf('main.innerHTML = filterBar'), remember = src.indexOf('rememberWorkersSignature(renderSignature)');
+  const ask = src.indexOf('workersCanSkipRender(renderSignature, isPoll, main)'), draw = src.indexOf('main.innerHTML = ownerHoldsStrip'), remember = src.indexOf('rememberWorkersSignature(renderSignature)');
   assert.ok(ask > 0 && draw > ask && remember > draw, 'ask, then draw, then remember');
-  assert.match(src, /workersRenderSignature\(\s*\{ instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, assignableByInstance \}/);
+  // The first argument grew (laneIdle, refreshCard, rankSync, gpuSessionActive): every field the signature hashes must still be passed, in any order after these.
+  assert.match(src, /workersRenderSignature\(\s*\{ instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, [^}]*assignableByInstance[^}]*\}/);
   assert.match(src, /expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog\.length/);
 });
 
-test('buildWorkersFilterBarHtml (moved out of renderWorkers to keep it under its size cap): the bar markup, the view toggle and the checked state of the Pause Claude box', () => {
+test('buildWorkersFilterBarHtml (moved out of renderWorkers to keep it under its size cap): the bar markup and the view toggle, with no Pause Claude box', () => {
   const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
   const start = src.indexOf('function buildWorkersFilterBarHtml(');
   assert.ok(start > 0);
   const end = src.indexOf('\n}\n', start) + 3;
   const ctx = vm.createContext({ workersViewToggleHtml: (mode) => `<TOGGLE ${mode}>` });
   vm.runInContext(src.slice(start, end), ctx);
-  const on = vm.runInContext('buildWorkersFilterBarHtml({ claudePaused: true })', ctx);
-  const off = vm.runInContext('buildWorkersFilterBarHtml({ claudePaused: false })', ctx);
-  assert.match(on, /class="worker-filter-bar"/);
-  assert.match(on, /<TOGGLE cards>/);
-  assert.match(on, /id="claude-pause-toggle"[^>]*checked/);
-  assert.doesNotMatch(off, /id="claude-pause-toggle"[^>]*checked/);
+  const bar = vm.runInContext('buildWorkersFilterBarHtml({})', ctx);
+  assert.match(bar, /class="worker-filter-bar"/);
+  assert.match(bar, /<TOGGLE cards>/);
+  assert.doesNotMatch(bar, /Pause Claude/);
   assert.match(src, /const filterBar = buildWorkersFilterBarHtml\(workerModels\);/);
   const noToggle = vm.createContext({});
   vm.runInContext(src.slice(start, end), noToggle);
   assert.match(vm.runInContext('buildWorkersFilterBarHtml({})', noToggle), /<div><\/div>/);
+});
+
+test('workersRenderSignature: gpuSessionActive is optional: absent gives the same signature as before, and a session starting or ending changes it', () => {
+  const ctx = load();
+  const without = run(ctx, 'workersRenderSignature', parts(), ui);
+  assert.notEqual(without, '', 'an absent gpuSessionActive must not blank the signature');
+  const off = run(ctx, 'workersRenderSignature', parts({ gpuSessionActive: false }), ui);
+  const on = run(ctx, 'workersRenderSignature', parts({ gpuSessionActive: true }), ui);
+  assert.notEqual(off, on, 'a GPU session starting changes what the cards say, so it must change the signature');
+  assert.notEqual(without, on);
+  assert.equal(run(ctx, 'workersRenderSignature', parts({ gpuSessionActive: undefined }), ui), without, 'undefined is the same as absent');
+});
+
+test('workersRenderSignature: a null gpuSessionActive, like any other null part, means the page is not ready and gives an empty signature', () => {
+  assert.equal(run(load(), 'workersRenderSignature', parts({ gpuSessionActive: null }), ui), '');
+  assert.equal(run(load(), 'workersRenderSignature', parts({ stalledWorker: null }), ui), '', 'the other null guard still works');
 });

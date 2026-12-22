@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-group-a.js's arch_discovery candidate appender -- added alongside
 // the fix for a real bug (found live 2026-07-21): arch_discovery had no apply function
@@ -788,6 +789,13 @@ test('applyBrainDumpSort gives a FIRST possible-duplicate flag one retry instead
   const entry = data.entries.find((e) => e.id === 'bd-1');
   assert.equal(entry.duplicateGateAttempts, 1);
   assert.equal(entry.status, 'captured', 'entry stays captured so a fresh classification pass picks it up again');
+});
+
+test('isValidDuplicateMatch: research-domain candidate matches a truncated "Research:" title via the structured domain branch', () => {
+  const existing = ['Research: Open WebUI opt-in context compa'];
+  const candidate = 'web research task for the dashboard settings pane';
+  assert.equal(isValidDuplicateMatch(candidate, existing, { domain: 'research' }), true);
+  assert.equal(isValidDuplicateMatch(candidate, existing, null), false);
 });
 
 test('isValidDuplicateMatch: exact match passes', () => {

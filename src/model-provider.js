@@ -27,9 +27,38 @@ const { getRegisteredSource, resolveSourceName } = require('./task-source-regist
 const { getConfig } = require('./config.js');
 const { getModelProfile } = require('./model-profile-registry.js');
 
+// Unknown modelProfile names already warned about in this process, so a typo'd profile
+// produces one visible warning instead of one per call (resolveModelProfile() runs on every
+// providerFor()/labelFor() call).
+const warnedUnknownProfiles = new Set();
+
 const CLAUDE_SOURCES = new Set(
   (process.env.AGENT_MANAGER_CLAUDE_SOURCES || '').split(',').map((s) => s.trim()).filter(Boolean),
 );
+
+// Backend registry: name -> { module, label(), resolveEndpoint(override?) }. 'ornith' aliases
+// the 'local' entry (same Ollama backend). Extend via registerBackend(); unknown names -> null.
+const backends = new Map();
+
+function registerBackend(name, entry) {
+  backends.set(name, entry);
+}
+
+function getBackend(name) {
+  return backends.get(name) || null;
+}
+
+registerBackend('local', {
+  module: local,
+  label: () => process.env.LOCAL_MODEL,
+  resolveEndpoint: () => process.env.OLLAMA_URL || OLLAMA_DEFAULT_URL,
+});
+registerBackend('claude', {
+  module: claude,
+  label: () => `claude:${process.env.CLAUDE_MODEL || 'sonnet'}`,
+  resolveEndpoint: () => null,
+});
+registerBackend('ornith', backends.get('local'));
 
 // Accepts either a bare source-name string (legacy call shape, still used by
 // model-provider.test.js and anywhere else that only has the string on hand) or a full
@@ -101,8 +130,7 @@ function reasoningTierFor(task) {
 // only ever reaches the generic, non-agentic call/majorityVote path.
 function forcedProvider() {
   const forced = process.env.AGENT_MANAGER_FORCE_PROVIDER;
-  if (forced === 'local') return local;
-  if (forced === 'claude') return claude;
+  if (forced === 'local' || forced === 'claude') return getBackend(forced).module;
   return null;
 }
 
@@ -122,7 +150,15 @@ function resolveModelProfile(sourceOrTask) {
   const entry = getRegisteredSource(resolveSourceName(t));
   const profileName = entry && entry.modelProfile;
   if (!profileName) return null;
-  return getModelProfile(profileName) || null;
+  const profile = getModelProfile(profileName);
+  if (profile) return profile;
+  // Fail-open stays (return null below), but a typo'd profile name must not be silent: warn
+  // once per name per process.
+  if (!warnedUnknownProfiles.has(profileName)) {
+    warnedUnknownProfiles.add(profileName);
+    console.warn(`[model-provider] Source '${resolveSourceName(t)}' declares unknown modelProfile '${profileName}'; falling back to tier-based routing.`);
+  }
+  return null;
 }
 
 // 2026-09-01 (Grimmethy: "Those reasoning workers are supposed to go through qwen. Claude
@@ -137,8 +173,10 @@ function providerFor(sourceOrTask) {
   const forced = forcedProvider();
   if (forced) return forced;
   const profile = resolveModelProfile(sourceOrTask);
-  if (profile) return profile.backend === 'claude' ? claude : local;
-  return CLAUDE_SOURCES.has(normalizeTask(sourceOrTask).source) ? claude : local;
+  const key = profile
+    ? (profile.backend === 'claude' ? 'claude' : 'local')
+    : (CLAUDE_SOURCES.has(normalizeTask(sourceOrTask).source) ? 'claude' : 'local');
+  return (getBackend(key) || getBackend('local')).module;
 }
 
 // Display/stats label for whichever backend providerFor(source) actually picked --
@@ -153,8 +191,7 @@ function providerFor(sourceOrTask) {
 // names should not be hardcoded anywhere").
 function labelFor(sourceOrTask) {
   const forced = process.env.AGENT_MANAGER_FORCE_PROVIDER;
-  if (forced === 'local') return process.env.LOCAL_MODEL;
-  if (forced === 'claude') return `claude:${process.env.CLAUDE_MODEL || 'sonnet'}`;
+  if (forced === 'local' || forced === 'claude') return getBackend(forced).label();
   const profile = resolveModelProfile(sourceOrTask);
   if (profile) {
     return profile.backend === 'claude'
@@ -162,8 +199,8 @@ function labelFor(sourceOrTask) {
       : (profile.model || process.env.LOCAL_MODEL);
   }
   // Mirrors providerFor(): 'high' no longer means Claude; only an explicit opt-in does.
-  if (CLAUDE_SOURCES.has(normalizeTask(sourceOrTask).source)) return `claude:${process.env.CLAUDE_MODEL || 'sonnet'}`;
-  return process.env.LOCAL_MODEL;
+  const key = CLAUDE_SOURCES.has(normalizeTask(sourceOrTask).source) ? 'claude' : 'local';
+  return (getBackend(key) || getBackend('local')).label();
 }
 
 // AC-4 (arch_import_review candidate): a single, auditable place to resolve a provider's
@@ -187,10 +224,8 @@ function labelFor(sourceOrTask) {
 const OLLAMA_DEFAULT_URL = 'http://localhost:11434';
 function getEndpoint(source, override) {
   if (override) return override;
-  if (source === 'local' || source === 'ornith') {
-    return process.env.OLLAMA_URL || OLLAMA_DEFAULT_URL;
-  }
-  return null; // 'claude' (no HTTP endpoint at all) and any unrecognized source alike.
+  const entry = getBackend(source);
+  return entry ? entry.resolveEndpoint() : null; // 'claude' (no HTTP endpoint) and unknown names -> null.
 }
 
-module.exports = { providerFor, labelFor, reasoningTierFor, resolveModelProfile, getEndpoint };
+module.exports = { providerFor, labelFor, reasoningTierFor, resolveModelProfile, getEndpoint, registerBackend, getBackend };

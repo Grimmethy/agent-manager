@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,7 +15,7 @@ const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
 
 async function start(opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-intake-'));
-  const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch') };
+  const env = { HOME: '/nonexistent-home', AGENT_MANAGER_NODES_DIR: dir, AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch'), ...(opts.env || {}) };
   const { token } = registerNode({ id: 'grimm', address: opts.address === undefined ? '127.0.0.1' : opts.address, cores: 4 }, env);
   const sweeps = [];
   const server = createServer({ env, now: () => T0, sweep: opts.sweep || (async () => { sweeps.push(1); }), ...(opts.server || {}) });
@@ -30,7 +31,7 @@ async function start(opts = {}) {
     req.on('error', reject);
     req.end(method === 'GET' ? undefined : data);
   });
-  return { env, token, sweeps, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
+  return { env, token, sweeps, port, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
 }
 
 test('a valid heartbeat is recorded and answered with ok, globalPause false and the server time', async () => {
@@ -38,7 +39,7 @@ test('a valid heartbeat is recorded and answered with ok, globalPause false and 
   try {
     const r = await s.post({ id: 'grimm', state: 'up', load: 0.5, freeRamGb: 11, paused: false }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z' });
+    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null });
     const rec = loadNodes(s.env).grimm;
     assert.equal(rec.lastSeen, '2026-11-11T12:00:00.000Z');
     assert.equal(rec.freeRamGb, 11);
@@ -80,7 +81,7 @@ test('bad bodies are 400: not JSON, an array, an oversized body, a bad state, a 
     assert.equal((await s.post('not json', s.auth)).status, 400);
     assert.equal((await s.post('[1,2]', s.auth)).status, 400);
     assert.equal((await s.post('null', s.auth)).status, 400);
-    const big = await s.post({ id: 'grimm', pad: 'x'.repeat(9000) }, s.auth);
+    const big = await s.post({ id: 'grimm', pad: 'x'.repeat(200000) }, s.auth);
     assert.equal(big.status, 400);
     assert.equal(big.body.error, 'body too large');
     const state = await s.post({ id: 'grimm', state: 'sleeping' }, s.auth);
@@ -202,4 +203,274 @@ test('normalizeIp strips the IPv4-mapped prefix and bearer reads exactly one tok
   assert.equal(normalizeIp(undefined), '');
   assert.equal(bearer('Bearer abc123'), 'abc123');
   for (const bad of ['', 'bearer abc', 'Bearer', 'Bearer a b', 'Basic abc', undefined]) assert.equal(bearer(bad), '', String(bad));
+});
+
+// --- FF-9: /claim serves dispatch claims to the nodes the registry is told to serve from the queue; /release gives a dispatch claim back ---
+
+const claimSeen = async (envExtra, node = 'grimm') => {
+  const seen = [];
+  const s = await start({ env: envExtra, server: { claimNext: (args) => { seen.push(args); return null; } } });
+  try { await s.post({ id: node }, s.auth, '/claim'); } finally { await s.close(); }
+  return seen[0];
+};
+
+test('a listed node\'s claim is called with dispatchQueue true; an unlisted node, an unset list and an empty list change nothing', async () => {
+  assert.equal((await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'grimm' })).dispatchQueue, true);
+  assert.equal((await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'other-node' })).dispatchQueue, undefined);
+  assert.equal('dispatchQueue' in (await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'other-node' })), false);
+  assert.equal('dispatchQueue' in (await claimSeen({})), false);
+  assert.equal('dispatchQueue' in (await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: ' , ' })), false);
+});
+
+test('the list is comma separated, trimmed, and matches the whole node id only', async () => {
+  assert.equal((await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: ' other-node , grimm ' })).dispatchQueue, true);
+  assert.equal('dispatchQueue' in (await claimSeen({ AGENT_MANAGER_NODE_DISPATCH: 'grimm-2,xgrimm' })), false);
+});
+
+test('a dispatch claim answered with a null lease is passed to the node as it is', async () => {
+  const s = await start({ env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' }, server: { claimNext: () => ({ task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' } }) } });
+  try {
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' } });
+  } finally { await s.close(); }
+});
+
+function releaseWorld({ live, leaseRow = null }) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'reg-release-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  const rec = path.join(pipe, 'queue', 'pending', 'T1.json');
+  fs.writeFileSync(rec, JSON.stringify({ id: 'T1', title: 'T1', leasedTo: 'grimm' }));
+  const calls = { live: [], release: [] };
+  const server = {
+    pipelineDirs: [pipe],
+    leaseFor: () => leaseRow,
+    hasLiveDispatchClaim: (taskId, node, opts) => { calls.live.push([taskId, node, opts.now]); return typeof live === 'function' ? live(taskId, node) : live; },
+    dispatchRelease: (taskId, node) => { calls.release.push([taskId, node]); return 1; },
+  };
+  return { server, calls, rec };
+}
+
+test('/release of a dispatch claim (no lease row) answers 200, gives the entry back and clears the leasedTo stamp', async () => {
+  const w = releaseWorld({ live: true });
+  const s = await start({ server: w.server });
+  try {
+    const r = await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { ok: true });
+    assert.deepEqual(w.calls.release, [['T1', 'grimm']]);
+    assert.deepEqual(w.calls.live, [['T1', 'grimm', T0]]);
+    assert.equal('leasedTo' in JSON.parse(fs.readFileSync(w.rec, 'utf8')), false);
+  } finally { await s.close(); }
+});
+
+test('/release with neither a lease nor a live claim stays 409 and gives nothing back', async () => {
+  const w = releaseWorld({ live: false });
+  const s = await start({ server: w.server });
+  try {
+    assert.equal((await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release')).status, 409);
+    assert.deepEqual(w.calls.release, []);
+    assert.equal(JSON.parse(fs.readFileSync(w.rec, 'utf8')).leasedTo, 'grimm');
+  } finally { await s.close(); }
+});
+
+test('/release by a node that does not hold the claim stays 409', async () => {
+  const w = releaseWorld({ live: (taskId, node) => node === 'other' });
+  const s = await start({ server: w.server });
+  try {
+    assert.equal((await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release')).status, 409);
+    assert.deepEqual(w.calls.release, []);
+  } finally { await s.close(); }
+});
+
+test('/release of a task whose lease row names another node stays 409 even when this node has a live claim', async () => {
+  const w = releaseWorld({ live: true, leaseRow: { nodeId: 'someone-else' } });
+  const s = await start({ server: w.server });
+  try {
+    assert.equal((await s.post({ id: 'grimm', taskId: 'T1' }, s.auth, '/release')).status, 409);
+    assert.deepEqual(w.calls.release, []);
+  } finally { await s.close(); }
+});
+
+test('/release answers for the node that sent it: the live-claim check and the entry release name that node, not a fixed one', async () => {
+  const w = releaseWorld({ live: (taskId, node) => node === 'node-b' });
+  const s = await start({ server: w.server });
+  try {
+    const { token } = registerNode({ id: 'node-b', address: '127.0.0.1', cores: 2 }, s.env);
+    const r = await s.post({ id: 'node-b', taskId: 'T1' }, { Authorization: `Bearer ${token}` }, '/release');
+    assert.equal(r.status, 200);
+    assert.deepEqual(w.calls.release, [['T1', 'node-b']]);
+    assert.deepEqual(w.calls.live.map((c) => c[1]), ['node-b']);
+  } finally { await s.close(); }
+});
+
+// --- a claim request may carry the node's held ids: a body far over a heartbeat's size is read, the list is cleaned and capped ---
+
+async function heldSeen(held) {
+  const seen = [];
+  const s = await start({ server: { claimNext: (args) => { seen.push(args); return null; } } });
+  try {
+    const r = await s.post({ id: 'grimm', held }, s.auth, '/claim');
+    return { status: r.status, held: seen[0] && seen[0].held };
+  } finally { await s.close(); }
+}
+
+test('a claim with 600 held ids (about 40 KB) is read and the whole list reaches the claim', async () => {
+  const ids = Array.from({ length: 600 }, (_, i) => `adhoc-some-long-task-name-for-a-held-record-number-${i}-1790000000000`);
+  const r = await heldSeen(ids);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.held, ids);
+});
+
+test('the held list is capped at 1000 ids, and non-strings, empty strings and ids over 300 characters are dropped', async () => {
+  const many = Array.from({ length: 1500 }, (_, i) => `t${i}`);
+  assert.equal((await heldSeen(many)).held.length, 1000);
+  assert.deepEqual((await heldSeen([1, null, '', 'x'.repeat(301), 'ok', 'y'.repeat(300)])).held, ['ok', 'y'.repeat(300)]);
+  assert.deepEqual((await heldSeen('nope')).held, []);
+});
+
+test('a claim body over 128 KB is still refused as too large', async () => {
+  const s = await start();
+  try {
+    const r = await s.post({ id: 'grimm', held: ['x'.repeat(1000)], pad: 'x'.repeat(140000) }, s.auth, '/claim');
+    assert.equal(r.status, 400);
+    assert.equal(r.body.error, 'body too large');
+  } finally { await s.close(); }
+});
+
+// --- FF-2 of 'Dispatch claims never leak': a listed node's claim reconciles its dispatch claims with what it says it has in flight ---
+
+async function reconcileWorld({ env = { AGENT_MANAGER_NODE_DISPATCH: 'grimm' }, node = 'grimm', body, released = ['t-gone', 't-blocked'], throwOnReconcile = false }) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'reg-reconcile-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  for (const id of ['t-gone', 't-blocked']) fs.writeFileSync(path.join(pipe, 'queue', 'pending', `${id}.json`), JSON.stringify({ id, title: id, leasedTo: 'grimm' }));
+  const calls = { unheld: [], block: [], claim: 0 };
+  const server = {
+    pipelineDirs: [pipe],
+    claimNext: () => { calls.claim += 1; return null; },
+    releaseUnheldNodeClaims: (n, inflight, o) => { calls.unheld.push([n, inflight, o.now]); if (throwOnReconcile) throw new Error('lock busy'); return released; },
+    applyNodeBlock: (a) => { calls.block.push([a.taskId, a.nodeId, a.reason, a.pipelineDirs]); },
+  };
+  const s = await start({ env, server });
+  try {
+    const r = await s.post({ id: node, ...body }, s.auth, '/claim');
+    return { r, calls, pipe, stamp: (id) => JSON.parse(fs.readFileSync(path.join(pipe, 'queue', 'pending', `${id}.json`), 'utf8')).leasedTo };
+  } finally { await s.close(); }
+}
+
+test('a listed node that sends inflight has its other claims released; a blocked one gets the node block, the rest lose the leasedTo stamp', async () => {
+  const w = await reconcileWorld({ body: { inflight: ['t-keep'], blocked: ['t-blocked'] } });
+  assert.equal(w.r.status, 200);
+  assert.deepEqual(w.calls.unheld.map((c) => [c[0], c[1]]), [['grimm', ['t-keep']]]);
+  assert.equal(w.calls.unheld[0][2], T0);
+  assert.deepEqual(w.calls.block, [['t-blocked', 'grimm', 'blocked on the node', [w.pipe]]]);
+  assert.equal(w.stamp('t-gone'), undefined, 'a plain release clears the stamp');
+  assert.equal(w.calls.claim, 1, 'the claim itself still runs');
+});
+
+test('no inflight key, or a node that is not listed, reconciles nothing', async () => {
+  assert.equal((await reconcileWorld({ body: { held: ['x'] } })).calls.unheld.length, 0);
+  assert.equal((await reconcileWorld({ body: { inflight: [] }, env: { AGENT_MANAGER_NODE_DISPATCH: 'other-node' } })).calls.unheld.length, 0);
+  assert.equal((await reconcileWorld({ body: { inflight: [] }, env: {} })).calls.unheld.length, 0);
+  assert.equal((await reconcileWorld({ body: { inflight: 'nope' } })).calls.unheld.length, 0);
+});
+
+test('an empty inflight list is a real report: it is passed on as an empty list', async () => {
+  const w = await reconcileWorld({ body: { inflight: [] } });
+  assert.deepEqual(w.calls.unheld.map((c) => c[1]), [[]]);
+});
+
+test('the inflight and blocked lists are cleaned and capped at 200 ids; non-strings, empty strings and ids over 300 characters are dropped', async () => {
+  const many = Array.from({ length: 300 }, (_, i) => `t${i}`);
+  const w = await reconcileWorld({ body: { inflight: many }, released: [] });
+  assert.equal(w.calls.unheld[0][1].length, 200);
+  const w2 = await reconcileWorld({ body: { inflight: [1, null, '', 'x'.repeat(301), 'ok', 'y'.repeat(300)] }, released: [] });
+  assert.deepEqual(w2.calls.unheld[0][1], ['ok', 'y'.repeat(300)]);
+  const w3 = await reconcileWorld({ body: { inflight: [], blocked: [2, '', 't-blocked', 'z'.repeat(301)] } });
+  assert.deepEqual(w3.calls.block.map((c) => c[0]), ['t-blocked']);
+  const w4 = await reconcileWorld({ body: { inflight: [], blocked: Array.from({ length: 300 }, (_, i) => `b${i}`).concat('t-blocked') } });
+  assert.equal(w4.calls.block.length, 0, 'ids past the 200 cap are not read as blocked');
+});
+
+test('a failing reconcile never stops the claim', async () => {
+  const w = await reconcileWorld({ body: { inflight: [] }, throwOnReconcile: true });
+  assert.equal(w.r.status, 200);
+  assert.equal(w.calls.claim, 1);
+});
+
+test('the heartbeat reply carries the node record\'s concurrencyCap', async () => {
+  const s = await start();
+  try {
+    const nodes = loadNodes(s.env);
+    nodes.grimm.concurrencyCap = 3;
+    fs.writeFileSync(path.join(s.env.AGENT_MANAGER_NODES_DIR, 'nodes.json'), JSON.stringify(nodes));
+    const r = await s.post({ id: 'grimm', state: 'up', escalation: { inFlight: 1, freeLanes: 2 } }, s.auth);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.concurrencyCap, 3);
+    assert.equal(loadNodes(s.env).grimm.escalationFree, 2);
+  } finally {
+    await s.close();
+  }
+});
+
+// 2026-12-10: a claim no longer runs the orphan report (it read ~33,000 task files on wok and held each claim ~65 s, past the node's 30 s bound).
+test('a /claim runs the settle pass without the orphan report; the report stays on the settle timer', async () => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-orphans-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  fs.writeFileSync(path.join(pipe, 'queue', 'done', 't-orphan.json'), JSON.stringify({ id: 't-orphan', leasedTo: 'grimm' }));
+  const lines = [];
+  const log = console.log;
+  console.log = (...a) => { lines.push(a.join(' ')); };
+  const s = await start({ server: { claimNext: () => null, pipelineDirs: [pipe] } });
+  try {
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+  } finally {
+    console.log = log;
+    await s.close();
+    fs.rmSync(pipe, { recursive: true, force: true });
+  }
+  assert.ok(lines.some((l) => /settle: .* via=claim/.test(l)), lines.join('\n'));
+  assert.equal(lines.some((l) => /orphan leasedTo/.test(l)), false, lines.join('\n'));
+  const src = fs.readFileSync(path.join(__dirname, 'node-registry-server.js'), 'utf8');
+  assert.match(src, /if \(via !== 'claim'\) try \{\n\s+for \(const o of withoutLiveDispatchClaims\(findOrphanedLeasedTo\(readPipelineTasks\(pipelineDirs\)/);
+});
+
+test('/claim reads a pipeline list given as a function again on every claim, and keeps the last list when the function throws', async () => {
+  let dirs = ['/p/a'];
+  let broken = false;
+  const seen = [];
+  const s = await start({ server: { pipelineDirs: () => { if (broken) throw new Error('registry unreadable'); return dirs.slice(); }, claimNext: (args) => { seen.push(args.pipelineDirs.slice()); return null; } } });
+  try {
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    dirs = ['/p/a', '/p/b'];
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    broken = true;
+    await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.deepEqual(seen, [['/p/a'], ['/p/a', '/p/b'], ['/p/a', '/p/b']]);
+  } finally { await s.close(); }
+});
+
+test('a claim whose connection closed while the settle pass ran lends nothing', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const claims = [];
+  const s = await start({ server: { settleExpired: async () => { await gate; return { merged: [], renewed: [], released: [], blocked: [], failed: [] }; }, claimNext: (args) => { claims.push(args); return null; } } });
+  try {
+    const sock = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers: { 'Content-Type': 'application/json', ...s.auth } });
+      req.on('error', () => {});
+      req.on('socket', (sk) => sk.once('connect', () => resolve(req)));
+      req.end(JSON.stringify({ id: 'grimm' }));
+    });
+    await new Promise((r) => setTimeout(r, 100));   // the request reached the server and waits on the settle pass
+    sock.destroy();
+    await new Promise((r) => setTimeout(r, 100));   // the server saw the close
+    release();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(claims.length, 0, 'claim was not called for a client that is gone');
+    const again = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(again.status, 200);
+    assert.equal(claims.length, 1, 'a later claim from the same node is served');
+  } finally { release(); await s.close(); }
 });

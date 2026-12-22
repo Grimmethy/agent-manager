@@ -1,0 +1,90 @@
+'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { CHAIN_FILE, readChain, nextHolder, isOwnerOnly } = require('./chain.js');
+
+test('a developer question goes to the dev manager, then the ceo, then the owner', () => {
+  assert.strictEqual(nextHolder('developer'), 'dev-manager');
+  assert.strictEqual(nextHolder('dev-manager'), 'ceo');
+  assert.strictEqual(nextHolder('ceo'), 'owner');
+});
+
+test('roles for one entry report to the developer, roles across entries to the dev manager', () => {
+  const managers = {
+    reviewer: 'developer',
+    'friction-handler': 'developer',
+    'feature-request-handler': 'developer',
+    'escalation-handler': 'dev-manager',
+    merger: 'dev-manager',
+    overseer: 'dev-manager',
+    developer: 'dev-manager',
+  };
+  for (const [role, manager] of Object.entries(managers)) {
+    assert.strictEqual(nextHolder(role), manager, role);
+  }
+});
+
+test('the top of the chain is as it was: dev manager, ceo, owner', () => {
+  const chain = readChain();
+  assert.strictEqual(chain.managers['dev-manager'], 'ceo');
+  assert.strictEqual(chain.managers.ceo, 'owner');
+  assert.strictEqual(chain.top, 'owner');
+  assert.strictEqual(chain.noManager, 'ceo');
+});
+
+test('a role with no manager reports to the ceo', () => {
+  assert.strictEqual(nextHolder('marketing'), 'ceo');
+  assert.strictEqual(nextHolder('a-role-added-later'), 'ceo');
+  assert.strictEqual(nextHolder('constructor'), 'ceo');
+});
+
+test('nothing is above the owner', () => {
+  assert.strictEqual(nextHolder('owner'), null);
+});
+
+test('spaces around a role id are ignored', () => {
+  assert.strictEqual(nextHolder(' developer '), 'dev-manager');
+});
+
+test('an empty or missing role is refused', () => {
+  assert.throws(() => nextHolder(''), /a role is required/);
+  assert.throws(() => nextHolder('   '), /a role is required/);
+  assert.throws(() => nextHolder(undefined), /a role is required/);
+});
+
+test('every role in the table reaches the owner', () => {
+  const chain = readChain();
+  for (const start of Object.keys(chain.managers)) {
+    const seen = new Set();
+    let at = start;
+    while (at !== 'owner') {
+      assert.ok(!seen.has(at), `the chain from ${start} loops at ${at}`);
+      seen.add(at);
+      at = nextHolder(at, chain);
+    }
+  }
+});
+
+test('the five owner-only kinds are listed, and another kind is not', () => {
+  for (const kind of ['money', 'outward-facing', 'permanent-delete', 'product-choice', 'loosening-a-check']) {
+    assert.strictEqual(isOwnerOnly(kind), true, kind);
+  }
+  assert.strictEqual(isOwnerOnly('naming'), false);
+});
+
+test('the table is data: another file changes the answers without a code change', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chain-'));
+  const file = path.join(dir, 'chain.json');
+  const changed = readChain(CHAIN_FILE);
+  changed.managers.marketing = 'marketing-manager';
+  changed.ownerOnlyKinds.push('hiring');
+  fs.writeFileSync(file, JSON.stringify(changed));
+  const chain = readChain(file);
+  assert.strictEqual(nextHolder('marketing', chain), 'marketing-manager');
+  assert.strictEqual(isOwnerOnly('hiring', chain), true);
+});

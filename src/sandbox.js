@@ -103,6 +103,8 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
     '--proc', '/proc',
     '--dev', '/dev',
     '--unshare-pid',
+    // A PID namespace does not contain signal 0 / kill(-pgrp): without its own session the command stays in the caller's process group.
+    '--new-session',
     '--die-with-parent',
     '--chdir', workDir,
     // Without --clearenv, bwrap inherits the FULL parent environment by default -- every
@@ -116,6 +118,13 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
     if (value != null) args.push('--setenv', key, String(value));
   }
   return args;
+}
+
+// A finished spawnSync of a wrapped command: the sentence to record when bwrap could not build the sandbox (so the command never ran), else null.
+// Such a run is not a test result: without this it reads as 'the tests failed'.
+function isolationFailure(r) {
+  if (!r || r.status === 0 || r.stdout || !/^bwrap: /.test(r.stderr || '')) return null;
+  return `no process isolation, so nothing was run: ${r.stderr.split('\n')[0].slice(0, 200)}`;
 }
 
 /**
@@ -133,4 +142,4 @@ function wrapWithSandbox(bin, binArgs, opts) {
   return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
 }
 
-module.exports = { wrapWithSandbox, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds };
+module.exports = { wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds };

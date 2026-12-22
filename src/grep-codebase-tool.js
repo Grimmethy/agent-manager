@@ -23,7 +23,7 @@ const { isArchivedDirName } = require('./lib/archived-dirs.js');
 // invisible to grounding -- PF-Client-Portal's `backend-storage` volume (in docker-compose.yml)
 // "did not appear in this repo", and a task's premise was declared false. Deliberately NOT
 // .json/.html/.css: data and markup files are large-and-noisy and would eat the match budget.
-const MATCH_EXTENSIONS = ['.js', '.jsx', '.ts', '.tsx', '.py', '.sh', '.ps1', '.md', '.yml', '.yaml', '.toml', '.conf', '.example', '.sql'];
+const MATCH_EXTENSIONS = ['.js', '.jsx', '.ts', '.tsx', '.rs', '.py', '.sh', '.ps1', '.md', '.yml', '.yaml', '.toml', '.conf', '.example', '.sql'];
 const MATCH_BASENAMES = ['Dockerfile', 'Makefile'];
 const MAX_MATCHES = 20;
 // With context lines each hit is several lines, so fewer of them before the payload gets
@@ -38,14 +38,40 @@ const MAX_CONTEXT_LINES = 5;
 // allowed dir that is itself under the requested dir, or "."/"" meaning "all of them".
 // Returns { roots: [absolute paths] } or { error }.
 function resolvePrimaryDirs(repoRoot, allowedDirs, dir) {
-  const norm = String(dir == null ? '' : dir).trim().replace(/^\.\//, '').replace(/\/+$/, '');
+  const raw = String(dir == null ? '' : dir).trim();
+  if (path.isAbsolute(raw) || /^[\\/]/.test(raw) || /^[A-Za-z]:/.test(raw)) {
+    return { error: `dir '${dir}' must be a relative path inside the repo, not an absolute path.` };
+  }
+  if (raw.split(/[\\/]/).includes('..')) {
+    return { error: `dir '${dir}' may not contain '..' segments -- use a path inside the repo.` };
+  }
+  const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
   if (norm === '' || norm === '.') {
     return { roots: allowedDirs.map((d) => path.join(repoRoot, d)) };
   }
+  // grepAllowedDirs === ['.'] means the whole repo is searchable, so any relative subfolder
+  // (e.g. "web") resolves under the repo root. The absolute and '..' checks above still
+  // apply; this containment check is a second guard against escaping the root.
+  if (allowedDirs.length === 1 && allowedDirs[0] === '.') {
+    const candidate = path.resolve(repoRoot, norm);
+    const rel = path.relative(path.resolve(repoRoot), candidate);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      return { error: `dir '${dir}' resolves outside the repo.` };
+    }
+    return { roots: [candidate] };
+  }
   if (allowedDirs.includes(norm)) return { roots: [path.join(repoRoot, norm)] };
   // requested dir is inside an allowed dir, e.g. "python/dashboard" under "python"
-  const underAllowed = allowedDirs.some((d) => norm === d || norm.startsWith(`${d}/`));
-  if (underAllowed) return { roots: [path.join(repoRoot, norm)] };
+  const matchDir = allowedDirs.find((d) => norm === d || norm.startsWith(`${d}/`));
+  if (matchDir !== undefined) {
+    const candidate = path.resolve(repoRoot, norm);
+    const allowedRoot = path.resolve(repoRoot, matchDir);
+    const rel = path.relative(allowedRoot, candidate);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      return { error: `dir '${dir}' resolves outside the allowed dir '${matchDir}'.` };
+    }
+    return { roots: [candidate] };
+  }
   // an allowed dir is inside the requested dir, e.g. dir="." handled above, or a parent
   const containedAllowed = allowedDirs.filter((d) => d.startsWith(`${norm}/`));
   if (containedAllowed.length) return { roots: containedAllowed.map((d) => path.join(repoRoot, d)) };
@@ -75,7 +101,7 @@ function resolvePrimaryDirs(repoRoot, allowedDirs, dir) {
 // PF-Client-Portal: plan grounding cited hits from a .venv), burning the match budget on noise.
 const GREP_SKIP_DIRS = new Set([
   'node_modules', '.git', 'queue',
-  '.venv', 'venv', '__pycache__', 'dist', 'build', 'coverage', '.next', '.agent-manager-cache', 'graphify-out',
+  '.venv', 'venv', '__pycache__', 'dist', 'build', 'coverage', '.next', '.agent-manager-cache', 'graphify-out', 'target',
 ]);
 
 function grepCodebase({ query, dir, root, contextLines }) {
@@ -168,4 +194,4 @@ function grepCodebase({ query, dir, root, contextLines }) {
   return hits;
 }
 
-module.exports = { grepCodebase };
+module.exports = { grepCodebase, resolvePrimaryDirs };

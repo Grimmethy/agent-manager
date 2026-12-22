@@ -5,15 +5,18 @@
 // 'Sidebar UI' reel). This file is the pure part (no DOM, testable from Node): which tab goes in which section, which sections start open,
 // and what a closed section summarises. core-ui.js renderNavSections() draws it. The phone layout draws the same sections (only the collapse button and the icon rail are wide-only).
 
+// linkKeys are tabs without a button of their own (FF-7): the Work queue page has a filter for each, and a link or a remembered tab still opens it there
+// (work-queue-page.js). The section that lists them still counts them and shows their warning dot.
 const NAV_SECTIONS = [
-  { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'workers', 'adhoc', 'project'] },
+  { key: 'work', label: 'Work', defaultOpen: true, items: ['branches', 'concerns', 'questions', 'wikilinks', 'workers', 'project'] },
   {
     key: 'queue', label: 'Queue',
-    items: ['joblist', 'pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'],
+    items: ['workqueue', 'joblist'],
+    linkKeys: ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done', 'adhoc'],
     badgeKeys: ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating'],
   },
   { key: 'ideas', label: 'Ideas', items: ['brain-dump', 'filed', 'concepts', 'discovery', 'deepdive', 'hygiene'], badgeKeys: ['brain-dump', 'filed'] },
-  { key: 'system', label: 'System', items: ['hardware', 'models', 'plugins', 'gpu-broker', 'triggers', 'reports', 'tokenfold'] },
+  { key: 'system', label: 'System', items: ['hardware', 'models', 'plugins', 'gpu-broker', 'triggers', 'schedule', 'failures', 'reports', 'tokenfold'] },
   {
     key: 'forges', label: 'Forges',
     subgroups: [
@@ -38,14 +41,14 @@ function navFlattenTabs(tabs) {
   return out;
 }
 
-// -> [{key, label, defaultOpen, items: [tab], subgroups: [{key, label, items: [tab]}] | null}] in display order. Every tab appears exactly once;
-// empty sections and sub-groups are left out. A plugin tab in the 'Forges' group that is not listed lands in Forges > Other, any other
+// -> [{key, label, defaultOpen, items: [tab], subgroups: [{key, label, items: [tab]}] | null}] in display order. Every tab appears exactly once, except
+// the linkKeys ones, which get no button; empty sections and sub-groups are left out. A plugin tab in the 'Forges' group that is not listed lands in Forges > Other, any other
 // unlisted tab in a final 'More' section, so a newly added tab is never lost.
 function buildNavSections(tabs) {
   const flat = navFlattenTabs(tabs);
   const byKey = new Map();
   for (const f of flat) if (!byKey.has(f.tab.key)) byKey.set(f.tab.key, f);
-  const claimed = new Set();
+  const claimed = new Set(NAV_SECTIONS.flatMap((def) => def.linkKeys || []));
   const take = (keys) => {
     const items = [];
     for (const k of keys || []) {
@@ -77,8 +80,14 @@ function navSectionTabs(section) {
   return section.subgroups ? section.subgroups.flatMap((sg) => sg.items) : section.items;
 }
 
+// The keys a section stands for: its buttons and its link-only tabs.
+function navSectionKeys(section) {
+  const def = NAV_SECTIONS.find((s) => s.key === section.key);
+  return navSectionTabs(section).map((t) => t.key).concat((def && def.linkKeys) || []);
+}
+
 function navSectionContains(section, activeKey) {
-  return navSectionTabs(section).some((t) => t.key === activeKey);
+  return navSectionKeys(section).includes(activeKey);
 }
 
 // stored is what localStorage holds for this section: 'expanded', 'collapsed' or nothing. A choice the user made always wins; otherwise a section
@@ -99,8 +108,8 @@ function navSectionSummary(section, { countOf = () => undefined, severityOf = ()
     badge = sum > 0 ? sum : null;
   }
   let severity = null;
-  for (const t of navSectionTabs(section)) {
-    const s = severityOf(t.key);
+  for (const key of navSectionKeys(section)) {
+    const s = severityOf(key);
     if (s === 'bad') { severity = 'bad'; break; }
     if (s === 'warn') severity = 'warn';
   }

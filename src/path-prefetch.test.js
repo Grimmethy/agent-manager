@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for path-prefetch.js -- anchor-resolution + file-path prefetch for adhoc
 // brain-dump tasks. Covers the four outcomes resolveAnchors() can return, per the design

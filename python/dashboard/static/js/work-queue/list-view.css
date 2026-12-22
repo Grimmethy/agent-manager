@@ -1,0 +1,236 @@
+/* Phone layout for the work-queue list at a 375 px viewport.
+   Selectors match the classes emitted by src/list-renderer.js and src/list-view.js. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+.list-rows,
+.list-status,
+.children-container {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.list-rows {
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+  min-height: 40px;
+}
+
+.severity-red {
+  background-color: #fee2e2;
+  color: #991b1b;
+}
+
+.severity-orange {
+  background-color: #ffedd5;
+  color: #9a3412;
+}
+
+.severity-yellow {
+  background-color: #fef9c3;
+  color: #854d0e;
+}
+
+.severity-muted {
+  background-color: #f3f4f6;
+  color: #374151;
+}
+
+.row .chip {
+  flex: 0 1 auto;
+  max-width: 100%;
+  background-color: #e5e7eb;
+  color: #1f2937;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.row-number,
+.drag-handle {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.filter-chip,
+.drag-handle,
+.retry,
+.show-more {
+  min-height: 40px;
+  min-width: 40px;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  overflow-wrap: break-word;
+}
+
+.filter-chip .count {
+  margin-left: 4px;
+}
+
+.drag-handle {
+  touch-action: none;
+}
+
+.list-status {
+  overflow-wrap: break-word;
+}
+
+.list-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 4px;
+}
+
+.sort-toggle,
+.filter-chip,
+.retry,
+.show-more {
+  font: inherit;
+  color: #1f2937;
+  background-color: #ffffff;
+  border: 1px solid #9ca3af;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.sort-toggle {
+  min-height: 40px;
+  min-width: 64px;
+}
+
+.filter-chip.active,
+.sort-toggle[aria-pressed="true"] {
+  color: #ffffff;
+  background-color: #1f2937;
+  border-color: #1f2937;
+}
+
+.row {
+  padding: 4px 8px;
+  border-bottom: 1px solid #d1d5db;
+}
+
+.row[aria-expanded] {
+  cursor: pointer;
+}
+
+.row[data-depth="1"] {
+  padding-left: 28px;
+}
+
+.row-name {
+  flex: 1 1 8em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The name is the way into the host: only as wide as its text, so the rest of a parent row still opens and closes it. */
+button.row-name {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 40px;
+  min-height: 40px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  text-decoration: underline;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.row-toggle {
+  margin-left: auto;
+  min-width: 40px;
+  min-height: 40px;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.row-actions {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.row-action {
+  min-width: 40px;
+  min-height: 40px;
+  max-width: 100%;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+  font: inherit;
+  color: #1f2937;
+  background-color: #ffffff;
+  border: 1px solid #9ca3af;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.row-action:disabled {
+  color: #6b7280;
+  cursor: default;
+}
+
+.row-error {
+  color: #991b1b;
+  overflow-wrap: anywhere;
+}
+
+.drag-handle {
+  margin-left: auto;
+  cursor: grab;
+  user-select: none;
+}
+
+.list-rows.sorting {
+  user-select: none;
+}
+
+.sort-end {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed #9ca3af;
+}
+
+.list-status {
+  padding: 8px;
+}

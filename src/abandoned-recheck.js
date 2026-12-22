@@ -18,22 +18,43 @@ const { shouldRestore, restoreRecord, restoreEnabled } = require('./shared-branc
 const TTL_MS = 6 * 3600 * 1000;
 const LIMIT = 25;
 const statePath = (pipelineDir) => path.join(pipelineDir, 'queue', 'abandoned-recheck-state.json');
-const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } };
+// Returns null only for a genuinely missing file. Any other failure (I/O or permission error, truncated or corrupt JSON)
+// is logged with its path and error class before returning null, so it is never silent.
+const readJson = (p) => {
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); }
+  catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    const kind = err instanceof SyntaxError ? 'parse-error' : ((err && err.code) || (err && err.name) || 'read-error');
+    console.warn(`abandoned-recheck: could not read ${p} (${kind}): ${err && err.message}`);
+    return null;
+  }
+};
 
 function loadState(pipelineDir) {
-  const s = readJson(statePath(pipelineDir)) || {};
-  return { scannedAtMs: Number(s.scannedAtMs) || 0, abandoned: Array.isArray(s.abandoned) ? s.abandoned : [], checked: s.checked && typeof s.checked === 'object' ? s.checked : {} };
+  const file = statePath(pipelineDir);
+  const s = readJson(file);
+  // The file exists but could not be read or parsed: keep it on disk rather than overwrite it with defaults, so a transient failure cannot erase the throttle state.
+  const keepFile = !s && fs.existsSync(file);
+  const base = s || {};
+  return { scannedAtMs: Number(base.scannedAtMs) || 0, abandoned: Array.isArray(base.abandoned) ? base.abandoned : [], checked: base.checked && typeof base.checked === 'object' ? base.checked : {}, keepFile };
 }
 function saveState(pipelineDir, st) {
+  if (st.keepFile) return; // unreadable state file: left in place for a human to inspect
   try { fs.writeFileSync(statePath(pipelineDir), JSON.stringify({ updatedAt: new Date().toISOString(), scannedAtMs: st.scannedAtMs, abandoned: [...new Set(st.abandoned)].sort(), checked: st.checked }, null, 2)); } catch { /* best-effort */ }
 }
 
 // Finds abandoned done records touched since the last scan (all of them on the first run).
+// Returns { ok: true } on success, or { ok: false, error, doneDir } when doneDir cannot be read.
+// On failure the path is intentionally read-only: it reports the error without mutating st, creating queue/done, or writing state,
+// so st.scannedAtMs is left untouched and the next run retries.
 function scanForAbandoned(doneDir, st) {
   const since = st.scannedAtMs;
   const now = Date.now();
   let names = [];
-  try { names = fs.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch { return; }
+  try { names = fs.readdirSync(doneDir).filter((f) => f.endsWith('.json')); } catch (err) {
+    // Intentionally read-only on failure: report the error without touching st, creating directories, or writing state.
+    return { ok: false, error: err.message, doneDir };
+  }
   const known = new Set(st.abandoned);
   for (const f of names) {
     const id = f.slice(0, -5);
@@ -46,6 +67,7 @@ function scanForAbandoned(doneDir, st) {
   }
   st.abandoned = [...known];
   st.scannedAtMs = now - 60000; // a minute of overlap: a write during the scan is seen next time
+  return { ok: true };
 }
 
 function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Date.now(), ttlMs = TTL_MS, limit = LIMIT, dryRun = false, env = process.env }) {
@@ -54,7 +76,12 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   if (String(env.AGENT_MANAGER_ABANDONED_RECHECK || '').trim().toLowerCase() === 'false') return out;
   const doneDir = path.join(pipelineDir, 'queue', 'done');
   const st = loadState(pipelineDir);
-  scanForAbandoned(doneDir, st);
+  const scan = scanForAbandoned(doneDir, st);
+  if (!scan.ok) {
+    out.errors += 1;
+    console.warn(`abandoned-recheck: could not scan ${scan.doneDir}: ${scan.error}`);
+    out.scanError = { doneDir: scan.doneDir, error: scan.error };
+  }
   const due = st.abandoned.filter((id) => !st.checked[id] || now - Date.parse(st.checked[id]) >= ttlMs)
     .sort((a, b) => (Date.parse(st.checked[a]) || 0) - (Date.parse(st.checked[b]) || 0)).slice(0, limit);
   for (const id of due) {
@@ -95,4 +122,4 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   return out;
 }
 
-module.exports = { recheckAbandoned, scanForAbandoned, loadState, TTL_MS };
+module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, TTL_MS };

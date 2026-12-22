@@ -7,8 +7,11 @@
 // A non-zero exit blocks the apply (apply-task leaves the branch for inspection, same as a
 // failed git-apply). All git/shell calls go through an injectable `exec` so the test can
 // drive it with canned output -- same discipline as decompose-integration-gate.js.
+// The command runs the drafted change, so it runs boxed (src/test-box.js) and can signal only its own processes; with no box it does not run and the
+// apply is blocked with the reason.
 
 const { execFileSync } = require('child_process');
+const { boxed, isolationError, BOXED_SPAWN } = require('./test-box.js');
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -27,8 +30,11 @@ function realExec(file, args, opts) {
 function runAcceptanceCommand({ repoRoot, command, exec = realExec, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   const cmd = String(command || '').trim();
   if (!cmd) return { ok: true, checks: [] };
+  const unboxable = isolationError(timeoutMs);
+  if (unboxable) return { ok: false, checks: [{ name: 'acceptance', status: 'fail', detail: `the acceptance command was not run -- ${unboxable}` }] };
   try {
-    const out = exec('bash', ['-lc', cmd], { cwd: repoRoot, timeout: timeoutMs });
+    const at = boxed('bash', ['-lc', cmd]);
+    const out = exec(at.cmd, at.args, { cwd: repoRoot, timeout: timeoutMs, ...BOXED_SPAWN });
     return { ok: true, checks: [{ name: 'acceptance', status: 'pass', detail: String(out || '').trim().slice(-1500) }] };
   } catch (e) {
     const detail = String(e.stdout || e.stderr || e.message || e).slice(-1500);

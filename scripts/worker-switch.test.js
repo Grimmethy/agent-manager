@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The operator on/off switch (src/worker-switch.js) against the REAL scripts/local-worker.sh, in a sandbox in the style of scripts/local-worker-borrow.test.js:
 // a throwaway project, a private HOME and instances dir, and an Ollama URL that refuses connections so nothing ever touches a model.
@@ -104,6 +105,24 @@ test('a worker that was never switched off claims normally (the guard is inert),
   }
 });
 
+test('a daemon switched off mid-flight claims nothing and exits 0', async () => {
+  const sb = sandbox();
+  const logPath = path.join(sb.root, 'worker.log');
+  const child = startDaemon(sb, logPath);
+  try {
+    assert.ok(await waitFor(() => sb.heartbeat() && sb.heartbeat().status !== 'disabled'), 'it reports active initially');
+    assert.equal(sb.cli('disable', 'worker-x').status, 0);
+    await new Promise((r) => setTimeout(r, 2000));
+    const log = fs.readFileSync(logPath, 'utf8');
+    assert.ok(/switched off by the operator/.test(log), 'it reports the switch-off');
+    assert.ok(fs.existsSync(sb.taskFile), 'the waiting task was not claimed');
+    assert.deepEqual(fs.readdirSync(path.join(sb.A, 'queue', 'drafting')), []);
+    assert.equal(sb.heartbeat().status, 'disabled', 'it reports disabled after the flip');
+  } finally {
+    killGroup(child);
+  }
+});
+
 test('a broken switch never stalls a worker: with node unable to run the switch the worker is treated as on', () => {
   const sb = sandbox();
   const r = spawnSync('/bin/bash', ['-c', 'source "$1"; worker_switched_off worker-x; echo "exit=$?"', 'bash', path.join(__dirname, 'agent-manager-common.sh')], {
@@ -111,4 +130,107 @@ test('a broken switch never stalls a worker: with node unable to run the switch 
   });
   const code = Number((r.stdout.match(/exit=(\d+)/) || [])[1]);
   assert.ok(Number.isInteger(code) && code !== 0, `any failure to read the switch must be a non-zero exit (only 0 means switched off), got ${r.stdout}`);
+});
+
+// 2026-12-02 (carried by hand): a switched-off worker releases what is left in ITS drafting folder back to pending/ (it used to wait there until the
+// worker was switched back on -- a normally-off cloud lane never was).
+test('a switched-off worker releases its own drafting leftovers to pending/ with a history line, never overwriting a pending copy', () => {
+  const sb = sandbox();
+  const own = path.join(sb.A, 'queue', 'drafting', 'worker-x');
+  const other = path.join(sb.A, 'queue', 'drafting', 'worker-y');
+  fs.mkdirSync(own, { recursive: true }); fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(own, 'left-over.json'), JSON.stringify({ id: 'left-over', domain: 'default', source: 'trouble_log', title: 'l', history: [{ stage: 'draft-attempt' }] }));
+  fs.writeFileSync(path.join(own, 'dup.json'), JSON.stringify({ id: 'dup', which: 'drafting' }));
+  fs.writeFileSync(path.join(sb.A, 'queue', 'pending', 'dup.json'), JSON.stringify({ id: 'dup', which: 'pending' }));
+  fs.writeFileSync(path.join(other, 'not-mine.json'), JSON.stringify({ id: 'not-mine' }));
+  assert.equal(sb.cli('disable', 'worker-x').status, 0);
+  const r = spawnSync('bash', [SCRIPT, 'worker-x', '--once'], { encoding: 'utf8', timeout: 60000, env: sb.env });
+  assert.equal(r.status, 0, r.stderr);
+  const released = JSON.parse(fs.readFileSync(path.join(sb.A, 'queue', 'pending', 'left-over.json'), 'utf8'));
+  assert.equal(fs.existsSync(path.join(own, 'left-over.json')), false, 'moved out of drafting/');
+  const last = released.history[released.history.length - 1];
+  assert.equal(last.stage, 'requeued');
+  assert.match(last.detail, /^released: lane switched off by the operator with this item left in its drafting folder -- no draft attempt recorded, not counted as a failure$/);
+  assert.equal(released.history.filter((h) => h.stage === 'draft-attempt').length, 1, 'no draft attempt added');
+  assert.match(r.stderr, /\[worker-worker-x\] lane switched off by the operator -- released leftover left-over\.json back to pending\//);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(sb.A, 'queue', 'pending', 'dup.json'), 'utf8')).which, 'pending', 'the pending copy is never overwritten');
+  assert.equal(fs.existsSync(path.join(own, 'dup.json')), true, 'the duplicate stays in drafting/');
+  assert.match(r.stderr, /dup\.json also exists in pending\/ -- left in drafting\//);
+  assert.equal(fs.existsSync(path.join(other, 'not-mine.json')), true, "another worker's drafting folder is not touched");
+  assert.ok(fs.existsSync(sb.taskFile), 'and the waiting task is still not claimed');
+});
+
+// 2026-12-19 (adhoc-wikilink-reads-inside-code-spans-and-fenced-blocks-as-links-so-validate-and-propose-counts-are-1797596588055): a finished draft (status needs-review, last
+// history entry a succeeded draft-attempt) is NOT released back to pending when the lane is switched off -- it is shipped to review/ (or node-outbox/ for a node task) instead.
+// An unfinished one still is. This is the class fix: release_drafting_leftovers_while_off now distinguishes "finished but not shipped" from "abandoned mid-draft".
+test('a finished draft (status needs-review with succeeded attempt) is shipped to review/ not released to pending when the lane is switched off', () => {
+  const sb = sandbox();
+  const own = path.join(sb.A, 'queue', 'drafting', 'worker-x');
+  fs.mkdirSync(own, { recursive: true });
+  const finished = {
+    id: 'finished-draft',
+    domain: 'default',
+    source: 'trouble_log',
+    title: 'f',
+    status: 'needs-review',
+    history: [
+      { stage: 'draft-attempt', at: '2026-12-19T10:00:00Z', succeeded: true, tiers: { 'local-agentic-write': 'implemented' } },
+    ],
+  };
+  fs.writeFileSync(path.join(own, 'finished-draft.json'), JSON.stringify(finished));
+  assert.equal(sb.cli('disable', 'worker-x').status, 0);
+  const r = spawnSync('bash', [SCRIPT, 'worker-x', '--once'], { encoding: 'utf8', timeout: 60000, env: sb.env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(sb.A, 'queue', 'review', 'finished-draft.json')), 'finished draft shipped to review/');
+  assert.ok(!fs.existsSync(path.join(own, 'finished-draft.json')), 'no longer in drafting/');
+  assert.ok(!fs.existsSync(path.join(sb.A, 'queue', 'pending', 'finished-draft.json')), 'not released to pending/');
+  assert.match(r.stderr, /finished draft \(finished-draft\.json\) left in drafting\/ -- shipping to review\/ instead of releasing/);
+  assert.ok(fs.existsSync(sb.taskFile), 'and the waiting task is still not claimed');
+});
+
+test('an unfinished draft (no succeeded attempt) is still released to pending when the lane is switched off', () => {
+  const sb = sandbox();
+  const own = path.join(sb.A, 'queue', 'drafting', 'worker-x');
+  fs.mkdirSync(own, { recursive: true });
+  const unfinished = {
+    id: 'unfinished-draft',
+    domain: 'default',
+    source: 'trouble_log',
+    title: 'u',
+    status: 'drafting',
+    history: [{ stage: 'draft-attempt', at: '2026-12-19T10:00:00Z', succeeded: false }],
+  };
+  fs.writeFileSync(path.join(own, 'unfinished-draft.json'), JSON.stringify(unfinished));
+  assert.equal(sb.cli('disable', 'worker-x').status, 0);
+  const r = spawnSync('bash', [SCRIPT, 'worker-x', '--once'], { encoding: 'utf8', timeout: 60000, env: sb.env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!fs.existsSync(path.join(own, 'unfinished-draft.json')), 'moved out of drafting/');
+  const released = JSON.parse(fs.readFileSync(path.join(sb.A, 'queue', 'pending', 'unfinished-draft.json'), 'utf8'));
+  assert.equal(released.status, 'drafting');
+  const last = released.history[released.history.length - 1];
+  assert.equal(last.stage, 'requeued');
+  assert.match(last.detail, /^released: lane switched off by the operator with this item left in its drafting folder -- no draft attempt recorded, not counted as a failure$/);
+  assert.match(r.stderr, /\[worker-worker-x\] lane switched off by the operator -- released leftover unfinished-draft\.json back to pending\//);
+  assert.ok(fs.existsSync(sb.taskFile), 'and the waiting task is still not claimed');
+});
+
+test('a finished draft with no history (status needs-review but no succeeded attempt) is still released to pending', () => {
+  const sb = sandbox();
+  const own = path.join(sb.A, 'queue', 'drafting', 'worker-x');
+  fs.mkdirSync(own, { recursive: true });
+  const noHistory = {
+    id: 'no-history',
+    domain: 'default',
+    source: 'trouble_log',
+    title: 'n',
+    status: 'needs-review',
+    history: [],
+  };
+  fs.writeFileSync(path.join(own, 'no-history.json'), JSON.stringify(noHistory));
+  assert.equal(sb.cli('disable', 'worker-x').status, 0);
+  const r = spawnSync('bash', [SCRIPT, 'worker-x', '--once'], { encoding: 'utf8', timeout: 60000, env: sb.env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(sb.A, 'queue', 'pending', 'no-history.json')), 'released to pending/ (no succeeded attempt to protect)');
+  assert.ok(!fs.existsSync(path.join(own, 'no-history.json')), 'moved out of drafting/');
+  assert.match(r.stderr, /\[worker-worker-x\] lane switched off by the operator -- released leftover no-history\.json back to pending\//);
 });

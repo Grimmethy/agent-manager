@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tiered edit_file matching (brain-dump 1890): exact first; with AGENT_MANAGER_EDIT_FILE_TIERS on, a whitespace-
 // or indentation-relaxed line match (re-indented) and a JSON-unescaped retry; off (default), the same tiers run only

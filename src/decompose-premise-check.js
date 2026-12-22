@@ -32,12 +32,15 @@
 
 const fs = require('fs');
 const path = require('path');
+const { citedFileOnHub } = require('./cited-file-on-hub.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
 // overwhelmingly writes "In src/foo.js, ..." in plain prose, unlike the more disciplined
 // backtick-per-citation convention candidate-fulfillment markdown docs use.
-const PATH_RE = /`?((?:src|python|scripts|lib|docs)\/[\w./-]+\.\w{1,5})`?/g;
+// bin/, test/, tests/, tools/, plugins/, web/, public/ and server/ count too (2026-12-04: a line cited in bin/post-merge-check-drain.js was
+// credited to the src/ file named before it, because bin/ paths were invisible here, and the piece was blocked as stale four times).
+const PATH_RE = /`?((?:src|python|scripts|lib|docs|bin|test|tests|tools|plugins|web|public|server)\/[\w./-]+\.\w{1,5})`?/g;
 // Cited line refs: "line N", "~line N", or a ".ext:N" suffix (path.js:22). A bare key:digits
 // pair such as num_ctx:49152 or port:8080 is not a citation -- the colon must follow an extension.
 const LINE_REF_RE = /(?:~?\s*line\s+|\.[A-Za-z]\w{0,4}:)(\d{2,6})\b/gi;
@@ -280,12 +283,103 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
     return best || allPaths[0];
   }
 
+  // Sentence-scoped owner of a line reference (HUB0181-04: "line 202" belongs to the
+  // sentence's subject file, not the last file named after "from"). Ellipses "..." do not
+  // end a sentence here, so a line ref after a "..." still belongs to its sentence's subject.
+  // Returns [] when the sentence names no path (caller falls back to nearestPathFor).
+  const ownerText = rawText.replace(/(?<=\w)\.(?=\w)|\.{2,}|\u2026/g, (m) => 'x'.repeat(m.length));
+  function ownersFor(refIndex) {
+    let a = 0;
+    for (let i = 0; i < refIndex; i++) if (SENTENCE_BREAK_RE.test(ownerText[i])) a = i + 1;
+    const inSpan = allPaths.filter((p) => p.index >= a && p.index < refIndex);
+    if (!inSpan.length) return [];
+    const first = inSpan[0];
+    const tail = rawText.slice(first.index).replace(/^`/, '');
+    const isSubject = /^\s*In\s+`?$/i.test(rawText.slice(a, first.index))
+      && tail.startsWith(first.relPath)
+      && /^`?,/.test(tail.slice(first.relPath.length));
+    return isSubject ? [first] : inSpan;
+  }
+  function ownerLineCount(p) {
+    let n = lineCountFn(repoRoot, p.relPath);
+    if (n === null) {
+      const r = resolveFn(repoRoot, p.relPath);
+      if (r && r.status === 'unique') n = lineCountFn(repoRoot, r.relPath);
+    }
+    return n;
+  }
+
   const findings = [];
   const suppressions = [];
   const checkedFiles = new Map(); // relPath -> lineCount | null | 'ambiguous', avoid re-reading the same file per ref
   for (const ref of lineRefs) {
-    const p = nearestPathFor(ref.index);
+    const owners = ownersFor(ref.index);
+    if (owners.length > 1) {
+      // Several candidate owners (no subject opener): not blocked when any one of them is long enough for the cited line.
+      const fits = owners.find((o) => { const n = ownerLineCount(o); return typeof n === 'number' && ref.line <= n + LINE_OVERSHOOT_SLACK; });
+      if (fits) {
+        suppressions.push({ path: fits.relPath, reason: 'ambiguous-owner', sentence: sentenceAround(rawText, ref.index), lineRef: ref.line });
+        continue;
+      }
+    }
+    const p = owners.length === 1 ? owners[0] : nearestPathFor(ref.index);
     const relPath = p.relPath;
+    // Compute the primary owner's line count early so we can check if another file
+    // covers the cited line when this one is too short.
+    let primaryLineCount;
+    if (p.bare) {
+      if (!checkedFiles.has(relPath)) {
+        let entry;
+        const r = resolveFn(repoRoot, relPath);
+        if (r && r.status === 'unique') {
+          entry = { lines: lineCountFn(repoRoot, r.relPath), resolvedPath: r.relPath };
+        } else if (r && r.status === 'ambiguous') {
+          entry = { lines: 'ambiguous', resolvedPath: null };
+        } else {
+          entry = { lines: null, resolvedPath: null };
+        }
+        checkedFiles.set(relPath, entry);
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    } else {
+      if (!checkedFiles.has(relPath)) {
+        let lines = lineCountFn(repoRoot, relPath);
+        let resolvedPath = null;
+        if (lines === null) {
+          const r = resolveFn(repoRoot, relPath);
+          if (r && r.status === 'unique') {
+            lines = lineCountFn(repoRoot, r.relPath);
+            resolvedPath = r.relPath;
+          } else if (r && r.status === 'ambiguous') {
+            lines = 'ambiguous';
+          }
+        }
+        checkedFiles.set(relPath, { lines, resolvedPath });
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    }
+    // If the primary owner file is too short for the cited line, check if another
+    // named file in the text can cover it. This prevents the nearest-path fallback
+    // from incorrectly attributing the line to a one-line file when a longer file
+    // (mentioned elsewhere in the text) actually contains it.
+    if (typeof primaryLineCount === 'number' && ref.line > primaryLineCount + LINE_OVERSHOOT_SLACK) {
+      const otherOwner = allPaths.find((other) =>
+        other.relPath !== p.relPath &&
+        typeof ownerLineCount(other) === 'number' &&
+        ref.line <= ownerLineCount(other) + LINE_OVERSHOOT_SLACK
+      );
+      if (otherOwner) {
+        suppressions.push({
+          path: otherOwner.relPath,
+          reason: 'other-named-file-covers',
+          sentence: sentenceAround(rawText, ref.index),
+          lineRef: ref.line,
+        });
+        continue;
+      }
+    }
     if (p.bare) {
       // Bare filename (no directory prefix): never pin to the nearest preceding PREFIXED
       // path (that was the old nearestPathFor misattribution). Resolve it on its own
@@ -407,6 +501,13 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         });
         continue;
       }
+      // Stacked hub branch: a sibling piece's branch may already hold this file while the
+      // shared working tree does not. The working tree cannot supply a line count for a
+      // hub-only file, so skip the line-range check entirely and do not flag it as missing.
+      if (citedFileOnHub(task, repoRoot, relPath)) {
+        checkedFiles.set(relPath, { lines: null, resolvedPath: null, hubOnly: true });
+        continue;
+      }
       findings.push({ kind: 'missing-file', relPath, detail: `cites \`${relPath}\`, but that file does not exist in the repo` });
       continue;
     }
@@ -465,4 +566,4 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   };
 }
 
-module.exports = { detectStaleDecomposePremise, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };
+module.exports = { detectStaleDecomposePremise, citedFileOnHub, resolveCitedFile, SUFFIX_MATCH_CAP, PATH_RE, LINE_REF_RE, LINE_OVERSHOOT_SLACK, maskTimestamps, resolveExistingPath };

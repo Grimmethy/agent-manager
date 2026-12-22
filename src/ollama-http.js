@@ -27,6 +27,25 @@
 // minutes, that is itself a signal to question the design generating it, not just the
 // number -- do not silently raise these values to "fix" a false-positive without revisiting
 // this reasoning first.
+//
+// GPU ARBITER INTEGRATION (2026-12-04): every Ollama call goes through here, and every
+// call acquires a GPU arbiter lease BEFORE the request is written, releasing it AFTER
+// the response (success or error). The lease class is passed per-call in opts.cls so each
+// caller can declare its priority (interactive > review > draft > audit > direct). This
+// makes ollama-http.js the single owner of Ollama access for the agent-manager Node
+// process -- no caller can bypass the arbiter by reaching for http.request directly.
+//
+// FAIL-CLOSED BEHAVIOR (when the arbiter is unreachable): if acquire() in gpu-arbiter.js
+// throws (e.g. the instances directory is unwritable, the ticket dir can't be created,
+// the flock is corrupted), the lease acquisition fails and the Ollama call is NOT made.
+// This is fail-closed: a broken arbiter blocks all model access rather than allowing
+// uncoordinated concurrent calls that would corrupt the GPU state. The caller sees the
+// arbiter error (not an Ollama error), so operational tooling can distinguish "arbiter
+// down" from "Ollama down" by checking the error code. This is intentional: a broken
+// arbiter means the coordination protocol is compromised, and allowing calls through
+// would risk the very contention the arbiter exists to prevent. To restore service after
+// an arbiter failure, fix the arbiter (instances dir permissions, disk space, etc.) and
+// restart the affected lane -- do NOT bypass the arbiter.
 
 const http = require('http');
 
@@ -86,19 +105,187 @@ function isAlreadyTagged(e) {
  *   session header, 273 real requests netted 0.27% total savings and 198/273 fell back to
  *   "original".
  */
-function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
+// A CLOUD lane that was switched off makes no further cloud call, even for the task it has in hand (owner 2026-12-01: the Haiku lane was switched off
+// because tokens were running out, and it made 3 more gateway calls in the next 45 seconds; the spend stopped only when the gateway was stopped by hand).
+// Every model call of a lane process goes through postJson / postJsonStream below, so the check sits here, before the request is written.
+//   - Only for a process that IS a lane (AGENT_MANAGER_INSTANCE_ID) calling a cloud lane's gateway (lanes.js isCloudEndpoint). A local lane, the dashboard,
+//     the chat plugin and every call to a local model are untouched: a local lane still finishes the task in hand.
+//   - Only the lane's own switch (worker-switch.js isSwitchedOff), not a node or global pause.
+//   - The call fails with the same code as an unreachable gateway (OLLAMA_CONNECTION_ERROR, plus laneSwitchedOff: true), so the task takes the path that
+//     already exists for that: the pass ends as an infrastructure error and the task is retried cleanly by a lane that is on.
+//   - Kill switch AGENT_MANAGER_CLOUD_OFF_STOPS_CALLS=false. Any failure of the check itself means "not off": it must never break a call.
+// Returns the error to reject with, or null.
+const guardDeps = {
+  isCloudEndpoint: (origin, env) => require('./lanes.js').isCloudEndpoint(origin, env),
+  isSwitchedOff: (id, env) => require('./worker-switch.js').isSwitchedOff(id, env),
+};
+const cloudOriginCache = new Map();
+function extractModelFromUrl(urlString) {
+  // Extract model name from URL if present (e.g., /api/generate?model=xxx). Returns null
+  // if no model param, so the arbiter uses the default serialization key.
+  try {
+    const u = new URL(urlString);
+    return u.searchParams.get('model') || null;
+  } catch {
+    return null;
+  }
+}
+
+function cloudLaneOffError(urlString, env = process.env, deps = guardDeps) {
+  try {
+    const id = env.AGENT_MANAGER_INSTANCE_ID;
+    if (!id || String(env.AGENT_MANAGER_CLOUD_OFF_STOPS_CALLS || '').trim().toLowerCase() === 'false') return null;
+    const u = new URL(urlString);
+    const origin = `${u.protocol}//${u.host}`;
+    const cacheable = env === process.env && deps === guardDeps;        // the lane registry does not change under a running lane process
+    let cloud = cacheable ? cloudOriginCache.get(origin) : undefined;
+    if (cloud === undefined) { cloud = !!deps.isCloudEndpoint(origin, env); if (cacheable) cloudOriginCache.set(origin, cloud); }
+    if (!cloud || !deps.isSwitchedOff(id, env)) return null;
+    return taggedError(`cloud lane ${id} is switched off: no cloud call was made`, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { laneSwitchedOff: true });
+  } catch (_) {
+    return null;
+  }
+}
+
+// A lane whose model runs on ANOTHER machine stops at once when that machine's site is in use (rx580 FF-3, owner 2026-12-09: "a force quit when someone
+// accesses any of the hosted websites"). The lane names its model host with lanes.json "node" (env AGENT_MANAGER_LANE_NODE, src/lanes.js); the host's
+// pause comes from wok's node registry (src/host-pause.js). Only for a lane process calling its OWN model endpoint (env OLLAMA_URL): every other call is
+// untouched. A call is refused before it is written while the host is paused, and a call already in flight is stopped the moment the pause lands (an
+// fs.watch on the registry, no timer), with this message, which scripts/local-worker.sh matches to send the task back to pending/ uncounted and unload
+// the model. Kill switch AGENT_MANAGER_HOST_PAUSE_STOPS_CALLS=false. Any failure of the check means "not paused": it must never break a call.
+const hostPauseDeps = {
+  hostPause: (node, env) => require('./host-pause.js').hostPause(node, env),
+  watchHostPause: (node, cb, env) => require('./host-pause.js').watchHostPause(node, cb, env),
+};
+function hostPauseMessage(node) {
+  return `lane host ${node} is paused (site in use): model call stopped`;
+}
+function hostPauseTarget(urlString, env) {
+  try {
+    const node = String(env.AGENT_MANAGER_LANE_NODE || '').trim();
+    if (!node || !env.AGENT_MANAGER_INSTANCE_ID || !env.OLLAMA_URL) return null;
+    if (String(env.AGENT_MANAGER_HOST_PAUSE_STOPS_CALLS || '').trim().toLowerCase() === 'false') return null;
+    if (new URL(urlString).origin !== new URL(env.OLLAMA_URL).origin) return null;
+    return node;
+  } catch (_) {
+    return null;
+  }
+}
+function hostPausedError(urlString, env = process.env, deps = hostPauseDeps) {
+  try {
+    const node = hostPauseTarget(urlString, env);
+    if (!node || !deps.hostPause(node, env)) return null;
+    return taggedError(hostPauseMessage(node), OLLAMA_ERROR_CODES.CONNECTION_ERROR, { hostPaused: true, node });
+  } catch (_) {
+    return null;
+  }
+}
+// Starts the in-flight watch for one call; stop(err) runs once when the host pauses. Returns a close function (a no-op when nothing is watched).
+function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps) {
+  try {
+    const node = hostPauseTarget(urlString, env);
+    if (!node) return () => {};
+    const w = deps.watchHostPause(node, () => stop(taggedError(hostPauseMessage(node), OLLAMA_ERROR_CODES.CONNECTION_ERROR, { hostPaused: true, node })), env);
+    return () => { try { w.close(); } catch (_) { /* already closed */ } };
+  } catch (_) {
+    return () => {};
+  }
+}
+
+// Bounded retry ceiling for HTTP 429 (rate limit) responses from Ollama. Ollama itself
+// returns 429 when too many concurrent requests hit the model; the pipeline's draft path
+// makes several sequential calls (plan, critique, revision) and a busy machine can
+// easily trigger this. Retrying with exponential backoff recovers from transient
+// throttling without giving up, which is the behaviour the stalled-task worker filed
+// this task to fix. Non-429 errors keep their current behaviour (fail immediately).
+// One-shot setTimeout delays only, never setInterval -- no new poll/timer (ADR-0024).
+const MAX_429_ATTEMPTS = 5;
+const BASE_429_DELAY_MS = 1000;
+
+// The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
+// AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
+function defaultLeaseClass(env = process.env) {
+  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : 'direct';
+}
+
+// A Claude model runs on no local GPU, so its call takes no GPU lease. Until 2026-12-21 every such call did: the lease key comes from a ?model= URL
+// parameter no caller sets, so all cloud lanes queued one at a time in the same default ticket queue (12 waiting, 80-480 s per model call).
+function needsGpuLease(bodyObj) {
+  return !/^claude[-:]/i.test(String((bodyObj && bodyObj.model) || ''));
+}
+
+function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, cls) {
+  // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
+  // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
+  // opts.model: serialization key for the lease (defaults to the URL's model if present).
+  // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
+  // headers are merged into the request AFTER extraHeaders so callers can override.
+  const leaseCls = (opts && opts.cls) || defaultLeaseClass();
+  const model = (opts && opts.model) || extractModelFromUrl(urlString);
+  const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
+  const withGpu = require('./gpu-arbiter.js').withGpu;
+  const baseCall = () => {
+    if (instancesDir && needsGpuLease(bodyObj)) {
+      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls));
+    }
+    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls);
+  };
+  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
+}
+
+// Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
+// propagated immediately (no retry). Uses one-shot setTimeout delays only -- no
+// setInterval, no new poll/timer (ADR-0024). The retry count is capped at `maxAttempts`;
+// after that the last 429 error is propagated so the caller sees a real failure instead
+// of a silent fallback. This is the fix for the "fixed number of attempts" failure mode:
+// the draft path no longer marks a task as failed when Ollama is momentarily
+// rate-limiting.
+async function retryOn429(call, maxAttempts, baseDelayMs) {
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
+        lastError = err;
+        const delay = baseDelayMs * Math.pow(2, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        // Continue to next iteration (retry).
+      } else {
+        // Non-429, or last attempt exhausted: propagate the error.
+        throw err;
+      }
+    }
+  }
+  // All attempts exhausted: re-throw the last 429 error.
+  throw lastError;
+}
+
+function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls) {
+  const off = cloudLaneOffError(urlString);
+  if (off) return Promise.reject(off);
+  const paused = hostPausedError(urlString);
+  if (paused) return Promise.reject(paused);
+  const suspect = require('./model-check.js').refusal(urlString, bodyObj);
+  if (suspect) return Promise.reject(suspect);
+  let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(bodyObj);
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    extraHeaders || {}
+  );
+  if (ticketId && cls) {
+    headers['X-Arbiter-Ticket'] = ticketId;
+    headers['X-Arbiter-Class'] = cls;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
       method: 'POST',
-      headers: Object.assign(
-        { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-        extraHeaders || {}
-      ),
+      headers,
       timeout: timeoutMs,
       // agent: false -- confirmed live 2026-08-22: Node's http.globalAgent defaults to
       // keepAlive:true (as of this Node version), pooling TCP connections across calls
@@ -143,9 +330,10 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
     });
     req.on('timeout', () => { req.destroy(taggedError(`Ollama request timed out after ${timeoutMs}ms`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs })); });
     req.on('error', (e) => reject(isAlreadyTagged(e) ? e : taggedError(e.message, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { nodeCode: e.code })));
+    unguard = guardHostPause(urlString, (err) => { reject(err); req.destroy(err); });
     req.write(payload);
     req.end();
-  });
+  }).finally(() => unguard());
 }
 
 /**
@@ -160,19 +348,47 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders) {
  * failure the proxy already turned into an {error, done_reason:"error"} NDJSON frame is
  * left for the caller to notice via onLine, same as any other line.
  */
-function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
+function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts, ticketId, cls) {
+  // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
+  // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
+  // opts.model: serialization key for the lease (defaults to the URL's model if present).
+  // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
+  // headers are merged into the request AFTER extraHeaders so callers can override.
+  const leaseCls = (opts && opts.cls) || defaultLeaseClass();
+  const model = (opts && opts.model) || extractModelFromUrl(urlString);
+  const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
+  const withGpu = require('./gpu-arbiter.js').withGpu;
+  if (instancesDir && needsGpuLease(bodyObj)) {
+    return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
+  }
+  return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls);
+}
+
+function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls) {
+  const off = cloudLaneOffError(urlString);
+  if (off) return Promise.reject(off);
+  const paused = hostPausedError(urlString);
+  if (paused) return Promise.reject(paused);
+  const suspect = require('./model-check.js').refusal(urlString, bodyObj);
+  if (suspect) return Promise.reject(suspect);
+  let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(Object.assign({}, bodyObj, { stream: true }));
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    extraHeaders || {}
+  );
+  if (ticketId && cls) {
+    headers['X-Arbiter-Ticket'] = ticketId;
+    headers['X-Arbiter-Class'] = cls;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
       method: 'POST',
-      headers: Object.assign(
-        { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-        extraHeaders || {}
-      ),
+      headers,
       timeout: timeoutMs,
       agent: false, // same stale-pooled-socket reasoning as postJson above
     }, (res) => {
@@ -206,9 +422,10 @@ function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
     });
     req.on('timeout', () => { req.destroy(taggedError(`Ollama request timed out after ${timeoutMs}ms`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs })); });
     req.on('error', (e) => reject(isAlreadyTagged(e) ? e : taggedError(e.message, OLLAMA_ERROR_CODES.CONNECTION_ERROR, { nodeCode: e.code })));
+    unguard = guardHostPause(urlString, (err) => { reject(err); req.destroy(err); });
     req.write(payload);
     req.end();
-  });
+  }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError };
+module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };

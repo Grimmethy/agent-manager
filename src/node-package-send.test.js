@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -130,13 +131,44 @@ test('a 400 moves the record to node-refused with a reason sidecar, counts refus
   assert.deepEqual(fs.readdirSync(s.outbox), []);
   assert.deepEqual(fs.readdirSync(refusedDir).sort(), ['a.json', 'a.json.reason.txt']);
   const reason = fs.readFileSync(path.join(refusedDir, 'a.json.reason.txt'), 'utf8');
-  assert.equal(reason, 'HTTP 400 at 2026-11-16T01:02:03.000Z\n');
+  assert.equal(reason, 'HTTP 400 at 2026-11-16T01:02:03.000Z: (no body)\n');
   assert.match(reason, /400/);
   let posts = 0;
   const again = await run(s, { post: async () => { posts += 1; return { status: 200 }; }, now });
   assert.equal(again.code, 0);
   assert.deepEqual(again.result, { sent: 0, failed: 0, refused: 0, remaining: 0 });
   assert.equal(posts, 0);
+});
+
+test('a 400 writes the response body into the reason file, truncated to 300 characters, and (no body) when the body is empty', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  put(s, 'b.json', REC('b'));
+  put(s, 'c.json', REC('c'));
+  const refusedDir = path.join(s.dir, 'queue', 'node-refused');
+  const bodies = { a: 'bad package: version', b: 'y'.repeat(350), c: '' };
+  const post = async (url, headers, body) => ({ status: 400, body: bodies[JSON.parse(body).taskId] });
+  const now = () => Date.UTC(2026, 10, 16, 1, 2, 3);
+  const r = await run(s, { post, now });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 3, remaining: 0 });
+  assert.equal(fs.readFileSync(path.join(refusedDir, 'a.json.reason.txt'), 'utf8'), 'HTTP 400 at 2026-11-16T01:02:03.000Z: bad package: version\n');
+  assert.equal(fs.readFileSync(path.join(refusedDir, 'b.json.reason.txt'), 'utf8'), `HTTP 400 at 2026-11-16T01:02:03.000Z: ${'y'.repeat(300)}\n`);
+  assert.equal(fs.readFileSync(path.join(refusedDir, 'c.json.reason.txt'), 'utf8'), 'HTTP 400 at 2026-11-16T01:02:03.000Z: (no body)\n');
+});
+
+test('an undrafted record stays in the outbox unsent and is never posted, while a drafted record after it is still sent', async () => {
+  const s = setup();
+  put(s, 'a-undrafted.json', { ...REC('a'), implementResponse: '   ' });
+  put(s, 'b.json', REC('b'));
+  const posted = [];
+  const post = async (url, headers, body) => { posted.push(JSON.parse(body).taskId); return { status: 200 }; };
+  const r = await run(s, { post });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 1 });
+  assert.deepEqual(posted, ['b']);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a-undrafted.json']);
+  assert.match(r.errs.join(''), /a-undrafted\.json/);
 });
 
 test('a 400 whose refile into node-refused fails leaves the record in the outbox and counts it failed, not refused, exit 3', async () => {
@@ -205,6 +237,18 @@ test('a move into node-sent that fails leaves the record in the outbox and count
   assert.deepEqual(r.result, { sent: 0, failed: 1, refused: 0, remaining: 1 });
 });
 
+test('a 400 whose refused move fails counts as failed, not refused, and the record stays in the outbox', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  const refusedDir = path.join(s.dir, 'queue', 'node-refused');
+  fs.writeFileSync(refusedDir, 'a plain file where the directory should be');
+  const r = await run(s, { post: async () => ({ status: 400 }) });
+  assert.equal(r.code, 3);
+  assert.deepEqual(r.result, { sent: 0, failed: 1, refused: 0, remaining: 1 });
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json']);
+  assert.equal(fs.statSync(refusedDir).isFile(), true);
+});
+
 test('a record filed while the send is running is not sent this time and is counted as remaining', async () => {
   const s = setup();
   put(s, 'a.json', REC('a'));
@@ -267,4 +311,148 @@ test('the command line exits 2 with the usage line when it is given nothing', ()
   assert.equal(r.status, 2);
   assert.match(r.stderr, /^usage: node src\/node-package-send\.js /);
   assert.equal(r.stdout, '');
+});
+
+test('a failed send logs one stderr line per record with the HTTP status and the start of the answer, or the network reason', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  put(s, 'b.json', REC('b'));
+  const answers = [{ status: 503, body: 'upstream\nbusy' }, null];
+  const r = await run(s, { post: async () => { const a = answers.shift(); if (a === null) throw new Error('boom'); return a; } });
+  assert.equal(r.code, 3);
+  assert.ok(r.errs.some((e) => e.startsWith('failed a.json: HTTP 503 upstream busy')), r.errs.join('|'));
+  assert.ok(r.errs.some((e) => e.startsWith('failed b.json: no answer from wok')), r.errs.join('|'));
+});
+
+test('a record that failed three runs in a row is skipped for the backoff time, the run exits 0 and reports backedOff, and it is tried again afterwards', async () => {
+  const s = setup();
+  put(s, 'stuck.json', REC('stuck'));
+  const posts = [];
+  const post = async () => { posts.push(1); return { status: 503, body: '' }; };
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  for (let i = 0; i < 3; i++) { const r = await run(s, { post, now }); assert.equal(r.code, 3, `failure ${i + 1} still exits 3`); t += 1000; }
+  assert.equal(posts.length, 3);
+  const quiet = await run(s, { post, now });
+  assert.equal(posts.length, 3, 'inside the backoff nothing is posted');
+  assert.equal(quiet.code, 0);
+  assert.deepEqual(quiet.result, { sent: 0, failed: 0, refused: 0, remaining: 1, backedOff: 1 });
+  t += 11 * 60 * 1000;
+  const again = await run(s, { post, now });
+  assert.equal(posts.length, 4, 'after the backoff it is tried again');
+  assert.equal(again.code, 3);
+});
+
+test('a backed-off record does not hold back a good record filed after it, and a success clears the record\'s failure count', async () => {
+  const s = setup();
+  put(s, 'a-stuck.json', REC('a-stuck'));
+  const bad = async () => ({ status: 503 });
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  for (let i = 0; i < 3; i++) await run(s, { post: bad, now });
+  put(s, 'b-good.json', REC('b-good'));
+  const r = await run(s, { post: ok, now });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 1, backedOff: 1 });
+  t += 11 * 60 * 1000;
+  const healed = await run(s, { post: ok, now });
+  assert.equal(healed.code, 0);
+  assert.equal(healed.result.sent, 1);
+  const state = JSON.parse(fs.readFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), 'utf8'));
+  assert.deepEqual(state, {});
+});
+
+test('AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER and _MS change the threshold and the pause', async () => {
+  const s = setup();
+  put(s, 'x.json', REC('x'));
+  const t0 = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const lines = [];
+  const code1 = await main(argvFor(s), { AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER: '1', AGENT_MANAGER_NODE_SEND_BACKOFF_MS: '60000' }, { post: async () => ({ status: 503 }), now: () => t0 }, (l) => lines.push(l), () => {});
+  assert.equal(code1, 3);
+  const code2 = await main(argvFor(s), { AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER: '1', AGENT_MANAGER_NODE_SEND_BACKOFF_MS: '60000' }, { post: async () => { throw new Error('must not post'); }, now: () => t0 + 30000 }, (l) => lines.push(l), () => {});
+  assert.equal(code2, 0);
+  const code3 = await main(argvFor(s), { AGENT_MANAGER_NODE_SEND_BACKOFF_AFTER: '1', AGENT_MANAGER_NODE_SEND_BACKOFF_MS: '60000' }, { post: ok, now: () => t0 + 61000 }, (l) => lines.push(l), () => {});
+  assert.equal(code3, 0);
+  assert.equal(JSON.parse(lines[2]).sent, 1);
+});
+
+for (const text of ['no original record for this task', 'no lease for this task on this node']) {
+  test(`five permanent 409 answers saying ${text} park the record in node-refused and a sixth run does not send it`, async () => {
+    const s = setup();
+    put(s, 'a.json', REC('a'));
+    const refusedDir = path.join(s.dir, 'queue', 'node-refused');
+    let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+    const now = () => t;
+    let posts = 0;
+    const post = async () => { posts += 1; return { status: 409, body: text }; };
+    for (let i = 1; i <= 5; i++) {
+      await run(s, { post, now });
+      assert.equal(posts, i, `answer ${i} was posted`);
+      t += 11 * 60 * 1000;
+    }
+    assert.deepEqual(fs.readdirSync(s.outbox), [], 'the record left the outbox after the fifth answer');
+    assert.deepEqual(fs.readdirSync(refusedDir).sort(), ['a.json', 'a.json.reason.txt'], 'the record and its reason file are in node-refused');
+    assert.match(fs.readFileSync(path.join(refusedDir, 'a.json.reason.txt'), 'utf8'), /HTTP 409 /, 'the reason file records the 409');
+    const sixth = await run(s, { post, now });
+    assert.equal(sixth.code, 0, 'a sixth run exits 0');
+    assert.equal(posts, 5, 'a sixth run does not call sendPackage');
+    assert.deepEqual(sixth.result, { sent: 0, failed: 0, refused: 0, remaining: 0 }, 'a sixth run has nothing to send');
+  });
+}
+
+test('a network error leaves the record in the outbox under backoff and retries it after the pause without moving it to node-refused', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  let posts = 0;
+  const post = async () => { posts += 1; throw new Error('down'); };
+  for (let i = 0; i < 3; i++) { const r = await run(s, { post, now }); assert.equal(r.code, 3, `failure ${i + 1} exits 3`); t += 1000; }
+  assert.equal(posts, 3, 'three network failures were posted');
+  const quiet = await run(s, { post, now });
+  assert.equal(posts, 3, 'inside the backoff nothing is posted');
+  assert.equal(quiet.result.backedOff, 1, 'the record is counted as backed off');
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json'], 'the record stays in the outbox');
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-refused')), false, 'nothing is moved to node-refused');
+  t += 11 * 60 * 1000;
+  await run(s, { post, now });
+  assert.equal(posts, 4, 'after the pause the record is retried');
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-refused')), false, 'still nothing in node-refused after the retry');
+});
+
+test('a 409 with other text stays in the outbox under backoff and is never moved to node-refused', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  let posts = 0;
+  const post = async () => { posts += 1; return { status: 409, body: 'some other conflict' }; };
+  for (let i = 0; i < 6; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
+  assert.equal(posts, 6, 'each of the six runs posted the record');
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json'], 'the record stays in the outbox');
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-refused')), false, 'nothing is moved to node-refused');
+});
+
+test('a record already at the permanent threshold is moved to node-refused without any send', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  fs.writeFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), JSON.stringify({ 'a.json': { fails: 5, permFails: 5, reason: 'no original record for this task', nextTryAt: 0 } }));
+  let posts = 0;
+  const post = async () => { posts += 1; throw new Error('must not post'); };
+  const r = await run(s, { post, now: () => Date.UTC(2026, 10, 18, 12, 0, 0) });
+  assert.equal(posts, 0, 'no send happens for a record at the threshold');
+  assert.equal(r.code, 0, 'the run exits 0');
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 1, remaining: 0 }, 'the record is counted as refused');
+  assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-refused')).sort(), ['a.json', 'a.json.reason.txt'], 'the record and its reason file are in node-refused');
+});
+
+test('a refused (400) or sent record leaves no failure entry behind, and the entry of a record that left the outbox is dropped', async () => {
+  const s = setup();
+  put(s, 'gone.json', REC('gone'));
+  await run(s, { post: async () => ({ status: 503 }) });
+  fs.unlinkSync(path.join(s.outbox, 'gone.json'));
+  put(s, 'r.json', REC('r'));
+  await run(s, { post: async () => ({ status: 400, body: 'bad' }) });
+  const state = JSON.parse(fs.readFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), 'utf8'));
+  assert.deepEqual(state, {});
 });

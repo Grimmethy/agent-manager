@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit coverage for the confidence-aware anchoring added 2026-09-05 (context-trim-sweep
 // plan): windowFetchedFileContent now returns { text, confidence, anchorCount,
@@ -10,8 +11,8 @@
 
 const assert = require('assert/strict');
 const { test } = require('node:test');
-const { windowFetchedFileContent, collectAnchorHits } = require('./candidate-fulfillment.js');
-const { selectAnchorHits } = require('./lib/file-grounding.js');
+const { windowFetchedFileContent } = require('./candidate-fulfillment.js');
+const { selectAnchorHits, collectAnchorHits } = require('./lib/file-grounding.js');
 
 test('windowFetchedFileContent: content under the cap is returned unchanged with strong confidence', () => {
   const content = 'small content, well under the cap';

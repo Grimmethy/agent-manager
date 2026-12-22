@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Every review vote records who cast it (feature cloud-agent-pool, FF-2b): majorityVote() in local-client.js adds `provider` ('cloud' when OLLAMA_URL is a cloud-providers gateway lane,
 // else 'ollama') and `model` (the model the pass used) to each vote, next to the existing `verdict` and `response`. Same real HTTP stub pattern as local-client-resilience.test.js;
@@ -97,5 +98,20 @@ test('the existing vote keys keep their names and order, the tally is unchanged,
     assert.equal(result.verdict, 'approve');
     assert.equal(result.confident, true);
     assert.equal(result.realVoteCount, 2);
+  });
+});
+
+// Review rejects carry a category (agent-manager): a caller may hand majorityVote its own answer schema; with none the shared VOTE_FORMAT goes out as before.
+test('majorityVote sends the format a caller passes, and the shared vote format when none is passed', async () => {
+  const bodies = [];
+  const capture = (req, res) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => { bodies.push(JSON.parse(b)); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(reply('APPROVE')); }); };
+  await withServer(capture, async (base) => {
+    const lc = freshLocalClient(base, { model: 'ornith:35b' });
+    const own = { type: 'object', properties: { verdict: { type: 'string' }, category: { type: 'string' } }, required: ['verdict'] };
+    await lc.majorityVote({ prompt: 'x', classify, n: 3, minAgreeing: 2, format: own });
+    assert.deepEqual(bodies[0].format, own);
+    bodies.length = 0;
+    await lc.majorityVote({ prompt: 'x', classify, n: 3, minAgreeing: 2 });
+    assert.deepEqual(bodies[0].format, lc.VOTE_FORMAT);
   });
 });

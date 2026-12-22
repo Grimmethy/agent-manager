@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Covers local-client.js's Part 4 wiring of concepts.js's CONCEPT-BUILD self-report
 // (injection into the outgoing prompt only when conceptId is set, extraction from the

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for file-length-flags-reader.js (split out of decompose-loop-autoroute.js,
 // S4a of the hub-tasks extraction, 2026-09-24). Run: node --test src/file-length-flags-reader.test.js

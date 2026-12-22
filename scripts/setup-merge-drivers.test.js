@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -89,6 +90,18 @@ test('idempotent: a second run changes nothing and adds no duplicate line', () =
   setup(repo); setup(repo);
   const info = fs.readFileSync(path.join(repo, '.git', 'info', 'attributes'), 'utf8');
   assert.equal(info.split('\n').filter((l) => l === LINE).length, 1);
+});
+
+test('unset driver is restored by a rerun; a second run leaves the config unchanged', () => {
+  const repo = makeRepo();
+  setup(repo);
+  git(repo, 'config', '--unset-all', 'merge.candidates-doc.driver');
+  assert.throws(() => git(repo, 'config', '--get', 'merge.candidates-doc.driver'));
+  setup(repo);
+  const first = git(repo, 'config', '--get', 'merge.candidates-doc.driver');
+  assert.match(first, /candidates-doc-merge-driver\.js/);
+  setup(repo);
+  assert.equal(git(repo, 'config', '--get', 'merge.candidates-doc.driver'), first);
 });
 
 test('survives `git stash -u` (the apply-clone reset path)', () => {

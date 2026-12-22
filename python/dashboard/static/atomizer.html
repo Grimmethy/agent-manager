@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Task atomizer attempts</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 960px; padding: 16px; }
+  button { font: inherit; padding: 4px 10px; margin: 0 6px 6px 0; cursor: pointer; }
+  button[aria-pressed="true"] { font-weight: 700; border-width: 2px; }
+  .notice { border: 1px solid #c80; border-radius: 6px; padding: 8px 12px; margin: 8px 0; }
+  .meta { opacity: .75; }
+  details { border: 1px solid #8885; border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
+  summary { cursor: pointer; overflow-wrap: anywhere; }
+  p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<p><a href="/">&larr; Dashboard</a></p>
+<h1>Task atomizer attempts</h1>
+<p class="meta">Every attempt per stage, with its rung, result and reasoning. A replay stores its score and which cases failed; the smaller model's own answers and reasoning are not saved by the atomizer.</p>
+<button type="button" id="refresh">Refresh</button>
+<div id="status" role="status"></div>
+<div id="stages"></div>
+<div id="attempts"></div>
+<script>
+'use strict';
+let data = null;
+let selected = null;
+
+// All text from the ledger and the models goes in through textContent, never as markup.
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function line(parent, label, value) {
+  if (value !== null && value !== undefined && value !== '') parent.appendChild(el('p', label + ': ' + value));
+}
+
+function skippedMessages(skipped) {
+  const s = skipped || {};
+  const files = s.unreadableFiles || { count: 0, files: [] };
+  const out = [];
+  if (files.count) out.push(files.count + ' unreadable file(s): ' + files.files.join(', '));
+  if (s.badLedgerLines) out.push(s.badLedgerLines + ' ledger line(s) that are not JSON');
+  if (s.badCaseLines) out.push(s.badCaseLines + ' bad case line(s)');
+  if (s.invalidRecords) out.push(s.invalidRecords + ' ledger record(s) with no stage or phase');
+  return out;
+}
+
+function rungText(a) {
+  const tested = a.rung === null ? 'rung unknown' : 'rung ' + a.rung + (a.rungName ? ' (' + a.rungName + ')' : '');
+  return a.calledRung !== null && a.calledRung !== a.rung ? tested + ', model asked on rung ' + a.calledRung : tested;
+}
+
+function attemptNode(a) {
+  const box = el('details');
+  box.appendChild(el('summary', ['#' + a.attemptNo, a.startedAt || a.finishedAt || 'time unknown', a.mode, a.decision || 'no decision', rungText(a), a.status].filter(Boolean).join(' · ')));
+  line(box, 'Result', a.result || 'unfinished: no result was recorded (still running, or stopped before it could write one)');
+  line(box, 'Reasoning', a.reason || 'none recorded');
+  line(box, 'Evidence', a.evidenceKeys.join(', '));
+  line(box, 'Question for the owner', a.question);
+  line(box, 'Recommendation', a.recommendation);
+  line(box, 'Filed task', a.taskId);
+  line(box, 'Cases captured', a.captured);
+  line(box, 'Inputs skipped', a.skippedInputs);
+  line(box, 'Started', a.startedAt);
+  line(box, 'Finished', a.finishedAt);
+  if (a.score) {
+    const s = a.score;
+    line(box, 'Score', s.verdict + ': ' + s.n + ' cases, agreement ' + s.agreement + ', schema valid ' + s.schemaValid + ', dangerous ' + s.dangerous);
+    (s.failures || []).forEach((f) => line(box, 'Failed case ' + f.caseId + ' (' + f.why + ')',
+      f.referenceOutcome ? 'rung 1 answered ' + f.referenceOutcome + ' because: ' + (f.referenceReason || 'no reason recorded') : 'its reference answer is no longer stored'));
+  }
+  return box;
+}
+
+function caseNode(c) {
+  const box = el('details');
+  box.appendChild(el('summary', [c.id, c.outcome || 'no outcome', c.referenceModel, c.retired ? 'retired' : null].filter(Boolean).join(' · ')));
+  line(box, 'Captured', c.at);
+  line(box, 'Reasoning', c.reason || 'none recorded');
+  line(box, 'Question', c.question);
+  return box;
+}
+
+function render() {
+  const status = document.getElementById('status');
+  const stageBar = document.getElementById('stages');
+  const list = document.getElementById('attempts');
+  status.replaceChildren();
+  stageBar.replaceChildren();
+  list.replaceChildren();
+
+  const skipped = skippedMessages(data.skipped);
+  if (skipped.length) status.appendChild(el('p', 'Warning, this view is incomplete: ' + skipped.join('; '), 'notice'));
+  if (!data.stages.length) {
+    status.appendChild(el('p', data.ledgerFound ? 'No attempts recorded yet.' : 'No atomizer ledger found on this machine.'));
+    return;
+  }
+
+  const stage = data.stages.find((s) => s.key === selected) || data.stages[0];
+  selected = stage.key;
+  data.stages.forEach((s) => {
+    const button = el('button', s.key + ' (' + s.attempts.length + ')');
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(s.key === selected));
+    button.onclick = () => { selected = s.key; load(); };
+    stageBar.appendChild(button);
+  });
+
+  list.appendChild(el('h2', 'Attempts of ' + stage.key + ', oldest first'));
+  if (!stage.attempts.length) list.appendChild(el('p', 'No attempts recorded for this stage.'));
+  stage.attempts.forEach((a) => list.appendChild(attemptNode(a)));
+  if (stage.cases.length) {
+    list.appendChild(el('h2', 'Reference answers (rung 1)'));
+    stage.cases.forEach((c) => list.appendChild(caseNode(c)));
+  }
+}
+
+// Runs on page load, on picking a stage and on Refresh only.
+async function load() {
+  try {
+    const res = await fetch('/api/atomizer/attempts');
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
+    data = body;
+    render();
+  } catch (e) {
+    document.getElementById('stages').replaceChildren();
+    document.getElementById('attempts').replaceChildren();
+    document.getElementById('status').replaceChildren(el('p', 'Could not load the attempts: ' + e.message, 'notice'));
+  }
+}
+
+document.getElementById('refresh').onclick = load;
+load();
+</script>
+</body>
+</html>

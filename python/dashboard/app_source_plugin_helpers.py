@@ -21,7 +21,10 @@ from app_settings_helpers import QUEUE_STATES, logger
 # other's half-finished branch/index state, exactly the failure mode that lockfile
 # already exists to prevent between apply-task.sh's own two callers.
 def _acquire_apply_lock(timeout_seconds=5):
-    lock_dir = Path.home() / ".local" / "state" / "agent-manager" / "locks"
+    # AGENT_MANAGER_LOCK_DIR overrides the directory (tests use it to stay hermetic).
+    # Read at call time; an empty value counts as unset. The default matches apply-task.sh.
+    override = os.environ.get("AGENT_MANAGER_LOCK_DIR", "")
+    lock_dir = Path(override) if override else Path.home() / ".local" / "state" / "agent-manager" / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / "apply-task.lock"
     lock_fd = open(lock_path, "w")
@@ -309,7 +312,11 @@ def _manifest_tabs_enabled() -> bool:
     """Kill switch for the whole feature (section 5): AGENT_MANAGER_MANIFEST_TABS=false
     turns every plugin-declared tab back off, both in GET /api/plugins (which the tab-bar
     merge reads) and in the ui/ asset route, without touching plugins.json itself. Enabled
-    by default -- purely additive with no plugin declaring a tab."""
+    by default -- purely additive with no plugin declaring a tab.
+
+    Scope: the flag does NOT stop any running plugin server and does NOT clear process or
+    plugin state. It only hides plugin-declared tabs (asset route 404, client skips merging).
+    """
     return os.environ.get("AGENT_MANAGER_MANIFEST_TABS", "true").strip().lower() != "false"
 
 
@@ -339,6 +346,55 @@ def _validate_plugin_tab(tab) -> str | None:
     for field in ("description", "group", "replaces"):
         if field in tab and (not isinstance(tab[field], str) or not tab[field].strip()):
             return f"tab.{field} must be a non-empty string"
+    return None
+
+
+def _validate_plugin_url(url) -> str | None:
+    """Validates a plugin entry's optional `url` field. Returns an error string or
+    None. `url` is only meaningful for server-backed (script) plugins; it is the
+    address a dashboard tab iframe points at and the base a healthPath is appended
+    to (plugin_process_manager._port_from_url, routes/plugins.py _probe_plugin_once).
+    Must be an http(s) URL string."""
+    if not isinstance(url, str) or not url.strip():
+        return "url must be a non-empty string"
+    stripped = url.strip()
+    if not (stripped.startswith("http://") or stripped.startswith("https://")):
+        return "url must be an http(s) URL"
+    return None
+
+
+def _validate_plugin_process(process) -> str | None:
+    """Validates a plugin entry's optional `process` block. Returns an error string
+    or None. The block is what plugin_process_manager.start() reads to launch the
+    companion server (command, args, cwd, env) and how _probe_plugin_once knows
+    where to health-check it (healthPath). Mirrors the same strict-shape discipline
+    as _validate_plugin_tab / _validate_catalog_source: unknown keys are rejected,
+    required fields are enforced, optional fields are type-checked."""
+    if not isinstance(process, dict):
+        return "process must be an object"
+    unknown = set(process) - {"command", "args", "cwd", "env", "healthPath"}
+    if unknown:
+        return f"process has unknown key(s): {', '.join(sorted(unknown))}"
+    command = process.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return "process.command must be a non-empty string"
+    args = process.get("args")
+    if args is not None and (not isinstance(args, list) or not all(isinstance(a, str) for a in args)):
+        return "process.args must be a list of strings"
+    cwd = process.get("cwd")
+    if cwd is not None and (not isinstance(cwd, str) or not cwd.strip()):
+        return "process.cwd must be a non-empty string"
+    env = process.get("env")
+    if env is not None:
+        if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, (str, int, float, bool))
+            for k, v in env.items()
+        ):
+            return "process.env must be a dict of string keys and scalar values"
+    health_path = process.get("healthPath")
+    if health_path is not None:
+        if not isinstance(health_path, str) or not health_path.startswith("/"):
+            return "process.healthPath must be a string starting with '/'"
     return None
 
 

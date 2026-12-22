@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for reject-retry-check.js's rejectRetryCheck() -- previously had zero test
 // coverage. Written after a real live bug (2026-08-17): a task that hit the retry cap got
@@ -277,7 +278,7 @@ test('an adhoc no-changes-needed rejection that exhausts retries -> queue/needs-
   const p = path.join(d.needsClarificationDir, 'adhoc-nc.json');
   assert.ok(fs.existsSync(p));
   const out = JSON.parse(fs.readFileSync(p, 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision');
+  assert.equal(out.needsClarification.reason, 'review-exhausted');
   assert.match(out.needsClarification.openQuestions, /RESOLUTION: no-changes-needed/);
   assert.match(out.needsClarification.openQuestions, /first reason/);
   assert.match(out.needsClarification.openQuestions, /EXTEND an existing feature/);
@@ -333,7 +334,7 @@ test('a candidateFulfillment source (a "_fix" task) exhausted rejection NOW esca
   const p = path.join(d.needsClarificationDir, 'obs-fix-1.json');
   assert.ok(fs.existsSync(p), 'landed in needs-clarification/, not stuck in blocked/');
   const out = JSON.parse(fs.readFileSync(p, 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision');
+  assert.equal(out.needsClarification.reason, 'review-exhausted');
   assert.match(out.needsClarification.openQuestions, /first rejection reason/);
   assert.match(out.needsClarification.openQuestions, /find string does not match/);
   assert.match(out.needsClarification.openQuestions, /already fixed/);
@@ -440,7 +441,7 @@ test('an advisoryProse review-verdict source (e.g. performance_review) exhausted
   clearRegistry();
 });
 
-test('an exhausted candidate-fulfillment task with an unclassifiable blockedReason still falls back to design-decision', () => {
+test('an exhausted candidate-fulfillment task with an unclassifiable blockedReason is labelled review-exhausted', () => {
   clearRegistry();
   registerTaskSource('fixture_observability_fix', { priority: 80, next: () => null, candidateFulfillment: true });
   const d = setupAdhocDirs();
@@ -452,7 +453,7 @@ test('an exhausted candidate-fulfillment task with an unclassifiable blockedReas
   fs.writeFileSync(path.join(d.blockedDir, 'obs-fix-genuine.json'), JSON.stringify(task));
   rejectRetryCheck({ ...d, recordModelOutcome: () => {} });
   const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'obs-fix-genuine.json'), 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision', 'uncategorized still falls back to design-decision, unchanged for genuine questions');
+  assert.equal(out.needsClarification.reason, 'review-exhausted', 'an uncategorized exhaustion says review-exhausted; a worker-asked question keeps design-decision');
   clearRegistry();
 });
 
@@ -692,7 +693,7 @@ test('a forbidden-path block naming a genuine NON-target file is NOT re-admitted
   // localRejectCount 2, no prior needs-clarification event -> real exhaustion escalation
   assert.equal(summary.requeued, 0);
   const out = JSON.parse(fs.readFileSync(path.join(d.needsClarificationDir, 'adhoc-fp-real.json'), 'utf8'));
-  assert.equal(out.needsClarification.reason, 'design-decision');
+  assert.equal(out.needsClarification.reason, 'review-exhausted');
 });
 
 test('an adhoc retryable draft block at the retry cap escalates to needs-clarification (honest, after real retries)', () => {
@@ -1336,7 +1337,10 @@ test('rejectRetryCheck: a plan-degenerate block does NOT record avoidLanes on a 
   }
 });
 
-test('rejectRetryCheck exhausts a non-adhoc plan-degenerate block at the retry cap without escalating', () => {
+// 2026-12-17: the plan-pass-degenerate classifier rule (HUB0822, 2026-11-22) marks a degenerate plan non-retryable, so wherever a needs-clarification folder is
+// given the record is escalated at once as plan-quality, at any retry count. The stay-in-blocked case this test was written for (2026-09-17) now only holds with no
+// needs-clarification folder; the first test below is that case and the second is what the sweep does with a folder.
+test('rejectRetryCheck exhausts a non-adhoc plan-degenerate block at the retry cap and leaves it in blocked/ when no needs-clarification folder is given', () => {
   const { blockedDir, pendingDir } = setupDirs();
   writeBlockedTask(blockedDir, 'task-1', {
     status: 'pending',
@@ -1344,15 +1348,36 @@ test('rejectRetryCheck exhausts a non-adhoc plan-degenerate block at the retry c
     blockedReason: 'Plan pass degenerate: truncated',
     localRejectCount: 2,
   });
-  const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
-  fs.mkdirSync(needsClarificationDir, { recursive: true });
 
-  const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+  const summary = rejectRetryCheck({ blockedDir, pendingDir, recordModelOutcome: () => {} });
 
   assert.equal(summary.exhausted, 1);
   assert.equal(summary.requeued, 0);
-  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'non-adhoc exhausted task stays in blocked/');
-  assert.ok(!fs.existsSync(path.join(needsClarificationDir, 'task-1.json')));
+  assert.ok(fs.existsSync(path.join(blockedDir, 'task-1.json')), 'with no needs-clarification folder the exhausted task stays in blocked/');
+  assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')));
+});
+
+test('rejectRetryCheck escalates a plan-degenerate block to needs-clarification as plan-quality at once, whatever its retry count', () => {
+  for (const count of [0, 2]) {
+    const { blockedDir, pendingDir } = setupDirs();
+    writeBlockedTask(blockedDir, 'task-1', {
+      status: 'pending',
+      blockedStage: 'plan',
+      blockedReason: 'Plan pass degenerate: truncated',
+      localRejectCount: count,
+    });
+    const needsClarificationDir = path.join(pendingDir, '..', 'needs-clarification');
+    fs.mkdirSync(needsClarificationDir, { recursive: true });
+
+    const summary = rejectRetryCheck({ blockedDir, pendingDir, needsClarificationDir, recordModelOutcome: () => {} });
+
+    assert.equal(summary.exhausted, 1, `count ${count}`);
+    assert.equal(summary.requeued, 0, `count ${count}`);
+    assert.ok(!fs.existsSync(path.join(blockedDir, 'task-1.json')), `count ${count}: left blocked/`);
+    assert.ok(!fs.existsSync(path.join(pendingDir, 'task-1.json')), `count ${count}: not requeued`);
+    const moved = JSON.parse(fs.readFileSync(path.join(needsClarificationDir, 'task-1.json'), 'utf8'));
+    assert.equal(moved.needsClarification.reason, 'plan-quality', `count ${count}`);
+  }
 });
 
 // 2026-09-17: every escalation site here used to check "has this task EVER, in its
@@ -1946,4 +1971,15 @@ test('stampBrainDumpSortExhausted: a content failure drives sort-attempt exhaust
   const evs = data.sortBudgetEvents.filter((e) => e.entryId === 'e2');
   assert.ok(evs.length >= 1, 'the sortBudgetEvents records name entry id e2');
   assert.ok(evs.every((e) => e.action !== 'infra-skip' && e.action !== 'infra-cap-hit'), 'no infra-skip or infra-cap-hit event is recorded for a content failure');
+});
+
+// premature-stop (2026-12-07 carry): agentic-draft-common.js detectPrematureStop sets prematureStopNote; the requeue shows that note to the next pass.
+test('selectFeedbackBranch/buildFeedbackString: a retryable block with prematureStopNote -> premature-stop feedback carrying the note', () => {
+  const { selectFeedbackBranch, buildFeedbackString } = require('./reject-retry-check.js');
+  const note = 'The previous pass stopped after 5 of 35 turns without editing and then said it had no tools.';
+  const task = { prematureStopNote: note, infraErrorNote: 'should not be picked' };
+  assert.equal(selectFeedbackBranch({ task, retryableDraftBlock: true }), 'premature-stop');
+  assert.equal(buildFeedbackString({ task, retryableDraftBlock: true }), note);
+  assert.equal(selectFeedbackBranch({ task: { infraErrorNote: 'x' }, retryableDraftBlock: true }), 'infra-error', 'without the note the infra-error branch is unchanged');
+  assert.equal(selectFeedbackBranch({ task: { prematureStopNote: note }, retryableDraftBlock: false }), 'default', 'only for retryable draft blocks');
 });

@@ -15,6 +15,7 @@
 // Contract is an ORIENTATION REPORT, not tier 2's RESOLUTION+diff -- this pass never
 // proposes a change, only maps the ground.
 
+const { partialResult } = require('./partial-usage.js');
 const { runPlanWithTools } = require('./local-tool-client.js');
 const { summariseInvestigation } = require('./agentic-draft-common.js');
 const { buildPlanGrounding, groundingCovers } = require('./plan-grounding.js');
@@ -56,7 +57,8 @@ async function runOrientPass(task, { grounding, runPlan = runPlanWithTools, mayb
     return { notes: groundingText, turnsUsed: 0, skipped: true };
   }
 
-  const call = () => runPlan({ prompt: buildOrientPrompt(task, groundingText), maxTurns: ORIENT_TURNS, source: task.source, taskId: task.id, stage: 'orient' });
+  const usageSink = {};   // filled by the tool loop as it goes, so a run that throws can still be recorded below
+  const call = () => runPlan({ prompt: buildOrientPrompt(task, groundingText), maxTurns: ORIENT_TURNS, source: task.source, taskId: task.id, stage: 'orient', usageSink });
   let result;
   const startedAt = new Date().toISOString();
   const startMs = Date.now();
@@ -64,7 +66,15 @@ async function runOrientPass(task, { grounding, runPlan = runPlanWithTools, mayb
     result = maybeLocked ? await maybeLocked(true, call, 'orient') : await call();
   } catch (e) {
     // Orient is best-effort -- a failed run just means the plan falls back to the
-    // deterministic grounding.
+    // deterministic grounding. The turns it did complete were paid for: record them (they used to leave no model_calls row).
+    const partial = partialResult(usageSink);
+    if (recordModelCall && typeof task.id === 'string' && task.id && partial) {
+      try {
+        recordModelCall({ taskId: task.id, stage: 'orient', model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, source: task.source, result: partial });
+      } catch (recErr) {
+        console.warn(`[orient-pass] model_calls record failed for ${task.id} (non-fatal): ${recErr && recErr.message}`);
+      }
+    }
     return { notes: groundingText, turnsUsed: 0, skipped: true, error: String(e && e.message || e).slice(0, 200) };
   }
 

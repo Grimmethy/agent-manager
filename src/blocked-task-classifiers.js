@@ -1,5 +1,7 @@
 'use strict';
 
+const { checkDraftGrounding } = require('./file-path-grounding.js');
+
 // Unified fault-side classifier registry (2026-09-06, Blocked-task root-cause
 // classification concept, Design option A -- Grimmethy: "we have a lot of repeat
 // offenders that keep ending up in blocked... if we get this working we can stop
@@ -122,7 +124,10 @@ function buildPolicyChangeQuestion(task) {
 // live: 3 qwen passes all re-inventing `src/agent-manager/task-queue.js`). Escalate after
 // ONE rejection instead. blockedReason shape: "Ungrounded draft: fabricated file path(s): ...".
 function hasFabricatedFilePath(task) {
-  return /^ungrounded draft:\s*fabricated file path/i.test(String(task.blockedReason || '').trim());
+  const draft = task.draft || '';
+  const searchResults = (task.promptContext && task.promptContext.searchResults) || [];
+  const unfoundPaths = checkDraftGrounding(draft, searchResults);
+  return unfoundPaths.length > 0;
 }
 
 function buildFabricatedFilePathQuestion(task) {
@@ -375,6 +380,20 @@ const CLASSIFIERS = [
       return null;
     },
   },
+  {
+    // 2026-11-22 (HUB0822 · 2/3): the plan pass produced a degenerate/empty/non-actionable
+    // output (no actionable steps, empty plan, etc.). This is a plan-quality issue, not an
+    // infra-error -- the model failed to produce a useful plan, not a harness/environment
+    // failure. Classified as faultSide:'model', retryable:false: a blind retry cannot fix a
+    // degenerate plan (the same model will produce the same degenerate output).
+    name: 'plan-pass-degenerate',
+    classify(task) {
+      if (/plan pass degenerate/i.test(String(task.blockedReason || ''))) {
+        return { category: 'plan-quality', faultSide: 'model', retryable: false };
+      }
+      return null;
+    },
+  },
   ...REASON_CATEGORIES.map(({ key, keywords }) => ({
     name: key,
     classify(task) {
@@ -420,7 +439,28 @@ function findClassifier(name) {
   return CLASSIFIERS.find((c) => c.name === name) || null;
 }
 
+// 2026-11-22 (HUB0822 · 2/3): exported for direct use by plan-pass routing logic
+// (HUB0822 · 1/3) and tests (HUB0822 · 3/3). Detects 'Plan pass degenerate' in
+// blockedReason -- a plan-quality issue, not an infra-error.
+function isDegeneratePlanPass(task) {
+  return /plan pass degenerate/i.test(String(task.blockedReason || ''));
+}
+
+// HUB0957 · 2/2: the exact wording an ungrounded-path report must keep. `<path>` is the
+// placeholder for one cited path that the harness search did not find. Kept as one constant
+// so every report uses identical wording.
+const UNGROUNDED_PATH_TEMPLATE = 'Ungrounded draft: the draft cites `<path>` as a real file, but that path is not among the files the harness search actually found';
+
+// Fills the template for one unfound path. Uses split/join rather than a regex replace so
+// `$` characters in a path are taken literally. Throws TypeError for a non-string path.
+function formatUngroundedPathMessage(path) {
+  if (typeof path !== 'string') throw new TypeError('formatUngroundedPathMessage: path must be a string');
+  return UNGROUNDED_PATH_TEMPLATE.split('<path>').join(path);
+}
+
 module.exports = {
+  UNGROUNDED_PATH_TEMPLATE,
+  formatUngroundedPathMessage,
   CLASSIFIERS,
   REASON_CATEGORIES,
   classifyBlockedTask,
@@ -433,6 +473,7 @@ module.exports = {
   hasFabricatedSymbolCitation,
   hasNoContextFiles,
   isInfraError,
+  isDegeneratePlanPass,
   signatureForTask,
   findClassifier,
 };

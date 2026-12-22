@@ -1,6 +1,8 @@
 'use strict';
 
+const { PLAN_UNITS_LINES } = require('./plan-units.js');
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
+const { isRustRepo } = require('./lib/rust-detect.js');
 const { candidateSplitToHubEnabled } = require('./lib/candidate-split-route.js');
 const { PLAN_LINES: POLL_PLAN_LINES, IMPLEMENT_LINES: POLL_IMPLEMENT_LINES } = require('./lib/poll-avoidance-lines.js');
 const { PLAN_LINES: IO_PLAN_LINES, IMPLEMENT_LINES: IO_IMPLEMENT_LINES } = require('./lib/io-avoidance-lines.js');
@@ -281,6 +283,19 @@ function skipPathDirective(task, stage) {
   ];
 }
 
+// A task that is already a piece of a split (or a Feature Forge piece) is never split again up front, so it is not asked for units.
+function planUnitsBlock(task) {
+  const ctx = (task && task.promptContext) || {};
+  const isPiece = task.atomic || ctx.decomposedFrom || String(ctx.raisedFrom || '').startsWith('feature-forge:');
+  return isPiece ? [] : PLAN_UNITS_LINES;
+}
+
+// Line counts and long functions of the files the task names (named-file-sizes.js), set just before the plan pass.
+function adhocPlanSizeBlock(task) {
+  const lines = task && Array.isArray(task._fileSizes) ? task._fileSizes : [];
+  return lines.length ? ['', 'SIZES of the files this task names (read from the repo just now):', ...lines.map((l) => `- ${l}`)] : [];
+}
+
 function adhocPlanPrompt(task) {
   const ctx = task.promptContext;
   // 2026-09-06: a brain_dump_sort-spawned task (promptContext.brainDumpEntryId) is
@@ -331,9 +346,11 @@ function adhocPlanPrompt(task) {
     'IMPORTANT: This promptContext\'s shape is NOT standardized. Treat anything not explicitly stated in it as unknown — do not assume a field exists just because a similar-sounding one appeared in another kind of task.',
     ...statedAcceptanceBlock(task),
     '',
+    ...planUnitsBlock(task),
     'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task (a command that would pass, a file that would contain X, an endpoint that would return Y). These are what the implementation and the review will be held to.',
     ...seedPlanBlock(task),
     ...planCritiqueFeedbackBlock(task),
+    ...adhocPlanSizeBlock(task),
     ...planGroundingBlock(task),
     ...hubStatusGroundingBlock(task),
   ].join('\n');
@@ -621,6 +638,9 @@ function archImportImplementPrompt(task, planText) {
   const filesText = files.length > 0
     ? formatFileContents(files)
     : '(no file content fetched)';
+  const fileList = files.length > 0
+    ? files.map((f) => f.path).join(', ')
+    : '(none)';
   return [
     `Earlier you proposed search terms to find where this deep-dive finding applies in ${P}'s own code:`,
     '',
@@ -632,11 +652,15 @@ function archImportImplementPrompt(task, planText) {
     '',
     hitsText,
     '',
+    'FILES YOU MAY REFERENCE (these are the ONLY file paths you may cite, create, or import -- nothing else):',
+    '',
+    fileList,
+    '',
     'Full content of the matched file(s):',
     '',
     filesText,
     '',
-    `Now write ONE architecture-import candidate grounded in the REAL ${P} files above. HARD RULE: you MUST NOT name, reference, create, or import any file path that does not appear verbatim in the Real matches file list above -- the files listed there are the ONLY files you may reference, and naming a file outside that list is a hard violation that will be rejected outright. If no file in that list is a valid adaptation target for this finding, respond with exactly the single line:`,
+    `Now write ONE architecture-import candidate grounded in the REAL ${P} files above. HARD RULE: you MUST NOT name, reference, create, or import any file path that does not appear verbatim in the FILES YOU MAY REFERENCE list above -- those files are the ONLY files you may reference, and citing a file outside that list is a hard violation that will be rejected outright. If no file in that list is a valid adaptation target for this finding, respond with exactly the single line:`,
     'no real file to adapt',
     'and nothing else -- no other text, no partial implementation, no placeholder path, no fabricated filename. That line is a terminal, successful no-op: do not force a candidate onto files that do not actually fit.',
     '',
@@ -1726,7 +1750,18 @@ function buildPlanPrompt(task) {
   const base = source && typeof source.buildPlanPrompt === 'function'
     ? source.buildPlanPrompt(task)
     : genericFallbackPlanPrompt(task);
-  return prior ? prior + base : base;
+  return rustGuideBlock() + (prior ? prior + base : base);
+}
+
+// Rust guide for local models: loaded into the prompt only when the repo the pipeline
+// builds for has a Cargo.toml at its root (isRustRepo). Static text, read per prompt build.
+function rustGuideBlock() {
+  let root;
+  try { root = require('./config.js').getConfig().repoRoot; } catch { return ''; }
+  if (!isRustRepo(root)) return '';
+  try {
+    return require('fs').readFileSync(path.join(__dirname, '..', 'docs', 'guides', 'rust.md'), 'utf8') + '\n\n';
+  } catch { return ''; }
 }
 
 function buildImplementPrompt(task, planText, options) {
@@ -1787,21 +1822,36 @@ function buildCritiquePrompt(task, planText, implementText) {
 }
 
 // Targeted-correction pattern: fed back only when buildCritiquePrompt flagged real issues.
-function buildRevisionPrompt(task, planText, implementText, critiqueText) {
+//
+// 2026-10-14 (bd-1795877877060 prompt drift): small local models drift when the revision
+// prompt includes the model's own prior output as the base -- the model re-paraphrases
+// its own words, compounding errors each pass. Reconstruct from the stored original task
+// (`task.prompt`) plus harness-written feedback (`task.priorRejectionFeedback`) and the
+// critique's flagged problems. Drop the `planText`, `implementText`, `critiqueText`
+// parameters; the function now reads `task.critiqueText` and `task.priorRejectionFeedback`
+// directly. The model already has its own prior output in conversation history, so
+// re-sending it adds drift risk with no informational gain.
+function buildRevisionPrompt(task) {
+  const critiqueText = task.critiqueText || '';
+  const feedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+  const feedbackBlock = feedback.length > 0
+    ? ['\n=== PRIOR REJECTION FEEDBACK (harness-written) ===', ...feedback.map((f, i) => `${i + 1}. ${f}`), '=== END FEEDBACK ===\n'].join('\n')
+    : '';
   return [
-    'Your earlier draft (below) was independently reviewed by a second call. Specific problems were flagged in the CRITIQUE section below.',
+    'Your earlier draft was independently reviewed by a second call. Specific problems were flagged in the CRITIQUE section below.',
     '',
     'Produce ONE corrected version that addresses every flagged problem. If you believe a specific flag is itself mistaken or inapplicable, leave that part of the draft unchanged — but add exactly one short line at the very end starting with `NOTE:` explaining briefly why that particular flag was not applied.',
     '',
-    '=== ORIGINAL IMPLEMENT DRAFT ===',
-    implementText,
+    '=== ORIGINAL TASK ===',
+    task.prompt,
     '',
-    '=== CRITIQUE (flagged problems) ===',
-    critiqueText,
+    critiqueText ? `=== CRITIQUE (flagged problems) ===\n${critiqueText}\n=== END CRITIQUE ===\n` : '',
+    feedbackBlock,
   ].join('\n');
 }
 
 module.exports = {
+  adhocPlanSizeBlock,
   consumerLabel, deepDivePlanPrompt,
   buildPlanPrompt, buildImplementPrompt, truncate, buildCritiquePrompt, buildRevisionPrompt, groupBJsonInstructions, candidateSplitInstructions, formatFileContents, priorRejectionBlock, priorVerdictBlock,
   adhocHarnessSearchPlanPrompt, adhocHarnessSearchImplementPrompt, skipPathDirective, seedPlanBlock, planGroundingBlock, hubStatusGroundingBlock, planCritiqueFeedbackBlock,
@@ -1848,10 +1898,11 @@ if (require.main === module) {
     const implementText = fs.readFileSync(implementTextPath, 'utf8');
     process.stdout.write(buildCritiquePrompt(task, planText, implementText));
   } else if (pass === 'revise') {
-    const planText = fs.readFileSync(planTextPath, 'utf8');
-    const implementText = fs.readFileSync(implementTextPath, 'utf8');
+    // buildRevisionPrompt now reads task.critiqueText and task.priorRejectionFeedback
+    // directly; the CLI wires them in from the file arguments for ad-hoc testing.
     const critiqueText = fs.readFileSync(critiqueTextPath, 'utf8');
-    process.stdout.write(buildRevisionPrompt(task, planText, implementText, critiqueText));
+    task.critiqueText = critiqueText;
+    process.stdout.write(buildRevisionPrompt(task));
   } else {
     console.error('usage: node prompts.js <task.json> [plan|implement|critique|revise] [<planText>|<implementText>|<critiqueText>]...');
     process.exit(1);

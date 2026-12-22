@@ -1,0 +1,137 @@
+# agent-manager: repo map
+
+<!-- wiki-index:start -->
+## Written about this repo
+
+- `CONTEXT.md`
+- [[doc/agents/codebase-map]]
+
+## Areas
+
+- [[doc/index/agent-manager-root|./]] -- 22 files
+- [[doc/index/agent-manager-docs|Docs/]] -- 12 files
+- [[doc/index/agent-manager-projects|Projects/]] -- 1 file
+- [[doc/index/agent-manager-references|References/]] -- 1 file
+- [[doc/index/agent-manager-research|Research/]] -- 4 files
+- [[doc/index/agent-manager-adhoc-replay|adhoc-replay/]] -- 2 files
+- [[doc/index/agent-manager-agent-manager|agent-manager/]] -- 2 files
+- [[doc/index/agent-manager-agent-manager-hub-tasks-src|agent-manager-hub-tasks/src/]] -- 2 files
+- [[doc/index/agent-manager-agent-manager-src-checks|agent-manager/src/checks/]] -- 2 files
+- [[doc/index/agent-manager-config|config/]] -- 4 files
+- [[doc/index/agent-manager-docs-2|docs/]] -- 23 files
+- [[doc/index/agent-manager-docs-adoption|docs/adoption/]] -- 1 file
+- [[doc/index/agent-manager-docs-adr|docs/adr/]] -- 9 files
+- [[doc/index/agent-manager-docs-agents|docs/agents/]] -- 42 files
+- [[doc/index/agent-manager-docs-agents-pressure-test-scenarios|docs/agents/pressure-test-scenarios/]] -- 1 file
+- [[doc/index/agent-manager-docs-agents-skills|docs/agents/skills/]] -- 1 file
+- [[doc/index/agent-manager-docs-agents-skills-act-as-local-agent|docs/agents/skills/act-as-local-agent/]] -- 1 file
+- [[doc/index/agent-manager-docs-agents-skills-verify-unmerged-branches|docs/agents/skills/verify-unmerged-branches/]] -- 1 file
+- [[doc/index/agent-manager-docs-agents-skills-verify-unmerged-branches-scripts|docs/agents/skills/verify-unmerged-branches/scripts/]] -- 1 file
+- [[doc/index/agent-manager-docs-architecture|docs/architecture/]] -- 1 file
+- [[doc/index/agent-manager-docs-audit|docs/audit/]] -- 2 files
+- [[doc/index/agent-manager-docs-deep-dive|docs/deep-dive/]] -- 4 files
+- [[doc/index/agent-manager-docs-design|docs/design/]] -- 4 files
+- [[doc/index/agent-manager-docs-design-notes|docs/design-notes/]] -- 42 files
+- [[doc/index/agent-manager-docs-guides|docs/guides/]] -- 1 file
+- [[doc/index/agent-manager-docs-modules|docs/modules/]] -- 22 files
+- [[doc/index/agent-manager-docs-research|docs/research/]] -- 4 files
+- [[doc/index/agent-manager-features-pipeline-workers-get-read-only-access-to-property-forager-production-data-to-investigate-data-defects-ff-1|features/pipeline-workers-get-read-only-access-to-property-forager-production-data-to-investigate-data-defects/ff-1/]] -- 1 file
+- [[doc/index/agent-manager-mutations|mutations/]] -- 6 files
+- [[doc/index/agent-manager-pipeline|pipeline/]] -- 1 file
+- [[doc/index/agent-manager-python|python/]] -- 16 files
+- [[doc/index/agent-manager-python-dashboard|python/dashboard/]] -- 296 files
+- [[doc/index/agent-manager-python-dashboard-routes|python/dashboard/routes/]] -- 70 files
+- [[doc/index/agent-manager-python-dashboard-routes-tests|python/dashboard/routes/tests/]] -- 1 file
+- [[doc/index/agent-manager-python-dashboard-static|python/dashboard/static/]] -- 1 file
+- [[doc/index/agent-manager-python-dashboard-static-js|python/dashboard/static/js/]] -- 188 files
+- [[doc/index/agent-manager-python-dashboard-static-js-lib|python/dashboard/static/js/lib/]] -- 7 files
+- [[doc/index/agent-manager-python-dashboard-static-js-test|python/dashboard/static/js/test/]] -- 2 files
+- [[doc/index/agent-manager-python-dashboard-static-js-work-queue|python/dashboard/static/js/work-queue/]] -- 8 files
+- [[doc/index/agent-manager-python-dashboard-templates|python/dashboard/templates/]] -- 7 files
+- [[doc/index/agent-manager-python-dashboard-test-support|python/dashboard/test_support/]] -- 3 files
+- [[doc/index/agent-manager-python-dashboard-tests|python/dashboard/tests/]] -- 45 files
+- [[doc/index/agent-manager-python-tests|python/tests/]] -- 5 files
+- [[doc/index/agent-manager-python-visualize-assets|python/visualize_assets/]] -- 17 files
+- [[doc/index/agent-manager-scripts|scripts/]] -- 182 files
+- [[doc/index/agent-manager-scripts-lib|scripts/lib/]] -- 7 files
+- [[doc/index/agent-manager-scripts-p40-vm-memory|scripts/p40-vm-memory/]] -- 6 files
+- [[doc/index/agent-manager-scripts-p40-vm-memory-fixtures|scripts/p40-vm-memory/fixtures/]] -- 1 file
+- [[doc/index/agent-manager-scripts-p40-vm-memory-guest|scripts/p40-vm-memory/guest/]] -- 1 file
+- [[doc/index/agent-manager-scripts-ssh|scripts/ssh/]] -- 1 file
+- [[doc/index/agent-manager-scripts-systemd|scripts/systemd/]] -- 5 files
+- [[doc/index/agent-manager-src|src/]] -- 1207 files
+- [[doc/index/agent-manager-src-apply|src/apply/]] -- 1 file
+- [[doc/index/agent-manager-src-browser-service|src/browser-service/]] -- 5 files
+- [[doc/index/agent-manager-src-config|src/config/]] -- 2 files
+- [[doc/index/agent-manager-src-errors|src/errors/]] -- 2 files
+- [[doc/index/agent-manager-src-events|src/events/]] -- 1 file
+- [[doc/index/agent-manager-src-fixtures|src/fixtures/]] -- 2 files
+- [[doc/index/agent-manager-src-fixtures-split-check|src/fixtures/split-check/]] -- 1 file
+- [[doc/index/agent-manager-src-fixtures-split-check-app|src/fixtures/split-check/app/]] -- 3 files
+- [[doc/index/agent-manager-src-forges|src/forges/]] -- 1 file
+- [[doc/index/agent-manager-src-forges-game-design-forge|src/forges/game-design-forge/]] -- 2 files
+- [[doc/index/agent-manager-src-forges-game-forge|src/forges/game-forge/]] -- 2 files
+- [[doc/index/agent-manager-src-forges-mechanics-forge|src/forges/mechanics-forge/]] -- 2 files
+- [[doc/index/agent-manager-src-forges-model-forge|src/forges/model-forge/]] -- 2 files
+- [[doc/index/agent-manager-src-forges-world-forge|src/forges/world-forge/]] -- 2 files
+- [[doc/index/agent-manager-src-grill|src/grill/]] -- 13 files
+- [[doc/index/agent-manager-src-lib|src/lib/]] -- 172 files
+- [[doc/index/agent-manager-src-lib-tests|src/lib/__tests__/]] -- 1 file
+- [[doc/index/agent-manager-src-lib-fixtures|src/lib/fixtures/]] -- 1 file
+- [[doc/index/agent-manager-src-lib-poll-rules|src/lib/poll-rules/]] -- 20 files
+- [[doc/index/agent-manager-src-maintenance|src/maintenance/]] -- 4 files
+- [[doc/index/agent-manager-src-outbox|src/outbox/]] -- 2 files
+- [[doc/index/agent-manager-src-pipeline-ops|src/pipeline-ops/]] -- 4 files
+- [[doc/index/agent-manager-src-price-refresh|src/price-refresh/]] -- 6 files
+- [[doc/index/agent-manager-src-review|src/review/]] -- 1 file
+- [[doc/index/agent-manager-src-sdk|src/sdk/]] -- 9 files
+- [[doc/index/agent-manager-src-sdk-lib|src/sdk/lib/]] -- 5 files
+- [[doc/index/agent-manager-src-search|src/search/]] -- 11 files
+- [[doc/index/agent-manager-src-search-adapters|src/search/adapters/]] -- 7 files
+- [[doc/index/agent-manager-src-test|src/test/]] -- 1 file
+- [[doc/index/agent-manager-src-utils|src/utils/]] -- 2 files
+- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 34 files
+- [[doc/index/agent-manager-src-wok|src/wok/]] -- 1 file
+- [[doc/index/agent-manager-src-workers|src/workers/]] -- 3 files
+- [[doc/index/agent-manager-test|test/]] -- 169 files
+- [[doc/index/agent-manager-test-fixtures-manifest-tab-example-plugin|test-fixtures/manifest-tab-example-plugin/]] -- 1 file
+- [[doc/index/agent-manager-test-fixtures-manifest-tab-example-plugin-ui|test-fixtures/manifest-tab-example-plugin/ui/]] -- 1 file
+- [[doc/index/agent-manager-test-corpus|test/corpus/]] -- 2 files
+- [[doc/index/agent-manager-test-dashboard|test/dashboard/]] -- 2 files
+- [[doc/index/agent-manager-test-fixtures|test/fixtures/]] -- 2 files
+- [[doc/index/agent-manager-test-fixtures-ff-18|test/fixtures/ff-18/]] -- 2 files
+- [[doc/index/agent-manager-test-fixtures-p5-history|test/fixtures/p5-history/]] -- 6 files
+- [[doc/index/agent-manager-test-fixtures-schedule|test/fixtures/schedule/]] -- 6 files
+- [[doc/index/agent-manager-test-helpers|test/helpers/]] -- 1 file
+- [[doc/index/agent-manager-test-search|test/search/]] -- 3 files
+- [[doc/index/agent-manager-test-search-adapters|test/search/adapters/]] -- 7 files
+- [[doc/index/agent-manager-tests|tests/]] -- 12 files
+- [[doc/index/agent-manager-tests-dashboard|tests/dashboard/]] -- 4 files
+- [[doc/index/agent-manager-tests-fixtures-mock-seam|tests/fixtures/mock-seam/]] -- 3 files
+- [[doc/index/agent-manager-tests-fixtures-principle-review|tests/fixtures/principle-review/]] -- 1 file
+- [[doc/index/agent-manager-tests-staleness|tests/staleness/]] -- 1 file
+- [[doc/index/agent-manager-tests-unit|tests/unit/]] -- 3 files
+- [[doc/index/agent-manager-tools-staleness|tools/staleness/]] -- 1 file
+- [[doc/index/agent-manager-vendor-tokenfold|vendor/tokenfold/]] -- 2 files
+- [[doc/index/agent-manager-vendor-tokenfold-core|vendor/tokenfold/core/]] -- 2 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-assets-tokenizers|vendor/tokenfold/core/assets/tokenizers/]] -- 5 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-benchmarks|vendor/tokenfold/core/benchmarks/]] -- 3 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-benchmarks-corpus|vendor/tokenfold/core/benchmarks/corpus/]] -- 1 file
+- [[doc/index/agent-manager-vendor-tokenfold-core-benchmarks-results|vendor/tokenfold/core/benchmarks/results/]] -- 3 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-docs|vendor/tokenfold/core/docs/]] -- 2 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-tests|vendor/tokenfold/core/tests/]] -- 1 file
+- [[doc/index/agent-manager-vendor-tokenfold-core-tokenfold|vendor/tokenfold/core/tokenfold/]] -- 5 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-tokenfold-egg-info|vendor/tokenfold/core/tokenfold.egg-info/]] -- 6 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-tokenfold-adapters|vendor/tokenfold/core/tokenfold/adapters/]] -- 3 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-tokenfold-core|vendor/tokenfold/core/tokenfold/core/]] -- 12 files
+- [[doc/index/agent-manager-vendor-tokenfold-core-tokenfold-tokenizers|vendor/tokenfold/core/tokenfold/tokenizers/]] -- 2 files
+- [[doc/index/agent-manager-wiki-kb|wiki-kb/]] -- 1 file
+- [[doc/index/agent-manager-wiki-kb-src|wiki-kb/src/]] -- 2 files
+- [[doc/index/agent-manager-wiki-kb-test|wiki-kb/test/]] -- 2 files
+- [[doc/index/agent-manager-config-systemd-user|~/.config/systemd/user/]] -- 1 file
+
+## Folders of binary or data files
+
+- `docs/images/` -- 5 binary or data files in this folder
+- `test/fixtures/transcript-index/` -- 1 binary or data file in this folder
+<!-- wiki-index:end -->

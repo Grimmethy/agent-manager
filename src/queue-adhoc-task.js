@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getConfig } = require('./config.js');
+const { writeAtomicSync } = require('./atomic-write.js');
 
 function slugify(str) {
   return str.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').replace(/[^a-z0-9]+/g, '-');
@@ -65,10 +66,93 @@ function normalizeStacked(stacked) {
   return { branch, seq, total };
 }
 
-function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked }, { pipelineDir, domainsPath }) {
+// replaces (HUB1087): the ids of existing tasks this filing supersedes. Accepts an array or a comma-separated string; returns the trimmed, de-duplicated
+// list in first-seen order. Any other type, or an id that could escape the queue folder, is refused before anything is written.
+function normalizeReplaces(replaces) {
+  if (replaces === undefined || replaces === null) return [];
+  let parts;
+  if (Array.isArray(replaces)) parts = replaces;
+  else if (typeof replaces === 'string') parts = replaces.split(',');
+  else throw new Error('queueAdhocTask: replaces must be an array or comma-separated string');
+  const out = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') throw new Error('queueAdhocTask: replaces must be an array or comma-separated string');
+    const id = part.trim();
+    if (!id) continue;
+    if (id.includes('/') || id.includes('\\') || id.includes('..')) throw new Error(`queueAdhocTask: replaces id is not a plain task id (got ${JSON.stringify(id)})`);
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+// Friction fields (Feature Forge work-queue-data-and-page FF-1): a friction fix says so on its record at filing, with the tasks it blocks and how badly.
+// The overseer's ordering reads `blocks`, the Work queue page reads all three. No priority number is written here: rank comes from the overseer's order file.
+const SEVERITIES = ['red', 'orange', 'yellow'];
+function normalizeFriction({ kind, blocks, severity }) {
+  const given = (value) => value !== undefined && value !== null;
+  if (!given(kind)) {
+    if (given(blocks) || given(severity)) throw new Error("queueAdhocTask: blocks and severity need kind 'friction'");
+    return {};
+  }
+  if (kind !== 'friction') throw new Error(`queueAdhocTask: kind must be 'friction' (got ${JSON.stringify(kind)})`);
+  if (given(severity) && !SEVERITIES.includes(severity)) throw new Error(`queueAdhocTask: severity must be one of ${SEVERITIES.join(', ')} (got ${JSON.stringify(severity)})`);
+  let ids = [];
+  if (given(blocks)) {
+    ids = typeof blocks === 'string' ? blocks.split(',') : blocks;
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw new Error('queueAdhocTask: blocks must be an array or comma-separated string');
+    ids = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+    if (!ids.length) throw new Error('queueAdhocTask: blocks names no task id');
+    const unsafe = ids.find((id) => id.includes('/') || id.includes('\\') || id.includes('..') || /\s/.test(id));
+    if (unsafe) throw new Error(`queueAdhocTask: blocks id is not a plain task id (got ${JSON.stringify(unsafe)})`);
+  }
+  return { kind, ...(ids.length ? { blocks: ids } : {}), ...(given(severity) ? { severity } : {}) };
+}
+
+// Folders that may hold a replaced task's <id>.json: each queue state under the pipeline dir and under queue/, plus every done/_archived* folder.
+// Folders that do not exist are skipped, so a missing archive folder never refuses a valid target.
+function replacesSearchDirs(pipelineDir) {
+  const states = ['pending', 'review', 'approved', 'blocked', 'done', 'coordinating'];
+  const dirs = [];
+  for (const root of [pipelineDir, path.join(pipelineDir, 'queue')]) {
+    for (const state of states) dirs.push(path.join(root, state));
+    const doneDir = path.join(root, 'done');
+    if (fs.existsSync(doneDir)) {
+      for (const entry of fs.readdirSync(doneDir, { withFileTypes: true })) {
+        // done/_archived/<YYYY-MM>/, done/_archived_no_action/ and done/_superseded/: the archive folder itself AND its dated subfolders (the real layout puts
+        // an archived task at done/_archived/2026-11/<id>.json, so looking only at the folder would call a real archived task missing).
+        if (!entry.isDirectory() || !(entry.name.startsWith('_archived') || entry.name === '_superseded')) continue;
+        const archive = path.join(doneDir, entry.name);
+        dirs.push(archive);
+        for (const sub of fs.readdirSync(archive, { withFileTypes: true })) if (sub.isDirectory()) dirs.push(path.join(archive, sub.name));
+      }
+    }
+  }
+  return dirs.filter((dir) => fs.existsSync(dir));
+}
+
+// Every id must exist as <id>.json in at least one searched folder. Checks all ids (no early exit) and throws ONE error naming every missing id.
+function resolveReplaces(ids, { pipelineDir }) {
+  if (!ids.length) return;
+  const dirs = replacesSearchDirs(pipelineDir);
+  const missing = ids.filter((id) => !dirs.some((dir) => fs.existsSync(path.join(dir, `${id}.json`))));
+  if (missing.length) {
+    throw new Error(`queueAdhocTask: replaces target(s) not found: ${missing.join(', ')} (searched ${dirs.length} folder(s) under ${pipelineDir})`);
+  }
+}
+
+function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriority, premiumSetBy, project, generatedForRepoRoot, stacked, raisedFrom, featureSlug, replaces, kind, blocks, severity }, { pipelineDir, domainsPath }) {
   if (!title) throw new Error('queueAdhocTask: title is required');
   if (!promptContext) throw new Error('queueAdhocTask: promptContext is required');
   const cleanStacked = stacked === undefined || stacked === null ? undefined : normalizeStacked(stacked);
+  const cleanRaisedFrom = raisedFrom === undefined || raisedFrom === null ? undefined : raisedFrom;
+  if (cleanRaisedFrom !== undefined && (typeof cleanRaisedFrom !== 'string' || !cleanRaisedFrom.trim())) {
+    throw new Error('queueAdhocTask: raisedFrom must be a non-empty string');
+  }
+
+  const cleanFeatureSlug = featureSlug === undefined || featureSlug === null ? undefined : featureSlug;
+  if (cleanFeatureSlug !== undefined && (typeof cleanFeatureSlug !== 'string' || !cleanFeatureSlug.trim())) {
+    throw new Error('queueAdhocTask: featureSlug must be a non-empty string');
+  }
 
   const validDomains = Object.keys(JSON.parse(fs.readFileSync(domainsPath, 'utf8')));
   // A repair (stacked) task defaults to domain 'adhoc' when the caller names none and the project lists 'adhoc'
@@ -78,6 +162,12 @@ function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriori
   if (!validDomains.includes(resolvedDomain)) {
     throw new Error(`Invalid domain '${resolvedDomain}'. Valid domains: ${validDomains.join(', ')}`);
   }
+
+  const friction = normalizeFriction({ kind, blocks, severity });
+
+  // Validate replaces before anything is created: a refused filing must leave no adhoc directory or file behind.
+  const cleanReplaces = normalizeReplaces(replaces);
+  resolveReplaces(cleanReplaces, { pipelineDir });
 
   const id = `adhoc-${capSlug(slugify(title))}-${Date.now()}`;
   const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
@@ -118,24 +208,55 @@ function queueAdhocTask({ title, promptContext, domain, dependsOn, premiumPriori
     ...(generatedForRepoRoot ? { generatedForRepoRoot } : {}),
     // The branch a repair task rides on (see normalizeStacked); absent for every ordinary task.
     ...(cleanStacked ? { stacked: cleanStacked } : {}),
+    // raisedFrom: optional provenance label (e.g. 'brain-dump-<serial>'), top-level so brain-dump-existing-work.js's taskMatchesEntry() reads it; absent when not given.
+    ...(cleanRaisedFrom !== undefined ? { raisedFrom: cleanRaisedFrom } : {}),
+    // featureSlug: the Feature Forge feature this task belongs to (--feature-slug). Top-level, so the claim order can look its rank up in the shared
+    // rank map (src/feature-rank.js) at claim time; the rank itself is never stored on the task.
+    ...(cleanFeatureSlug !== undefined ? { featureSlug: cleanFeatureSlug.trim() } : {}),
+    // replaces (HUB1087): the superseded task ids, written only when non-empty so filings without it stay byte-identical.
+    ...(cleanReplaces.length ? { replaces: cleanReplaces } : {}),
+    // kind, blocks, severity: only on a friction filing (normalizeFriction); every other filing stays byte-identical.
+    ...friction,
   };
   const filePath = path.join(adhocDir, `${id}.json`);
-  fs.writeFileSync(filePath, JSON.stringify(record, null, 2) + '\n');
+  // Written through a temp file and a rename: the record appears whole or not at all.
+  try {
+    writeAtomicSync(filePath, JSON.stringify(record, null, 2) + '\n');
+  } catch (e) {
+    throw new Error(`queueAdhocTask: the task was not filed, writing ${filePath} failed: ${e.message}`);
+  }
+  enqueueOnFiling(record, pipelineDir);
   return { record, filePath };
 }
 
-const STACKED_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total'];
+// FF-11: a filed task that can be claimed now gets its dispatch entry at once (src/dispatch-enqueue.js). The project is looked up by THIS pipeline dir,
+// so a test's temp dir or a scratch pipeline (unregistered) adds nothing. A task with an unmet dependsOn gets no entry now (enqueueTask reads its
+// record); its last dependency's merge adds it (enqueueReleasedDependents, called from the dashboard's merge stamp). Never fails the filing.
+function enqueueOnFiling(record, pipelineDir) {
+  try {
+    require('./dispatch-enqueue.js').enqueueTask(record.id, pipelineDir, { event: 'filing' });
+  } catch (e) {
+    console.error(`dispatch enqueue on filing failed (the task is filed; the overseer lists it on its next pass): ${e && e.message ? e.message : e}`);
+  }
+}
+
+// Flags whose empty or missing value must be refused, not skipped: a skipped one would file an ordinary task.
+const STRICT_FLAGS = ['--stacked-branch', '--stacked-seq', '--stacked-total', '--kind', '--blocks', '--severity'];
 
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
-    // The --stacked-* flags are recorded even with an empty or missing value, so stackedFromArgs/normalizeStacked refuse them (exit 1). The generic
-    // rule below skips a flag whose next argument is falsy, which would silently turn `--stacked-branch ""` into an ORDINARY task off main.
-    if (STACKED_FLAGS.includes(argv[i])) {
+    // The --stacked-* and friction flags are recorded even with an empty or missing value, so normalizeStacked/normalizeFriction refuse them (exit 1).
+    // The generic rule below skips a flag whose next argument is falsy, which would silently turn `--stacked-branch ""` into an ORDINARY task off main.
+    if (STRICT_FLAGS.includes(argv[i])) {
       args[argv[i]] = i + 1 < argv.length ? argv[++i] : '';
       continue;
     }
-    if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root') && argv[i + 1]) {
+    if (argv[i] === '--premium') {
+      args['--premium'] = true;
+      continue;
+    }
+    if ((argv[i] === '--title' || argv[i] === '--prompt-context-file' || argv[i] === '--domain' || argv[i] === '--depends-on' || argv[i] === '--scratch' || argv[i] === '--repo-root' || argv[i] === '--feature-slug') && argv[i + 1]) {
       args[argv[i]] = argv[++i];
     }
   }
@@ -157,12 +278,28 @@ function stackedFromArgs(parsed) {
   return { branch, seq, total };
 }
 
+const USAGE = `Usage: node queue-adhoc-task.js --title <text> --prompt-context-file <path> [--domain <name>] [--depends-on id1,id2] [--scratch <dir>] [--repo-root <path>] [--stacked-branch <agent/branch> [--stacked-seq <n>] [--stacked-total <n>]] [--kind friction [--blocks id1,id2] [--severity red|orange|yellow]] [--premium]
+
+Options:
+  --feature-slug <slug>   the Feature Forge feature this task belongs to (stamped as featureSlug; the claim order ranks by it)
+  --premium   mark the queued task premium priority; provenance recorded as premiumSetBy=cli
+  --kind friction         file a friction fix; --blocks names the tasks it blocks, --severity red (blocks work now), orange (blocks something
+                          that is not urgent) or yellow (blocks nothing)`;
+
+// The friction options as queueAdhocTask takes them; absent flags stay undefined.
+const frictionFromArgs = (parsed) => ({ kind: parsed['--kind'], blocks: parsed['--blocks'], severity: parsed['--severity'] });
+
 if (require.main === module) {
   const rawArgs = process.argv.slice(2);
   const parsed = parseArgs(rawArgs);
 
+  if (rawArgs.includes('--help') || rawArgs.includes('-h')) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+
   if (!parsed['--title'] || !parsed['--prompt-context-file']) {
-    console.error('Usage: node queue-adhoc-task.js --title <text> --prompt-context-file <path> [--domain <name>] [--depends-on id1,id2] [--scratch <dir>] [--repo-root <path>] [--stacked-branch <agent/branch> [--stacked-seq <n>] [--stacked-total <n>]]');
+    console.error(USAGE);
     process.exit(1);
   }
 
@@ -216,7 +353,7 @@ if (require.main === module) {
     try {
       const { pipelineDir, domainsPath } = getConfig();
       const { filePath } = queueAdhocTask(
-        { title: parsed['--title'], promptContext, domain: 'adhoc', generatedForRepoRoot: parsed['--repo-root'], stacked: stackedTarget, dependsOn: parsed['--depends-on']
+        { ...frictionFromArgs(parsed), title: parsed['--title'], promptContext, domain: 'adhoc', generatedForRepoRoot: parsed['--repo-root'], stacked: stackedTarget, featureSlug: parsed['--feature-slug'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli', dependsOn: parsed['--depends-on']
             ? parsed['--depends-on'].split(',').map((s) => s.trim()).filter(Boolean)
             : undefined },
         { pipelineDir, domainsPath },
@@ -243,7 +380,7 @@ if (require.main === module) {
 
     try {
       const { filePath } = queueAdhocTask(
-        { title: parsed['--title'], promptContext, domain: parsed['--domain'], dependsOn, stacked: stackedTarget },
+        { ...frictionFromArgs(parsed), title: parsed['--title'], promptContext, domain: parsed['--domain'], dependsOn, stacked: stackedTarget, featureSlug: parsed['--feature-slug'], premiumPriority: parsed['--premium'] === true, premiumSetBy: 'cli' },
         { pipelineDir, domainsPath },
       );
       console.log(`queued adhoc task: ${filePath}`);
@@ -254,4 +391,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { queueAdhocTask, slugify, defaultTaskDomain, normalizeStacked, stackedFromArgs };
+module.exports = { queueAdhocTask, slugify, defaultTaskDomain, normalizeStacked, stackedFromArgs, normalizeReplaces, resolveReplaces, normalizeFriction };

@@ -22,6 +22,8 @@ mapfile -t lane_env < <(node src/lanes.js --env worker-cloud)
 
 Each output line is one `KEY=VALUE` pair. Nothing is written to disk.
 
+If the `worker-cloud` entry in `<pipeline-dir>/lanes.json` still has `enabled` set to `false` (the state `scripts/provision-node.sh` writes), `src/lanes.js` does not list the lane and this command fails with `unknown lane: worker-cloud`. Set `enabled` to `true` first, as `multi-node-runbook.md` section 2, step 3 says.
+
 ## 3. Start the worker by hand
 
 ```
@@ -43,6 +45,17 @@ systemd-run --user --unit=am-node-worker-cloud --collect -p Nice=10 \
   <one --setenv=KEY=VALUE per line of the lane environment> \
   bash scripts/local-worker.sh worker-cloud
 ```
+
+## 4a. Permanent units, one per cloud lane (escalation lanes, owner 2026-12-09)
+
+`scripts/provision-node.sh` writes `am-node-worker-<name>.service` for every cloud lane `worker-<name>` in `<pipeline-dir>/lanes.json` (written only, never enabled or started; an existing unit is kept). Each runs `scripts/node-lane-worker.sh <lane id>`, which reads the lane's environment with `node src/lanes.js --env <lane id>` and starts `scripts/local-worker.sh` with it, as steps 2 and 3 above do by hand. Enable the ones you want once:
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now am-node-worker-cloud
+```
+
+With lingering on (`loginctl enable-linger <user>`) they come back after a reboot. A unit stays up while its lane is switched off: the worker claims nothing then, and a pin (`src/pinned-lane.js`, fed by `src/node-lane-feed.js` from the heartbeat) switches the lane on for one task. A lane whose registry entry is missing or has `enabled` set to `false` makes the unit exit 78 with the reason, and `RestartPreventExitStatus=78` keeps systemd from restarting it; enable the entry and restart the unit.
 
 ## 5. Stop it
 

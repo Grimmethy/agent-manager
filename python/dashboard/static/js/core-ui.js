@@ -60,27 +60,31 @@ const fetchInFlight = new Map();
 const fetchFailures = new Map();
 
 async function fetchJsonUncached(url, timeoutMs) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  let r;
-  try {
-    r = await fetch(url, { signal: controller.signal });
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let r;
+    try {
+      r = await fetch(url, { signal: controller.signal });
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        continue;
+      }
+      clearTimeout(timeoutId);
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    if (!r.ok) {
+      const message = url + ' -> ' + r.status;
       fetchFailures.set(url, { message, at: Date.now() });
       throw new Error(message);
     }
-    throw e;
-  } finally {
-    clearTimeout(timeoutId);
+    return r.json();
   }
-  if (!r.ok) {
-    const message = url + ' -> ' + r.status;
-    fetchFailures.set(url, { message, at: Date.now() });
-    throw new Error(message);
-  }
-  return r.json();
+  const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  fetchFailures.set(url, { message, at: Date.now() });
+  throw new Error(message);
 }
 
 async function fetchJson(url, { timeoutMs = 8000 } = {}) {
@@ -112,6 +116,57 @@ function renderStaleCheck() {
   return () => gen !== renderGeneration;
 }
 
+// First-fetch retry with loading placeholder (HUB1140 4/4): when a tab's first fetch
+// times out and there's no cached data in #main, show a loading skeleton and retry once
+// after a short fixed delay. This prevents the dashboard from flashing an error on a slow
+// initial load (e.g. adhoc-tasks taking 21s on first open) while still surfacing errors
+// on the retry. Bounded: exactly one retry, no re-arming timer.
+const FIRST_FETCH_RETRY_DELAY_MS = 3000;
+const MAX_FIRST_FETCH_RETRIES = 1;
+
+function _hasRealContent() {
+  const main = document.getElementById('main');
+  if (!main || !main.children.length) return false;
+  // Reject empty/error placeholders as "no cached data"
+  const text = main.textContent || '';
+  return text.trim().length > 0 && !text.includes('Error loading data');
+}
+
+async function withFirstFetchRetry(renderFn) {
+  let attempts = 0;
+  let lastError = null;
+  while (attempts <= MAX_FIRST_FETCH_RETRIES) {
+    attempts += 1;
+    try {
+      await renderFn();
+      return; // success
+    } catch (e) {
+      lastError = e;
+      // Only retry on timeout/AbortError AND when there's no cached data
+      const isTimeout = e.message && (e.message.includes('timed out') || e.name === 'AbortError');
+      if (isTimeout && attempts <= MAX_FIRST_FETCH_RETRIES && !_hasRealContent()) {
+        // Show loading placeholder before retry
+        const main = document.getElementById('main');
+        if (main) {
+          main.innerHTML = typeof skeletonHtml === 'function'
+            ? skeletonHtml({ caption: 'Retrying...' })
+            : `<div class="empty">Retrying... (this may take a moment)</div>`;
+        }
+        // Single bounded retry after fixed delay
+        await new Promise((resolve) => setTimeout(resolve, FIRST_FETCH_RETRY_DELAY_MS));
+      } else {
+        // No more retries or not a timeout: surface the error
+        throw e;
+      }
+    }
+  }
+  // Exhausted retries: surface last error
+  const main = document.getElementById('main');
+  if (main) {
+    main.innerHTML = `<div class="empty">Error loading data: ${lastError ? lastError.message : 'request failed'}</div>`;
+  }
+}
+
 // In-flight guard for the 5s refresh() poll: setInterval fires regardless of whether the
 // last cycle finished, so a slow server stacked N concurrent cycles, each rebuilding #main.
 // A cycle older than maxMs no longer blocks, so one hung request can't wedge polling forever
@@ -128,6 +183,30 @@ async function runRefreshGuarded(fn, { now = Date.now, maxMs = 30000 } = {}) {
 }
 function _resetRenderStateForTest() { renderGeneration = 0; refreshRunningSince = 0; }
 
+// Per-browser-tab persistence of the active tab (sessionStorage: survives a reload or a tab
+// discard, and is not shared across windows). Storage can throw (private windows, quota), so
+// every access is guarded and a failure just means the tab is not remembered.
+const ACTIVE_TAB_STORAGE_KEY = 'dashboard.activeTab';
+function persistActiveTab(key) {
+  try { sessionStorage.setItem(ACTIVE_TAB_STORAGE_KEY, key); } catch (e) { /* no persistence */ }
+}
+function readStoredActiveTab() {
+  try { return sessionStorage.getItem(ACTIVE_TAB_STORAGE_KEY); } catch (e) { return null; }
+}
+
+// Restores the stored tab once, after the first successful plugin-tab merge (TABS starts
+// empty, so an earlier restore would fail findTabByKey and trip redirectFromGoneActiveTab).
+// An unknown or gone key leaves the current tab ('project' at startup) active.
+let activeTabRestoreDone = false;
+function restoreStoredActiveTabOnce() {
+  if (activeTabRestoreDone) return;
+  activeTabRestoreDone = true;
+  const stored = readStoredActiveTab();
+  if (!stored || stored === activeTab) return;
+  if (!findTabByKey(stored)) return;
+  switchToTab(stored);
+}
+
 function severityForTab(tabKey, count) {
   const thresholds = TAB_COUNT_SEVERITY_THRESHOLDS[tabKey];
   if (!thresholds || typeof count !== 'number') return null;
@@ -143,8 +222,10 @@ function severityForTab(tabKey, count) {
 // docs/design-notes/hub-tasks-extraction-plan.md section 5) -- the redirect needs the real leave/enter
 // semantics, not just an activeTab assignment, so it reuses this instead of duplicating it.
 function switchToTab(key) {
+  if (typeof workQueueTabAsked === 'function') workQueueTabAsked(key);   // work-queue-page.js: a tapped queue tab name opens its filter
   bumpRenderGeneration(); // any in-flight render for the tab being left is now stale
   activeTab = key;
+  persistActiveTab(key);
   renderNav();
   if (typeof showTabSkeleton === 'function') showTabSkeleton();   // clear the previous tab's content at once; the tab's own render replaces this
   if (key === 'project') enterProjectTab();
@@ -152,6 +233,8 @@ function switchToTab(key) {
   else if (key === 'branches') enterBranchesTab();
   else if (key === 'hygiene') enterHygieneTab();
   else renderMain();
+  // FF-1: nav-usage.js counts an open per tab-open event (and flushes the left tab's visible time).
+  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('dashboard:tab-open', { detail: { tabKey: key } }));
 }
 
 // The tab's label as drawn in the nav: its line icon (nav-icons.js) followed by the label without its old leading emoji. A tab without a known icon
@@ -185,7 +268,14 @@ function renderTabButton(tab, indent) {
   }
   const count = (tab.key === 'workers' || tab.key === 'models' || tab.key === 'joblist' || tab.key === 'plugins' || tab.key === 'deepdive') ? '' : (counts[tab.key] ?? '');
   const severity = severityForTab(tab.key, count);
-  const dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  let dot = severity ? `<span class="status-dot ${severity}"></span>` : '';
+  // Plugins nav dot (restart-needed signal): shown only when a plugin's checkout is behind its running code.
+  // Data comes from the /api/plugins load syncPluginTabs already performs -- no extra fetch, no timer.
+  if (tab.key === 'plugins' && pluginRestartState.restartNeeded) {
+    const behind = pluginRestartState.behindBy;
+    const title = Number.isFinite(behind) ? ` title="restart needed: ${behind} commits behind"` : '';
+    dot = `<span class="status-dot warn"${title}></span>`;
+  }
   btn.innerHTML = `${navTabLabelHtml(tab)}<span class="count">${dot}${count}</span>`;
   btn.onclick = () => switchToTab(tab.key);
   return btn;
@@ -288,10 +378,21 @@ function mergePluginTabs(plugins, manifestTabsEnabled) {
                // can inspect the merge result directly.
 }
 
+// Restart state for the Plugins nav dot, taken from the same /api/plugins load that
+// syncPluginTabs already performs. restartNeeded is true when any plugin's checkout is
+// behind its running code; behindBy is the largest commit gap among those plugins.
+let pluginRestartState = { restartNeeded: false, behindBy: 0 };
+
 async function syncPluginTabs() {
   try {
-    const data = await fetchJson('/api/plugins');
+    const data = await fetchJson('/api/plugins', { timeoutMs: 15000 });
+    const behindPlugins = (data.plugins || []).filter((p) => p && p.restartNeeded);
+    pluginRestartState = {
+      restartNeeded: behindPlugins.length > 0,
+      behindBy: behindPlugins.reduce((max, p) => Math.max(max, Number(p.behindBy) || 0), 0),
+    };
     mergePluginTabs(data.plugins, data.manifestTabsEnabled);
+    restoreStoredActiveTabOnce(); // first successful merge only; a no-op on every later call
   } catch (e) {
     // Fail-safe: leave TABS as whatever it already was (CORE_TABS on the very first
     // failure) rather than let a plugin-listing error block the rest of the dashboard.
@@ -401,15 +502,30 @@ async function ensurePluginTabStarted(tab, main) {
   if (!hasContent) main.innerHTML = typeof skeletonHtml === 'function' ? skeletonHtml({ caption: `Starting ${tab.label}...` }) : `<div class="empty">Starting ${escapeHtml(tab.label)}...</div>`;
   pluginTabStarting[tab.pluginName] = true;
   let why = '';
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+  let r;
   try {
-    const r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST' });
+    r = await fetch(`/api/plugins/${encodeURIComponent(tab.pluginName)}/ensure-started`, { method: 'POST', signal: controller.signal });
     const body = await r.json().catch(() => ({}));
-    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; return 'ready'; }
+    if (r.ok && body.healthy) { pluginTabStarted[tab.pluginName] = true; clearTimeout(timeoutId); return 'ready'; }
     why = body.description || (r.ok ? 'it did not report healthy within its start window (it may still be starting; this retries on the next refresh)' : `HTTP ${r.status}`);
   } catch (e) {
+    clearTimeout(timeoutId);
+    if (e.name === 'AbortError') {
+      // The server may still finish starting on its own -- tell the user and let the next
+      // render retry. We deliberately return 'failed' (not 'ready') so the caller at
+      // renderPluginTab (line 516) takes its non-ready branch and skips the renderer.
+      why = 'the start request did not finish in 15 seconds (the server may still be starting; click to retry)';
+      main.innerHTML = `<div class="empty" data-plugin-start-error data-plugin-start-timeout><p>Could not start the "${escapeHtml(tab.label)}" server (plugin ${escapeHtml(tab.pluginName)}): ${escapeHtml(why)}</p><p>Start command: <code>${escapeHtml(tab.startCommand)}</code></p><p>Log: <code>${escapeHtml(tab.processLog)}</code></p><button class="plugin-start-retry" data-plugin="${escapeAttr(tab.pluginName)}">Retry start</button></div>`;
+      delete pluginTabStarting[tab.pluginName];
+      return 'failed';
+    }
     why = e.message;
   } finally {
-    delete pluginTabStarting[tab.pluginName];
+    if (why !== 'the start request did not finish in 15 seconds (the server may still be starting; click to retry)') {
+      delete pluginTabStarting[tab.pluginName];
+    }
   }
   main.innerHTML = `<div class="empty" data-plugin-start-error>Could not start the "${escapeHtml(tab.label)}" server (plugin ${escapeHtml(tab.pluginName)}): ${escapeHtml(why)}<br>Start command: <code>${escapeHtml(tab.startCommand)}</code><br>Log: <code>${escapeHtml(tab.processLog)}</code></div>`;
   return 'failed';
@@ -768,4 +884,4 @@ function adhocStateLabel(state) {
 // (`module` is undefined there, so this is a no-op in production) -- the guard exists
 // solely so safeSourceNames is requireable from a Node test, the first test coverage
 // this file has ever had.
-if (typeof module !== 'undefined') module.exports = { formatPauseLength, memoryChipModel, navOrder, safeSourceNames, bumpRenderGeneration, renderStaleCheck, runRefreshGuarded, _resetRenderStateForTest };
+if (typeof module !== 'undefined') module.exports = { formatPauseLength, memoryChipModel, navOrder, safeSourceNames, bumpRenderGeneration, renderStaleCheck, runRefreshGuarded, _resetRenderStateForTest, withFirstFetchRetry };

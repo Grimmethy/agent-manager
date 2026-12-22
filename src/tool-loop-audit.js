@@ -29,14 +29,16 @@
 
 const fs = require('fs');
 const path = require('path');
+const { parseEnumEnv } = require('./config.js');
 
 const AUDIT_FILENAME = 'tool-loop-audit.log';
 const DEFAULT_WINDOW_DAYS = 7;
 const EDIT_TOOLS = new Set(['edit_file', 'write_file']);
+const TOOL_LOOP_AUDIT_ALLOWED = ['on', 'off', '0', 'false'];
 
 function isAuditEnabled() {
-  const v = String(process.env.AGENT_MANAGER_TOOL_LOOP_AUDIT || '').trim().toLowerCase();
-  return !(v === 'off' || v === '0' || v === 'false');
+  const v = parseEnumEnv('AGENT_MANAGER_TOOL_LOOP_AUDIT', TOOL_LOOP_AUDIT_ALLOWED, 'on');
+  return v !== 'off' && v !== '0' && v !== 'false';
 }
 
 function auditPath(pipelineDir) {

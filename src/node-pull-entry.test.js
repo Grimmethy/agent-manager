@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-pull-entry.js buildDaemonDeps(): repo name derivation, the ensureRepo adapter, the one-task-at-a-time worker-free check,
 // the pause marker and the class filter. The repo-ensure module is injected (overrides.ensure) so no git runs. Temp dirs only, no network, no timers.
@@ -83,6 +84,30 @@ test('records leased to another node or not leased do not count, and neither do 
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'broken.json'), '{ not json');
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'note.txt'), JSON.stringify({ leasedTo: NODE }));
   assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+});
+
+test('FF-1: a drafting record with deferUntil in the future is not counted as held; past-deferred and no-deferUntil records still are', (t) => {
+  const { env, pipelineDir } = setup(t);
+  const draftingDir = path.join(pipelineDir, 'queue', 'drafting', 'worker-x');
+  fs.mkdirSync(draftingDir, { recursive: true });
+  // Past deferUntil: should be counted (resumable)
+  put(pipelineDir, path.join('drafting', 'worker-x'), 'past', { leasedTo: NODE, deferUntil: new Date(Date.now() - 60000).toISOString() });
+  // Future deferUntil: should NOT be counted
+  put(pipelineDir, path.join('drafting', 'worker-x'), 'future', { leasedTo: NODE, deferUntil: new Date(Date.now() + 3600000).toISOString() });
+  // No deferUntil: should be counted (unchanged behavior)
+  put(pipelineDir, path.join('drafting', 'worker-x'), 'none', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'past + none still hold the node');
+  const { held_counted } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 2, 'past and none count, future does not');
+});
+
+test('FF-1: adhoc/pending records are never filtered by deferUntil', (t) => {
+  const { env, pipelineDir } = setup(t);
+  // adhoc with future deferUntil still counts (deferUntil only matters for drafting)
+  put(pipelineDir, 'adhoc', 'adhoc-deferred', { leasedTo: NODE, deferUntil: new Date(Date.now() + 3600000).toISOString() });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false);
+  const { held_counted } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
 });
 
 test('an unset node id or pipeline dir, and an unreadable directory, count as not free', (t) => {
@@ -194,10 +219,10 @@ function runDaemon(t, { paused }) {
   });
 }
 
-test('a started daemon makes exactly one claim with body {id} and the bearer token', async (t) => {
+test('a started daemon makes exactly one claim with body {id, inflight: []} (nothing in flight is still said) and the bearer token', async (t) => {
   const seen = await runDaemon(t, { paused: false });
   assert.equal(seen.length, 1);
-  assert.deepEqual(seen[0].body, { id: NODE });
+  assert.deepEqual(seen[0].body, { id: NODE, inflight: [] });
   assert.equal(seen[0].auth, 'Bearer tok');
 });
 
@@ -229,7 +254,10 @@ test('held records add up across adhoc, pending and a drafting worker folder', (
   const { env, pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'a1', { leasedTo: NODE });
   put(pipelineDir, path.join('drafting', 'worker-a'), 'd1', { leasedTo: NODE });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 2);
+  const { held_counted, held_total, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 2);
+  assert.equal(held_total, 2);
+  assert.equal(duplicates_ignored, 0);
   assert.equal(buildDaemonDeps({ ...env, AGENT_MANAGER_NODE_MAX_TASKS: '2' }).isWorkerFree(), false, 'two held with limit 2');
   assert.equal(buildDaemonDeps({ ...env, AGENT_MANAGER_NODE_MAX_TASKS: '8' }).isWorkerFree(), true, 'two held with limit 8');
 });
@@ -239,7 +267,10 @@ test('records leased to another node and records with no leasedTo are not counte
   put(pipelineDir, 'adhoc', 'o1', { leasedTo: 'someone-else' });
   put(pipelineDir, 'pending', 'p1', {});
   put(pipelineDir, path.join('drafting', 'worker-a'), 'o2', { leasedTo: 'wok' });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
+  const { held_counted, held_total, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 0);
+  assert.equal(held_total, 0);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('countHeldTasks skips an invalid json file and a non-json file', (t) => {
@@ -247,17 +278,29 @@ test('countHeldTasks skips an invalid json file and a non-json file', (t) => {
   put(pipelineDir, 'adhoc', 'ok', { leasedTo: NODE });
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'bad.json'), '{ not json');
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'adhoc', 'note.txt'), JSON.stringify({ leasedTo: NODE }));
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, held_total, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(held_total, 1);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('countHeldTasks returns the exact number of held records: 0, 1 and 3', (t) => {
   const { pipelineDir } = setup(t);
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
+  const r0 = countHeldTasks(pipelineDir, NODE);
+  assert.equal(r0.held_counted, 0);
+  assert.equal(r0.held_total, 0);
+  assert.equal(r0.duplicates_ignored, 0);
   put(pipelineDir, 'pending', 'one', { leasedTo: NODE });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const r1 = countHeldTasks(pipelineDir, NODE);
+  assert.equal(r1.held_counted, 1);
+  assert.equal(r1.held_total, 1);
+  assert.equal(r1.duplicates_ignored, 0);
   put(pipelineDir, 'pending', 'two', { leasedTo: NODE });
   put(pipelineDir, path.join('drafting', 'worker-b'), 'three', { leasedTo: NODE });
-  assert.equal(countHeldTasks(pipelineDir, NODE), 3);
+  const r3 = countHeldTasks(pipelineDir, NODE);
+  assert.equal(r3.held_counted, 3);
+  assert.equal(r3.held_total, 3);
+  assert.equal(r3.duplicates_ignored, 0);
 });
 
 test('an unset node id or pipeline dir is still not free with a high limit', (t) => {
@@ -281,8 +324,8 @@ for (const sib of ['needs-clarification', 'blocked', 'node-sent', 'node-refused'
     const { env, pipelineDir } = setup(t);
     put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
     put(pipelineDir, sib, 'dup', {});
-    assert.equal(countHeldTasks(pipelineDir, NODE), 0);
-    assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+    assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 });
+    assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'a dead duplicate holds no slot');
   });
 }
 
@@ -290,21 +333,72 @@ test('a leased pending record also present in node-sent is not counted', (t) => 
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'pending', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'node-sent', 'dup', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 });
+});
+
+test('the real timestamp fields decide a requeue: a later claimedAt than the terminal copy is a NEWER attempt and counts; equal or earlier is a dead duplicate', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'a', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'adhoc', 'a', { leasedTo: NODE, claimedAt: '2026-12-01T11:00:00.000Z' });
+  put(pipelineDir, 'blocked', 'b', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'adhoc', 'b', { leasedTo: NODE, claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'blocked', 'c', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'pending', 'c', { leasedTo: NODE, claimedAt: '2026-12-01T09:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 3, held_counted: 1, duplicates_ignored: 2 });
+});
+
+test('without claimedAt on both sides createdAt decides, and fields that cannot be compared leave the record a dead duplicate', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'same', { createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'adhoc', 'same', { leasedTo: NODE, createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'blocked', 'later', { createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'adhoc', 'later', { leasedTo: NODE, createdAt: '2026-11-26T04:09:36.121Z' });
+  put(pipelineDir, 'blocked', 'mixed', { createdAt: '2026-11-25T04:09:36.121Z' });
+  put(pipelineDir, 'adhoc', 'mixed', { leasedTo: NODE, claimedAt: '2026-12-02T04:09:36.121Z' });
+  put(pipelineDir, 'blocked', 'bare', {});
+  put(pipelineDir, 'adhoc', 'bare', { leasedTo: NODE });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 4, held_counted: 1, duplicates_ignored: 3 });
+});
+
+test('a drafting record is never a dead duplicate, even with the same name in a terminal queue; the newest terminal copy among several is the one compared', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'd', { claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'drafting/worker-cloud', 'd', { leasedTo: NODE, claimedAt: '2026-12-01T10:00:00.000Z' });
+  put(pipelineDir, 'blocked', 'm', { claimedAt: '2026-12-01T12:00:00.000Z' }); // blocked is read before node-sent, so the newest copy must win over a later-read older one
+  put(pipelineDir, 'node-sent', 'm', { claimedAt: '2026-12-01T08:00:00.000Z' });
+  put(pipelineDir, 'adhoc', 'm', { leasedTo: NODE, claimedAt: '2026-12-01T11:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 2, held_counted: 1, duplicates_ignored: 1 });
+});
+
+test('grimm-shaped queue: many stale copies and a few live drafts leave the worker free below the limit', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '8' });
+  for (let i = 0; i < 30; i += 1) {
+    put(pipelineDir, 'blocked', `stale${i}`, { claimedAt: '2026-11-25T04:11:52.217Z', createdAt: '2026-11-25T04:09:36.121Z' });
+    put(pipelineDir, 'adhoc', `stale${i}`, { leasedTo: NODE, createdAt: '2026-11-25T04:09:36.121Z' });
+  }
+  for (let i = 0; i < 7; i += 1) put(pipelineDir, 'drafting/worker-cloud', `live${i}`, { leasedTo: NODE, claimedAt: '2026-12-02T14:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 37, held_counted: 7, duplicates_ignored: 30 });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+  put(pipelineDir, 'drafting/worker-cloud', 'live7', { leasedTo: NODE });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the eighth live record fills the limit');
 });
 
 test('the same name in done (not a dead-duplicate directory) still counts', (t) => {
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'done', 'dup', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('a leased drafting record with a same-named needs-clarification file still counts', (t) => {
   const { env, pipelineDir } = setup(t);
   put(pipelineDir, path.join('drafting', 'worker-x'), 'dup', { leasedTo: NODE });
   put(pipelineDir, 'needs-clarification', 'dup', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(duplicates_ignored, 0);
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false);
 });
 
@@ -312,7 +406,9 @@ test('a different name in needs-clarification does not make a leased adhoc recor
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'a1', { leasedTo: NODE });
   put(pipelineDir, 'needs-clarification', 'b1', {});
-  assert.equal(countHeldTasks(pipelineDir, NODE), 1);
+  const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
+  assert.equal(held_counted, 1);
+  assert.equal(duplicates_ignored, 0);
 });
 
 test('three dead duplicates do not hold slots: with limit 3 the worker is free', (t) => {
@@ -322,8 +418,8 @@ test('three dead duplicates do not hold slots: with limit 3 the worker is free',
     put(pipelineDir, 'adhoc', 'dup' + i, { leasedTo: NODE });
     put(pipelineDir, siblings[i], 'dup' + i, {});
   }
-  assert.equal(countHeldTasks(pipelineDir, NODE), 0);
-  assert.equal(buildDaemonDeps(env).isWorkerFree(), true);
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 3, held_counted: 0, duplicates_ignored: 3 });
+  assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'three dead duplicates hold no slot, so a limit of 3 leaves the worker free');
 });
 
 test('isDeadDuplicate: exact names in a sibling are dead; drafting, prefixes, other queues and missing directories are not', (t) => {
@@ -335,4 +431,71 @@ test('isDeadDuplicate: exact names in a sibling are dead; drafting, prefixes, ot
   assert.equal(isDeadDuplicate(pipelineDir, path.join('drafting', 'worker-x'), 'x.json'), false, 'drafting is never dead');
   put(pipelineDir, 'done', 'y', {});
   assert.equal(isDeadDuplicate(pipelineDir, 'adhoc', 'y.json'), false, 'done is not a dead-duplicate directory');
+});
+
+// --- FF: the claim request carries the node's held task ids ---
+
+test('heldTaskIds lists the ids of adhoc, pending, drafting and the terminal folders, each once, in that order, and ignores non-json files and missing folders', () => {
+  const { heldTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-ids-'));
+  const q = path.join(dir, 'queue');
+  const put = (sub, name) => { fs.mkdirSync(path.join(q, sub), { recursive: true }); fs.writeFileSync(path.join(q, sub, name), '{}'); };
+  put('adhoc', 'a1.json'); put('pending', 'p1.json'); put('adhoc', 'dup.json'); put('blocked', 'dup.json'); put(path.join('drafting', 'worker-cloud4'), 'd1.json');
+  put('node-sent', 's1.json'); put('node-outbox', 'o1.json'); put('node-refused', 'r1.json'); put('needs-clarification', 'n1.json'); put('blocked', 'notes.txt');
+  const ids = heldTaskIds(dir);
+  assert.deepEqual([...ids].sort(), ['a1', 'd1', 'dup', 'n1', 'o1', 'p1', 'r1', 's1']);
+  assert.equal(ids.filter((x) => x === 'dup').length, 1);
+  assert.ok(ids.indexOf('a1') < ids.indexOf('s1') && ids.indexOf('d1') < ids.indexOf('s1'), 'queue folders come before the terminal ones');
+  assert.deepEqual(heldTaskIds(path.join(dir, 'nowhere')), []);
+});
+
+test('heldTaskIds stops at the limit', () => {
+  const { heldTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-limit-'));
+  fs.mkdirSync(path.join(dir, 'queue', 'adhoc'), { recursive: true });
+  for (let i = 0; i < 12; i += 1) fs.writeFileSync(path.join(dir, 'queue', 'adhoc', `t${i}.json`), '{}');
+  assert.equal(heldTaskIds(dir, 5).length, 5);
+  assert.equal(heldTaskIds(dir).length, 12);
+});
+
+test('buildDaemonDeps wires heldIds to the node pipeline dir', () => {
+  const { buildDaemonDeps } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-deps-'));
+  fs.mkdirSync(path.join(dir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'queue', 'pending', 'x1.json'), '{}');
+  assert.deepEqual(buildDaemonDeps({ AGENT_MANAGER_PIPELINE_DIR: dir }).heldIds(), ['x1']);
+});
+
+// --- FF-2 of 'Dispatch claims never leak': what the node has in flight and what it ended as blocked ---
+
+test('inFlightTaskIds lists adhoc, pending, drafting/* and node-outbox each once and leaves blocked, sent, refused and clarification out', () => {
+  const { inFlightTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inflight-ids-'));
+  const q = path.join(dir, 'queue');
+  const put = (sub, name) => { fs.mkdirSync(path.join(q, sub), { recursive: true }); fs.writeFileSync(path.join(q, sub, name), '{}'); };
+  put('adhoc', 'a1.json'); put('pending', 'p1.json'); put('adhoc', 'dup.json'); put('node-outbox', 'dup.json'); put(path.join('drafting', 'worker-cloud'), 'd1.json'); put('node-outbox', 'o1.json');
+  put('blocked', 'b1.json'); put('node-sent', 's1.json'); put('node-refused', 'r1.json'); put('needs-clarification', 'n1.json'); put('adhoc', 'notes.txt');
+  assert.deepEqual([...inFlightTaskIds(dir)].sort(), ['a1', 'd1', 'dup', 'o1', 'p1']);
+  assert.deepEqual(inFlightTaskIds(path.join(dir, 'nowhere')), []);
+  assert.equal(inFlightTaskIds(dir, 2).length, 2, 'the limit caps the list');
+});
+
+test('blockedTaskIds lists queue/blocked newest first, ignores non-json files, honours the limit and survives a missing folder', () => {
+  const { blockedTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blocked-ids-'));
+  const b = path.join(dir, 'queue', 'blocked');
+  fs.mkdirSync(b, { recursive: true });
+  const put = (name, mtimeSec) => { const p = path.join(b, name); fs.writeFileSync(p, '{}'); fs.utimesSync(p, mtimeSec, mtimeSec); };
+  put('old.json', 1000); put('new.json', 3000); put('mid.json', 2000); put('notes.txt', 4000);
+  assert.deepEqual(blockedTaskIds(dir), ['new', 'mid', 'old']);
+  assert.deepEqual(blockedTaskIds(dir, 2), ['new', 'mid']);
+  assert.deepEqual(blockedTaskIds(path.join(dir, 'nowhere')), []);
+});
+
+test('buildDaemonDeps wires inFlightIds and blockedIds to the node pipeline dir', (t) => {
+  const { env, pipelineDir } = setup(t);
+  put(pipelineDir, 'pending', 'p1', {}); put(pipelineDir, 'blocked', 'b1', {}); put(pipelineDir, 'node-outbox', 'o1', {});
+  const deps = buildDaemonDeps(env);
+  assert.deepEqual([...deps.inFlightIds()].sort(), ['o1', 'p1']);
+  assert.deepEqual(deps.blockedIds(), ['b1']);
 });

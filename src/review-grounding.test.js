@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-grounding.js: the grounding + fact-check stage moved out of runReview (P6.3b). Unit tests per function, plus end-to-end calls
 // through reviewTask() that pin the arguments the call site passes (a missing argument is swallowed by the stage's try/catch blocks).
@@ -53,8 +54,9 @@ test('getWorkDir picks the repo root or the second brain by workDirKind and thro
 
 test('getDomainConfig returns a known domain and names the file for an unknown one', () => {
   const { domainsPath } = Fx.fixture();
-  assert.equal(grounding.getDomainConfig(domainsPath, 'sb').workDirKind, 'secondBrainDir');
-  assert.throws(() => grounding.getDomainConfig(domainsPath, 'zzz_not_a_domain'), /Unknown task domain: zzz_not_a_domain/);
+  const pipelineDir = path.dirname(domainsPath);
+  assert.equal(grounding.getDomainConfig(domainsPath, 'sb', { pipelineDir }).workDirKind, 'secondBrainDir');
+  assert.throws(() => grounding.getDomainConfig(domainsPath, 'zzz_not_a_domain', { pipelineDir }), /Unknown task domain: zzz_not_a_domain/);
 });
 
 test('resolveRepoRootForCheck keeps the work dir, and swaps in a deep_dive clone path from the coverage file', () => {
