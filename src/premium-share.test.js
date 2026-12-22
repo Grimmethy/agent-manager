@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // premium-share.js: every Nth premium turn of a lane goes to another project while home has premium work.
 // Run: node --test src/premium-share.test.js

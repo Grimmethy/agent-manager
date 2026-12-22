@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // hub-serial.js: HUB#### serials, member ids and titles, and the sweep-side backfill for hubs that predate them.
 // Run: node --test src/hub-serial.test.js

@@ -17,6 +17,20 @@ function taskActionBody(body, project) {
   return { ...(body || {}), project };
 }
 
+// Reject on a needs-clarification row (friction row 2329): no native confirm. The first tap swaps the button for a reason box with Send and Cancel;
+// Send archives with the typed reason (the archive route already stores a body "reason"), Cancel puts the Reject button back. No hover, no right-click.
+function rejectBoxHtml(id) {
+  return `<span class="reject-box" data-id="${escapeAttr(id)}" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:100%">`
+    + `<input type="text" class="reject-reason" aria-label="Why reject '${escapeAttr(id)}'? (optional)" placeholder="Why? (optional)" style="flex:1 1 100%;min-height:44px;box-sizing:border-box">`
+    + `<button type="button" class="secondary reject-send-btn" style="min-height:44px">Send</button>`
+    + `<button type="button" class="secondary reject-cancel-btn" style="min-height:44px">Cancel</button></span>`;
+}
+// The body for the archive request: the typed reason, or nothing when the box is blank.
+function rejectBody(text) {
+  const reason = String(text || '').trim();
+  return reason ? { reason } : undefined;
+}
+
 async function postTaskAction(state, id, action, confirmMessage, body, project) {
   if (confirmMessage && !confirm(confirmMessage)) return;
   if (!project) {
@@ -50,7 +64,14 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
       showToast(`Could not ${action} '${id}': ${errorMessage}`, 'error');
       return;
     }
-    await renderQueueTab(state);
+    if (action === 'archive') {   // an archive of a task that others wait on keeps them waiting; say which (routes/task.py answers dependents, dependentsReleased)
+      const done = await res.json().catch(() => null);
+      if (done && Array.isArray(done.dependents) && done.dependents.length) {
+        const shown = done.dependents.slice(0, 3).join(', ') + (done.dependents.length > 3 ? ` and ${done.dependents.length - 3} more` : '');
+        showToast(done.dependentsReleased ? `Archived '${id}'. Released: ${shown}.` : `Archived '${id}'. ${done.dependents.length} task(s) wait on it and keep waiting: ${shown}. Change what they wait on from their own Waits on... button.`, 'info');
+      }
+    }
+    await (activeTab === state ? renderQueueTab(state) : renderMain());   // the Work queue page's row buttons come through here too
   } catch (e) {
     showToast(`Could not ${action} '${id}': ${e.message}`, 'error');
   }
@@ -69,12 +90,12 @@ function wireQueueSourceFilter(state) {
   };
 }
 
-function wireQueueProjectFilter(state) {
+function wireQueueProjectFilter(state, projects) {
   const container = document.getElementById('queue-project-filter');
   if (!container) return;
   if (typeof renderQueueProjectFilter !== 'function') return;
   renderQueueProjectFilter(container, {
-    projects: [], // populated by sibling task; empty for now
+    projects: projects || [], // the Hub Tasks list answers the registered project names; other states send none
     selected: queueProjectFilter[state] || 'active',
     onChange: (value) => {
       queueProjectFilter[state] = value;
@@ -176,13 +197,31 @@ async function setWaitsOn(id) {
   }
 }
 
+// The question and the option count of a needs-clarification row (QueueView.ncRowSummary), so a row can be triaged without opening its modal. Empty when the record has neither.
+function ncQuestionHtml(nc) {
+  if (typeof QueueView === 'undefined' || !QueueView.ncRowSummary) return '';
+  const s = QueueView.ncRowSummary(nc);
+  if (!s.question && !s.options) return '';
+  return `<div class="nc-row-question" style="font-size:12px;white-space:normal;word-break:break-word">${s.question ? escapeHtml(s.question) : ''}${s.options ? ` <span class="chip">${s.options} option${s.options === 1 ? '' : 's'}</span>` : ''}</div>`;
+}
+
+// The question as its own row under the task row, pinned to the left edge of the scrolling table (position:sticky) and no wider than the screen, so on a phone it is read
+// without a sideways swipe. Clicking it opens the same modal as the task row.
+function ncQuestionRowHtml(t) {
+  const q = ncQuestionHtml(t.needsClarification);
+  if (!q) return '';
+  return `<tr class="clickable nc-question-row" data-id="${t.id}" data-state="needs-clarification"><td colspan="9" style="padding-top:0"><div style="position:sticky;left:0;max-width:calc(100vw - 48px)">${q}</div></td></tr>`;
+}
+
 async function renderQueueTab(state) {
   const isStale = renderStaleCheck();
   if (!queueLoadedCount[state]) queueLoadedCount[state] = QUEUE_PAGE_SIZE;
   queueLoadInFlight = true;
   const sourceFilter = queueSourceFilter[state] || '';
+  const isHubs = state === 'coordinating';
+  if (isHubs && queueProjectFilter[state] === undefined) queueProjectFilter[state] = hubInitialProject(window.location.search);
   const projectValue = queueProjectFilter[state] || 'active';
-  const filterQS = queueFilterQuery(sourceFilter, projectValue);   // python/dashboard/static/js/queue-filter.js (pure, tested)
+  const filterQS = queueFilterQuery(sourceFilter, projectValue) + (isHubs ? hubSearchQuery(hubView.query) : '');   // queue-filter.js, hub-rows.js
   // Hub Tasks tab sort (2026-09-09, Grimmethy: "I'd like the hubs to be sortable either
   // alphabetically by name or by priority"). Only the coordinating state honours it;
   // 'priority' (the default) = explicit hubPriority asc, then unranked hubs oldest-first.
@@ -190,11 +229,19 @@ async function renderQueueTab(state) {
     ? (localStorage.getItem('agentManagerHubSort') || 'priority')
     : '';
   const sortQS = hubSort ? `&sort=${encodeURIComponent(hubSort)}` : '';
-  let tasks, total;
+  let tasks, total, projects, unreadable;
   try {
     const resp = await fetchJson(`/api/queue/${state}?limit=${queueLoadedCount[state]}&offset=0${filterQS}${sortQS}`);
     tasks = resp.items;
     total = resp.total;
+    projects = resp.projects;
+    unreadable = resp.unreadable;
+  } catch (e) {
+    // A stale ?project= bookmark (the server answers 400) must not leave the Hub Tasks tab blank with no way back.
+    if (!isHubs || projectValue === 'active' || !String(e.message).endsWith('-> 400')) throw e;
+    queueProjectFilter[state] = 'active';
+    showToast(`Unknown project '${projectValue}' -- showing the active project.`, 'error');
+    return renderQueueTab(state);
   } finally {
     queueLoadInFlight = false;
   }
@@ -211,14 +258,24 @@ async function renderQueueTab(state) {
          <option value="name" ${hubSort === 'name' ? 'selected' : ''}>Name (A–Z)</option>
        </select></label>`
     : '';
-  const filterHtml = `<div class="row" style="margin-bottom:8px"><label class="meta">Task type: <select id="queue-source-filter">${filterOptionsHtml}</select></label>${hubSortHtml}<div id="queue-project-filter"></div></div>`;
+  const filterHtml = `<div class="row" style="margin-bottom:8px"><label class="meta">Task type: <select id="queue-source-filter">${filterOptionsHtml}</select></label>${hubSortHtml}<div id="queue-project-filter"></div></div>`
+    + (isHubs ? hubSearchHtml(hubView, escapeAttr) + hubUnreadableHtml(unreadable, escapeHtml) : '');
 
   if (isStale()) return;
+  const hubDeps = {
+    fetch: (url, opts) => fetch(url, opts),
+    toast: showToast,
+    rerender: () => { if (activeTab === state) renderQueueTab(state); },
+    search: () => { queueLoadedCount[state] = QUEUE_PAGE_SIZE; renderQueueTab(state); },
+  };
   if (tasks.length === 0) {
-    main.innerHTML = filterHtml + `<div class="empty">${sourceFilter ? `No "${escapeHtml(sourceFilter)}" tasks here.` : 'Nothing here.'}</div>`;
-    wireQueueSourceFilter(state);
-    wireQueueProjectFilter(state);
+    const nothing = isHubs && hubView.query ? `No hubs match "${escapeHtml(hubView.query)}".` : sourceFilter ? `No "${escapeHtml(sourceFilter)}" tasks here.` : 'Nothing here.';
+    const focus = isHubs ? hubFocusSnapshot(document) : null;
+    main.innerHTML = filterHtml + `<div class="empty">${nothing}</div>`;
+  wireQueueSourceFilter(state);
+    wireQueueProjectFilter(state, projects);
     wireHubSort(state);
+    if (isHubs) { wireHubRows(document, tasks, hubView, hubDeps); hubRestoreFocus(document, focus); }
     return;
   }
   const showArchiveRequeue = state === 'blocked' || state === 'done';
@@ -337,7 +394,7 @@ async function renderQueueTab(state) {
         + `</div>`
       : '';
     const hubIdCell = state === 'coordinating'
-      ? `<td${t.hubDepth ? ` style="padding-left:${t.hubDepth * 14 + 4}px"` : ''}>${t.hubDepth ? '↳ ' : ''}${t.id}${hubPriorityControl}</td>`
+      ? `<td${t.hubDepth ? ` style="padding-left:${t.hubDepth * 14 + 4}px"` : ''}>${t.hubDepth ? '↳ ' : ''}${t.id}${hubPriorityControl}${hubRowRetireHtml(t, hubView, escapeAttr)}</td>`
       : `<td>${t.id}</td>`;
     let familyHeaderRow = '';
     if (state === 'coordinating' && t.hubFamily && t.hubFamily !== lastHubFamily) {
@@ -377,16 +434,21 @@ async function renderQueueTab(state) {
       </td>` : ''}
       ${showApply ? `<td><button type="button" class="secondary task-apply-btn" data-id="${escapeAttr(t.id)}" data-project="${escapeAttr(t.project || '')}">Apply</button></td>` : ''}
     </tr>
+    ${t.needsClarification ? ncQuestionRowHtml(t) : ''}
   `;
   }).join('');
   const actionHeader = (showArchiveRequeue || showArchiveOnly || showConfirmDeny || showApply) ? '<th>Actions</th>' : '';
   const footer = `<div class="meta" style="padding:12px 4px">Showing ${tasks.length} of ${total}${queueHasMore[state] ? ' -- scroll for more' : ''}</div>`
+    + (queueHasMore[state] ? '<div style="padding:4px"><button class="queue-load-more" type="button" style="min-height:44px;width:100%">Load more</button></div>' : '')
     + (state === 'needs-clarification' ? '<div class="meta" style="padding:0 4px">Click a row to pick a file path, answer an open design question, or Discuss -- then send it back to drafting.</div>' : '');
   if (isStale()) return;
+  const focus = isHubs ? hubFocusSnapshot(document) : null;
   main.innerHTML = filterHtml + `<div class="table-scroll"><table><thead><tr><th>ID</th><th>Title</th><th>Domain/Source</th><th>Detail</th>${actionHeader}</tr></thead><tbody>${rows}</tbody></table></div>${footer}`;
+  main.querySelectorAll('.queue-load-more').forEach((more) => { more.onclick = () => { queueLoadedCount[state] = (queueLoadedCount[state] || QUEUE_PAGE_SIZE) + QUEUE_PAGE_SIZE; renderQueueTab(state); }; });
   wireQueueSourceFilter(state);
-  wireQueueProjectFilter(state);
+  wireQueueProjectFilter(state, projects);
   wireHubSort(state);
+  if (isHubs) { wireHubRows(document, tasks, hubView, hubDeps); hubRestoreFocus(document, focus); }
   main.querySelectorAll('tr.clickable').forEach(row => {
     row.onclick = () => openDetail(row.dataset.state, row.dataset.id);
   });
@@ -411,6 +473,24 @@ async function renderQueueTab(state) {
               ? `Deny '${btn.dataset.id}'${projectPart}? This discards the forensic root-cause report -- no pipeline-fix candidate will be filed.`
               : `Deny the delete in '${btn.dataset.id}'${projectPart}? This gives up on the batch entirely -- nothing in it (including any non-delete items in the same batch) will be applied.`)
         : `Archive '${btn.dataset.id}'${projectPart}? This frees up its underlying item for reconsideration but does not apply anything.`;
+    if (state === 'needs-clarification') {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const box = document.createElement('span');
+        box.innerHTML = rejectBoxHtml(btn.dataset.id);
+        const shell = box.firstChild;
+        const input = shell.querySelector('.reject-reason');
+        shell.onclick = (ev) => ev.stopPropagation();   // the row opens its detail on a click; the box must not
+        shell.querySelector('.reject-send-btn').onclick = (ev) => {
+          ev.stopPropagation();
+          postTaskAction(state, btn.dataset.id, 'archive', null, rejectBody(input.value), btn.dataset.project);
+        };
+        shell.querySelector('.reject-cancel-btn').onclick = (ev) => { ev.stopPropagation(); shell.replaceWith(btn); };
+        btn.replaceWith(shell);
+        input.focus();
+      };
+      return;
+    }
     btn.onclick = (e) => { e.stopPropagation(); postTaskAction(state, btn.dataset.id, 'archive', msg, undefined, btn.dataset.project); };
   });
   main.querySelectorAll('.task-done-btn').forEach((btn) => {

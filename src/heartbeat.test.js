@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for heartbeat.js -- the JS-side write_heartbeat_file equivalent used to
 // restore the "queued" vs "working" distinction inside local-draft.js's own lock-wait

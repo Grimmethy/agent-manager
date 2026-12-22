@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for the stacked hub child + empty diff guard in apply-task.js.
 // When a stacked hub child task produces an empty diff (no code change landed),

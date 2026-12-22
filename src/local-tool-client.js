@@ -18,6 +18,7 @@ const { findTaskAnywhere, QUEUE_STATES } = require('./task-anywhere.js');
 const { lineMatches } = require('./text-match.js');
 const { getConfig } = require('./config.js');
 const { postJson, postJsonStream } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { ensureResident } = require('./model-resident.js');
 const gpuGuard = require('./gpu-guard.js');
 const { wrapWithSandbox } = require('./sandbox.js');
@@ -522,7 +523,7 @@ const MODEL = process.env.LOCAL_MODEL;
 // agentic draft) takes a 'draft' arbiter ticket per model call (2026-12-08: it used to
 // keep the plain flock inside one whole-pass draft ticket, which starved interactive turns).
 const CHAT_IS_INTERACTIVE = !!process.env.AGENT_MANAGER_PRIORITY_HOLDER;
-function turnLock(instancesDir, fn) {
+function turnLock(instancesDir, fn) { if (/^claude[-:]/i.test(MODEL || '')) return fn();   // a Claude model has no local GPU to queue for: its turns take no local Ollama lock
   if (CHAT_IS_INTERACTIVE) {
     // lockKey = this process's Ollama ENDPOINT, the same key every worker draft on this GPU uses (draft-context.js): keyed by model name the chat never
     // shared a ticket dir or flock with the lane it is supposed to take over. The P40 lane is a different endpoint, so it is never touched.
@@ -557,9 +558,10 @@ function turnLock(instancesDir, fn) {
 // keeps the original 240s value unchanged.
 const IS_P40_ENDPOINT = !!process.env.AGENT_MANAGER_P40_OLLAMA_URL && OLLAMA_URL === process.env.AGENT_MANAGER_P40_OLLAMA_URL;
 // 2026-10-17: any lane marked `slow` in src/lanes.js (the P40, or a registry lane with "slow": true) gets the long request timeout too.
-const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL);
+const IS_SLOW_ENDPOINT = IS_P40_ENDPOINT || require('./lanes.js').isSlowEndpoint(OLLAMA_URL) || /^claude[-:]/i.test(MODEL || ''); // a Claude model answers only when the whole turn is done (2026-12-20)
 const P40_REQUEST_TIMEOUT_MS = 900_000;
-const REQUEST_TIMEOUT_MS = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || (IS_SLOW_ENDPOINT ? P40_REQUEST_TIMEOUT_MS : 240_000);
+// The client's silence time (a setting, see client-silence.js): the socket timeout restarts on every byte, so a streaming endpoint is not cut off.
+const REQUEST_TIMEOUT_MS = require('./client-silence.js').resolveSilenceMs(process.env, IS_SLOW_ENDPOINT ? P40_REQUEST_TIMEOUT_MS : 240_000);
 
 const TOOLS = [
   {
@@ -1356,7 +1358,7 @@ function repeatedCallTail(log, n) {
   return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
 }
 
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0 }) {
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1420,6 +1422,8 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // re-sent with growing history each turn) where session continuity pays most.
   const tokenFoldHeaders = { 'X-TokenFold-Session': `agent-manager-${process.env.AGENT_MANAGER_INSTANCE_ID || 'default'}` };
   if (source) tokenFoldHeaders['X-TokenFold-Scope'] = source;
+  // FF-1/1b: stamp who made these calls (consumer, task id, task class) for the gateway ledger.
+  Object.assign(tokenFoldHeaders, usageHeaders({ consumer, taskId, taskClass, source }));
 
   // 2026-08-26 (Chat panel, Grimmethy: "vastly improve the chat system... Open WebUI"
   // investigation) -- callers with real conversation history now pass a proper per-turn
@@ -1756,8 +1760,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // (accepting the narration as-is, exactly today's pre-fix behavior) rather than nudging
   // forever.
   let narrationNudges = 0;
+  let voluntaryStopNudged = false;   // a pass that stops with no edit and no RESOLUTION line is asked once to keep working before the forced summary offers it a way out
   const NARRATION_WITHOUT_TOOL_CALL_RE = /\b(let me|let's|i'll|i will|i'm going to|i am going to)\s+(check|verify|look\s+(at|into)|read|search|find|investigate|explore|examine|confirm|dig\s+into|see|grep|scan)\b/i;
   const MAX_NARRATION_NUDGES = 2;
+  const VOLUNTARY_STOP_NUDGE_MESSAGE = 'You ended your message without a RESOLUTION: line and without having edited or written any file. Your tools are still available. Keep working on the task: read what you need, make the edits and run the checks, then end with a RESOLUTION: line. Only if, after trying, the work really spans independent pieces, or needs a decision from the owner, say so with the matching RESOLUTION: line.';
   const NARRATION_NUDGE_MESSAGE = 'You just described taking an action ("let me check/look at/read/..." or similar) without actually calling the corresponding tool in this same turn. Either make the real tool call right now, or -- if you already have everything you need -- give your complete final answer now with no further hedging. Do not describe an action again without also calling it.';
 
   // CONTEXT-LOG compliance nudge (needs-clarification, adhoc-add-a-bounded-context-log-
@@ -1904,6 +1910,11 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (contextLogSessionId && !contextLogNudgeFired && turn < maxTurns - 1
           && !content.includes('CONTEXT-LOG:')) {
         contextLogNudgeFired = true;
+        // Preserve the first reply so the retry builds on the original answer instead
+        // of discarding it -- the model already produced real work, keep it in context.
+        if (content.trim()) {
+          messages.push({ role: 'assistant', content });
+        }
         messages.push({ role: 'user', content: CONTEXT_LOG_NUDGE_MESSAGE });
         continue;
       }
@@ -1927,6 +1938,13 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       // near-empty one. Chat gets its own, much narrower safety net just below instead:
       // only a genuinely degenerate (empty or near-empty) final answer gets one retry,
       // and that retry never mentions RESOLUTION.
+      if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content) && !voluntaryStopNudged && turn < maxTurns - 1
+          && !toolCallLog.some((c) => c.tool === 'write_file' || c.tool === 'edit_file')) {
+        voluntaryStopNudged = true;
+        if (content.trim()) messages.push({ role: 'assistant', content });
+        messages.push({ role: 'user', content: VOLUNTARY_STOP_NUDGE_MESSAGE });
+        continue;
+      }
       if (forceSummaryOnCap && !isChatCaller && !HAS_RESOLUTION_RE.test(content)) {
         // Keep the stopping message in the history: the forced turn says "Your last message ended without a RESOLUTION: line", and without this
         // push the model was shown two user messages in a row and no "last message" at all (seen in the 2026-12-03 premature-stop trajectories).
@@ -1996,7 +2014,7 @@ module.exports = {
   writeFileTool, editFileTool, runBashTool, WRITE_TOOLS, CHAT_TOOLS,
   buildToolHandlers, buildWriteToolHandlers, buildChatToolHandlers,
   readTaskTool, searchTasksTool, taskSummary, windowSectionText, boundWindow,
-  withApplyLock, APPLY_LOCK_PATH, ORIENT_TURN_LIMIT, resolveToolName, TURNS_LEFT_WARNING,
+  turnLock, withApplyLock, APPLY_LOCK_PATH, ORIENT_TURN_LIMIT, resolveToolName, TURNS_LEFT_WARNING,
   capBashOutput, MAX_BASH_OUTPUT_CHARS,
   estimateMessagesTokens, estimateContextTokens, RESERVED_RESPONSE_TOKENS, logContextAudit,
   IS_P40_ENDPOINT, IS_SLOW_ENDPOINT, P40_REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS,

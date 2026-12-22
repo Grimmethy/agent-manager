@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for queue_reviewed_task's dependsOn support (2026-10-25). Run: node --test src/local-tool-client-depends-on.test.js
 

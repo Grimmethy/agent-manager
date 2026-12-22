@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the node routes /claim, /event and /release of src/node-registry-server.js (grimm-as-a-node piece 3b). Every collaborator is injected
 // (claimNext, recordEvent, leaseFor, returnLease), so no queue, ledger or clock is touched; only the registry files in a temp dir.

@@ -490,3 +490,7 @@ Rules:
 - A critical feature is not timed out. Clear it by hand (or let Feature Forge clear it when the feature is Done).
 - Slot location: if `AGENT_MANAGER_CRITICAL_STATE_DIR` is set (in `agent-manager.env`), there is one slot for the whole machine. If it is unset, each project keeps its old per-project slot under its shared instances dir.
 - Each claim of critical work is logged as one line in `instances/critical-claim-audit.log`. A repeat of the same task and lane as the last line is not written again.
+
+## Profession registry
+
+`src/concern-roles.json` is the one list of professions (id, label, colour; Conversational is marked `chatsOnly` and takes no concerns); read it only through `professions()` / `readProfessions()` in `src/concern.js` (a missing colour reads as grey, an unreadable file gives the last good list), and `roles()` for anything that lists roles for concerns.

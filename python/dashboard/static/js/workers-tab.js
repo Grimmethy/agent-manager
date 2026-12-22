@@ -395,7 +395,7 @@ async function renderWorkers(isPoll) {
   // Nothing shown has changed since the last draw (only ages): a poll/event-driven redraw would rebuild the same page, so leave it alone (workers-render-signature.js).
   const renderSignature = typeof workersRenderSignature === 'function' ? workersRenderSignature(
     { instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, laneIdle, refreshCard, assignableByInstance, rankSync: rankSyncText, ...(gpuSessionActive !== undefined ? { gpuSessionActive } : {}) },
-    { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null }) : '';
+    { expanded: expandedWorkerId, pinned: pendingWorkerAssign, chosen: selectedWorkerTaskType, completed: completedTasksLog.length, newest: completedTasksLog[0] ? (completedTasksLog[0].taskId || completedTasksLog[0].id || completedTasksLog[0].endedAt || null) : null, stop: (typeof workerStopUi !== 'undefined' ? workerStopUi : null) }) : '';
   // The dial panel updates its own values in place (only when they changed), so it never forces a full redraw (entry workers-tab-stutter).
   if (typeof updateCloudDialPanel === 'function') updateCloudDialPanel(cloudDial);
   if (typeof workersCanSkipRender === 'function' && workersCanSkipRender(renderSignature, isPoll, main)) return;
@@ -426,11 +426,12 @@ async function renderWorkers(isPoll) {
               <span class="resumes">${sitePauseInfo(inst).resumeText}</span>
             </span>
           ` : `
-            <span class="badge ${statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleLabel({ stale: inst.stale, gpuSessionActive }) : statusLabel(inst.status)}</span>
+            <span class="badge ${inst.stale ? workerStaleBadge(inst, gpuSessionActive).cls : statusBadgeClass(inst.status, inst.stale)}">${inst.stale ? workerStaleBadge(inst, gpuSessionActive).label : statusLabel(inst.status, inst.currentPass)}</span>
             ${inst.stale ? `<span class="stale-timer" id="stale-timer-${inst.instanceId}"></span>` : ''}
             <span class="state-timer" id="state-timer-${inst.instanceId}">${inst.stateAgeSeconds != null ? 'in this state ' + fmtDuration(inst.stateAgeSeconds) : ''}</span>
             ${typeof buildWorkerSwitchHtml === 'function' ? buildWorkerSwitchHtml(inst, typeof workerSwitchHostName === 'function' ? workerSwitchHostName() : '') : ''}
             ${typeof buildWorkerRestartHtml === 'function' ? buildWorkerRestartHtml(inst) : ''}
+            ${typeof buildWorkerStopHtml === 'function' ? buildWorkerStopHtml(inst) : ''}
           `}
         </div>
       </div>

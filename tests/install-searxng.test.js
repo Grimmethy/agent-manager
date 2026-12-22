@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for scripts/install-searxng.sh.
 //
@@ -18,6 +19,9 @@ const SCRIPT = path.resolve(__dirname, '..', 'scripts', 'install-searxng.sh');
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 // --- Helpers ---
+
+const scriptTmpDirs = new Set();
+process.on('exit', () => { for (const d of scriptTmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
 
 // runInstaller runs the install script with the given args and returns
 // { stdout, stderr, status, settingsPath, servicePath }.
@@ -44,6 +48,12 @@ function runInstaller(...args) {
 function parseInstallerOutput(stdout, homeTmp, status = 0) {
   const settingsPath = findFile(stdout, /wrote\s+(.+settings\.yml)/, 1);
   const servicePath = findFile(stdout, /wrote\s+(.+searxng\.service)/, 1);
+  // The script's dry run makes its own mktemp folders (the folders those paths sit in); remove them when the file ends.
+  for (const p of [settingsPath, servicePath]) {
+    if (!p) continue;
+    const rel = path.relative(os.tmpdir(), p);
+    if (!rel.startsWith('..')) scriptTmpDirs.add(path.join(os.tmpdir(), rel.split(path.sep)[0]));
+  }
   return { stdout, settingsPath, servicePath, status };
 }
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A fetch clears stale ref locks before each attempt and is retried on a ref-lock error, synchronously, within three attempts in total. Fake exec and fake sleep: no real fetch,
 // no real waiting. The repo is a real throwaway one so the lock files are real; lock age and "is git running" are injected.

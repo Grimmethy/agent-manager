@@ -78,7 +78,14 @@ const DIRTY_CLONE_ERROR_PREFIX = 'apply clone is dirty';
  * @param {string} repoRoot - Absolute path to the git repo to operate on.
  */
 function detectDefaultBranch(repoRoot) {
-  const candidates = [process.env.AGENT_MANAGER_MAIN_BRANCH, 'main', 'master'].filter(Boolean);
+  // origin/HEAD (the remote's own default) comes before the main-then-master guess: a repo whose real default is master can also carry a stray,
+  // unrelated-history `main`, and merging into that one is refused ("unrelated histories"). Unset or dangling origin/HEAD falls through to the old order.
+  let headBranch = null;
+  try {
+    const ref = String(execFileSync('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() })).trim();
+    if (ref.startsWith('origin/')) headBranch = ref.slice('origin/'.length);
+  } catch { /* no origin/HEAD recorded */ }
+  const candidates = [process.env.AGENT_MANAGER_MAIN_BRANCH, headBranch, 'main', 'master'].filter(Boolean);
   for (const branch of candidates) {
     try {
       execFileSync('git', ['rev-parse', '--verify', `origin/${branch}`], { cwd: repoRoot, stdio: 'pipe', encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs() });
@@ -388,6 +395,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // old never-popped behavior, only better.
     const stashCreated = stashTip() !== '' && stashTip() !== stashBefore;
     if (dedicatedApplyClone && stashCreated && quarantineStash()) return;
+    // Pop only the stash THIS reset created. Popping the tip unconditionally brought back an OLDER labelled quarantine stash (the apply.sh
+    // dirty-clone quarantine, a failed-apply quarantine) onto the clean tree on every later reset, which is how quarantined files kept
+    // reappearing in the apply copy and could be staged into the next apply (2026-12-13).
+    if (!stashCreated) return;
     try {
       run(['stash', 'pop']);
     } catch (e) {
@@ -494,6 +505,10 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // Checkout an EXISTING branch (stacked file-decompose: move N+1 rides on top of the
     // branch move N already committed to, so it must not reset it away).
     checkoutBranch: (name) => run(['checkout', name]),
+    // The commit a local branch points at, or null. Read only.
+    headSha: (name) => {
+      try { return String(run(['rev-parse', '--verify', `refs/heads/${name}`])).trim() || null; } catch (e) { return null; }
+    },
     branchExists: (name) => {
       try { run(['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]); return true; }
       catch { return false; }
@@ -690,6 +705,21 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
     // with the next batch). Paired repair for the merge driver's old ignore-deletions bug -- see src/lib/prune-retracted-candidates.js. Never throws.
     pruneRetractedCandidates: () => require('./lib/prune-retracted-candidates.js').pruneRetractedCandidates({ repoRoot, git: run, mainRef: `origin/${mainBranch}` }),
     add: (files) => run(['add', ...files]),
+    // Every path in the index that differs from HEAD, one per entry (no rename pairing, so a rename lists both names).
+    stagedFiles: () => String(run(['diff', '--cached', '--name-only', '--no-renames', '-z'])).split('\0').filter(Boolean),
+    // Moves exactly these paths (staged or not, tracked or untracked) into a labelled stash. Never deletes: `git stash list` shows it.
+    quarantinePaths: (paths, label) => {
+      run(['stash', 'push', '-u', '-m', label, '--', ...paths]);
+      return label;
+    },
+    // Moves everything uncommitted (untracked included) into one labelled stash; null when the tree was already clean.
+    quarantineWorkingTree: (label) => {
+      if (!dedicatedApplyClone) return null; // a shared checkout's uncommitted work is the operator's: only the dedicated apply clone is emptied
+      const dirty = String(run(['status', '--porcelain', '--untracked-files=normal'])).trim();
+      if (!dirty) return null;
+      run(['stash', 'push', '-u', '-m', label]);
+      return label;
+    },
     commit: (messageFilePath) => run(['commit', '-F', messageFilePath]),
     push: (branchName) => (branchName === mainBranch ? pushMainGated() : pushBranch(branchName)),
     // 2026-09-24: closes the specific gap that produced two real incidents (a human
@@ -716,6 +746,16 @@ function createRealGitRunner(repoRoot, { exec = execFileSync, sleepMs = syncSlee
           run(['push', '-u', 'origin', name]);
           return true;
         } catch { /* origin moved again -- retry */ }
+      }
+      return false;
+    },
+    // Plain re-push of a kept local branch after a failed push (no fetch or rebase, unlike retryPushAfterRebase): true once a push lands.
+    retryPush: (name, attempts = 2) => {
+      for (let i = 0; i < attempts; i++) {
+        try {
+          run(['push', '-u', 'origin', name]);
+          return true;
+        } catch { /* try again */ }
       }
       return false;
     },
@@ -819,6 +859,10 @@ function createFakeGitRunner(opts = {}) {
     },
     pruneRetractedCandidates: () => { record('pruneRetractedCandidates'); return { pruned: [], committed: false }; },
     add: (files) => record('add', files),
+    // opts.stagedFiles: what the fake index holds after add (null = report exactly what was added, so existing call-order tests are unchanged).
+    stagedFiles: () => (Array.isArray(opts.stagedFiles) ? opts.stagedFiles : null),
+    quarantinePaths: (paths, label) => { record('quarantinePaths', paths, label); return label; },
+    quarantineWorkingTree: (label) => { if (opts.recordQuarantine) record('quarantineWorkingTree', label); return label; },
     commit: (messageFilePath) => record('commit', messageFilePath),
     push: (branchName) => record('push', branchName),
     // Mirrors the real adapter's retryPushAfterRebase (2026-09-24). Defaults to "the retry
@@ -826,6 +870,11 @@ function createFakeGitRunner(opts = {}) {
     // a test exercising the new recovery path passes opts.retryPushSucceeds: true.
     retryPushAfterRebase: (name) => {
       record('retryPushAfterRebase', name);
+      return opts.retryPushSucceeds === true;
+    },
+    // Mirrors the real adapter's retryPush: true only when opts.retryPushSucceeds is true, so every earlier push-failure test keeps its behaviour.
+    retryPush: (name) => {
+      calls.push({ name: 'retryPush', args: [name] });
       return opts.retryPushSucceeds === true;
     },
     pushMain: () => record('pushMain'),

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-11: src/dispatch-enqueue.js and its callers in src/queue-adhoc-task.js and scripts/dispatch-enqueue.js.
 // Every test works in a temp dir: its own projects.json (AGENT_MANAGER_PROJECTS_REGISTRY_PATH) and its own dispatch queue
@@ -224,4 +225,14 @@ test('no timer, poll or retry loop in the enqueue code', () => {
   for (const f of [path.join(__dirname, 'dispatch-enqueue.js'), CLI]) {
     assert.doesNotMatch(fs.readFileSync(f, 'utf8'), /setInterval|setTimeout|while\s*\(\s*true/);
   }
+});
+
+test('a question gets no node lane type', () => {
+  const t = setup();
+  try {
+    const record = { id: 'question-q-1', source: 'role_question' };
+    fs.writeFileSync(path.join(t.A.pipelineDir, 'queue', 'pending', `${record.id}.json`), JSON.stringify(record));
+    assert.strictEqual(enqueueTask(record.id, 'projA').added, true);
+    assert.deepStrictEqual(entriesFor(record.id)[0].laneTypes, ['ornith']);
+  } finally { t.restore(); }
 });

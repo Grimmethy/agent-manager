@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Exit-code contract of the loop-detector CLI that local-worker.sh branches on:
 // 3 = skip (unchanged), 0 = proceed, 2 = usage or read error (fail open in the worker).

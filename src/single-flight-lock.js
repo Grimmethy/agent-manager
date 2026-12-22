@@ -303,6 +303,45 @@ function sweepStaleTickets(qdir, staleMs, now) {
   }
 }
 
+// Holder record (2026-12-20): a sidecar file next to the lockfile, written by the
+// outermost acquire and removed on its release. It stores who holds the real flock so a
+// waiter whose timeout expires can name the holder instead of saying only "held by
+// another lane". It holds pid, class, phase, model and timestamps only -- never prompt or
+// task text.
+function holderPath(lp) {
+  return `${lp}.holder`;
+}
+
+function writeHolder(lp, info) {
+  const rec = {
+    pid: process.pid,
+    cls: (info && info.cls) || null,
+    phase: (info && info.phase) || null,
+    model: (info && info.model) || null,
+    acquiredAt: new Date().toISOString(),
+  };
+  try { fs.writeFileSync(holderPath(lp), JSON.stringify(rec)); } catch (e) { /* best-effort diagnostic only */ }
+}
+
+function clearHolder(lp) {
+  try { fs.unlinkSync(holderPath(lp)); } catch (e) { /* already gone */ }
+}
+
+// One-line description of the current holder for a timeout reason. Reads the record once.
+function describeHolder(lp) {
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(holderPath(lp), 'utf8'));
+  } catch (e) {
+    return 'holder unknown (no holder record)';
+  }
+  const tag = [rec.cls, rec.phase].filter(Boolean).join('/') || 'no class';
+  const model = rec.model ? `, model ${rec.model}` : '';
+  if (!pidAlive(rec.pid)) return `holder pid ${rec.pid} is gone (stale record, ${tag}${model})`;
+  const secs = Math.max(0, Math.round((Date.now() - Date.parse(rec.acquiredAt)) / 1000));
+  return `held by pid ${rec.pid} (${tag}${model}) for ${Number.isFinite(secs) ? secs : '?'}s`;
+}
+
 function makeTimeoutError(key, timeoutSecs, detail) {
   // execFileSync's own error message is just "Command failed: flock -w 600 3" -- it
   // doesn't say WHY, and critically doesn't contain the word "timed out" that
@@ -312,8 +351,31 @@ function makeTimeoutError(key, timeoutSecs, detail) {
   return new Error(`single-flight lock acquisition timed out after ${timeoutSecs}s waiting for lock '${key || '(default)'}': ${detail}`);
 }
 
+const UNRANKED_RANK = 2; // a ticket that names no rank queues like the arbiter's default class (draft)
+
+function ticketRank(qdir, name) {
+  try {
+    const text = fs.readFileSync(path.join(qdir, name), 'utf8').trim();
+    return text !== '' && Number.isFinite(Number(text)) ? Number(text) : UNRANKED_RANK;
+  } catch (e) {
+    return UNRANKED_RANK;
+  }
+}
+
+// The ticket that may try the flock next: lowest rank first, then the oldest name (the name starts with the 20-digit ms time).
+function queueHead(qdir) {
+  const names = fs.readdirSync(qdir).filter((n) => /^\d{20}\./.test(n)).sort();
+  let best;
+  let bestRank = Infinity;
+  for (const n of names) {
+    const r = ticketRank(qdir, n);
+    if (r < bestRank) { best = n; bestRank = r; }
+  }
+  return best;
+}
+
 const TICKET_POLL_MS = 500; // how often a not-yet-at-head waiter re-checks the queue (matches the 1s-ish granularity the discuss backoff already uses)
-const FLOCK_ATTEMPT_SECS = 30; // per-attempt cap while at the head of the queue; loop until the overall deadline
+const FLOCK_RETRY_MS = 200; // pause between non-blocking flock attempts by the head of the queue; loop until the overall deadline
 
 // Blocking, exclusive acquire, bounded by SINGLE_FLIGHT_LOCK_TIMEOUT_SECS. Returns a
 // handle to pass to release(): a real fd (number) for the outermost holder, or an opaque
@@ -353,19 +415,25 @@ function acquire(instancesDir, key, opts = {}) {
   fs.mkdirSync(qdir, { recursive: true });
   const ticketName = `${String(Date.now()).padStart(20, '0')}.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   const ticketPath = path.join(qdir, ticketName);
-  fs.writeFileSync(ticketPath, '');
+  // A caller that passes opts.rank (gpu-arbiter.js: the lease class rank, lower = more urgent) writes it into the ticket, and the
+  // head of this queue is then the lowest rank, oldest first, so the flock honours the same class order as the arbiter's own queue.
+  // Without a rank the ticket counts as UNRANKED_RANK and the order is first in, first out as before.
+  fs.writeFileSync(ticketPath, Number.isFinite(opts.rank) ? String(opts.rank) : '');
 
   const staleMs = timeoutSecs * 1000 * 2;
   try {
+    let atHead = false;
     for (;;) {
       if (Date.now() >= overallDeadline) {
+        // A waiter that already reached the head was blocked by the real holder, not by the queue: name the holder.
+        if (atHead) throw makeTimeoutError(key, timeoutSecs, `held by another lane for the full wait; ${describeHolder(lp)}`);
         throw makeTimeoutError(key, timeoutSecs, 'never reached the head of the single-flight FIFO queue');
       }
       sweepStaleTickets(qdir, staleMs, Date.now());
 
       let headName;
       try {
-        headName = fs.readdirSync(qdir).filter((n) => /^\d{20}\./.test(n)).sort()[0];
+        headName = queueHead(qdir);
       } catch (e) {
         headName = ticketName; // dir vanished -- treat ourselves as first
       }
@@ -373,22 +441,23 @@ function acquire(instancesDir, key, opts = {}) {
         sleepMs(TICKET_POLL_MS);
         continue;
       }
+      atHead = true;
 
       // We're at the head -- attempt the real flock. A non-participating bash/Python
       // caller (or a just-swept race) may still hold it; retry until the overall deadline.
-      const remainingSecs = Math.max(1, Math.ceil((overallDeadline - Date.now()) / 1000));
-      const attemptSecs = Math.min(FLOCK_ATTEMPT_SECS, remainingSecs);
+      // Only the head tries, and it tries without waiting inside flock (-n), then re-reads the queue: a waiter blocked inside a long flock -w
+      // could not be passed by a more urgent ticket that arrived meanwhile, and would win the lock the moment the holder let go.
       const fd = fs.openSync(lp, 'w');
       try {
-        execFileSync('flock', ['-w', String(attemptSecs), String(LOCK_CHILD_FD)], { stdio: ['ignore', 'ignore', 'ignore', fd] });
+        execFileSync('flock', ['-n', String(LOCK_CHILD_FD)], { stdio: ['ignore', 'ignore', 'ignore', fd] });
       } catch (err) {
         fs.closeSync(fd);
-        if (Date.now() >= overallDeadline) {
-          throw makeTimeoutError(key, timeoutSecs, `held by another lane for the full wait (${err.message})`);
-        }
-        continue; // holder outlasted this attempt window -- re-check the queue and retry
+        // The deadline is checked at the top of the loop, where a head waiter names the holder; one place builds that reason.
+        sleepMs(FLOCK_RETRY_MS);
+        continue; // holder still has it -- re-check the queue and retry
       }
       held.set(lp, { fd, depth: 1 });
+      writeHolder(lp, opts.holder);
       return fd;
     }
   } finally {
@@ -414,6 +483,7 @@ function release(handle) {
     if (e.fd === handle) {
       e.depth -= 1;
       if (e.depth <= 0) {
+        clearHolder(lp);
         try { fs.closeSync(e.fd); } catch (err) { /* already closed */ }
         held.delete(lp);
       }
@@ -486,5 +556,5 @@ function withTaskMoveLock(instancesDir, taskId, fn) {
 module.exports = {
   acquire, release, withLock, lockFilePath, queueDirPath,
   dropPriorityMarker, refreshPriorityMarker, removePriorityMarker, someoneIsWaiting,
-  DISCUSS_MARKER_FRESH_MS, discussPriorityMaxWaitMs, withTaskMoveLock, taskMoveLockKey,
+  DISCUSS_MARKER_FRESH_MS, discussPriorityMaxWaitMs, withTaskMoveLock, taskMoveLockKey, queueHead,
 };

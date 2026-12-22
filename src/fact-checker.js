@@ -26,7 +26,7 @@ const { isArchivedDirName } = require('./lib/archived-dirs.js');
 // `res.json({ ok: true })`, `r.json()`, `resp.json()` in the code a draft quotes in its `find` text were read as a cited
 // file "res.json" that does not exist and blocked the draft pre-critique. No whitespace is allowed before the paren, so
 // prose like "see foo.js (the helper)" still matches.
-const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
+const PATH_EXT_RE = /[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|rs|py|sh|json|md|csv)\b(?!\s*:\s*\d)(?!\()/g;
 const RELATIONSHIP_RE = /`([^`]+)`\s+(?:imports?|calls?|reads?\s+from|uses?)\s+`?([A-Za-z0-9_.]+)`?/gi;
 
 function extractFilePaths(text) {
@@ -526,7 +526,8 @@ const PLACEHOLDER_RE = /placeholder|example\.(?:com|org|net)|\bTODO\b|\bFIXME\b|
 // 2026-11-02 (stalled-task loop: intakereel annotated module constants such as `RULES: dict[str, bool] = {`, a deploy script's `readonly NAME=` / `export NAME=`): the
 // declaration also counts with a Python type annotation between the name and the `=` (`[^=\n]` keeps a `==` comparison and a dict entry out) and with the shell
 // keywords export / readonly / local / declare [-flags] (and `export const`) in front. The identifier must still be the first real token on the added line.
-const NEW_DECLARATION_RE = /^\+\s*(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
+// 2026-12-04 (grimm FF-8: `+if ! TRUST_OUT="$(...)"; then`): a shell assignment right after a leading `if`, `elif`, `while`, `until` or `!` (with an optional `!` after the keyword) is a declaration too; a name that is only read ($NAME) is still not.
+const NEW_DECLARATION_RE = /^\+\s*(?:(?:if|elif|while|until)\s+(?:!\s*)?|!\s*)?(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
 
 function extractNewlyDeclaredIdentifiers(text) {
   return new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));
@@ -565,7 +566,10 @@ function extractTemplatePlaceholders(text) {
 // `function f(url, env = process.env) { ... env.NAME ... }` (lanes.js isSlowEndpoint, capability-ledger.js, transient-retry.js). `\benv\.` still
 // matches process.env.NAME (a word boundary sits between '.' and 'e'); `myenv.NAME` does not match. A replay of all 41 historic ungrounded-field
 // blocks (2026-10-19) found none this widening would have exempted: it is about the live idiom, not past blocks.
+// 2026-12-14 (yield loop FF-2 review): a name read through a helper that is handed the environment -- setting(env, 'NAME') -- or held in a
+// `..._ENV = 'NAME'` constant is defined by the diff too; neither form is a `.env.` access or a `NAME =` declaration.
 const ENV_READ_RE = /(?:\benv\.|\benv\[\s*['"`]|\benv\.get\(\s*['"]|os\.environ\[\s*['"]|os\.environ\.get\(\s*['"]|(?:os\.)?getenv\(\s*['"])([A-Z][A-Z0-9]*_[A-Z0-9_]+)|\$\{([A-Z][A-Z0-9]*_[A-Z0-9_]+):?[-=]/g;
+const ENV_NAME_HANDED_RE = /(?:\(\s*(?:process\.)?env\s*,\s*|\b[A-Z0-9_]*_ENV\s*=\s*)['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/g;
 
 function extractEnvReadIdentifiers(text) {
   const out = new Set();
@@ -574,6 +578,7 @@ function extractEnvReadIdentifiers(text) {
     if (DIFF_META_RE.test(line)) { inDiff = true; continue; }
     if (!inDiff || !line.startsWith('+') || line.startsWith('+++')) continue;
     for (const m of line.matchAll(ENV_READ_RE)) out.add(m[1] || m[2]);
+    for (const m of line.matchAll(ENV_NAME_HANDED_RE)) out.add(m[1]);
   }
   return out;
 }
@@ -844,7 +849,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
 // pre-flight citation gate on a perfectly legitimate citation of a real file in the
 // same sentence). Also restricts the extension to real file extensions so generic
 // words ("com", "net", "org") can never read as "a path".
-const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
+const FILE_LINE_CITATION_RE = /(?<![A-Za-z0-9_.\-/:])[A-Za-z0-9_\-./]+\.(?:js|jsx|ts|tsx|mjs|cjs|rs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)\b:[0-9]+/g;
 
 function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoots = [], gitRef) {
   const warnings = [];
@@ -897,7 +902,7 @@ function checkFileLineCitations(draftText, sourceText, repoRoot = null, extraRoo
         // File-path identifiers are not symbols: they carry a separator, end in a real
         // file extension, or ARE one of the draft's own cited paths.
         if (identifier.includes('/') || identifier.includes('\\')) continue;
-        if (/\.(?:js|jsx|ts|tsx|mjs|cjs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)$/.test(identifier)) continue;
+        if (/\.(?:js|jsx|ts|tsx|mjs|cjs|rs|py|json|md|csv|sh|yml|yaml|html|css|toml|txt|lock|cfg|ini|env|xml|sql)$/.test(identifier)) continue;
         if (citedPaths.includes(identifier)) continue;
         // The cited file = the file:line citation on the SAME line as the identifier
         // (an identifier far from any citation has no cited file to check against).

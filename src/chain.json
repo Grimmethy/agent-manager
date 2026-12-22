@@ -1,0 +1,16 @@
+{
+  "managers": {
+    "developer": "dev-manager",
+    "reviewer": "developer",
+    "friction-handler": "developer",
+    "feature-request-handler": "developer",
+    "escalation-handler": "dev-manager",
+    "merger": "dev-manager",
+    "overseer": "dev-manager",
+    "dev-manager": "ceo",
+    "ceo": "owner"
+  },
+  "noManager": "ceo",
+  "top": "owner",
+  "ownerOnlyKinds": ["money", "outward-facing", "permanent-delete", "product-choice", "loosening-a-check"]
+}

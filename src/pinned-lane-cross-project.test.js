@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Cross-project pin tests (HUB1151). pinned-lane.js makes no model call, so nothing here stubs src/local-client.js.
 // Fixtures are built in a temp directory at runtime. The gateway is an injected stub, so no systemd unit is touched.
 

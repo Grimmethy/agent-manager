@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-tool-client.js's read-only file-exploration tools (read_file,
 // list_directory, added 2026-08-22 alongside the pre-existing grep_codebase). No real
@@ -1126,12 +1127,12 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'I have looked around and I think the modal lives in ui.js.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file owns the header?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
-    // cap is 10 but the model quits after turn 2 -- the forced turn still fires
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    // cap is 10 but the model quits after turn 2 and again after the one-time nudge -- the forced turn still fires
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true });
     assert.equal(result.forcedSummary, true);
     assert.equal(result.forcedSummaryReason, 'voluntary-stop', 'the model stopped on its own with turns to spare -- NOT a turns-cap hit');
-    assert.equal(result.turnsUsed, 3, 'the early stop (2) plus the forced summary turn');
+    assert.equal(result.turnsUsed, 4, 'the early stop (2), the stop after the nudge (3) plus the forced summary turn');
     assert.match(result.response, /RESOLUTION: needs-human-decision/);
     const last = sentBodies[sentBodies.length - 1];
     assert.deepEqual(last.tools, []);
@@ -1141,11 +1142,36 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   });
 });
 
+test('a pass that stops with no edit and no RESOLUTION line is asked ONCE to keep working, with its tools, before any forced summary', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'I have looked around; this needs splitting.' };
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'done' } } }] };
+  await withMockedChat([toolTurn, earlyStop, edit, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-1' });
+    assert.equal(result.response, 'RESOLUTION: implemented');
+    assert.equal(result.forcedSummary, undefined, 'no forced summary: the nudge brought the work back');
+    assert.equal(fs.readFileSync(path.join(dir, 'out.txt'), 'utf8'), 'done');
+    const afterStop = sentBodies[2];
+    assert.ok(afterStop.tools && afterStop.tools.length > 0, 'the nudge turn still offers tools');
+    assert.ok(afterStop.messages.some((m) => m.role === 'user' && /still available/.test(String(m.content))), 'the nudge is in the conversation (the history array is shared, so look through it)');
+  });
+});
+
+test('a pass that already edited a file and then stops with no RESOLUTION line goes straight to the forced summary (no nudge)', async () => {
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'x' } } }] };
+  const stop = { role: 'assistant', content: 'I wrote the file.' };
+  await withMockedChat([edit, stop, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-2' });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    assert.ok(!sentBodies[sentBodies.length - 1].messages.some((m) => /still available/.test(String(m.content))), 'no nudge in the conversation');
+  });
+});
+
 test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
     assert.equal(result.forcedSummaryReason, 'voluntary-stop');
     const last = sentBodies[sentBodies.length - 1];
@@ -2376,6 +2402,31 @@ test('read-only sibling: write_file and edit_file refuse it (file unchanged) whi
     assert.equal(fs.existsSync(path.join(sib, 'new.txt')), false);
     assert.equal(w.write_file({ path: 'made.txt', content: 'ok' }).written, true);
     assert.equal(w.edit_file({ path: 'mine.js', find: 'const a = 1;', replace: 'const a = 2;' }).edited, true);
+  });
+});
+
+test('read-only sibling: a root resolved from a NON-core task (registry sibling) is listed readOnly and every write tool refuses it', () => {
+  siblingFixture((mod, dir, sib) => {
+    const regPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ltc-reg-')), 'projects.json');
+    fs.writeFileSync(regPath, JSON.stringify([{ repoRoot: sib, label: 'sib' }, { repoRoot: dir, label: 'own' }]));
+    const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+    try {
+      const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
+      const ro = resolveReadOnlySiblingRoots({ repoRoot: dir, worktreeDir: dir });
+      assert.deepEqual(ro, [sib]);
+      const h = mod.buildToolHandlers([dir, ...ro], dir, ro);
+      assert.equal(h.list_roots().roots.find((r) => r.path === sib).readOnly, true);
+      const w = mod.buildWriteToolHandlers([dir], dir, ro);
+      const target = path.join(sib, 'server', 'core', 'gpu.py');
+      const before = fs.readFileSync(target, 'utf8');
+      assert.match(w.write_file({ path: target, content: 'pwned' }).error, /read-only sibling repo/);
+      assert.match(w.edit_file({ path: target, find: 'acquire', replace: 'x' }).error, /read-only sibling repo/);
+      assert.equal(fs.readFileSync(target, 'utf8'), before);
+      assert.match(h.read_file({ path: path.join(sib, '.env') }).error, /credential-looking file/);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+    }
   });
 });
 

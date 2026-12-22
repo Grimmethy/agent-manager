@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for stacked-grounding.js's real-git behavior against a real throwaway repo + bare
 // "origin" -- mirrors git-runner.test.js's own fixture pattern (makeRepoWithOrigin), since

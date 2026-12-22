@@ -42,6 +42,7 @@ const { runSource } = require('./prior-art-core');
 const { writePriorArt, buildContent } = require('./prior-art-writer');
 const { writeAtomicSync } = require('../atomic-write.js');
 const githubRepos = require('./adapters/github-repos');
+const { localRepoFacts } = require('./adapters/own-repos');
 const githubCode = require('./adapters/github-code');
 const npm = require('./adapters/npm');
 const pypi = require('./adapters/pypi');
@@ -233,8 +234,9 @@ function buildLabelPrompt(featureText, described) {
     'Label each search result for the feature below.',
     'use = it already does the feature, adopt it instead of building; adapt = a good base to change;',
     'learn = worth reading for ideas only; ignore = not relevant.',
-    'Give one short line of reason for each. Label every result, by its number.',
-    'Answer with JSON only: {"labels":[{"i":0,"label":"learn","reason":"..."}]}',
+    'Give one short line of reason for each. Label every result, by the number in its [brackets]; the first one below is [0].',
+    'Copy each result\'s name exactly into "name": an answer whose name does not match its number is thrown away.',
+    'Answer with JSON only: {"labels":[{"i":0,"name":"<name of result [0]>","label":"learn","reason":"..."}]}',
     '',
     '== feature ==',
     featureText.slice(0, FEATURE_TEXT_BUDGET_CHARS / 3),
@@ -295,8 +297,10 @@ const LABEL_SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        properties: { i: { type: 'integer' }, label: { type: 'string', enum: LABELS }, reason: { type: 'string' } },
-        required: ['i', 'label', 'reason'],
+        // `name` must be here: the schema is the model's output grammar, so a property it does not declare cannot be written,
+        // and labelRows throws away a label without the echoed name (every label of a 102-result search, 2026-12-13).
+        properties: { i: { type: 'integer' }, name: { type: 'string' }, label: { type: 'string', enum: LABELS }, reason: { type: 'string' } },
+        required: ['i', 'name', 'label', 'reason'],
       },
     },
   },
@@ -317,8 +321,9 @@ function answerText(res) {
 
 // `call` is injectable for tests; the live one is the local client behind the sweep GPU lock.
 // `overflow` (design D4, src/search/prior-art-overflow.js): the call used only when the local GPU was busy (isArbiterWait). Live default:
-// the first cloud lane's gateway (Haiku). With an injected `call` and no `overflow`, there is no overflow. The returned function lists the
-// phases that overflowed in .overflowed, so the run can record "model: haiku (overflow)".
+// a cloud lane gateway that answers (Haiku). With an injected `call` and no `overflow`, there is no overflow. The returned function lists the
+// phases that overflowed in .overflowed, so the run can record "model: haiku (overflow)", and why an overflow failed, per phase, in
+// .overflowFailed.
 // Which overflow call a run gets: the one passed in; else, for the live local call (none injected), the live Haiku overflow; else none.
 function overflowFor({ callInjected, overflow, make = () => require('./prior-art-overflow.js').makeOverflowCall() }) {
   if (overflow !== undefined) return overflow;
@@ -333,16 +338,18 @@ function defaultCallModel({ call, overflow } = {}) {
   }
   overflow = overflowFor({ callInjected, overflow });
   const overflowed = [];
+  const overflowFailed = new Map();
   const fn = async (prompt, opts = {}) => {
     const format = opts.phase === 'label' ? LABEL_SCHEMA : QUERY_SCHEMA;
     const phase = opts.phase === 'label' ? 'labelling' : 'query writing';
     const run = overflow
-      ? require('./prior-art-overflow.js').withOverflow(call, overflow, { isBusy: isArbiterWait, onOverflow: () => { if (!overflowed.includes(phase)) overflowed.push(phase); } })
+      ? require('./prior-art-overflow.js').withOverflow(call, overflow, { isBusy: isArbiterWait, onOverflow: () => { if (!overflowed.includes(phase)) overflowed.push(phase); }, onOverflowError: (err) => { overflowFailed.set(phase, oneLine(err && err.message).slice(0, 300) || 'error'); } })
       : call;
     const res = await run({ prompt, think: false, format, temperature: 0.2, numPredict: 2000, source: 'feature_search', allowSideFindings: false });
     return answerText(res);
   };
   fn.overflowed = overflowed;
+  fn.overflowFailed = overflowFailed;
   return fn;
 }
 
@@ -409,7 +416,8 @@ function makeSourceRunners({ execGh, fetchFn, reposRoot, leadsPath, ownerLogin }
       if (!readme) continue;
       const low = readme.toLowerCase();
       if (words.every((w) => low.includes(w))) {
-        rows.push({ name: e.name, url: path.join(reposRoot, e.name), license: null, stars: null, readme: readme.slice(0, README_EXCERPT_CHARS) });
+        const facts = localRepoFacts(path.join(reposRoot, e.name));
+        rows.push({ name: e.name, url: facts.url || path.join(reposRoot, e.name), license: facts.license, stars: null, lastCommit: facts.lastCommit, readme: readme.slice(0, README_EXCERPT_CHARS) });
       }
     }
     return rows;
@@ -597,11 +605,36 @@ function passingResult(file) {
   return m ? m[1] : null;
 }
 
+// Each batch is numbered locally 0..n-1 (the model once answered a batch of rows 114-152 with i=0..38 and every label was
+// thrown away as "not in the batch"); a label is kept only when its number is a row of the batch AND the echoed name is that
+// row's name, so a slipped number leaves a row unlabelled, never mislabelled. Rows a batch left unlabelled are asked again, only
+// those, once and then for as long as each new answer labels at least one more. Labels already given are kept whatever happens later.
+// The model sometimes echoes "repo" for the row "owner/repo" (every label of two searches, 2026-12-13). A name without an owner
+// is that row's name only when no differently named row in the same prompt has that repo name: otherwise a slipped number could
+// put one repo's label on another, so it is discarded.
+const normName = (s) => String(s || '').trim().toLowerCase();
+const repoName = (s) => normName(s).split('/').pop();
+// Is `echoed` the name of names[k]? `names` are the rows shown in the prompt, in its numbering.
+function namesRow(echoed, names, k) {
+  const e = normName(echoed);
+  const own = normName(names[k]);
+  if (e.includes('/')) return e === own;
+  return e === repoName(own) && names.every((n) => repoName(n) !== e || normName(n) === own);
+}
+
+// The label entries of one answer. An answer cut off at the token limit is not valid JSON; its complete entries are still read
+// (the rows after the cut are asked again).
+function parseLabelList(raw) {
+  const out = parseJsonObject(raw);
+  if (out && Array.isArray(out.labels)) return out.labels;
+  return (String(raw || '').match(/\{[^{}]*\}/g) || []).map(parseJsonObject).filter(Boolean);
+}
+
 async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
   const labelled = rows.map((r) => ({ ...r, label: null, reason: null }));
+  const batches = [];
   let batch = [];
   let size = 0;
-  const batches = [];
   rows.forEach((row, i) => {
     const d = describeRow(i, row);
     if (batch.length && size + d.length > LABEL_BATCH_BUDGET_CHARS) {
@@ -609,34 +642,50 @@ async function labelRows(rows, featureText, callModel, featuresRoot, slug) {
       batch = [];
       size = 0;
     }
-    batch.push([i, d]);
+    batch.push(i);
     size += d.length;
   });
   if (batch.length) batches.push(batch);
-  let gpuBusy = false;
-  for (const b of batches) {
+  // Asks the model about the rows at `idx` (global row indexes), numbered 0..n-1 in the prompt. Returns false when the queue is busy.
+  const ask = async (idx) => {
     let raw;
     try {
-      raw = await callModel(buildLabelPrompt(featureText, b.map(([, d]) => d)), { phase: 'label' });
+      raw = await callModel(buildLabelPrompt(featureText, idx.map((g, k) => describeRow(k, rows[g]))), { phase: 'label' });
     } catch (err) {
       if (!isArbiterWait(err)) throw err;
-      gpuBusy = true; // the queue is busy: keep the labels written so far, leave the rest unlabelled
-      break;
+      return false; // the queue is busy: keep the labels written so far, leave the rest unlabelled
     }
     writeRawLog(featuresRoot, slug, 'label', raw);
-    const out = parseJsonObject(raw);
-    const list = out && Array.isArray(out.labels) ? out.labels : [];
-    const inBatch = new Set(b.map(([i]) => i));
-    for (const l of list) {
-      const i = Number(l && l.i);
+    const names = idx.map((g) => rows[g].name);
+    for (const l of parseLabelList(raw)) {
+      const k = Number(l && l.i);
       const label = String((l && l.label) || '').trim().toLowerCase();
-      if (!inBatch.has(i) || !LABELS.includes(label)) continue;
-      labelled[i].label = label;
-      labelled[i].reason = oneLine(l.reason) || 'no reason given';
+      if (!Number.isInteger(k) || k < 0 || k >= idx.length || !LABELS.includes(label) || !namesRow(l.name, names, k)) continue;
+      labelled[idx[k]].label = label;
+      labelled[idx[k]].reason = oneLine(l.reason) || 'no reason given';
     }
+    return true;
+  };
+  const unlabelled = (idx) => idx.filter((g) => !labelled[g].label);
+  let gpuBusy = false;
+  let error = null;
+  try {
+    for (const b of batches) {
+      if (!(await ask(b))) { gpuBusy = true; break; }
+      let left = unlabelled(b);
+      while (left.length) {
+        if (!(await ask(left))) { gpuBusy = true; break; }
+        const still = unlabelled(left);
+        if (still.length === left.length) break; // no progress: the model will not label these
+        left = still;
+      }
+      if (gpuBusy) break;
+    }
+  } catch (err) {
+    error = err; // the caller records it; the labels of the earlier answers stay
   }
   const missing = labelled.filter((r) => !r.label).length;
-  return { labelled, missing, gpuBusy };
+  return { labelled, missing, gpuBusy, error };
 }
 
 function toWriterRow(row) {
@@ -729,7 +778,8 @@ async function runFeatureSearch(opts) {
     }
   } catch (err) {
     // Log the raw answer from the failed call.
-    writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: oneLine(err && err.message) });
+    const overflowNote = err && err.overflowError ? `; haiku overflow failed: ${oneLine(err.overflowError.message).slice(0, 300)}` : '';
+    writeRawLog(featuresRoot, slug, 'queries', queryText, { parseError: `${oneLine(err && err.message)}${overflowNote}` });
     if (isArbiterWait(err)) {
       // The GPU queue was busy: the model never ran. A result the gate already lets through is kept unchanged; otherwise the search is
       // written failed, which the overseer re-runs on its next pass (the gate's search-failed-retry-required).
@@ -749,10 +799,14 @@ async function runFeatureSearch(opts) {
     if (rows.length) {
       await addReadmes(rows, execGh);
       try {
-        const { labelled, missing, gpuBusy } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
+        const { labelled, missing, gpuBusy, error } = await labelRows(rows, featureText, callModel, featuresRoot, slug);
         rows = labelled.map((r) => (r.label ? applyLicenseRule(r) : (gpuBusy ? { ...r, reason: 'not labelled yet (GPU busy)' } : r)));
-        if (gpuBusy) ran.push({ source: 'model', text: `labels: pending (GPU busy), ${missing} of ${rows.length} result(s) not labelled yet` });
-        else if (missing) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
+        // Some rows the model skipped do not fail a partly labelled search (it would search and label everything again);
+        // a search with no label at all, or a model call that threw, is still failed.
+        if (error) ran.push({ source: 'model', text: 'labelling', error: oneLine(error.message).slice(0, 300) || 'error' });
+        else if (gpuBusy) ran.push({ source: 'model', text: `labels: pending (GPU busy), ${missing} of ${rows.length} result(s) not labelled yet` });
+        else if (missing === rows.length) ran.push({ source: 'model', text: 'labelling', error: `the model left ${missing} result(s) unlabelled` });
+        else if (missing) ran.push({ source: 'model', text: `labels: ${missing} of ${rows.length} result(s) not labelled, the model skipped them` });
       } catch (err) {
         ran.push({ source: 'model', text: 'labelling', error: oneLine(err && err.message).slice(0, 300) || 'error' });
       }
@@ -760,6 +814,8 @@ async function runFeatureSearch(opts) {
   }
   // Design D4: say which model steps ran on the Haiku overflow because the local GPU was busy.
   if (callModel.overflowed && callModel.overflowed.length) ran.push({ source: 'model', text: `haiku (overflow) for ${callModel.overflowed.join(', ')}: the local GPU was busy` });
+  // ... and why an overflow that was tried did not answer. No `error` field: the busy handling above alone decides the status.
+  for (const [phase, why] of callModel.overflowFailed || []) ran.push({ source: 'model', text: `haiku overflow failed for ${phase}: ${why}` });
   // Any query or model step that did not complete makes the whole search failed (retried later), never nothing-found.
   if (ran.some((q) => q.error)) status = 'failed';
   else status = rows.length ? 'done' : (longZero ? 'failed' : 'nothing-found');

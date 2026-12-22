@@ -60,27 +60,31 @@ const fetchInFlight = new Map();
 const fetchFailures = new Map();
 
 async function fetchJsonUncached(url, timeoutMs) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  let r;
-  try {
-    r = await fetch(url, { signal: controller.signal });
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let r;
+    try {
+      r = await fetch(url, { signal: controller.signal });
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        continue;
+      }
+      clearTimeout(timeoutId);
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    if (!r.ok) {
+      const message = url + ' -> ' + r.status;
       fetchFailures.set(url, { message, at: Date.now() });
       throw new Error(message);
     }
-    throw e;
-  } finally {
-    clearTimeout(timeoutId);
+    return r.json();
   }
-  if (!r.ok) {
-    const message = url + ' -> ' + r.status;
-    fetchFailures.set(url, { message, at: Date.now() });
-    throw new Error(message);
-  }
-  return r.json();
+  const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  fetchFailures.set(url, { message, at: Date.now() });
+  throw new Error(message);
 }
 
 async function fetchJson(url, { timeoutMs = 8000 } = {}) {
@@ -218,6 +222,7 @@ function severityForTab(tabKey, count) {
 // docs/design-notes/hub-tasks-extraction-plan.md section 5) -- the redirect needs the real leave/enter
 // semantics, not just an activeTab assignment, so it reuses this instead of duplicating it.
 function switchToTab(key) {
+  if (typeof workQueueTabAsked === 'function') workQueueTabAsked(key);   // work-queue-page.js: a tapped queue tab name opens its filter
   bumpRenderGeneration(); // any in-flight render for the tab being left is now stale
   activeTab = key;
   persistActiveTab(key);
@@ -228,6 +233,8 @@ function switchToTab(key) {
   else if (key === 'branches') enterBranchesTab();
   else if (key === 'hygiene') enterHygieneTab();
   else renderMain();
+  // FF-1: nav-usage.js counts an open per tab-open event (and flushes the left tab's visible time).
+  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('dashboard:tab-open', { detail: { tabKey: key } }));
 }
 
 // The tab's label as drawn in the nav: its line icon (nav-icons.js) followed by the label without its old leading emoji. A tab without a known icon

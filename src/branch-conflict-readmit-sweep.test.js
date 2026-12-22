@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -572,4 +573,21 @@ test('gate: a branch_merged event with base unchanged and deadline not reached i
   await run(w, t0 + 90 * 1000, { fsImpl: c.impl, env: RECON, requeue: async () => ({ ok: true }) });
   assert.equal(c.doneListings(), 2, 'the merge event forced a listing');
   assert.equal(scanOf(w).skipped, undefined);
+});
+
+test('journal mode: a merge event calls the wiki index handler in its own process, and a handler that throws does not stop the sweep', async (t) => {
+  const onMerge = require('./wiki-index/on-merge.js');
+  const real = onMerge.onBranchMerged;
+  t.after(() => { onMerge.onBranchMerged = real; });
+  const calls = [];
+  onMerge.onBranchMerged = async (repoRoot, options) => { calls.push([repoRoot, options.pipelineDir, options.detach]); throw new Error('planted'); };
+  const w = quietWorld();
+  const t0 = Date.now();
+  await run(w, t0, {});
+  assert.equal(calls.length, 0, 'no merge event, no call');
+  w.commitOnMain('a.txt', 'one\nTWO-main\nthree\n');
+  merged(w);
+  const out = await run(w, t0 + MIN, {});
+  assert.deepEqual(calls, [[w.repo, w.pipelineDir, true]]);
+  assert.equal(out.observed.length, 1, 'the sweep went on');
 });

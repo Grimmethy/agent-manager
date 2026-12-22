@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // CLI-level tests for the recorded tool/command output section of get-grounding-source.js.
 // Runs the real script against fixture task JSON and checks the RECORDED TOOL/COMMAND OUTPUT

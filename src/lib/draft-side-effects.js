@@ -35,8 +35,10 @@ function taskWantsDependencyChange(task) {
 // runGit(args, cwd) -> stdout, the same helper the capture sites already use.
 // Returns { excluded: [paths] }. Never throws for the unstage step: a failure to unstage one path must not
 // lose the whole diff, so it is skipped and reported by omission.
-function stageDraftChanges({ worktreeDir, runGit, task }) {
-  runGit(['add', '-A'], worktreeDir);
+// onlyPaths (optional): the files the caller itself just wrote; staging is then limited to them instead of the whole tree.
+function stageDraftChanges({ worktreeDir, runGit, task, onlyPaths }) {
+  if (Array.isArray(onlyPaths) && onlyPaths.length > 0) runGit(['add', '-A', '--', ...onlyPaths], worktreeDir);
+  else runGit(['add', '-A'], worktreeDir);
   if (taskWantsDependencyChange(task)) return { excluded: [] };
   let staged = [];
   try {

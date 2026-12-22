@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Verifies that checkDirtyState's leftover-temp sweep removes the exact `.candidate-<id>-temp`
 // files writeCandidateDoc (src/atomic-apply-commit.js) creates, and leaves finals and unrelated

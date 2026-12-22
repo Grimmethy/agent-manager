@@ -35,11 +35,13 @@
 // writes the updated task JSON back to the SAME path it was given, in place, exactly like
 // apply-task.js leaves file-moving to its own caller.
 
+const { namedFileSizes, stackedFileReader } = require('./named-file-sizes.js');
 const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection } = require('./plan-principles.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate } = require('./plan-principles.js');
+const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { resolveAcceptanceCriteria, parseCriteriaBlock } = require('./acceptance-criteria.js');
 const { filterCriteriaForSandbox } = require('./lib/draft-sandbox.js');
@@ -55,6 +57,7 @@ const { checkTask: checkAlreadyExists } = require('./already-exists-check.js'); 
 const { detectSerialIntent } = require('./serial-intent.js');
 const {
   beginDraftAttempt, recordPlan, recordImplement, recordCritique, recordOrient, recordPlanCritique, recordTier, finalizeDraftAttempt,
+  isCappedText,
 } = require('./draft-attempt-record.js');
 const { appendTierWorkLog, pruneWorkLogs } = require('./work-log.js');
 const { providerFor, labelFor, resolveModelProfile } = require('./model-provider.js');
@@ -599,21 +602,17 @@ function planIsThin(text) {
   return numberedSteps < 2;
 }
 
-// The best plan a PRIOR attempt on this same task already produced: newest non-degenerate,
-// non-thin draftAttempts[].plan.text, else task.lastGoodPlan (kept outside the
-// draftAttempts array precisely so draft-attempt-record.js's collapse of old records can't
-// drop it). null when there is nothing worth reusing. During runPlanPass the current
-// attempt is not yet on task.draftAttempts, so this only ever sees earlier attempts.
+// The best plan a PRIOR attempt on this same task already produced: task.lastGoodPlan (kept whole, and overwritten by the plan the
+// principles gate accepted), else the newest non-degenerate, non-thin draftAttempts[].plan.text. An attempt's text is recorded BEFORE that
+// gate and cut at PLAN_TEXT_CAP, so it can be the rejected roll or have lost its tail; a cut plan is never reused, from either place.
+// null when there is nothing worth reusing.
 function bestPriorPlan(task) {
+  const usable = (text) => typeof text === 'string' && !isCappedText(text) && !planIsThin(text);
+  if (task && usable(task.lastGoodPlan)) return task.lastGoodPlan;
   const attempts = Array.isArray(task && task.draftAttempts) ? task.draftAttempts : [];
   for (let i = attempts.length - 1; i >= 0; i--) {
     const plan = attempts[i] && attempts[i].plan;
-    if (plan && !plan.degenerate && typeof plan.text === 'string' && !planIsThin(plan.text)) {
-      return plan.text;
-    }
-  }
-  if (task && typeof task.lastGoodPlan === 'string' && !planIsThin(task.lastGoodPlan)) {
-    return task.lastGoodPlan;
+    if (plan && !plan.degenerate && usable(plan.text)) return plan.text;
   }
   return null;
 }
@@ -751,7 +750,7 @@ async function attemptSeedReroll({
     reRolled = true;
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
-    const reRoll = await callPlan(RETRY_TEMPERATURE);
+    const reRoll = await callPlan(RETRY_TEMPERATURE, NOT_A_PLAN_NOTE);
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reRoll, source: task.source, stage: 'plan' });
     }
@@ -831,7 +830,8 @@ async function runHarnessSearchStep(task, projectSearchFetch, archImportFetch) {
 function buildCallPlan(task, {
   maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt, planNumPredict, researchPlanTools, allowEmptyPlan,
 }) {
-  const callPlan = (temperature = 0.4) => maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: planPrompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
+  // note: why the previous reply is being asked for again; the plain first call passes none.
+  const callPlan = (temperature = 0.4, note = '') => maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: note ? `${planPrompt}\n\n${note}` : planPrompt, think: profileSupportsThink, temperature, numPredict: planNumPredict, allowEmpty: allowEmptyPlan, source: task.source, taskId: task.id, stage: 'plan', isDraft: true, ...researchPlanTools }), 'plan');
   return { callPlan, planLen };
 }
 
@@ -921,11 +921,11 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
     // from a prior implement pass. Without this, a task re-routed to plan carries its
     // old infra-error/design-question/budget-exhausted classification and the plan pass
     // output gets misclassified as infra-error on re-entry. The BLOCKER-TYPE line is
-    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+    // embedded in blockedReason as a line matching /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
     // strip that line (and the trailing newline) so the new degenerate-plan reason is
     // the only content.
     if (typeof task.blockedReason === 'string') {
-      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+      const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
       task.blockedReason = task.blockedReason
         .split('\n')
         .filter(line => !BLOCKER_TYPE_RE.test(line))
@@ -971,6 +971,9 @@ function reusePriorPlanForContinuation(task, attempt) {
   if (resolveSourceName(task) !== 'adhoc' || task.isAgenticContinuation !== true || task._planCritiqueRevised) return false;
   const plan = bestPriorPlan(task);
   if (!plan || parseCriteriaBlock(plan).length === 0) return false;
+  // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
+  const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
+  if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
   task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
   task.lastGoodPlan = plan;
   if (process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE !== 'false') applyPlanAcceptanceCriteria(task);
@@ -1116,6 +1119,10 @@ async function runPlanPass(task, {
   // task names + a grep on its identifiers -- so it stops inventing paths/symbols.
   // Deterministic, no LLM. Kill switch AGENT_MANAGER_ADHOC_PLAN_GROUNDING=false.
   let grounding = null;
+  if (substanceGated) {
+    const sizeRepo = getConfig().repoRoot;
+    task._fileSizes = namedFileSizes([task.title, task.promptContext && task.promptContext.rawText], { repoRoot: sizeRepo, readFile: stackedFileReader(task, sizeRepo) }).lines;
+  }
   if (substanceGated && process.env.AGENT_MANAGER_ADHOC_PLAN_GROUNDING !== 'false') {
     try { grounding = buildPlanGrounding(task); } catch (err) { console.warn(`[adhoc-plan] buildPlanGrounding failed, proceeding without grounding | task=${task.id} | ${err.message} | ${err.stack}`); grounding = null; }
     if (grounding) {
@@ -1266,8 +1273,9 @@ async function runPlanPass(task, {
   if (principles) {
     const gate = await enforcePrinciples(task, {
       loaded: principles, planText: acceptedPlanText, appendHistoryEvent, isThin: planIsThin,
-      replan: async () => {
-        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt), planNumPredict, researchPlanTools, allowEmptyPlan });
+      repoRoot: task.generatedForRepoRoot || getConfig().repoRoot,
+      replan: async (problem) => {
+        const again = buildCallPlan(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, planPrompt: sendBackPrompt(planPrompt, problem), planNumPredict, researchPlanTools, allowEmptyPlan });
         const startedAt = new Date().toISOString();
         const startMs = Date.now();
         const second = await again.callPlan(RETRY_TEMPERATURE);
@@ -1754,6 +1762,42 @@ async function runImplementPass(task, ctx, { recordModelCall, attempt }) {
   }
   if (decomposeGate && decomposeGate.verdict === 'blocked') {
     const blockedReason = String(decomposeGate.reason || '(no detail)').slice(0, 500);
+    recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
+    appendHistoryEvent(task, 'blocked', blockedReason);
+    task.blockedStage = 'review';
+    task.blockedReason = blockedReason;
+    task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+    task.priorRejectionFeedback.push(blockedReason);
+    return { done: true, result: { succeeded: true, blocked: true, blockedReason } };
+  }
+  // Decomposition coverage (chain step 2): checkDecompositionCoverage (src/decompose-structure-check.js) runs at this gate on every draft that parses
+  // as a sub-task array. A miss re-asks the model ONCE through the same local call path the implement retries use, naming the uncovered items.
+  // The re-ask is inline with no loop, so it adds no counter and no flag. If the re-ask still misses it is blocked below, and the existing
+  // reject-retry loop (localRejectCount against MAX_LOCAL_REJECT_RETRIES) decides any further attempt. A throwing checker is advisory.
+  let coverageMiss = null;
+  try {
+    const checker = require('./decompose-structure-check.js');
+    const pieces = checker.parseSubTaskArray(task.implementResponse);
+    if (Array.isArray(pieces)) {
+      const taskText = (task.promptContext && task.promptContext.rawText) || task.rawText || '';
+      coverageMiss = checker.checkDecompositionCoverage(taskText, pieces);
+      if (coverageMiss && coverageMiss.verdict === 'blocked') {
+        const correction = `Your previous answer did not cover every numbered item of the task. ${coverageMiss.reason} Rewrite the sub-task array so that every numbered item is named by at least one piece's covers array.`;
+        task.priorRejectionFeedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
+        task.priorRejectionFeedback.push(correction);
+        const retryResult = await ctx.maybeLocked(ctx.resolvedCallIsLocal, () => ctx.resolvedLocalCall({ prompt: `${implPrompt}\n\n${correction}`, think: ctx.profileSupportsThink && !implNoThink, temperature: RETRY_TEMPERATURE, numPredict: implNumPredict, numCtx: implNumCtx, allowEmpty: allowEmptyImplement, source: task.source, taskId: task.id, stage: 'implement-retry', isDraft: true }), 'implement-retry');
+        if (!retryResult.degenerate) task.implementResponse = retryResult.response;
+        appendHistoryEvent(task, 'implement-retry', `coverage miss -- retried once naming the uncovered item${retryResult.degenerate ? ' (retry degenerate, original answer kept)' : ''}`);
+        const retryPieces = checker.parseSubTaskArray(task.implementResponse);
+        coverageMiss = Array.isArray(retryPieces) ? checker.checkDecompositionCoverage(taskText, retryPieces) : null;
+      }
+    }
+  } catch (e) {
+    if (isForgePause(e)) throw e;   // the Forge family holds the GPU: pause the whole draft, never degrade to advisory
+    coverageMiss = null;
+  }
+  if (coverageMiss && coverageMiss.verdict === 'blocked') {
+    const blockedReason = String(coverageMiss.reason || '(no detail)').slice(0, 500);
     recordImplement(attempt, { text: task.implementResponse, attempts: implResult.attempts, note: blockedReason });
     appendHistoryEvent(task, 'blocked', blockedReason);
     task.blockedStage = 'review';

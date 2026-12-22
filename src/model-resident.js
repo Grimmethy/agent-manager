@@ -9,6 +9,7 @@
 // old behaviour (send the request anyway).
 const sfl = require('./single-flight-lock.js');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { NEVER_EXPIRE } = require('./keep-alive.js');
 
 const WARM_LOCK_KEY = 'model-warmup';
@@ -36,6 +37,7 @@ function isResident(models, model, numCtx) {
 
 async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post = postJson, withLock = sfl.withLock, now = Date.now, log = console.error }) {
   if (!instancesDir || !model || !url) return { skipped: 'not-configured' };
+  if (/^claude[-:]/i.test(model)) return { skipped: 'cloud-model' };   // nothing to load: a warm-up would only spend a request and queue every lane on one lock
   const key = `${url}|${model}|${numCtx || ''}`;
   if ((cache.get(key) || 0) > now()) return { resident: true, waitedMs: 0, cached: true };
   const first = await readPs(url, fetchFn);
@@ -48,7 +50,7 @@ async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post 
       if (again && isResident(again, model, numCtx)) return;
       await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
         model, prompt: 'hi', stream: false, keep_alive: NEVER_EXPIRE, options: { num_ctx: numCtx, num_predict: 1 },
-      }, WARM_REQUEST_TIMEOUT_MS);
+      }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }));
     }, WARM_LOCK_KEY, { skipPriorityBackoff: true });
   } catch (e) {
     log(`[model-resident] warm-up of ${model} did not complete (${e.message}); sending the request anyway`);

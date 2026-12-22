@@ -51,7 +51,7 @@ fi
 # Dirty-clone quarantine (2026-11-25): the apply clone used to refuse outright when the
 # working tree had uncommitted changes, parking every approved task in queue/blocked/ with
 # no path back until a human noticed. Now we stash the dirty state under a recognisable
-# label, log the quarantine, and let the apply continue on a clean tree. The stash is
+# label, log the quarantine, and let the apply continue on a clean tree (tracked changes only: untracked files stay in place). The stash is
 # recoverable (`git stash list` shows the entry, `git stash pop` restores it) and never
 # discards anything -- a true reset would be reckless against someone's in-progress edits.
 # Only applies to the dedicated apply clone (AGENT_MANAGER_APPLY_REPO_ROOT when set, else
@@ -69,12 +69,23 @@ quarantine_dirty_clone() {
   if [[ -z "$status" ]]; then
     return 0  # clean, nothing to do
   fi
+  # 2026-12-15 (owner decision): untracked files are NEVER stashed. An app that keeps its own content as untracked
+  # files in its checkout (AuthorForge books, 2026-12-09) had them swept into a stash and looked lost for five days.
+  # Only tracked changes are stashed; untracked files stay exactly where they are, and the notice below says so.
+  local untracked tracked
+  untracked="$(printf '%s\n' "$status" | grep -c '^??')"
+  tracked="$(printf '%s\n' "$status" | grep -vc '^??')"
+  if [[ "$untracked" -gt 0 ]]; then
+    printf '[apply-task] quarantine: %s untracked path element(s) in %s left in place (not stashed, nothing moved); the owner decides about them:\n' "$untracked" "$repo" >&2
+    printf '%s\n' "$status" | grep '^??' | head -20 | sed 's/^/[apply-task]   /' >&2
+  fi
+  if [[ "$tracked" -eq 0 ]]; then
+    return 0  # only untracked files: nothing to stash
+  fi
   local stash_msg="agent-manager dirty-apply-clone quarantine $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  printf '[apply-task] quarantine: stashing %s dirty path element(s) in %s as %s\n' \
-    "$(printf '%s' "$status" | wc -l)" "$repo" "$stash_msg" >&2
-  git -C "$repo" stash push -u -m "$stash_msg" >/dev/null 2>&1
-  if [[ $? -eq 0 ]]; then
-    printf '[apply-task] quarantine: working tree clean, stash ref: %s\n' "$stash_msg" >&2
+  printf '[apply-task] quarantine: stashing %s tracked change(s) in %s as %s\n' "$tracked" "$repo" "$stash_msg" >&2
+  if git -C "$repo" stash push -m "$stash_msg" >/dev/null 2>&1; then
+    printf '[apply-task] quarantine: tracked changes stashed (git stash pop restores them), stash ref: %s\n' "$stash_msg" >&2
   else
     printf '[apply-task] quarantine: git stash push failed, leaving dirty state in place\n' >&2
   fi
@@ -194,6 +205,15 @@ fi
 if [[ ${#files[@]} -eq 0 ]]; then
   printf '[apply-task] nothing to do: no approved tasks in %s.\n' "$APPROVED_DIR"
   exit 0
+fi
+
+# Critical-first (FF-19): critical records are applied before the rest; with nothing critical the order is unchanged.
+# src/apply-order.js reads the critical list through src/critical-state.js. If it fails, the filename order is kept.
+if [[ ${#files[@]} -gt 1 ]]; then
+  ordered_files="$(node "${REPO_DIR}/src/apply-order.js" --order "${files[@]}")" || ordered_files=""
+  if [[ -n "$ordered_files" ]]; then
+    mapfile -t files <<< "$ordered_files"
+  fi
 fi
 
 mkdir -p "$DONE_DIR" "$BLOCKED_DIR" "$AWAITING_CONFIRM_DIR" "$COORDINATING_DIR"
@@ -359,7 +379,19 @@ for file in "${other_files[@]}"; do
   # Checked before succeeded/failed: it reports succeeded:false but is neither.
   coordinating="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.coordinating?"true":"false")}catch(e){console.log("false")}')"
 
-  if [[ "$coordinating" == "true" ]]; then
+  # A split request that became the last step of its chain goes back to adhoc/ (it waits there on the step before it).
+  requeue="$(printf '%s' "$result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(o.requeue?"true":"false")}catch(e){console.log("false")}')"
+
+  # Applied locally, push pending (or a transient remote failure): apply-task.js left status 'retryable', so the file stays in approved/ and the next pass tries again.
+  if [[ "$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status==="retryable"?"1":"0")}catch(e){process.stdout.write("0")}' "$file")" == "1" ]]; then
+    printf '[apply-task] %s: left in approved/ for retry (push pending or remote unreachable) -> %s\n' "$task_id" "$result" >&2
+    continue
+  fi
+
+  if [[ "$requeue" == "true" ]]; then
+    move_task_file_locked "$task_id" "$file" "${QUEUE_DIR}/adhoc/${task_id}.json"
+    printf '[apply-task] %s: cut into a chain, back in adhoc -> %s\n' "$task_id" "$result"
+  elif [[ "$coordinating" == "true" ]]; then
     move_task_file_locked "$task_id" "$file" "${COORDINATING_DIR}/${task_id}.json"
     printf '[apply-task] %s: coordinating sub-tasks -> %s\n' "$task_id" "$result"
   elif [[ "$needs_confirmation" == "true" ]]; then

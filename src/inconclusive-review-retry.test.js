@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The real sweep on inconclusive-review records (see lib/inconclusive-review-retry.js).
 

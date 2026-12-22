@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for scripts/export-repo-bundle.sh (multi-node plan, piece 8a): real git repos in temp dirs, the script run with spawnSync.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

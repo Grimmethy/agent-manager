@@ -458,6 +458,33 @@ function withApplyLock(fn) {
   }
 }
 
+// Debian and Ubuntu put the plain `cargo`/`rustc` only in /usr/lib/rust-X.Y/bin (/usr/bin has just the versioned names). The newest
+// complete toolchain there, or null. /usr is already bound read-only, so this binds nothing new.
+function rustToolchainBin(libDir = '/usr/lib') {
+  let names;
+  try { names = fs.readdirSync(libDir); } catch { return null; }
+  return names
+    .map((name) => /^rust-(\d+)\.(\d+)$/.exec(name))
+    .filter(Boolean)
+    .sort((a, b) => (b[1] - a[1]) || (b[2] - a[2]))
+    .map((m) => path.join(libDir, m[0], 'bin'))
+    .find((bin) => ['cargo', 'rustc'].every((tool) => fs.existsSync(path.join(bin, tool)))) || null;
+}
+
+// The sandboxed shell's whole environment. Explicit because --clearenv wipes it, and bash does not export its default PATH, so without
+// this every child (node, touch, ...) saw no PATH.
+function sandboxShellEnv(libDir) {
+  const env = { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' };
+  const rustBin = rustToolchainBin(libDir);
+  if (rustBin) {
+    env.PATH += `:${rustBin}`;
+    // rustc links with `cc`, a link into /etc/alternatives, which the sandbox does not have. Name gcc, which lives under /usr.
+    const arch = { x64: 'X86_64', arm64: 'AARCH64' }[process.arch];
+    if (arch) env[`CARGO_TARGET_${arch}_UNKNOWN_LINUX_GNU_LINKER`] = 'gcc';
+  }
+  return env;
+}
+
 function runBashTool(a, b) {
   const { roots: allowedRoots, args } = rootsAndArgs(a, b);
   const { command, readOnly } = args;
@@ -493,8 +520,7 @@ function runBashTool(a, b) {
       ? ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...realRoots]
       : ['/usr', '/bin', '/lib', '/lib64', '/etc/resolv.conf', '/etc/ssl', ...siblingRoots],
     writableBinds: readOnly ? [] : realRoots,
-    // Explicit PATH and LANG only: --clearenv wipes the sandbox env, and bash does not export its default PATH, so without this every child (node, touch, ...) saw no PATH.
-    env: { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' },
+    env: sandboxShellEnv(),
   });
   if (!wrapped.available) {
     // Fails CLOSED here, not open -- unlike the Claude adhoc path (a hardening layer on
@@ -522,4 +548,4 @@ function runBashTool(a, b) {
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS };

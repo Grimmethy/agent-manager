@@ -14,6 +14,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const os = require('os');
 const path = require('path');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const inflightLock = require('./model-inflight-lock.js');
 const gpuCapacity = require('./gpu-capacity.js');
 const gpuGuard = require('./gpu-guard.js');
@@ -299,22 +300,23 @@ function withoutThink(body) {
   void think;
   return rest;
 }
-async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED }) {
+async function postGenerate({ url, body, timeoutMs, headers, post = postJson, unsupported = THINK_UNSUPPORTED, gpuClass }) {
+  const lease = gpuClass ? [{ cls: gpuClass }] : []; // the arbiter class of this call; none = postJson's own default
   const key = `${url}|${body.model}`;
   const target = `${url}/api/generate`;
   const sent = (body.think && unsupported.has(key)) ? withoutThink(body) : body;
   try {
-    return await post(target, sent, timeoutMs, headers);
+    return await post(target, sent, timeoutMs, headers, ...lease);
   } catch (e) {
     if (sent.think && isThinkUnsupportedError(e)) {
       unsupported.add(key);
-      return post(target, withoutThink(sent), timeoutMs, headers);
+      return post(target, withoutThink(sent), timeoutMs, headers, ...lease);
     }
     throw e;
   }
 }
 
-async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post } = {}) {
+async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post, gpuClass, consumer, taskId, taskClass } = {}) {
   // Forge exclusion (2026-10-14): never START a model call while PromptForge's comfyui-lease is held -- it would reload the model
   // PromptForge just evicted. Checked here, before any prompt building, in-flight lock or network I/O. See gpu-guard.js ForgePauseError.
   // A lease may be scoped to certain endpoints (gpu-guard.js leaseHeldFor): only a call to a leased card is refused, the other cards' lanes carry on.
@@ -404,8 +406,10 @@ async function callOnce({ prompt, images, think = true, temperature = 0.4, numCt
   // A/B eval harness, don't have a real task) -- falls through to TokenFold's own
   // default/global scope when omitted, same as it always did before this existed.
   if (source) tokenFoldHeaders['X-TokenFold-Scope'] = source;
+  // FF-1/1b: stamp who made this call (consumer, task id, task class) for the gateway ledger.
+  Object.assign(tokenFoldHeaders, usageHeaders({ consumer, taskId, taskClass, source }));
   try {
-    const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post });
+    const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post, gpuClass });
     localThroughput.recordSample(instancesDir, { evalCount: result.eval_count, evalDurationNs: result.eval_duration, endpoint: OLLAMA_URL, model: lockModel });
     emitter.emit('local-model-ready');
     // 2026-08-23, Grimmethy: "we need a way to differentiate 'working' from 'loading'...
@@ -488,7 +492,7 @@ const PER_CALL_TIMEOUT_CEILING_MS = 300_000;
 // mechanism this passes through). This is the "revisit this reasoning first" the
 // incident doc itself requires before exceeding its ceiling, not a silent bump.
 const P40_PER_CALL_TIMEOUT_CEILING_MS = 900_000;
-const ENV_TIMEOUT_MS_OVERRIDE = Number(process.env.LOCAL_TIMEOUT_MS || process.env.ORNITH_TIMEOUT_MS) || null;
+const ENV_TIMEOUT_MS_OVERRIDE = require('./client-silence.js').silenceOverrideMs(process.env);
 
 // The per-call ceiling this endpoint's calls run under: one place, so the timeout above and the truncation escalation below cannot drift apart.
 function perCallCeilingMs() {
@@ -770,7 +774,7 @@ const VOTE_FORMAT = {
   required: ['verdict', 'reasoning'],
 };
 
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, format = VOTE_FORMAT, temperature = 0.2, source, model, numCtx, numPredict, taskId, stage, determinism = true, contextIsolation = true }) {
   // 2026-12-07: the defaults are TRUE because every caller of THIS majorityVote is the local model path, which the tri-state rule (34e579fa6)
   // itself says declares both properties. With null defaults no caller passed them, so every vote was excluded: 0/3 real votes on every
   // review, staleness flag, auto-confirm and triage vote since 2026-12-05 08:43. A caller that cannot vouch for a vote passes false or null.
@@ -784,7 +788,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
   for (let i = 0; i < n; i++) {
     let result;
     try {
-      result = await call({ prompt, think: false, format: VOTE_FORMAT, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
+      result = await call({ prompt, think: false, format, temperature, source, model, numCtx, numPredict, taskId, stage, allowSideFindings: false }, 1);
     } catch (e) {
       if (gpuGuard.isForgePause(e)) throw e;   // the Forge family took the GPU mid-vote: abandon the whole vote (never tally the partial one)
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own

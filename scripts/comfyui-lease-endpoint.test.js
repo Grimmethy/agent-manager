@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // comfyui_lease_held (agent-manager-common.sh) is the shell twin of gpu-guard.js. With an endpoint argument it must give the SAME answer as
 // leaseHeldFor for every lease shape, because the worker and reviewer daemons use the shell one to yield their ticks while local-client.js uses the

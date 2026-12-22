@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-12: a lane works its dispatch entry in THAT ENTRY'S OWN project (dispatch_claim_tick in scripts/local-worker.sh, src/dispatch-tick.js).
 // Run for real in a sandbox like scripts/local-worker-borrow.test.js: two throwaway registered projects (A = the lane's home, B = another
@@ -13,6 +14,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
+const { guardLane } = require('./test-lane-guard.js');
 
 const SCRIPT = path.join(__dirname, 'local-worker.sh');
 // An idle lane waits for a pending/adhoc change (scripts/wake-common.sh, 120 s fallback); the FF-13 tests need several ticks in a row.
@@ -69,7 +71,7 @@ const waitFor = async (fn, ms = 60000) => {
 function startLane(sb, extraEnv = {}) {
   const logPath = path.join(sb.root, 'lane.log');
   const fd = fs.openSync(logPath, 'a');
-  const child = spawn('bash', [SCRIPT, 'worker-x'], { detached: true, stdio: ['ignore', fd, fd], env: { ...sb.homeEnv, ...extraEnv } });
+  const child = guardLane(spawn('bash', [SCRIPT, 'worker-x'], { detached: true, stdio: ['ignore', fd, fd], env: { ...sb.homeEnv, ...extraEnv } }));
   fs.closeSync(fd);
   return { child, log: () => { try { return fs.readFileSync(logPath, 'utf8'); } catch { return ''; } } };
 }
@@ -169,6 +171,40 @@ test('the dispatched --once tick claims nothing when its task is not claimable t
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout + r.stderr, /dispatch queue: missing is not claimable in .* this tick -- claiming nothing/);
   assert.ok(fs.existsSync(path.join(sb.B, 'queue', 'pending', 'aaa-other.json')));
+});
+
+function adhocTask(dir, id, extra = {}) {
+  fs.writeFileSync(path.join(dir, 'queue', 'adhoc', `${id}.json`), JSON.stringify({ id, domain: 'adhoc', source: 'manual', title: id, promptContext: { rawText: id }, ...extra }));
+}
+
+test('a ready task still in adhoc/ of ANOTHER project is moved to pending/ by the offer and claimed in the same tick', async () => {
+  const sb = sandbox();
+  adhocTask(sb.B, 'ready-adhoc');
+  task(sb.A, 'home-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('ready-adhoc', sb.repoB)]));
+  const lane = startLane(sb);
+  try {
+    assert.ok(await waitFor(() => /claiming ready-adhoc\.json/.test(lane.log()) && /claiming home-task\.json/.test(lane.log())), `log:\n${lane.log()}`);
+    assert.match(lane.log(), /ready-adhoc was ready in adhoc\/ of .*\/B -- moved to pending\//);
+    const first = lane.log().indexOf('claiming ready-adhoc.json');
+    assert.ok(first < lane.log().indexOf('claiming home-task.json'), 'claimed by the tick the offer arrived in');
+    assert.doesNotMatch(lane.log(), /ready-adhoc is not claimable/);
+    assert.ok(!fs.existsSync(path.join(sb.B, 'queue', 'adhoc', 'ready-adhoc.json')));
+  } finally { stop(lane.child); }
+});
+
+test('an adhoc task with an unmet dependency stays in adhoc/: its entry is released and the next entry is worked', async () => {
+  const sb = sandbox();
+  adhocTask(sb.B, 'waiting-adhoc', { dependsOn: ['not-finished'] });
+  task(sb.B, 'second-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('waiting-adhoc', sb.repoB), entry('second-task', sb.repoB)]));
+  const lane = startLane(sb);
+  try {
+    assert.ok(await waitFor(() => /waiting-adhoc is not claimable by this lane in .* \(queue\/adhoc\) -- released/.test(lane.log()) && /claiming second-task\.json/.test(lane.log())), `log:\n${lane.log()}`);
+    assert.doesNotMatch(lane.log(), /waiting-adhoc was ready|working waiting-adhoc/);
+    assert.ok(fs.existsSync(path.join(sb.B, 'queue', 'adhoc', 'waiting-adhoc.json')));
+    assert.ok(!fs.existsSync(path.join(sb.B, 'queue', 'pending', 'waiting-adhoc.json')));
+  } finally { stop(lane.child); }
 });
 
 test('no dispatch queue file: today\'s behaviour, the lane claims its home work', async () => {
@@ -280,19 +316,6 @@ test('a lane with an active pin never consults the dispatch queue (the pin wins)
     assert.doesNotMatch(lane.log(), /dispatch queue: working/);
     assert.equal(JSON.parse(fs.readFileSync(sb.queueFile, 'utf8'))[0].claimedBy, undefined);
     assert.ok(fs.existsSync(path.join(sb.B, 'queue', 'pending', 'far-task.json')));
-  } finally { stop(lane.child); }
-});
-
-test('an entry whose task still sits in adhoc/ is passed over (released) until that project seeds it; the lane goes on with its home work', async () => {
-  const sb = sandbox();
-  fs.writeFileSync(path.join(sb.B, 'queue', 'adhoc', 'adhoc-task.json'), JSON.stringify({ id: 'adhoc-task', domain: 'adhoc', source: 'manual', title: 't', promptContext: {} }));
-  task(sb.A, 'home-task');
-  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('adhoc-task', sb.repoB)]));
-  const lane = startLane(sb);
-  try {
-    const ok = await waitFor(() => /adhoc-task is not claimable by this lane in .* \(queue\/adhoc\) -- released/.test(lane.log()) && /claiming home-task\.json/.test(lane.log()));
-    assert.ok(ok, lane.log());
-    assert.equal(JSON.parse(fs.readFileSync(sb.queueFile, 'utf8'))[0].claimedBy, undefined);
   } finally { stop(lane.child); }
 });
 

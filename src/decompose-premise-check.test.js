@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -80,6 +81,33 @@ test('two overshooting line refs against the same file collapse into one finding
   };
   const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn: () => 100 });
   assert.equal(result.findings.length, 1);
+});
+
+test('suppresses when another named file covers the cited line (HUB0181-04 shape)', () => {
+  // "In src/short.js line 100, and also update src/long.js around line 50"
+  // The "line 100" is nearest to src/short.js, but short.js is only 10 lines.
+  // src/long.js has 100 lines and is mentioned in the same text, so the citation
+  // should be attributed to it, not flagged as stale.
+  const task = {
+    promptContext: {
+      decomposedFrom: 'p',
+      rawText: 'In src/short.js line 100, and also update src/long.js around line 50',
+    },
+  };
+  const lineCountFn = (repoRoot, relPath) => {
+    if (relPath === 'src/short.js') return 10;
+    if (relPath === 'src/long.js') return 100;
+    return null;
+  };
+  const result = detectStaleDecomposePremise(task, { repoRoot: '/repo', lineCountFn });
+  assert.ok(result, 'should return a result object');
+  assert.equal(result.stale, false, 'no stale flag when another named file covers the line');
+  assert.equal(result.findings.length, 0, 'no findings');
+  assert.ok(result.suppressions.length >= 1, 'at least one suppression recorded');
+  const otherCoversSupp = result.suppressions.find((s) => s.reason === 'other-named-file-covers');
+  assert.ok(otherCoversSupp, 'should have an other-named-file-covers suppression');
+  assert.equal(otherCoversSupp.path, 'src/long.js');
+  assert.equal(otherCoversSupp.lineRef, 100);
 });
 
 test('null on a task with no promptContext/rawText at all', () => {

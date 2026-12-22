@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The per-item claim in scripts/review-runner.sh (two review daemons share queue/review/). The functions are lifted out of the script between their
 // markers and run in a real bash, so this tests the shipped code, not a copy.

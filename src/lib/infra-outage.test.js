@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/lib/infra-outage.js. Pure helpers only: no network, no model host, no real HOME.
 
@@ -7,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { classifyError, backoffDelayMs, formatGiveUpText } = require('./infra-outage.js');
+const { classifyError, reviewTextIsInfra, backoffDelayMs, formatGiveUpText } = require('./infra-outage.js');
 
 let savedHome;
 let tmpHome;
@@ -72,4 +73,16 @@ test('5xx, transport codes, and timeouts classify as infra', () => {
   assert.equal(classifyError({ code: 'ECONNREFUSED' }), 'infra');
   assert.equal(classifyError({ code: 'ECONNRESET' }), 'infra');
   assert.equal(classifyError(new Error('request timeout')), 'infra');
+});
+
+test('review text: a REJECT verdict is never an outage, even when it names timeouts or limits', () => {
+  assert.equal(reviewTextIsInfra('REJECT [category: plan-gap] no self-re-arming setTimeout'), false);
+  assert.equal(reviewTextIsInfra('  REJECT: the plan limit in the request is wrong'), false);
+});
+
+test('review text: a failed call that names an outage still counts as one', () => {
+  assert.equal(reviewTextIsInfra('review request timeout after 120000 ms'), true);
+  assert.equal(reviewTextIsInfra('review call failed: status 429 plan limit reached'), true);
+  assert.equal(reviewTextIsInfra('Reviewer rejected piece 2: it edits line 429 of src/foo.js'), false);
+  assert.equal(reviewTextIsInfra(''), false);
 });

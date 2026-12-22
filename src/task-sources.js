@@ -16,7 +16,6 @@ const { generationThrottled, makeGenerationBlocker, liveLaneCount } = require('.
 const path = require('path');
 const crypto = require('crypto');
 const { execSync, execFileSync } = require('child_process');
-const { detectDefaultBranch } = require('./git-runner.js');
 const { registerTaskSource, getRegisteredSources, getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
 const { reasoningTierFor } = require('./model-provider.js');
 const { sourceEligibleHere } = require('./lib/source-scope.js');
@@ -26,11 +25,12 @@ const { findExistingWorkForEntry, linkEntryToExistingWork } = require('./brain-d
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { writeJsonAtomicSync: writeBrainDumpAtomic } = require('./atomic-write.js');
 const { rotationDemoted } = require('./premium-rotation.js');
-const { readCritical, isCritical, compareCritical } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
+const { readCritical, readCriticalList, isCritical, compareCritical, criticalRank, compareCriticalRank } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
 const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the claim order's band rule, shared with next-claimable-task.js (FF-1/1d)
-const { isSilentNoop } = require('./silent-noop.js'); // a noop that built nothing never releases dependents (shared with hub-priority.js)
+const { dependencyState, defaultReleaseSignals, isEmptyImplementedNoop, findMergedReplacement } = require('./dependency-release.js'); // the one read-only "is this dependency finished" rule
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
 const { nextCandidateFulfillmentTask, windowFetchedFileContent } = require('./sdk/candidate-fulfillment.js');
+require('./concern-handler.js'); // CEO Concerns: registers the 'ceo_concern' source and its worker (no model-drafted diff)
 const { applyArchDiscoveryCandidates, applyForensicsReport, applyDebriefReport, applyCapabilityDebriefReport, applySecondBrainOpportunities } = require('./apply-group-a.js');
 const { applyProductSpecOutline, OUTLINE_DOC_TITLE } = require('./product-spec-assembly.js');
 const { applyAdhocDiff } = require('./apply-adhoc-diff.js');
@@ -84,86 +84,6 @@ function readIfExists(filePath) {
 // queue/done/ alone would let a dependent task draft against code that doesn't have the
 // dependency's fix yet, reproducing the exact staleness bug this feature exists to
 // prevent.
-// Process-lifetime memo: nextAdhocTask() calls isDependencySatisfied() once per unclaimed
-// adhoc candidate per source-generator tick, so an un-memoized git call per check would be
-// a subprocess per candidate per tick. A dep that's on main stays on main; a dep that
-// isn't will be re-checked on the NEXT process (the watchdog re-execs node per sweep), so
-// caching only the positive answer for the process lifetime is safe and enough.
-const _depOnMainBranchMemo = new Map();
-
-function depWorkIsOnMainBranch(repoRoot, depId) {
-  if (_depOnMainBranchMemo.get(depId)) return true;
-  let onMain = false;
-  try {
-    const mainBranch = detectDefaultBranch(repoRoot);
-    // Every apply-task.js commit carries a `Task: <id> (<domain>/<source>)` trailer (see
-    // its commitMessage). If origin/<mainBranch> has a commit with this task's trailer,
-    // the dependency's code really is merged -- whether or not `mergedAt` was ever stamped
-    // (a hand-merge via `git` in a worktree, rather than the dashboard's merge button,
-    // never stamps it) and whether or not the agent/<id> branch still exists (it's
-    // deleted on merge). --fixed-strings so the id's own characters aren't a regex.
-    const out = execFileSync('git', [
-      '-C', repoRoot, 'log', `origin/${mainBranch}`, '-n', '1',
-      '--fixed-strings', `--grep=Task: ${depId} (`, '--format=%H',
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).trim();
-    onMain = out.length > 0;
-  } catch {
-    onMain = false; // no repoRoot, git missing, origin ref not fetched -- treat as unsatisfied
-  }
-  if (onMain) _depOnMainBranchMemo.set(depId, true);
-  return onMain;
-}
-
-// Terminal dispositions meaning "no code is EVER coming from this specific task record,
-// but the underlying need is considered resolved" -- 2026-09-19, [[ghost-in-the-machine]]
-// incident (concept-ghost-in-the-machine-0dbeea): before this, the ONLY two signals
-// isDependencySatisfied recognized were `mergedAt` and `stacked.branch` -- so a
-// dependency resolved through ANY other real terminal path (a human manually marking a
-// stuck needs-clarification task done, a review dismissing a false positive, an apply
-// concluding no change was needed) left every dependent waiting for a merge that would
-// never happen. Confirmed live: two real tasks sat completely untouched for 6-9 days
-// this way -- the dashboard's "mark as done" action (routes/task.py) moved the file to
-// done/ without ever stamping a real terminalDisposition, so nothing downstream could
-// tell "genuinely resolved" apart from "still blocked". Same reasoning hub-priority.js's
-// SIBLING_RESOLVED_STATUSES already applies to hub sibling sequencing, applied here to
-// the identical class of deadlock on a dependsOn edge instead.
-const NO_CODE_COMING_DISPOSITIONS = new Set(['noop', 'dismissed', 'filed', 'abandoned', 'superseded', 'aged-out', 'recorded']);
-
-// Default dependency-release predicate (S1 of the hub-tasks extraction, 2026-09-23) -- the
-// exact checks this function inlined before the hook existed. Resolved through the
-// DEPENDENCY's own registered source (its record shape decides what "released" means, e.g.
-// a stacked hub kernel's own semantics), via `dependencyRelease.releaseSignals(record)` on
-// that registration; falls back to this bundle when the source hasn't declared one.
-// A done record that claims to be a noop for an implemented adhoc draft, but carries no branch,
-// no mergedAt and no diff. Nothing ever landed, so it must not release dependents. Without this
-// guard the 'noop' disposition in NO_CODE_COMING_DISPOSITIONS released them anyway.
-// 2026-12-06: widened to every silent noop (src/silent-noop.js): any adhoc resolution except
-// 'no-changes-needed' (null, 'implemented', 'needs-human-decision'), so a blocked or unbuilt draft
-// that apply closed as 'no diff' never releases dependents.
-function isEmptyImplementedNoop(record) {
-  return isSilentNoop(record);
-}
-
-// Default dependency-release predicate (S1 of the hub-tasks extraction, 2026-09-23) -- the
-// exact checks this function inlined before the hook existed. Resolved through the
-// DEPENDENCY's own registered source (its record shape decides what "released" means, e.g.
-// a stacked hub kernel's own semantics), via `dependencyRelease.releaseSignals(record)` on
-// that registration; falls back to this bundle when the source hasn't declared one.
-function defaultReleaseSignals(record) {
-  // 'applied-direct' commits straight to main (directToMain sources) -- the code is
-  // already there just as surely as a 'merged' mergedAt stamp says it is.
-  if (record && (record.mergedAt || record.terminalDisposition === 'applied-direct')) return true;
-  if (isEmptyImplementedNoop(record)) return false;
-  if (record && NO_CODE_COMING_DISPOSITIONS.has(record.terminalDisposition)) return true;
-  // Stacked file-decompose child (file-decompose-to-hub.js `mode: 'stacked'`): the whole
-  // stack commits onto ONE shared branch and merges to main as a single unit later, so a
-  // per-step merge to main is NEVER the release signal for the next step. Reaching
-  // queue/done/ means this move's diff is committed on the shared branch -- that IS "the
-  // previous step is done", which is all the next step waits on.
-  if (record && record.stacked && record.stacked.branch) return true;
-  return false;
-}
-
 const DEFAULT_DEPENDENCY_RELEASE = { releaseSignals: defaultReleaseSignals };
 
 function releaseSignalsForRecord(record) {
@@ -181,149 +101,26 @@ function releaseSignalsForRecord(record) {
   return defaultReleaseSignals(record);
 }
 
-// A NESTED hub (a piece that was itself decomposed) keeps its record in queue/coordinating/ until the whole stacked branch merges, so it never reaches
-// done/ and the lookups below can never find it (2026-10-23, chat plugin HUB0003: piece 1 became sub-hub HUB0004 with all three pieces built on the shared
-// stacked branch; pieces 2-5 dependsOn it and waited for ever, 0 of 5 built). Same rule the stacked exemption in defaultReleaseSignals applies to a done/ record:
-// the code is committed on the SHARED branch, which is all the next step reads. So a coordinating record that carries a stacked.branch and whose pieces are
-// ALL finished (pending-merge, done, merged, applied-direct, or one of the no-code-coming dispositions) releases its dependents. Fail-closed: no record, no
-// stacked branch, no pieces, or one open or blocked piece is not satisfied.
-const NESTED_HUB_PIECE_DONE = new Set(['pending-merge', 'done', 'merged', 'applied-direct', 'gone', ...NO_CODE_COMING_DISPOSITIONS]);
-function nestedHubBuilt(pipelineDir, depId) {
-  try {
-    const rec = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'coordinating', `${depId}.json`), 'utf8'));
-    if (!rec || !rec.stacked || !rec.stacked.branch) return false;
-    const subs = Array.isArray(rec.subTasks) ? rec.subTasks : [];
-    return subs.length > 0 && subs.every((sub) => sub && typeof sub.status === 'string' && NESTED_HUB_PIECE_DONE.has(sub.status));
-  } catch { return false; }
-}
-
-// Helper: does raisedFrom contain an exact "(replacement for agent/<depId>)" marker?
-// Checks every occurrence with indexOf (no regex). The depId boundary is ')' or end of string.
-function raisedFromNamesDep(raisedFrom, depId) {
-  if (typeof raisedFrom !== 'string') return false;
-  const needle = 'replacement for agent/' + depId
-  let start = 0
-  while (true) {
-    const idx = raisedFrom.indexOf(needle, start)
-    if (idx === -1) return false
-    const afterIdx = idx + needle.length
-    if (afterIdx === raisedFrom.length || raisedFrom[afterIdx] === ')') return true
-    start = afterIdx
-  }
-}
-
-// Scan queue/done (incl. _archived, _archived_no_action) for a merged adhoc-redo-* task that
-// replaces the given dependency. Returns {replacementId, matchedBy} or null. Built once per
-// isDependencySatisfied call -- the scan is cheap and only runs when the own-record loop fails.
-// Only files whose names start with 'adhoc-redo-' are matched; a replaces-only record with a
-// different filename is not found (no replaces index exists in the repo).
-function findMergedReplacement(pipelineDir, depId) {
-  const candidates = [
-    path.join(pipelineDir, 'queue', 'done'),
-    path.join(pipelineDir, 'queue', 'done', '_archived_no_action'),
-  ];
-  const archivedDir = path.join(pipelineDir, 'queue', 'done', '_archived');
-  try {
-    const months = fs.readdirSync(archivedDir).filter((entry) => {
-      try { return fs.statSync(path.join(archivedDir, entry)).isDirectory(); } catch { return false; }
-    });
-    for (const month of months) {
-      candidates.push(path.join(archivedDir, month));
-    }
-  } catch { /* no _archived directory -- adds nothing */ }
-
-  for (const dir of candidates) {
-    let files;
-    try { files = fs.readdirSync(dir); } catch { continue; }
-    for (const file of files) {
-      if (!file.startsWith('adhoc-redo-')) continue;
-      const filePath = path.join(dir, file);
-      let data;
-      try { data = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { continue; }
-      if (!data || typeof data !== 'object') continue;
-      if (!data.mergedAt) continue; // must be merged to release a dependency
-      const raisedFrom = data.promptContext && data.promptContext.raisedFrom;
-      if (raisedFromNamesDep(raisedFrom, depId)) {
-        return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'raisedFrom' };
-      }
-      if (Array.isArray(data.replaces) && data.replaces.includes(depId)) {
-        return { replacementId: data.id || file.replace(/\.json$/, ''), matchedBy: 'replaces' };
-      }
-    }
-  }
-  return null;
-}
-
+// The rule itself is read-only and lives in dependency-release.js (every other reader uses it). This adds the one write: a merge found only by the
+// commit trailer is stamped on the done record, so the dashboard and every later check agree.
 function isDependencySatisfied(pipelineDir, depId) {
-  const trimmed = (depId || '').trim();
-  if (!trimmed) return true; // a blank/malformed entry blocks nothing -- not this function's job to validate authoring mistakes
-  if (nestedHubBuilt(pipelineDir, trimmed)) return true;
-  const candidates = [
-    path.join(pipelineDir, 'queue', 'done', `${trimmed}.json`),
-    path.join(pipelineDir, 'queue', 'done', '_archived_no_action', `${trimmed}.json`),
-  ];
-  // Also look in queue/done/_archived/<YYYY-MM>/<depId>.json where the daily done-archive
-  // pass moves completed records. Without this the dependency gate never sees a predecessor
-  // that has been archived (2026-11-09: 12 adhoc tasks in queue/adhoc/ were stuck forever
-  // because their dependsOn predecessor had been moved into _archived/ by the daily pass).
-  // Newest month first so the most recent archive is tried before older ones.
-  const archivedDir = path.join(pipelineDir, 'queue', 'done', '_archived');
-  try {
-    const months = fs.readdirSync(archivedDir).filter((entry) => {
-      try { return fs.statSync(path.join(archivedDir, entry)).isDirectory(); } catch { return false; }
-    }).sort().reverse();
-    for (const month of months) {
-      const candidate = path.join(archivedDir, month, `${trimmed}.json`);
-      if (fs.existsSync(candidate)) candidates.push(candidate);
+  const state = dependencyState(pipelineDir, depId, {
+    releaseSignals: releaseSignalsForRecord,
+    repoRoot: () => { try { return getConfig().repoRoot || null; } catch { return null; } },
+  });
+  const data = state.record;
+  if (state.via === 'trailer' && !data.mergedAt) {
+    data.mergedAt = new Date().toISOString();
+    data.mergedAtSource = 'reconciled-from-commit-trailer';
+    // Close the task log too (task-disposition.js) -- a merge detected here is a real
+    // terminal disposition, not just a field the dependency gate reads.
+    if (data.terminalDisposition !== 'merged') {
+      appendHistoryEvent(data, 'merged', `on origin/<main> (reconciled from commit trailer by the dependency gate)`);
+      data.terminalDisposition = 'merged';
     }
-  } catch { /* no _archived directory -- adds nothing, fail silently */ }
-  for (const candidate of candidates) {
-    try {
-      const data = JSON.parse(fs.readFileSync(candidate, 'utf8'));
-      if (releaseSignalsForRecord(data)) return true;
-    } catch {
-      // not found here, or unparseable -- try the next candidate location / fall through
-    }
+    try { fs.writeFileSync(state.file, JSON.stringify(data, null, 2)); } catch { /* stamp is best-effort; the true return is what matters */ }
   }
-
-  // Replacement-based release: a merged adhoc-redo-* task may have replaced the dependency
-  // without ever being its own done record. Scan queue/done, _archived, and _archived_no_action
-  // for files whose names start with 'adhoc-redo-'; a match requires mergedAt to be non-empty
-  // AND either promptContext.raisedFrom === 'replacement for agent/<depId>' exactly, or
-  // replaces to contain depId as a whole element. Built once per call -- cheap, on-demand code.
-  // Note: only adhoc-redo-* files are scanned; a replaces-only record with another filename
-  // is not matched (no replaces index exists in the repo).
-  const replacement = findMergedReplacement(pipelineDir, trimmed);
-  if (replacement) return true;
-
-  // `mergedAt` isn't stamped -- but the dependency's task record IS in done/, and the work
-  // may still be on origin/<mainBranch> from a hand-merge that bypassed the dashboard's
-  // stamp. Reconcile against the commit trailer; stamp the record so the dashboard and
-  // every later check agree. Only when the done record exists -- a dep still mid-pipeline
-  // has no business being probed by git.
-  let repoRoot;
-  try { ({ repoRoot } = getConfig()); } catch { repoRoot = null; }
-  if (repoRoot) {
-    for (const candidate of candidates) {
-      let data;
-      try { data = JSON.parse(fs.readFileSync(candidate, 'utf8')); } catch { continue; }
-      if (!data) continue;
-      if (!depWorkIsOnMainBranch(repoRoot, trimmed)) return false;
-      if (!data.mergedAt) {
-        data.mergedAt = new Date().toISOString();
-        data.mergedAtSource = 'reconciled-from-commit-trailer';
-        // Close the task log too (task-disposition.js) -- a merge detected here is a real
-        // terminal disposition, not just a field the dependency gate reads.
-        if (data.terminalDisposition !== 'merged') {
-          appendHistoryEvent(data, 'merged', `on origin/<main> (reconciled from commit trailer by the dependency gate)`);
-          data.terminalDisposition = 'merged';
-        }
-        try { fs.writeFileSync(candidate, JSON.stringify(data, null, 2)); } catch { /* stamp is best-effort; the true return is what matters */ }
-      }
-      return true;
-    }
-  }
-  return false;
+  return state.released;
 }
 
 // softDependsOn (2026-09-12, screaminggoatclubmt: "There really needs to be a better way
@@ -474,7 +271,8 @@ function pendingReadinessMap() {
 // is NOT `alwaysAllowed` in getNextTask() and does NOT preempt every deterministic
 // source the way genuine adhoc does. next-claimable-task.js ranks it at 48, not adhoc's
 // 10 + the bot penalty.
-function nextAdhocLikeTask({ dir, sourceOverride }) {
+// onlyId: consider just that one record (promoteAdhocTask), under every gate below.
+function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
   const { pipelineDir } = getConfig();
   const adhocDir = path.join(pipelineDir, 'queue', dir);
   let entries;
@@ -527,9 +325,9 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
   // across the whole scan.
   const hubKeyCache = new Map();
   const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
-  const criticalState = readCritical(pipelineDir);   // the critical slot, read once per pick (src/critical-state.js)
+  const criticalList = readCriticalList(pipelineDir);   // every critical item in list order, read once per pick (src/critical-state.js)
   const files = entries
-    .filter((e) => e.isFile() && e.name.endsWith('.json'))
+    .filter((e) => e.isFile() && e.name.endsWith('.json') && (!onlyId || e.name === `${onlyId}.json`))
     .map((e) => {
       const full = path.join(adhocDir, e.name);
       const mtime = fs.statSync(full).mtimeMs;
@@ -544,11 +342,15 @@ function nextAdhocLikeTask({ dir, sourceOverride }) {
       const isPremium = !!(parsed && parsed.premiumPriority);
       // A premium task that keeps getting blocked rotates behind fresh premium work (premium-rotation.js).
       // Feature rank (FF-1/1d): looked up live, null when the task has no featureSlug or there is no usable map.
-      return { full, mtime, parsed, isPremium, critical: isCritical(parsed, criticalState, { pipelineDir, cache: featureSlugCache }), demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
+      return { full, mtime, parsed, isPremium, critical: isCritical(parsed, criticalList, { pipelineDir, cache: featureSlugCache }), criticalItemRank: criticalRank(parsed, criticalList, { pipelineDir, cache: featureSlugCache }), demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
     })
     .sort((a, b) => {
-      const byCritical = compareCritical(a.critical, b.critical);   // critical before premium, the same rule as pickClaimableTasks
+      // Critical before premium, then by list position (item 1's tasks, then item 2's): the list-position ranking shared with
+      // src/next-claimable-task.js (FF-17), via critical-state.js criticalRank / compareCriticalRank.
+      const byCritical = compareCritical(a.critical, b.critical);
       if (byCritical !== 0) return byCritical;
+      const byCriticalItem = compareCriticalRank(a.criticalItemRank, b.criticalItemRank);
+      if (byCriticalItem !== 0) return byCriticalItem;
       // The same band rule as pickClaimableTasks (src/feature-rank.js compareFeatureBand): premium, then ranked by rank, then unranked. A ranked
       // task therefore goes before an unranked hub child. Inside a band the order below is the one of before.
       const byBand = compareFeatureBand({ premium: a.isPremium, rank: a.featureRank }, { premium: b.isPremium, rank: b.featureRank });
@@ -645,6 +447,19 @@ function nextAdhocTask() {
 
 function nextDerivedTask() {
   return nextAdhocLikeTask({ dir: 'derived', sourceOverride: 'derived_task' });
+}
+
+// Moves ONE ready task from queue/adhoc/ to queue/pending/ for a lane the dispatch queue offered it to (scripts/local-worker.sh dispatch_claim_tick).
+// Seeding takes one task per run and only for a project a lane happens to tick, so a ready task could wait there for days while lanes turned it away.
+// Same gates and record as seeding (seeding's node lease applies to core-scope sources only, which adhoc is not). Returns the pending file, or
+// null when the record stays where it is (no id, not in adhoc/, not ready, or already queued by another process).
+function promoteAdhocTask(taskId) {
+  if (!taskId) return null;   // without an id the pick below would take whichever task ranks first
+  const task = nextAdhocLikeTask({ dir: 'adhoc', sourceOverride: 'manual', onlyId: taskId });
+  if (!task || taskIdExistsInQueue(task.id)) return null;
+  const file = writeTask(task);
+  fs.rmSync(path.join(getConfig().pipelineDir, 'queue', 'adhoc', `${task.id}.json`), { force: true });   // force: seeding may have removed it
+  return file;
 }
 
 // --- Source: research_task (Brain Dump #1 follow-up, 2026-08-17) -- notes brain_dump_sort
@@ -3125,7 +2940,7 @@ function writeTask(task) {
 
 module.exports = {
   getNextTask, writeTask, taskIdExistsInQueue, isBrainDumpEntrySortable,
-  nextTroubleLogTask, nextAdhocTask, nextDerivedTask, nextSecondBrainTask,
+  nextTroubleLogTask, nextAdhocTask, nextDerivedTask, promoteAdhocTask, nextSecondBrainTask,
   nextCandidateFulfillmentTask, windowFetchedFileContent, nextProjectSearchTask,
   nextDeepDiveTask, nextBrainDumpSortTask,
   nextPathPrefetchResolveTask, nextResearchTask,
@@ -3176,6 +2991,14 @@ if (require.main === module) {
     const map = {};
     for (const source of getRegisteredSources()) map[source.name] = source.priority;
     console.log(JSON.stringify(map));
+    return;
+  }
+
+  // `node task-sources.js --promote-adhoc <taskId>`: exit 0 when that one task moved from adhoc/ to pending/ (promoteAdhocTask), 1 when it stays.
+  if (process.argv[2] === '--promote-adhoc') {
+    const file = promoteAdhocTask(process.argv[3]);
+    if (file) console.log(`queued: ${file}`);
+    process.exitCode = file ? 0 : 1;
     return;
   }
 
@@ -3450,6 +3273,9 @@ if (require.main === module) {
       console.log('pending/ already has work queued, not adding another task');
     } else if (!task) {
       console.log('no eligible task found (all registered sources exhausted or malformed)');
+    } else if (task.source === 'manual' && taskIdExistsInQueue(task.id)) {
+      // A lane offered this adhoc task moved it while this run was choosing: writing it again would leave one id in two folders.
+      console.log(`${task.id} is already queued, not writing it again`);
     } else {
       require('./node-generated-lease.js').applyGeneratedLease(task);
       const file = writeTask(task);

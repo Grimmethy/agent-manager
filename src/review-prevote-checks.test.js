@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-prevote-checks.js: the checks that run just before the vote (P6.5a): the edit-set syntax gate, the hit-count gate and the runner that also calls
 // the executed-verification stage and the advisory checks. The stages' own argument plumbing is pinned by review-executed-verification.test.js and
@@ -121,6 +122,84 @@ test('runPreVoteChecks runs the edit-set gate first, then the stages, then the h
   assert.equal(hitOnly.task.reviewProvider, 'deterministic-hit-count');
 });
 
+const PRINCIPLES_FILE = (draft) => `---
+name: principles
+---
+# Principles
+${draft ? '\nDRAFT: these principles are not yet binding.\n' : ''}
+## P-1 Triggers, not polls
+Rule: Wake on events, not timers.
+Why: Polling wastes cycles.
+Plan question: What event wakes this?
+Review check: no timers
+Source: ADR-0024
+`;
+
+function principleCtx(skillText, { cited = true, answer = '', rawDiff = 'diff --git a/src/foo.js b/src/foo.js\n+setInterval(tick);' } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pv-principles-'));
+  const file = path.join(dir, 'SKILL.md');
+  if (skillText !== null) fs.writeFileSync(file, skillText);
+  const task = Fx.task({ rawDiff, plan: { principles: cited ? [{ id: 'P-1', answer: answer }] : [] } });
+  return { file, ctx: Fx.ctx({ task }) };
+}
+
+test('principleReviewGate: a broken principle in a live principles file is a needs-work verdict naming its P-number, recorded as a rejected outcome', () => {
+  const { file, ctx } = principleCtx(PRINCIPLES_FILE(false));
+  const r = Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', file, () => prevote.principleReviewGate(ctx));
+  assert.equal(r.verdict, 'needs-work');
+  assert.equal(r.blockedStage, 'review');
+  assert.match(r.blockedReason, /^Principle review: P-1 no timers/);
+  assert.equal(ctx.task.reviewProvider, 'principle-review');
+  assert.equal(ctx.outcomes.length, 1);
+  assert.equal(ctx.outcomes[0].outcome, 'rejected');
+  assert.ok(ctx.task.history.some((h) => h.stage === 'needs-work' && /P-1/.test(h.detail)));
+});
+
+test('principleReviewGate: a DRAFT principles file only records an advisory note, and a clean diff, an uncited principle or a disabled check pass', () => {
+  const draft = principleCtx(PRINCIPLES_FILE(true));
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', draft.file, () => prevote.principleReviewGate(draft.ctx)), null);
+  assert.ok(draft.ctx.task.history.some((h) => h.stage === 'advisory' && /P-1/.test(h.detail)));
+  assert.equal(draft.ctx.outcomes.length, 0);
+  const clean = principleCtx(PRINCIPLES_FILE(false), { rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', clean.file, () => prevote.principleReviewGate(clean.ctx)), null);
+  const uncited = principleCtx(PRINCIPLES_FILE(false), { cited: false, rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', uncited.file, () => prevote.principleReviewGate(uncited.ctx)), null);
+  const off = principleCtx(PRINCIPLES_FILE(false));
+  Fx.withEnv('AGENT_MANAGER_PRINCIPLES', 'false', () => Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', off.file, () => assert.equal(prevote.principleReviewGate(off.ctx), null)));
+  assert.equal(off.ctx.task.history.length, 0);
+});
+
+test('principleReviewGate: records one line on every review, P-number first (ok, none apply, and a failure)', () => {
+  const lines = (c) => c.ctx.task.history.filter((h) => /^principles checked:/.test(h.detail)).map((h) => h.detail);
+  const clean = principleCtx(PRINCIPLES_FILE(false), { rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
+  Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', clean.file, () => prevote.principleReviewGate(clean.ctx));
+  assert.deepEqual(lines(clean), ['principles checked: P-1 ok']);
+  const none = principleCtx(PRINCIPLES_FILE(false), { cited: false, rawDiff: 'diff --git a/src/foo.js b/src/foo.js\n+console.log(1);' });
+  Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', none.file, () => prevote.principleReviewGate(none.ctx));
+  assert.deepEqual(lines(none), ['principles checked: none apply']);
+  const bad = principleCtx(PRINCIPLES_FILE(false), { cited: false });
+  const r = Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', bad.file, () => prevote.principleReviewGate(bad.ctx));
+  assert.deepEqual(lines(bad), ['principles checked: P-1 FAIL']);
+  assert.equal(r.verdict, 'needs-work');
+  assert.match(r.blockedReason, /P-1.*plan did not cite P-1/);
+});
+
+test('principleReviewGate: an unreadable principles file lets the review go on and records that principles were not checked', () => {
+  const gone = principleCtx(null);
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', gone.file, () => prevote.principleReviewGate(gone.ctx)), null);
+  assert.ok(gone.ctx.task.history.some((h) => h.stage === 'advisory' && /^principles not checked: no principles skill file/.test(h.detail)));
+});
+
+test('runPreVoteChecks runs the principle gate after the advisory stages and before the hit-count gate', () => {
+  clearRegistry();
+  const none = () => ({ inert: [], overlaps: [], uses: [], paths: [] });
+  const { file, ctx } = principleCtx(PRINCIPLES_FILE(false));
+  Object.assign(ctx, { verifyDiffFn: none, findInertFn: none, findOverlapFn: none, findUndefinedFn: none, findSkipPathsFn: none });
+  const r = Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', file, () => prevote.runPreVoteChecks(ctx));
+  assert.equal(r.verdict, 'needs-work');
+  assert.equal(ctx.task.reviewProvider, 'principle-review');
+});
+
 test('end to end through reviewTask(): a syntax-broken edit set is blocked with the recorded outcome and the fact-check label', async () => {
   const f = Fx.fixture();
   clearRegistry();
@@ -222,4 +301,14 @@ test('unnamedDeletionGate: a diff adding 1 file and deleting 2 unnamed files is 
   const r = prevote.unnamedDeletionGate(ctx);
   assert.equal(r.verdict, 'blocked');
   assert.match(r.blockedReason, /deletes 2 file\(s\) the task text does not name: src\/first-gone\.js, lib\/second-gone\.py\./);
+});
+
+test('principleReviewGate: a failing check on a cited principle with a plan answer passes, and the history line carries the answer as the response (a cited principle with no answer still blocks)', () => {
+  const answered = principleCtx(PRINCIPLES_FILE(false), { answer: 'tick is called by the watcher event, no timer of ours' });
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', answered.file, () => prevote.principleReviewGate(answered.ctx)), null);
+  assert.deepEqual(answered.ctx.task.history.filter((h) => /^principles checked:/.test(h.detail)).map((h) => h.detail),
+    ['principles checked: P-1 ok (response: tick is called by the watcher event, no timer of ours)']);
+  assert.equal(answered.ctx.outcomes.length, 0);
+  const blank = principleCtx(PRINCIPLES_FILE(false), { answer: '  ' });
+  assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', blank.file, () => prevote.principleReviewGate(blank.ctx)).verdict, 'needs-work');
 });

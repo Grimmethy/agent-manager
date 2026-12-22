@@ -30,6 +30,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { detectDegenerate } = require('./local-client.js');
+const { usageHeaders: buildUsageHeaders } = require('./usage-headers.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { currentDateLine } = require('./current-date-line.js');
 const { injectSideFindingInstruction, extractSideFindings, writeSideFindingInbox } = require('./side-finding.js');
@@ -63,7 +64,7 @@ const CLAUDE_CWD = process.env.CLAUDE_CWD || path.join(os.tmpdir(), 'agent-manag
 function assertSubscriptionAuthAvailable() {
   if (!process.env.CLAUDE_CODE_OAUTH_TOKEN) {
     throw new Error(
-      'claude-client.js: CLAUDE_CODE_OAUTH_TOKEN is not set. Generate a subscription-billed, ' +
+      'claude-client.js: CLAUDE_CODE_OAUTH_TOKEN is not set (it may have been cleared from the dashboard). Generate a subscription-billed, ' +
       'non-interactive token once with `claude setup-token` (requires being logged into a ' +
       'Pro/Max/Team/Enterprise account) and export it as CLAUDE_CODE_OAUTH_TOKEN before ' +
       'starting the pipeline. This module refuses to call `claude -p` without it rather than ' +
@@ -226,7 +227,11 @@ function describeSpawnFailure(e) {
 // ANTHROPIC_API_KEY/ANTHROPIC_AUTH_TOKEN to force subscription billing). Throws
 // exactly as the prior inline code did, including the DRAFT_TURN_LIMIT_EXCEEDED
 // remapping for a non-zero exit whose output mentions the turn limit.
-function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input }) {
+function spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input, usageHeaders = null }) {
+  // FF-1/1b: `usageHeaders` is the X-AM-* attribution built by callOnce at the moment of the call.
+  // The CLI is spawned (no HTTP of our own), and no supported per-call header channel into it is
+  // confirmed yet, so nothing is forwarded to the child; follow-up task: carry these to the gateway.
+  void usageHeaders;
   // sandbox (2026-08-24, sandbox.js): only adhoc-agentic-draft.js's agentic call passes
   // this -- the one real Bash-capable, unattended tool-use path in this codebase (see
   // sandbox.js's own header). Every other caller omits it and this branch never runs,
@@ -380,8 +385,9 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
   };
 }
 
-async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, permissionMode = 'dontAsk', cwd, timeoutMs, sandbox, resume, addDirs, allowSideFindings = true, allowAmplification = false, conceptId = null }) {
+async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, permissionMode = 'dontAsk', cwd, timeoutMs, sandbox, resume, addDirs, allowSideFindings = true, allowAmplification = false, conceptId = null, consumer, taskId, taskClass }) {
   const workDir = resolveWorkDir(cwd);
+  const usageHeaders = buildUsageHeaders({ consumer: consumer || 'other:claude-client', taskId, taskClass });
   const datedPrompt = buildEffectivePrompt({ prompt, allowSideFindings, allowAmplification, conceptId });
   // Hard ceiling (see DRAFT_MAX_TURNS above, brain-dump bd-1788707820332) -- a
   // caller asking for 61 turns gets 20, a caller asking for 1 keeps 1. Recomputed
@@ -404,7 +410,7 @@ async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, per
   // turn-limit check, and the exact result object (sandboxUnavailable threaded
   // through) live in parseAndExtract. The side-finding / amplification / concept-build
   // extraction chain stays in call() below -- see HUB0059 3/3.
-  const { stdout, sandboxUnavailable } = spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input: datedPrompt });
+  const { stdout, sandboxUnavailable } = spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input: datedPrompt, usageHeaders });
   return parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable });
 }
 
@@ -473,7 +479,7 @@ async function call(opts, maxRetries = 2) {
 // background pipeline stage, not human-blocking, so wall-clock is the cheap axis. The
 // real gap AC-4 sat next to -- this copy having drifted out of parity (no try/catch, no
 // voteErrors despite review-task.js reading it, no early-exit) -- is closed instead.
-async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, model, effort, timeoutMs, taskId, stage, callFn = call }) {
+async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperature = 0.2, model, effort, timeoutMs, taskId, stage, consumer = 'review', taskClass, callFn = call }) {
   const votes = [];
   const voteErrors = [];
   for (let i = 0; i < n; i++) {
@@ -483,7 +489,7 @@ async function majorityVote({ prompt, classify, n = 3, minAgreeing = 2, temperat
       // the SIDE-FINDING channel is pure noise here. Parity with local-client.js's
       // majorityVote (see its note for the needs_clarification_triage incident). taskId/
       // stage still threaded for call()'s hard-failure-audit log.
-      result = await callFn({ prompt, think: false, temperature, model, effort, timeoutMs, taskId, stage, allowSideFindings: false }, 1);
+      result = await callFn({ prompt, think: false, temperature, model, effort, timeoutMs, taskId, stage, consumer, taskClass, allowSideFindings: false }, 1);
     } catch (e) {
       // This ONE vote hard-failed (e.g. a network timeout that survived call()'s own
       // retry above) -- must not abort the other n-1 votes, which may well succeed under

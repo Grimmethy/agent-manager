@@ -1,3 +1,4 @@
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Guard test for surfaceDecomposeDesignQuestion: it must refuse to run without an
 // explicit pipelineDir (no silent fallback into the live queue), and must still
 // write correctly when given one. Uses node:test; every write goes to a temp dir.

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for src/peer-resolve.js against a fixture /proc tree in a temp directory. Nothing here reads the real /proc.
 const test = require('node:test');
 const assert = require('node:assert');

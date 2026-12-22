@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // review-deterministic-gates.js: the deterministic gates of runReview that run after the fact-check (P6.4b). Each gate directly, the runner's order and
 // outputs, and end-to-end calls through reviewTask() that pin what the call site hands the runner.
@@ -226,6 +227,33 @@ test('missingCodeShapeGate blocks a prose-only candidate from a source that requ
   clearRegistry();
 });
 
+test('splitCoversGate sends back a decompose that leaves a parent acceptance line covered by no step, and only that', () => {
+  const split = (covers, over = {}) => Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- chips show\n- rows named\n',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: covers[0] }, { title: 'b', rawText: 'b', covers: covers[1] }], ...over });
+  const gap = Fx.ctx({ task: split([[1], []]) });
+  const out = gates.splitCoversGate(gap);
+  assert.equal(out.verdict, 'blocked');
+  assert.equal(out.blockedStage, 'review');
+  assert.match(out.blockedReason, /split-covers.*2\. rows named/);
+  assert.equal(gap.task.reviewProvider, 'deterministic-split-covers-reject');
+  assert.equal(gap.outcomes.length, 1);
+  assert.equal(gap.outcomes[0].outcome, 'rejected');
+  assert.equal(gap.task.history.length, 1);
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], [2]]) })), null, 'every line covered');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([undefined, undefined]) })), null, 'an older plan: no covers');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { promptContext: { rawText: 'r\nHUMAN DESIGN DECISION (d): rows moved' } }) })), null, 'a recorded decision');
+  assert.equal(gates.splitCoversGate(Fx.ctx({ task: split([[1], []], { adhocResolution: undefined }) })), null, 'not a decompose');
+});
+
+test('runDeterministicGates runs the split-covers gate after the one-pass-decompose gate and before the second stage', () => {
+  const task = Fx.task({ adhocResolution: 'decompose', planResponse: 'CRITERIA:\n- one\n- two\n', implementResponse: 'Let me read the file first and then decide what to do about it all, long enough for length',
+    subTaskProposals: [{ title: 'a', rawText: 'a', covers: [1] }, { title: 'b', rawText: 'b', covers: [] }] });
+  const c = Fx.ctx({ task });
+  const out = gates.runDeterministicGates({ task, factCheck: c.factCheck, factCheckVerdict: 'pass', repoRootForCheck: c.repoRootForCheck, factCheckExtraRoots: [], groundingRef: null, pipelineDir: c.pipelineDir, recordModelOutcome: () => {} });
+  assert.equal(out.early.verdict, 'blocked');
+  assert.equal(task.reviewProvider, 'deterministic-split-covers-reject', 'before the non-implementation gate that the same draft would trip');
+});
+
 test('runDeterministicGates keeps the original gate order, returns the trimmed draft when nothing fires, and passes its context to the gates', () => {
   clearRegistry();
   const both = Fx.ctx({ task: Fx.task({ implementResponse: 'Let me read the file first and then decide what to do about it all, long enough for length' }),
@@ -446,6 +474,19 @@ test('deferredWorkGate: each deferral phrase fires alone; ordinary criteria, oth
   assert.equal(gates.deferredWorkGate(mk({ ...deferred, source: 'trouble_log' })), null);
   process.env.AGENT_MANAGER_DEFERRED_WORK_GATE = 'off';
   try { assert.equal(gates.deferredWorkGate(mk(deferred)), null); } finally { delete process.env.AGENT_MANAGER_DEFERRED_WORK_GATE; }
+  clearRegistry();
+}));
+
+test('deferredWorkGate: a criterion that states what the program does with a case it leaves for the owner is not deferred work; handing the task\'s own work over still blocks', () => withDefaultGates(() => {
+  clearRegistry();
+  registerTaskSource('adhoc', { priority: 5, next: () => null });
+  const mk = (over) => Fx.ctx({ task: Fx.task({ source: 'adhoc', adhocResolution: 'implemented', acceptanceCriteria: ['node --test src/x.test.js passes'], acceptanceResults: [], ...over }) });
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question with no task text is left for the owner'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceResults: ['PASS -- a hard-stop answer is left to the owner, node --test src/grill-bot.test.js'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a held branch stays left for the human until a verdict is recorded'] })), null);
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the folder rename is left for the owner'] })).verdict, 'blocked');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['the case is handled; the git remote is left for the owner'] })).verdict, 'blocked', 'a deferral in another clause still blocks');
+  assert.equal(gates.deferredWorkGate(mk({ acceptanceCriteria: ['a question is left for the owner. Follow-ups: change the remote'] })).verdict, 'blocked', 'the other phrases still fire beside it');
   clearRegistry();
 }));
 

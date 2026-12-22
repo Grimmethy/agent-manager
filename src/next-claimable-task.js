@@ -10,7 +10,7 @@ const { bandedPriority, readClaimBands } = require('./workflow-claim-order.js');
 const { effectivePriority, rankPriorityOfTask, loadSourceRegistry, readTaskSafe, BOT_ADHOC_PRIORITY_PENALTY } = require('./workflow-priority.js');
 const { claimableOnNode } = require('./node-affinity.js'); // multi-node: a task lent to another node (leasedTo) is never claimed here
 const { overCap } = require('./cloud-pass-cap.js'); // a cloud lane leaves a task that had its cap of implement passes
-const { readCritical, isCritical, compareCritical, clearIfTaskFinished, recordCriticalAudit } = require('./critical-state.js'); // the one critical task or feature: claimed before premium
+const { readCriticalList, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit } = require('./critical-state.js'); // the listed critical tasks/features: claimed before premium, in list order
 const { rankForTask, compareFeatureBand, resolveFeatureSlug, rankForSlug, readRankMap } = require('./feature-rank.js'); // live slug -> integer rank from the Feature Forge rank map (FF-1)
 const { lanePreferenceGraceMs } = require('./lib/lane-preference.js');
 const { recordHubTierAudit, recordFeatureRankAudit, recordCloudCapAudit } = require('./lib/claim-audit.js');
@@ -98,6 +98,16 @@ function preferredLaneIsIdle({ instanceId, instancesDir, lanes, now = Date.now()
 
 
 
+// The note of a 'replaced-by' link that starts 'superseded by ' (written by the pipeline-ops hub worker when a hub's same-goal sibling merged), or null.
+// A record carrying one is not claimed: the work is already merged elsewhere. Nothing is archived or moved; retiring stays the owner's call.
+function supersededNote(task) {
+  const links = task && Array.isArray(task.links) ? task.links : [];
+  for (const l of links) {
+    if (l && l.kind === 'replaced-by' && typeof l.note === 'string' && l.note.startsWith('superseded by ')) return l.note;
+  }
+  return null;
+}
+
 // Why a task stands where it does in the feature-rank order, as one short string for the dashboard. Pure.
 //   premium                      it is premium: rank does not order it
 //   rank 2 (slug)                its feature is ranked
@@ -145,8 +155,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   if (process.env.LOCAL_WORKER_PIN_ONLY === '1') {
     const { waitingOrWorkingPin } = require('./pinned-lane.js');
     const pin = waitingOrWorkingPin(instanceId, process.env);
-    if (!pin) return [];
-    return [`${pin.taskId}.json`];
+    const name = pin && `${pin.taskId}.json`;   // same row shape as below: the worker asks withPremium, and a bare string read as 'undefined' (2026-12-20)
+    return !pin ? [] : [opts.withPremium ? { name, premium: !!(readTaskSafe(path.join(pendingDir, name)).task || {}).premiumPriority } : name];
   }
   // The task files come through the RAM cache (queue-cache.js): a tick that finds the directory unchanged reads no task file. names() is [] for an
   // unreadable directory, like the readdir it replaces; with nothing listed nothing below could be returned or recorded, so stop here (this early return is an optimisation: the result is [] either way).
@@ -190,10 +200,16 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const pipelineDir = path.join(pendingDir, '..', '..');
   const hubKeyCache = new Map();
   const featureSlugCache = new Map(); // hub id -> featureSlug or null: each hub record is read once per tick (FF-1/1e)
-  // The critical slot (src/critical-state.js), read once per claim tick like the rank map. A critical TASK that is finished frees the slot here, on
-  // the tick that notices, so nothing has to watch for it. opts.criticalState (an object or null) replaces the file for tests.
-  let criticalState = opts.criticalState !== undefined ? opts.criticalState : readCritical(pipelineDir);
-  if (criticalState && opts.criticalState === undefined && clearIfTaskFinished(criticalState, pipelineDir, pipelineDir)) criticalState = null;
+  // The critical list (src/critical-state.js), read once per claim tick like the rank map. A finished item leaves the list here, on the tick that
+  // notices, so nothing has to watch for it. opts.criticalState (one item, a list, or null) replaces the file for tests.
+  // FF-17: the WHOLE list, not just its first item; each row gets the index of the listed item covering it. opts.criticalState may be one item or a list.
+  const toList = (s) => (Array.isArray(s) ? s : (s ? [s] : []));
+  let criticalList = opts.criticalState !== undefined ? toList(opts.criticalState) : readCriticalList(pipelineDir);
+  // clearIfTaskFinished removes EVERY finished item from the file (its return value reports only on the item passed), so read the list again after it.
+  if (criticalList.length && opts.criticalState === undefined) {
+    clearIfTaskFinished(criticalList[0], pipelineDir, pipelineDir);
+    criticalList = readCriticalList(pipelineDir);
+  }
   const noHubKey = { rank: Infinity, createdAt: null };
 
   const { sourceEligibleHere, activeRepoIsCore } = require('./lib/source-scope.js');
@@ -241,6 +257,11 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
+    const supNote = pinnedWorker === instanceId ? null : supersededNote(task);
+    if (supNote) { // flagged superseded by a merged sibling: skipped like a record pinned elsewhere, and the skip says why
+      if (typeof opts.onSkip === 'function') opts.onSkip({ name, dir, reason: supNote });
+      continue;
+    }
     if (pinnedWorker === instanceId) {
       pinned.push({ name, mtimeMs, premium, review: dir === reviewDir });
       continue;
@@ -376,7 +397,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Feature rank (FF-1): look up the task's slug in the live rank map; null when absent (task has no slug, or the map is unreadable/missing/empty).
     // A row that lands in band 1 (ranked) must have a non-null featureRank; band 0 (premium) and band 2 (unranked) carry rank null too.
     const featureRank = rankForTask(task, undefined, { pipelineDir, cache: featureSlugCache });   // a hub piece takes its hub's slug (FF-1/1e)
-    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, review: dir === reviewDir, critical: isCritical(task, criticalState, { pipelineDir, cache: featureSlugCache }), featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
+    const rowCriticalRank = criticalRank(task, criticalList, { pipelineDir, cache: featureSlugCache });   // index of the listed item covering it, or Infinity (FF-17)
+    rankable.push({ name, id: (task && task.id) || name.replace(/\.json$/, ''), hubId: hubIdForTask(task), priority, naturalPriority, hubTier, mtimeMs, hubKey, premium, review: dir === reviewDir, criticalRank: rowCriticalRank, critical: rowCriticalRank !== Infinity, featureRank, featureSlug: resolveFeatureSlug(pipelineDir, task, featureSlugCache) });
   }
 
   pinned.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -393,8 +415,9 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   // When the rank map is not ok every row is unranked, so the order is exactly today's order and nothing throws.
   const withoutRank = (a, b) => (a.priority - b.priority) || DEFAULT_HUB_ORDER.compareKeys(a.hubKey, b.hubKey) || (a.mtimeMs - b.mtimeMs);
   rankable.sort((a, b) => {
-    // Critical first (owner 2026-12-01: higher than premium; one task or feature at a time). Among critical rows the order below still applies.
-    const byCritical = compareCritical(a.critical, b.critical);
+    // Critical first (owner 2026-12-01: higher than premium). FF-17: by list position -- every row of listed item 1, then item 2's, ... -- so a listed
+    // feature's tasks stay together. Among rows of one item the order below still applies. An empty list ranks every row Infinity: order unchanged.
+    const byCritical = compareCriticalRank(a.criticalRank, b.criticalRank);
     if (byCritical !== 0) return byCritical;
     // The band rule itself lives in src/feature-rank.js (compareFeatureBand), shared with nextAdhocLikeTask in src/task-sources.js.
     const isPremium = (r) => r.priority === -Infinity || r.priority === ROTATION_DEMOTED_PRIORITY;
@@ -408,7 +431,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
   const instancesDir = opts.instancesDir || sharedInstancesDir(pipelineDir);
   recordHubTierAudit(rankable, instancesDir);
   recordFeatureRankAudit(rankable, instancesDir, withoutRank);
-  if (rankable.length && rankable[0].critical) recordCriticalAudit(instancesDir, { taskId: rankable[0].id, lane: instanceId, critical: `${criticalState.type} ${criticalState.id}`, ahead: rankable.filter((r) => !r.critical && r.premium).length });
+  if (rankable.length && rankable[0].critical) recordCriticalAudit(instancesDir, { taskId: rankable[0].id, lane: instanceId, critical: `${criticalList[rankable[0].criticalRank].type} ${criticalList[rankable[0].criticalRank].id}`, ahead: rankable.filter((r) => !r.critical && r.premium).length });
   // Leave the top-ranked task for an idle preferred lane (see lanePreferenceGraceMs above), while it is still fresh.
   const now = opts.now !== undefined ? opts.now : Date.now();
   const graceMs = opts.graceMs !== undefined ? opts.graceMs : lanePreferenceGraceMs();
