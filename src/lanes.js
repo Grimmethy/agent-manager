@@ -436,12 +436,103 @@ function isSlowLane(id, env = process.env) {
   try { const l = laneById(id, env); return !!(l && l.slow); } catch { return false; }
 }
 
-module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem };
+// Run --validate mode: parse a candidate lanes file and report per-entry accept/reject.
+// Uses the real laneFromEntry (no second parser) and the shared-endpoint refusal from getLanes.
+// An id equal to an earlier lane REPLACES it (never the host). Two GPU lanes on one ollamaUrl
+// are refused (the later one). Disabled entries are accepted with a reason.
+// Returns {file, entries: [{index, id, accept, reason?, replaces?}]} or {file, error: string, entries: []} on file-level failure.
+function validateLanesFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return { file, error: e.code === 'ENOENT' ? 'file not found' : `cannot read: ${e.message}`, entries: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    return { file, error: `not valid JSON: ${e.message}`, entries: [] };
+  }
+  const entries = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.lanes) ? parsed.lanes : null);
+  if (!entries) {
+    return { file, error: 'not a JSON array of lanes (or {"lanes": [...]})', entries: [] };
+  }
+  // Collect results, applying replacement and shared-endpoint rules.
+  const results = [];
+  const seenIds = new Map(); // id -> result index (for replacement tracking)
+  const seenUrls = new Map(); // normalized url -> id (for shared-endpoint)
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i];
+    // Check for disabled entry before running laneFromEntry (it returns null silently for disabled).
+    if (raw.enabled === false) {
+      const id = raw.id === undefined ? `worker-${slug(raw.gpu)}` : String(raw.id).trim().toLowerCase();
+      results.push({ index: i, id, accept: true, reason: 'disabled, launches nothing' });
+      continue;
+    }
+    // Run laneFromEntry but capture the rejection reason by wrapping warnOnce.
+    let warnMsg = null;
+    const origWarnOnce = warnOnce;
+    warnOnce = (m) => { warnMsg = m; };
+    let lane = null;
+    try {
+      lane = laneFromEntry(raw, i);
+    } catch (e) {
+      // laneFromEntry should not throw, but be safe
+    }
+    warnOnce = origWarnOnce;
+    if (!lane) {
+      // warnMsg is like "lanes registry entry #1 <reason>; skipped"
+      // Strip the prefix and suffix to get the core reason
+      let reason = 'invalid entry';
+      if (warnMsg) {
+        const stripped = String(warnMsg).replace(/^lanes registry entry #\d+\s+/, '').replace(/; skipped$/, '');
+        reason = stripped;
+      }
+      results.push({ index: i, id: String(raw && raw.id || `unnamed-${i}`), accept: false, reason });
+      continue;
+    }
+    const id = lane.id;
+    const url = lane.env && lane.env.OLLAMA_URL;
+    // Check replacement
+    let replaces = false;
+    if (seenIds.has(id)) {
+      replaces = true;
+      // Remove the old entry's URL from seenUrls if it had one
+      const oldResult = results[seenIds.get(id)];
+      if (oldResult && oldResult.accept && oldResult._url) {
+        seenUrls.delete(oldResult._url);
+      }
+    }
+    // Check shared endpoint
+    if (url && seenUrls.has(url)) {
+      results.push({ index: i, id, accept: false, reason: `shares Ollama endpoint ${url} with ${seenUrls.get(url)}` });
+      continue;
+    }
+    // Accepted
+    seenIds.set(id, results.length);
+    if (url) seenUrls.set(url, id);
+    const result = { index: i, id, accept: true };
+    if (replaces) result.replaces = true;
+    if (raw.enabled === false) result.reason = 'disabled, launches nothing';
+    results.push(result);
+  }
+  return { file, entries: results };
+}
+
+module.exports = { cloudDefaultContextTokens, reviewerLanes, getLanes, laneById, laneAllowsSource, laneAllowsTask, isSlowEndpoint, isCloudEndpoint, isScriptEndpoint, isSlowLane, gpuSlugFromName, lanesRegistryPath, registryProblem, validateLanesFile };
 
 if (require.main === module) {
   const [flag, arg] = process.argv.slice(2);
   const lanes = getLanes();
-  if (flag === '--ids') {
+  if (flag === '--validate') {
+    // --validate <file>: run laneFromEntry on each entry and report accept/reject with reasons.
+    // Exit 0 when every entry is accepted, non-zero otherwise.
+    const result = validateLanesFile(arg);
+    const allAccepted = !result.error && result.entries.every((e) => e.accept);
+    console.log(JSON.stringify(result, null, 2));
+    if (!allAccepted) process.exit(1);
+  } else if (flag === '--ids') {
     for (const l of lanes) if (!l.oneShot) console.log(l.id);   // launch.sh starts these; a one-shot lane is run by its own runner
   } else if (flag === '--reviewers') {
     // "<reviewerId> <workerLaneId>" for every reviewer daemon EXCEPT the host's plain `reviewer` (launch.sh starts that one itself).

@@ -1,0 +1,25 @@
+[
+  {
+    "gpu": "rx580",
+    "ollamaUrl": "http://127.0.0.1:11501",
+    "model": "qwen3-vl:8b-instruct",
+    "taskClasses": ["brain_dump_sort"]
+  },
+  {
+    "gpu": "3090",
+    "ollamaUrl": "http://127.0.0.1:11502",
+    "model": "qwen3:72b"
+  },
+  {
+    "gpu": "p40",
+    "ollamaUrl": "http://127.0.0.1:11501",
+    "model": "m:27b"
+  },
+  {
+    "id": "worker-rx580",
+    "gpu": "rx580-v2",
+    "ollamaUrl": "http://127.0.0.1:11503",
+    "model": "qwen3-vl:8b-instruct:v2",
+    "taskClasses": ["brain_dump_sort", "change_review"]
+  }
+]

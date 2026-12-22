@@ -620,3 +620,74 @@ test('contextTokens: gpu-capacity reads the cloud lane env as the pinned context
     { cwd: path.join(__dirname, '..'), env: { ...process.env, ...env } }).toString();
   assert.equal(out, '800000');
 });
+
+// --validate mode tests
+test('--validate: valid fixture exits 0 and all entries accepted', () => {
+  const { execFileSync } = require('node:child_process');
+  const out = execFileSync(process.execPath, ['src/lanes.js', '--validate', 'test/fixtures/lanes-valid.json'], {
+    cwd: path.join(__dirname, '..'),
+    encoding: 'utf8',
+  });
+  const result = JSON.parse(out);
+  assert.equal(result.error, undefined, 'no file-level error');
+  assert.equal(result.entries.length, 3, 'three entries');
+  for (const e of result.entries) {
+    assert.equal(e.accept, true, `entry #${e.index} accepted`);
+  }
+});
+
+test('--validate: colliding fixture exits non-zero, shared-endpoint rejected, replaces flag present', () => {
+  const { execFileSync } = require('node:child_process');
+  let result;
+  try {
+    execFileSync(process.execPath, ['src/lanes.js', '--validate', 'test/fixtures/lanes-colliding.json'], {
+      cwd: path.join(__dirname, '..'),
+      encoding: 'utf8',
+    });
+  } catch (e) {
+    result = JSON.parse(e.stdout);
+  }
+  assert.ok(result, 'got a result');
+  assert.equal(result.error, undefined, 'no file-level error');
+  const rejected = result.entries.find((e) => !e.accept);
+  assert.ok(rejected, 'at least one rejected');
+  assert.match(rejected.reason, /shares Ollama endpoint/, 'reason mentions shared endpoint');
+  assert.match(rejected.reason, /127.0.0.1:11501/, 'reason names the shared url');
+  const replaced = result.entries.find((e) => e.replaces);
+  assert.ok(replaced, 'at least one entry with replaces flag');
+  assert.equal(replaced.id, 'worker-rx580', 'replaced entry is worker-rx580');
+});
+
+test('--validate: missing file returns error', () => {
+  const { execFileSync } = require('node:child_process');
+  let result;
+  try {
+    execFileSync(process.execPath, ['src/lanes.js', '--validate', 'test/fixtures/does-not-exist.json'], {
+      cwd: path.join(__dirname, '..'),
+      encoding: 'utf8',
+    });
+  } catch (e) {
+    result = JSON.parse(e.stdout);
+  }
+  assert.ok(result);
+  assert.equal(result.error, 'file not found', 'error is file not found');
+});
+
+test('--validate: non-JSON file returns error', () => {
+  const { execFileSync } = require('node:child_process');
+  const tmpFile = path.join(os.tmpdir(), `lanes-test-not-json-${Date.now()}.json`);
+  fs.writeFileSync(tmpFile, 'not json');
+  let result;
+  try {
+    execFileSync(process.execPath, ['src/lanes.js', '--validate', tmpFile], {
+      cwd: path.join(__dirname, '..'),
+      encoding: 'utf8',
+    });
+  } catch (e) {
+    result = JSON.parse(e.stdout);
+  } finally {
+    fs.unlinkSync(tmpFile);
+  }
+  assert.ok(result);
+  assert.match(result.error, /not valid JSON/, 'error mentions not valid JSON');
+});
