@@ -182,6 +182,62 @@ test('an answered question cannot be answered or passed up again', () => {
   assert.strictEqual(box.read('done', r.id).question.answer.text, 'first');
 });
 
+test('the owner closes a question they hold: kept in done/ with the reason, gone from the list, no dispatch entry', () => {
+  const box = sandbox();
+  const r = ask(box, { fromRole: 'ceo' });
+  assert.deepStrictEqual(box.where(r.id), ['questions']);
+  questions.closeQuestion(r.id, { by: 'owner', reason: ' a test question ' }, box.opts);
+  assert.deepStrictEqual(box.where(r.id), ['done']);
+  const saved = box.read('done', r.id);
+  assert.strictEqual(saved.status, 'closed');
+  assert.strictEqual(saved.question.state, 'closed');
+  assert.strictEqual(saved.question.closed.reason, 'a test question');
+  assert.strictEqual(saved.question.closed.by, 'owner');
+  assert.ok(!Number.isNaN(Date.parse(saved.question.closed.at)));
+  assert.strictEqual(saved.question.answer, null);
+  assert.strictEqual(saved.question.delivery, undefined, 'the chat is sent no answer');
+  assert.strictEqual(saved.history[saved.history.length - 1].stage, 'question-closed');
+  assert.deepStrictEqual(questions.listOpen(box.opts), []);
+});
+
+test('closing a question a role holds takes it out of the lanes, and release leaves it in done/', () => {
+  const box = sandbox();
+  const r = ask(box);
+  assert.deepStrictEqual(box.queued, [r.id]);
+  questions.closeQuestion(r.id, { by: 'owner', reason: 'duplicate' }, box.opts);
+  assert.deepStrictEqual(box.queued, []);
+  assert.deepStrictEqual(questions.release(box.opts), []);
+  assert.deepStrictEqual(box.where(r.id), ['done']);
+});
+
+test('only the owner closes, a reason is needed, and a closed question takes nothing more', () => {
+  const box = sandbox();
+  const r = ask(box);
+  assert.throws(() => questions.closeQuestion(r.id, { by: 'dev-manager', reason: 'x' }, box.opts), /only the owner closes/);
+  assert.throws(() => questions.closeQuestion(r.id, { by: 'owner', reason: '  ' }, box.opts), /reason is required/);
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  questions.closeQuestion(r.id, { by: 'owner', reason: 'first' }, box.opts);
+  assert.throws(() => questions.answerQuestion(r.id, { by: 'owner', answer: 'y' }, box.opts), /already closed/);
+  assert.throws(() => questions.passUp(r.id, { by: 'owner', reason: 'y' }, box.opts), /already closed/);
+  assert.throws(() => questions.closeQuestion(r.id, { by: 'owner', reason: 'second' }, box.opts), /already closed/);
+  assert.strictEqual(box.read('done', r.id).question.closed.reason, 'first');
+});
+
+test('the close command of the CLI closes the question in the pipeline dir it is given', () => {
+  const box = sandbox();
+  const r = ask(box);
+  const env = {
+    ...process.env,
+    AGENT_MANAGER_PIPELINE_DIR: box.dir,
+    AGENT_MANAGER_DISPATCH_ENQUEUE: 'off',
+    AGENT_MANAGER_DISPATCH_QUEUE: path.join(box.dir, 'dispatch.json'),
+    AGENT_MANAGER_CHAT_PLUGIN_URL: '',
+  };
+  const argument = JSON.stringify({ id: r.id, by: 'owner', reason: 'from the command' });
+  execFileSync('node', [path.join(__dirname, 'question.js'), 'close', argument], { env });
+  assert.strictEqual(box.read('done', r.id).question.closed.reason, 'from the command');
+});
+
 test('missing words are refused and nothing changes', () => {
   const box = sandbox();
   assert.throws(() => ask(box, { fromRole: ' ' }), /fromRole is required/);

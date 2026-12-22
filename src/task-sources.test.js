@@ -3992,6 +3992,34 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
   });
 });
 
+// FF-32: every listed critical item counts in this path, not only the first one.
+test('nextAdhocTask: a task covered only by the second critical item goes before a non-critical premium task', () => {
+  withRankMap(null, () => {
+    const dir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    const critical = require('./critical-state.js');
+    const tasks = [{ id: 'premium-old', premiumPriority: true }, { id: 'plain-other' }, { id: 'second-critical' }];
+    assert.equal(critical.setCritical({ type: 'task', id: 'not-queued-here', setBy: 'operator-ui' }, dir).ok, true);
+    assert.equal(critical.setCritical({ type: 'task', id: 'second-critical', setBy: 'operator-ui' }, dir).ok, true);
+    assert.equal(critical.readCriticalList(dir).length, 2);
+    try {
+      assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'second-critical');
+    } finally { critical.clearCritical(dir); }
+  });
+});
+
+test('nextAdhocTask: a task covered by the first critical item goes before one covered by the second, even a premium older one', () => {
+  withRankMap(null, () => {
+    const dir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+    const critical = require('./critical-state.js');
+    const tasks = [{ id: 'x-second', premiumPriority: true }, { id: 'y-first' }];
+    assert.equal(critical.setCritical({ type: 'task', id: 'y-first', setBy: 'operator-ui' }, dir).ok, true);
+    assert.equal(critical.setCritical({ type: 'task', id: 'x-second', setBy: 'operator-ui' }, dir).ok, true);
+    try {
+      assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'y-first');
+    } finally { critical.clearCritical(dir); }
+  });
+});
+
 // --- findMergedReplacement and replacement-based dependency release -----------------------
 // A merged adhoc-redo-* task whose raisedFrom or replaces field names a dependency releases
 // that dependency for downstream tasks (2026-12-01, HUB1145: a redo task replacing a never-
