@@ -197,10 +197,37 @@ lane_take_review() {
   [[ $rc -eq 10 ]]
 }
 
+# cloud_take_critical_review <instance_id> -> exit 0 when this free cloud lane just reviewed an unclaimed CRITICAL item waiting in ANOTHER registered project (src/critical-review-pick.js;
+# critical = the critical list's task, feature piece or chain step), run as review-runner.sh reviewer-<gpu> --once in that project's env the way review-runner.sh borrows. 1 otherwise.
+# No node spawn at all when there is no critical list file. No timer: the caller's tick is the trigger.
+cloud_take_critical_review() {
+  local id="${1:-}" here state_dir pick pipe name
+  state_dir="${AGENT_MANAGER_CRITICAL_STATE_DIR:-${AGENT_MANAGER_INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}}"
+  [[ -f "${state_dir}/critical-state.json" ]] || return 1
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  pick="$(node "${here}/../src/critical-review-pick.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" 2>/dev/null)" || return 1
+  [[ "$pick" == *$'\t'* ]] || return 1
+  pipe="${pick%%$'\t'*}"; name="${pick#*$'\t'}"
+  local env_args=()
+  mapfile -t env_args < <(node "${here}/../src/pool-projects.js" --env-args "$pipe" "${INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}" 2>/dev/null)
+  (( ${#env_args[@]} > 0 )) || return 1
+  # Make it the oldest item of that project so the runner picks it first.
+  touch -d '@1' "${pipe}/queue/review/${name}" 2>/dev/null || true
+  local runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  local rc=0
+  env "${env_args[@]}" bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  [[ $rc -eq 10 ]]
+}
+
 cloud_take_review() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   [[ "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]] || return 1
+  # Critical first, from any project (a lane with a pin record does only its pinned task, so it skips this).
+  if [[ ! -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] && cloud_take_critical_review "$id"; then
+    return 0
+  fi
   # A lane switched on for ONE pinned task (src/pinned-lane.js, pin record in the pinned-lanes dir) does that task only: it must not spend the lane on reviews first.
   # Exception: a pin whose kind is 'review' (src/pinned-lane.js writes kind='review' when pinning from queue/review/) IS a review pin: the lane claims and reviews exactly that item before any other review, even when AGENT_MANAGER_LANE_DOES_REVIEW is unset. Drafting pins (kind unset or 'drafting') still skip.
   local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
