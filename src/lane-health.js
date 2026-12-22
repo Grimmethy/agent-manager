@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const { resolveKeepAlive } = require('./keep-alive.js');
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { DEFAULT_PINNED_NUM_CTX } = require('./gpu-capacity.js');
@@ -106,7 +107,7 @@ async function probeEndpoint({ url, model, numCtx = DEFAULT_PINNED_NUM_CTX, numB
     const r = await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
       model, prompt: PROBE_PROMPT, stream: false, think: false, keep_alive: resolveKeepAlive(keepAlive),
       options: { num_predict: 48, temperature: 0, num_ctx: numCtx, ...(numBatch ? { num_batch: numBatch } : {}) },
-    }, timeoutMs);
+    }, timeoutMs, usageHeaders({ consumer: 'loop:lane-health' }));
     const evalNs = Number(r && r.eval_duration);
     const evalCount = Number(r && r.eval_count);
     const tps = evalNs > 0 && evalCount > 0 ? evalCount / (evalNs / 1e9) : 0;

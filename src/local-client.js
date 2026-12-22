@@ -14,6 +14,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const os = require('os');
 const path = require('path');
 const { postJson } = require('./ollama-http.js');
+const { usageHeaders } = require('./usage-headers.js');
 const inflightLock = require('./model-inflight-lock.js');
 const gpuCapacity = require('./gpu-capacity.js');
 const gpuGuard = require('./gpu-guard.js');
@@ -315,7 +316,7 @@ async function postGenerate({ url, body, timeoutMs, headers, post = postJson, un
   }
 }
 
-async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post, gpuClass } = {}) {
+async function callOnce({ prompt, images, think = true, temperature = 0.4, numCtx, numPredict = 1200, repeatPenalty, format, model, timeoutMs, source, allowSideFindings = true, allowAmplification = false, conceptId = null, post, gpuClass, consumer, taskId, taskClass } = {}) {
   // Forge exclusion (2026-10-14): never START a model call while PromptForge's comfyui-lease is held -- it would reload the model
   // PromptForge just evicted. Checked here, before any prompt building, in-flight lock or network I/O. See gpu-guard.js ForgePauseError.
   // A lease may be scoped to certain endpoints (gpu-guard.js leaseHeldFor): only a call to a leased card is refused, the other cards' lanes carry on.
@@ -405,6 +406,8 @@ async function callOnce({ prompt, images, think = true, temperature = 0.4, numCt
   // A/B eval harness, don't have a real task) -- falls through to TokenFold's own
   // default/global scope when omitted, same as it always did before this existed.
   if (source) tokenFoldHeaders['X-TokenFold-Scope'] = source;
+  // FF-1/1b: stamp who made this call (consumer, task id, task class) for the gateway ledger.
+  Object.assign(tokenFoldHeaders, usageHeaders({ consumer, taskId, taskClass, source }));
   try {
     const result = await postGenerate({ url: OLLAMA_URL, body, timeoutMs: resolvedTimeoutMs, headers: tokenFoldHeaders, post, gpuClass });
     localThroughput.recordSample(instancesDir, { evalCount: result.eval_count, evalDurationNs: result.eval_duration, endpoint: OLLAMA_URL, model: lockModel });
