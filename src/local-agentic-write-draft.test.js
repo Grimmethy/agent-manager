@@ -902,7 +902,11 @@ test('TIME BUDGET line: buildTimeBudgetLine states the ceiling in seconds for 24
   const line = buildTimeBudgetLine(240000);
   assert.match(line, /Keep your thinking to a few sentences/);
   assert.match(line, /several small edit_file calls/);
-  assert.match(line, /~30 s/);
+  assert.match(line, /no time limit: it is ended only when it is stuck/);
+  assert.match(line, /must show progress as it runs/);
+  const prompt = freshModule().buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'the ask' } });
+  assert.match(prompt, /processor time does not count/);
+  assert.match(prompt, /do not pipe a long test run through `\| tail`/);
 });
 
 test('TIME BUDGET line: with the switch on the prompt gains exactly that line, after the TURN BUDGET line, using the lane ceiling', async () => {

@@ -10,6 +10,7 @@ const { getConfig } = require('./config.js');
 const { wrapWithSandbox } = require('./sandbox.js');
 const { isSecretLookingPath } = require('./accessible-roots.js');
 const { listProjects } = require('./chat-projects.js');
+const { STUCK, ENDED_STATUS } = require('./command-supervise.js');
 
 const MAX_READ_FILE_CHARS = 8000;
 
@@ -17,7 +18,17 @@ const READ_FILE_DEFAULT_LINES = 400;
 
 const READ_FILE_MAX_LINES = 800;
 
+// The chat's fixed limit per run_bash command.
 const CHAT_BASH_TIMEOUT_MS = 30_000;
+
+// A drafting or escalation command has NO time limit: it is ended only when it is stuck (src/command-supervise.js: no output and no I/O across one window).
+// AGENT_MANAGER_DRAFT_COMMAND_STALL_MS sets the window; unset, it is the number that used to be the fixed limit, now only how often the question is asked.
+const COMMAND_SUPERVISE = path.join(__dirname, 'command-supervise.js');
+
+function draftCommandStallMs(env = process.env) {
+  const n = Number.parseInt(env.AGENT_MANAGER_DRAFT_COMMAND_STALL_MS, 10);
+  return Number.isFinite(n) && n > 0 ? n : CHAT_BASH_TIMEOUT_MS;
+}
 
 const MAX_BASH_OUTPUT_CHARS = 8000;
 
@@ -529,23 +540,30 @@ function runBashTool(a, b) {
     // no local-model shell access, full stop.
     return { error: 'sandbox (bwrap) is not available on this host -- run_bash is disabled without it' };
   }
+  // readOnly is the chat (buildChatToolHandlers). Every other caller is a drafting or escalation pass.
+  const run = readOnly
+    ? { command: wrapped.command, args: wrapped.args, limit: { timeout: CHAT_BASH_TIMEOUT_MS } }
+    : { command: process.execPath, args: [COMMAND_SUPERVISE, String(draftCommandStallMs()), '--', wrapped.command, ...wrapped.args], limit: {} };
   try {
-    const rawStdout = withApplyLock(() => execFileSync(wrapped.command, wrapped.args, {
-      encoding: 'utf8', timeout: CHAT_BASH_TIMEOUT_MS, maxBuffer: 1024 * 1024,
+    const rawStdout = withApplyLock(() => execFileSync(run.command, run.args, {
+      encoding: 'utf8', maxBuffer: 1024 * 1024, ...run.limit,
     }));
     const { text: stdout, truncated } = capBashOutput(rawStdout);
     return { command, stdout, exitCode: 0, truncated };
   } catch (e) {
     const { text: stdout, truncated } = capBashOutput(e.stdout);
+    const stderr = (e.stderr || e.message || '').toString();
+    const stuck = !readOnly && e.status === ENDED_STATUS && stderr.includes(STUCK);
     return {
       command,
       stdout,
-      stderr: (e.stderr || e.message || '').toString().slice(0, 2000),
+      stderr: stderr.slice(0, 2000),
       exitCode: e.status != null ? e.status : null,
-      timedOut: e.signal === 'SIGTERM' && e.killed === true,
+      timedOut: stuck || (e.signal === 'SIGTERM' && e.killed === true),
+      ...(stuck ? { stoppedBecause: STUCK } : {}),
       truncated,
     };
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
