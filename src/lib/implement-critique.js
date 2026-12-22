@@ -22,6 +22,10 @@ const { fileGhostDebt } = require('../ghost-debt.js');
 const fs = require('fs');
 const path = require('path');
 
+// Bounded regeneration of degenerate critique revisions (src/critique-revision-retry.js). Streaks are keyed per projectId|pieceId.
+const { decideRevision, recordRevisionBlock } = require('../critique-revision-retry.js');
+const revisionStreaks = {};
+
 // For a Group B source (JSON edits, or the FALSE POSITIVE escape line) the revision must still be that shape. Any other source's
 // revision is free-form by design, so it is always kept, exactly as before.
 function revisionKeepsAnswerShape(task, revised) {
@@ -266,9 +270,23 @@ async function runCritiqueAndRevision(task, {
     const revisePrompt = buildRevisionPrompt(task);
     startedAt = new Date().toISOString();
     startMs = Date.now();
-    const reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+    // Degenerate revisions regenerate (bounded by MAX_REVISION_RETRIES) before anything is decided; see decideRevision.
+    let reviseResult = null;
+    let revisionDecision = null;
+    for (let tries = 0; ; tries++) {
+      reviseResult = await maybeLocked(resolvedCallIsLocal, () => resolvedLocalCall({ prompt: revisePrompt, think: profileSupportsThink, temperature: 0.4, numPredict: 1400, source: task.source, taskId: task.id, stage: 'revise' }), 'revise');
+      revisionDecision = decideRevision({ reviseResult, original: task.implementResponse, attempt: tries, projectId: task.projectId, pieceId: task.pieceId || task.id, streaks: revisionStreaks });
+      if (revisionDecision.action !== 'regenerate') break;
+    }
     if (recordModelCall) {
       recordModelCall({ taskId: task.id, model: labelFor(task), startedAt, latencyMs: Date.now() - startMs, result: reviseResult, source: task.source, stage: 'revise' });
+    }
+    if (revisionDecision.action === 'block') {
+      task.blockedStage = 'critique';
+      task.blockedReason = revisionDecision.blockedReason.slice(0, 500);
+      task.critiqueOutcome = 'critique-degenerate';
+      recordRevisionBlock(task, revisionDecision, appendHistoryEvent);
+      return;
     }
     // A revision that is not the answer SHAPE this source requires is not a revision. PF function-length-fix-ac-3 (2026-09-20): the
     // critique correctly spotted a curly-vs-straight quote mismatch, and the revise call answered with commentary about it ("The critique
@@ -282,8 +300,7 @@ async function runCritiqueAndRevision(task, {
       task.revisionDiscarded = true;
       appendHistoryEvent(task, 'advisory', `critique revision discarded: not valid edits (${String(revised || '').trim().slice(0, 80).replace(/\s+/g, ' ')}...) -- kept the original draft`);
     }
-    // Revision came back degenerate: bounded to one attempt, leave original draft
-    // intact rather than lose a working draft to a bad revision call.
+    // A degenerate revision never reaches this point: decideRevision regenerates or blocks it above.
   }
   if (await recheckFinalEdits(task, { maybeLocked, resolvedCallIsLocal, resolvedLocalCall, profileSupportsThink, attempt, recordModelCall })) return;
   recordCritique(attempt, { outcome: task.critiqueOutcome, revised: !!task.revisionApplied });
