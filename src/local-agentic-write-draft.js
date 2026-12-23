@@ -36,6 +36,7 @@ const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, forma
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
+const { buildStalePremiseReport } = require('./stale-premise');
 const { externalStateScope, isGitRemoteAction } = require('./external-state-scope.js');
 const { runDecomposePassIfAvailable } = require('./decompose-pass-route.js');
 const { deterministicPlanSplit, repairEnabled } = require('./plan-step-split.js');
@@ -115,6 +116,25 @@ function runLimits(task, carry, uncapped = carry) {
 function implementTurnsOf(result, cap, env = process.env) {
   const turnsUsed = result && Number.isFinite(Number(result.turnsUsed)) ? Number(result.turnsUsed) : null;
   return { turnsUsed, model: String((env && env.LOCAL_MODEL) || '') || null, cap: Number.isFinite(cap) ? cap : null, stoppedBy: result && result.forcedSummary ? (result.forcedSummaryReason || 'summary') : null };
+}
+
+// Injected I/O for stale-premise.js's buildStalePremiseReport: exists = the cited path is in the repo; ground = where a file of that basename is (or undefined).
+function stalePremiseHelpers(repoRoot) {
+  return {
+    exists: (p) => fs.existsSync(path.join(repoRoot, p)),
+    ground: (p) => {
+      try {
+        const hits = require('./fact-checker.js').findByBasename(repoRoot, path.basename(p), 10) || [];
+        return hits.map((h) => path.relative(repoRoot, h).replace(/\\/g, '/')).find((r) => r === p || r.endsWith('/' + p));
+      } catch { return undefined; }
+    },
+  };
+}
+
+// Appends the re-grounding report to this pass's prompt (only when a line-overshoot finding was reported; '' = unchanged prompt).
+function withStalePremise(prompt, text) {
+  if (!text) return prompt;
+  return `${prompt}\n\nSTALE PREMISE (re-ground before you edit): a line number this task cites is past the end of its file. The code moved, or the number belongs to another file the task names; find the code by its name.\n${text}`;
 }
 
 function isCarryRun(task, env = process.env) {
@@ -850,14 +870,30 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     siblingCreatedFiles: extractSiblingScopeFiles(decomposeCtx),
   };
   const staleDecompose = detectStaleDecomposePremise(task, { repoRoot: getConfig().repoRoot, context });
-  if (staleDecompose && staleDecompose.stale) {
+  // 2026-12-23 (operator): a cited line past the end of an existing file no longer stops the task. It is reported to the draft instead: stalePremiseReport
+  // on the task record, and the prompt of this pass. A missing file still blocks, with the stale-premise report added to the open question. Findings of both kinds: block.
+  let stalePremiseText = '';
+  delete task.stalePremiseReport;
+  const staleFindings = (staleDecompose && Array.isArray(staleDecompose.findings)) ? staleDecompose.findings : [];
+  const overshootOnly = staleFindings.length > 0 && staleFindings.every((f) => f.kind === 'line-overshoot');
+  if (staleDecompose && staleDecompose.stale && overshootOnly) {
+    stalePremiseText = staleFindings.map((f) => `${f.relPath}: line ${f.citedLine} is past the end (${f.realLineCount} lines); the line moved, look for the code by name`).join('\n');
+    task.stalePremiseReport = { at: new Date().toISOString(), text: stalePremiseText };
+  } else if (staleDecompose && staleDecompose.stale) {
+    const missingPaths = staleFindings.filter((f) => f.kind === 'missing-file').map((f) => f.relPath);
+    let reportText = '';
+    try {
+      reportText = buildStalePremiseReport({ citedPaths: missingPaths, ...stalePremiseHelpers(getConfig().repoRoot) }).text;
+    } catch (e) {
+      reportText = `stale-premise report unavailable: ${e.message}`;
+    }
     return {
       succeeded: true,
       blocked: true,
       blockedReason: `sub-task premise may be stale: ${staleDecompose.reason}`,
       needsClarification: {
         reason: 'stale-decompose-premise',
-        openQuestions: [`${staleDecompose.reason} Please confirm the real current location of what this sub-task is meant to change, or re-scope it.`],
+        openQuestions: [`${staleDecompose.reason} Please confirm the real current location of what this sub-task is meant to change, or re-scope it.${reportText ? `\n${reportText}` : ''}`],
       },
     };
   }
@@ -898,7 +934,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
   const uncapped = carry || isUncappedRun();
-  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped });
+  const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText);
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
