@@ -945,7 +945,7 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
 
 // The acceptance-criteria step of runPlanPass, unchanged, as its own function so the plan-reuse path below applies exactly the same rules.
 function applyPlanAcceptanceCriteria(task) {
-  const ac = resolveAcceptanceCriteria(task);
+  const ac = resolveAcceptanceCriteria(task, { repoRoot: getConfig().repoRoot });
   // A plan-derived criterion that needs a JS toolchain (tsc, build, tests) is dropped when the draft sandbox will have none (lib/draft-sandbox.js):
   // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01).
   const sandboxFiltered = filterCriteriaForSandbox({ criteria: ac.criteria, source: ac.source, repoRoot: getConfig().repoRoot });
