@@ -46,7 +46,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `docs/agents/io-churn-detector.md` -- The IO churn detector is a deterministic checker that flags code patterns causing Ollama to reload the resident model, with annotation and gate integration planned but not yet wired.
 - `docs/agents/issue-tracker.md` -- Explains the repo's conventions for tracking issues and PRDs as GitHub issues, using the 'gh' CLI to create, read, list, comment on, label, and close them.
 - `docs/agents/lanes.md` -- Lanes are the per-GPU worker processes, defined as data in 'lanes.json' and read by the launcher, watchdog, claim loop, GPU arbiter, and dashboard, so adding a GPU means one registry entry.
-- `docs/agents/leases.md` -- Leases.md defines how the wok ledger lends tasks to nodes with time-limited leases (stored in leases.json) and how they are returned, expired, or settled.
+- `docs/agents/leases.md` -- A design document describing how task leases are lent, returned, expired, and settled for nodes, including a per-node outstanding-lease cap and CLI commands.
 - `docs/agents/manual-nc-resolution.md` -- Describes a process for hand-fixing needs-clarification tasks so they still pass through the pipeline's real review and apply steps, instead of being committed or PR'd directly.
 - `docs/agents/mutation-check.md` -- A deterministic mutation-testing CLI that applies JSON-manifest mutations to source files, runs a test command, and reports surviving mutations while verifying byte-identical file restoration.
 - `docs/agents/nodes.md` -- Registry and heartbeat system that tracks the machines in the Agent Manager (wok, grimm, and others), flagging any that go silent and controlling their pause state.
