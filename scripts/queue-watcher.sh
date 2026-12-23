@@ -222,9 +222,6 @@ while :; do
     # and the sweep's one JSON summary line goes to its log, like the proactive sweep below.
     start_singleton_bg "$BRAIN_DUMP_RECONCILE_LOCK" "${HOME_LOGS}/brain-dump-reconcile-sweep.log" node "${PACKAGE_SRC_DIR}/brain-dump-reconcile-sweep.js"
 
-    # Stall announcer (one fs.watch listener on each project's queue/blocked and queue/needs-clarification): singleton, so a tick finds it running and starts nothing.
-    start_singleton_bg "${PID_DIR}/stall-announcer.lock" "${HOME_LOGS}/stall-announcer.log" node "${PACKAGE_SRC_DIR}/stall-announcer.js"
-
     # Expiry sweep (2026-09-24, change_review flood): retires a QUEUED task whose subject went stale while it waited, for any source that
     # declares an `expiry` hook on its registration (change_review: a review of a commit older than its recency window). Source-agnostic --
     # core names no plugin source. archive -> done/_archived_no_action/ stamped terminalDisposition 'aged-out'; a task already holding an
