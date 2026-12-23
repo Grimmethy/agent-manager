@@ -414,6 +414,16 @@ while :; do
       # the task: NO reviewFailureCount increment, NO infra-requeue round, NO block; the item stays in review/ and the note names the URL
       # (src/review-call-failure.js; a node failure prints nothing and the failure is counted as before). Pinned by scripts/review-404.test.js.
       printf '[review-%s] %s; %s stays in review/\n' "$INSTANCE_ID" "$hold_note" "$task_id" >&2
+    elif printf '%s' "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));process.exit(o.succeeded===false && /^connect (EHOSTUNREACH|ECONNREFUSED|ENETUNREACH)/.test(String(o.reason||""))?0:1)}catch(e){process.exit(1)}'; then
+      # Model server unreachable mid-review (2026-12-22): the host is off or the network path is gone (reviewer-p40 against a switched-off P40 failed every
+      # vote with 'connect EHOSTUNREACH' and blocked critical tasks). The task is fine and a retry cannot help, so: release the claim at once so another
+      # reviewer can take the item, write the unreachable heartbeat, and count NOTHING -- NO reviewFailureCount increment, NO reviewInfraRequeueCount round, NO block.
+      # Stop claiming for this pass (break); the pre-claim probe keeps the next pass from claiming while the server is down. Pinned by src/review-reachability.test.js.
+      unreachable_url="${OLLAMA_URL:-http://localhost:11434}"
+      printf '[review-%s] model server unreachable: %s -- releasing %s unreviewed, not counted as a failure; it stays in review/\n' "$INSTANCE_ID" "$unreachable_url" "$task_id" >&2
+      release_current_claim
+      write_heartbeat_file "$INSTANCE_ID" "model server unreachable: ${unreachable_url}" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+      break
     elif quota_resume="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$file" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
       # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a review failure
       # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in review/ and the existing per-tick
