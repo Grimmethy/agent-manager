@@ -651,6 +651,16 @@ def api_instance_assign_task(instance_id):
         data = json.loads(pending_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         abort(500, description="could not read the task file")
+    # The pin record first (src/pinned-lane.js assignRunningLane): a refused assignment writes no stamp, so the task is not left pinned to a lane that cannot run it.
+    status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent)])
+    if status != 200:
+        refusal = res.get("error") or "refused"
+        data.setdefault("history", []).append({
+            "stage": "assign-refused", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"not assigned to {instance_id}: {refusal}",
+        })
+        pending_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return jsonify({"error": refusal}), 409
     data["pinnedWorker"] = instance_id
     data.setdefault("history", []).append({
         "stage": "operator-assigned", "at": datetime.now(timezone.utc).isoformat(),

@@ -10,7 +10,7 @@
 //     fromRole, chatId ('' for a background task), filedAt,
 //     holder  who has it now,  since  when that holder got it,
 //     state   'waiting' | 'answered' | 'closed',
-//     passes  [{ at, by, from, to, reason, recommendation }],
+//     passes  [{ at, by, from, to, reason, recommendation, kind? }],  kind only on a suggested answer (its question-kinds kind); older entries have none
 //     answer  null | { text, by, at }
 //     closed  only when the owner closed it without an answer (a test or a duplicate): { reason, by, at }
 //     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
@@ -101,7 +101,9 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
     const reason = need(decision.reason, 'reason');
     const to = nextHolder(q.holder);
     if (!to) throw new Error('question: the owner holds it, there is nobody above');
-    q.passes.push({ at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) });
+    const pass = { at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) };
+    if (text(decision.kind)) pass.kind = text(decision.kind);
+    q.passes.push(pass);
     q.holder = to;
     q.since = now;
     appendHistoryEvent(record, 'question-passed-up', `${who} to ${to}: ${reason}`.slice(0, 200));
@@ -151,7 +153,7 @@ function place(pipelineDir, record, fromFile, opts = {}) {
   return target;
 }
 
-function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
+function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
@@ -169,6 +171,10 @@ function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
     status: 'waiting',
     question: { fromRole: from, chatId: text(chatId), holder, state: 'waiting', filedAt: now, since: now, passes: [], answer: null },
   };
+  if (stalledTask && typeof stalledTask === 'object') {
+    const { id, project, stage, reason, critical } = stalledTask;
+    record.question.stalledTask = { id, project, stage, reason, critical };
+  }
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   place(pipelineDir, record, null, opts);
   return record;
@@ -228,7 +234,9 @@ function questionFiles(dir) {
 
 function view(record, where) {
   const q = record.question;
+  const stalled = q.stalledTask ? { stalledTask: q.stalledTask } : {};
   return {
+    ...stalled,
     id: record.id,
     title: record.title,
     body: (record.promptContext && record.promptContext.rawText) || '',

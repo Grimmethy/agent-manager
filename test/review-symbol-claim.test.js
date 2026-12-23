@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { verifySymbolClaims } = require('../src/lib/symbol-claim-verifier.js');
+const { verifySymbolClaims, extractSymbolFromClaim } = require('../src/lib/symbol-claim-verifier.js');
 
 function fixtureRepo(fileBody) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'symclaim-'));
@@ -42,6 +42,30 @@ test('B2: a bare mention of the name does not count as a definition', () => {
   const reason = 'references a non-existent `foo` method';
   const r = verifySymbolClaims([reason], dir, 'master');
   assert.deepStrictEqual(r.verifiedReasons, [reason]);
+});
+
+test('D: a sentence about a file or path is never a symbol claim', () => {
+  const dir = fixtureRepo('x = 1\n');
+  for (const reason of ['file does not exist in the repo', 'the files and tests do not exist', 'src/x.js does not exist in index']) {
+    assert.strictEqual(extractSymbolFromClaim(reason), null, reason);
+    const r = verifySymbolClaims([reason], dir, 'master');
+    assert.deepStrictEqual(r.verifiedReasons, [reason]);
+    assert.strictEqual(r.droppedClaims.length, 0);
+  }
+});
+
+test('E: names written as code are extracted', () => {
+  assert.strictEqual(extractSymbolFromClaim('the function `add` does not exist'), 'add');
+  assert.strictEqual(extractSymbolFromClaim('parseThing() does not exist'), 'parseThing');
+  assert.strictEqual(extractSymbolFromClaim('function add does not exist'), 'add');
+});
+
+test('D: a refusal naming a data field with "is missing" is kept, not dropped', () => {
+  const dir = fixtureRepo('function changedFiles(files) {\n  return files;\n}\n');
+  const reason = 'The task requires a test that asserts `_check_sibling_conflict` is called when `changedFiles` is missing; the draft does not add this test, so criterion 3 is unmet.';
+  const r = verifySymbolClaims([reason], dir, 'master');
+  assert.deepStrictEqual(r.verifiedReasons, [reason]);
+  assert.strictEqual(r.droppedClaims.length, 0);
 });
 
 test('C: prompt carries the standing no-timer rule sentence', () => {

@@ -8,7 +8,7 @@
 // draft-failure accounting applies and a stuck question ends in blocked/, where the question list shows the reason.
 //
 // Who may deliver an answer:
-//   a manager below the CEO   no one has counted its clean answers yet, so every answer goes up to the CEO as a suggestion to confirm or correct
+//   a manager below the CEO   delivered only for a trusted kind on a question no fixed kind sends to the owner (FF-8); every other answer goes up to the CEO as a suggestion
 //   the CEO                   delivered
 //   an owner-only kind        goes one step up, whatever the reply says to do (the kinds are src/chain.json): a manager's reaches the CEO, the CEO's reaches the owner
 //
@@ -23,12 +23,16 @@ const { registerScriptHandler } = require('./script-handler-registry.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { readChain, nextHolder, isOwnerOnly } = require('./chain.js');
 const questions = require('./question.js');
+const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
+const { isTrusted, recordCheck } = require('./question-trust.js');
 
 const OWNER = 'owner';
 const OTHER_KIND = 'other';
 const PRINCIPLES_ROLE = 'principles';
 const DEVELOPER_ROLE = 'developer';
 const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
+// The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
+const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -54,7 +58,7 @@ function referencePages(q, env = process.env) {
   return pages;
 }
 
-function buildPrompt(task, page, references = []) {
+function buildPrompt(task, page, references = [], checkAsked = false) {
   const q = task.question;
   const trail = q.passes.map((p) => `- ${p.from} passed it to ${p.to}: ${p.reason}${p.recommendation ? `\n  Suggested answer: ${p.recommendation}` : ''}`);
   return [
@@ -75,14 +79,15 @@ function buildPrompt(task, page, references = []) {
     trail.length ? trail.join('\n') : '(nothing yet)',
     '',
     '=== REPLY ===',
-    `First give "kind": one of ${readChain().ownerOnlyKinds.join(', ')}, or ${OTHER_KIND}. Every kind except ${OTHER_KIND} is for the owner to decide.`,
+    `First give "kind": one of ${readChain().ownerOnlyKinds.join(', ')}, one of ${TRUSTABLE.join(', ')}, or ${OTHER_KIND}. Kinds from the first list are for the owner to decide. A kind from the second list is settled by a manager only once the CEO has trusted it. ${OTHER_KIND} is never settled by a manager.`,
     'Then choose exactly one "action":',
     '- "answer": give "answer" (what the asker should do) and "basis" (the rule, past answer or fact in the text above that settles it; when a principle settles it, start the basis with its number, for example P-2).',
     '- "up": nothing in the pages above settles it. Give "reason" and "recommendation" (the answer you would give).',
     'When a principle or an earlier decision above settles the question, ANSWER it and cite it. Pass it up only when nothing above settles it.',
     'If a suggested answer is above, confirm it by answering with it, or correct it by answering differently.',
     'Use only facts written above. Do not invent numbers, dates, names or rules.',
-    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."}',
+    ...(checkAsked ? ['The suggested answer above has a trusted kind. Also give "check": "confirmed" when it was right as it stands, or "corrected" when your answer differs in what the asker should do.'] : []),
+    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."' + (checkAsked ? ', "check": "..."' : '') + '}',
   ].join('\n');
 }
 
@@ -93,19 +98,40 @@ function need(decision, field) {
   return text(decision[field]);
 }
 
-// The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }. Throws on anything else.
-function parseReply(response) {
+// Does the CEO's reply have to say whether the manager's suggestion was right? Yes when the last pass is a suggestion of a trusted kind.
+function asksCheck(q) {
+  const last = q.passes[q.passes.length - 1];
+  return q.holder === 'ceo' && Boolean(last) && TRUSTABLE.includes(last.kind);
+}
+
+function checkOf(reply) {
+  const check = text(reply.check);
+  if (check !== 'confirmed' && check !== 'corrected') throw new Error('question worker: the reply has no "check" of confirmed or corrected');
+  return check;
+}
+
+// The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }, each with "check" when asked. Throws on anything else.
+function parseReply(response, checkAsked = false) {
   const s = String(response || '');
   const start = s.indexOf('{');
   const end = s.lastIndexOf('}');
   if (start === -1 || end <= start) throw new Error('question worker: the reply held no JSON object');
   const reply = JSON.parse(s.slice(start, end + 1));
   const kind = need(reply, 'kind');
-  if (kind !== OTHER_KIND && !isOwnerOnly(kind)) throw new Error(`question worker: unknown kind "${kind}"`);
+  if (kind !== OTHER_KIND && !isOwnerOnly(kind) && !TRUSTABLE.includes(kind)) throw new Error(`question worker: unknown kind "${kind}"`);
   const action = need(reply, 'action');
-  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis') };
-  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation') };
+  const check = checkAsked ? checkOf(reply) : undefined;
+  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check };
+  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation'), check };
   throw new Error(`question worker: unknown action "${action}" (one of answer, up)`);
+}
+
+// A manager's answer is delivered only when its kind is trusted (FF-7 count) and the question itself is of a kind that never needs the owner.
+// A basis alone never delivers: any reply can claim one.
+function settlesByTrust(task, reply) {
+  if (!TRUSTABLE.includes(reply.kind)) return false;
+  if (NEVER_AUTO.has(classifyQuestion(`${task.title} ${task.promptContext.rawText}`))) return false;
+  return isTrusted(reply.kind);
 }
 
 // Records a checked reply on the claimed record. Returns 'answered', 'suggested' or 'passed-up'.
@@ -113,7 +139,7 @@ function record(task, reply, label) {
   const holder = task.question.holder;
   const by = `${holder} (${label})`;
   const suggestion = reply.action === 'answer' ? reply.answer : reply.recommendation;
-  const up = (reason) => questions.decide(task, { action: 'up', reason, recommendation: suggestion }, { by });
+  const up = (reason, kind) => questions.decide(task, { action: 'up', reason, recommendation: suggestion, kind }, { by });
   if (isOwnerOnly(reply.kind)) {
     // One step up, recorded: a dev-manager's reply reaches the CEO, a CEO's reply reaches the owner.
     up(`only the owner decides this kind: ${reply.kind}`);
@@ -124,11 +150,20 @@ function record(task, reply, label) {
     return 'passed-up';
   }
   if (nextHolder(holder) !== OWNER) {
-    up(`suggested answer for checking (basis: ${reply.basis})`);
+    if (settlesByTrust(task, reply)) {
+      questions.decide(task, { action: 'answer', answer: reply.answer }, { by });
+      appendHistoryEvent(task, 'question-basis', reply.basis.slice(0, 200));
+      return 'answered';
+    }
+    up(`suggested answer for checking (basis: ${reply.basis})`, reply.kind);
     return 'suggested';
   }
   questions.decide(task, { action: 'answer', answer: reply.answer }, { by });
   appendHistoryEvent(task, 'question-basis', reply.basis.slice(0, 200));
+  if (asksCheck(task.question)) {
+    // The CEO confirmed or corrected a manager's suggestion of a trusted kind: one clean check, or a reset, for that kind.
+    recordCheck(task.question.passes[task.question.passes.length - 1].kind, reply.check === 'confirmed');
+  }
   return 'answered';
 }
 
@@ -144,9 +179,9 @@ async function handleQuestion(task, ctx = {}) {
   const references = referencePages(q, env);
   const provider = ctx.provider || require('./model-provider.js').providerFor(task);
   const label = ctx.label || require('./model-provider.js').labelFor(task);
-  const response = await provider.call({ prompt: buildPrompt(task, page, references), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+  const response = await provider.call({ prompt: buildPrompt(task, page, references, asksCheck(q)), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
   const holder = q.holder;
-  const outcome = record(task, parseReply(response && response.response), label);
+  const outcome = record(task, parseReply(response && response.response, asksCheck(q)), label);
   return {
     outcome,
     summary: `${holder} ${outcome}: ${task.title}`.slice(0, 300),

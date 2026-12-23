@@ -97,7 +97,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(status["critical"], status["items"][0])
         self.assertEqual([s["id"] for s in status["suggestions"]], ["adhoc-x-1796000000001"])
         self.assertEqual(post("feature", "feature-a").status_code, 200, "the same thing again is fine")
-        cleared = self.client.post("/api/critical/clear").get_json()
+        cleared = self.client.post("/api/critical/clear", json={"all": True}).get_json()
         self.assertEqual(cleared["cleared"]["id"], "feature-a")
         self.assertEqual(self.client.get("/api/critical").get_json()["critical"], None)
         self.assertEqual(post("task", "adhoc-x-6").status_code, 200)

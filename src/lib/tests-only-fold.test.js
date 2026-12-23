@@ -53,3 +53,21 @@ test('foldedText: the target keeps its text and gains each folded piece under a 
   assert.equal(f.foldedText('unchanged', undefined), 'unchanged');
   assert.equal(f.foldedText('unchanged', []), 'unchanged');
 });
+
+test('planTestsOnlyFolds: a tests piece folds to the one code piece that names its source file, before position', () => {
+  const tests = (t, over = {}) => ({ title: t, ...over });
+  const code = (t) => ({ title: t });
+  // acceptance (1): tests planned first, each goes to the code piece that names its file
+  assert.deepEqual([...f.planTestsOnlyFolds([tests('Add tests for b.js'), tests('Add tests for a.js'), code('Change a.js'), code('Change b.js')])], [[0, 3], [1, 2]]);
+  // acceptance (2): an explicit after to a real code piece wins over the name match
+  assert.deepEqual([...f.planTestsOnlyFolds([code('Change a.js'), code('Change b.js'), tests('Add tests for b.js', { after: 0 })])], [[2, 0]]);
+  // acceptance (3): no name match, positional as before
+  assert.deepEqual([...f.planTestsOnlyFolds([tests('Add tests for x'), code('Make A'), code('Make B')])], [[0, 1]]);
+  // mutant 6a: two code pieces name a.js, so several matches and position decides (a first-match rule would pick 2)
+  assert.deepEqual([...f.planTestsOnlyFolds([code('Change x.js'), tests('Add tests for a.js'), code('Change a.js'), code('Change a.js too')])], [[1, 0]]);
+  // mutant 6b: a tests-only piece is never a name-match candidate (without that rule piece 0 folds to 1)
+  assert.deepEqual([...f.planTestsOnlyFolds([tests('Add tests for thing', { rawText: 'Cover b.js' }), tests('Add tests for b.js'), code('Change a.js')])], [[0, 2], [1, 2]]);
+  // mutant 6c: a skipped piece is never a name-match candidate (without that rule piece 0 folds to the skipped piece 1)
+  const skip = (s) => /^Verify/.test(s.title);
+  assert.deepEqual([...f.planTestsOnlyFolds([tests('Add tests for b.js'), code('Verify b.js works'), code('Change a.js')], skip)], [[0, 2]]);
+});

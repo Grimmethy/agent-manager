@@ -65,8 +65,9 @@ const { providerFor, labelFor, resolveModelProfile } = require('./model-provider
 const { isForgePause } = require('./gpu-guard.js');
 const { getConfig, ensureRegistered } = require('./config.js');
 const { missingFileCheck } = require('./draft-file-guard.js');
-const { planImportBindingProblem } = require('./adhoc-diff-sanity.js');
+const { planImportBindingProblem, extractDeclaredTargets } = require('./adhoc-diff-sanity.js');
 const { planTargetGuard } = require('./plan-target-guard.js');
+const { resolvePlanPaths, formatPlanPathLines } = require('./plan-path-resolver.js');
 const { withLock: defaultWithLock } = require('./single-flight-lock.js');
 const gpuArbiter = require('./gpu-arbiter.js');
 const { parseClarificationOptions } = require('./agentic-draft-common.js');
@@ -108,6 +109,43 @@ const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = r
 // so a human can decide which branch to keep. This prevents the class of 13 branches that all
 // failed with "it conflicts with # other open branch(#)" because the check ran after work was
 // already done.
+// Plan-path stage (step 1 of 2): resolves every path the plan cites against the tracked
+// files, via the pure plan-path-resolver.js. One read-only `git ls-files` per plan; a git
+// failure is recorded on task.planPathResolutions and the stage continues with an empty
+// tracked list. Only an ambiguous resolution (two or more basename candidates) blocks.
+// Returns { blocked: true, reason } or null. The old planTargetGuard still runs after this.
+function runPlanPathStage(task, planText, repoRoot) {
+  const { execFileSync } = require('child_process');
+  if (!Array.isArray(task.planPathResolutions)) task.planPathResolutions = [];
+  let tracked = [];
+  try {
+    tracked = execFileSync('git', ['ls-files'], { cwd: repoRoot, encoding: 'utf8', timeout: 30_000 })
+      .split('\n').map((l) => l.trim()).filter(Boolean);
+  } catch (e) {
+    task.planPathResolutions.push({ kind: 'error', stage: 'git-ls-files', message: String((e && e.message) || e) });
+    tracked = [];
+  }
+  let all = [];
+  let editOnly = [];
+  try {
+    all = Array.from(extractDeclaredTargets(task, planText, { includeCreated: true }) || []);
+    editOnly = Array.from(extractDeclaredTargets(task, planText, { includeCreated: false }) || []);
+  } catch { all = []; editOnly = []; }
+  const editSet = new Set(editOnly);
+  // Create-marker fallback: extractDeclaredTargets' createTargets() misses "Create `path`" (its regex is built in a template literal, which drops the backslash in \s and \b), so scan the plan directly for create verbs as well.
+  for (const m of String(planText || '').matchAll(/\b(?:create|write|generate|author)\s+(?:(?:the|a|an|new|single|plain-text|deliverable|as|file|at|named)\s+)*`?([\w./@-]+\.\w+)`?/gi)) {
+    if (!all.includes(m[1])) all.push(m[1]);
+  }
+  const createMarkers = all.filter((p) => !editSet.has(p));
+  const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked });
+  for (const r of resolutions) task.planPathResolutions.push(r);
+  task.planPathLines = formatPlanPathLines(resolutions);
+  const ambiguous = resolutions.filter((r) => r.action === 'ambiguous');
+  if (!ambiguous.length) return null;
+  const detail = ambiguous.map((r) => `${r.path} could be ${r.candidates.join(' or ')}`).join('; ');
+  return { blocked: true, reason: `plan cites missing-file target(s) with more than one tracked match: ${detail}; name the exact path to resolve` };
+}
+
 async function preFlightConflictCheck(task, { pipelineDir, repoRoot }) {
   if (!pipelineDir || !repoRoot) return null;
   try {
@@ -949,7 +987,7 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
 
 // The acceptance-criteria step of runPlanPass, unchanged, as its own function so the plan-reuse path below applies exactly the same rules.
 function applyPlanAcceptanceCriteria(task) {
-  const ac = resolveAcceptanceCriteria(task);
+  const ac = resolveAcceptanceCriteria(task, { repoRoot: getConfig().repoRoot });
   // A plan-derived criterion that needs a JS toolchain (tsc, build, tests) is dropped when the draft sandbox will have none (lib/draft-sandbox.js):
   // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01).
   const sandboxFiltered = filterCriteriaForSandbox({ criteria: ac.criteria, source: ac.source, repoRoot: getConfig().repoRoot });
@@ -2287,6 +2325,11 @@ async function runDraftPasses(task, attempt, {
         const guardRef = resolveGroundingRef(task, repoRoot);
         const existsAtRef = guardRef ? (p) => !!resolveAtRef(repoRoot, guardRef, p, grepAllowedDirs) : null;
         const revisionCount = typeof task.revisionCount === 'number' ? task.revisionCount : 0;
+        const pathStage1 = runPlanPathStage(task, stripPrinciplesSection(task.planResponse), repoRoot);
+        if (pathStage1) {
+          appendHistoryEvent(task, 'blocked', pathStage1.reason);
+          return { succeeded: true, blocked: true, blockedReason: pathStage1.reason, blockedStage: 'pre-implement' };
+        }
         let preImplementGuard = planTargetGuard({ ...task, revisionCount }, stripPrinciplesSection(task.planResponse), repoRoot, grepAllowedDirs, existsAtRef);
         if (preImplementGuard.revise) {
           // A revise is NOT a finished draft (it used to return succeeded:true with no implementResponse, which reached review empty).
@@ -2301,6 +2344,11 @@ async function runDraftPasses(task, attempt, {
           if (rePlan.needsClarification) return { succeeded: true, blocked: false, needsClarification: true };
           if (rePlan.blocked) return { succeeded: true, blocked: true, blockedReason: rePlan.blockedReason, blockedStage: rePlan.blockedStage };
           // revisionCount is now 1, so the guard blocks on a still-missing target instead of revising again.
+          const pathStage2 = runPlanPathStage(task, stripPrinciplesSection(task.planResponse), repoRoot);
+          if (pathStage2) {
+            appendHistoryEvent(task, 'blocked', pathStage2.reason);
+            return { succeeded: true, blocked: true, blockedReason: pathStage2.reason, blockedStage: 'pre-implement' };
+          }
           preImplementGuard = planTargetGuard({ ...task, revisionCount: task.revisionCount }, stripPrinciplesSection(task.planResponse), repoRoot, grepAllowedDirs, existsAtRef);
           if (preImplementGuard.revise) preImplementGuard = { blocked: true, reason: preImplementGuard.revise.feedback };
         }
@@ -2739,7 +2787,7 @@ function tryGroundingRefreshFallback(task) {
   }
 }
 
-module.exports = { skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll };
+module.exports = { skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, runPlanPathStage, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll };
 
 // 2026-09-17, pipeline hardening: process.stdout is an EventEmitter -- a write that hits a
 // broken pipe (the parent shell/Python reader already exited, e.g. because IT crashed on

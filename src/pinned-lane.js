@@ -376,4 +376,27 @@ function waitingOrWorkingPin(laneId, env = process.env) {
   return position === 'waiting' || position === 'working' ? pin : null;
 }
 
-module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane, unpin, writePinnedRecord, addHistory, waitingOrWorkingPin };
+// Operator assignment to a RUNNING lane (assign-task route): writes the lane's pin record only. The lane is already on, so it starts no gateway and flips no
+// switch; wasOnBeforePin keeps settlePin from switching it off when the task leaves. Refusals come back as { ok:false, reason } and nothing is written.
+// A repeat assignment of the SAME task to the same lane is accepted (it rewrites the record).
+function assignRunningLane(taskId, laneId, opts = {}) {
+  const env = opts.env || process.env;
+  const refuse = (reason) => ({ ok: false, reason });
+  if (!LANE_RE.test(String(laneId))) return refuse(`'${laneId}' is not a worker lane id`);
+  const lane = laneById(laneId, env);
+  if (!lane) return refuse(`unknown lane: ${laneId}`);
+  if (lane.enabled === false || lane.provider === 'script') return refuse(`${laneId} is switched off or a script lane and cannot run a task`);
+  if (isSwitchedOff(laneId, env)) return refuse(`${laneId} is switched off and cannot run a task`);
+  if (!/^[A-Za-z0-9._-]+$/.test(String(taskId || ''))) return refuse(`'${taskId}' is not a task id`);
+  const existing = readPin(laneId, env);
+  if (existing && existing.taskId !== taskId) return refuse(`${laneId} already has a pin for ${existing.taskId}`);
+  if (!opts.queueDir) return refuse('queueDir is required');
+  const task = readJson(path.join(opts.queueDir, 'pending', `${taskId}.json`));
+  if (!task) return refuse(`'${taskId}' is not in queue/pending/`);
+  if (!claimableOnNode(task, env.AGENT_MANAGER_NODE_ID)) return refuse(`'${taskId}' is not claimable on this node`);
+  const pin = { taskId, laneId, unit: null, queueDir: opts.queueDir, pipelineDir: path.dirname(opts.queueDir), gatewayStartedByPin: false, wasOnBeforePin: true, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  writeJsonAtomic(pinFile(laneId, env), pin);
+  return { ok: true, pin };
+}
+
+module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, assignRunningLane, settlePin, settlePins, unpinLane, unpin, writePinnedRecord, addHistory, waitingOrWorkingPin };

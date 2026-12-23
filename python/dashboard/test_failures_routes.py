@@ -376,6 +376,193 @@ class FailuresRoutesTest(unittest.TestCase):
         for content in ("[]", None, "{not json", '{"a": 1}'):
             self.assertNotIn("not in the dispatch queue", self._page_with_missing(content), content)
 
+    # ---- GET /failures/no-response: fp: rows of the friction ledger (synthetic files only; no reader is mocked) ----
+
+    @staticmethod
+    def _fp(key, task=None, seen=None, **extra):
+        row = {"kind": "other", "key": key, "by": "test"}
+        if task is not None:
+            row["taskId"] = task
+        if seen is not None:
+            row["whatSeen"] = seen
+        row.update(extra)
+        return json.dumps(row)
+
+    def _no_response(self, ledger_text=None, queue=None, pipeline="absent", ledger_is_dir=False):
+        """GET /failures/no-response with a temp ledger and (optionally) a temp queue.
+
+        ledger_text None: no ledger file. queue: [(state, task_id, record)] written under <tmp>/pipe/queue.
+        pipeline 'absent': AGENT_MANAGER_PIPELINE_DIR points at a folder that does not exist; 'unset': the variable is empty.
+        Returns (response, ledger bytes before, ledger bytes after, tmp listing before, tmp listing after).
+        """
+        with tempfile.TemporaryDirectory() as d:
+            ledger = os.path.join(d, "ledger.jsonl")
+            if ledger_is_dir:
+                os.mkdir(ledger)
+            elif ledger_text is not None:
+                with open(ledger, "w", encoding="utf-8") as f:
+                    f.write(ledger_text)
+            pipe = os.path.join(d, "pipe")
+            if queue is not None:
+                for state, tid, rec in queue:
+                    folder = os.path.join(pipe, "queue", *state.split("/"))
+                    os.makedirs(folder, exist_ok=True)
+                    with open(os.path.join(folder, f"{tid}.json"), "w", encoding="utf-8") as f:
+                        json.dump(rec, f)
+                pipeline_env = pipe
+            elif pipeline == "unset":
+                pipeline_env = ""
+            else:
+                pipeline_env = os.path.join(d, "no-such-pipe")
+
+            def snapshot():
+                listing = sorted(os.path.relpath(os.path.join(r, n), d) for r, ds, fs in os.walk(d) for n in ds + fs)
+                data = None
+                if os.path.isfile(ledger):
+                    with open(ledger, "rb") as f:
+                        data = f.read()
+                return data, listing
+
+            before_bytes, before_list = snapshot()
+            env = {"AGENT_MANAGER_FRICTION_LEDGER": ledger, "AGENT_MANAGER_PIPELINE_DIR": pipeline_env, "HOME": d}
+            with mock.patch.dict(os.environ, env):
+                resp = self.client.get("/failures/no-response")
+            after_bytes, after_list = snapshot()
+        return resp, before_bytes, after_bytes, before_list, after_list
+
+    def test_no_response_empty(self):
+        resp, *_ = self._no_response("")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["rows"], [])
+        self.assertEqual(body["open_count"], 0)
+        self.assertEqual(body["skipped_lines"], 0)
+        self.assertIsNone(body["note"])
+
+    def test_no_response_rows(self):
+        text = "\n".join([
+            self._fp("fp:stall|src/a.js", "task-a", "page a stalls"),
+            self._fp("fp:slow|src/b.js", "task-b", "page b is slow"),
+            json.dumps({"kind": "carry", "key": "carry-row", "taskId": "task-c", "whatSeen": "not a fingerprint"}),
+            self._fp("fp:stall|src/a.js", "task-a", "page a stalls again"),
+        ]) + "\n"
+        resp, *_ = self._no_response(text)
+        body = resp.get_json()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([r["fix_task_id"] for r in body["rows"]], ["task-a", "task-b"])
+        a, b = body["rows"]
+        self.assertEqual(a["sightings"], 2)
+        self.assertEqual(b["sightings"], 1)
+        self.assertEqual(a["what_failed"], "page a stalls again")
+        self.assertEqual(b["what_failed"], "page b is slow")
+        for r in (a, b):
+            self.assertEqual(r["stage"], "unknown")
+            self.assertIs(r["merged"], False)
+            self.assertIsNone(r["link"])
+            self.assertEqual(set(r), {"what_failed", "sightings", "fix_task_id", "stage", "merged", "link"})
+        self.assertEqual(body["open_count"], 2)
+        self.assertEqual(body["skipped_lines"], 0)
+
+    def _merged_case_ledger(self):
+        return "\n".join([
+            self._fp("fp:stall|src/a.js", "task-a", "a"),
+            self._fp("fp:slow|src/b.js", "task-b", "b"),
+            self._fp("fp:hang|src/c.js", "task-c", "c"),
+            self._fp("fp:leak|src/d.js", "task-d", "d"),
+        ]) + "\n"
+
+    def test_no_response_merged(self):
+        queue = [
+            ("done", "task-a", {"id": "task-a", "mergedAt": "2026-12-01T00:00:00Z"}),
+            ("review", "task-b", {"id": "task-b"}),
+            ("done/_archived/2026-11", "task-c", {"id": "task-c", "history": [{"stage": "review"}, {"stage": "merged"}]}),
+        ]
+        resp, *_ = self._no_response(self._merged_case_ledger(), queue=queue)
+        rows = {r["fix_task_id"]: r for r in resp.get_json()["rows"]}
+        self.assertIs(rows["task-a"]["merged"], True)
+        self.assertEqual(rows["task-a"]["stage"], "done")
+        self.assertEqual(rows["task-a"]["link"], "/api/task/done/task-a")
+        self.assertIs(rows["task-b"]["merged"], False)
+        self.assertEqual(rows["task-b"]["stage"], "review")
+        self.assertEqual(rows["task-b"]["link"], "/api/task/review/task-b")
+        self.assertIs(rows["task-c"]["merged"], True)
+        self.assertEqual(rows["task-d"]["stage"], "unknown")     # no record anywhere: open, unknown
+        self.assertIs(rows["task-d"]["merged"], False)
+        self.assertEqual(resp.get_json()["open_count"], 2)
+
+    def test_no_response_queue_absent_or_unset_leaves_every_finding_open_and_unknown(self):
+        for pipeline in ("absent", "unset"):
+            resp, *_ = self._no_response(self._merged_case_ledger(), pipeline=pipeline)
+            body = resp.get_json()
+            self.assertEqual(body["open_count"], 4, pipeline)
+            self.assertEqual({r["stage"] for r in body["rows"]}, {"unknown"}, pipeline)
+            self.assertFalse(any(r["merged"] for r in body["rows"]), pipeline)
+
+    def test_no_response_missing_file(self):
+        resp, before, after, before_list, after_list = self._no_response(None)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["rows"], [])
+        self.assertEqual(body["open_count"], 0)
+        self.assertEqual(body["skipped_lines"], 0)
+        self.assertIsNone(body["note"])
+        self.assertIsNone(after, "the route must not create the ledger")
+        self.assertEqual(before_list, after_list)
+
+    def test_no_response_torn_line_counts_in_skipped_lines(self):
+        text = "\n".join([
+            self._fp("fp:stall|src/a.js", "task-a", "a1"),
+            '{"key": "fp:stall|src/a.js", "broken',
+            "[1, 2]",
+            "",
+            self._fp("fp:stall|src/a.js", "task-a", "a2"),
+        ])
+        resp, *_ = self._no_response(text)
+        body = resp.get_json()
+        self.assertEqual(body["skipped_lines"], 2)
+        self.assertEqual(len(body["rows"]), 1)
+        self.assertEqual(body["rows"][0]["sightings"], 2)
+        self.assertEqual(body["rows"][0]["what_failed"], "a2")
+
+    def test_no_response_unreadable_ledger_gives_empty_rows_and_a_note(self):
+        resp, *_ = self._no_response(ledger_is_dir=True)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["rows"], [])
+        self.assertEqual(body["open_count"], 0)
+        self.assertTrue(body["note"] and "unreadable" in body["note"])
+
+    def test_no_response_what_failed_pick(self):
+        text = "\n".join([
+            self._fp("fp:one|x", "t1", "first text"),
+            self._fp("fp:two|y", "t2"),                          # no whatSeen at all: the key
+            self._fp("fp:three|z", "t3", "older"),
+            self._fp("fp:three|z", "t3", "   "),                 # blank latest: the latest non-empty one
+            self._fp("fp:four|w", "t4", "before"),
+            self._fp("fp:four|w", "t4", "after"),                # latest wins
+            self._fp("fp:five|v", None, "no task", title="a title is not used"),
+        ]) + "\n"
+        resp, *_ = self._no_response(text)
+        got = {r["fix_task_id"]: r["what_failed"] for r in resp.get_json()["rows"]}
+        self.assertEqual(got, {"t1": "first text", "t2": "fp:two|y", "t3": "older", "t4": "after", None: "no task"})
+
+    def test_no_response_route_never_writes(self):
+        text = self._fp("fp:stall|src/a.js", "task-a", "a") + "\n"
+        queue = [("review", "task-a", {"id": "task-a"})]
+        _, before, after, before_list, after_list = self._no_response(text, queue=queue)
+        self.assertEqual(before, after)
+        self.assertEqual(before_list, after_list)
+
+    def test_no_response_rows_pure_and_default_ledger_path(self):
+        rows = failures_mod._no_response_rows(
+            [{"key": "fp:k|w", "taskId": "t", "whatSeen": "w"}, {"key": "plain"}, "not a dict"],
+            {"t": {"stage": "pending", "merged": False}},
+        )
+        self.assertEqual(rows, [{"what_failed": "w", "sightings": 1, "fix_task_id": "t", "stage": "pending", "merged": False,
+                                 "link": "/api/task/pending/t"}])
+        self.assertEqual(failures_mod._LEDGER_FILE, os.path.join(failures_mod._CACHE_DIR, "friction-ledger.jsonl"))
+        self.assertEqual(failures_mod._read_ledger("/nonexistent-dir-for-test/ledger.jsonl"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/edit-set-syntax.js` -- Checks every file in a JSON edit set for syntax errors by parsing its resulting text in a temp copy, without applying changes to the repo.
 - `src/lib/edit-set-syntax.test.js` -- Test file checking that every file an edit set creates or modifies still parses after the edits are applied in order.
 
+## external
+
+- `src/lib/external-resource-block.js` -- The file is a pure JavaScript module that classifies blocked tasks needing a human to provision an external resource, and builds retry guidance for them.
+- `src/lib/external-resource-block.test.js` -- A Node.js test file with assertions for functions that classify external-resource blocks, classify planned operations, and produce retry guidance, using a config object mapping operation keys to resources and owners.
+
 ## fact
 
 - `src/lib/fact-checker-text-utils.js` -- Utility functions for fact-checker text handling: locating line ranges of a substring, extracting the changed span between two texts, and normalizing whitespace in code.
@@ -287,6 +292,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## other
 
 - `src/lib/claim-audit.js` -- Three helpers that append best-effort JSON audit-log lines when hub-tier or feature-rank tasks displace others at the head of a claim queue, and when cloud lanes skip tasks due to the pass cap.
+- `src/lib/continuation-isolation.js` -- JavaScript module exporting helpers to validate rejects, read and write a JSON handoff file, and list uncommitted paths.
 - `src/lib/create-intent.js` -- Classifies whether a missing file path is meant to be created, using pure string and regex checks on the task and plan text.
 - `src/lib/decompose-draft-gate.js` -- Validates whether a decompose draft contains a well-formed JSON array of sub-task proposals, flagging prose-only or wrong-shape drafts, and defines a shared schema error class.
 - `src/lib/deep-dive-exhausted.js` -- Stamps a deep-dive community as exhausted in the coverage file when its retries run out, so the rotation stops reselecting it.
@@ -311,7 +317,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/require-scan.js` -- Scans JavaScript source text to list module specifiers from require, import, and from statements while ignoring comments and literal contents.
 - `src/lib/runtime-data-paths.js` -- Maps per-repo runtime data files that pipeline runs write, so they stay exempt from blocking an apply.
 - `src/lib/rust-detect.js` -- Checks whether a repository is a Rust project by testing for a Cargo.toml file at its root.
-- `src/lib/stalled-task-worker.js` -- Worker module that resolves bare filenames in plans to full repo paths, detects truncated plans, and records retry or stuck-task decisions.
+- `src/lib/stalled-task-worker.js` -- A JavaScript class, StalledTaskWorker, that resolves bare filenames in plan text to full repo paths and handles retry logic and dismissal recording for truncated plans.
 - `src/lib/stronger-tier-retry.js` -- Picks the biggest-tier lanes to redraft a rejected decompose task at the retry cap by returning an avoidLanes list that excludes smaller lanes, or null when no stronger attempt remains.
 - `src/lib/transient-remote-error.js` -- Defines a error class and helpers that classify unreachable git remote failures (DNS, connection, or network errors) as transient, retryable issues while leaving auth, missing-ref, and merge-conflict errors as blocking.
 <!-- wiki-index:end -->

@@ -283,6 +283,16 @@ while :; do
     fi
   fi
   # Review path is single-lane: the reviewer is always Ornith (see header, line 96), so no lane gate applies to this loop.
+  # Model-server pre-flight (step 2 of 3): if the Ollama endpoint is unreachable, claim nothing this pass. The probe is one bounded node call
+  # (checkOllamaReachable's own 5000 ms socket timeout is the bound). Emptying items leaves the rest of the tick (idle wait, --once exit) unchanged.
+  if (( ${#items[@]} > 0 )); then
+    ollama_probe_url="${OLLAMA_URL:-http://localhost:11434}"
+    if ! node -e 'const {checkOllamaReachable}=require(process.argv[1]);checkOllamaReachable(process.argv[2]).then(()=>process.exit(0),()=>process.exit(1))' "${PACKAGE_SRC_DIR}/ollama-health.js" "$ollama_probe_url" >>"$LOG_FILE" 2>&1; then
+      printf '[review-%s] model server unreachable: %s -- claiming nothing this pass.\n' "$INSTANCE_ID" "$ollama_probe_url" >>"$LOG_FILE"
+      write_heartbeat_file "$INSTANCE_ID" "model server unreachable: ${ollama_probe_url}" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+      items=()
+    fi
+  fi
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
     file="${review_dir}/${name}"
@@ -398,6 +408,12 @@ while :; do
           qo.update(taskId, { history: rec.history }, { pipelineDir });
         }
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.."
+    elif hold_note="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/review-call-failure.js" classify --url "${OLLAMA_URL:-}" 2>>"$LOG_FILE")"; [[ -n "$hold_note" ]]; then
+      # Wrong model URL (2026-12-19): an 'Ollama HTTP 404' that is not Ollama's own "model ... not found" means OLLAMA_URL is not a model server (script lanes
+      # worker-tuner / worker-uiconf pointed at the GPU broker and the dashboard; every vote 404'd and the task was blocked after 5). The URL is wrong, not
+      # the task: NO reviewFailureCount increment, NO infra-requeue round, NO block; the item stays in review/ and the note names the URL
+      # (src/review-call-failure.js; a node failure prints nothing and the failure is counted as before). Pinned by scripts/review-404.test.js.
+      printf '[review-%s] %s; %s stays in review/\n' "$INSTANCE_ID" "$hold_note" "$task_id" >&2
     elif quota_resume="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$file" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
       # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a review failure
       # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in review/ and the existing per-tick
