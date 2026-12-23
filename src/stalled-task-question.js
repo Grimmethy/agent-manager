@@ -131,6 +131,25 @@ function start(opts = {}) {
     return out;
   }
 
+  // Follows promptContext.decomposedFrom upward from the record, each id once. named: a parent names a listed id or feature in its blocks, or is itself listed. notRead: the first parent id that cannot be read. Never throws.
+  function namedByParent(pipelineDir, record, scope) {
+    const seen = new Set(typeof record.id === 'string' ? [record.id] : []);
+    const link = (r) => (r && r.promptContext && typeof r.promptContext.decomposedFrom === 'string' ? r.promptContext.decomposedFrom : '');
+    let next = link(record);
+    try {
+      while (next && !seen.has(next)) {
+        seen.add(next);
+        const r = findTask(pipelineDir, next, ALL_FOLDERS);
+        if (!r.rec) return { named: false, notRead: next };
+        if (namedBlocks(r.rec).some((n) => scope.ids.has(n) || scope.slugs.has(n)) || scope.ids.has(next)) return { named: true, notRead: null };
+        next = link(r.rec);
+      }
+    } catch (e) {
+      return { named: false, notRead: next || null };
+    }
+    return { named: false, notRead: null };
+  }
+
   // Built once per pass that has stall events: the listed items, the critical task ids (every listed task, the checklist-linked ids of every listed feature, and everything reached from those by dependsOn) and the listed feature slugs.
   function criticalScope(pipelineDir) {
     const list = crit.readCriticalList(homeDir);
@@ -186,13 +205,15 @@ function start(opts = {}) {
     if (found.missing) { dismiss(pipelineDir, ev, 'record-missing', reason); return true; }
     const record = found.rec;
     const list = scope.list;
+    const parent = namedByParent(pipelineDir, record, scope);
     const rules = {
       isCritical: crit.isCritical(record, list, { pipelineDir, cache: new Map() }),
       listedTaskWaits: listedTaskWaitsOn(pipelineDir, list, taskId),
       inCriticalSet: scope.ids.has(taskId),
       namedByBlocks: namedBlocks(record).some((n) => scope.ids.has(n) || scope.slugs.has(n)),
+      namedByParent: parent.named,
     };
-    if (!Object.values(rules).some(Boolean)) { dismiss(pipelineDir, ev, 'not-critical', reason, rules); return true; }
+    if (!Object.values(rules).some(Boolean)) { dismiss(pipelineDir, ev, 'not-critical', reason, parent.notRead ? { ...rules, parentNotRead: parent.notRead } : rules); return true; }
     const key = stallKey(taskId, stage, reason);
     if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(key))) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
