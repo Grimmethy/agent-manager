@@ -61,49 +61,18 @@ function parsePrinciplesFile(text) {
 
 // Never throws. { principles, draftNote, path } or { principles: [], problem }.
 // AGENT_MANAGER_PRINCIPLES=false turns the whole check off (returns null).
-// When `rawTaskText` is provided, P- identifiers from the raw task text are merged
-// with the SKILL.md list (deduplicated by id); the raw text list is ignored when
-// the skill file is unreadable so the caller can fall back to it.
-function readPrinciples({ repoRoot, env = process.env, homeDir = os.homedir(), rawTaskText } = {}) {
+function readPrinciples({ repoRoot, env = process.env, homeDir = os.homedir() } = {}) {
   if (env.AGENT_MANAGER_PRINCIPLES === 'false') return null;
   const tried = candidatePaths(repoRoot, env, homeDir);
   const file = tried.find((p) => fs.existsSync(p));
-  if (!file) {
-    const fromText = rawTaskText ? readPrinciplesFromTaskText(rawTaskText) : [];
-    return { principles: fromText, problem: `no principles skill file (looked in ${tried.join(', ')})` };
-  }
+  if (!file) return { principles: [], problem: `no principles skill file (looked in ${tried.join(', ')})` };
   try {
     const parsed = parsePrinciplesFile(fs.readFileSync(file, 'utf8'));
-    if (!parsed.principles.length) {
-      const fromText = rawTaskText ? readPrinciplesFromTaskText(rawTaskText) : [];
-      return { principles: fromText, problem: `${file} has no 'P-n' entry with a 'Plan question:' line` };
-    }
-    const skillIds = parsed.principles.map((p) => p.id);
-    const merged = rawTaskText ? mergePrincipleIds(skillIds, readPrinciplesFromTaskText(rawTaskText)) : skillIds;
-    return { ...parsed, path: file, principles: parsed.principles.map((p) => ({ ...p, id: p.id })).filter((p) => merged.includes(p.id)) };
+    if (!parsed.principles.length) return { principles: [], problem: `${file} has no 'P-n' entry with a 'Plan question:' line` };
+    return { ...parsed, path: file };
   } catch (err) {
-    const fromText = rawTaskText ? readPrinciplesFromTaskText(rawTaskText) : [];
-    return { principles: fromText, problem: `${file} could not be read: ${err.message}` };
+    return { principles: [], problem: `${file} could not be read: ${err.message}` };
   }
-}
-
-// Extracts the identifiers of every P- line in a raw text (e.g. task.body).
-// Returns an array of strings like ["P-1", "P-3", "P-7"]; duplicates and order are preserved.
-// Lines that do not match `^P-\d+` are silently skipped.
-function readPrinciplesFromTaskText(text) {
-  const out = [];
-  for (const line of String(text || '').split('\n')) {
-    const m = /^P-(\d+)/.exec(line.trim());
-    if (m) out.push(`P-${m[1]}`);
-  }
-  return out;
-}
-
-// Deduplication helper: keeps the order of `a` first, then appends any id from `b` not already present.
-function mergePrincipleIds(a, b) {
-  const seen = new Set(a);
-  for (const id of b) if (!seen.has(id)) seen.add(id);
-  return [...seen];
 }
 
 function buildPrinciplesPromptBlock({ principles, draftNote }) {
@@ -136,20 +105,10 @@ function sectionRange(lines) {
 }
 
 // { found, principles: [{id, answer}] }. A section with only 'not applicable:' is found with [].
-// When `rawTaskText` is provided, P- identifiers extracted from it are merged with the ids
-// discovered in the structured section (deduplicated); a P- line in the raw text that is not
-// in `knownIds` and not found in the section is still returned as a principle with an empty
-// answer so callers can see which ids the task text cited.
-function parsePrinciplesSection(planText, knownIds, rawTaskText) {
+function parsePrinciplesSection(planText, knownIds) {
   const lines = String(planText || '').split('\n');
   const range = sectionRange(lines);
-  if (!range) {
-    if (!rawTaskText) return { found: false, principles: [] };
-    const fromText = readPrinciplesFromTaskText(rawTaskText);
-    const known = knownIds ? new Set(knownIds) : null;
-    const principles = fromText.filter((id) => !known || known.has(id)).map((id) => ({ id, answer: '' }));
-    return { found: principles.length > 0, principles };
-  }
+  if (!range) return { found: false, principles: [] };
   const known = knownIds ? new Set(knownIds) : null;
   const principles = [];
   let notApplicable = false;
@@ -159,16 +118,6 @@ function parsePrinciplesSection(planText, knownIds, rawTaskText) {
     const m = line.match(/^(P-\d+)\s*:\s*(.+)$/);
     if (!m || (known && !known.has(m[1])) || principles.some((p) => p.id === m[1])) continue;
     principles.push({ id: m[1], answer: m[2].trim() });
-  }
-  if (rawTaskText) {
-    const fromText = readPrinciplesFromTaskText(rawTaskText);
-    const seen = new Set(principles.map((p) => p.id));
-    for (const id of fromText) {
-      if (known && !known.has(id)) continue;
-      if (seen.has(id)) continue;
-      principles.push({ id, answer: '' });
-      seen.add(id);
-    }
   }
   return { found: principles.length > 0 || notApplicable, principles };
 }
