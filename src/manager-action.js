@@ -23,14 +23,14 @@ function bumpRefusal(taskId, action) {
 // routes: { answer, correction, pin, 'give-to-idle-lane', premium } each (task, { reason, by }) => { ok, reason? } (or throws),
 //         appendHistory(taskId, event, fields), and optionally readChain() for tests.
 // Returns { ok, action, result } on success, or { ok: false, refusedBy, reason } on any refusal or error.
-function takeAction({ task, action, reason, by } = {}, routes = {}) {
+async function takeAction({ task, action, reason, by } = {}, routes = {}) {
   if (!task || !task.id) return { ok: false, refusedBy: 'input', reason: 'task is required' };
   const taskId = task.id;
   const base = { action, reason, by };
   const record = (event, fields) => routes.appendHistory(taskId, event, { ...base, ...fields });
-  const refuse = (refusedBy, why) => {
+  const refuse = async (refusedBy, why) => {
     const count = bumpRefusal(taskId, action);
-    record('manager-action-refused', { result: 'refused', refusedBy, refusal: why, count });
+    await record('manager-action-refused', { result: 'refused', refusedBy, refusal: why, count });
     return { ok: false, refusedBy, reason: why };
   };
 
@@ -59,18 +59,18 @@ function takeAction({ task, action, reason, by } = {}, routes = {}) {
   if (typeof route !== 'function') return refuse('route', `${action}: no route injected`);
   let result;
   try {
-    result = route(task, { reason, by });
+    result = await route(task, { reason, by });
   } catch (err) {
-    record('manager-action-error', { result: 'error', error: err.message });
+    await record('manager-action-error', { result: 'error', error: err.message });
     return { ok: false, refusedBy: 'error', reason: err.message };
   }
   // A route that refuses returns its reason to the caller in this same call.
-  if (!result || result.ok === false) {
+  if (!result || result.ok !== true) {
     return refuse('route', (result && result.reason) || `${action}: route refused`);
   }
 
   // (f) record the success.
-  record('manager-action', { result: 'ok' });
+  await record('manager-action', { result: 'ok' });
   return { ok: true, action, result };
 }
 
