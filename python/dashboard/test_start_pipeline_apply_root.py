@@ -31,6 +31,10 @@ class StartPipelineApplyRootTest(unittest.TestCase):
         self._saved = (app.ENV_FILE_PATH, app.PROJECT_REGISTRY_PATH, os.environ.get("AGENT_MANAGER_APPLY_REPO_ROOT"))
         app.ENV_FILE_PATH, app.PROJECT_REGISTRY_PATH = self.env_path, self.registry
         os.environ["AGENT_MANAGER_APPLY_REPO_ROOT"] = "/stale/agent-manager-apply"
+        self._saved_home = os.environ.get("HOME")
+        home = tmp / "home"
+        (home / ".local/state/agent-manager/logs").mkdir(parents=True)
+        os.environ["HOME"] = str(home)
         self.patches = [
             mock.patch.object(app, "record_project_used"),
             mock.patch.object(app, "_ensure_task_domains"),
@@ -48,6 +52,10 @@ class StartPipelineApplyRootTest(unittest.TestCase):
             os.environ.pop("AGENT_MANAGER_APPLY_REPO_ROOT", None)
         else:
             os.environ["AGENT_MANAGER_APPLY_REPO_ROOT"] = self._saved[2]
+        if self._saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._saved_home
         self._tmp.cleanup()
 
     def _register(self, **extra):
@@ -96,6 +104,37 @@ class StartPipelineApplyRootTest(unittest.TestCase):
         self._register(pool=True)
         app._start_pipeline(str(self.repo), True, True)
         self.assertIs(json.loads(self.registry.read_text())[0].get("pool"), True)
+
+    def test_apply_mode_dedicated_is_written_to_env_on_start(self):
+        self._register(applyMode="dedicated")
+        try:
+            app._start_pipeline(str(self.repo), True, True)
+            self.assertEqual(os.environ.get("AGENT_MANAGER_APPLY_MODE"), "dedicated")
+            self.assertIn("AGENT_MANAGER_APPLY_MODE=dedicated", self.env_path.read_text())
+        finally:
+            os.environ.pop("AGENT_MANAGER_APPLY_MODE", None)
+
+    def test_stale_apply_mode_is_cleared_when_project_is_not_dedicated(self):
+        self.env_path.write_text("AGENT_MANAGER_APPLY_MODE=dedicated\nOTHER=keep\n")
+        os.environ["AGENT_MANAGER_APPLY_MODE"] = "dedicated"
+        try:
+            self._register(applyMode="in-place")
+            app._start_pipeline(str(self.repo), True, True)
+            self.assertNotIn("AGENT_MANAGER_APPLY_MODE", os.environ)
+            text = self.env_path.read_text()
+            self.assertNotIn("AGENT_MANAGER_APPLY_MODE", text)
+            self.assertIn("OTHER=keep", text)
+        finally:
+            os.environ.pop("AGENT_MANAGER_APPLY_MODE", None)
+
+    def test_registry_upsert_preserves_apply_mode(self):
+        self._register(applyMode="dedicated")
+        try:
+            app._start_pipeline(str(self.repo), True, True)
+            entry = json.loads(self.registry.read_text())[0]
+            self.assertEqual(entry.get("applyMode"), "dedicated")
+        finally:
+            os.environ.pop("AGENT_MANAGER_APPLY_MODE", None)
 
 
 if __name__ == "__main__":
