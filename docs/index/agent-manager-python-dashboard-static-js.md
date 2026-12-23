@@ -165,6 +165,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## plugin
 
+- `python/dashboard/static/js/plugin-sidebar-mount.test.js` -- A Node test file that uses fake DOM, localStorage, and fetch to check plugin sidebar mounting, lazy iframe creation, toggling, and sendTextToChat behavior.
 - `python/dashboard/static/js/plugin-tab-state.js` -- Decides whether a plugin tab should load its page or show a "not running" view, based on its autostart and running flags, with no DOM or network access.
 - `python/dashboard/static/js/plugin-tab-state.test.js` -- Unit tests for the 'decidePluginTabState' function, checking that a plugin tab loads unless it is autostart-off and not running, in which case it shows not-running.
 
@@ -195,8 +196,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/queue-filter.test.js` -- Node.js test file verifying that the queue filter helper builds the correct URL query string for task type and project selections.
 - `python/dashboard/static/js/queue-slow-fetch.js` -- Provides a helper that fetches a JSON list and fires an optional callback once when the request runs slow, without aborting it.
 - `python/dashboard/static/js/queue-tab-archive-dependents.test.js` -- Test file verifying that archiving a task in the queue tab shows toasts naming the dependent tasks that stay waiting or get released, and that other actions and malformed responses produce no extra toast.
+- `python/dashboard/static/js/queue-tab-plan-path.test.js` -- A Node.js test file that extracts the pure function planPathResolutionLines from queue-tab.js and checks that it renders plan path resolution lines, including empty input and error entries.
 - `python/dashboard/static/js/queue-tab-reject-box.test.js` -- It is a Node test file checking that the queue tab's reject action shows an optional reason box with Send and Cancel buttons instead of using confirm() or prompt().
-- `python/dashboard/static/js/queue-tab.js` -- Browser-side JavaScript module for the dashboard's Queue tab, handling task actions (archive, requeue, reject with reason), hub sort and priority, source and project filters, and rendering the tab.
+- `python/dashboard/static/js/queue-tab.js` -- The file is browser JavaScript for a queue tab that holds task actions, hub sort and priority, source filter wiring, and a renderQueueTab function, and it is cut off partway through.
 - `python/dashboard/static/js/queue-view.js` -- Client-side script for the queue page that fetches '/api/queue', filters and renders task rows with dependency chips, and summarizes needs-clarification entries.
 - `python/dashboard/static/js/queue-view.test.js` -- Tests that verify the queue view's cross-project filtering, dependency handling, and deduplication logic for the dashboard's task rows.
 
@@ -212,7 +214,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## sidebar
 
-- `python/dashboard/static/js/sidebar-and-claude-panels.js` -- Mounts the persistent sidebar plugins, Send-to-chat bridge, Claude settings and usage panels, case-info modal, and brain-dump modal for the dashboard.
+- `python/dashboard/static/js/sidebar-and-claude-panels.js` -- JavaScript for a dashboard that mounts persistent-sidebar plugins, including a chat plugin iframe with show/hide controls, a Send-to-chat bridge, and related UI panels and modals.
 - `python/dashboard/static/js/sidebar-and-claude-panels.test.js` -- Tests that verify the error-message text shown in the new-task dialog for 400 responses (JSON body, HTML body, empty body) by loading the real sidebar script into a sandboxed VM.
 - `python/dashboard/static/js/sidebar-toggle-mobile.test.js` -- Test file that checks the phone layout of the Chat sidebar plugin, verifying the toggle pill sits above the bottom sheet and first visits start collapsed on narrow screens.
 
@@ -242,11 +244,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/task-detail-deps.test.js` -- Tests for the task-detail-deps.js dashboard module, checking that dependency states resolve against the full task store, missing dependencies show as unknown, only the last three history entries render, and malformed dependencies are counted.
 - `python/dashboard/static/js/task-detail-modal-load-note.test.js` -- Contains three Node tests checking that openTaskAnywhere shows failed loads as an inline modal note, not native alerts.
 - `python/dashboard/static/js/task-detail-modal-watch.test.js` -- Node test file checking that the dashboard's task-detail modal watches a live task, re-fetching and re-rendering only when its state or history changes, and stops when closed.
-- `python/dashboard/static/js/task-detail-modal.js` -- JavaScript with functions that build a trajectory link, render draft attempts, and render a work log.
+- `python/dashboard/static/js/task-detail-modal.js` -- This JavaScript file defines helper functions that render task detail modal content, including a trajectory link, draft attempts, and work log.
 
 ## touchpoints
 
-- `python/dashboard/static/js/touchpoints-card.js` -- Shows an owner-touchpoints header chip that fetches per-day operator requeue counts on page load and when touchpoints change.
+- `python/dashboard/static/js/touchpoints-card.js` -- The file is JavaScript that renders a header chip showing owner requeues per day from a touchpoints API and an open-findings count from a failures endpoint, refreshing only on page load or a touchpoints-changed event.
 - `python/dashboard/static/js/touchpoints-card.test.js` -- Tests for the dashboard's touchpoints chip, checking its model output, the live-update event plan, and that applying a plan refreshes the chip only when requested.
 
 ## triggers

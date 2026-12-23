@@ -27,7 +27,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `.desktop` -- A desktop launcher entry that starts the agent-manager daemons (worker, reviewer, task applier, queue watcher) in the background via a bash script.
 - `.gitattributes` -- Git attributes file that assigns a custom "candidates-doc" merge driver to all Docs/*_CANDIDATES.md files.
-- `.gitignore` -- Git ignore rules for the pipeline's runtime data, generated caches, local databases, logs, and private task notes so they stay out of version control.
+- `.gitignore` -- A .gitignore file listing patterns to exclude from git, including dependencies, logs, runtime databases, pipeline state, and task logs.
 - `AGENTS.md` -- Persistent repo guidance for coding agents in 'agent-manager', covering how to build pipeline mechanisms rather than hand-fixing stuck tasks, audit-friendly logging, and avoiding model or manual steps where code is deterministic.
 - `AUDIT.md` -- Routes local-provider (Ollama) dispatch paths in the HUB0033 investigation and audits whether the chat preempt gate applies to each, with a verdict per path.
 - `CLAUDE.md` -- This is the repo-level guidance file for Claude Code working in the 'agent-manager' repository, covering its build-the-mechanism-not-the-instance philosophy, issue tracker, triage labels, domain docs, skills, and codebase map conventions.

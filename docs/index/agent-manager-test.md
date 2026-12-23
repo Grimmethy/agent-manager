@@ -25,6 +25,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/atomic-apply-commit.preflight.test.js` -- Preflight tests confirm that writing and committing a candidate document fails cleanly, with no files left behind, when git is missing or user.email is unset.
 - `test/atomic-write.test.js` -- Tests that verify writeJsonAtomicSync creates missing parent directories and throws when a parent path is a regular file, cleaning up temp folders afterward.
 
+## blocked
+
+- `test/blocked-draft-check.test.js` -- This Node.js test file contains tests for a checkBlockedDraft function, using temporary git repositories with fixture files and asserting on newFailures, alsoFailOnBase, applies, ran, and unfinished results.
+- `test/blocked-drain.zero-hit.test.js` -- This test file checks that the blocked-task drain requeues non-zero-hit tasks while suppressing only one of the zero-hit tasks, and that arch_import zero-hit tasks are marked no-op.
+
 ## brain
 
 - `test/brain-dump-chips.test.js` -- Unit tests for the Brain Dump card chip HTML builder and the Process now refusal handler, which are shared between the dashboard script and this CommonJS module.
@@ -136,6 +141,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/plan-grounding-map.test.js` -- It's a Node.js test file that checks how plan grounding merges codebase-map matches with anchor files, honoring the on/off kill switch, dedupe, error handling, and output size limits.
 - `test/plan-limit-quota.test.js` -- Tests that verify plan-limit (429) quota handling in the draft queue worker, covering deferral to waiting-quota, failure counting, and retry timing after reset.
 - `test/plan-path-resolver.test.js` -- This test file checks that resolvePlanPaths classifies cited paths as create-marked, existing, corrected, corrected-typo, created-by-default, or ambiguous, and that formatPlanPathLines outputs only path and action.
+- `test/plan-path-stage.test.js` -- This Node.js test file checks a plan-path stage's handling of file paths, including new, existing, corrected, and ambiguous paths, using a fake transport that blocks connections to port 11434.
 - `test/plan-target-guard.create-targets.test.js` -- Tests that planTargetGuard routes missing create targets and near-match paths correctly, with revise-then-block feedback and no model calls.
 - `test/plan-validation.test.js` -- Tests for the create-field-aware missing-file check in validateTargets and createTestPlan, verifying that targets marked create are skipped rather than flagged as missing.
 
@@ -171,7 +177,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/review-grounding-domain-self-heal.test.js` -- Tests that verify the domain self-heal behavior in getDomainConfig, covering unknown, standard, deprecated, near-miss, and read-only registry cases.
 - `test/review-picker-critical.test.js` -- Tests that verify the review picker's ordering logic, ensuring critical hub items and their pieces rank first while preserving baseline mtime and tier order.
 - `test/review-runner.test.js` -- Tests that verify the queue-owner module moves and updates pipeline queue records safely, and that review-runner.sh no longer writes to the queue directly.
-- `test/review-symbol-claim.test.js` -- Tests that verify symbol-claim verification in a review tool, checking that claims about defined or truly missing methods are handled correctly and that the prompt includes the standing no-timer rule.
+- `test/review-symbol-claim.test.js` -- This file is a Node.js test suite with named tests that create temporary git repositories and check symbol-claim verification, extraction, and a prompt-text rule.
 - `test/review-task-premium.test.js` -- Tests that verify the review-task writer preserves premium priority flags on disk and handles corrupt or missing files correctly.
 
 ## shm
@@ -224,7 +230,6 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/atomizer-attempts.test.js` -- Tests for the atomizer-attempts module, checking how it folds ledger rows into attempts and loads failing cases, skipped records, and CLI output.
 - `test/attempt-stop-reason.test.js` -- This file contains Node.js tests asserting that 'mapAttemptStopReason' maps 'doneReason' and content values to stop-reason labels such as done-reason-stop, length, tool-loop-exhausted, and unmapped-<value>.
 - `test/batch-write-bypass-audit.test.js` -- Test file that pins the current behavior where sweep() files one adhoc child per filled spec section without calling generationThrottled, so any future pacing change must update it.
-- `test/blocked-drain.zero-hit.test.js` -- This test file checks that the blocked-task drain requeues non-zero-hit tasks while suppressing only one of the zero-hit tasks, and that arch_import zero-hit tasks are marked no-op.
 - `test/branch-retention-gate.test.js` -- Tests that verify the retentionVerdict function in the branch-retention gate returns 'merged', 'unmerged', or 'unknown' correctly based on whether a branch is on master.
 - `test/breaker-fake-time.test.js` -- A test file for a circuit-breaker model that trips after consecutive 404s, using stepped fake timers so promise rejections settle between interval ticks.
 - `test/browser-service.test.js` -- It's a Node.js test file that checks the browser service's job ordering, allowed-URL enforcement, waiting-for-browser alerts, and command logging using a stubbed browser socket.
@@ -267,14 +272,17 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/loop-detector-claim-wiring.test.js` -- This test file checks the exit-code contract of the loop-detector CLI and confirms that local-worker.sh calls it and tests for exit code 3 as the skip signal.
 - `test/main-push-policy-sha-coupling.test.js` -- This test file checks that the main-branch push policy only allows a push when a human-recorded "merge" verdict exists for the exact commit SHA, and that refusals are logged.
 - `test/majority-vote-capability.test.js` -- This test file checks that the majorityVote function in the local Ollama client excludes votes whose determinism or contextIsolation capability flags are not explicitly true, using a stub HTTP server.
+- `test/manager-action.test.js` -- This test file checks that a manager action function refuses owner-only questions, refuses named actions, enforces a closed list of five actions, and records refusals, route errors, and successes in history.
 - `test/marker-extraction.test.js` -- This test file checks that the concept-build and incident-amplification marker helpers inject, parse, strip, and cap their output correctly.
 - `test/misdirected-reclassify.test.js` -- This Node.js test file checks that a function reclassifies misdirected parked task records, leaves timeout records unchanged, and makes no further changes on a second run.
 - `test/missing-premise-resolver.test.js` -- A JavaScript test file that uses node:test and assert to check resolveMissingPremise, covering basename matching, zero and multiple matches, skipping .git, invalid inputs, and non-mutation of the task object.
 - `test/mutation-test.js` -- Mutation-tests the grounding-check and Ollama 429-retry changes by breaking each rule and confirming the relevant tests fail.
 - `test/name-sanitizer.test.js` -- Tests that verify the name sanitizer strips listed surnames from text and nested data, and that task log records contain no leaked surnames.
+- `test/new-test-gate.test.js` -- A Node.js test file that checks a gate function, 'checkNewTestGate', which rejects code changes lacking a new test and allows docs-only changes or changes with new test names.
 - `test/one-shot-lane-entries.test.js` -- Tests that the one-shot lane entry reader maps JSON files in a directory to worker entries, skipping malformed or invalid ones and defaulting to a standard path.
 - `test/orient-pass-record.test.js` -- Tests that verify runOrientPass records one model_calls row per orient-pass model call, and that skipped, failing, or id-less runs record nothing.
 - `test/owner-gates.test.js` -- Tests that verify a blocked task escalated from needs-clarification is protected from owner-gate dismissal, even without recent history.
+- `test/partial-check-status.test.js` -- This file contains Node.js tests for a 'partialCheckStatus' function, checking that it returns pass, not-checked, fail, and never needs-work based on which required steps ran and failed.
 - `test/pin-off-lane.test.js` -- Tests that a pinned task on an off cloud lane either switches the lane on or fails early with a clear reason, and that the lane-off error matches the worker script's regex.
 - `test/planner-section-check.test.js` -- This file is a Node.js test suite with nine test cases that check whether a plan text contains a "## Principles" heading, covering case, whitespace, CRLF, and invalid input handling.
 - `test/pool-claim-index.test.js` -- Node.js test suite verifying the pool claim index module's scan-tracking behavior: dirty flags, recorded signatures, and corrupt-state recovery.
@@ -292,6 +300,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/resolve-primary-dirs.test.js` -- Tests that verify 'resolvePrimaryDirs' in the grep-codebase tool rejects escaping, absolute, and dotdot paths while accepting valid subpaths of allowed directories.
 - `test/run-cmd.test.js` -- This test file checks that the 'runCmd' helper in 'src/run-cmd.js' runs shell commands and reports their output, exit codes, working-directory failures, and timeouts (including killing the spawned process).
 - `test/rx580-automation.test.js` -- Unit tests for the RX580 automation module, checking how it decides to enable or disable the RX580 based on cloud limit status, hysteresis, and manual overrides.
+- `test/size-check-policy.test.js` -- Tests that decideSizeCheck returns run/skip decisions based on the AGENT_MANAGER_PRELIMINARY_DECOMPOSE flag, the model name's prefix (default claude-haiku, overridable by env), and empty or undefined models.
 - `test/sweep-zero-hit-arch-import.test.js` -- Its test suite checks that the sweep function closes zero-hit arch_import tasks in the blocked and parked queues as no-ops, and leaves other tasks alone.
 - `test/test-pinned-lane-off.js` -- Tests that verify the pinned-lane feature's behavior when turned off, covering task-state logging, meter handling, and gateway settling.
 - `test/transcript-index-facts.test.js` -- This test file checks the helper functions in 'src/transcript-index-facts.js', which extract Feature Forge calls, queued tasks, repo file edits, design docs, and validated decisions from transcripts.
