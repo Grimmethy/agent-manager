@@ -46,6 +46,7 @@ PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
 BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
+READMIT_SWEEPS_LOCK="${PID_DIR}/readmit-sweeps.lock"
 REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
 
 # HOME_LOGS: the watchdog's status logs. One folder reused across restarts: a fresh mktemp -d per start left every earlier run's folder (gigabytes) in /tmp.
@@ -188,17 +189,13 @@ while :; do
     # already landed. Never touches hub children, stacked tasks, shared branches, human-prioritised tasks, or rivals that conflict only with each other.
     # AGENT_MANAGER_CONFLICT_READMIT=off|dry-run|on (default dry-run). See branch-conflict-readmit-sweep.js.
     # Gated (2026-11-03, ADR-0024): runs only when the project's done/, verdict file or remote refs changed, a sweep is waiting for its second sighting, or the 30 minute safety net is due.
-    if sweep_gate_skips project "$PIPELINE_DIR"; then conflict_readmit_result="skipped: nothing changed"
-    else conflict_readmit_result="$(node "${PACKAGE_SRC_DIR}/branch-conflict-readmit-sweep.js" 2>>"${HOME_LOGS}/branch-conflict-readmit-sweep.log")"; fi
-    printf '[watchdog] branch-conflict-readmit-sweep: %s\n' "$conflict_readmit_result" >&2
+    # Detached 2026-12-23 (measured: 1010 s and 783 s in one pass): both sweeps, for the active project and every pool project, run in readmit-sweeps.sh under start_singleton_bg.
+    start_singleton_bg "$READMIT_SWEEPS_LOCK" "${HOME_LOGS}/readmit-sweeps.log" bash "${SCRIPT_DIR}/readmit-sweeps.sh"
 
     # Branch-defect re-admission (2026-10-24): the paired sweep for a defect verdict. A single-task agent/* branch whose task carries a CURRENT chat/manual
     # needs-work verdict (priorVerdict.sha == the branch head, seen on two runs >= 10 min apart) gets ONE redraft with the reviewer's reasons; a second
     # needs-work after that is left for a human. Same exclusions as the conflict sweep (hub children, stacked, shared branches, human-prioritised tasks).
     # AGENT_MANAGER_DEFECT_READMIT=off|dry-run|on (default dry-run). See branch-defect-readmit-sweep.js (chat, manual and worker needs-work verdicts count).
-    if sweep_gate_skips project "$PIPELINE_DIR"; then defect_readmit_result="skipped: nothing changed"
-    else defect_readmit_result="$(node "${PACKAGE_SRC_DIR}/branch-defect-readmit-sweep.js" 2>>"${HOME_LOGS}/branch-defect-readmit-sweep.log")"; fi
-    printf '[watchdog] branch-defect-readmit-sweep: %s\n' "$defect_readmit_result" >&2
 
     # Redo supersession (2026-10-30): when a redo task (promptContext.redoOf) has merged, record a discard verdict on the Unmerged Branches card of the task it replaced,
     # so the old needs-work branch does not sit in the pool until a human notices. Records only; the owner's Discard click deletes the branch.
@@ -529,27 +526,6 @@ while :; do
         rm -f "$GRAPH_BUILD_LOCK"
       ) &
       echo $! > "$GRAPH_BUILD_LOCK"
-    fi
-
-    # Pool sweep (2026-10-30, HUB0295): runs branch-defect-readmit-sweep.js and branch-conflict-readmit-sweep.js for each pool project, but only for a project whose inputs changed
-    # (src/sweep-gate.js; fails open; AGENT_MANAGER_SWEEP_GATE=off restores every-tick runs). redo-supersede-sweep.js is global and runs once per tick above. Kill switch AGENT_MANAGER_SWEEP_POOL=false.
-    AGENT_MANAGER_SWEEP_POOL=${AGENT_MANAGER_SWEEP_POOL:=true}
-    if [[ "${AGENT_MANAGER_SWEEP_POOL}" == "true" ]]; then
-      while IFS= read -r _pipe; do
-        [[ -n "$_pipe" ]] || continue
-        if sweep_gate_skips project "$_pipe"; then continue; fi
-        _env_args="$(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$_pipe" apply 2>/dev/null)" || true
-        if [[ -z "$_env_args" ]]; then
-          printf '[watchdog] skipping pool project %s -- no env args returned\n' "$_pipe" >&2
-          continue
-        fi
-        for _sweep in branch-defect-readmit-sweep.js branch-conflict-readmit-sweep.js; do
-          _sweep_output="$(env $_env_args node "${PACKAGE_SRC_DIR}/${_sweep}" 2>/dev/null)" || true
-          echo "$_sweep_output" | grep -E '^(checked|observed|requeued|superseded)' | while IFS= read -r _line; do
-            printf '[watchdog] %s %s %s\n' "$_pipe" "$_sweep" "$_line" >&2
-          done
-        done
-      done < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --all 2>/dev/null)
     fi
 
     # Idle-pool borrowing (docs/design-notes/idle-pool-borrowing.md, step 4): housekeeping for the pool projects lanes borrow work from -- retries, hub
