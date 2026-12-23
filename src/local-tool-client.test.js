@@ -33,6 +33,17 @@ after(() => {
   scratchDirs.clear();
 });
 
+// Every runBashTool call takes the apply lock (these fixtures are plain temp folders, not lane worktrees). Point it at a temporary
+// folder so this file never holds the machine's real merge lock; restored and removed when the file finishes.
+const prevLockDir = process.env.AGENT_MANAGER_LOCK_DIR;
+const testLockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-lock-'));
+process.env.AGENT_MANAGER_LOCK_DIR = testLockDir;
+after(() => {
+  if (prevLockDir === undefined) delete process.env.AGENT_MANAGER_LOCK_DIR;
+  else process.env.AGENT_MANAGER_LOCK_DIR = prevLockDir;
+  fs.rmSync(testLockDir, { recursive: true, force: true });
+});
+
 function withFixtureRepo(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-test-'));
   scratchDirs.add(dir);
@@ -909,10 +920,11 @@ test('runBashTool with readOnly:true still runs real read-only investigation com
 // legitimately wait minutes on the GPU lock alone), so a second, completely unrelated
 // Chat message got "the pipeline is mid-apply right now" while nothing was actually
 // applying. Moved the real protection down to withApplyLock, held only around the single
-// git-mutating command execution in runBashTool -- these tests prove withApplyLock itself
-// really uses the SAME fixed lockfile apply-task.sh/api_git_merge_branch already flock
-// (same file, same real interop already proven all session), not an isolated one, since
-// that's the entire point -- it has to coordinate with the real apply-task-loop.
+// git-mutating command execution in runBashTool. The first test pins the production default
+// path (the SAME fixed lockfile apply-task.sh/api_git_merge_branch flock) without taking the
+// lock; the second proves the flock really excludes a concurrent holder, on this file's
+// temporary lock folder (AGENT_MANAGER_LOCK_DIR, set at the top) so a test run never holds
+// the machine's real merge lock.
 test('withApplyLock uses the same fixed lockfile apply-task.sh itself flocks', () => {
   withFixtureRepo((mod) => {
     assert.equal(mod.APPLY_LOCK_PATH, path.join(os.homedir(), '.local', 'state', 'agent-manager', 'locks', 'apply-task.lock'));
@@ -920,17 +932,15 @@ test('withApplyLock uses the same fixed lockfile apply-task.sh itself flocks', (
 });
 
 test('withApplyLock genuinely blocks a concurrent real bash flock attempt on the same file while held', () => {
-  // Deliberately checks ONLY the "blocked while held" half, not "free immediately after" --
-  // this test touches the SAME real, shared, fixed lockfile the actual apply-task-loop
-  // daemon on this machine may legitimately hold at any moment (that's the entire point
-  // of this lock, see withApplyLock's own header), so asserting the file is free the
-  // instant this test releases it would be genuinely flaky if that daemon happens to grab
-  // it in the same window -- not a bug in this code, just real, expected contention this
-  // test has no business asserting away.
+  // Runs on the temporary lock file from AGENT_MANAGER_LOCK_DIR (set at the top of this
+  // file): applyLockPath() is the file withApplyLock actually holds by default.
+  const { applyLockPath } = require('./local-tool-fs-tools.js');
   withFixtureRepo((mod) => {
     let sawHeld = null;
+    const lockFile = applyLockPath();
+    assert.equal(path.dirname(lockFile), testLockDir, 'the test must lock the temporary file, not the real one');
     mod.withApplyLock(() => {
-      const result = require('child_process').spawnSync('bash', ['-c', `exec 200>"${mod.APPLY_LOCK_PATH}"; flock -n 200 && echo GOT_IT || echo BLOCKED`]);
+      const result = require('child_process').spawnSync('bash', ['-c', `exec 200>"${lockFile}"; flock -n 200 && echo GOT_IT || echo BLOCKED`]);
       sawHeld = result.stdout.toString();
     });
     assert.match(sawHeld, /BLOCKED/, 'a concurrent flock attempt must fail while withApplyLock holds it');

@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { writeRootIsWorktree } = require('./local-tool-fs-tools.js');
+const { writeRootIsWorktree, applyLockPath, withApplyLock, APPLY_LOCK_PATH } = require('./local-tool-fs-tools.js');
 
 const MODULE = path.join(__dirname, 'local-tool-fs-tools.js');
 const tmpDirs = [];
@@ -19,6 +19,15 @@ function tmp(prefix) {
   return d;
 }
 process.on('exit', () => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
+// Any lock taken without its own lockPath (in this process or a child, which inherits the variable) goes to a temporary folder, never
+// the machine's real merge lock. Restored when the file finishes.
+const prevLockDir = process.env.AGENT_MANAGER_LOCK_DIR;
+process.env.AGENT_MANAGER_LOCK_DIR = tmp('fs-tools-lockdir-');
+process.on('exit', () => {
+  if (prevLockDir === undefined) delete process.env.AGENT_MANAGER_LOCK_DIR;
+  else process.env.AGENT_MANAGER_LOCK_DIR = prevLockDir;
+});
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
@@ -146,6 +155,35 @@ test('while a long command runs in a worktree, another process can take the lock
   assert.match(taken.stdout, /GOT/, 'the lock must be free while the worktree command runs');
   const { result } = await lane.done;
   assert.equal(result.exitCode, 0);
+});
+
+test('applyLockPath: AGENT_MANAGER_LOCK_DIR set gives a file in that folder', () => {
+  const dir = tmp('fs-tools-applylock-');
+  assert.equal(applyLockPath({ AGENT_MANAGER_LOCK_DIR: dir }), path.join(dir, 'apply-task.lock'));
+});
+
+test('applyLockPath: unset or empty gives the default APPLY_LOCK_PATH', () => {
+  assert.equal(applyLockPath({}), APPLY_LOCK_PATH);
+  assert.equal(applyLockPath({ AGENT_MANAGER_LOCK_DIR: '' }), APPLY_LOCK_PATH);
+  assert.equal(APPLY_LOCK_PATH, path.join(os.homedir(), '.local', 'state', 'agent-manager', 'locks', 'apply-task.lock'));
+});
+
+test('withApplyLock with no lockPath takes the lock in AGENT_MANAGER_LOCK_DIR, read at call time', () => {
+  const prev = process.env.AGENT_MANAGER_LOCK_DIR;
+  const dir = path.join(tmp('fs-tools-calltime-'), 'nested');
+  process.env.AGENT_MANAGER_LOCK_DIR = dir;
+  try {
+    const lockFile = path.join(dir, 'apply-task.lock');
+    const out = withApplyLock(() => {
+      assert.equal(fs.existsSync(lockFile), true, 'the lock file is created in the folder from the variable');
+      const r = spawnSync('bash', ['-c', `exec 9>"${lockFile}"; flock -n 9 && echo GOT || echo BUSY`], { encoding: 'utf8' });
+      assert.match(r.stdout, /BUSY/, 'that file is the one really held');
+      return 'ran';
+    });
+    assert.equal(out, 'ran');
+  } finally {
+    process.env.AGENT_MANAGER_LOCK_DIR = prev;
+  }
 });
 
 test('writeRootIsWorktree: each branch', () => {
