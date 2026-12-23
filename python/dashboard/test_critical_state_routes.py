@@ -97,7 +97,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(status["critical"], status["items"][0])
         self.assertEqual([s["id"] for s in status["suggestions"]], ["adhoc-x-1796000000001"])
         self.assertEqual(post("feature", "feature-a").status_code, 200, "the same thing again is fine")
-        cleared = self.client.post("/api/critical/clear").get_json()
+        cleared = self.client.post("/api/critical/clear", json={"all": True}).get_json()
         self.assertEqual(cleared["cleared"]["id"], "feature-a")
         self.assertEqual(self.client.get("/api/critical").get_json()["critical"], None)
         self.assertEqual(post("task", "adhoc-x-6").status_code, 200)
@@ -106,6 +106,56 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/critical", json={"type": "task", "id": "has space"}).status_code, 400)
         self.assertEqual(self.client.post("/api/critical", json={"id": "x"}).status_code, 400)
         self.assertFalse((self.dir / "critical-state.json").exists())
+
+    def test_get_returns_items_and_suggestions_lists(self):
+        """GET /api/critical returns items and suggestions even when empty."""
+        res = self.client.get("/api/critical")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["ok"], True)
+        self.assertEqual(data["critical"], None)
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["suggestions"], [])
+
+    def test_clear_by_named_id_removes_only_that_item(self):
+        """Clearing a named id removes only that item, leaving others."""
+        def post(kind, ident):
+            return self.client.post("/api/critical", json={"type": kind, "id": ident, "by": "operator-ui"})
+
+        post("task", "task-a")
+        post("task", "task-b")
+        post("task", "task-c")
+
+        status_before = self.client.get("/api/critical").get_json()
+        self.assertEqual([i["id"] for i in status_before["items"]], ["task-a", "task-b", "task-c"])
+
+        clear_res = self.client.post("/api/critical/clear", json={"id": "task-b"})
+        self.assertEqual(clear_res.status_code, 200)
+        self.assertEqual(clear_res.get_json()["cleared"]["id"], "task-b")
+
+        status_after = self.client.get("/api/critical").get_json()
+        self.assertEqual([i["id"] for i in status_after["items"]], ["task-a", "task-c"])
+        self.assertEqual(status_after["critical"]["id"], "task-a")
+
+    def test_clear_unknown_id_returns_ok_with_null(self):
+        """Clearing an id not on the list returns ok with cleared null (no error)."""
+        clear_res = self.client.post("/api/critical/clear", json={"id": "nonexistent-task"})
+        self.assertEqual(clear_res.status_code, 200)
+        data = clear_res.get_json()
+        self.assertEqual(data["ok"], True)
+        self.assertEqual(data["cleared"], None)
+
+    def test_clear_without_id_returns_400(self):
+        """Clear without an id returns 400 (id is required)."""
+        res = self.client.post("/api/critical/clear", json={})
+        self.assertEqual(res.status_code, 400)
+        self.assertFalse(res.get_json()["ok"])
+
+        res = self.client.post("/api/critical/clear", json={"id": ""})
+        self.assertEqual(res.status_code, 400)
+
+        res = self.client.post("/api/critical/clear")
+        self.assertEqual(res.status_code, 400)
 
 
 if __name__ == "__main__":

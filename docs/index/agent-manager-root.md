@@ -34,7 +34,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `CONTEXT.md` -- This file is the glossary of shared terms and their definitions for the agent pipeline repository, with pointers to design docs for longer incident write-ups.
 - `LICENSE` -- MIT license granting free permission to use, copy, modify, and distribute the Software, with no warranty.
 - `README.md` -- A local-LLM task pipeline that plans, drafts, reviews, and deterministically applies coding and documentation tasks from a filesystem queue.
-- `agent-manager.env.example` -- Template for setting up the agent-manager pipeline's environment variables: copy it to agent-manager.env, then fill in the repo path and optional settings for queues, task sources, and local services.
+- `agent-manager.env.example` -- A template env file that tells the user to copy it to agent-manager.env and set values for an agent pipeline's repo root, paths, Ollama, and optional lanes and services.
 - `lanes.example.json` -- Configuration file that defines which GPU or provider lanes (Ollama endpoints, cloud, or scripts) handle which task classes.
 - `pre-validate-cited-paths.test.js` -- Three Node.js unit tests verify that the preValidateCitedPaths function in fact-checker.js correctly flags fabricated file paths and out-of-range line numbers while passing valid citations.
 - `searxng.service` -- Runs a local SearXNG metasearch web server, bound to loopback, as a hardened systemd user service.

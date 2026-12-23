@@ -523,6 +523,12 @@ test('adhocPlanPrompt asks for a trailing CRITERIA: block; echoes stated criteri
   assert.match(stated, /1\. GET \/x returns 200/);
 });
 
+test('adhocPlanPrompt carries the draft-sandbox rule and the literal AFTER MERGE: form', () => {
+  const out = buildPlanPrompt({ domain: 'adhoc', source: 'manual', title: 't', promptContext: { rawText: 'do a thing' } });
+  assert.match(out, /no browser, no running dashboard or other live service, and no network/);
+  assert.ok(out.includes('AFTER MERGE:'), 'expected the literal AFTER MERGE: form in the adhoc plan prompt');
+});
+
 test('buildWriteAgenticPrompt: acceptanceCriteriaBlock + Acceptance: contract only when criteria present', async () => {
   const { buildWriteAgenticPrompt } = require('./local-agentic-write-draft.js');
   const withAc = buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'x' }, acceptanceCriteria: ['pytest passes', 'route returns 201'] });

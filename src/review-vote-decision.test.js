@@ -216,6 +216,53 @@ test('end to end through reviewTask(): a confident reject blocks the task with t
   assert.match(r2.blockedReason, /^Local-model review inconclusive, no confident majority/);
 });
 
+test('a claim-contradicts-output REJECT naming a test that passes on the finished diff is dropped, noted, and one new vote is taken', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, claim, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const extra = { confident: true, verdict: 'APPROVE', votes: Fx.votes(['APPROVE'], ['fine']), realVoteCount: 1, requestedVotes: 1, voteErrors: [] };
+  const seen = [];
+  const task = Fx.task({ executedVerification: { ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true } } });
+  const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return seen.length === 1 ? first : extra; } });
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].n, 1);
+  assert.equal(r.verdict, 'approved');
+  const notes = ctx.task.history.filter((h) => h.stage === 'advisory').map((h) => h.detail);
+  assert.ok(notes.some((d) => d.startsWith('claim-contradicts-output dropped: a blocked piece is not dispatched passes on the finished diff')));
+});
+
+test('a claim dropped while a real finding is left: the verdict stays reject and no new vote is taken', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const real = JSON.stringify({ verdict: 'REJECT', reasoning: 'missing null check on the queue', category: 'code-defect' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, real, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const seen = [];
+  const task = Fx.task({ executedVerification: { ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true } } });
+  const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return first; } });
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(seen.length, 1);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.blockedReason.includes('missing null check on the queue'));
+  assert.ok(!r.blockedReason.includes('a blocked piece is not dispatched fails'));
+});
+
+test('a failed finished-diff run keeps the claim reject exactly as before', async () => {
+  const f = Fx.fixture();
+  fs.writeFileSync(path.join(f.repoRoot, 'a.test.js'), "test('a blocked piece is not dispatched', () => {});\n");
+  const claim = JSON.stringify({ verdict: 'REJECT', reasoning: 'a blocked piece is not dispatched fails', category: 'claim-contradicts-output' });
+  const first = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'APPROVE'], [claim, claim, 'ok']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const seen = [];
+  const task = Fx.task({ executedVerification: { ran: true, result: 'failed', tests: { ran: ['a.test.js'], passed: false } } });
+  const ctx = Fx.ctx(first, { task, repoRootForCheck: f.repoRoot, resolvedMajorityVote: async (opts) => { seen.push(opts); return first; } });
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.equal(seen.length, 1);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.blockedReason.includes('a blocked piece is not dispatched fails'));
+});
+
 test('the vote module does not require review-task.js (no import cycle)', () => {
   const { buildGraph } = require('../scripts/import-cycles.js');
   const graph = buildGraph(path.join(__dirname, '..'));

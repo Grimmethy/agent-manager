@@ -12,7 +12,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, make_response, request
+from werkzeug.exceptions import HTTPException
 
 task_amend_bp = Blueprint("task-amend-bp", __name__)
 
@@ -180,6 +181,18 @@ def api_task_correct_pending_criteria(task_id):
     return jsonify({"ok": True, "id": task_id, "corrected": True, "task": record}), 200
 
 
+def _restore_record(record_file, amended, original):
+    """Undo an amendment whose requeue was refused. A record that moved or was changed since by someone else is left alone."""
+    try:
+        if record_file.read_bytes() != amended:
+            return
+    except FileNotFoundError:
+        return
+    tmp = record_file.with_suffix(".json.tmp")
+    tmp.write_bytes(original)
+    os.replace(tmp, record_file)
+
+
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
     if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
@@ -194,6 +207,11 @@ def api_task_amend(state, task_id):
         return jsonify({"ok": False, "error": "give at least one of rawText or files"}), 400
     if files is not None and not isinstance(files, list):
         return jsonify({"ok": False, "error": "files must be a list"}), 400
+    if "acceptanceCriteria" in body:
+        from acceptance_override import _check_lines as _check_criteria_lines
+        criteria_err = _check_criteria_lines(body.get("acceptanceCriteria"))
+        if criteria_err:
+            return jsonify({"ok": False, "error": criteria_err}), 400
 
     from routes.task import api_task_requeue, _qdir_for_request
     qdir, scope = _qdir_for_request(body)
@@ -205,9 +223,22 @@ def api_task_amend(state, task_id):
     record_file = qdir / state / f"{task_id}.json"
     if not record_file.exists():
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
-    record = json.loads(record_file.read_text(encoding="utf-8"))
+    original = record_file.read_bytes()
+    record = json.loads(original.decode("utf-8"))
     if state in UNCLAIMED_STATES and record.get("claimedBy"):
         return jsonify({"ok": False, "error": f"task '{task_id}' is claimed by {record['claimedBy']}; amend only applies to unclaimed tasks"}), 400
+    # In blocked and needs-clarification the requeue view below applies the new list, once.
+    if state in UNCLAIMED_STATES and "acceptanceCriteria" in body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            record, body.get("acceptanceCriteria"),
+            by=str(body.get("operator") or body.get("operatorId") or "operator").strip(),
+            why=reason,
+            append_history=lambda t, stage, detail: t.setdefault("history", []).append(
+                {"stage": stage, "at": datetime.now(timezone.utc).isoformat(), "detail": detail}),
+        )
+        if status != 200:
+            return jsonify({"ok": False, "error": msg}), status
     _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state)
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -219,7 +250,16 @@ def api_task_amend(state, task_id):
         return jsonify({"ok": True, "id": task_id, "amended": True, "state": state}), 200
 
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
-    return api_task_requeue(state, task_id)
+    # A requeue that is refused must leave the record as it was: put the original bytes back, then answer with the refusal.
+    amended = record_file.read_bytes()
+    try:
+        response = make_response(api_task_requeue(state, task_id))
+    except HTTPException:
+        _restore_record(record_file, amended, original)
+        raise
+    if response.status_code >= 400:
+        _restore_record(record_file, amended, original)
+    return response
 
 
 @task_amend_bp.route("/api/hub/<hub_id>/insert-piece", methods=["POST"])

@@ -123,6 +123,33 @@ test.after(() => {
   fs.rmSync(REPO_ROOT, { recursive: true, force: true });
 });
 
+// The batch/landed-fix tests below exercise the paths that run only when the apply repo has an
+// `origin` remote (checkRemoteExists). Give REPO_ROOT a real git repo with a bare origin for just
+// that test, then remove it so the other tests keep seeing a plain directory.
+function addOrigin() {
+  const { execFileSync } = require('child_process');
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-task-origin-'));
+  execFileSync('git', ['init', '-q', '--bare', bare]);
+  execFileSync('git', ['init', '-q', REPO_ROOT]);
+  execFileSync('git', ['-C', REPO_ROOT, 'remote', 'add', 'origin', bare]);
+  return () => {
+    fs.rmSync(path.join(REPO_ROOT, '.git'), { recursive: true, force: true });
+    fs.rmSync(bare, { recursive: true, force: true });
+  };
+}
+function originTest(name, fn) {
+  test(name, async (t) => {
+    const undo = addOrigin();
+    try { return await fn(t); } finally { undo(); }
+  });
+}
+function ungatedOriginTest(name, fn) {
+  ungatedTest(name, async (t) => {
+    const undo = addOrigin();
+    try { return await fn(t); } finally { undo(); }
+  });
+}
+
 test('happy path: fetch/quarantine/assertCleanTree/reset/(delete stale branch)/branch/add/commit/push/checkout in order, succeeds', () => {
   const gitRunner = createFakeGitRunner();
   const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -681,7 +708,7 @@ function batchTriageTask(id, extra) {
   });
 }
 
-ungatedTest('applyDirectToMainBatch: three triage tasks share ONE fetch/reset/commit/push', () => {
+ungatedOriginTest('applyDirectToMainBatch: three triage tasks share ONE fetch/reset/commit/push', () => {
   const gitRunner = createFakeGitRunner();
   const tasks = [batchTriageTask('b1'), batchTriageTask('b2'), batchTriageTask('b3')];
   const out = applyDirectToMainBatch(tasks, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -787,7 +814,7 @@ ungatedTest('applyDirectToMainBatch: refuses a non-directToMain source instead o
   assert.ok(!gitRunner.calls.some((c) => c.name === 'createBranch'));
 });
 
-ungatedTest('applyDirectToMainBatch: a push failure marks every batched task failed, commit kept local', () => {
+ungatedOriginTest('applyDirectToMainBatch: a push failure marks every batched task failed, commit kept local', () => {
   const gitRunner = createFakeGitRunner({ failOn: 'pushMain', failMessage: 'remote: connection reset' });
   const out = applyDirectToMainBatch([batchTriageTask('p1'), batchTriageTask('p2')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
 
@@ -1419,14 +1446,14 @@ test('a landed pipeline_self_audit fix auto-requeues blocked tasks sharing its s
   const blockedDir = path.join(PIPELINE_DIR, 'queue', 'blocked');
   fs.mkdirSync(blockedDir, { recursive: true });
   fs.writeFileSync(path.join(blockedDir, 'arch-import-victim-1.json'), JSON.stringify({
-    id: 'arch-import-victim-1', source: 'arch_import',
+    id: 'arch-import-victim-1', source: 'trouble_log',
     history: [{ stage: 'harness-search', detail: '3 quer(y/ies), 0 hit(s), 0 file(s)' }],
   }));
 
   const gitRunner = createFakeGitRunner();
   const task = baseTask({
     source: 'pipeline_self_audit',
-    promptContext: { signature: 'arch_import::harness-search-zero-results' },
+    promptContext: { signature: 'trouble_log::harness-search-zero-results' },
     pipelineSelfFixConfirmedAt: '2026-08-20T00:00:00.000Z', // past the awaiting-confirm gate
   });
   const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -1592,7 +1619,7 @@ test('gated default: a directToMain source (arch_discovery) takes the agent/<id>
   assert.notEqual(result.branch, gitRunner.mainBranch);
 });
 
-test('gated default: applyDirectToMainBatch appends onto the rolling agent/triage-queue branch and pushes THAT, not main', () => {
+originTest('gated default: applyDirectToMainBatch appends onto the rolling agent/triage-queue branch and pushes THAT, not main', () => {
   delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
   const gitRunner = createFakeGitRunner();
   const tasks = [batchTriageTask('g1'), batchTriageTask('g2')];
@@ -1616,7 +1643,7 @@ test('gated default: applyDirectToMainBatch appends onto the rolling agent/triag
   }
 });
 
-test('gated default: a triage-queue push failure marks every batched task failed and still never touches main', () => {
+originTest('gated default: a triage-queue push failure marks every batched task failed and still never touches main', () => {
   delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
   const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: connection reset' });
   const out = applyDirectToMainBatch([batchTriageTask('h1')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -1630,7 +1657,7 @@ test('gated default: a triage-queue push failure marks every batched task failed
 // 2026-09-24: the common case a bare push rejection actually represents -- origin moved
 // between this run's fetch and its own push (e.g. a different apply tick landed first).
 // retryPushAfterRebase's fetch+rebase+push recovers without ever surfacing a failure.
-test('gated default: a triage-queue push failure that recovers via retryPushAfterRebase succeeds like a normal push', () => {
+originTest('gated default: a triage-queue push failure that recovers via retryPushAfterRebase succeeds like a normal push', () => {
   delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
   const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: rejected (non-fast-forward)', retryPushSucceeds: true });
   const out = applyDirectToMainBatch([batchTriageTask('h2')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });

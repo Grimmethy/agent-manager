@@ -59,6 +59,59 @@ test.before(() => {
 
 const run = (dir, over = {}) => sweepGroundingRecheck({ pipelineDir: dir, ...over });
 
+// Inline executed verification: the sweep calls these through their module objects at call
+// time, so the test replaces them on those objects (restored after) and injects the verdict.
+const verifyStub = { result: null };
+const originals = {};
+test.before(() => {
+  const rt = require('./review-task.js');
+  const rv = require('./review-verify.js');
+  const cfg = require('./config.js');
+  const gr = require('./git-runner.js');
+  originals.extractTaskDiff = rt.extractTaskDiff;
+  originals.verifyDiff = rv.verifyDiff;
+  originals.getConfig = cfg.getConfig;
+  originals.detectDefaultBranch = gr.detectDefaultBranch;
+  rt.extractTaskDiff = () => 'diff --git a/x b/x\n';
+  rv.verifyDiff = () => verifyStub.result;
+  cfg.getConfig = () => ({ repoRoot: '/nonexistent-repo-for-test' });
+  gr.detectDefaultBranch = () => 'master';
+});
+test.after(() => {
+  require('./review-task.js').extractTaskDiff = originals.extractTaskDiff;
+  require('./review-verify.js').verifyDiff = originals.verifyDiff;
+  require('./config.js').getConfig = originals.getConfig;
+  require('./git-runner.js').detectDefaultBranch = originals.detectDefaultBranch;
+});
+
+test('inconclusive with outcome tool-error stays in review (not approved)', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  verifyStub.result = { status: 'inconclusive', outcome: 'tool-error' };
+  const dir = pipeline([['blocked', blocked({ id: 'tool-error-1' })]]);
+  await run(dir);
+  assert.equal(has(dir, 'approved', 'tool-error-1'), false);
+  assert.equal(has(dir, 'blocked', 'tool-error-1'), true);
+});
+
+test('passed verification still auto-approves', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  verifyStub.result = { status: 'passed' };
+  const dir = pipeline([['blocked', blocked({ id: 'passed-1' })]]);
+  await run(dir);
+  assert.equal(has(dir, 'approved', 'passed-1'), true);
+});
+
+test('inconclusive with a non-tool-error outcome still auto-approves', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  verifyStub.result = { status: 'inconclusive', outcome: 'no-tests' };
+  const dir = pipeline([['blocked', blocked({ id: 'inconclusive-1' })]]);
+  await run(dir);
+  assert.equal(has(dir, 'approved', 'inconclusive-1'), true);
+});
+
 test('recovers a task straight to approved/ when the registered check now says ok, with no redraft', async () => {
   verdictBox.verdict = 'ok';
   const dir = pipeline([['blocked', blocked()]]);

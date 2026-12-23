@@ -222,7 +222,7 @@ test('CLI: running it twice for T1 projB leaves exactly one entry with that proj
 });
 
 test('no timer, poll or retry loop in the enqueue code', () => {
-  for (const f of [path.join(__dirname, 'dispatch-enqueue.js'), CLI]) {
+  for (const f of [path.join(__dirname, 'dispatch-enqueue.js'), CLI, path.join(__dirname, 'failure-case.js')]) {
     assert.doesNotMatch(fs.readFileSync(f, 'utf8'), /setInterval|setTimeout|while\s*\(\s*true/);
   }
 });

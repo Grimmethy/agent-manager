@@ -38,6 +38,7 @@ const { readRemoteUrl } = require('./remote-url.js');
 const { workerNode } = require('./node-affinity.js');
 const { rankPriorityResolved } = require('./rank-priority.js');
 const { dispatchClaimNext, dispatchRelease } = require('./dispatch-claim.js');
+const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
 
 // Node eligibility (filtered pipeline dirs only): work this node may take. By default plain manual work: not stacked hub pieces, not
@@ -249,6 +250,14 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
 
   const live = listLeases(env).filter((l) => l && l.state === 'lent' && Date.parse(l.expiresAt) > now);
   const leasedIds = new Set(live.map((l) => l.taskId));
+  // Per-node cap on outstanding lent leases (src/node-cap.js): at the cap, no lease is taken for this node.
+  if (nodeId) {
+    const count = countOutstandingLent(nodeId, now, env);
+    const cap = resolveNodeCap(nodeId, env);
+    if (count >= cap) {
+      return { task: null, skipped, reason: `at cap: ${count} of ${cap} leases held` };
+    }
+  }
   const readRecord = (taskId) => {
     for (const pipelineDir of pipelineDirs) {
       const file = findRecordFile(pipelineDir, taskId);

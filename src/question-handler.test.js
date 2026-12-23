@@ -287,3 +287,94 @@ test('a real model call from the question prompt path is refused', async () => {
   const provider = modelProvider.providerFor();
   await assert.rejects(provider.call({ prompt: 'x' }, 1), /real model call was attempted/);
 });
+
+// FF-8: a manager's answer is delivered only for a trusted kind; the CEO's check feeds the trust count.
+function trustFile(counts) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-trust-'));
+  assert.ok(dir.startsWith(os.tmpdir() + path.sep), 'the scratch trust file must be in a temp folder');
+  const file = path.join(dir, 'trust.json');
+  if (counts) fs.writeFileSync(file, JSON.stringify(counts));
+  return file;
+}
+
+async function withTrust(counts, fn) {
+  const before = process.env.QUESTION_TRUST_FILE;
+  process.env.QUESTION_TRUST_FILE = trustFile(counts);
+  try {
+    return await fn(process.env.QUESTION_TRUST_FILE);
+  } finally {
+    if (before === undefined) delete process.env.QUESTION_TRUST_FILE;
+    else process.env.QUESTION_TRUST_FILE = before;
+  }
+}
+
+const FILE_Q = { title: 'Which file', body: 'Which file should hold the page?' };
+const PLACEMENT = { kind: 'facts-placement', action: 'answer', answer: 'Use src/page.js.', basis: 'the page says so' };
+
+test('a trusted kind on a question no fixed kind sends up is delivered by a manager', () => withTrust({ 'facts-placement': 3 }, async () => {
+  const task = claimed(FILE_Q);
+  const res = await run(task, PLACEMENT);
+  assert.strictEqual(res.outcome, 'answered');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.strictEqual(task.question.answer.by, 'dev-manager (local-model)');
+}));
+
+test('an untrusted kind is a suggestion for the CEO, and the pass keeps the kind', () => withTrust({ 'facts-placement': 2 }, async () => {
+  const task = claimed(FILE_Q);
+  const res = await run(task, PLACEMENT);
+  assert.strictEqual(res.outcome, 'suggested');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.strictEqual(task.question.passes[0].kind, 'facts-placement');
+}));
+
+test('the other kind is never delivered, even when trusted', () => withTrust({ 'facts-placement': 3 }, async () => {
+  const task = claimed(FILE_Q);
+  const res = await run(task, { ...PLACEMENT, kind: 'other' });
+  assert.strictEqual(res.outcome, 'suggested');
+}));
+
+test('a basis alone does not deliver: a question about design is never settled by a manager', () => withTrust({ 'facts-placement': 3 }, async () => {
+  const task = claimed({ title: 'Which file', body: 'Which file should hold the design?' });
+  const res = await run(task, PLACEMENT);
+  assert.strictEqual(res.outcome, 'suggested');
+}));
+
+test('an owner-only kind goes up even when a trusted kind is also named', () => withTrust({ 'facts-placement': 3 }, async () => {
+  const task = claimed(FILE_Q);
+  const res = await run(task, { ...PLACEMENT, kind: 'money' });
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.state, 'waiting');
+}));
+
+test('a kind that is neither trustable, other nor owner-only is refused', () => {
+  assert.throws(() => parseReply(JSON.stringify({ ...PLACEMENT, kind: 'design' })), /unknown kind/);
+});
+
+test('the CEO must say whether a trusted suggestion was right: a reply without check is refused', () => withTrust({}, async () => {
+  const task = claimed(FILE_Q);
+  assert.strictEqual((await run(task, PLACEMENT)).outcome, 'suggested');
+  await assert.rejects(run(task, PLACEMENT), /check/);
+  assert.strictEqual(task.question.state, 'waiting');
+}));
+
+test('a check other than confirmed or corrected is refused', () => withTrust({}, async () => {
+  const task = claimed(FILE_Q);
+  await run(task, PLACEMENT);
+  await assert.rejects(run(task, { ...PLACEMENT, check: 'maybe' }), /check/);
+}));
+
+test('the CEO confirming a suggestion adds one clean check for its kind', () => withTrust({}, async (file) => {
+  const task = claimed(FILE_Q);
+  await run(task, PLACEMENT);
+  const res = await run(task, { ...PLACEMENT, check: 'confirmed' });
+  assert.strictEqual(res.outcome, 'answered');
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8'))['facts-placement'], 1);
+}));
+
+test('the CEO correcting a suggestion resets that kind to zero', () => withTrust({ 'facts-placement': 2 }, async (file) => {
+  const task = claimed(FILE_Q);
+  assert.strictEqual((await run(task, PLACEMENT)).outcome, 'suggested');
+  const res = await run(task, { ...PLACEMENT, answer: 'Use src/other.js.', check: 'corrected' });
+  assert.strictEqual(res.outcome, 'answered');
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8'))['facts-placement'], 0);
+}));

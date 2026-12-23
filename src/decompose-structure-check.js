@@ -16,6 +16,7 @@
 // Kill switch for this rule alone: AGENT_MANAGER_HUB_PIECE_NO_SPLIT=false.
 // Not in this file (left to the review and apply stages of the same feature): refusing the same thing at review and at apply.
 
+const { requiredNames, coverageGaps } = require('./decompose-coverage-check.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { checkPieceContract } = require('./piece-contract-check.js');
 
@@ -276,7 +277,7 @@ function invalidElementProblem(arr) {
 // DECOMPOSITION COVERAGE (chain step 1): a pure check, not yet called by runDecomposeStructureCheck.
 // Numbered items are the task's lines matching /^\s*\d+[.)]\s+/, counted 1.. in order. A piece covers item n when its `covers`
 // array names n as a number or digit string (the same 1-based convention as split-covers.js). Checks run in this fixed order:
-// (1) every numbered item must be covered; (2) not every piece may say /do not edit/i. Returns null on pass.
+// (1) every numbered item must be covered; (2) every failure state and the live check named by the request must be named in some piece's rawText; (3) not every piece may say /do not edit/i. Returns null on pass.
 const NUMBERED_LINE_RE = /^\s*\d+[.)]\s+/;
 function checkDecompositionCoverage(taskText, pieces) {
   const items = String(taskText || '').split('\n').filter((l) => NUMBERED_LINE_RE.test(l)).map((l) => l.replace(NUMBERED_LINE_RE, '').trim());
@@ -293,6 +294,12 @@ function checkDecompositionCoverage(taskText, pieces) {
     if (!covered.has(i + 1)) {
       return { verdict: 'blocked', reason: `Decomposition does not cover numbered item ${i + 1} "${items[i]}": no piece's covers array names it. Every numbered want and acceptance criterion must be named by a piece's covers.` };
     }
+  }
+  const names = requiredNames(taskText).filter((n) => !/^none\b/i.test(n));
+  const missing = coverageGaps(names, list).missing;
+  if (missing.length) {
+    const quoted = missing.map((m) => '"' + m + '"').join('; ');
+    return { verdict: 'blocked', reason: 'Decomposition leaves out ' + quoted + ": no piece's rawText names it. Copy each failure state and the live check word for word into the rawText of one piece." };
   }
   if (list.length && list.every((p) => /do not edit/i.test(String(p.rawText || '')))) {
     return { verdict: 'blocked', reason: 'Every piece says "do not edit", so the decomposition changes nothing. Give each piece a real code change.' };

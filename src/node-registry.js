@@ -74,6 +74,30 @@ function readMap(file) {
   }
 }
 
+// Strict read for single-record lookups: a missing file gives null; every other read or parse error propagates. Unlike readMap it never turns an error into an empty map.
+function readNodesFileStrict(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+  return JSON.parse(text);
+}
+
+// Returns one node record by id, or null when the nodes file is missing, the file is not an object, the id has no entry, or the entry is not an object.
+// Read and parse errors propagate to the caller. The record is the stored node record; tokens are never in it.
+function readNodeRecord(id, env = process.env) {
+  const nodes = readNodesFileStrict(path.join(nodesDir(env), 'nodes.json'));
+  if (nodes === null) return null;
+  if (typeof nodes !== 'object' || Array.isArray(nodes)) return null;
+  if (!Object.prototype.hasOwnProperty.call(nodes, id)) return null;
+  const record = nodes[id];
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  return record;
+}
+
 const loadNodes = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes.json'));
 const loadTokens = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes-tokens.json'));
 
@@ -114,6 +138,9 @@ function normalizeCapabilities(next, previous) {
   return merged;
 }
 
+// A blank spec value (absent, null, an empty or whitespace-only string, or an empty list) means the spec does not set the field, so the stored value stays.
+const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
+
 // Creates or updates a node and returns {record, token}. The token is returned only when a new one was made (a new node, or rotate true); updating an
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
@@ -126,18 +153,18 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   const record = {
     ...previous,
     id: spec.id,
-    // A field the spec omits (undefined) keeps the stored value; an explicit value in the spec, even '' or null, is the new value.
-    address: spec.address === undefined ? String(previous.address || '') : String(spec.address || ''),
-    cores: spec.cores === undefined ? (previous.cores ?? null) : positiveNumber(spec.cores, 'cores'),
-    ramGb: spec.ramGb === undefined ? (previous.ramGb ?? null) : positiveNumber(spec.ramGb, 'ramGb'),
-    gpu: spec.gpu === undefined ? String(previous.gpu || '') : String(spec.gpu || ''),
-    allowedProviders: spec.allowedProviders === undefined ? (Array.isArray(previous.allowedProviders) ? previous.allowedProviders : []) : providers,
-    concurrencyCap: spec.concurrencyCap === undefined ? (previous.concurrencyCap ?? null) : positiveNumber(spec.concurrencyCap, 'concurrencyCap'),
+    // A blank spec value (absent, null, '' or an empty list) keeps the stored value; a non-blank value replaces it.
+    address: isBlank(spec.address) ? String(previous.address || '') : String(spec.address),
+    cores: isBlank(spec.cores) ? (previous.cores ?? null) : positiveNumber(spec.cores, 'cores'),
+    ramGb: isBlank(spec.ramGb) ? (previous.ramGb ?? null) : positiveNumber(spec.ramGb, 'ramGb'),
+    gpu: isBlank(spec.gpu) ? String(previous.gpu || '') : String(spec.gpu),
+    allowedProviders: isBlank(spec.allowedProviders) ? (Array.isArray(previous.allowedProviders) ? previous.allowedProviders : []) : providers,
+    concurrencyCap: isBlank(spec.concurrencyCap) ? (previous.concurrencyCap ?? null) : positiveNumber(spec.concurrencyCap, 'concurrencyCap'),
     pauseRules: spec.pauseRules && typeof spec.pauseRules === 'object' ? spec.pauseRules : (previous.pauseRules || {}),
     lastSeen: previous.lastSeen || null,
     lanes: Array.isArray(spec.lanes) ? spec.lanes : (previous.lanes || []),
-    hourlyPrice: spec.hourlyPrice === undefined ? (previous.hourlyPrice ?? null) : numberOrNull(spec.hourlyPrice),
-    startTimeout: spec.startTimeout === undefined ? (previous.startTimeout ?? null) : positiveNumber(spec.startTimeout, 'startTimeout'),
+    hourlyPrice: isBlank(spec.hourlyPrice) ? (previous.hourlyPrice ?? null) : numberOrNull(spec.hourlyPrice),
+    startTimeout: isBlank(spec.startTimeout) ? (previous.startTimeout ?? null) : positiveNumber(spec.startTimeout, 'startTimeout'),
     capabilities,
   };
   nodes[spec.id] = record;
@@ -367,4 +394,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };

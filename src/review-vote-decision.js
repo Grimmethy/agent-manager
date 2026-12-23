@@ -9,6 +9,7 @@ const path = require('node:path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { resolveSourceName } = require('./task-source-registry.js');
 const { REVIEW_VOTE_FORMAT, categoryOfVotes, tagReason } = require('./review-reject-category.js');
+const { applyClaimVerification, testTextsFor } = require('./review-claim-verdict.js');
 
 // The reason one REJECT vote gave. Votes answer in JSON ({"verdict":"REJECT","reasoning":"..."}, VOTE_FORMAT in local-client.js); older and hand-written
 // votes use the plain form "REJECT: reason". Returns '' when the vote gave no reason. Trimmed to a readable length per vote.
@@ -42,7 +43,9 @@ async function runVoteAndDecide(ctx) {
       if (!p) return false;
       if (path.isAbsolute(p)) return fs.existsSync(p);
       return Boolean(ctx.repoRootForCheck) && fs.existsSync(path.join(ctx.repoRootForCheck, p));
-    } };
+    },
+    // a split draft has no code by design: a REJECT whose only objection is that is not counted (split-no-code in src/review-vote-discount.js)
+    isSplit: task.adhocResolution === 'decompose' };
   // minAgreeing: 2 of 3 -- a genuine majority, matching majorityVote()'s own documented
   // default and intent (an ABSOLUTE count of agreeing real votes, guarding against e.g. 1
   // real + 2 degenerate votes looking like a confident 1-0 consensus -- see that function's
@@ -80,6 +83,32 @@ async function runVoteAndDecide(ctx) {
   const excludedSuffix = excludedCount > 0 ? `, ${excludedCount} vote(s) excluded by the capability check` : '';
   const discountedSuffix = voteOpts.discounted.length ? `, ${voteOpts.discounted.length} REJECT vote(s) not counted (${voteOpts.discounted.join('; ')})` : '';
   const voteSummary = `votes: ${voteResult.realVoteCount}/${voteResult.requestedVotes} real${voteErrorSuffix}${excludedSuffix}${discountedSuffix}`;
+
+  // claim-contradicts-output (src/review-claim-verdict.js): a REJECT that names a test which passes on the finished diff does not count. One new vote is
+  // taken when no REJECT is left. Only the finished-diff run decides here; a failed, inconclusive or absent run changes nothing.
+  if (voteResult.verdict === 'REJECT' && task.executedVerification) {
+    const claimCheck = applyClaimVerification({ votes: voteResult.votes, executedVerification: task.executedVerification,
+      testTexts: testTextsFor(task.executedVerification, ctx.repoRootForCheck, task.rawDiff) });
+    if (claimCheck.dropped.length) {
+      for (const d of claimCheck.dropped) {
+        appendHistoryEvent(task, 'advisory', `claim-contradicts-output dropped: ${d.by} passes on the finished diff -- ${d.reason}`.slice(0, 600));
+      }
+      voteResult.votes = claimCheck.votes;
+      if (claimCheck.needNewVote) {
+        const extra = await resolvedMajorityVote({ prompt: verdictPrompt, classify: classifyVote(['APPROVE', 'REJECT'], 20, voteOpts), n: 1, minAgreeing: 1,
+          format: REVIEW_VOTE_FORMAT, temperature: 0.2, source: task.source, taskId: task.id, stage: 'review-vote' });
+        if (extra.realVoteCount > 0) {
+          voteResult.votes = [...voteResult.votes, ...extra.votes];
+          const anyReject = voteResult.votes.some((v) => !!v && v.verdict === 'REJECT');
+          voteResult.verdict = !anyReject && extra.verdict === 'APPROVE' ? 'APPROVE' : 'REJECT';
+          voteResult.confident = true;
+          appendHistoryEvent(task, 'advisory', `claim-contradicts-output: one new vote taken after the drop -- ${extra.verdict || 'no verdict'}`);
+        } else {
+          appendHistoryEvent(task, 'advisory', 'claim-contradicts-output: new vote could not run -- verdict stays reject');
+        }
+      }
+    }
+  }
 
   // 2026-12-07: zero counted votes means no reviewer read the change. That is a reviewer fault, never an approval and never a
   // content block: throw a 'review-inconclusive' error so review-runner.sh treats it like an infra failure (the task stays in

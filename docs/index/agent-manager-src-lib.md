@@ -54,8 +54,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## draft
 
 - `src/lib/draft-context-images.test.js` -- This test checks that the draft context sends task images to the local Ollama model and that a missing image file makes resolution throw an error.
-- `src/lib/draft-context.js` -- Orchestrates a local draft pipeline's model calls by resolving per-task model profiles, images, side-finding settings, and provider backends for each task.
-- `src/lib/draft-context.test.js` -- Tests for the draft-context gate, checking that feature-forge pieces skip the decompose pass while other tasks still run it and handle failed or clarifying size-check responses.
+- `src/lib/draft-context.js` -- This JavaScript module, which is marked as extracted from src/local-draft.js, imports helpers and defines a turnsNote function and a resolveDraftContext function that sets up local model calls for a task.
+- `src/lib/draft-context.test.js` -- A Node.js test file that checks the runPreliminaryDecomposeGate and draftAdhocBranch functions from draft-context.js across feature-forge, adhoc, size-check, and clarification-question cases using mocked contexts.
 - `src/lib/draft-lifecycle.js` -- Shared helpers for the local draft workflow: writing task JSON atomically while keeping premium flags, checking whether Claude research drafting is enabled, and marking drafts as needing review.
 - `src/lib/draft-lifecycle.test.js` -- Tests that verify the Claude pause mechanism is removed and that research_task drafting requires both AGENT_MANAGER_CLAUDE_SOURCES and CLAUDE_CODE_OAUTH_TOKEN.
 - `src/lib/draft-sandbox.js` -- Helper module that gives agentic draft sandboxes a private copy of the repo's node_modules, or strips criteria requiring a toolchain the sandbox lacks.
@@ -72,6 +72,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `src/lib/edit-set-syntax.js` -- Checks every file in a JSON edit set for syntax errors by parsing its resulting text in a temp copy, without applying changes to the repo.
 - `src/lib/edit-set-syntax.test.js` -- Test file checking that every file an edit set creates or modifies still parses after the edits are applied in order.
+
+## external
+
+- `src/lib/external-resource-block.js` -- The file is a pure JavaScript module that classifies blocked tasks needing a human to provision an external resource, and builds retry guidance for them.
+- `src/lib/external-resource-block.test.js` -- A Node.js test file with assertions for functions that classify external-resource blocks, classify planned operations, and produce retry guidance, using a config object mapping operation keys to resources and owners.
 
 ## fact
 
@@ -126,6 +131,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/grill-model.js` -- Source file defining the Grill model labelling and grouping logic for Feature Forge tasks, used by the dashboard's Failures tab to report outcomes per Grill model.
 - `src/lib/grill-model.test.js` -- Tests for the grill-model and failure-reader modules, using temporary Feature Forge folders, pipeline records, and a friction ledger to check which model ran each feature's Grill and how failures are reported.
 
+## grounding
+
+- `src/lib/grounding-correction.js` -- A JavaScript module that makes one correction attempt for a draft blocked over ungrounded citations, by asking a model to remove or ground the flagged names, rechecking the revision, and returning the corrected text or null.
+- `src/lib/grounding-correction.test.js` -- The file is a Node.js test suite for a grounding-correction module, covering name extraction, prompt construction, correction attempts with stubbed models, and failure handling.
+
 ## harness
 
 - `src/lib/harness-search.js` -- This module is a helper that searches and refreshes a task's fetched file context, such as declared and cited source files, for candidate drafts.
@@ -134,7 +144,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## implement
 
 - `src/lib/implement-critique-find.test.js` -- Unit tests verifying that the checkFindStrings function correctly flags missing, ambiguous, or valid find strings in edit items.
-- `src/lib/implement-critique.js` -- Runs the critique and revision pass for drafted code changes, with advisory pre-checks that flag missing files and find-string problems before the critic reviews.
+- `src/lib/implement-critique.js` -- This file is a JavaScript module that extracts and runs the critique and revision steps of a draft-implementation workflow, including advisory pre-critique checks for missing file paths and find-string uniqueness.
 
 ## inert
 
@@ -143,8 +153,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## infra
 
-- `src/lib/infra-outage.js` -- Pure helper module that classifies errors as infrastructure outages or content errors, computes deterministic exponential backoff delays, and formats give-up messages.
-- `src/lib/infra-outage.test.js` -- Unit tests for the infra-outage helpers, checking that retry backoff delays grow and stay capped, that give-up text is never empty, and that errors are classified as content or infrastructure failures.
+- `src/lib/infra-outage.js` -- Helpers that classify errors as infrastructure outages or content errors, compute deterministic exponential backoff delays, and format give-up messages, with no I/O.
+- `src/lib/infra-outage.test.js` -- This test file checks backoff delay growth, error classification as content or infrastructure, give-up text formatting, and review-text outage detection for the src/lib/infra-outage.js module.
 - `src/lib/infra-recovery.js` -- Registers a handler that requeues tasks held for an infra outage (excluding content and design-question blocks) when the local model becomes ready.
 - `src/lib/infra-recovery.test.js` -- It's a Node.js test suite checking that infrastructure-held tasks are requeued only when the local-model-ready event fires, and only for infra-blocked tasks.
 
@@ -282,6 +292,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## other
 
 - `src/lib/claim-audit.js` -- Three helpers that append best-effort JSON audit-log lines when hub-tier or feature-rank tasks displace others at the head of a claim queue, and when cloud lanes skip tasks due to the pass cap.
+- `src/lib/continuation-isolation.js` -- JavaScript module exporting helpers to validate rejects, read and write a JSON handoff file, and list uncommitted paths.
 - `src/lib/create-intent.js` -- Classifies whether a missing file path is meant to be created, using pure string and regex checks on the task and plan text.
 - `src/lib/decompose-draft-gate.js` -- Validates whether a decompose draft contains a well-formed JSON array of sub-task proposals, flagging prose-only or wrong-shape drafts, and defines a shared schema error class.
 - `src/lib/deep-dive-exhausted.js` -- Stamps a deep-dive community as exhausted in the coverage file when its retries run out, so the rotation stops reselecting it.
@@ -306,7 +317,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/require-scan.js` -- Scans JavaScript source text to list module specifiers from require, import, and from statements while ignoring comments and literal contents.
 - `src/lib/runtime-data-paths.js` -- Maps per-repo runtime data files that pipeline runs write, so they stay exempt from blocking an apply.
 - `src/lib/rust-detect.js` -- Checks whether a repository is a Rust project by testing for a Cargo.toml file at its root.
-- `src/lib/stalled-task-worker.js` -- Worker module that resolves bare filenames in plans to full repo paths, detects truncated plans, and records retry or stuck-task decisions.
+- `src/lib/stalled-task-worker.js` -- A JavaScript class, StalledTaskWorker, that resolves bare filenames in plan text to full repo paths and handles retry logic and dismissal recording for truncated plans.
 - `src/lib/stronger-tier-retry.js` -- Picks the biggest-tier lanes to redraft a rejected decompose task at the retry cap by returning an avoidLanes list that excludes smaller lanes, or null when no stronger attempt remains.
 - `src/lib/transient-remote-error.js` -- Defines a error class and helpers that classify unreachable git remote failures (DNS, connection, or network errors) as transient, retryable issues while leaving auth, missing-ref, and merge-conflict errors as blocking.
 <!-- wiki-index:end -->
