@@ -277,6 +277,19 @@ function onWorkerAssignableLoaded(id) {
 
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
+  // FF-28: critical-lines banner -- top of the Workers tab.
+  try {
+    const crit = await fetchJson('/api/critical');
+    const items = (crit && Array.isArray(crit.items)) ? crit.items : [];
+    const claims = (crit && Array.isArray(crit.claims)) ? crit.claims : [];
+    const lines = typeof criticalLines === 'function' ? criticalLines(items, claims) : ['Critical: unavailable'];
+    const container = document.getElementById('critical-lines-container');
+    if (container && typeof renderCriticalLines === 'function') renderCriticalLines(container, lines);
+    else if (container) { container.textContent = lines.join('\n'); }
+  } catch (e) {
+    const container = document.getElementById('critical-lines-container');
+    if (container) { container.textContent = 'Critical: owner — route unavailable'; }
+  }
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
   if (isPoll) {
     const active = document.activeElement;
