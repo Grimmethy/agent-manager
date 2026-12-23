@@ -109,6 +109,95 @@ function extractCreateModeTargets(text) {
   return targets;
 }
 
+// A split (adhocResolution 'decompose', or a task carrying candidateSplitProposals) has no JSON create edit and no diff header, so the two extractors above find
+// nothing and every file its sub-tasks will CREATE was reported as a missing, un-declared file. The structured pieces on the record say what each piece does with
+// a path: a path a piece creates/adds is a create target; a path it edits/reads is not (a missing one is a real mistake in the split); no clear verb stays flagged.
+const SPLIT_VERB_RE = /\b(?:(creat(?:e|es|ed|ing)|add(?:s|ed|ing)?|introduc(?:e|es|ed|ing))|(edit(?:s|ed|ing)?|chang(?:e|es|ed|ing)|modif(?:y|ies|ied|ying)|updat(?:e|es|ed|ing)|fix(?:es|ed|ing)?|reads?|reading|extend(?:s|ed|ing)?|refactor(?:s|ed|ing)?|replac(?:e|es|ed|ing)|rewrit(?:e|es|ing)|patch(?:es|ed)?))\b/gi;
+
+function classifySplitMention(text, idx, len) {
+  let start = 0;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const ch = text[i];
+    if (ch === '\n' || ch === ';' || ((ch === '.' || ch === '!' || ch === '?') && /\s/.test(text[i + 1] || ''))) { start = i + 1; break; }
+  }
+  const prefix = text.slice(start, idx);
+  const suffix = text.slice(idx + len, idx + len + 20);
+  if (/\b(?:to|in|into|from|of|inside|within)\s+[`'"(]?$/i.test(prefix)) return 'edit';
+  if (/\bnew\s+(?:file\s+|module\s+)?[`'"(]?$/i.test(prefix)) return 'create';
+  if (/^[`'")]*\s*\(\s*new\b/i.test(suffix)) return 'create';
+  let last = null;
+  for (const m of prefix.matchAll(SPLIT_VERB_RE)) last = m[1] ? 'create' : 'edit';
+  return last;
+}
+
+function normalizeSplitPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/^\.?\//, '');
+}
+
+function splitPieceList(task) {
+  if (!task || typeof task !== 'object') return [];
+  const asList = (v) => {
+    let parsed = v;
+    if (typeof v === 'string') { try { parsed = JSON.parse(v); } catch (e) { return []; } }
+    return Array.isArray(parsed) ? parsed : [];
+  };
+  const candidates = asList(task.candidateSplitProposals);
+  const isSplit = task.adhocResolution === 'decompose' || candidates.length > 0;
+  if (!isSplit) return [];
+  const subTasks = asList(task.subTaskProposals);
+  return subTasks.length > 0 ? subTasks : candidates;
+}
+
+// -> Set of repo-relative paths the split's pieces say they create. Empty for a non-split task or on any malformed input. Pure: no model, no fs.
+function extractSplitCreateTargets(task) {
+  const targets = new Set();
+  try {
+    for (const piece of splitPieceList(task)) {
+      let text = '';
+      let filesRaw = '';
+      if (typeof piece === 'string') text = piece;
+      else if (piece && typeof piece === 'object') {
+        text = ['title', 'rawText', 'problem', 'fix', 'description', 'text'].map((k) => (typeof piece[k] === 'string' ? piece[k] : '')).filter(Boolean).join('\n');
+        if (Array.isArray(piece.files)) filesRaw = piece.files.map(String).join('\n');
+        else if (typeof piece.files === 'string') filesRaw = piece.files;
+      }
+      if (!text) continue;
+      const votes = new Map();
+      const vote = (p, kind) => {
+        const key = normalizeSplitPath(p);
+        const v = votes.get(key) || { create: 0, edit: 0 };
+        v[kind] += 1;
+        votes.set(key, v);
+      };
+      const scan = (needle, key, requireStandalone) => {
+        let from = 0;
+        while (needle) {
+          const at = text.indexOf(needle, from);
+          if (at < 0) break;
+          from = at + needle.length;
+          const before = at > 0 ? text[at - 1] : '';
+          if (requireStandalone && /[\w.\-/\\]/.test(before)) continue;
+          const kind = classifySplitMention(text, at, needle.length);
+          if (kind) vote(key, kind);
+        }
+      };
+      for (const p of extractFilePaths(text)) scan(p, p, false);
+      for (const p of extractFilePaths(filesRaw)) {
+        scan(p, p, false);
+        const base = path.basename(normalizeSplitPath(p));
+        if (base !== p) scan(base, p, true);
+      }
+      for (const [p, v] of votes) {
+        if (v.create > 0 && v.edit === 0) targets.add(p);
+      }
+    }
+  } catch (err) {
+    console.error(`[fact-checker] extractSplitCreateTargets failed: ${err.message}`);
+    return new Set();
+  }
+  return targets;
+}
+
 // Same skip-list unused-export-scan.js already uses for its own directory walk --
 // deliberately not walking into these regardless of repo size.
 // '.claude' skipped too -- confirmed live 2026-07-21: a stray leftover git worktree at
@@ -1068,7 +1157,7 @@ function checkCitationsAgainstHarnessFiles(draftText, harnessFiles) {
 // list means "nothing suspicious found by this cheap pass" -- it does NOT mean the
 // draft is correct. `sourceText` (optional) is the material the local model was actually given for
 // this task; when provided, the grounded-value check runs against it.
-function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
+function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task) {
   const rawFileChecks = checkFilePaths(draftText, repoRoot, extraRoots, ref);
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
@@ -1086,6 +1175,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
     strippedFileLineCitations = unconfirmedCitations;
   }
   const createModeTargets = extractCreateModeTargets(draftText);
+  const splitCreateTargets = extractSplitCreateTargets(task);
   const commitChecks = checkCommitClaims(draftText, repoRoot);
   const revertChecks = checkRevertsAPriorFix(draftText, repoRoot);
 
@@ -1098,7 +1188,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
   // unaware that suppression already happened one layer up. The field name doubles as the
   // reviewer-prompt's own explanation for why this particular exists:false isn't suspicious.
   const fileChecks = rawFileChecks.map((f) => (
-    createModeTargets.has(f.claimedPath) ? { ...f, isCreateTarget: true } : f
+    (createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)))) ? { ...f, isCreateTarget: true } : f
   ));
 
   const flags = [];
@@ -1300,6 +1390,7 @@ module.exports = {
   extractFilePaths,
   extractCreateModeTargets,
   extractDiffCreateTargets,
+  extractSplitCreateTargets,
   extractClaimedRelationships,
   extractClaimedCommits,
   resolveAgainstRepo,

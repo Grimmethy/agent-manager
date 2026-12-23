@@ -1496,3 +1496,57 @@ test('checkGroundedValues still flags a shell variable that is only read, never 
 test('checkGroundedValues does not read a comparison after if as a declaration', () => {
   assert.deepEqual(brief(checkGroundedValues(shellDiff('if NAME_Q == "a"; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Q' }]);
 });
+
+// --- a split's sub-tasks CREATE files: take create targets from the structured pieces ---
+
+const { extractSplitCreateTargets } = require('./fact-checker.js');
+
+test('split: a piece that says Create src/new-thing.js makes it an isCreateTarget with no missing-file flag', () => {
+  const dir = makeRepo();
+  const task = { adhocResolution: 'decompose', subTaskProposals: [
+    { title: 'Add helper', rawText: 'Create src/new-thing.js exporting the helper.' },
+    { title: 'Wire', rawText: 'Call the helper from the caller.' },
+  ] };
+  const draft = '1. Add helper: Create src/new-thing.js exporting the helper.\n2. Wire: Call the helper.';
+  const result = checkDraft(draft, dir, undefined, ['src'], undefined, task);
+  const check = result.fileChecks.find((c) => c.claimedPath === 'src/new-thing.js');
+  assert.equal(check.exists, false);
+  assert.equal(check.isCreateTarget, true);
+  assert.deepEqual(result.flags.filter((f) => f.type === 'missing-file'), []);
+});
+
+test('split: a piece that edits a missing file keeps the missing-file flag', () => {
+  const dir = makeRepo();
+  const task = { adhocResolution: 'decompose', subTaskProposals: [
+    { title: 'Fix loop', rawText: 'In src/not-there.js change the loop.' },
+    { title: 'Other', rawText: 'Do something else.' },
+  ] };
+  const draft = '1. Fix loop: In src/not-there.js change the loop.';
+  const result = checkDraft(draft, dir, undefined, ['src'], undefined, task);
+  const check = result.fileChecks.find((c) => c.claimedPath === 'src/not-there.js');
+  assert.equal(check.exists, false);
+  assert.ok(!check.isCreateTarget);
+  assert.deepEqual(result.flags.filter((f) => f.type === 'missing-file').map((f) => f.detail), ['src/not-there.js']);
+});
+
+test('split: text with no verb keeps the flag; files-list path is a create target only when the text calls it new', () => {
+  const t = (pieces) => [...extractSplitCreateTargets({ adhocResolution: 'decompose', subTaskProposals: pieces })];
+  assert.deepEqual(t([{ title: 'a', rawText: 'Something about src/x.js.' }, { title: 'b', rawText: 'y' }]), []);
+  assert.deepEqual(t([{ title: 'a', rawText: 'Make the new src/x.js handler.', files: ['src/x.js'] }, { title: 'b', rawText: 'y' }]), ['src/x.js']);
+  assert.deepEqual(t([{ title: 'a', rawText: 'Create src/x.js and then edit src/x.js.' }, { title: 'b', rawText: 'y' }]), []);
+});
+
+test('split: candidateSplitProposals is the fallback source', () => {
+  const targets = extractSplitCreateTargets({ candidateSplitProposals: [{ title: 'a', problem: 'Add src/cand-new.js for it.', files: 'src/cand-new.js' }] });
+  assert.deepEqual([...targets], ['src/cand-new.js']);
+});
+
+test('non-split task carrying subTaskProposals is ignored; a diff draft is unchanged by the task argument', () => {
+  const dir = makeRepo();
+  const proposals = [{ title: 'a', rawText: 'Create src/new-thing.js.' }, { title: 'b', rawText: 'y' }];
+  assert.equal(extractSplitCreateTargets({ subTaskProposals: proposals }).size, 0);
+  const diff = 'diff --git a/src/made.js b/src/made.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/made.js\n@@ -0,0 +1 @@\n+x\n';
+  const before = checkDraft(diff, dir, undefined, ['src']);
+  const after = checkDraft(diff, dir, undefined, ['src'], undefined, { subTaskProposals: proposals });
+  assert.deepEqual(after, before);
+});
