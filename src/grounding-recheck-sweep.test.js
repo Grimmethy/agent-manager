@@ -94,6 +94,44 @@ test('inconclusive with outcome tool-error stays in review (not approved)', asyn
   assert.equal(has(dir, 'blocked', 'tool-error-1'), true);
 });
 
+// A check that ran NO test stage must leave the draft where it is, with the reason in its history.
+function assertHeldWithReason(dir, id, reason) {
+  assert.equal(has(dir, 'approved', id), false);
+  assert.equal(has(dir, 'blocked', id), true);
+  const t = read(dir, 'blocked', id);
+  assert.ok(t.history.some((h) => h.stage === 'review' && typeof h.detail === 'string' && h.detail.includes(reason)), `history should name the reason: ${reason}`);
+}
+
+test('no scratch worktree: draft stays in blocked/ with the reason in its history', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  const reason = 'could not create a scratch worktree: git worktree add failed';
+  verifyStub.result = { status: 'inconclusive', reasons: [reason], tests: null, commands: [] };
+  const dir = pipeline([['blocked', blocked({ id: 'no-worktree-1' })]]);
+  await run(dir);
+  assertHeldWithReason(dir, 'no-worktree-1', reason);
+});
+
+test('no sandbox: draft stays in blocked/ with the reason in its history', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  const reason = 'the bwrap sandbox is unavailable, so nothing was executed';
+  verifyStub.result = { status: 'inconclusive', reasons: [reason], tests: null, commands: [] };
+  const dir = pipeline([['blocked', blocked({ id: 'no-sandbox-1' })]]);
+  await run(dir);
+  assertHeldWithReason(dir, 'no-sandbox-1', reason);
+});
+
+test('diff that does not apply: draft stays in blocked/ with the reason in its history', async () => {
+  ensureTestSourceRegistered();
+  verdictBox.verdict = 'ok';
+  const reason = 'the diff does not apply to master (often a slice that depends on an unmerged earlier one): patch failed';
+  verifyStub.result = { status: 'inconclusive', reasons: [reason], tests: null, commands: [] };
+  const dir = pipeline([['blocked', blocked({ id: 'no-apply-1' })]]);
+  await run(dir);
+  assertHeldWithReason(dir, 'no-apply-1', reason);
+});
+
 test('passed verification still auto-approves', async () => {
   ensureTestSourceRegistered();
   verdictBox.verdict = 'ok';
@@ -106,7 +144,7 @@ test('passed verification still auto-approves', async () => {
 test('inconclusive with a non-tool-error outcome still auto-approves', async () => {
   ensureTestSourceRegistered();
   verdictBox.verdict = 'ok';
-  verifyStub.result = { status: 'inconclusive', outcome: 'no-tests' };
+  verifyStub.result = { status: 'inconclusive', outcome: 'no-tests', tests: { ran: ['x.test.js'], passed: null, failures: [] } };
   const dir = pipeline([['blocked', blocked({ id: 'inconclusive-1' })]]);
   await run(dir);
   assert.equal(has(dir, 'approved', 'inconclusive-1'), true);

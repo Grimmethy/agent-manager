@@ -1028,6 +1028,16 @@ def api_task_requeue(state, task_id):
     if not data:
         abort(404)
 
+    # Optional acceptance-criteria override from the operator (blocked requeue route)
+    if "acceptanceCriteria" in _requeue_body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            data, _requeue_body["acceptanceCriteria"], by="operator terminal",
+            why=_requeue_body.get("acceptanceReason") or _requeue_body.get("reason"), append_history=lambda t, s, d: t.setdefault("history", []).append({"stage": s, "detail": d, "at": datetime.now(timezone.utc).isoformat()}),
+        )
+        if status != 200:
+            abort(400, description=msg)
+
     # A needs-clarification task can be sent straight back for a fresh draft -- but only a NON-adhoc one. An adhoc-shaped task lives in
     # queue/adhoc/ (nextAdhocTask only scans there), and this route writes to pending/, which would silently orphan it; those have their
     # own /resolve and /answer routes below. (2026-09-20: a candidate-fulfillment task exhausted its retries on failures that were then
@@ -1069,7 +1079,7 @@ def api_task_requeue(state, task_id):
     # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
     # and go back to approved/ so apply is tried again (not pending/drafting).
     if _is_apply_only_failure(data):
-        _now = now_iso()
+        _now = datetime.now(timezone.utc).isoformat()
         _history = list(data.get("history") or [])
         _history.append({
             "stage": "requeued_with_diff",
@@ -1241,6 +1251,12 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Acceptance-criteria replacement record (acceptance_override.py): top-level, never in promptContext,
+    # so the old list is kept on the record without reaching the reviewer or the planner.
+    if "acceptanceCriteriaReplaced" in data:
+        fresh["acceptanceCriteriaReplaced"] = data["acceptanceCriteriaReplaced"]
+    if "setAside" in data:
+        fresh["setAside"] = data["setAside"]
     # Fresh read of the source file to ensure premium fields are preserved even if
     # something between the initial read and this write modified the in-memory copy.
     # This is the defensive pattern: re-read the file to get the canonical current
@@ -1376,6 +1392,16 @@ def api_task_answer_clarification(task_id):
     answer = (body.get("answer") or "").strip()
     if not answer:
         abort(400, description="answer is required")
+
+    # Optional acceptance-criteria override from the operator (answer route)
+    if "acceptanceCriteria" in body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            data, body["acceptanceCriteria"], by="operator terminal",
+            why=body.get("acceptanceReason"), append_history=lambda t, s, d: t.setdefault("history", []).append({"stage": s, "detail": d, "at": datetime.now(timezone.utc).isoformat()}),
+        )
+        if status != 200:
+            abort(400, description=msg)
 
     # Persist the answer on the task record (needsClarification.answer field)
     if "needsClarification" not in data:

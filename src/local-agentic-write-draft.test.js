@@ -1304,6 +1304,84 @@ async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list
   } finally { adc.runAgenticDraftInWorktree = realRun; }
 }
 
+// Like followUpRun, but the caller scripts runPlan directly (needed for a follow-up that throws).
+async function followUpRunWith(runPlan, taskExtra = { acceptanceCriteria: ['the list shows held rows'] }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
+      const task = { id: 'follow-rec', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      return { res, task };
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('follow-up record: a replacing follow-up keeps the first Acceptance block and the trigger lines, marked replaced', async () => {
+  const calls = [];
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ];
+  const { res, task } = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'replaced');
+  assert.match(task.followUp.firstAnswer.acceptance, /could not check/);
+  assert.match(task.followUp.firstAnswer.response, /could not check/);
+  assert.match(task.followUp.triggerLines, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+  assert.doesNotMatch(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass replaced/);
+});
+
+test('follow-up record: a follow-up with no RESOLUTION line is kept-first and the first answer stays the result', async () => {
+  const calls = [];
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: 'I looked but could not finish.', turnsUsed: 2, toolCallLog: [] },
+  ];
+  const { res, task } = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'kept-first');
+  assert.match(task.followUp.firstAnswer.response, /could not check/);
+  assert.match(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass kept-first/);
+});
+
+test('follow-up record: a follow-up that throws is marked failed, keeps the first answer, and writes a history line', async () => {
+  const calls = [];
+  const first = { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+  const { res, task } = await followUpRunWith(async (opts) => {
+    calls.push(opts);
+    if (calls.length === 2) throw new Error('model down');
+    return first;
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'failed');
+  assert.match(task.followUp.firstAnswer.acceptance, /could not check/);
+  assert.match(task.followUp.triggerLines, /says could not check for 1 line/);
+  assert.match(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass failed/);
+});
+
+test('follow-up record: a build with no follow-up gets no followUp field and no follow-up history line', async () => {
+  const calls = [];
+  const { task } = await followUpRunWith(async (opts) => {
+    calls.push(opts);
+    return { response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(task.followUp, undefined);
+  assert.doesNotMatch(JSON.stringify(task), /follow-up pass/);
+});
+
 test('could-not-check helpers: a runnable line is found, a sandbox limit is not, and an edit after the last run is seen', () => {
   const { couldNotCheckLines, editedAfterLastRun } = freshModule();
   assert.equal(couldNotCheckLines(IMPLEMENTED_COULD_NOT).length, 1);
@@ -1332,6 +1410,23 @@ test('fails-before route: the follow-up note and the implement prompt name git s
   assert.match(text, /git show HEAD:/);
   assert.match(text, /new, empty temp folder/);
 });
+
+test('review input: the verdict carries exactly the final answer, with or without the follow-up record', async () => {
+  const noFollow = await followUpRunWith(async () => ({ response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] }));
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ];
+  const calls = [];
+  const withFollow = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task_followUp_outcome(withFollow.task), 'replaced');
+  assert.equal(String(withFollow.res.response), IMPLEMENTED_PASS);
+  assert.equal(String(withFollow.res.response), String(noFollow.res.response));
+  assert.doesNotMatch(String(withFollow.res.response), /could not check/);
+});
+
+function task_followUp_outcome(task) { return task.followUp && task.followUp.outcome; }
 
 test('checkFollowUpNote: a finished draft with a FAIL acceptance line gets a note that quotes it', () => {
   const { checkFollowUpNote } = freshModule();
@@ -1445,4 +1540,70 @@ test('a local lane with no turns left gets no extra pass', async () => {
   const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
   const spent = await withLocalModel('ornith:35b', () => followUpRun([{ response: notRun, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]));
   assert.equal(spent.calls.length, 1);
+});
+
+// --- ask-back (step 2 of 3): the production path with a stand-in model. runPlan is the model boundary; runAgenticDraftInWorktree is NOT stubbed. ---
+const ASK_NEEDS_FILE = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould the parser go in `src/parse.js` or in `src/lib/parse.js`?\n';
+const ASK_NEEDS_SECOND = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nWhich naming scheme should the new config keys use?\n';
+const ASK_IMPLEMENTED = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. parser exists -- node --test x.test.js -- PASS 1 pass\n';
+const askAns = (response) => ({ response, turnsUsed: 4, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] });
+
+// A real git repo with origin/main, so the production worktree path (git fetch origin main, git worktree add) can run without any stub.
+async function askBackRepo(fn) {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'askback-repo-'));
+  const g = (args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+  g(['init', '-q', '-b', 'main']);
+  g(['config', 'user.email', 'askback@example.invalid']);
+  g(['config', 'user.name', 'askback']);
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  g(['add', '.']);
+  g(['commit', '-q', '-m', 'init']);
+  g(['remote', 'add', 'origin', dir]);
+  g(['fetch', '-q', 'origin', 'main']);
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) process.env[k] = dir;
+  try { return await fn(); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+
+async function askBackRun(answers) {
+  return askBackRepo(async () => {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = { id: 'askback-1', source: 'manual', acceptanceCriteria: ['parser exists'], promptContext: { rawText: 'add the parser' } };
+    const calls = [];
+    const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+    return { calls, res, task };
+  });
+}
+
+test('ask-back: a how-to question naming another file is asked back once, and the second answer implemented is used', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.match(calls[1].prompt, /Choose one option and proceed/);
+  assert.ok(!JSON.stringify(res).includes('Should the parser go in'), 'the first question is not the parked outcome');
+});
+
+test('ask-back: a second needs-human-decision parks the task with the second question; the model is called exactly twice', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_NEEDS_SECOND)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.ok(JSON.stringify(res).includes('Which naming scheme should the new config keys use'), 'parked with the second question');
+});
+
+test('ask-back: a question about deleting data makes one model call and parks with the first question', async () => {
+  const q = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould I delete the old data in `src/data.js` before the change?\n';
+  const { calls, res } = await askBackRun([askAns(q), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('delete the old data'), 'parked with the first question');
+});
+
+test('ask-back: a needs-human-decision tagged missing-prerequisite makes one model call and parks with the first question', async () => {
+  const mp = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: missing-prerequisite\nNeeds `src/parse.js` from an earlier piece, which is not on this branch yet.\n';
+  const { calls, res } = await askBackRun([askAns(mp), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('from an earlier piece'), 'parked with the first question');
 });

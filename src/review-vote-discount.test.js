@@ -184,6 +184,78 @@ test('runVoteAndDecide checks missing-file claims against the repo under review'
   assert.match(withoutRepo.blockedReason, /votes: 1\/3 real, 1 REJECT vote\(s\) not counted \(missing-file-claim: src\/dedupe-gate\.test\.js/);
 });
 
+// 2026-12-23: split drafts (task.adhocResolution === 'decompose') rejected only for having no code. Real vote and reason texts.
+const { splitNoCodeOnly } = require('./review-vote-discount.js');
+const SPLIT_NO_CODE_VOTES = [
+  '{"verdict":"REJECT","reasoning":"The draft decomposes the task into 6 sub-tasks but does not actually implement any of them -- there is no code, no files written, and no diff. The task asks for concrete deliverables and the draft only lists what to create without producing it. This is a plan-gap failure: the sub-tasks describe the work but do not deliver it."}',
+  '{"verdict":"REJECT","reasoning":"The draft is a decomposition (numbered list of sub-tasks) with no actual implementation code or diff, and the task asks for concrete deliverables that must be implemented -- a decompose-only response does not satisfy the request."}',
+  // 1795084731070
+  '{"verdict":"REJECT","reasoning":"The draft decomposes the task into 6 sub-tasks but does not actually implement any of them, with no code, no diffs"}',
+  // 1797996573974
+  '{"verdict":"REJECT","reasoning":"The draft is a decomposition into four sub-tasks with no actual code or file content ... rather than a diff"}',
+];
+const SPLIT_REAL_VOTES = [
+  '{"verdict":"REJECT","reasoning":"The draft is a decomposition into sub-tasks with no actual implementation, and the sub-tasks do not cover the core deliverable named in the task: adding the stalled-reviews block to the System tab."}',
+  '{"verdict":"REJECT","reasoning":"The draft decomposes the task into 4 sub-tasks but fails to cover the explicit SWEEP deliverable (P-24) from the original request."}',
+  // 1797413304398
+  '{"verdict":"REJECT","reasoning":"The decomposition leaves the core deliverable uncovered: no sub-task wires buildStalePremiseReport"}',
+  // 1793925055136
+  '{"verdict":"REJECT","reasoning":"The decomposition covers the two new modules ... but no sub-task delivers the fix it for the whole class requirement"}',
+  '{"verdict":"REJECT","reasoning":"The decomposition is built on a stale premise"}',
+  // 1797471139815
+  '{"verdict":"REJECT","reasoning":"The decomposition has no sub-task for the required investigation"}',
+];
+
+test('a split-draft REJECT whose only objection is that it has no code is not counted on a split, counted otherwise', () => {
+  for (const v of SPLIT_NO_CODE_VOTES) {
+    assert.equal(splitNoCodeOnly(v), true, v);
+    assert.match(discountReason(v, '', { isSplit: true }), /^split-no-code/, v);
+    assert.equal(discountReason(v, '', { isSplit: false }), null, v);
+    assert.equal(discountReason(v, ''), null, v);
+    assert.equal(discountReason(v, DIFF_DECLARED), null, `on a diff the vote counts: ${v}`);
+  }
+});
+
+test('a split-draft REJECT that names a real coverage gap, stale premise or missing piece is always counted', () => {
+  for (const v of SPLIT_REAL_VOTES) {
+    assert.equal(splitNoCodeOnly(v), false, v);
+    assert.equal(discountReason(v, '', { isSplit: true }), null, v);
+  }
+  assert.equal(discountReason(VOTE_OTHER, '', { isSplit: true }), null, 'a vote with no no-code phrase counts');
+});
+
+test('classifyVote with isSplit does not count a no-code-only REJECT and counts a coverage REJECT', () => {
+  const discounted = [];
+  const c = classifyVote(['APPROVE', 'REJECT'], 20, { diffText: '', discounted, isSplit: true });
+  assert.equal(c(SPLIT_NO_CODE_VOTES[0]), null);
+  assert.equal(c(SPLIT_REAL_VOTES[0]), 'REJECT');
+  assert.equal(discounted.length, 1);
+  assert.match(discounted[0], /^split-no-code/);
+});
+
+test('runVoteAndDecide marks the review as a split only when task.adhocResolution is decompose', async () => {
+  const { runVoteAndDecide } = require('./review-vote-decision.js');
+  const run = (adhocResolution) => runVoteAndDecide({
+    task: { id: 'vd-4', domain: 'default', source: 'adhoc', adhocResolution, title: 't', planResponse: 'p', implementResponse: '1. piece', history: [], promptContext: {} },
+    factCheck: {}, groundingText: '', factCheckVerdict: 'clean', instancesDir: '/i',
+    recordModelOutcome: () => {}, waitForLocalAvailability: async () => {}, buildVerdictPrompt: () => 'P', classifyVote,
+    decideInconclusiveOutcome: () => ({ passThrough: false }),
+    resolvedMajorityVote: async (opts) => {
+      const rs = [SPLIT_NO_CODE_VOTES[0], SPLIT_NO_CODE_VOTES[1], '{"verdict":"APPROVE","reasoning":"every deliverable is covered by a sub-task, in order"}'];
+      const votes = rs.map((r) => ({ verdict: opts.classify(r), response: r }));
+      const real = votes.filter((v) => v.verdict);
+      const approve = real.filter((v) => v.verdict === 'APPROVE').length;
+      const reject = real.length - approve;
+      const verdict = reject >= 2 ? 'REJECT' : (approve >= 1 && reject === 0 ? 'APPROVE' : null);
+      return { votes, realVoteCount: real.length, requestedVotes: 3, confident: !!verdict, verdict, voteErrors: [] };
+    },
+  });
+  const split = await run('decompose');
+  assert.equal(split.verdict, 'approved');
+  const notSplit = await run('implement');
+  assert.equal(notSplit.verdict, 'blocked');
+});
+
 test('a REJECT that names a created file for another reason (a real bug in it) is never discounted', () => {
   const vote = '{"verdict":"REJECT","reasoning":"src/dedupe-gate.test.js asserts the wrong sighting count: the gate returns 1 there, so the test cannot pass."}';
   assert.deepEqual(claimedMissingFiles(vote), []);

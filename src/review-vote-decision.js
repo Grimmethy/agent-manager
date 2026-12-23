@@ -43,7 +43,9 @@ async function runVoteAndDecide(ctx) {
       if (!p) return false;
       if (path.isAbsolute(p)) return fs.existsSync(p);
       return Boolean(ctx.repoRootForCheck) && fs.existsSync(path.join(ctx.repoRootForCheck, p));
-    } };
+    },
+    // a split draft has no code by design: a REJECT whose only objection is that is not counted (split-no-code in src/review-vote-discount.js)
+    isSplit: task.adhocResolution === 'decompose' };
   // minAgreeing: 2 of 3 -- a genuine majority, matching majorityVote()'s own documented
   // default and intent (an ABSOLUTE count of agreeing real votes, guarding against e.g. 1
   // real + 2 degenerate votes looking like a confident 1-0 consensus -- see that function's

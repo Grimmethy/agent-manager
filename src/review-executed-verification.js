@@ -280,6 +280,9 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       // so requeueing would just loop. Route to needs-clarification and record the cause so
       // the drafter sees why the task was not requeued.
       task.status = 'needs-clarification';
+      // Deterministic block: its reason is not a symbol claim, so checkBlockSymbols must not read it.
+      // Existing stored blocks of this form are not rewritten; re-review of those is a separate human decision.
+      task.reviewProvider = 'deterministic-empty-diff';
       task.verdictCause = 'empty-diff';
       task.blockedReason = 'the diff is empty';
       task.blockedStage = 'review';
@@ -296,6 +299,9 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
         // the cause so the drafter sees why the task was not requeued.
         const reason = `the diff does not apply to the scratch worktree: ${pre.detail || 'unknown'}`;
         task.status = 'needs-clarification';
+        // Deterministic block: git's apply error text (e.g. 'does not exist in index') must not reach the symbol verifier.
+        // Existing stored blocks of this form are not rewritten; re-review of those is a separate human decision.
+        task.reviewProvider = 'deterministic-patch-apply';
         task.verdictCause = 'diff-not-applied';
         task.blockedReason = reason;
         task.blockedStage = 'review';
@@ -314,6 +320,11 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
       ev = verify({ taskId: task.id, rawDiff: extractedDiff, acceptanceResults: task.acceptanceResults || [], repoRoot, mainBranch: baseBranch, budgetMs: budget > 0 ? budget : EXECUTED_VERIFY_BUDGET_MS, checkUnpinned: process.env.AGENT_MANAGER_REVIEW_UNPINNED_CHECK !== 'false', pipelineDir, checkReplay: process.env.AGENT_MANAGER_REVIEW_GATE_REPLAY !== 'false' });
     } catch (e) {
       console.error(`[review] executed verification errored for ${task.id} (non-fatal, continuing to the vote): ${e && e.message}`);
+    }
+    if (ev && !['passed', 'failed', 'inconclusive'].includes(ev.status)) {
+      // Never drop an answer silently: verifyDiff once answered with a shape that had no status and every run was thrown away.
+      console.error(`[review] executed verification answered without a known status for ${task.id} (recorded as inconclusive, continuing to the vote)`);
+      ev = { status: 'inconclusive', reasons: ['the check answered without a status'], apply: null, tests: null, commands: [] };
     }
     if (ev && ev.status) {
       task.executedVerification = summariseExecutedVerification(ev);
