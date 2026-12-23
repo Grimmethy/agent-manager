@@ -103,6 +103,58 @@ test('testTextsFor reads the base file and adds the diff lines; a missing file i
   }
 });
 
+test('a test file the diff creates gives its added titles; a claim naming test 2 of it is dropped when the run passed and kept when it failed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-verdict-created-'));
+  try {
+    const diff = ['diff --git a/src/new.test.js b/src/new.test.js', 'new file mode 100644', '--- /dev/null', '+++ b/src/new.test.js', '@@ -0,0 +1,2 @@', "+test('first', () => {});", "+test('second', () => {});"].join('\n');
+    const texts = c.testTextsFor({ tests: { ran: ['src/new.test.js'] } }, dir, diff);
+    assert.deepEqual(c.titlesOf(texts['src/new.test.js']), ['first', 'second']);
+    const list = votes([['REJECT', CLAIM('test 2 fails')], ['APPROVE', 'ok']]);
+    const passedRun = { ran: true, result: 'passed', tests: { ran: ['src/new.test.js'], passed: true } };
+    const dropped = c.applyClaimVerification({ votes: list, executedVerification: passedRun, testTexts: texts });
+    assert.equal(dropped.dropped.length, 1);
+    assert.equal(dropped.dropped[0].by, 'second');
+    assert.deepEqual(dropped.votes.map((v) => v.verdict), ['APPROVE']);
+    const failedRun = { ran: true, result: 'failed', tests: { ran: ['src/new.test.js'], passed: false } };
+    const kept = c.applyClaimVerification({ votes: list, executedVerification: failedRun, testTexts: texts });
+    assert.equal(kept.dropped.length, 0);
+    assert.equal(kept.votes.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('testTextsFor gives a test file the diff creates its added lines when it is not on the base branch', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-verdict-new-'));
+  try {
+    const diff = ['diff --git a/src/new.test.js b/src/new.test.js', 'new file mode 100644', '--- /dev/null', '+++ b/src/new.test.js', '@@ -0,0 +1,2 @@', "+test('first', () => {});", "+test('second', () => {});"].join('\n');
+    const texts = c.testTextsFor({ tests: { ran: ['src/new.test.js'] } }, dir, diff);
+    assert.deepEqual(Object.keys(texts), ['src/new.test.js']);
+    assert.deepEqual(c.titlesOf(texts['src/new.test.js']), ['first', 'second']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a claim naming test 2 of a created test file is dropped when the run passed and kept when it failed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-verdict-new-'));
+  try {
+    const diff = ['diff --git a/src/new.test.js b/src/new.test.js', 'new file mode 100644', '--- /dev/null', '+++ b/src/new.test.js', '@@ -0,0 +1,2 @@', "+test('first', () => {});", "+test('second', () => {});"].join('\n');
+    const texts = c.testTextsFor({ tests: { ran: ['src/new.test.js'] } }, dir, diff);
+    const claim = CLAIM('test 2 fails');
+    const passed = c.applyClaimVerification({ votes: votes([['REJECT', claim], ['APPROVE', 'ok']]), executedVerification: PASS(['src/new.test.js']), testTexts: texts });
+    assert.equal(passed.dropped.length, 1);
+    assert.equal(passed.dropped[0].by, 'second');
+    assert.equal(passed.needNewVote, true);
+    const failedEv = { ran: true, result: 'failed', tests: { ran: ['src/new.test.js'], passed: false } };
+    const failed = c.applyClaimVerification({ votes: votes([['REJECT', claim]]), executedVerification: failedEv, testTexts: texts });
+    assert.equal(failed.dropped.length, 0);
+    assert.equal(failed.votes.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('finishedDiffLines gives the passed, failed and not-run forms, and the base-branch note', () => {
   const passed = c.finishedDiffLines({ ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true, passedFiles: ['a.test.js'], failures: [], preexisting: ['old one'] } });
   assert.equal(passed[0], 'RESULT ON THE FINISHED DIFF');

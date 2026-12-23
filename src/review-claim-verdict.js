@@ -98,19 +98,34 @@ function addedLinesByFile(diff) {
   return out;
 }
 
-// The text of each covering test file on the finished diff: the file as it is on the base branch, plus the lines the diff adds to it.
+// The paths a unified diff creates: each file whose '--- ' header is /dev/null, named by the '+++ ' header that follows it.
+function createdFilesOf(diff) {
+  const out = new Set();
+  const lines = diff.split('\n');
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (lines[i] !== '--- /dev/null') continue;
+    const header = lines[i + 1].match(/^\+\+\+ (?:b\/)?(.+)$/);
+    if (header) out.add(header[1].trim());
+  }
+  return out;
+}
+
+// The text of each covering test file on the finished diff: the file as it is on the base branch, plus the lines the diff adds to it. A file the diff creates has no base text, so its text is the added lines alone.
 // A file that cannot be read is left out, never guessed.
 function testTextsFor(ev, repoRoot, rawDiff) {
   const out = {};
   const files = ev && ev.tests && Array.isArray(ev.tests.ran) ? ev.tests.ran : [];
   const added = addedLinesByFile(typeof rawDiff === 'string' ? rawDiff : '');
+  const created = createdFilesOf(typeof rawDiff === 'string' ? rawDiff : '');
   for (const f of files) {
     if (typeof f !== 'string' || !f || !repoRoot || path.isAbsolute(f) || f.includes('..')) continue;
     let base;
     try {
       base = fs.readFileSync(path.join(repoRoot, f), 'utf8');
-    } catch (_) {
-      continue;
+    } catch (err) {
+      // A file the diff creates is missing on the base branch: its text is the added lines alone. Any other failure is left out.
+      if (!(err && err.code === 'ENOENT' && created.has(f))) continue;
+      base = '';
     }
     out[f] = `${base}\n${(added[f] || []).join('\n')}`;
   }
