@@ -378,3 +378,132 @@ test('the CEO correcting a suggestion resets that kind to zero', () => withTrust
   assert.strictEqual(res.outcome, 'answered');
   assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8'))['facts-placement'], 0);
 }));
+
+// FF-43: a critical stalled task is read by the claude client with read-only tools, not judged from the question text.
+const STALL = { id: 'HUB0042', project: '/home/x/ops-pipeline', stage: 'pending', reason: 'refused', critical: true };
+const OPS = [{ label: 'ops', repoRoot: '/home/x/ops-repo', pipelineDir: '/home/x/ops-pipeline' }];
+const GOOD = { kind: 'other', action: 'up', reason: 'the stall is a bad path', recommendation: 'Fix the path.', evidence: 'src/q.js:12' };
+
+function stalledClaim(extra = {}) {
+  const task = claimed(FILE_Q);
+  task.question.stalledTask = { ...STALL, ...extra };
+  return task;
+}
+
+function fakeClaude(reply, calls = [], fail = null) {
+  return {
+    callOnce: async (opts) => {
+      calls.push(opts);
+      if (fail) throw fail;
+      return { response: typeof reply === 'string' ? reply : JSON.stringify(reply) };
+    },
+  };
+}
+
+async function runStalled(task, claude, projects = OPS) {
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  return handleQuestion(task, { env: pages(), provider, claude, projects });
+}
+
+async function withModel(value, fn) {
+  const before = process.env.STALLED_CRITICAL_MODEL;
+  if (value === undefined) delete process.env.STALLED_CRITICAL_MODEL;
+  else process.env.STALLED_CRITICAL_MODEL = value;
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) delete process.env.STALLED_CRITICAL_MODEL;
+    else process.env.STALLED_CRITICAL_MODEL = before;
+  }
+}
+
+test('a critical stalled task is read: the prompt names the stalled record, not the question', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  assert.notStrictEqual(task.id, STALL.id);
+  const calls = [];
+  const res = await runStalled(task, fakeClaude(GOOD, calls));
+  assert.strictEqual(calls.length, 1);
+  assert.ok(calls[0].prompt.includes(`id ${STALL.id},`));
+  assert.ok(!calls[0].prompt.includes(`id ${task.id},`));
+  assert.ok(!calls[0].prompt.includes('Use only facts written above'));
+  assert.strictEqual(res.outcome, 'passed-up');
+}));
+
+test('the read run gets read-only tools, the repo as cwd, the queue folder and no turn limit of its own', () => withModel(undefined, async () => {
+  const calls = [];
+  await runStalled(stalledClaim(), fakeClaude(GOOD, calls));
+  const o = calls[0];
+  assert.strictEqual(o.allowedTools, 'Read,Grep,Glob');
+  assert.strictEqual(o.cwd, '/home/x/ops-repo');
+  assert.deepStrictEqual(o.addDirs, ['/home/x/ops-pipeline/queue']);
+  assert.strictEqual(o.model, 'sonnet');
+  assert.strictEqual(o.maxTurns, Infinity);
+  assert.strictEqual(o.consumer, 'question-handler:stalled-critical');
+}));
+
+test('STALLED_CRITICAL_MODEL sets the model, and the record names it', () => withModel('opus-test', async () => {
+  const task = stalledClaim();
+  const calls = [];
+  await runStalled(task, fakeClaude(GOOD, calls));
+  assert.strictEqual(calls[0].model, 'opus-test');
+  assert.strictEqual(task.question.passes[0].by, 'dev-manager (opus-test)');
+}));
+
+test('a question with no critical stalled task keeps the provider call and an unchanged prompt', () => withModel(undefined, async () => {
+  for (const stalledTask of [undefined, { ...STALL, critical: false }]) {
+    const task = claimed(FILE_Q);
+    if (stalledTask) task.question.stalledTask = stalledTask;
+    const calls = [];
+    const seen = [];
+    const provider = { call: async (opts) => { seen.push(opts); return { response: JSON.stringify(ANSWER) }; } };
+    await handleQuestion(task, { env: pages(), provider, label: 'local-model', claude: fakeClaude(GOOD, calls), projects: OPS });
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(seen.length, 1);
+    assert.ok(seen[0].prompt.includes('Use only facts written above'));
+    assert.ok(!seen[0].prompt.includes('STALLED task'));
+  }
+}));
+
+test('an unregistered project moves the question up with its reason and does not throw', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const calls = [];
+  const res = await runStalled(task, fakeClaude(GOOD, calls), []);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(calls.length, 0);
+  assert.match(task.question.passes[0].reason, /project not registered/);
+  assert.strictEqual(task.question.passes[0].recommendation, 'nothing was read');
+}));
+
+test('a throwing claude call moves the question up with its error and does not throw', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const res = await runStalled(task, fakeClaude(GOOD, [], new Error('boom')));
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.match(task.question.passes[0].reason, /claude call failed: boom/);
+  assert.strictEqual(task.question.passes[0].recommendation, 'boom');
+}));
+
+test('a reply that is not one JSON object moves the question up with the response and does not throw', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const res = await runStalled(task, fakeClaude('no json here'));
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.match(task.question.passes[0].reason, /not one valid JSON object/);
+  assert.strictEqual(task.question.passes[0].recommendation, 'no json here');
+}));
+
+test('a reply without evidence, or with blank evidence, moves the question up and does not throw', () => withModel(undefined, async () => {
+  const { evidence, ...noEvidence } = GOOD;
+  for (const reply of [noEvidence, { ...GOOD, evidence: '  ' }]) {
+    const task = stalledClaim();
+    const res = await runStalled(task, fakeClaude(reply));
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.match(task.question.passes[0].reason, /evidence missing/);
+    assert.ok(task.question.passes[0].recommendation.length > 0);
+  }
+}));
+
+test('a good reply carries its evidence into the pass', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const res = await runStalled(task, fakeClaude({ kind: 'other', action: 'answer', answer: 'Use 7420.', basis: 'the record says so', evidence: 'src/q.js:12' }));
+  assert.strictEqual(res.outcome, 'suggested');
+  assert.match(task.question.passes[0].reason, /src\/q\.js:12/);
+}));
