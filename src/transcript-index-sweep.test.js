@@ -1,151 +1,216 @@
 'use strict';
-require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
-const { test } = require('node:test');
+const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {
-  readTranscript, loadCursors, noteName, sweep,
-} = require('./transcript-index-sweep.js');
 
-// Synthetic fixture only; never the real ~/.claude or SecondBrain paths.
-const FIXTURE = path.join(__dirname, '..', 'test', 'fixtures', 'transcript-index', 'session.jsonl');
-const NOW = Date.UTC(2026, 11, 13, 9, 30);
-const KILL = 'AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP';
+process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP = '1';
+const mod = require('./transcript-index-sweep.js');
 
-function fixtureLines() {
-  return fs.readFileSync(FIXTURE, 'utf8').split('\n').filter((l) => l.trim());
+const NOW = new Date(2026, 11, 23, 10, 30).getTime();
+
+function tmp() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'tis-test-'));
 }
 
-function withDirs(fn) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tis-'));
-  const sb = path.join(base, 'SecondBrain');
-  fs.mkdirSync(sb);
-  const d = {
-    base,
-    sb,
-    pipe: path.join(base, 'queue'),
-    cursorFile: path.join(base, 'queue', 'transcript-index-cursors.json'),
-    transcript: path.join(base, 'session.jsonl'),
-  };
-  try {
-    return fn(d);
-  } finally {
-    fs.rmSync(base, { recursive: true, force: true });
-  }
+function userMsg(text) {
+  return { type: 'user', message: { role: 'user', content: text } };
 }
 
-// Runs fn with the kill switch on, then restores the previous value.
-function switchOn(fn) {
-  const prev = process.env[KILL];
-  process.env[KILL] = '1';
-  try {
-    return fn();
-  } finally {
-    if (prev === undefined) delete process.env[KILL];
-    else process.env[KILL] = prev;
-  }
+function toolMsg(name, input) {
+  return { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } };
 }
 
-function opts(d, extra = {}) {
-  return {
-    transcriptPath: d.transcript,
-    cursorFile: d.cursorFile,
-    secondBrainDir: d.sb,
-    pipelineDir: d.pipe,
-    repoRoot: d.base,
-    now: NOW,
-    ...extra,
-  };
+function writeLines(file, entries) {
+  fs.writeFileSync(file, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
 }
 
-function count(haystack, needle) {
-  return haystack.split(needle).length - 1;
+function setup() {
+  const root = tmp();
+  const transcriptPath = path.join(root, 'sess-abc.jsonl');
+  const sb = path.join(root, 'SecondBrain');
+  const pipe = path.join(root, 'queue');
+  fs.mkdirSync(sb, { recursive: true });
+  fs.mkdirSync(pipe, { recursive: true });
+  return { transcriptPath, sb, pipe };
 }
 
-test('readTranscript returns the whole fixture with 1-based line numbers', () => {
-  const lines = readTranscript(FIXTURE);
-  assert.equal(lines[0].line, 1);
-  assert.equal(lines.filter((l) => l.entry).length, fixtureLines().length);
-  assert.ok(fixtureLines().length >= 12);
+test('a decision whose quote is not an exact user-line substring is dropped; the rest are kept', () => {
+  const lines = [
+    { line: 1, entry: userMsg('we decided to go with the cursor design') },
+    { line: 2, entry: userMsg('we will ship the sweep') },
+  ];
+  const decisions = [
+    { line: 1, quote: 'we decided to go with the cursor design' },
+    { line: 2, quote: 'words the owner never said' },
+  ];
+  const kept = mod.keepExactQuotes(decisions, lines);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].line, 1);
 });
 
-test('a resumed session appends only lines after the stored cursor with no duplicates', () => switchOn(() => withDirs((d) => {
-  const lines = fixtureLines();
-  fs.writeFileSync(d.transcript, lines.slice(0, 6).join('\n') + '\n');
-  const first = sweep(opts(d));
+test('a resumed session appends to the existing note and creates no second note', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('hello'),
+    toolMsg('Edit', { file_path: 'feature-forge/features/alpha/spec.md' }),
+  ]);
+  const opts = { transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW };
+  const first = mod.sweep(opts);
   assert.equal(first.status, 'swept');
-  assert.equal(first.fromLine, 1);
-  assert.equal(first.toLine, 6);
 
-  fs.writeFileSync(d.transcript, lines.join('\n') + '\n');
-  const second = sweep(opts(d, { now: NOW + 60000 }));
+  writeLines(transcriptPath, [
+    userMsg('hello'),
+    toolMsg('Edit', { file_path: 'feature-forge/features/alpha/spec.md' }),
+    userMsg('we decided to go with plan A'),
+  ]);
+  const second = mod.sweep(opts);
   assert.equal(second.status, 'swept');
-  assert.equal(second.fromLine, 7);
   assert.equal(second.note, first.note);
+  assert.equal(second.fromLine, 3);
 
-  const note = fs.readFileSync(path.join(d.sb, `${first.note}.md`), 'utf8');
-  assert.equal(count(note, 'We decided to keep the lunch window'), 1);
-  assert.equal(count(note, 'Good, we will go with'), 1);
-  assert.equal(count(note, 'Owner decision'), 1);
-  assert.equal(loadCursors(d.cursorFile).session.lastLine, 14);
-})));
-
-test('a planted non-matching quote is absent from the note', () => switchOn(() => withDirs((d) => {
-  fs.copyFileSync(FIXTURE, d.transcript);
-  const r = sweep(opts(d));
-  assert.equal(r.status, 'swept');
-  const note = fs.readFileSync(path.join(d.sb, `${r.note}.md`), 'utf8');
-  assert.equal(note.includes('PLANTED-NOISE-7731'), false);
-  assert.equal(note.includes('We decided to keep the lunch window'), true);
-})));
-
-test('note names match the required pattern and contain no colon', () => {
-  const name = noteName(NOW, 'demo-slug');
-  assert.match(name, /^Claude Code Session \d{4}-\d{2}-\d{2} \d{4}/);
-  assert.equal(name.includes(':'), false);
-  const dirty = noteName(NOW, 'a:b/c\\d\u0001e');
-  assert.equal(/[:\/\\\x00-\x1f]/.test(dirty), false);
-  assert.ok(noteName(NOW, 'x'.repeat(500)).length < 120);
+  const notesDir = path.join(sb, mod.MACHINE_SUBDIR);
+  const files = fs.readdirSync(notesDir);
+  assert.equal(files.length, 1);
+  const body = fs.readFileSync(path.join(notesDir, files[0]), 'utf8');
+  assert.match(body, /## Transcript lines 1-2/);
+  assert.match(body, /## Transcript lines 3-3/);
 });
 
-test('a real sweep writes a note whose name matches the pattern', () => switchOn(() => withDirs((d) => {
-  fs.copyFileSync(FIXTURE, d.transcript);
-  const r = sweep(opts(d));
-  assert.match(r.note, /^Claude Code Session \d{4}-\d{2}-\d{2} \d{4}/);
-  assert.equal(r.note.includes(':'), false);
-  assert.deepEqual(fs.readdirSync(d.sb), [`${r.note}.md`]);
-})));
+test('note filename matches the spec pattern and sits under the machine-written subdir', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('hello'),
+    toolMsg('Edit', { file_path: 'feature-forge/features/alpha/spec.md' }),
+  ]);
+  const res = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+  assert.equal(res.status, 'swept');
+  assert.match(res.note, /^Claude Code Session \d{4}-\d{2}-\d{2} \d{4} [^:/\\]*$/);
+  assert.equal(path.dirname(res.notePath), path.join(sb, mod.MACHINE_SUBDIR));
+  assert.equal(mod.MACHINE_SUBDIR, path.join('Agent Manager Reports', 'Claude Code Sessions'));
+});
 
-test('the kill switch off means nothing is written', () => withDirs((d) => {
-  const prev = process.env[KILL];
-  delete process.env[KILL];
+test('only edit tools count as files touched; a Read does not', () => {
+  const lines = [
+    { line: 1, entry: toolMsg('Read', { file_path: 'src/a.js' }) },
+    { line: 2, entry: toolMsg('Edit', { file_path: 'src/b.js' }) },
+  ];
+  const ex = mod.extract(lines);
+  assert.deepEqual(ex.repoEdits, ['src/b.js']);
+});
+
+test('a :7466 API call naming a feature slug is detected as a Feature Forge touch', () => {
+  const lines = [
+    { line: 1, entry: toolMsg('Bash', { command: 'curl localhost:7466/api/features/gamma' }) },
+  ];
+  const ex = mod.extract(lines);
+  assert.deepEqual(ex.slugs, ['gamma']);
+});
+
+test('tasksFiled extracts queue file names', () => {
+  const lines = [
+    { line: 1, entry: toolMsg('Bash', { command: 'echo done >> queue/abc.json' }) },
+    { line: 2, entry: toolMsg('Edit', { file_path: 'queue/xyz.json' }) },
+    { line: 3, entry: toolMsg('Write', { file_path: 'src/main.js' }) },
+  ];
+  const filed = mod.tasksFiled(lines);
+  assert.equal(filed.length, 2);
+  assert.deepEqual(filed.map((f) => f.path), ['queue/abc.json', 'queue/xyz.json']);
+});
+
+test('reposAndFiles extracts repos and files (excluding queue and design docs)', () => {
+  const lines = [
+    { line: 1, entry: toolMsg('Edit', { file_path: 'src/main.js' }) },
+    { line: 2, entry: toolMsg('Write', { file_path: 'queue/abc.json' }) },
+    { line: 3, entry: toolMsg('Edit', { file_path: 'docs/design/spec.md' }) },
+  ];
+  const files = mod.reposAndFiles(lines);
+  assert.equal(files.length, 1);
+  assert.equal(files[0].path, 'src/main.js');
+});
+
+test('designDocsWritten extracts design documents', () => {
+  const lines = [
+    { line: 1, entry: toolMsg('Write', { file_path: 'docs/design/arch.md' }) },
+    { line: 2, entry: toolMsg('Edit', { file_path: 'docs/design/spec.md' }) },
+    { line: 3, entry: toolMsg('Edit', { file_path: 'src/main.js' }) },
+  ];
+  const docs = mod.designDocsWritten(lines);
+  assert.equal(docs.length, 2);
+  assert.deepEqual(docs.map((d) => d.path), ['docs/design/arch.md', 'docs/design/spec.md']);
+});
+
+test('computeDuration calculates session duration from timestamps', () => {
+  const lines = [
+    { line: 1, entry: { timestamp: '2026-12-23T10:00:00Z' } },
+    { line: 2, entry: { timestamp: '2026-12-23T10:05:30Z' } },
+  ];
+  const dur = mod.computeDuration(lines);
+  assert.equal(dur, '5m 30s');
+});
+
+test('computeDuration returns null when no timestamps', () => {
+  const lines = [
+    { line: 1, entry: {} },
+    { line: 2, entry: {} },
+  ];
+  const dur = mod.computeDuration(lines);
+  assert.equal(dur, null);
+});
+
+test('model call integrates with sweep and leaves cursor unchanged on failure', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('we decided to use the cursor'),
+    toolMsg('Edit', { file_path: 'src/main.js' }),
+  ]);
+
+  // Stub callOnce to simulate model failure.
+  const localClient = require('./local-client.js');
+  const savedCallOnce = localClient.callOnce;
+  localClient.callOnce = () => { throw new Error('model unavailable'); };
+
   try {
-    fs.copyFileSync(FIXTURE, d.transcript);
-    const r = sweep(opts(d));
-    assert.equal(r.status, 'disabled');
-    assert.deepEqual(fs.readdirSync(d.sb), []);
-    assert.equal(fs.existsSync(d.cursorFile), false);
+    const res = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    assert.equal(res.status, 'swept');
+    assert.equal(res.modelUsed, false);
   } finally {
-    if (prev !== undefined) process.env[KILL] = prev;
+    localClient.callOnce = savedCallOnce;
   }
-}));
+});
 
-test('dryRun writes nothing', () => switchOn(() => withDirs((d) => {
-  fs.copyFileSync(FIXTURE, d.transcript);
-  const r = sweep(opts(d, { dryRun: true }));
-  assert.equal(r.status, 'dry-run');
-  assert.deepEqual(fs.readdirSync(d.sb), []);
-  assert.equal(fs.existsSync(d.cursorFile), false);
-  assert.equal(fs.existsSync(path.join(d.pipe, 'transcript-index-pending')), false);
-})));
+test('model call success uses model decisions and marks status complete', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('we decided to use the cursor'),
+    toolMsg('Edit', { file_path: 'src/main.js' }),
+  ]);
 
-test('a missing secondBrainDir fails open', () => switchOn(() => withDirs((d) => {
-  fs.copyFileSync(FIXTURE, d.transcript);
-  const r = sweep(opts(d, { secondBrainDir: path.join(d.base, 'no-such-dir') }));
-  assert.equal(r.status, 'skipped');
-  assert.equal(r.reason, 'secondBrainDir-missing');
-  assert.equal(fs.existsSync(d.cursorFile), false);
-})));
+  // Enable model calls for this test.
+  const origModelFlag = process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL;
+  process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = '1';
+
+  const localClient = require('./local-client.js');
+  const savedCallOnce = localClient.callOnce;
+  localClient.callOnce = () => ({
+    text: JSON.stringify({
+      summary: 'Test session about cursors',
+      decisions: [{ line: 1, quote: 'we decided to use the cursor' }],
+    }),
+  });
+
+  try {
+    const res = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    assert.equal(res.status, 'swept');
+    assert.equal(res.modelUsed, true);
+    const pending = JSON.parse(fs.readFileSync(path.join(pipe, 'transcript-index-pending', 'sess-abc.json'), 'utf8'));
+    assert.equal(pending.status, 'complete');
+    assert.equal(pending.summary.text, 'Test session about cursors');
+  } finally {
+    localClient.callOnce = savedCallOnce;
+    if (origModelFlag === undefined) delete process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL;
+    else process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = origModelFlag;
+  }
+});

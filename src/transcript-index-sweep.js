@@ -15,6 +15,12 @@ const { appendMarkdownLineAtomic } = require('./apply-group-a-brain-dump.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const CURSOR_FILE_NAME = 'transcript-index-cursors.json';
+// Machine-written dir under the SecondBrain root. Not in CANONICAL_TOP_LEVEL, so brain_dump_sort
+// never files into it (same exclusion as 'Agent Manager Reports/Chat Context Logs/').
+const MACHINE_SUBDIR = path.join('Agent Manager Reports', 'Claude Code Sessions');
+// Only these tools write or edit files; reads must not count as files written.
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const API_7466_RE = /:7466\b/;
 const DECISION_RE = /\b(decid\w*|decision|we will|go with|agreed|never|always)\b/i;
 const FEATURE_PATH_RE = /feature-forge\/features\/([A-Za-z0-9._-]+)\//;
 const QUOTE_MAX = 240;
@@ -85,9 +91,94 @@ function toolPaths(entry) {
   const c = entry?.message?.content;
   if (!Array.isArray(c)) return [];
   return c
-    .filter((p) => p && p.type === 'tool_use' && p.input)
+    .filter((p) => p && p.type === 'tool_use' && p.input && EDIT_TOOLS.has(p.name))
     .map((p) => p.input.file_path || p.input.path || '')
     .filter(Boolean);
+}
+
+// Feature Forge touches via the :7466 API: a Bash tool call that hits the API and names a slug.
+function apiSlugs(entry) {
+  const c = entry?.message?.content;
+  if (!Array.isArray(c)) return [];
+  const out = [];
+  for (const p of c) {
+    if (!p || p.type !== 'tool_use' || p.name !== 'Bash' || !p.input) continue;
+    const cmd = String(p.input.command || '');
+    if (!API_7466_RE.test(cmd)) continue;
+    const m = /\/features\/([A-Za-z0-9._-]+)/.exec(cmd);
+    if (m) out.push(m[1]);
+  }
+  return out;
+}
+
+// Extract queue file names written during the session.
+function tasksFiled(lines) {
+  const out = [];
+  const seen = new Set();
+  for (const { line, entry } of lines) {
+    if (!entry) continue;
+    // Check file paths in tool inputs.
+    for (const p of toolPaths(entry)) {
+      if (/(^|\/)queue\//.test(p) && !seen.has(p)) {
+        seen.add(p);
+        out.push({ line, path: p });
+      }
+    }
+    // Also check Bash commands for queue file references.
+    const c = entry?.message?.content;
+    if (Array.isArray(c)) {
+      for (const t of c) {
+        if (t && t.type === 'tool_use' && t.name === 'Bash' && t.input?.command) {
+          const cmd = String(t.input.command);
+          // Find all paths containing 'queue/' in the command.
+          const re = /(\S*queue\/\S+)/g;
+          let m;
+          while ((m = re.exec(cmd)) !== null) {
+            const p = m[1];
+            if (!seen.has(p)) {
+              seen.add(p);
+              out.push({ line, path: p });
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Extract repos and files touched (non-queue, non-design-doc tool writes).
+function reposAndFiles(lines) {
+  const out = [];
+  const seen = new Set();
+  for (const { line, entry } of lines) {
+    if (!entry) continue;
+    for (const p of toolPaths(entry)) {
+      if (/(^|\/)queue\//.test(p)) continue;
+      if (/(^|\/)docs\/design\//.test(p)) continue;
+      if (!seen.has(p)) {
+        seen.add(p);
+        out.push({ line, path: p });
+      }
+    }
+  }
+  return out;
+}
+
+// Extract design documents written.
+function designDocsWritten(lines) {
+  const out = [];
+  const seen = new Set();
+  for (const { line, entry } of lines) {
+    if (!entry) continue;
+    for (const p of toolPaths(entry)) {
+      if (/(^|\/)docs\/design\//.test(p) && !seen.has(p)) {
+        seen.add(p);
+        out.push({ line, path: p });
+      }
+    }
+  }
+  return out;
 }
 
 function extract(lines) {
@@ -99,6 +190,7 @@ function extract(lines) {
       const t = textOf(entry).replace(/\s+/g, ' ').trim();
       if (t && DECISION_RE.test(t)) out.decisions.push({ line, quote: t.slice(0, QUOTE_MAX) });
     }
+    for (const s of apiSlugs(entry)) add(out.slugs, s);
     for (const p of toolPaths(entry)) {
       const m = FEATURE_PATH_RE.exec(p);
       if (m) add(out.slugs, m[1]);
@@ -110,8 +202,76 @@ function extract(lines) {
   return out;
 }
 
-function renderChunk(from, to, ex) {
+// A decision is kept only if its quote is an exact substring of a user line's text (whitespace-normalized).
+function keepExactQuotes(decisions, lines) {
+  const userTexts = lines
+    .filter(({ entry }) => entry && roleOf(entry) === 'user')
+    .map(({ entry }) => textOf(entry).replace(/\s+/g, ' ').trim());
+  return decisions.filter((d) => userTexts.some((t) => t.includes(d.quote)));
+}
+
+// Compute session duration from first to last timestamped line. Returns null if no timestamps.
+function computeDuration(lines) {
+  let first = null;
+  let last = null;
+  for (const { entry } of lines) {
+    if (!entry) continue;
+    const ts = entry.timestamp || entry.date || entry.created_at;
+    if (ts) {
+      const t = new Date(ts).getTime();
+      if (Number.isInteger(t)) {
+        if (!first || t < first) first = t;
+        if (!last || t > last) last = t;
+      }
+    }
+  }
+  if (!first || !last) return null;
+  const diff = last - first;
+  if (diff < 0) return null;
+  const secs = Math.floor(diff / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  if (mins < 60) return `${mins}m ${remSecs}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins}m ${remSecs}s`;
+}
+
+// Build the model prompt for summary and decisions extraction.
+function buildModelPrompt(lines, topic) {
+  const sample = lines.slice(0, 50).map((l) => l.raw).join('\n');
+  return `You are summarizing a Claude Code session transcript. Extract:
+1. A one-line summary of the session's purpose (under 100 chars).
+2. Decisions made by the user/owner, each with the transcript line number and the exact quote (verbatim, whitespace-normalized).
+
+Transcript topic: ${topic}
+Transcript lines (first 50):
+${sample}
+
+Respond with JSON: {"summary": "...", "decisions": [{"line": N, "quote": "..."}]}`;
+}
+
+// Parse model response for summary and decisions.
+function parseModelResponse(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      const decisions = Array.isArray(parsed.decisions) ? parsed.decisions : [];
+      return {
+        summary: typeof parsed.summary === 'string' ? parsed.summary : '',
+        decisions: decisions.filter((d) => d && typeof d.line === 'number' && typeof d.quote === 'string'),
+      };
+    }
+  } catch {
+    // Fall through to null
+  }
+  return null;
+}
+
+function renderChunk(from, to, ex, duration) {
   const out = [`\n## Transcript lines ${from}-${to}`];
+  if (duration) out.push(`\n**Duration:** ${duration}\n`);
   for (const d of ex.decisions) out.push(`- Decision (line ${d.line}): "${d.quote}"`);
   if (ex.slugs.length) out.push(`- Feature slugs: ${ex.slugs.join(', ')}`);
   if (ex.queueWrites.length) out.push(`- Queue writes: ${ex.queueWrites.join(', ')}`);
@@ -148,38 +308,80 @@ function sweep(opts = {}) {
   const ex = extract(fresh);
   const topic = extract(all).slugs[0] || 'session';
   const note = prev.note || noteName(opts.now ?? Date.now(), topic);
-  const notePath = path.join(secondBrainDir, `${note}.md`);
+  const notePath = path.join(secondBrainDir, MACHINE_SUBDIR, `${note}.md`);
   const fromLine = lastLine + 1;
   const toLine = all.length;
+  const duration = computeDuration(fresh);
 
   if (dryRun) {
-    return { status: 'dry-run', note, notePath, fromLine, toLine, decisions: ex.decisions.length };
+    return { status: 'dry-run', note, notePath, fromLine, toLine, decisions: ex.decisions.length, duration };
   }
   if (fresh.length === 0) return { status: 'no-new-lines', note, notePath, toLine };
 
-  fs.mkdirSync(secondBrainDir, { recursive: true });
-  appendMarkdownLineAtomic(notePath, renderChunk(fromLine, toLine, ex));
+  // Try model call for summary and decisions (only if AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL is set).
+  let modelResult = null;
+  let modelUsed = false;
+  if (process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL === '1') {
+    try {
+      const { callOnce } = require('./local-client.js');
+      if (typeof callOnce === 'function') {
+        const prompt = buildModelPrompt(fresh, topic);
+        const result = callOnce({ prompt });
+        if (result && typeof result === 'object' && result.text) {
+          modelResult = parseModelResponse(result.text);
+        }
+        if (modelResult) modelUsed = true;
+      }
+    } catch (err) {
+      // Model call failed; fall through to keyword heuristic.
+    }
+  }
+
+  let decisions = ex.decisions;
+  let summary = '';
+  if (modelResult) {
+    // Use model decisions (with keepExactQuotes applied).
+    decisions = keepExactQuotes(modelResult.decisions, fresh);
+    summary = modelResult.summary || '';
+  } else {
+    // Fallback: keyword heuristic decisions (with keepExactQuotes).
+    decisions = keepExactQuotes(ex.decisions, fresh);
+  }
+
+  // Build the note content with all sections.
+  const chunk = renderChunk(fromLine, toLine, { ...ex, decisions }, duration);
+  const summaryBlock = summary ? `\n## Summary\n\n${summary}\n` : '';
+  const tasksBlock = tasksFiled(fresh).length > 0 ? `\n## Tasks Filed\n\n${tasksFiled(fresh).map((t) => `- ${t.path}`).join('\n')}\n` : '';
+  const reposBlock = reposAndFiles(fresh).length > 0 ? `\n## Repos and Files\n\n${reposAndFiles(fresh).map((r) => `- ${r.path}`).join('\n')}\n` : '';
+  const designBlock = designDocsWritten(fresh).length > 0 ? `\n## Design Docs Written\n\n${designDocsWritten(fresh).map((d) => `- ${d.path}`).join('\n')}\n` : '';
+  const fullContent = summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
+
+  fs.mkdirSync(path.dirname(notePath), { recursive: true });
+  appendMarkdownLineAtomic(notePath, fullContent);
 
   const pendingFile = path.join(pipelineDir, 'transcript-index-pending', `${key}.json`);
   const prevPending = readJsonOr(pendingFile, {});
   const prevSummary = prevPending.summary || {};
+  fs.mkdirSync(path.dirname(pendingFile), { recursive: true });
   writeJsonAtomicSync(pendingFile, {
     sessionId: key,
     note,
-    status: 'pending',
+    status: modelUsed ? 'complete' : 'pending',
     lastLine: toLine,
     summary: {
       features: mergeUnique(prevSummary.features, ex.slugs),
       queueWrites: mergeUnique(prevSummary.queueWrites, ex.queueWrites),
       designDocs: mergeUnique(prevSummary.designDocs, ex.designDocs),
       repoEdits: mergeUnique(prevSummary.repoEdits, ex.repoEdits),
+      text: summary,
     },
-    decisions: [...(Array.isArray(prevPending.decisions) ? prevPending.decisions : []), ...ex.decisions],
+    decisions: [...(Array.isArray(prevPending.decisions) ? prevPending.decisions : []), ...decisions],
+    modelUsed,
   });
 
   cursors[key] = { lastLine: toLine, note, updatedAt: new Date(opts.now ?? Date.now()).toISOString() };
   saveCursors(cursorFile, cursors);
-  return { status: 'swept', note, notePath, fromLine, toLine, decisions: ex.decisions.length };
+  return { status: 'swept', note, notePath, fromLine, toLine, decisions: decisions.length, duration, modelUsed };
 }
 
 // Trigger: called by scripts/transcript-session-end.js after the marker is written.
@@ -199,4 +401,9 @@ function onTranscriptEnd(transcriptPath, opts = {}) {
   }
 }
 
-module.exports = { readTranscript, loadCursors, saveCursors, noteName, sweep, onTranscriptEnd };
+module.exports = {
+  readTranscript, loadCursors, saveCursors, noteName, sweep, onTranscriptEnd,
+  keepExactQuotes, extract, toolPaths, apiSlugs, MACHINE_SUBDIR,
+  tasksFiled, reposAndFiles, designDocsWritten, computeDuration,
+  buildModelPrompt, parseModelResponse, renderChunk,
+};
