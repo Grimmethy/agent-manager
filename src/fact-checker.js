@@ -664,10 +664,35 @@ const PLACEHOLDER_RE = /placeholder|example\.(?:com|org|net)|\bTODO\b|\bFIXME\b|
 // declaration also counts with a Python type annotation between the name and the `=` (`[^=\n]` keeps a `==` comparison and a dict entry out) and with the shell
 // keywords export / readonly / local / declare [-flags] (and `export const`) in front. The identifier must still be the first real token on the added line.
 // 2026-12-04 (grimm FF-8: `+if ! TRUST_OUT="$(...)"; then`): a shell assignment right after a leading `if`, `elif`, `while`, `until` or `!` (with an optional `!` after the keyword) is a declaration too; a name that is only read ($NAME) is still not.
+// 2026-12-23 (SAW: `+const { MARKER: GOAL_TAG_MARKER } = require('./goal-tag-backfill.js')` was hard-blocked 'ungrounded-field' because NEW_DECLARATION_RE only matches when the identifier is the first real token after the keyword -- a name bound under a NEW identifier in a destructuring pattern or import alias was never caught by the exemption). Also covers several names in one pattern and `import * as A_B from`. A name taken over UNCHANGED (`const { A_B } = x`, `import { A_B } from`) is NOT returned -- that is a claim the source module has it, so a made-up one must still be flagged. The property name (left of `:` or `as`) is never returned either.
 const NEW_DECLARATION_RE = /^\+\s*(?:(?:if|elif|while|until)\s+(?:!\s*)?|!\s*)?(?:(?:export|const|let|var|readonly|local|declare(?:\s+-[a-zA-Z]+)?)\s+)*([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:\s*:\s*[^=\n]+?)?\s*=(?!=)/gm;
 
 function extractNewlyDeclaredIdentifiers(text) {
-  return new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));
+  const out = new Set([...text.matchAll(NEW_DECLARATION_RE)].map((m) => m[1]));
+  for (const name of extractDestructuredBindings(text)) out.add(name);
+  return out;
+}
+
+// ALL_CAPS names that an added declaration line binds under a NEW name: `const { KEY: A_B } = x`, `import { x as A_B } from`, `import * as A_B from`.
+// Only the binding pattern counts: the brace directly after the keyword, followed by `=` or `from`. A brace anywhere else on the line (an object literal, a call
+// argument, a type, a comment, a string) holds uses, and a made-up name used there must stay flagged. Unchanged names are not returned.
+const RENAME_PATTERN_RE = /^\+\s*(?:export\s+)?(?:(?:const|let|var)\s*\{([^{}]*)\}\s*=(?!=)|import\s*\{([^{}]*)\}\s*from\b)/;
+const NAMESPACE_IMPORT_RE = /^\+\s*import\s*\*\s*as\s+([A-Z][A-Z0-9]*_[A-Z0-9_]+)\s+from\b/;
+const RENAMED_PART_RE = /^([\w$]+)\s*(?::|\sas\s)\s*([A-Z][A-Z0-9]*_[A-Z0-9_]+)$/;
+
+function extractDestructuredBindings(text) {
+  const out = new Set();
+  for (const line of String(text || '').split('\n')) {
+    const ns = NAMESPACE_IMPORT_RE.exec(line);
+    if (ns) out.add(ns[1]);
+    const m = RENAME_PATTERN_RE.exec(line);
+    if (!m) continue;
+    for (const part of (m[1] ?? m[2]).split(',')) {
+      const r = RENAMED_PART_RE.exec(part.trim());
+      if (r && r[1] !== r[2]) out.add(r[2]);
+    }
+  }
+  return out;
 }
 
 // 2026-11-02 (deploy-kit systemd template, premium, parked three times): a name the language or the OS defines is never a repo fact, so no grounding can contain it:
