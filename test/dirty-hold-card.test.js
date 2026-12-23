@@ -76,3 +76,97 @@ test('listDirtyHolds returns a corrupt-JSON hold as { repo, error } and keeps ot
     assert.deepEqual(out[1], { repo: good, files: ['g.js'], writer: null, at: '2026-01-04T00:00:00.000Z' });
   });
 });
+
+const { execFileSync } = require('child_process');
+const { setRepoApplyHold, getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+const { stashDirtyFiles, commitDirtyFiles, requeueBlocked, STASH_LABEL } = require('../src/lib/dirty-hold-actions.js');
+const { DIRTY_CLONE_ERROR_PREFIX } = require('../src/git-runner.js');
+
+function git(repo, ...args) {
+  return execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+}
+
+function mkGitRepo(dir, name) {
+  const repo = path.join(dir, name);
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q');
+  git(repo, 'config', 'user.name', 'Test');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  git(repo, 'config', 'commit.gpgsign', 'false');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'original\n');
+  git(repo, 'add', 'a.txt');
+  git(repo, 'commit', '-q', '-m', 'init');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'dirty\n');
+  setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: ['a.txt'], at: '2026-02-01T00:00:00.000Z', lastWriter: 'sess-9' });
+  return repo;
+}
+
+test('listDirtyHolds returns files, writer and time for a real dirtied repo', () => {
+  withFixture((dir) => {
+    const repo = mkGitRepo(dir, 'r');
+    const registryPath = path.join(dir, 'projects.json');
+    fs.writeFileSync(registryPath, JSON.stringify([{ label: 'r', repoRoot: repo }]));
+    assert.deepEqual(listDirtyHolds({ registryPath, activeRepoRoot: dir }), [
+      { repo, files: ['a.txt'], writer: 'sess-9', at: '2026-02-01T00:00:00.000Z' },
+    ]);
+  });
+});
+
+test('stashDirtyFiles removes dirtied content, labels the stash and clears the hold', () => {
+  withFixture((dir) => {
+    const repo = mkGitRepo(dir, 'r');
+    fs.writeFileSync(path.join(repo, 'new.txt'), 'untracked\n');
+    stashDirtyFiles(repo);
+    assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'original\n');
+    assert.equal(fs.existsSync(path.join(repo, 'new.txt')), false);
+    assert.equal(git(repo, 'status', '--porcelain').trim(), '');
+    assert.ok(git(repo, 'stash', 'list').includes(STASH_LABEL));
+    assert.equal(getRepoApplyHold(repo), null);
+  });
+});
+
+test('stashDirtyFiles keeps the hold when git fails', () => {
+  withFixture((dir) => {
+    const repo = mkGitRepo(dir, 'r');
+    fs.writeFileSync(path.join(repo, '.git', 'index.lock'), '');
+    assert.throws(() => stashDirtyFiles(repo));
+    assert.notEqual(getRepoApplyHold(repo), null);
+    assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'dirty\n');
+  });
+});
+
+test('commitDirtyFiles leaves a clean tree and clears the hold', () => {
+  withFixture((dir) => {
+    const repo = mkGitRepo(dir, 'r');
+    const out = commitDirtyFiles(repo);
+    assert.equal(out.committed, true);
+    assert.equal(git(repo, 'status', '--porcelain').trim(), '');
+    assert.equal(getRepoApplyHold(repo), null);
+    assert.ok(git(repo, 'log', '-1', '--format=%s').includes('(FF-7)'));
+  });
+});
+
+test('commitDirtyFiles rejects paths outside the repo and keeps the hold', () => {
+  withFixture((dir) => {
+    const repo = path.join(dir, 'r');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: ['../evil'] });
+    assert.throws(() => commitDirtyFiles(repo), /outside the repo/);
+    assert.notEqual(getRepoApplyHold(repo), null);
+  });
+});
+
+test('requeueBlocked only changes records whose error starts with DIRTY_CLONE_ERROR_PREFIX', () => {
+  const repo = '/tmp/fake-requeue-repo';
+  const records = [
+    { id: 'A', repoRoot: repo, status: 'blocked', blockedReason: `${DIRTY_CLONE_ERROR_PREFIX} (x)`, blockedStage: 'apply' },
+    { id: 'B', repoRoot: repo, status: 'blocked', blockedReason: 'merge conflict', blockedStage: 'apply' },
+  ];
+  const saved = [];
+  const out = requeueBlocked(repo, { listBlocked: () => records, saveRecord: (r) => saved.push(r.id) });
+  assert.deepEqual(out.released, ['A']);
+  assert.deepEqual(saved, ['A']);
+  assert.equal(records[0].status, 'approved');
+  assert.equal(records[1].status, 'blocked');
+  assert.equal(records[1].blockedReason, 'merge conflict');
+});
