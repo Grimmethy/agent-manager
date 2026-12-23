@@ -230,6 +230,16 @@ test('the same question answered again and again trips; a new question does not'
   assert.equal(claimRun(t, 'T-23', [ask('which file?'), ask('which name?'), ask('which folder?'), []]).trip, false);
 });
 
+test('a failed claim then a claim with script-handler-done: the third claim proceeds', (t) => {
+  const r = claimRun(t, 'T-30', [['draft-started', 'script-handler-failed'], ['draft-started', 'script-handler-done'], []]);
+  assert.deepEqual([r.trip, r.count], [false, 2]);
+});
+
+test('three claims that each end in script-handler-failed still trip at the limit', (t) => {
+  const r = claimRun(t, 'T-31', [['draft-started', 'script-handler-failed'], ['draft-started', 'script-handler-failed'], ['draft-started', 'script-handler-failed']]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
 test('words used before the window are not new', (t) => {
   const { pipelineDir, id } = setup(t, 'T-24');
   const file = path.join(pipelineDir, 'queue', 'pending', `${id}.json`);
