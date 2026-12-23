@@ -1278,3 +1278,119 @@ test('queueSubTasks: an `after` that points at itself or a later piece is ignore
   assert.equal(byTitle('Add second').dependsOn, undefined);
   assert.deepEqual(byTitle('Add third').dependsOn, [idOf('Add first')]);
 });
+
+// 2026-12-19 (adhoc-split-prerequisite-name): tests for the prerequisite line feature.
+// The dependent piece's text should name the prerequisite's file and export, so the lane
+// can locate the merged code without guessing from a description.
+test('discoverExportName finds the first named export in source', () => {
+  const { discoverExportName } = require('./apply-adhoc-diff.js');
+  assert.equal(discoverExportName('export function foo() {}'), 'foo');
+  assert.equal(discoverExportName('export const bar = 1;'), 'bar');
+  assert.equal(discoverExportName('export class Baz {}'), 'Baz');
+  assert.equal(discoverExportName('export async function qux() {}'), 'qux');
+  assert.equal(discoverExportName('module.exports = { quux, corge }'), 'quux');
+  assert.equal(discoverExportName('no exports here'), null);
+  assert.equal(discoverExportName(''), null);
+  assert.equal(discoverExportName(null), null);
+});
+
+test('prerequisiteLine builds the correct line for each case', () => {
+  const { prerequisiteLine } = require('./apply-adhoc-diff.js');
+  assert.equal(
+    prerequisiteLine({ file: 'src/foo.js', exportName: 'foo' }),
+    'Prerequisite: src/foo.js exports foo'
+  );
+  assert.equal(
+    prerequisiteLine({ file: 'src/bar.js', exportName: null }),
+    'Prerequisite: src/bar.js; export not found in the file, read it to find the function'
+  );
+  assert.equal(
+    prerequisiteLine({ file: null }),
+    'Prerequisite: no declared file on the earlier piece; find it from the task text'
+  );
+});
+
+test('queueSubTasks: a dependent piece with a declared file that exports gets the prerequisite line with file and export', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
+  fs.mkdirSync(adhocDir, { recursive: true });
+  
+  // Create a fixture file that exports a function
+  const fixtureFile = path.join(adhocDir, '..', 'src', 'writerStage.js');
+  fs.mkdirSync(path.dirname(fixtureFile), { recursive: true });
+  fs.writeFileSync(fixtureFile, 'export function writerStage() { return "stage"; }\n');
+  
+  const subTasks = [
+    { title: 'Define the stage mapper', rawText: 'Create src/writerStage.js with writerStage export.', files: ['src/writerStage.js'] },
+    { title: 'Use the stage mapper', rawText: 'Import and use writerStage.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-1', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use the stage mapper');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: src\/writerStage\.js exports writerStage/,
+    'the dependent piece text should contain the prerequisite line with file and export'
+  );
+  
+  // Clean up
+  fs.unlinkSync(fixtureFile);
+  fs.rmdirSync(path.dirname(fixtureFile));
+});
+
+test('queueSubTasks: a dependent piece with a declared file that has no export gets the not-found line', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  const adhocDir = path.join(pipelineDir, 'queue', 'adhoc');
+  fs.mkdirSync(adhocDir, { recursive: true });
+  
+  // Create a fixture file with NO exports at all
+  const fixtureFile = path.join(adhocDir, '..', 'src', 'noExport.js');
+  fs.mkdirSync(path.dirname(fixtureFile), { recursive: true });
+  fs.writeFileSync(fixtureFile, 'function helper() { return "helper"; }\nvar x = 1;\n');
+  
+  const subTasks = [
+    { title: 'Define a helper', rawText: 'Create src/noExport.js.', files: ['src/noExport.js'] },
+    { title: 'Use the helper', rawText: 'Import and use the helper.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-2', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use the helper');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: src\/noExport\.js; export not found in the file, read it to find the function/,
+    'the dependent piece text should contain the not-found line'
+  );
+  
+  // Clean up
+  fs.unlinkSync(fixtureFile);
+  fs.rmdirSync(path.dirname(fixtureFile));
+});
+
+test('queueSubTasks: a dependent piece with no declared file gets the no-file line', () => {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-adhoc-diff-pipeline-'));
+  
+  const subTasks = [
+    { title: 'Define something', rawText: 'Define it.', files: [] },
+    { title: 'Use it', rawText: 'Use it.', after: 0, files: ['src/other.js'] },
+  ];
+  
+  queueSubTasks(subTasks, pipelineDir, 'parent-prereq-3', {});
+  
+  const tasks = readQueuedAdhocTasks(pipelineDir);
+  const user = tasks.find((t) => plain(t.title) === 'Use it');
+  
+  assert.ok(user, 'the dependent piece should be queued');
+  assert.match(
+    user.promptContext.rawText,
+    /Prerequisite: no declared file on the earlier piece; find it from the task text/,
+    'the dependent piece text should contain the no-file line'
+  );
+});
