@@ -619,6 +619,159 @@ test('checkGroundedValues still flags a real comparison (NAME == value) rather t
   assert.deepEqual(brief(flags), [{ type: 'ungrounded-field', detail: 'FCV_CUR' }]);
 });
 
+// checkGroundedValues: destructuring and import alias exemption ------------------------
+// 2026-12-23, root-caused live (SAW: `+const { MARKER: GOAL_TAG_MARKER } = require('./goal-tag-backfill.js')`
+// was hard-blocked 'ungrounded-field' even though the diff declares the name on that very line).
+// A name bound under a NEW identifier in a destructuring pattern or import alias is being
+// DEFINED by the diff, so no pre-change grounding can contain it -- same category as the
+// const/let/var exemption above. But a name taken over UNCHANGED (`const { A_B } = x`,
+// `import { A_B } from`) is a claim the source module has it, so a made-up one must still
+// be flagged. The property name (left of `:` or `as`) is never returned either.
+
+const flagsFor = (line) => checkGroundedValues(['=== DIFF ===', 'diff --git a/index.js b/index.js', '@@ -10,0 +11,1 @@', line].join('\n'), 'grounding material that never mentions it').map((f) => f.detail);
+
+test('a made-up name USED on a declaration line stays flagged: only the binding pattern declares names', () => {
+  for (const line of [
+    '+const x = { a: MADE_UP };',
+    '+export const x = { a: 1, b: MADE_UP };',
+    '+const r = run({ mode: MADE_UP });',
+    '+let y = cond ? { k: MADE_UP } : z;',
+    '+const f = () => ({ a: MADE_UP });',
+    '+const list = [{ k: MADE_UP }];',
+    '+const { a } = { a: MADE_UP };',
+    '+const { K: GOOD_NAME } = f({ m: MADE_UP });',
+    '+const x: { a: MADE_UP } = y;',
+    '+const { MADE_UP: MADE_UP } = x;',
+    '+foo({ a: MADE_UP });',
+  ]) assert.deepEqual(flagsFor(line), ['MADE_UP'], line);
+});
+
+test('a name in a trailing comment, a string or a line that is not added declares nothing', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  for (const line of [
+    '+const x = 1; // { a: MADE_UP }',
+    "+const s = '{ a: MADE_UP }';",
+    "+import x from 'y'; // import * as MADE_UP from 'z'",
+    ' const { K: MADE_UP } = x;',
+    '-const { K: MADE_UP } = x;',
+  ]) assert.deepEqual([...extractNewlyDeclaredIdentifiers(line)], [], line);
+});
+
+test('the renamed forms are declarations', () => {
+  for (const line of ['+const { KEY: NEW_NAME } = x;', '+  let { a, KEY: NEW_NAME, b } = x;', "+import { x as NEW_NAME } from './m.js';", "+import * as NEW_NAME from './m.js';"]) assert.deepEqual(flagsFor(line), [], line);
+});
+
+test('a name bound under a new name on an indented line is a declaration too', () => {
+  const draftText = ['=== DIFF ===', 'diff --git a/index.js b/index.js', '@@ -10,0 +11,1 @@', '+    const { KEY: NEW_NAME } = require("./m.js");'].join('\n');
+  assert.deepEqual(checkGroundedValues(draftText, 'grounding material that never mentions it'), []);
+});
+
+test('checkGroundedValues still flags a name taken over UNCHANGED in destructuring (const { A_B } = x)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    '+const { A_B } = require("./m.js");',
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), [{ type: 'ungrounded-field', detail: 'A_B' }]);
+});
+
+test('checkGroundedValues still flags a name taken over UNCHANGED in import (import { A_B } from)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+import { A_B } from './m.js';",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), [{ type: 'ungrounded-field', detail: 'A_B' }]);
+});
+
+test('checkGroundedValues does not flag a name bound under a new name in destructuring (const { KEY: A_B } = x)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+const { MARKER: GOAL_TAG_MARKER } = require('./goal-tag-backfill.js');",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that marker at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('checkGroundedValues does not flag several names bound under new names in one pattern', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+const { A: X_A, B: Y_B } = require('./m.js');",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions those names at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('checkGroundedValues does not flag a name imported under a new name (import { x as A_B })', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+import { UTIL as UTIL_HELPER } from './util.js';",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('checkGroundedValues does not flag a namespace import bound under a new name (import * as A_B)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+import * as GOAL_UTILS from './goal.js';",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a property name (PROP_NAME in const { PROP_NAME: local } = x)', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = '+const { PROP_NAME: local } = require("./m.js");';
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('PROP_NAME'), false);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a name that appears only in a comment', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = '+// A_B is defined elsewhere';
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('A_B'), false);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a name that appears only in a string', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = "+console.log('A_B');";
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('A_B'), false);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a plain use (not a declaration)', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = '+const x = A_B;';
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('A_B'), false);
+});
+
 // checkGroundedValues: self-invented shell echo-marker exemption ------------------------
 // 2026-09-08, root-caused live via a real blocked adhoc task (analytics-and-discovery.js
 // file-decompose child): the draft's own agentic run really executed `node --check
