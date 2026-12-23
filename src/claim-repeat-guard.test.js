@@ -123,3 +123,81 @@ test('scripts/local-worker.sh calls the guard before the claim move and skips on
   assert.ok(call > 0 && skip > call && move > skip, 'guard call, then the exit-3 skip, then the claim move');
   assert.match(src.slice(skip, move), /claim_succeeded=false/);
 });
+
+// Claims whose draft finished or whose review completed stop counting (the task's own history, read by timestamp).
+function withRecord(t, id, record) {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-repeat-'));
+  t.after(() => fs.rmSync(pipelineDir, { recursive: true, force: true }));
+  const dir = path.join(pipelineDir, 'queue', 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  const body = typeof record === 'string' ? record : JSON.stringify({ taskId: id, title: 'demo', status: 'pending', ...record });
+  fs.writeFileSync(path.join(dir, id + '.json'), body);
+  return pipelineDir;
+}
+const atMs = (ms) => new Date(ms).toISOString();
+
+test('the 22:02 to 22:16 history: two finished claims do not trip the third', (t) => {
+  const id = 'T-1';
+  const pipelineDir = withRecord(t, id, { implementResponse: 'a real draft', history: [
+    { stage: 'draft-done', at: atMs(T0 + 2 * MIN) },
+    { stage: 'review-started', at: atMs(T0 + 2 * MIN + 1000) },
+    { stage: 'approved', at: atMs(T0 + 2 * MIN + 30000) },
+    { stage: 'draft-done', at: atMs(T0 + 10 * MIN) },
+    { stage: 'review-started', at: atMs(T0 + 10 * MIN + 1000) },
+    { stage: 'approved', at: atMs(T0 + 10 * MIN + 30000) },
+  ] });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 + 3 * MIN });
+  const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 14 * MIN });
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'pending', id + '.json')), true);
+});
+
+test('an empty draft-done does not finish a claim: three such claims still trip', (t) => {
+  const id = 'T-2';
+  const pipelineDir = withRecord(t, id, { implementResponse: '', history: [{ stage: 'draft-done', at: atMs(T0 + 1000) }] });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
+  const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('two empty claims plus one whose draft finished: no trip; one more empty claim trips', (t) => {
+  const id = 'T-3';
+  const pipelineDir = withRecord(t, id, { implementResponse: 'a real draft', history: [{ stage: 'draft-done', at: atMs(T0 + 1000) }] });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 + 3 * MIN });
+  const r1 = noteClaim(id, { pipelineDir, env: {}, now: T0 + 6 * MIN });
+  assert.deepEqual([r1.trip, r1.count], [false, 2]);
+  const r2 = noteClaim(id, { pipelineDir, env: {}, now: T0 + 9 * MIN });
+  assert.equal(r2.trip, true);
+});
+
+test('a review started but never finished, or a sweep approval with no review-started, still counts', (t) => {
+  const started = withRecord(t, 'T-4', { implementResponse: 'x', history: [{ stage: 'review-started', at: atMs(T0 + 1000) }] });
+  for (let i = 0; i < 2; i += 1) noteClaim('T-4', { pipelineDir: started, env: {}, now: T0 + i * MIN });
+  assert.equal(noteClaim('T-4', { pipelineDir: started, env: {}, now: T0 + 2 * MIN }).trip, true);
+  const sweep = withRecord(t, 'T-5', { implementResponse: 'x', history: [{ stage: 'approved', at: atMs(T0 + 1000) }] });
+  for (let i = 0; i < 2; i += 1) noteClaim('T-5', { pipelineDir: sweep, env: {}, now: T0 + i * MIN });
+  assert.equal(noteClaim('T-5', { pipelineDir: sweep, env: {}, now: T0 + 2 * MIN }).trip, true);
+});
+
+test('a completed review (review-started then blocked) stops counting its claim', (t) => {
+  const id = 'T-6';
+  const pipelineDir = withRecord(t, id, { implementResponse: 'x', history: [
+    { stage: 'review-started', at: atMs(T0 + 1000) },
+    { stage: 'blocked', at: atMs(T0 + 2000) },
+  ] });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
+  const r = noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [false, 2]);
+});
+
+test('an unreadable task record counts every claim, as before', (t) => {
+  const id = 'T-7';
+  const pipelineDir = withRecord(t, id, '{not json');
+  noteClaim(id, { pipelineDir, env: {}, now: T0 });
+  noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
+  assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN }).trip, true);
+});
