@@ -200,3 +200,69 @@ test('resolveAcceptanceCriteria drops criteria that depend on git history writte
   const fromCtx = resolveAcceptanceCriteria({ promptContext: { acceptanceCriteria: ['File X updated', 'Merged into main'] } });
   assert.deepEqual(fromCtx.criteria, ['File X updated']);
 });
+
+// Python test commands follow what the repo really has (pytest by habit -> unittest when pytest is not declared or used).
+function withTempRepo(setup, fn) {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-py-'));
+  try {
+    fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
+    setup({ fs, path, root });
+    fn(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+const withVenv = ({ fs, path, root }) => {
+  fs.mkdirSync(path.join(root, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.venv', 'bin', 'python'), '');
+};
+const taskWith = (...criteria) => ({ promptContext: { acceptanceCriteria: criteria } });
+
+test('resolveAcceptanceCriteria: pytest criterion becomes unittest via .venv/bin/python when pytest is not declared', () => {
+  withTempRepo(withVenv, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python -m pytest tests/test_a.py` passes', '`pytest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`.venv/bin/python -m unittest tests/test_a.py` passes', '`.venv/bin/python -m unittest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: no .venv -> python3 -m unittest', () => {
+  withTempRepo(() => {}, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python3 -m pytest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`python3 -m unittest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: plain python3 -m unittest uses the .venv when the repo has one', () => {
+  withTempRepo(withVenv, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python3 -m unittest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`.venv/bin/python -m unittest tests/test_a.py` passes']);
+  });
+  withTempRepo(() => {}, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python3 -m unittest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`python3 -m unittest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: a repo that declares pytest keeps its pytest criterion', () => {
+  withTempRepo((ctx) => { withVenv(ctx); ctx.fs.writeFileSync(ctx.path.join(ctx.root, 'requirements.txt'), 'flask\npytest\n'); }, (root) => {
+    const r = resolveAcceptanceCriteria(taskWith('`python -m pytest tests/test_a.py` passes'), { repoRoot: root });
+    assert.deepEqual(r.criteria, ['`python -m pytest tests/test_a.py` passes']);
+  });
+});
+
+test('resolveAcceptanceCriteria: a sentence that only mentions pytest, or a flagged pytest command, is unchanged', () => {
+  withTempRepo(withVenv, (root) => {
+    const input = ['pytest is not available here, so use the unittest style', '`pytest -k foo tests/test_a.py` passes', '`pytest` passes'];
+    const r = resolveAcceptanceCriteria(taskWith(...input), { repoRoot: root });
+    assert.deepEqual(r.criteria, input);
+  });
+});
+
+test('resolveAcceptanceCriteria: unknown or unreadable repo root leaves the criterion as it was', () => {
+  const c = '`python -m pytest tests/test_a.py` passes';
+  assert.deepEqual(resolveAcceptanceCriteria(taskWith(c)).criteria, [c]);
+  assert.deepEqual(resolveAcceptanceCriteria(taskWith(c), { repoRoot: 'no-such-dir-ac-py-xyz' }).criteria, [c]);
+});

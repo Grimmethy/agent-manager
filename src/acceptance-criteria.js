@@ -1,6 +1,9 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { dropGitWriteCriteria } = require('./lib/git-ownership.js');
+const { frameworkAvailability } = require('./lib/test-framework.js');
 
 // Per-task acceptance criteria for adhoc tasks (2026-09-04) -- component 2 of the "plan
 // mode" port. A task can carry an explicit "definition of done"; when it doesn't, the plan
@@ -81,15 +84,48 @@ function dropSingleFileScopeContradictions(task, criteria) {
   return criteria.filter((c) => !SINGLE_FILE_SCOPE_RE.test(c));
 }
 
-// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null }
-function resolveAcceptanceCriteria(task) {
+// rewritePythonTestCriteria -- the plan model writes `python -m pytest <file>` by habit, but most repos here have no pytest (frameworkAvailability's
+// rule: declared or used). Such a criterion can never be met, so a backticked pytest command on a single .py file is rewritten to the same file under
+// unittest, run with the repo's .venv python when it has one, else python3. A plain `python(3) -m unittest` becomes `.venv/bin/python -m unittest` when
+// the repo has a .venv. Only text inside backticks is touched. Any doubt (no/unreadable repo root, flags, selectors, read failure) keeps the criterion.
+const PYTEST_CMD_RE = /^(?:python3?\s+-m\s+pytest|pytest)\s+([^\s:=-][^\s:=]*\.py)$/;
+const UNITTEST_CMD_RE = /^python3?\s+-m\s+unittest(\s.*)?$/;
+
+function rewritePythonTestCriteria(criteria, repoRoot) {
+  const list = Array.isArray(criteria) ? criteria : [];
+  try {
+    if (!repoRoot || typeof repoRoot !== 'string' || !fs.statSync(repoRoot).isDirectory()) return list;
+    const hasVenv = fs.existsSync(path.join(repoRoot, '.venv', 'bin', 'python'));
+    const interp = hasVenv ? '.venv/bin/python' : 'python3';
+    return list.map((c) => {
+      try {
+        return String(c).replace(/`([^`]+)`/g, (whole, cmd) => {
+          const t = cmd.trim();
+          const pm = PYTEST_CMD_RE.exec(t);
+          if (pm) {
+            const a = frameworkAvailability(repoRoot, pm[1], 'pytest');
+            return a && a.ok === false ? `\`${interp} -m unittest ${pm[1]}\`` : whole;
+          }
+          const um = UNITTEST_CMD_RE.exec(t);
+          if (um && hasVenv) return `\`.venv/bin/python -m unittest${um[1] || ''}\``;
+          return whole;
+        });
+      } catch { return c; }
+    });
+  } catch { return list; }
+}
+
+// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null }. opts.repoRoot (optional) enables the Python test-command rewrite.
+function resolveAcceptanceCriteria(task, opts = {}) {
+  const repoRoot = opts && opts.repoRoot;
+  const fix = (criteria) => rewritePythonTestCriteria(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), repoRoot);
   const pc = (task && task.promptContext) || {};
   if (pc.acceptanceCriteria != null) {
     const criteria = normalizeList(pc.acceptanceCriteria);
-    if (criteria.length) return { criteria: dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), source: 'promptContext' };
+    if (criteria.length) return { criteria: fix(criteria), source: 'promptContext' };
   }
   const fromPlan = parseCriteriaBlock(task && (task.planResponse || task.lastGoodPlan));
-  if (fromPlan.length) return { criteria: dropGitWriteCriteria(dropSingleFileScopeContradictions(task, fromPlan)), source: 'plan-derived' };
+  if (fromPlan.length) return { criteria: fix(fromPlan), source: 'plan-derived' };
   return { criteria: [], source: null };
 }
 
@@ -199,4 +235,4 @@ function detectContradictoryLiteralAcceptance(task) {
   };
 }
 
-module.exports = { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions };
+module.exports = { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria };
