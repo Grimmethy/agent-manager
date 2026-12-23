@@ -1541,3 +1541,69 @@ test('a local lane with no turns left gets no extra pass', async () => {
   const spent = await withLocalModel('ornith:35b', () => followUpRun([{ response: notRun, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]));
   assert.equal(spent.calls.length, 1);
 });
+
+// --- ask-back (step 2 of 3): the production path with a stand-in model. runPlan is the model boundary; runAgenticDraftInWorktree is NOT stubbed. ---
+const ASK_NEEDS_FILE = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould the parser go in `src/parse.js` or in `src/lib/parse.js`?\n';
+const ASK_NEEDS_SECOND = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nWhich naming scheme should the new config keys use?\n';
+const ASK_IMPLEMENTED = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. parser exists -- node --test x.test.js -- PASS 1 pass\n';
+const askAns = (response) => ({ response, turnsUsed: 4, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] });
+
+// A real git repo with origin/main, so the production worktree path (git fetch origin main, git worktree add) can run without any stub.
+async function askBackRepo(fn) {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'askback-repo-'));
+  const g = (args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+  g(['init', '-q', '-b', 'main']);
+  g(['config', 'user.email', 'askback@example.invalid']);
+  g(['config', 'user.name', 'askback']);
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  g(['add', '.']);
+  g(['commit', '-q', '-m', 'init']);
+  g(['remote', 'add', 'origin', dir]);
+  g(['fetch', '-q', 'origin', 'main']);
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) process.env[k] = dir;
+  try { return await fn(); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+
+async function askBackRun(answers) {
+  return askBackRepo(async () => {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = { id: 'askback-1', source: 'manual', acceptanceCriteria: ['parser exists'], promptContext: { rawText: 'add the parser' } };
+    const calls = [];
+    const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+    return { calls, res, task };
+  });
+}
+
+test('ask-back: a how-to question naming another file is asked back once, and the second answer implemented is used', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.match(calls[1].prompt, /Choose one option and proceed/);
+  assert.ok(!JSON.stringify(res).includes('Should the parser go in'), 'the first question is not the parked outcome');
+});
+
+test('ask-back: a second needs-human-decision parks the task with the second question; the model is called exactly twice', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_NEEDS_SECOND)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.ok(JSON.stringify(res).includes('Which naming scheme should the new config keys use'), 'parked with the second question');
+});
+
+test('ask-back: a question about deleting data makes one model call and parks with the first question', async () => {
+  const q = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould I delete the old data in `src/data.js` before the change?\n';
+  const { calls, res } = await askBackRun([askAns(q), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('delete the old data'), 'parked with the first question');
+});
+
+test('ask-back: a needs-human-decision tagged missing-prerequisite makes one model call and parks with the first question', async () => {
+  const mp = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: missing-prerequisite\nNeeds `src/parse.js` from an earlier piece, which is not on this branch yet.\n';
+  const { calls, res } = await askBackRun([askAns(mp), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('from an earlier piece'), 'parked with the first question');
+});
