@@ -32,7 +32,7 @@ const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { recordIfThrows } = require('./partial-usage.js');
-const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview } = require('./agentic-draft-common.js');
+const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview, askBackAllowed, buildChoiceNote } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
@@ -623,7 +623,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     tooLargeClause,
     '',
-    'If implementing genuinely requires a PRODUCT/DESIGN DECISION only a human should make (which library/approach when none exists yet, what data to keep and for how long, which of several reasonable designs) -- NOT the same as too large, NOT the same as already resolved -- do not guess and do not falsely claim nothing needs to change. Stop and state the real open question(s).',
+    'If implementing genuinely requires a PRODUCT/DESIGN DECISION only a human should make (which library/approach when none exists yet, what data to keep and for how long, which of several reasonable designs) -- NOT the same as too large, NOT the same as already resolved -- do not guess and do not falsely claim nothing needs to change. Stop and state the real open question(s). The Files line of a piece is where to look first, not a limit.',
     '',
     'When you are completely done, end your FINAL message with exactly one of these four lines (nothing after it on that line):',
     'RESOLUTION: implemented',
@@ -980,6 +980,50 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         turnsUsed: turnsUsed + resumedTurnsUsed,
         toolCallLog: [...(firstResult.toolCallLog || []), ...(resumed.toolCallLog || [])],
       };
+    }
+    // Ask-back (step 2 of 3): a build pass that parked on a how-to question is asked once more to choose, in this same worktree, before it goes to a human.
+    // Only a build choice askBackAllowed accepts, and only once per task (the history line is the record). Any other outcome keeps the first result.
+    const askBackLine = 'adhoc: the build pass asked how to build it -- asked once more to choose';
+    const askBackDone = Array.isArray(task.history) && task.history.some((e) => JSON.stringify(e).includes(askBackLine));
+    const firstText = String(result.response || result.text || '');
+    if (!askBackDone && /RESOLUTION:\s*needs-human-decision\b/i.test(firstText)) {
+      const blockerMatch = /BLOCKER-TYPE:\s*([a-z-]+)/i.exec(firstText);
+      const firstBlocker = blockerMatch ? blockerMatch[1].toLowerCase() : undefined;
+      const question = firstText.replace(/^[\s\S]*?RESOLUTION:\s*needs-human-decision[^\n]*\n?/i, '').trim().slice(0, 600);
+      if (!askBackAllowed(question, firstBlocker)) {
+        appendHistoryEvent(task, 'implement-started', `adhoc: ask-back skipped -- ${firstBlocker && firstBlocker !== 'design-question' ? `blocker ${firstBlocker}` : 'not a how-to question'}`);
+      } else {
+        appendHistoryEvent(task, 'implement-started', askBackLine);
+        const askSink = {};
+        let asked = null;
+        try {
+          asked = await recordIfThrows(runPlan({
+            prompt: `${runPrompt}\n\n${buildChoiceNote(question)}`,
+            ...runLimits(task, carry, uncapped),
+            source: task.source,
+            taskId: task.id,
+            stage: 'agentic-write',
+            allowWrite: true,
+            usageSink: askSink,
+            primaryRoot: worktreeDir,
+            readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
+            forceSummaryOnCap: true,
+            orientTurnLimit,
+          }), askSink, (partial) => modelStatsSafe(recordModelCall, {
+            taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+            startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+          }));
+        } catch (e) { if (isForgePause(e)) throw e; asked = null; }
+        const askedText = asked ? String(asked.response || asked.text || '') : '';
+        // implemented is used; a second needs-human-decision parks with the second question (it flows on to resolveNeedsHuman); anything else keeps the first result.
+        if (/RESOLUTION:\s*(implemented|needs-human-decision)\b/i.test(askedText)) {
+          result = {
+            ...asked,
+            turnsUsed: (Number(result.turnsUsed) || 0) + (Number(asked.turnsUsed) || 0),
+            toolCallLog: [...(result.toolCallLog || []), ...(asked.toolCallLog || [])],
+          };
+        }
+      }
     }
     // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
     // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
