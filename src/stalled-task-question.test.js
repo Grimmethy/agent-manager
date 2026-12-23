@@ -66,6 +66,7 @@ test('1: a listed critical task that is blocked opens exactly one question for d
   assert.equal(open.length, 1);
   assert.equal(open[0].holder, 'dev-manager');
   assert.equal(open[0].title, 'Stalled critical task: Ship the thing');
+  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
   for (const s of ['T1', 'blocked', 'waiting on the key', 'worker stuck', 'C1', 'Stall key: T1 | blocked | waiting on the key']) {
     assert.ok(open[0].body.includes(s), `body has ${s}`);
   }
@@ -134,4 +135,15 @@ test('6: when fileQuestion throws once nothing is committed, and the next pass o
   handle.stop();
   assert.equal(openQuestions(dir).length, 1);
   assert.ok(fs.existsSync(positionFile(dir)), 'the next pass was committed');
+}));
+
+test('7: the question it opens carries the five stalledTask values', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'waiting on the key' });
+  putCritical(stateDir, ['T1']);
+  stall(dir, 'T1', 'blocked', 'waiting on the key');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
 }));

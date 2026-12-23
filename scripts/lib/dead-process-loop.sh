@@ -14,7 +14,9 @@ dead_process_pass() {
   # The stall listener starts here, as the first statement of every pass: a restart must start it at once, a slow sweep pass must not delay it,
   # a dead listener is restarted on the next tick, and the lock keeps it to one copy. poll-ok: no event signals a listener death to this process,
   # so the existing dead-process tick is the only restart trigger. Idle cost per tick is one lock read and one liveness check.
+  # The stalled-task question listener (src/stalled-task-question.js) starts the same way, right after it: it opens a question for the dev manager when a critical task stalls.
   start_singleton_bg "${PID_DIR}/stall-announcer.lock" "${HOME_LOGS}/stall-announcer.log" node "${PACKAGE_SRC_DIR}/stall-announcer.js"
+  start_singleton_bg "${PID_DIR}/stalled-task-question.lock" "${HOME_LOGS}/stalled-task-question.log" node "${PACKAGE_SRC_DIR}/stalled-task-question.js"
 
   # Dead-process detection + restart: a daemon instance whose heartbeat has gone stale
   # (pid confirmed gone, or -- workers only -- pid alive but stuck well past a normal

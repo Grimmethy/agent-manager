@@ -146,6 +146,7 @@ function start(opts = {}) {
       fromRole: 'overseer',
       title: `Stalled critical task: ${record.title || taskId}`,
       body: bodyOf(pipelineDir, taskId, stage, reason, record, key),
+      stalledTask: { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true },
     }, { pipelineDir: homeDir });
     return true;
   }
