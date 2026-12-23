@@ -140,6 +140,45 @@ class AmendUnclaimedTests(unittest.TestCase):
         self.assertEqual(_stub.requeued, [])
 
 
+class AmendGoneAfterWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name)
+        for st in ("adhoc", "pending"):
+            (self.pdir / "queue" / st).mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {"AGENT_MANAGER_PIPELINE_DIR": str(self.pdir)})
+        self.env.start()
+        app = Flask(__name__)
+        app.register_blueprint(mod.task_amend_bp)
+        self.client = app.test_client()
+        _stub.requeued.clear()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_file_gone_after_write_is_409_naming_new_folder_and_no_copy(self):
+        adhoc = self.pdir / "queue" / "adhoc" / "G1.json"
+        pending = self.pdir / "queue" / "pending" / "G1.json"
+        adhoc.write_text(json.dumps({"id": "G1", "promptContext": {"rawText": "Old."}}), encoding="utf-8")
+        real_replace = os.replace
+
+        def promote_after_write(src, dst):
+            real_replace(src, dst)
+            if Path(dst) == adhoc:
+                pending.write_text(adhoc.read_text(encoding="utf-8"), encoding="utf-8")
+                adhoc.unlink()
+
+        with mock.patch.object(mod.os, "replace", side_effect=promote_after_write):
+            r = self.client.post("/api/task/adhoc/G1/amend", json={"reason": "fix", "rawText": "New."})
+        self.assertEqual(r.status_code, 409)
+        body = r.get_json()
+        self.assertEqual(body["now_in"], "pending")
+        self.assertFalse(adhoc.exists())
+        copies = list((self.pdir / "queue").rglob("G1.json"))
+        self.assertEqual(copies, [pending])
+
+
 class InsertPieceRouteTests(unittest.TestCase):
     def setUp(self):
         app = Flask(__name__)

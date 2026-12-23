@@ -181,6 +181,18 @@ def api_task_correct_pending_criteria(task_id):
     return jsonify({"ok": True, "id": task_id, "corrected": True, "task": record}), 200
 
 
+def _find_task_folder(qdir: Path, task_id: str):
+    """Return the queue folder name holding <task_id>.json, pending/ first; None if it is in no folder."""
+    if (qdir / "pending" / f"{task_id}.json").is_file():
+        return "pending"
+    if not qdir.is_dir():
+        return None
+    for folder in sorted(p.name for p in qdir.iterdir() if p.is_dir()):
+        if (qdir / folder / f"{task_id}.json").is_file():
+            return folder
+    return None
+
+
 def _restore_record(record_file, amended, original):
     """Undo an amendment whose requeue was refused. A record that moved or was changed since by someone else is left alone."""
     try:
@@ -243,6 +255,17 @@ def api_task_amend(state, task_id):
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)
+
+    # The amend write is done. If the file is no longer in the folder it was written to, a promotion moved it
+    # after the write: the amendment may not be in the record, so say where the task is now instead of 200.
+    if state in UNCLAIMED_STATES and not record_file.exists():
+        now_in = _find_task_folder(qdir, task_id)
+        return jsonify({
+            "ok": False,
+            "id": task_id,
+            "error": f"task moved out of {state}/ after the amend write; the amendment may not be in the record",
+            "now_in": now_in,
+        }), 409
 
     # An unclaimed pending/adhoc task is already where a requeue would put it (the requeue view refuses it with 409
     # "already has a task in <state>/" after the text was written, so a caller read the 409 as a failed amend, friction 2503).
