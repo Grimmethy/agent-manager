@@ -753,6 +753,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     let sandboxMissing = false;
     const notRunReasons = new Set();
     let anyExecuted = false;
+    let flakyRetried = false;      // a failing file passed on a second run with the diff: the status is inconclusive, never failed or passed
     const failures = [];
     const failedSuites = [];       // suites that failed WITH the diff, pending attribution against the base
     const contradictedCmds = [];   // claimed-PASS commands that exited non-zero WITH the diff, pending attribution
@@ -921,9 +922,11 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
           let attributable = f.names;
           let baseTimedOut = false;
           let allPreexisting = false;
+          let basePassed = false;        // the file passed on the base run: only then is a failure with the diff eligible for the one re-run
           if (baseFiles.length) {
             const b = runOne(f.s.bin, f.s.buildArgs(baseFiles), TEST_TIMEOUT_MS, { tolerateTimeout: !!f.dependent, cwd: f.s.cwd });
             if (b.ran && b.timedOut) baseTimedOut = true;
+            if (b.ran && !b.timedOut && b.exitCode === 0) basePassed = true;
             if (!b.ran || b.timedOut) attributable = null;                       // cannot tell -- do not block
             else if (b.exitCode !== 0) {
               const baseNames = f.s.parse(b.fullOutput || b.output);
@@ -937,6 +940,20 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             }
           }
           if (attributable && (attributable.length || !baseFiles.length)) {
+            if (basePassed) {
+              // One re-run WITH the diff before a failure counts (a timing test under load). A second pass is inconclusive, never a pass and never a failure.
+              let again = null;
+              const re = d.applyDiff(worktreeDir, rawDiff);
+              if (re && re.applied) {
+                try { again = runOne(f.s.bin, f.s.buildArgs(f.s.files), TEST_TIMEOUT_MS, { cwd: f.s.cwd }); }
+                finally { d.unapplyDiff(worktreeDir, rawDiff); }
+              }
+              if (again && again.ran && !again.timedOut && again.exitCode === 0) {
+                flakyRetried = true;
+                result.reasons.push('failed once, passed on a second run');
+                continue;
+              }
+            }
             result.tests.failures.push(...attributable);
             if (f.dependent) result.tests.passed = false;
             result.tests.raw = f.raw;
@@ -965,7 +982,13 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
       // Explicit classification: this is a verification failure (deterministic gate failed after apply),
       // NOT a plan-degenerate or other upstream issue. Downstream consumers (context-outcomes.js) use
       // this to avoid misclassifying a real regression as a degenerate plan.
-      return { outcome: 'tests-failed', failingOutput: failures.join('\n'), evidence: null };
+      result.status = 'failed';
+      result.reasons.push(...failures);
+      result.classification = 'verification-failure';
+      result.outcome = 'tests-failed';
+      result.failingOutput = failures.join('\n');
+      result.evidence = null;
+      return result;
     }
     if (unattributable.length) return inconclusive(unattributable.join('; '));
     if (sandboxMissing && !anyExecuted) {
@@ -981,6 +1004,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
     }
     const confirmed = (result.tests && result.tests.passed === true) || result.commands.some((c) => c.outcome === 'confirmed');
     if (!confirmed) return inconclusive('no covering tests and no runnable acceptance commands were found');
+    result.status = 'passed';
     // Advisory, after the verdict is settled: never changes the status.
     // Test pinning check runs before unpinned hunk check -- it reverts production changes
     // and verifies tests fail on base, providing evidence the diff is needed.
@@ -1006,9 +1030,22 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (repro) result.repro = repro;
       } catch { /* advisory */ }
     }
-    return { outcome: 'pass', failingOutput: null, evidence: null };
+    // A failure that passed on a second run keeps the status inconclusive, whatever else ran.
+    if (flakyRetried) result.status = 'inconclusive';
+    result.outcome = 'pass';
+    result.failingOutput = null;
+    result.evidence = null;
+    return result;
   } catch (e) {
-    return { outcome: 'tool-error', failingOutput: null, evidence: String((e && e.message) || e).slice(0, 200) };
+    const message = String((e && e.message) || e).slice(0, 200);
+    inconclusive(`verification errored (${message})`);
+    // The error came before the tests finished: the reviewers must not be told tests passed.
+    result.tests = null;
+    result.status = 'inconclusive';
+    result.outcome = 'tool-error';
+    result.failingOutput = null;
+    result.evidence = message;
+    return result;
   } finally {
     if (prepared) { try { d.cleanup(repoRoot, worktreeDir, branchName); } catch { /* best-effort */ } }
   }
