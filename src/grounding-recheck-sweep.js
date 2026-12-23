@@ -183,6 +183,13 @@ async function sweepGroundingRecheck({
             console.error(`[grounding-recheck-sweep] inline executed verification errored for ${task.id} (leaving in review): ${e && e.message}`);
             ev = null;
           }
+          // A verification run that broke (outcome 'tool-error') checked nothing, so it is treated
+          // like the 'could not run' path below: the draft stays in review, never auto-approved.
+          if (ev && ev.outcome === 'tool-error') {
+            console.error(`[grounding-recheck-sweep] inline executed verification hit a tool error for ${task.id} (leaving in review)`);
+            summary.blocked.push({ id: task.id, from: dir, disposition: 'left-in-review' });
+            continue;
+          }
           if (!ev || !ev.status) {
             // Verification could not be run here (no repoRoot, verify threw) -- the safe move is
             // to NOT approve an unexecuted diff. Leave the task exactly where it is (still
