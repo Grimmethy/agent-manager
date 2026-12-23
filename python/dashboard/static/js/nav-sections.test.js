@@ -560,3 +560,33 @@ test('FF-2: core-ui reads /api/nav/state once on load, freezes the ranking and d
   assert.doesNotMatch(fn, /setInterval|setTimeout/);
   assert.match(fs.readFileSync(path.join(__dirname, '..', '..', 'templates', 'index.html'), 'utf8'), /\nloadNavQuickSelect\(\);/);
 });
+
+test('FF-5: the wide sidebar and the phone menu draw the same Quick select tabs first, from the same frozen ranking', async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const usage = {};
+  ['workers', 'books', 'branches', 'adhoc', 'project', 'sparforge', 'hardware'].forEach((k, i) => { usage[k] = { [today]: { opens: 10 - i, visibleMs: 1 } }; });
+  const quickTexts = async (narrow) => {
+    const env = makeEnv({ narrow });
+    env.ctx.fetchJson = async () => ({ tabUsage: usage });
+    await env.ctx.loadNavQuickSelect();
+    env.appended.length = 0;
+    env.ctx.renderNav();
+    const first = env.appended.findIndex((e) => e.className === 'nav-sh');
+    assert.equal(env.text(env.appended[first]).replace(/\d+$/, '').trim(), 'Quick select');
+    const rest = env.appended.slice(first + 1);
+    const end = rest.findIndex((e) => e.className === 'nav-sh' || e.className === 'nav-div');
+    const items = (end < 0 ? rest : rest.slice(0, end)).map((b) => env.text(b));
+    // a later read must not re-sort the frozen ranking
+    env.ctx.fetchJson = async () => ({ tabUsage: { hardware: { [today]: { opens: 99, visibleMs: 1 } } } });
+    await env.ctx.loadNavQuickSelect();
+    assert.equal(env.ctx.navBuildSections()[0].items.length, items.length);
+    return items;
+  };
+  const wide = await quickTexts(false);
+  const phone = await quickTexts(true);
+  assert.ok(wide.length > 0 && wide.length <= 5, 'at most 5 Quick select tabs');
+  assert.deepEqual(wide, phone, 'same tabs and scores on desktop and phone');
+  const src = fs.readFileSync(path.join(__dirname, 'core-ui.js'), 'utf8');
+  assert.match(src.slice(src.indexOf('function renderNavSections')), /navBuildSections\(\)/);
+  assert.match(src.slice(src.indexOf('function renderNavRail')), /navBuildSections\(\)/);
+});
