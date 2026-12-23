@@ -1249,6 +1249,36 @@ test('fails-before route: the follow-up note and the implement prompt name git s
   assert.match(text, /new, empty temp folder/);
 });
 
+test('checkFollowUpNote: a finished draft with a FAIL acceptance line gets a note that quotes it', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'Acceptance:\n1. the stub -- ran x -- FAIL as literally worded\nRESOLUTION: implemented';
+  const task = { id: 'test-1', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.ok(note.length > 0, 'expected a non-empty note');
+  assert.ok(note.includes('FAIL as literally worded'), 'note should quote the FAIL line');
+  assert.ok(note.includes('not met'), 'note should say "not met"');
+  assert.doesNotMatch(note, /change a FAIL to a PASS/);
+});
+
+test('checkFollowUpNote: a finished draft whose only FAIL is expected gets no note', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'Acceptance:\n1. the stub -- FAIL before: `# pass 0` / `# fail 5`. After ... -- PASS.\nRESOLUTION: implemented';
+  const task = { id: 'test-2', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.equal(note, '', `expected an empty note for an expected FAIL, got: ${JSON.stringify(note)}`);
+});
+
+test('checkFollowUpNote: a draft with no Acceptance header gets no note (marker skipped)', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'RESOLUTION: implemented';
+  const task = { id: 'test-3', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.equal(note, '', 'expected an empty note when no Acceptance header exists');
+});
+
 test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
   const { buildWriteAgenticPrompt } = freshModule();
   const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });

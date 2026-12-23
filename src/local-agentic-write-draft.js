@@ -44,6 +44,7 @@ const { anchorFilesPromptBlock } = require('./task-anchor-files.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { stampTaskShape, shapeBlocksDecompose, preliminaryDecomposeDecision } = require('./task-shape.js');
+const { findAcceptanceFailures, MISSING_ACCEPTANCE_MARKER } = require('./draft-stub-check.js');
 
 // Extract file paths declared in a piece's "Files:" scope lines. Used by the stale-premise
 // gate to determine which files a sub-task (or its siblings) are meant to create, so the
@@ -1085,13 +1086,25 @@ function checkFollowUpNote(task, result) {
   if (!/RESOLUTION:\s*implemented/i.test(text)) return '';
   const lines = couldNotCheckLines(text);
   const stale = editedAfterLastRun(result && result.toolCallLog);
-  if (!lines.length && !stale) return '';
-  return [
-    lines.length ? `Your Acceptance block says could not check for ${lines.length} line(s) that this sandbox can run:\n${lines.map((l) => `- ${l}`).join('\n')}\nRun those checks now with run_bash and report the real result.` : '',
-    stale ? 'Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.' : '',
-    failsBeforeInstruction(),
-    'Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.',
-  ].filter(Boolean).join('\n');
+  // Acceptance bullets the draft itself marked FAIL / PARTIAL / NOT MET / UNMET,
+  // or that say the asked thing was not written / added / done. Skips the
+  // missing-acceptance-block sentinel so a draft with no Acceptance header still
+  // returns '' (no follow-up).
+  const failures = findAcceptanceFailures(text).filter((h) => h.marker !== MISSING_ACCEPTANCE_MARKER);
+  if (!lines.length && !stale && !failures.length) return '';
+  const parts = [];
+  if (lines.length) {
+    parts.push(`Your Acceptance block says could not check for ${lines.length} line(s) that this sandbox can run:\n${lines.map((l) => `- ${l}`).join('\n')}\nRun those checks now with run_bash and report the real result.`);
+  }
+  if (failures.length) {
+    parts.push(`Your Acceptance block reports ${failures.length} line(s) as not met:\n${failures.map((h) => `- ${h.line}`).join('\n')}\nFor each line, either: (a) do the missing work and run the check again, reporting the real result; or (b) if the criterion cannot be true as written (e.g. a grep that matches the module's own test, an untracked file git diff does not list, a failure that is also on a clean copy of HEAD), keep the line as it is and add the command output that shows it. Do not rewrite a FAIL line as PASS.`);
+  }
+  if (stale) {
+    parts.push('Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.');
+  }
+  parts.push(failsBeforeInstruction());
+  parts.push('Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.');
+  return parts.filter(Boolean).join('\n');
 }
 
 // Build the prompt for a resume call: original prompt plus a short nudge telling the
