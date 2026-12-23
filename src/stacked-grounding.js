@@ -29,11 +29,22 @@ const { runGit } = require('./git-env.js');
 // second hand-rolled check -- fetchBranch() is a best-effort fetch (never throws), so a
 // network hiccup just falls back to null (matches today's behavior) instead of failing
 // whatever drafting/grounding pass is asking.
-function resolveGroundingRef(task, repoRoot) {
+// Per-tick cache key: one fetch per (repo, branch) within a tick. Shared contract with staleness-audit.js's stackedExistsAtRef.
+function tickCacheKey(repoRoot, branch) {
+  return `${repoRoot}\0${branch}`;
+}
+
+// Optional tickCache = { fetched: Set<string> } (created once per tick by the caller). A cache hit for this repo+branch skips
+// runner.fetchBranch; a real fetch marks the key in the cache, whether or not the best-effort fetch succeeded. No cache = unchanged behavior.
+function resolveGroundingRef(task, repoRoot, tickCache) {
   const branch = task && task.stacked && task.stacked.branch;
   if (!branch || !repoRoot) return null;
   const runner = createRealGitRunner(repoRoot);
-  runner.fetchBranch(branch);
+  const k = tickCacheKey(repoRoot, branch);
+  if (!(tickCache && tickCache.fetched.has(k))) {
+    runner.fetchBranch(branch);
+    if (tickCache) tickCache.fetched.add(k);
+  }
   return runner.remoteBranchExists(branch) ? branch : null;
 }
 
