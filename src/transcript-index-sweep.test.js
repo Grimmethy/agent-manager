@@ -214,3 +214,34 @@ test('model call success uses model decisions and marks status complete', () => 
     else process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = origModelFlag;
   }
 });
+
+test('FF-3: a session mentioning taxharvest gets private/taxharvest in the note and pending JSON; later chunk grows tags without duplicates', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [userMsg('please fix the taxharvest importer')]);
+  const opts = { transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW };
+  const first = mod.sweep(opts);
+  assert.equal(first.status, 'swept');
+  assert.ok(first.notePath.startsWith(sb));
+  let note = fs.readFileSync(first.notePath, 'utf8');
+  assert.match(note, /^Tags: private\/taxharvest$/m);
+  const pendingFile = path.join(pipe, 'transcript-index-pending', 'sess-abc.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(pendingFile, 'utf8')).tags, ['private/taxharvest']);
+
+  writeLines(transcriptPath, [
+    userMsg('please fix the taxharvest importer'),
+    userMsg('also taxharvest and the books'),
+  ]);
+  mod.sweep(opts);
+  note = fs.readFileSync(first.notePath, 'utf8');
+  assert.equal((note.match(/private\/taxharvest/g) || []).length, 1);
+  assert.match(note, /^Tags: private\/books$/m);
+  assert.deepEqual(JSON.parse(fs.readFileSync(pendingFile, 'utf8')).tags, ['private/books', 'private/taxharvest']);
+  assert.equal(require('./private-topics.js').isPrivateNote(note), true);
+});
+
+test('FF-3: an untagged session writes no Tags line', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [userMsg('hello there')]);
+  const r = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+  assert.doesNotMatch(fs.readFileSync(r.notePath, 'utf8'), /^Tags:/m);
+});

@@ -127,3 +127,22 @@ test('honors AGENT_MANAGER_CONTEXT_LOG_SWEEP=false kill switch', async () => {
 test('CONTEXT_LOG_SUBDIR is the machine-written report path convention', () => {
   assert.equal(CONTEXT_LOG_SUBDIR, path.join('Agent Manager Reports', 'Chat Context Logs'));
 });
+
+test('FF-3: chat notes get private/<topic> and private/people tags; the name never reaches the tag line', async () => {
+  const pipelineDir = tmpPipeline();
+  const secondBrainDir = tmpSecondBrain();
+  writeContextLogInbox({ summary: 'Reworked the taxharvest filing flow.' }, { sessionId: 'chat-9-tag', pipelineDir });
+  await sweep({ pipelineDir, repoRoot: pipelineDir, secondBrainDir });
+  writeContextLogInbox({ summary: 'Had a call with Zebediah Quill about next steps.' }, { sessionId: 'chat-9-tag', pipelineDir });
+  await sweep({ pipelineDir, repoRoot: pipelineDir, secondBrainDir });
+
+  const dest = notePath(secondBrainDir, 'chat-9-tag');
+  assert.ok(dest.startsWith(secondBrainDir));
+  const content = fs.readFileSync(dest, 'utf8');
+  const tagLines = content.split('\n').filter((l) => l.startsWith('Tags:')).join('\n');
+  assert.match(tagLines, /private\/taxharvest/);
+  assert.match(tagLines, /private\/people/);
+  assert.ok(!tagLines.includes('Zebediah'));
+  assert.ok(!tagLines.includes('Quill'));
+  assert.equal((content.match(/private\/taxharvest/g) || []).length, 1);
+});

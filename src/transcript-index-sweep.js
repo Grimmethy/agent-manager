@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { appendMarkdownLineAtomic } = require('./apply-group-a-brain-dump.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
+const { tagsFor, renderTagsLine, loadPrivateTopics } = require('./private-topics.js');
 
 const CURSOR_FILE_NAME = 'transcript-index-cursors.json';
 // Machine-written dir under the SecondBrain root. Not in CANONICAL_TOP_LEVEL, so brain_dump_sort
@@ -354,7 +355,18 @@ function sweep(opts = {}) {
   const tasksBlock = tasksFiled(fresh).length > 0 ? `\n## Tasks Filed\n\n${tasksFiled(fresh).map((t) => `- ${t.path}`).join('\n')}\n` : '';
   const reposBlock = reposAndFiles(fresh).length > 0 ? `\n## Repos and Files\n\n${reposAndFiles(fresh).map((r) => `- ${r.path}`).join('\n')}\n` : '';
   const designBlock = designDocsWritten(fresh).length > 0 ? `\n## Design Docs Written\n\n${designDocsWritten(fresh).map((d) => `- ${d.path}`).join('\n')}\n` : '';
-  const fullContent = summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
+  // FF-3 private topic tags: the set only grows per session; only newly added tags are appended.
+  const prevTags = Array.isArray(prev.tags) ? prev.tags.filter((t) => typeof t === 'string') : [];
+  const textBlob = fresh.map(({ entry }) => (entry ? textOf(entry) : '')).join('\n');
+  const touched = reposAndFiles(fresh).map((r) => r.path).concat(ex.queueWrites, ex.designDocs);
+  const found = tagsFor(
+    { repo: path.basename(path.dirname(transcriptPath)), paths: touched, text: `${textBlob}\n${summary}` },
+    opts.privateTopics || loadPrivateTopics(process.env.AGENT_MANAGER_PRIVATE_TOPICS),
+  );
+  const tags = [...new Set([...prevTags, ...found])].sort();
+  const addedTags = tags.filter((t) => !prevTags.includes(t));
+  const tagsBlock = addedTags.length ? `\n${renderTagsLine(addedTags)}\n` : '';
+  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
 
   fs.mkdirSync(path.dirname(notePath), { recursive: true });
   appendMarkdownLineAtomic(notePath, fullContent);
@@ -377,9 +389,10 @@ function sweep(opts = {}) {
     },
     decisions: [...(Array.isArray(prevPending.decisions) ? prevPending.decisions : []), ...decisions],
     modelUsed,
+    tags,
   });
 
-  cursors[key] = { lastLine: toLine, note, updatedAt: new Date(opts.now ?? Date.now()).toISOString() };
+  cursors[key] = { lastLine: toLine, note, tags, updatedAt: new Date(opts.now ?? Date.now()).toISOString() };
   saveCursors(cursorFile, cursors);
   return { status: 'swept', note, notePath, fromLine, toLine, decisions: decisions.length, duration, modelUsed };
 }
@@ -395,6 +408,7 @@ function onTranscriptEnd(transcriptPath, opts = {}) {
       cursorFile: opts.cursorFile,
       secondBrainDir: opts.secondBrainDir || process.env.AGENT_MANAGER_SECOND_BRAIN_DIR,
       now: opts.now,
+      privateTopics: opts.privateTopics,
     });
   } catch (err) {
     return { status: 'error', reason: err.message };

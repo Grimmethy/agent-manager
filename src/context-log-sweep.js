@@ -34,6 +34,7 @@ const path = require('path');
 const { inboxDir } = require('./context-log-marker.js');
 const { appendMarkdownLineAtomic } = require('./apply-group-a-brain-dump.js');
 const { findTaskAnywhere } = require('./task-anywhere.js');
+const { tagsFor, renderTagsLine, parseTagsFromNote, loadPrivateTopics } = require('./private-topics.js');
 
 const BATCH_CAP = Number(process.env.AGENT_MANAGER_CONTEXT_LOG_SWEEP_BATCH) || 50;
 const CONTEXT_LOG_SUBDIR = path.join('Agent Manager Reports', 'Chat Context Logs');
@@ -79,7 +80,20 @@ function resolveTaskRefSuffix(pipelineDir, repoRoot, taskRef) {
   return ` -- [[${projectName}]] (task \`${taskRef}\`)`;
 }
 
-async function sweep({ pipelineDir, repoRoot, secondBrainDir, dryRun = false, now = Date.now() }) {
+// FF-3: a `Tags:` line carrying only the private tags this note does not already have.
+function newTagsLine(dest, record, repoRoot, topics) {
+  let existing = '';
+  try { existing = fs.readFileSync(dest, 'utf8'); } catch { /* new note */ }
+  const have = new Set(parseTagsFromNote(existing));
+  const found = tagsFor({
+    repo: path.basename(repoRoot || ''),
+    paths: Array.isArray(record.paths) ? record.paths : [],
+    text: String(record.summary || ''),
+  }, topics);
+  return renderTagsLine(found.filter((t) => !have.has(t)));
+}
+
+async function sweep({ pipelineDir, repoRoot, secondBrainDir, dryRun = false, now = Date.now(), privateTopics }) {
   const summary = { scanned: 0, appended: 0, errors: 0, wouldAppend: [] };
   if (process.env.AGENT_MANAGER_CONTEXT_LOG_SWEEP === 'false') return summary;
   if (!secondBrainDir) return summary; // nothing configured -- fail open, not an error
@@ -89,12 +103,15 @@ async function sweep({ pipelineDir, repoRoot, secondBrainDir, dryRun = false, no
   if (items.length === 0) return summary;
 
   const nowIso = new Date(now).toISOString();
+  const topics = privateTopics || loadPrivateTopics(process.env.AGENT_MANAGER_PRIVATE_TOPICS);
 
   for (const { record, filePath } of items) {
     try {
       const dest = notePath(secondBrainDir, record.sessionId);
       const suffix = resolveTaskRefSuffix(pipelineDir, repoRoot, record.taskRef);
-      const line = `\n- **${nowIso}** ${record.summary}${suffix}\n`;
+      let line = `\n- **${nowIso}** ${record.summary}${suffix}\n`;
+      const tagsLine = newTagsLine(dest, record, repoRoot, topics);
+      if (tagsLine) line = `\n${tagsLine}\n${line}`;
       if (dryRun) {
         summary.wouldAppend.push({ dest, line });
       } else {
