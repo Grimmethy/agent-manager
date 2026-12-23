@@ -33,6 +33,18 @@ test('parseCriteriaBlock: stops at a blank line after the bullets', () => {
   assert.deepEqual(r, ['one', 'two']);
 });
 
+// AFTER MERGE lines (2026-12-22, SAW): the plan prompt tells the model to put checks
+// that need a browser / live service / network on a separate line starting with the
+// literal "AFTER MERGE:"; the parser must not treat those as criteria.
+test('parseCriteriaBlock: AFTER MERGE lines are not read as criteria', () => {
+  const plan = '1. do a thing\n2. do another\n\nCRITERIA:\n- first criterion\n- second criterion\n- third criterion\n- AFTER MERGE: open in browser to verify layout';
+  const r = parseCriteriaBlock(plan);
+  assert.deepEqual(r, ['first criterion', 'second criterion', 'third criterion']);
+  for (const c of r) {
+    assert.doesNotMatch(c, /AFTER MERGE/);
+  }
+});
+
 test('parseAcceptanceBlock: three-part lines, PASS/FAIL detection', () => {
   const s = 'summary\n\nAcceptance:\n1. x passes -- ran pytest -- PASS (3 passed)\n2. y is 200 -- curl localhost -- FAIL got 500\n- z exists -- ls -- could not check -- no shell';
   const r = parseAcceptanceBlock(s);
