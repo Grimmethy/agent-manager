@@ -283,6 +283,16 @@ while :; do
     fi
   fi
   # Review path is single-lane: the reviewer is always Ornith (see header, line 96), so no lane gate applies to this loop.
+  # Model-server pre-flight (step 2 of 3): if the Ollama endpoint is unreachable, claim nothing this pass. The probe is one bounded node call
+  # (checkOllamaReachable's own 5000 ms socket timeout is the bound). Emptying items leaves the rest of the tick (idle wait, --once exit) unchanged.
+  if (( ${#items[@]} > 0 )); then
+    ollama_probe_url="${OLLAMA_URL:-http://localhost:11434}"
+    if ! node -e 'const {checkOllamaReachable}=require(process.argv[1]);checkOllamaReachable(process.argv[2]).then(()=>process.exit(0),()=>process.exit(1))' "${PACKAGE_SRC_DIR}/ollama-health.js" "$ollama_probe_url" >>"$LOG_FILE" 2>&1; then
+      printf '[review-%s] model server unreachable: %s -- claiming nothing this pass.\n' "$INSTANCE_ID" "$ollama_probe_url" >>"$LOG_FILE"
+      write_heartbeat_file "$INSTANCE_ID" "model server unreachable: ${ollama_probe_url}" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+      items=()
+    fi
+  fi
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
     file="${review_dir}/${name}"
