@@ -6,7 +6,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## agent
 
 - `scripts/agent-manager-common-skip.test.js` -- Tests that verify the skip argument to the bash single-flight lock bypasses the Discuss-priority backoff, while non-skip calls still block.
-- `scripts/agent-manager-common.sh` -- This bash file defines shared helper functions for agent managers, including a best-effort task database mirror, per-model-call stats logging, dashboard-based model override lookup, GPU broker URL resolution, and an Ollama endpoint reachability check.
+- `scripts/agent-manager-common.sh` -- This is a bash file of shared helper functions for agent manager daemons, which read caller-set environment variables, call a task-database script and a model-stats script via node, look up per-instance model overrides from dashboard-settings.json, and check whether an Ollama endpoint is reachable.
 
 ## apply
 
@@ -106,6 +106,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `scripts/lane-gpu-session.test.js` -- Tests that verify a lane records its heartbeat as paused during a GPU session and reloads its Ollama model afterward, using a stubbed curl.
 - `scripts/lane-idle-meter.js` -- Prints the lane idle meter's results as JSON, with daily rows per lane and a 7-day total per lane by default.
+- `scripts/lane-take-review-script.test.js` -- This Node test file checks that a script lane with AGENT_MANAGER_LANE_PROVIDER=script does not start a reviewer, using a fake runner and a node shim, and compares against a control lane that does start one.
 
 ## launch
 
@@ -197,7 +198,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/queue-watcher-required-plugins.test.js` -- Tests that the queue-watcher script's required-plugins check runs correctly on each tick, reports unmet plugins as errors, and sits before the hub-tasks sweeps.
 - `scripts/queue-watcher-slow-detach.test.js` -- Tests that verify the queue-watcher's slow scripts (staleness flag, triage, fix-signature sweep) launch detached in the background so the watchdog tick never blocks on them.
 - `scripts/queue-watcher-stale-report.test.js` -- Tests that the queue watcher's stale-task scan writes one small, non-duplicating report per stale task into a fixed log folder instead of copying whole records into new temp folders.
-- `scripts/queue-watcher.sh` -- A bash daemon that periodically checks whether draft queue items are progressing and are not stuck in a pending state after pickup.
+- `scripts/queue-watcher-stall-start.test.js` -- A Node.js test file that checks the stall-announcer start line appears exactly once, inside dead_process_pass, and runs bash harness tests on start order and duplicate starts.
+- `scripts/queue-watcher.sh` -- A bash daemon that periodically checks whether draft queue items are progressing, sources shared helper scripts, starts background heartbeat, plugin watchdog, and dead-process loops, and runs a polling loop.
 
 ## record
 
@@ -225,12 +227,13 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## review
 
+- `scripts/review-404.test.js` -- A Node.js test file that checks how the review runner handles HTTP 404 responses from the model URL, verifying that such failures leave the task in the review queue uncounted while other failures count.
 - `scripts/review-quality-report.js` -- Read-only Node.js script that prints a per-task-family review-quality table from the agent-manager pipeline's done, blocked, and approved queues over a configurable day window.
 - `scripts/review-quality-report.test.js` -- Tests for the review-quality report script, using node:test fixtures in temp directories to check vote, redraft, reversal, and empty-family counts.
 - `scripts/review-runner-claim.test.js` -- Tests that verify the per-item claim logic in scripts/review-runner.sh, so two review daemons can't process the same queue item at once, by running the shipped bash code directly.
 - `scripts/review-runner-lock-key.test.js` -- Regression tests confirming the review daemon takes the same Ollama endpoint lock as worker drafts, so a review and a draft on one GPU can't overlap.
 - `scripts/review-runner-order.test.js` -- This test file checks that the review runner's 'order_blocking_first' function lists automatic change-review items after all other review items, while keeping each group's original order.
-- `scripts/review-runner.sh` -- Daemon that continuously scans queued review tasks and uses an Ornith majority-vote gate to approve or block each one.
+- `scripts/review-runner.sh` -- Bash script that scans queue/review JSON tasks and runs a majority-vote gate to approve or block each one.
 
 ## run
 

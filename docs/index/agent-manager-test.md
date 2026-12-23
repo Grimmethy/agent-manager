@@ -268,6 +268,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/main-push-policy-sha-coupling.test.js` -- This test file checks that the main-branch push policy only allows a push when a human-recorded "merge" verdict exists for the exact commit SHA, and that refusals are logged.
 - `test/majority-vote-capability.test.js` -- This test file checks that the majorityVote function in the local Ollama client excludes votes whose determinism or contextIsolation capability flags are not explicitly true, using a stub HTTP server.
 - `test/marker-extraction.test.js` -- This test file checks that the concept-build and incident-amplification marker helpers inject, parse, strip, and cap their output correctly.
+- `test/misdirected-reclassify.test.js` -- This Node.js test file checks that a function reclassifies misdirected parked task records, leaves timeout records unchanged, and makes no further changes on a second run.
 - `test/missing-premise-resolver.test.js` -- A JavaScript test file that uses node:test and assert to check resolveMissingPremise, covering basename matching, zero and multiple matches, skipping .git, invalid inputs, and non-mutation of the task object.
 - `test/mutation-test.js` -- Mutation-tests the grounding-check and Ollama 429-retry changes by breaking each rule and confirming the relevant tests fail.
 - `test/name-sanitizer.test.js` -- Tests that verify the name sanitizer strips listed surnames from text and nested data, and that task log records contain no leaked surnames.

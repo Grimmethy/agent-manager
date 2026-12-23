@@ -10,7 +10,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## other
 
-- `scripts/lib/dead-process-loop.sh` -- Starts a background loop that detects dead pipeline processes and restarts or kills them every tick, independent of the other sweeps.
+- `scripts/lib/dead-process-loop.sh` -- Bash script that runs dead-process detection and restart passes every 60 seconds, plus a stall listener and orphan-process kills.
 - `scripts/lib/heartbeat-loop.sh` -- Runs a background loop that writes the watchdog's heartbeat every minute, so the dashboard shows it alive even when its main loop is busy.
 - `scripts/lib/plugin-watchdog-loop.sh` -- Runs the plugins' watchdog scripts on their own fixed 60-second tick in the background, so a slow queue-watcher pass can't stall the worker triggers.
 - `scripts/lib/start-singleton-bg.sh` -- Starts a long shell command detached in the background, guarded by an exclusive flock so only one copy runs at a time.

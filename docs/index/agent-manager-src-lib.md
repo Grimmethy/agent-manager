@@ -154,7 +154,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## infra
 
 - `src/lib/infra-outage.js` -- Helpers that classify errors as infrastructure outages or content errors, compute deterministic exponential backoff delays, and format give-up messages, with no I/O.
-- `src/lib/infra-outage.test.js` -- This test file checks backoff delay growth, error classification as content or infrastructure, give-up text formatting, and review-text outage detection for the src/lib/infra-outage.js module.
+- `src/lib/infra-outage.test.js` -- A JavaScript test file containing node:test cases that check the backoff delays, give-up text, error classification, and review-text outage detection for src/lib/infra-outage.js.
 - `src/lib/infra-recovery.js` -- Registers a handler that requeues tasks held for an infra outage (excluding content and design-question blocks) when the local model becomes ready.
 - `src/lib/infra-recovery.test.js` -- It's a Node.js test suite checking that infrastructure-held tasks are requeued only when the local-model-ready event fires, and only for infra-blocked tasks.
 
