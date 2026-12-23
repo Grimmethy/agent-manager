@@ -11,6 +11,11 @@
 #   - the loop ends by itself when PARENT_PID is gone, so a killed watchdog leaves nothing running for longer than a tick.
 
 dead_process_pass() {
+  # The stall listener starts here, as the first statement of every pass: a restart must start it at once, a slow sweep pass must not delay it,
+  # a dead listener is restarted on the next tick, and the lock keeps it to one copy. poll-ok: no event signals a listener death to this process,
+  # so the existing dead-process tick is the only restart trigger. Idle cost per tick is one lock read and one liveness check.
+  start_singleton_bg "${PID_DIR}/stall-announcer.lock" "${HOME_LOGS}/stall-announcer.log" node "${PACKAGE_SRC_DIR}/stall-announcer.js"
+
   # Dead-process detection + restart: a daemon instance whose heartbeat has gone stale
   # (pid confirmed gone, or -- workers only -- pid alive but stuck well past a normal
   # call) gets killed if still lingering and relaunched, same pidfile convention
