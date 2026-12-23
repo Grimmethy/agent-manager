@@ -22,6 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from branch_verdict_log import write_task_log, _task_file, apply_prior_verdict, _PRIOR_VERDICT_MAX_REASONS, _PRIOR_VERDICT_REASON_CHARS  # noqa: F401 -- re-exported so existing callers resolve
+from verdict_store import (STORE_NAME, VerdictStoreCorruptError, load_verdicts, _store_path, _with_store_lock,  # noqa: F401 -- re-exported so bv.<name> callers resolve
+                           _read_verdicts_strict, _atomic_write_json, _save_verdicts, _apply_verdicts_change)
+save_verdicts = _save_verdicts
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +35,6 @@ VERDICTS = ("merge", "needs-work", "hold", "discard")
 # it replaces a deterministic verdict, never a chat/manual one (a human verdict wins), and a deterministic check never replaces it.
 SOURCES = ("deterministic", "chat", "manual", "worker")
 HUMAN_SOURCES = ("chat", "manual")
-STORE_NAME = "branch-verdicts.json"
 ROLLING_BRANCH = "agent/triage-queue"
 STALE_NOTE = "verdict is for an older commit"
 # Per branch, keep the newest few SHAs so the store cannot grow without bound.
@@ -100,41 +102,6 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _store_path(queue_dir):
-    return Path(queue_dir) / STORE_NAME
-
-
-def load_verdicts(queue_dir):
-    """{branch: {sha: record}}. A missing or unreadable store is an empty one, never an error."""
-    if not queue_dir:
-        return {}
-    try:
-        data = json.loads(_store_path(queue_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _atomic_write_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def save_verdicts(queue_dir, verdicts):
-    _atomic_write_json(_store_path(queue_dir), verdicts)
-
-
 def validate_verdict_body(verdict, reasons, source):
     """Returns an error string, or None when the body is acceptable."""
     if verdict not in VERDICTS:
@@ -158,35 +125,42 @@ def _emit_verdict_event(queue_dir, branch, sha, verdict, source):
 
 
 def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
-    """Persist a verdict for (branch, sha). Returns (record, written).
-
-    A deterministic verdict never replaces a chat/manual one for the same SHA -- returns the existing
-    record with written=False. Raises ValueError on a bad body.
-    """
+    # Persist a verdict for (branch, sha). Returns (record, written).
+    # A standing verdict that refuses this one (a deterministic or worker verdict against a person's) comes back with written False: nothing is written and nothing is announced.
+    # Raises ValueError on a bad body; VerdictStoreCorruptError when the store cannot be parsed (the file is left as it was) or the entry is not in the file after the write.
     err = validate_verdict_body(verdict, reasons, source)
     if err:
         raise ValueError(err)
     if not sha:
-        raise ValueError("sha is required")
-    verdicts = load_verdicts(queue_dir)
-    per_branch = verdicts.setdefault(branch, {})
-    for name, val in (("replaces_time", replaces_time), ("supersede_reason", supersede_reason)):
+        raise ValueError('sha is required')
+    for name, val in (('replaces_time', replaces_time), ('supersede_reason', supersede_reason)):
         if val is not None and not isinstance(val, str):
-            raise ValueError(f"{name} must be a string")
-    existing = per_branch.get(sha)
-    _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
-    if existing and source == "deterministic" and existing.get("source") != "deterministic":
-        return existing, False
-    if existing and source == "worker" and existing.get("source") in HUMAN_SOURCES:
-        return existing, False
-    record = {"verdict": verdict, "reasons": list(reasons), "source": source, "verifiedAt": _now_iso()}
-    per_branch[sha] = record
-    if len(per_branch) > _KEEP_SHAS:
-        for old in sorted(per_branch, key=lambda s: per_branch[s].get("verifiedAt", ""))[:-_KEEP_SHAS]:
-            del per_branch[old]
-    save_verdicts(queue_dir, verdicts)
-    _emit_verdict_event(queue_dir, branch, sha, verdict, source)
-    return record, True
+            raise ValueError(f'{name} must be a string')
+    out = {}
+
+    def _apply(verdicts):
+        per_branch = verdicts.setdefault(branch, {})
+        existing = per_branch.get(sha)
+        _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
+        if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
+            out['record'], out['written'] = existing, False
+            return False
+        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso()}
+        per_branch[sha] = record
+        if len(per_branch) > _KEEP_SHAS:
+            for old in sorted(per_branch, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
+                del per_branch[old]
+        out['record'], out['written'] = record, True
+        return True
+
+    def _check_readback(verdicts):
+        if (verdicts.get(branch) or {}).get(sha) != out['record']:
+            raise VerdictStoreCorruptError(f'verdict for {branch} @ {sha} is not in {STORE_NAME} after the write')
+
+    _apply_verdicts_change(queue_dir, _apply, after_write=_check_readback)
+    if out['written']:
+        _emit_verdict_event(queue_dir, branch, sha, verdict, source)
+    return out['record'], out['written']
 
 
 def record_owner_merge_verdict(queue_dir, branch, sha):
@@ -208,16 +182,18 @@ def record_owner_merge_verdict(queue_dir, branch, sha):
 
 
 def clear_verdict(queue_dir, branch, sha):
-    """Drop a DETERMINISTIC record whose finding no longer holds. Never removes a chat/manual one."""
-    verdicts = load_verdicts(queue_dir)
-    rec = (verdicts.get(branch) or {}).get(sha)
-    if rec and rec.get("source") == "deterministic":
+    # Drop a DETERMINISTIC record whose finding no longer holds. Never removes a chat/manual one.
+    # Returns True when it removed something; with nothing to remove the file is not written. Raises VerdictStoreCorruptError if the store cannot be parsed.
+    def _apply(verdicts):
+        rec = (verdicts.get(branch) or {}).get(sha)
+        if not rec or rec.get('source') != 'deterministic':
+            return False
         del verdicts[branch][sha]
         if not verdicts[branch]:
             del verdicts[branch]
-        save_verdicts(queue_dir, verdicts)
         return True
-    return False
+
+    return _apply_verdicts_change(queue_dir, _apply)
 
 
 def get_verdict(queue_dir, branch, head_sha, verdicts=None):

@@ -90,6 +90,9 @@ def api_git_record_branch_verdict(branch):
     try:
         record, written = bv.record_verdict(qdir, branch, head_sha, verdict, reasons, source,
                                             replaces_time=body.get("replaces_time"), supersede_reason=body.get("supersede_reason"))
+    except bv.VerdictStoreCorruptError as e:
+        # Store cannot be parsed -> leave it byte-identical, answer 500 with the reason.
+        return jsonify({"succeeded": False, "reason": str(e)}), 500
     except bv.VerdictSupersedeRefused as e:
         return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
     except ValueError as e:
@@ -217,6 +220,9 @@ def api_git_record_branch_verdicts_batch():
         try:
             record, written = bv.record_verdict(item_qdir, branch, head_sha, verdict, reasons, source,
                                                 replaces_time=item.get("replaces_time"), supersede_reason=item.get("supersede_reason"))
+        except bv.VerdictStoreCorruptError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
+            continue
         except bv.VerdictSupersedeRefused as e:
             results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
             continue
