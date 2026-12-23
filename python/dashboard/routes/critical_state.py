@@ -9,13 +9,14 @@ POST takes {"type": "task" | "feature", "id": "<task id or feature slug>", "by":
 added (or already listed, unchanged); 409 with {ok: false, refused: true, current, items, error} when the list is full (the error names every listed
 item so the page shows what to clear); 409 with {ok: false, refused: true, suggested: true, error} when the caller is not the owner (the item is
 recorded as a suggestion); 400 for an unusable body.
-POST /api/critical/clear with {"id": "<task id or feature slug>"} removes that one item and answers {ok: true, cleared: the removed item}. An id is
-required (400 without one). An id that is not on the list is still ok with cleared null.
+POST /api/critical/clear with {"id": "<task id or feature slug>"} removes that one item and answers {ok: true, cleared: the removed item}. An id removes that one item; {"all": true} with no id removes every item. Any other body is 400 and the runner is not run.
+An id that is not on the list is still ok with cleared null.
 
 The rules live in src/critical-state.js only: every route runs `node src/critical-state.js <command>`, so the two languages cannot drift. Lanes read
 the list at their claim tick; nothing here polls or keeps a timer, and nothing here switches a lane on or changes what a lane may claim.
 """
 import json
+import logging
 import os
 import re
 import subprocess
@@ -24,6 +25,8 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 critical_state_bp = Blueprint("critical-state-bp", __name__)
+logger = logging.getLogger(__name__)
+NO_TARGET = 'clear needs "id" in the body, or "all": true to clear every item'
 
 CRITICAL_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "critical-state.js"
 NODE_TIMEOUT_S = 15
@@ -94,13 +97,14 @@ def set_critical(body, run=None):
 
 
 def clear(ident, run=None):
-    """Remove the item with this id from the list.
+    """Remove the item with this id from the list, or every item when ident is None.
 
     The JS side answers {ok, cleared} where cleared is the removed item or null
     (for an id not on the list). Returns (payload, 200) on success, (payload,
     500) when the JS command fails or answers unexpectedly.
     """
-    data, code, err = _answer(run, "clear", ident)
+    args = ("clear", ident) if ident else ("clear",)
+    data, code, err = _answer(run, *args)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500
     return data, 200
@@ -121,9 +125,20 @@ def api_critical_set():
 @critical_state_bp.route("/api/critical/clear", methods=["POST"])
 def api_critical_clear():
     body = request.get_json(silent=True)
-    ident = body.get("id") if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        body = {}
+    ident = body.get("id")
     ident = ident.strip() if isinstance(ident, str) else ""
-    if not ID_RE.fullmatch(ident):
-        return jsonify({"ok": False, "error": "id is needed: a task id or a feature slug"}), 400
-    payload, code = clear(ident)
+    by = body.get("by")
+    by = by.strip()[:80] if isinstance(by, str) and by.strip() else "unset"
+    if ident:
+        if not ID_RE.fullmatch(ident):
+            return jsonify({"ok": False, "error": "id is needed: a task id or a feature slug"}), 400
+        mode, target = "id", ident
+    elif body.get("all") is True:
+        mode, target = "all", None
+    else:
+        return jsonify({"ok": False, "error": NO_TARGET}), 400
+    payload, code = clear(target)
+    logger.info("critical clear mode=%s target=%s by=%s result=%s", mode, target or "all", by, "ok" if code == 200 else "error")
     return jsonify(payload), code
