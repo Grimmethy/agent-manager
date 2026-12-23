@@ -51,6 +51,18 @@ that the thing to remove.)
 | `provider` | no | `ollama` (default), `cloud` or `script`. A **cloud lane** points at the cloud-providers gateway instead of a GPU and takes an optional `taskClasses` allowlist (see the `taskClasses` row; absent = any task source); it also requires `preempt` `never`, cannot have `reviewer: true`, and ignores `numCtx` / `numBatch`. Billing is the subscription adapter only (`claude-subscription` provider, no API key); the dial (`src/cloud-dial.js`) controls how many cloud lanes run. See `docs/agents/cloud-lane.md` A **script lane** (`script`, 2026-11-02) runs a script handler instead of a model: it is bounded like a cloud lane (non-empty `taskClasses`, `preempt` `never`, no reviewer, `numCtx`/`numBatch` ignored), `model` is optional (default `script`), and `ollamaUrl` is the service the script talks to; it is never health-probed, Forge-leased or offered to chat. |
 | `slow` | no | `true` for a categorically slower endpoint (the P40 is the model case): longer per-call timeout ceiling and watchdog zombie threshold, so a slow-but-alive lane is not killed mid-call. Default `false` |
 
+## Preliminary size check and Haiku lanes
+
+The preliminary size check runs before a draft and may split a too-large task. It is decided per lane by the lane's `model`:
+
+- **Haiku-family lanes skip it.** A lane whose model starts with `AGENT_MANAGER_SIZE_CHECK_SKIP_MODEL_PREFIX` (default `claude-haiku`) drafts the task whole. The match is a prefix match on the model string, not a substring or lane-name match, so a local model whose name merely contains "haiku" is still checked.
+- **Local lanes keep the check.**
+- **`AGENT_MANAGER_PRELIMINARY_DECOMPOSE=false`** still turns the check off for every lane.
+- **The split after a failed or too-large attempt still applies** to Haiku lanes. The skip covers only the preliminary check, so a redo after a rejected split still runs.
+- **Every skip is recorded** in `pipeline-history.log` as a `size-check-skipped` event with fields `taskId`, `laneId`, `model` and `reason`.
+
+The decision lives in `src/lib/size-check-policy.js` (`decideSizeCheck`). Until the draft gate calls it, the preliminary check still follows only the global switch, so this describes the target behavior.
+
 ## Behaviours worth knowing
 
 - **Fail closed.** A bad file, or an entry with a missing/invalid field, never creates a lane (and never widens one); the problem is written to
