@@ -193,7 +193,7 @@ function registeredFor(stalled, ctx) {
   const want = String(stalled.project || '').trim();
   if (!want) return null;
   const same = (p) => Boolean(p) && path.resolve(p) === path.resolve(want);
-  const projects = ctx.projects || require('./pool-projects.js').registeredProjects();
+  const projects = ctx.projects || require('./pool-projects.js').registeredProjects({ active: {} });
   return projects.find((p) => p && (same(p.pipelineDir) || same(p.repoRoot))) || null;
 }
 
