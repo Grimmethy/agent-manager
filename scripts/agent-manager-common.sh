@@ -606,9 +606,9 @@ acquire_single_flight_lock() {
 
     # Am I at the head of the line?
     local head
-    head="$(ls "$queue_dir" 2>/dev/null | grep -E '^[0-9]{20}\.' | LC_ALL=C sort | head -n1)"
+    head="$(am_single_flight_head "$queue_dir")"
     if [[ -n "$head" && "$head" != "$ticket_name" ]]; then
-      sleep 0.5
+      sleep 0.5  # poll-ok: queue poll cadence (re-reads the head each tick), not a retry loop
       continue
     fi
 
@@ -637,6 +637,41 @@ acquire_single_flight_lock() {
     printf '[single-flight] lock acquisition timed out after %ss waiting for lock '\''%s'\'' (never reached the head of the FIFO queue)\n' "$timeout_secs" "${key:-(default)}" >&2
     return 1
   fi
+  return 0
+}
+
+# am_single_flight_head <qdir> -> prints the head ticket name of a single-flight queue, or nothing when the queue is empty. The head is the lowest rank, then the
+# oldest name, over names matching ^[0-9]{20}\. ; a ticket whose rank text is empty, unreadable or non-integer counts as rank 2. Other copy of this rule: queueHead(qdir)
+# in src/single-flight-lock.js (the reference) -- keep the two in step. Builtins only, no forks per tick: nullglob and LC_ALL are saved and restored.
+am_single_flight_head() {
+  local qdir="$1" f base text rank sign t
+  local best="" best_rank=0
+  local had_lc="${LC_ALL+set}" old_lc="${LC_ALL-}" saved_nullglob
+  saved_nullglob="$(shopt -p nullglob)"
+  shopt -s nullglob
+  LC_ALL=C
+  for f in "$qdir"/*; do
+    base="${f##*/}"
+    [[ "$base" =~ ^[0-9]{20}\. ]] || continue
+    text=""
+    if [[ -r "$f" ]]; then
+      { text="$(<"$f")"; } 2>/dev/null || text=""
+    fi
+    text="${text#"${text%%[![:space:]]*}"}"
+    text="${text%"${text##*[![:space:]]}"}"
+    rank=2
+    if [[ "$text" =~ ^[+-]?[0-9]+$ ]]; then
+      sign=""; t="$text"
+      if [[ "$t" == -* ]]; then sign="-"; t="${t#-}"; elif [[ "$t" == +* ]]; then t="${t#+}"; fi
+      rank=$(( ${sign}10#${t} ))
+    fi
+    if [[ -z "$best" ]] || (( rank < best_rank )) || { (( rank == best_rank )) && [[ "$base" < "$best" ]]; }; then
+      best="$base"; best_rank="$rank"
+    fi
+  done
+  eval "$saved_nullglob"
+  if [[ -n "$had_lc" ]]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+  [[ -z "$best" ]] || printf '%s\n' "$best"
   return 0
 }
 
