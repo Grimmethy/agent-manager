@@ -112,23 +112,39 @@ function clearLeasedTo(taskId, nodeId, pipelineDirs) {
   }
 }
 
-// Every task record (*.json) under the pipeline directories, for the orphan check. An unreadable file is logged and skipped.
-function readPipelineTasks(pipelineDirs) {
-  const tasks = [];
-  const walk = (dir) => {
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { console.error(`settle: cannot read ${dir}`, e); return; }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) { walk(full); continue; }
-      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
-      try {
-        const rec = JSON.parse(fs.readFileSync(full, 'utf8'));
-        if (rec && typeof rec === 'object') tasks.push(rec);
-      } catch (e) { console.error(`settle: cannot read ${full}`, e); }
-    }
+// The task records for the orphan check: every *.json under <pipelineDir>/queue, in the folders of queue other than done and worklogs, and one level below
+// drafting (queue/drafting/<lane>/). Nothing outside queue is opened. One file is read at a time, so a heartbeat is answered between two reads. Only a file whose
+// text names leasedTo is parsed, and only { id, taskId, leasedTo } of it is kept. A missing queue folder is skipped in silence; an unreadable or unparseable file is
+// logged with its path and skipped.
+async function readPipelineTasks(pipelineDirs, readText = (file) => fs.promises.readFile(file, 'utf8')) {
+  const listDir = async (dir) => {
+    try { return await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { if (e.code !== 'ENOENT') console.error(`settle: cannot read ${dir}`, e); return []; }
   };
-  for (const dir of pipelineDirs) walk(dir);
+  const jsonIn = (dir, entries) => entries.filter((ent) => ent.isFile() && ent.name.endsWith('.json')).map((ent) => path.join(dir, ent.name));
+  const files = [];
+  for (const pipelineDir of pipelineDirs) {
+    const queue = path.join(pipelineDir, 'queue');
+    for (const ent of await listDir(queue)) {
+      if (!ent.isDirectory() || ent.name === 'done' || ent.name === 'worklogs') continue;
+      const folder = path.join(queue, ent.name);
+      if (ent.name !== 'drafting') { files.push(...jsonIn(folder, await listDir(folder))); continue; }
+      for (const lane of await listDir(folder)) {
+        if (!lane.isDirectory()) continue;
+        const laneDir = path.join(folder, lane.name);
+        files.push(...jsonIn(laneDir, await listDir(laneDir)));
+      }
+    }
+  }
+  const tasks = [];
+  for (const file of files) {
+    let text;
+    try { text = await readText(file); } catch (e) { console.error(`settle: cannot read ${file}`, e); continue; }
+    if (!text.includes('leasedTo')) continue;
+    try {
+      const rec = JSON.parse(text);
+      if (rec && typeof rec === 'object' && rec.leasedTo != null) tasks.push({ id: rec.id, taskId: rec.taskId, leasedTo: rec.leasedTo });
+    } catch (e) { console.error(`settle: cannot read ${file}`, e); }
+  }
   return tasks;
 }
 
@@ -240,6 +256,8 @@ function createServer({
     return send(res, 200, { ok: true, ...entry });
   };
 
+  // A pass that is still reading the task files blocks the next orphan read (orphanReading), so the reads never stack.
+  let orphanReading = false;
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
   const onDue = () => { runSettlePass('timer'); };
   const runSettlePass = async (via) => {
@@ -283,14 +301,15 @@ function createServer({
     // The orphan report reads every task record of every pipeline (about 33,000 files on wok, 20,000 of them in agent-manager's done/) and only logs. On the claim
     // path it held each claim for ~65 s on wok's loaded disk (2026-12-10), past the node's 30 s bound, while wok still lent the task: three carries ended up leased to
     // a node that never received them. It runs on the settle timer only; a claim reads no task files for it.
-    if (via !== 'claim') try {
-      for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
+    if (via !== 'claim' && !orphanReading) try {
+      orphanReading = true;
+      for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(await readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
         console.log(`settle: orphan leasedTo taskId=${o.taskId} node=${o.node}`);
       }
     } catch (e) {
       counts.failed += 1;
       console.error('settle: orphan check failed', e);
-    }
+    } finally { orphanReading = false; }
     console.log(`settle: settled=${counts.settled} reclaimed=${counts.reclaimed} renewed=${counts.renewed} failed=${counts.failed} via=${via}`);
     return counts;
   };
@@ -440,4 +459,4 @@ if (require.main === module) {
   listenWithRetry(server, port, host);
 }
 
-module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry };
+module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry, readPipelineTasks };

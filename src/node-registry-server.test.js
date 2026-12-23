@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { createServer, normalizeIp, bearer } = require('./node-registry-server.js');
+const { createServer, normalizeIp, bearer, readPipelineTasks } = require('./node-registry-server.js');
 const { registerNode, loadNodes } = require('./node-registry.js');
 const { setPause } = require('./worker-switch.js');
 
@@ -433,7 +433,7 @@ test('a /claim runs the settle pass without the orphan report; the report stays 
   assert.ok(lines.some((l) => /settle: .* via=claim/.test(l)), lines.join('\n'));
   assert.equal(lines.some((l) => /orphan leasedTo/.test(l)), false, lines.join('\n'));
   const src = fs.readFileSync(path.join(__dirname, 'node-registry-server.js'), 'utf8');
-  assert.match(src, /if \(via !== 'claim'\) try \{\n\s+for \(const o of withoutLiveDispatchClaims\(findOrphanedLeasedTo\(readPipelineTasks\(pipelineDirs\)/);
+  assert.match(src, /if \(via !== 'claim' && !orphanReading\) try \{\n\s+orphanReading = true;\n\s+for \(const o of withoutLiveDispatchClaims\(findOrphanedLeasedTo\(await readPipelineTasks\(pipelineDirs\)/);
 });
 
 test('/claim reads a pipeline list given as a function again on every claim, and keeps the last list when the function throws', async () => {
@@ -449,6 +449,72 @@ test('/claim reads a pipeline list given as a function again on every claim, and
     await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.deepEqual(seen, [['/p/a'], ['/p/a', '/p/b'], ['/p/a', '/p/b']]);
   } finally { await s.close(); }
+});
+
+// --- the orphan read of a settle pass: queue folders only, one file at a time, a heartbeat answered between two reads ---
+
+function pipeWith(records) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'reg-queue-read-'));
+  for (const [rel, obj] of records) {
+    fs.mkdirSync(path.dirname(path.join(pipe, rel)), { recursive: true });
+    fs.writeFileSync(path.join(pipe, rel), JSON.stringify(obj));
+  }
+  return pipe;
+}
+
+test('the orphan read opens only queue records of pending, blocked and drafting lanes, parses the leasedTo ones and keeps id, taskId, leasedTo', async () => {
+  const pipe = pipeWith([
+    ['queue/pending/p1.json', { id: 'p1', taskId: 'p1', leasedTo: 'grimm', title: 'x' }],
+    ['queue/blocked/b1.json', { id: 'b1', taskId: 'b1', leasedTo: 'grimm' }],
+    ['queue/drafting/lane-a/d1.json', { id: 'd1', taskId: 'd1', leasedTo: 'grimm' }],
+    ['queue/drafting/lane-a/d2.json', { id: 'd2', taskId: 'd2' }],
+    ['queue/done/dn.json', { id: 'dn', taskId: 'dn', leasedTo: 'grimm' }],
+    ['queue/worklogs/w.json', { id: 'w', taskId: 'w', leasedTo: 'grimm' }],
+    ['outside/o.json', { id: 'o', taskId: 'o', leasedTo: 'grimm' }],
+  ]);
+  const opened = [];
+  const readText = (file) => { opened.push(path.relative(pipe, file)); return fs.promises.readFile(file, 'utf8'); };
+  try {
+    const rows = await readPipelineTasks([pipe], readText);
+    assert.deepEqual(rows.map((r) => r.taskId).sort(), ['b1', 'd1', 'p1']);
+    assert.deepEqual(rows.find((r) => r.taskId === 'p1'), { id: 'p1', taskId: 'p1', leasedTo: 'grimm' });
+    assert.deepEqual(opened.sort(), ['queue/blocked/b1.json', 'queue/drafting/lane-a/d1.json', 'queue/drafting/lane-a/d2.json', 'queue/pending/p1.json']);
+  } finally { fs.rmSync(pipe, { recursive: true, force: true }); }
+});
+
+test('a heartbeat is answered between two reads of a settle pass over 500 records', async () => {
+  const records = Array.from({ length: 500 }, (_, i) => [`queue/pending/r${i}.json`, { id: `r${i}`, taskId: `r${i}`, leasedTo: 'grimm' }]);
+  const pipe = pipeWith(records);
+  const s = await start();
+  let reads = 0;
+  let answer = null;
+  const readText = async (file) => {
+    reads += 1;
+    if (reads === 250) { const r = await s.post({ id: 'grimm', state: 'up' }, s.auth); answer = { status: r.status, readsWhenAnswered: reads }; }
+    return fs.promises.readFile(file, 'utf8');
+  };
+  try {
+    const rows = await readPipelineTasks([pipe], readText);
+    assert.deepEqual(answer, { status: 200, readsWhenAnswered: 250 });
+    assert.equal(rows.length, 500);
+    assert.equal(reads, 500);
+  } finally { await s.close(); fs.rmSync(pipe, { recursive: true, force: true }); }
+});
+
+test('an unreadable record is logged with its path and the other records are still reported', async () => {
+  const pipe = pipeWith([
+    ['queue/pending/p1.json', { id: 'p1', taskId: 'p1', leasedTo: 'grimm' }],
+    ['queue/pending/p2.json', { id: 'p2', taskId: 'p2', leasedTo: 'grimm' }],
+  ]);
+  const readText = (file) => { if (file.endsWith('p1.json')) return Promise.reject(new Error('EIO')); return fs.promises.readFile(file, 'utf8'); };
+  const errs = [];
+  const err = console.error;
+  console.error = (...a) => { errs.push(a.join(' ')); };
+  try {
+    const rows = await readPipelineTasks([pipe], readText);
+    assert.deepEqual(rows.map((r) => r.taskId), ['p2']);
+    assert.ok(errs.some((l) => l.includes('settle: cannot read') && l.includes('p1.json')), errs.join('\n'));
+  } finally { console.error = err; fs.rmSync(pipe, { recursive: true, force: true }); }
 });
 
 test('a claim whose connection closed while the settle pass ran lends nothing', async () => {
