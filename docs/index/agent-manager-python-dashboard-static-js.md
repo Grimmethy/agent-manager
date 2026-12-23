@@ -254,6 +254,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/triggers-tab.js` -- Renders the Triggers tab in the dashboard, turning the gpu-broker's memory-pressure journal into episode, offender, daily, and reason views for optimisation.
 - `python/dashboard/static/js/triggers-tab.test.js` -- Its test file checks that the Triggers dashboard tab renders memory-pressure episodes, durations, empty states, escaping and wiring in the page.
 
+## unlaunched
+
+- `python/dashboard/static/js/unlaunched-workers-panel.js` -- The file is a JavaScript script that builds and repaints a "Built, not running" card for the Workers tab, fetching data from /api/workers/unlaunched.
+- `python/dashboard/static/js/unlaunched-workers-panel.test.js` -- This file is a Node.js test suite that loads unlaunched-workers-panel.js in a sandboxed VM with a stubbed fetch and checks its HTML rendering, error handling, and wiring in index.html and workers-tab.js.
+
 ## verifier
 
 - `python/dashboard/static/js/verifier-worker-panel.js` -- Browser-side string builders for the Workers tab card that shows the branch verifier's mode, watchdog trigger state, today's verdicts, and its on/off switch.
@@ -295,8 +300,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/workers-render-signature.js` -- Defines a browser script that skips redrawing the Workers tab when the displayed data is unchanged, ignoring age-only fields.
 - `python/dashboard/static/js/workers-render-signature.test.js` -- Test file for the Workers tab render-signature logic, checking that poll or event redraws are skipped only when the displayed page is unchanged (ADR-0024).
 - `python/dashboard/static/js/workers-tab-assignable.test.js` -- Tests that the Workers-tab assign-task UI is hidden for worker cards with assignable:false while still shown for other workers and hidden for non-workers, via the canAssignTask function in workers-tab.js.
+- `python/dashboard/static/js/workers-tab-critical.test.js` -- A JavaScript test file that uses Node's built-in test runner to check the FF-28 critical-lines rendering in renderWorkers, covering a success case, an unreachable route fallback, and a missing renderer fallback.
 - `python/dashboard/static/js/workers-tab-site-pause.test.js` -- Tests for the dashboard's site-pause lane card, checking that the paused status shows the last-visit time, the resume-at time, and no resume button.
-- `python/dashboard/static/js/workers-tab.js` -- This file is a browser JavaScript module for a Workers tab that renders per-instance worker cards, recent-task and run-log lists, and stale-heartbeat timers, and provides functions to set worker models and assign tasks.
+- `python/dashboard/static/js/workers-tab.js` -- This file is a browser JavaScript module that defines functions for a Workers tab, including setting worker models and tasks, rendering task and run-log lists, and toggling worker card expansion.
 
 ## workflow
 

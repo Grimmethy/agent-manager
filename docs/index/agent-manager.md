@@ -46,8 +46,8 @@
 - [[doc/index/agent-manager-python-dashboard|python/dashboard/]] -- 303 files
 - [[doc/index/agent-manager-python-dashboard-routes|python/dashboard/routes/]] -- 76 files
 - [[doc/index/agent-manager-python-dashboard-routes-tests|python/dashboard/routes/tests/]] -- 1 file
-- [[doc/index/agent-manager-python-dashboard-static|python/dashboard/static/]] -- 1 file
-- [[doc/index/agent-manager-python-dashboard-static-js|python/dashboard/static/js/]] -- 196 files
+- [[doc/index/agent-manager-python-dashboard-static|python/dashboard/static/]] -- 3 files
+- [[doc/index/agent-manager-python-dashboard-static-js|python/dashboard/static/js/]] -- 199 files
 - [[doc/index/agent-manager-python-dashboard-static-js-lib|python/dashboard/static/js/lib/]] -- 7 files
 - [[doc/index/agent-manager-python-dashboard-static-js-test|python/dashboard/static/js/test/]] -- 2 files
 - [[doc/index/agent-manager-python-dashboard-static-js-work-queue|python/dashboard/static/js/work-queue/]] -- 8 files
@@ -56,14 +56,14 @@
 - [[doc/index/agent-manager-python-dashboard-tests|python/dashboard/tests/]] -- 51 files
 - [[doc/index/agent-manager-python-tests|python/tests/]] -- 5 files
 - [[doc/index/agent-manager-python-visualize-assets|python/visualize_assets/]] -- 17 files
-- [[doc/index/agent-manager-scripts|scripts/]] -- 189 files
+- [[doc/index/agent-manager-scripts|scripts/]] -- 192 files
 - [[doc/index/agent-manager-scripts-lib|scripts/lib/]] -- 7 files
 - [[doc/index/agent-manager-scripts-p40-vm-memory|scripts/p40-vm-memory/]] -- 6 files
 - [[doc/index/agent-manager-scripts-p40-vm-memory-fixtures|scripts/p40-vm-memory/fixtures/]] -- 1 file
 - [[doc/index/agent-manager-scripts-p40-vm-memory-guest|scripts/p40-vm-memory/guest/]] -- 1 file
 - [[doc/index/agent-manager-scripts-ssh|scripts/ssh/]] -- 1 file
 - [[doc/index/agent-manager-scripts-systemd|scripts/systemd/]] -- 5 files
-- [[doc/index/agent-manager-src|src/]] -- 1291 files
+- [[doc/index/agent-manager-src|src/]] -- 1301 files
 - [[doc/index/agent-manager-src-apply|src/apply/]] -- 1 file
 - [[doc/index/agent-manager-src-browser-service|src/browser-service/]] -- 5 files
 - [[doc/index/agent-manager-src-config|src/config/]] -- 2 files
@@ -97,7 +97,7 @@
 - [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 41 files
 - [[doc/index/agent-manager-src-wok|src/wok/]] -- 1 file
 - [[doc/index/agent-manager-src-workers|src/workers/]] -- 3 files
-- [[doc/index/agent-manager-test|test/]] -- 196 files
+- [[doc/index/agent-manager-test|test/]] -- 197 files
 - [[doc/index/agent-manager-test-fixtures-manifest-tab-example-plugin|test-fixtures/manifest-tab-example-plugin/]] -- 1 file
 - [[doc/index/agent-manager-test-fixtures-manifest-tab-example-plugin-ui|test-fixtures/manifest-tab-example-plugin/ui/]] -- 1 file
 - [[doc/index/agent-manager-test-corpus|test/corpus/]] -- 2 files
