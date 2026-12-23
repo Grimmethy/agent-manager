@@ -717,7 +717,7 @@ function buildNoOriginHoldText(repo) {
   return `Hold: no origin remote in ${repoLabel} -- cannot apply without an origin remote.`;
 }
 
-function holdRepoForDirtyClone(result, repo) {
+function holdRepoForDirtyClone(result, repo, writer) {
   repo = repo || result.applyRepoRoot || getConfig().applyRepoRoot;
   if (!repo) return false;
   if (!getRepoApplyHold(repo)) {
@@ -725,14 +725,20 @@ function holdRepoForDirtyClone(result, repo) {
     const noOrigin = !!result.noOrigin;
     const reason = noOrigin ? 'no-origin-remote' : 'unattributable-dirt';
     const hold = noOrigin ? buildNoOriginHoldText(repo) : buildDirtyHoldText(files, repo);
-    setRepoApplyHold(repo, { reason, files, hold });
+    setRepoApplyHold(repo, { reason, files, hold, writer });
   }
   return true;
 }
 
+// Identity recorded on a dirty-clone hold: the task id when the task has one, otherwise an
+// explicit unattributable marker so the hold shows the gap instead of hiding it.
+function dirtyCloneWriter(task) {
+  return task && task.id ? `task:${task.id}` : 'unattributable:no-task-id';
+}
+
 function recordApplyOutcome(task, result) {
   if (!result.succeeded && DIRTY_CLONE_RE.test(String(result.reason || ''))) {
-    holdRepoForDirtyClone(result);
+    holdRepoForDirtyClone(result, null, dirtyCloneWriter(task));
     return 'apply-held';
   }
   // Transient remote failure (DNS or connect error, see src/lib/transient-remote-error.js): the
