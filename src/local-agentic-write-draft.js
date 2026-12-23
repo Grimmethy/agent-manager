@@ -667,6 +667,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     // least room left to write it in. decomposedFrom already links every sub-task back to
     // this parent task, so full self-containment was never actually required -- bounding
     // length here removes the exact tension that caused the truncation.
+    'If you split: copy each FAILURE STATES entry and the live-check line of the task word for word into the rawText of exactly one sub-task.',
     'If RESOLUTION: decompose -- follow it immediately with a JSON array of the sub-tasks, in exactly this shape. Each rawText should tell someone implementing just that piece what to do WITHOUT needing the original task open, but keep it to 2-4 sentences (a short paragraph, not an essay) -- a shorter sub-task that finishes beats a longer one that gets cut off:',
     '[{"title": "short imperative title", "rawText": "a 2-4 sentence description of just this piece"}, ...]',
     'You MAY add "after": N to a sub-task, where N is the 0-based index of an EARLIER sub-task in this same array, ONLY when the piece genuinely cannot start until that earlier one is merged -- e.g. it edits a file the earlier one creates. Omit "after" for pieces that can proceed independently (the common case).',

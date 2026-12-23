@@ -384,6 +384,12 @@ test('the implement prompt offers BLOCKER-TYPE: missing-prerequisite and defines
   assert.match(prompt, /BLOCKER-TYPE: infra-error/);
 });
 
+test('write tier: buildWriteAgenticPrompt holds the split-copy sentence for an ordinary task', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const p = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
+  assert.ok(p.includes('If you split: copy each FAILURE STATES entry and the live-check line of the task word for word into the rawText of exactly one sub-task.'));
+});
+
 test('write tier: buildWriteAgenticPrompt asks for real edits + targeted checks + the 4 RESOLUTION verbs', async () => {
   await withRepo(async () => {
     const { buildWriteAgenticPrompt } = freshModule();
