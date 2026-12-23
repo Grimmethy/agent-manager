@@ -153,7 +153,7 @@ function place(pipelineDir, record, fromFile, opts = {}) {
   return target;
 }
 
-function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
+function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
@@ -171,6 +171,10 @@ function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
     status: 'waiting',
     question: { fromRole: from, chatId: text(chatId), holder, state: 'waiting', filedAt: now, since: now, passes: [], answer: null },
   };
+  if (stalledTask && typeof stalledTask === 'object') {
+    const { id, project, stage, reason, critical } = stalledTask;
+    record.question.stalledTask = { id, project, stage, reason, critical };
+  }
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   place(pipelineDir, record, null, opts);
   return record;
@@ -230,7 +234,9 @@ function questionFiles(dir) {
 
 function view(record, where) {
   const q = record.question;
+  const stalled = q.stalledTask ? { stalledTask: q.stalledTask } : {};
   return {
+    ...stalled,
     id: record.id,
     title: record.title,
     body: (record.promptContext && record.promptContext.rawText) || '',
