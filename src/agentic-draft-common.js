@@ -31,6 +31,53 @@ const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'ne
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
 const GIT_TIMEOUT_MS = gitTimeoutMs();   // AGENT_MANAGER_GIT_TIMEOUT_MS overrides the 60 s default
 
+// Same pattern as src/lib/draft-context.js:332
+const BUILD_CHOICE_RE = /`[^`]+`|\boption\s+[0-9]*[A-Z0-9]\b|\b[\w-]+\.(?:js|jsx|ts|py|sh|json|html|css|md)\b/i;
+
+// Returns true when the question is a build choice (matches BUILD_CHOICE_RE) and we
+// should ask the model to choose rather than escalating to a human. Only allowed when
+// blockerType is 'design-question' or absent, and no stop pattern matches.
+function askBackAllowed(question, blockerType) {
+  if (blockerType && blockerType !== 'design-question') {
+    return false;
+  }
+  if (!BUILD_CHOICE_RE.test(question)) {
+    return false;
+  }
+  const stopPatterns = [
+    /money|cost/i,
+    /delet.*data|remov.*data/i,
+    /outsid.*system|extern.*servic/i,
+    /product.*behaviou/i,
+    /weaken.*check/i,
+    /chang.*exist.*test/i,
+    /miss.*prerequisit/i,
+  ];
+  for (const pattern of stopPatterns) {
+    if (pattern.test(question)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Builds a note to send back to the model when a build choice is detected. Quotes the
+// question and gives instructions to choose, including the stop list.
+function buildChoiceNote(question) {
+  const quoted = `"${question}"`;
+  const instructions = 'You are building this task. Choose one option and proceed. Do not ask a human for a design decision.';
+  const stopList = [
+    'Do not ask about: money or cost',
+    'Do not ask about: deleting or removing data',
+    'Do not ask about: outside system or external service',
+    'Do not ask about: product behaviour',
+    'Do not ask about: weakening a check',
+    'Do not ask about: changing an existing test',
+    'Do not ask about: missing prerequisite',
+  ].join('\n');
+  return `${quoted}\n\n${instructions}\n\nStop patterns:\n${stopList}`;
+}
+
 const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
 function runGit(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: GIT_ENV, timeout: GIT_TIMEOUT_MS });
@@ -1426,4 +1473,5 @@ module.exports = {
   lastToolFailureText,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
+  BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,
 };
