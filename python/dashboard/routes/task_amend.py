@@ -205,6 +205,27 @@ def _restore_record(record_file, amended, original):
     os.replace(tmp, record_file)
 
 
+def _check_blocks(value):
+    """Return (ids, error) for a blocks value: a list of task-id strings, trimmed, empties dropped, duplicates removed.
+
+    Same rules as src/queue-adhoc-task.js: an empty result or a malformed id is an error.
+    """
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None, "blocks must be a list of task id strings"
+    ids = []
+    for raw in value:
+        tid = raw.strip()
+        if not tid:
+            continue
+        if "/" in tid or "\\" in tid or ".." in tid or any(ch.isspace() for ch in tid):
+            return None, f"blocks id '{tid}' is not a valid task id (no '/', '\\', '..' or white space)"
+        if tid not in ids:
+            ids.append(tid)
+    if not ids:
+        return None, "blocks must name at least one task id"
+    return ids, None
+
+
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
     if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
@@ -215,7 +236,7 @@ def api_task_amend(state, task_id):
     files = body.get("files")
     if not reason:
         return jsonify({"ok": False, "error": "reason is required"}), 400
-    if not raw_text and not files:
+    if not raw_text and not files and "blocks" not in body:
         return jsonify({"ok": False, "error": "give at least one of rawText or files"}), 400
     if files is not None and not isinstance(files, list):
         return jsonify({"ok": False, "error": "files must be a list"}), 400
@@ -224,6 +245,11 @@ def api_task_amend(state, task_id):
         criteria_err = _check_criteria_lines(body.get("acceptanceCriteria"))
         if criteria_err:
             return jsonify({"ok": False, "error": criteria_err}), 400
+    blocks_ids = None
+    if "blocks" in body:
+        blocks_ids, blocks_err = _check_blocks(body.get("blocks"))
+        if blocks_err:
+            return jsonify({"ok": False, "error": blocks_err}), 400
 
     from routes.task import api_task_requeue, _qdir_for_request
     qdir, scope = _qdir_for_request(body)
@@ -252,6 +278,10 @@ def api_task_amend(state, task_id):
         if status != 200:
             return jsonify({"ok": False, "error": msg}), status
     _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state)
+    if blocks_ids is not None:
+        old_blocks = record.get("blocks") or []
+        record["blocks"] = blocks_ids
+        record.setdefault("history", []).append({"stage": "blocks-amended", "at": datetime.now(timezone.utc).isoformat(), "detail": f"blocks: {', '.join(old_blocks) or 'none'} -> {', '.join(blocks_ids)} ({reason})"})
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)
