@@ -331,3 +331,103 @@ test('P-2: a section-only answer after a send-back gets the P-2 line on the appe
   assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript/m);
   assert.deepEqual(task.plan.principles.map((p) => p.id).sort(), ['P-1', 'P-2']);
 });
+
+// ---- readPrinciplesFromTaskText ----
+
+test('readPrinciplesFromTaskText: empty string returns []', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText(''), []);
+});
+
+test('readPrinciplesFromTaskText: no P- lines returns []', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('Hello world\nNo principles here'), []);
+});
+
+test('readPrinciplesFromTaskText: single P- line', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('P-1'), ['P-1']);
+});
+
+test('readPrinciplesFromTaskText: multiple P- lines in order', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('P-1\nP-3\nP-7'), ['P-1', 'P-3', 'P-7']);
+});
+
+test('readPrinciplesFromTaskText: mixed content keeps only P- lines', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('Some text\nP-2\nMore text\nP-4'), ['P-2', 'P-4']);
+});
+
+test('readPrinciplesFromTaskText: malformed lines (no dash, no identifier) skipped', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('P-abc\nP-1 \nP-3'), ['P-3']);
+});
+
+test('readPrinciplesFromTaskText: duplicates preserved in order', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('P-1\nP-1\nP-2'), ['P-1', 'P-1', 'P-2']);
+});
+
+test('readPrinciplesFromTaskText: P- line with trailing text still matches', () => {
+  const { readPrinciplesFromTaskText } = require('./plan-principles.js');
+  assert.deepEqual(readPrinciplesFromTaskText('P-5: shows in tab'), ['P-5']);
+});
+
+// ---- parsePrinciplesSection with rawTaskText ----
+
+test('parsePrinciplesSection: rawTaskText adds ids not in the section', () => {
+  const { parsePrinciplesSection } = require('./plan-principles.js');
+  const r = parsePrinciplesSection('## Principles\nP-1: answer one', ['P-1', 'P-2', 'P-3'], 'P-2\nP-3');
+  assert.equal(r.found, true);
+  const ids = r.principles.map((p) => p.id).sort();
+  assert.deepEqual(ids, ['P-1', 'P-2', 'P-3']);
+  assert.equal(r.principles.find((p) => p.id === 'P-1').answer, 'answer one');
+  assert.equal(r.principles.find((p) => p.id === 'P-2').answer, '');
+  assert.equal(r.principles.find((p) => p.id === 'P-3').answer, '');
+});
+
+test('parsePrinciplesSection: rawTaskText ignored when section missing but knownIds filters', () => {
+  const { parsePrinciplesSection } = require('./plan-principles.js');
+  const r = parsePrinciplesSection('no section here', ['P-1', 'P-2'], 'P-1\nP-2\nP-99');
+  assert.equal(r.found, true);
+  const ids = r.principles.map((p) => p.id).sort();
+  assert.deepEqual(ids, ['P-1', 'P-2']);
+});
+
+test('parsePrinciplesSection: rawTaskText dedupes ids already in the section', () => {
+  const { parsePrinciplesSection } = require('./plan-principles.js');
+  const r = parsePrinciplesSection('## Principles\nP-1: from section', ['P-1', 'P-2'], 'P-1\nP-2');
+  assert.equal(r.principles.length, 2);
+  assert.equal(r.principles.find((p) => p.id === 'P-1').answer, 'from section');
+  assert.equal(r.principles.find((p) => p.id === 'P-2').answer, '');
+});
+
+// ---- readPrinciples with rawTaskText ----
+
+test('readPrinciples: rawTaskText merges with SKILL.md when file is readable', () => {
+  const { readPrinciples } = require('./plan-principles.js');
+  const read = readPrinciples({ env: { AGENT_MANAGER_PRINCIPLES_PATH: skillPath }, rawTaskText: 'P-1\nP-2\nP-99' });
+  assert.equal(read.problem, undefined);
+  const ids = read.principles.map((p) => p.id);
+  assert.ok(ids.includes('P-1'));
+  assert.ok(ids.includes('P-2'));
+  assert.ok(!ids.includes('P-99'));
+});
+
+test('readPrinciples: rawTaskText used when skill file missing', () => {
+  const { readPrinciples } = require('./plan-principles.js');
+  const read = readPrinciples({ env: { AGENT_MANAGER_PRINCIPLES_PATH: path.join(dir, 'nope.md') }, rawTaskText: 'P-1\nP-2' });
+  assert.match(read.problem, /no principles skill file/);
+  const ids = read.principles.map((p) => p.id).sort();
+  assert.deepEqual(ids, ['P-1', 'P-2']);
+});
+
+test('readPrinciples: rawTaskText used when skill file has no P-n entries', () => {
+  const emptySkill = path.join(dir, 'empty-skill.md');
+  fs.writeFileSync(emptySkill, '# Principles\nNo P- lines here.\n');
+  const { readPrinciples } = require('./plan-principles.js');
+  const read = readPrinciples({ env: { AGENT_MANAGER_PRINCIPLES_PATH: emptySkill }, rawTaskText: 'P-5' });
+  assert.match(read.problem, /has no 'P-n' entry/);
+  assert.deepEqual(read.principles.map((p) => p.id), ['P-5']);
+});
