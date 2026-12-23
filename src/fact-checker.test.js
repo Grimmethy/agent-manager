@@ -21,6 +21,48 @@ const fs = require('fs');
 const { execFileSync } = require('child_process');
 // Matching assertions compare only the matching key (type, detail); record-shape fields are checked separately.
 const brief = (list) => list.map(({ type, detail }) => ({ type, detail }));
+
+// --- printed-and-read marker exemption (2026-12-22): a capital-letter marker that the draft's
+// own added lines print (echo/printf) AND read back (a regex literal, or a line calling
+// grep/match/matchAll) is a script artifact, not a claimed value. Print and read must sit on
+// different added lines; a name only read, or only printed, stays flagged.
+const MARKER_DIFF_HEADER = [
+  'diff --git a/src/sweep-tool.js b/src/sweep-tool.js',
+  '--- a/src/sweep-tool.js',
+  '+++ b/src/sweep-tool.js',
+  '@@ -1,1 +1,4 @@',
+];
+const MARKER_GROUNDING = 'unrelated grounding text about widgets';
+function markerFieldFlags(draftText) {
+  return checkGroundedValues(draftText, MARKER_GROUNDING, null, null, new Set())
+    .filter((f) => f.type === 'ungrounded-field')
+    .map((f) => f.detail);
+}
+
+test('printed-and-read marker: SWEEP_END printed with printf and read back by a regex literal is not flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER,
+    `+const script = 'printf "SWEEP_END %s\n" 3';`,
+    '+const m = /SWEEP_END (\\d+)/.exec(out);',
+  ].join('\n');
+  assert.deepEqual(markerFieldFlags(draft), []);
+});
+
+test('printed-and-read marker: a name printed with printf but never read back stays flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+printf "FAKE_X %s\\n" 3 > out.txt'].join('\n');
+  assert.ok(markerFieldFlags(draft).includes('FAKE_X'));
+});
+
+test('printed-and-read marker: a made-up field that appears only in prose stays flagged', () => {
+  assert.ok(markerFieldFlags('The config key FAKE_PROSE_KEY sets the retry limit.').includes('FAKE_PROSE_KEY'));
+});
+
+test('printed-and-read marker: a name read back but never printed stays flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+const m = /FAKE_READ_KEY (\\d+)/.exec(text);'].join('\n');
+  const flags = checkGroundedValues(draft, MARKER_GROUNDING, null, null, new Set());
+  const hit = flags.find((f) => f.detail === 'FAKE_READ_KEY');
+  assert.ok(hit);
+  assert.equal(hit.type, 'ungrounded-field');
+});
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
