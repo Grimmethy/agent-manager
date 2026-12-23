@@ -223,3 +223,43 @@ test('end to end through reviewTask: the verifier is handed the pipeline dir run
   assert.equal(seen.pipelineDir, '/the/pipeline/dir');
   assert.equal(seen.repoRoot, repoRoot);
 });
+
+test('a diff that does not apply is blocked with the deterministic-patch-apply provider', () => {
+  const fx = stackedFixture({ withHubBranch: true });
+  try {
+    const task = Fx.task({ rawDiff: HUB_ONLY_DIFF });
+    const result = runStageOn(fx.repo, task);
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(task.verdictCause, 'diff-not-applied');
+    assert.equal(task.reviewProvider, 'deterministic-patch-apply');
+    assert.match(task.blockedReason, /does not exist in index/);
+  } finally { fx.cleanup(); }
+});
+
+test('a deterministic patch-apply block stays blocked through checkBlockSymbols with its reason', () => {
+  const fx = stackedFixture({ withHubBranch: true });
+  try {
+    const task = Fx.task({ rawDiff: HUB_ONLY_DIFF });
+    runStageOn(fx.repo, task);
+    const reason = task.blockedReason;
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review' };
+    // Stand-in for the symbol verifier: it reads 'in' from the reason and finds it on master.
+    let verifierCalls = 0;
+    const verifyFindsIn = () => { verifierCalls += 1; return { droppedClaims: [{ symbol: 'in' }], verifiedReasons: [] }; };
+    reviewTask.checkBlockSymbols(task, result, fx.repo, verifyFindsIn);
+    assert.equal(verifierCalls, 0, 'the symbol verifier is not consulted for a deterministic block');
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(task.blockedReason, reason);
+  } finally { fx.cleanup(); }
+});
+
+test('a whitespace-only diff never reaches the verify or provider path', () => {
+  const fx = stackedFixture({ withHubBranch: false });
+  try {
+    const task = Fx.task({ rawDiff: '   \n' });
+    const result = runStageOn(fx.repo, task);
+    // extractTaskDiff already drops a whitespace-only diff, so the stage never reaches precheckPatch's patch-empty branch.
+    assert.equal(result, null, 'a whitespace-only diff is not a diff: the stage does not run');
+    assert.equal(task.reviewProvider, undefined);
+  } finally { fx.cleanup(); }
+});
