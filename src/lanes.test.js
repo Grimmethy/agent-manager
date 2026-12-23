@@ -381,7 +381,7 @@ test('script: an entry with a taskClasses allowlist becomes a bounded lane carry
   assert.equal(lane.preempt, 'never');
   assert.equal(lane.reviewer, false);
   assert.equal(lane.model, 'script');
-  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7449', LOCAL_MODEL: 'script', AGENT_MANAGER_GPU_YIELD_APPS: '' });
+  assert.deepEqual(lane.env, { OLLAMA_URL: 'http://127.0.0.1:7449', LOCAL_MODEL: 'script', AGENT_MANAGER_GPU_YIELD_APPS: '', AGENT_MANAGER_LANE_PROVIDER: 'script' });
 });
 
 test('script: an explicit model is kept, an empty or non-string model drops the entry', () => {
@@ -412,7 +412,7 @@ test('script: numCtx and numBatch describe a GPU, so they are ignored (even inva
   assert.equal(lane.id, 'worker-tuner');
   assert.equal(lane.numCtx, null);
   assert.equal(lane.numBatch, null);
-  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'LOCAL_MODEL', 'OLLAMA_URL']);
+  assert.deepEqual(Object.keys(lane.env).sort(), ['AGENT_MANAGER_GPU_YIELD_APPS', 'AGENT_MANAGER_LANE_PROVIDER', 'LOCAL_MODEL', 'OLLAMA_URL']);
 });
 
 test('script: laneAllowsSource honours the allowlist (the tuning source yes, an adhoc task and unknown sources no)', () => {
@@ -537,8 +537,8 @@ test('scope: laneAllowsTask fails when raisedFrom is missing', () => {
 
 test('scope: laneAllowsTask succeeds when both match', () => {
   const lane = getLanes(withRegistry([SCOPED]))[1];
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core', raisedFrom: 'core/fix' }), true);
-  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', project: 'core', raisedFrom: 'core/another' }), true);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/fix' }, 'core'), true);
+  assert.equal(laneAllowsTask(lane, { source: 'brain_dump_sort', raisedFrom: 'core/another' }, 'core'), true);
 });
 
 test('scope: laneAllowsTask ignores scope for a reviewer lane', () => {

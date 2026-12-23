@@ -1,5 +1,12 @@
 'use strict';
 
+const { exitAliasLines } = require('./exit-alias.js');
+
+// Reads the same field the exit_code= line uses, and nothing else.
+function exitOf(call) {
+  return (call && call.result && typeof call.result === 'object') ? call.result.exitCode : undefined;
+}
+
 // Extracts recorded tool/command output from draft attempts for grounding.
 // Returns an array of strings, each describing a tool call's output (stdout, stderr,
 // exit code) tagged with the stage and tool name for traceability.
@@ -31,6 +38,10 @@ function recordedToolOutputText(draftAttempts) {
         const lines = [];
         if (result.exitCode !== undefined && result.exitCode !== null) {
           lines.push(`  tool=${tool} exit_code=${result.exitCode}`);
+          // Alias token derives from the raw tier stage only (not the 'unknown' default, not the tool name).
+          for (const line of exitAliasLines({ stage: tier.stage, toolCallLog: [call] }, exitOf)) {
+            lines.push(`  ${line}`);
+          }
         }
         if (result.stdout && typeof result.stdout === 'string' && result.stdout.trim()) {
           lines.push(`  tool=${tool} stdout:\n${result.stdout}`);

@@ -399,3 +399,15 @@ test('release also places a waiting question a lane left in done/, and leaves an
   assert.strictEqual(box.read('pending', stuck.id).terminalDisposition, undefined);
   assert.deepStrictEqual(questions.release(box.opts), []);
 });
+
+test('stalledTask is kept on the record, returned by listOpen, and absent when not given', () => {
+  const box = sandbox();
+  const st = { id: 'T1', project: '/some/project', stage: 'blocked', reason: 'waiting', critical: true };
+  const withIt = ask(box, { title: 'with stalled', stalledTask: st });
+  const without = ask(box, { title: 'without stalled' });
+  assert.deepStrictEqual(box.read('pending', withIt.id).question.stalledTask, st);
+  assert.ok(!('stalledTask' in box.read('pending', without.id).question));
+  const list = questions.listOpen(box.opts);
+  assert.deepStrictEqual(list.find((q) => q.id === withIt.id).stalledTask, st);
+  assert.ok(!('stalledTask' in list.find((q) => q.id === without.id)));
+});

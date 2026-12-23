@@ -66,6 +66,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `python/dashboard/static/js/critical-control.js` -- Provides the helper functions that compute the Critical button's label, action, and status note for a task's modal, based on which task or feature currently holds the single critical slot.
 - `python/dashboard/static/js/critical-control.test.js` -- This test file checks that the Critical button in the task detail modal shows the right state and label, and that the modal and its script load in the correct order.
+- `python/dashboard/static/js/critical-lines.js` -- The file defines functions that turn critical items and audit claims into text lines and render them into a container.
+- `python/dashboard/static/js/critical-lines.test.js` -- This file is a Node test script that checks criticalLines and renderCriticalLines output, using stubbed inputs and a stub document, and verifies the rendered lines use textContent and avoid innerHTML.
 
 ## filed
 
@@ -148,9 +150,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## pipeline
 
+- `python/dashboard/static/js/pipeline-ops-owner-batch.js` -- JavaScript code that builds HTML for an owner batch of dead-end cases grouped by cause, fetching paginated case pages from an API and escaping all displayed text.
+- `python/dashboard/static/js/pipeline-ops-owner-batch.test.js` -- A Node.js test file that runs with node --test and checks the rendering of the owner batch card, paging, escaping, and cause-tap behavior in a pipeline dashboard.
 - `python/dashboard/static/js/pipeline-ops-workers-deadend.test.js` -- Node test file that checks the dead-end register card rendering in the pipeline ops workers panel dashboard.
 - `python/dashboard/static/js/pipeline-ops-workers-overseer.test.js` -- Tests that the pipeline-ops overseer card renders four parked-item counts without a button, and that it renders nothing when no counts are configured.
-- `python/dashboard/static/js/pipeline-ops-workers-panel.js` -- Cards on the Workers tab that show status for the pipeline-ops workers (poll scout, merge-ready checker, merger, idle-cost steward, and others), built on src/worker-kit.js.
+- `python/dashboard/static/js/pipeline-ops-workers-panel.js` -- The file is a JavaScript panel of pure string-builder functions that renders status cards for pipeline-ops workers on the Workers tab.
 - `python/dashboard/static/js/pipeline-ops-workers-panel.test.js` -- This is a Node test file that checks the HTML builders for the pipeline-ops worker status panel in the dashboard's pipeline-ops-workers-panel.js script.
 - `python/dashboard/static/js/pipeline-ops-workers-yield.test.js` -- A Node.js test file that checks how the first-pass report card (the worker "yield" section) renders in pipeline-ops-workers-panel.js.
 
@@ -321,6 +325,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/memory-chip.test.js` -- Tests for the dashboard's header memory chip, its pause-length formatter, tooltip and unload-button logic, the branch-list refreshing note, and the wiring between the HTML template and JS files.
 - `python/dashboard/static/js/models-tab.js` -- Defines the Models tab in the dashboard, showing model and stage configuration plus the benchmark runner with its panel, radar chart, and results tables.
 - `python/dashboard/static/js/no-timer-redraws.test.js` -- It guards the dashboard against ADR-0024 violations by checking that every setInterval and setTimeout in the page code appears on an allow list with a stated reason.
+- `python/dashboard/static/js/profession-panel.js` -- JavaScript that renders profession rows with switch and count buttons, re-rendering on user actions or fs.watch events without timers.
 - `python/dashboard/static/js/rank-badge.js` -- Builds a display badge for a feature's rank, showing the rank number, "unranked" with a reason tooltip, or "rank not synced" as a fallback.
 - `python/dashboard/static/js/scrollbar-style.test.js` -- Node test file that checks the dashboard's index.html styles so the slim, rounded blue scrollbars stay in place and remain visible against the theme colours.
 - `python/dashboard/static/js/shared-grid.test.js` -- Automated tests that check the dashboard's shared stylesheet rules and the Unmerged Branches project banner stay on a 4px spacing grid and use the Agent Manager's 12px and 14px type sizes.

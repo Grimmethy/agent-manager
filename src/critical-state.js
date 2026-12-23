@@ -17,7 +17,7 @@
 //   - no timer. A finished item leaves the list on the claim tick that sees it (clearIfTaskFinished): a task once its record in queue/done is
 //     merged (or archived with no action), a feature once its checklist has no open item and each of its tasks is finished that way.
 //
-// CLI: node src/critical-state.js status | set-task <task id> [--by who] | set-feature <slug> [--by who] | clear [<id>] [--by who]
+// CLI: node src/critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear [<id>] [--by who]
 //      Each prints one JSON object; set exits 3 when refused. status prints { ok, critical, items, suggestions }: items = every listed item in the
 //      order added (readCriticalList), critical = items[0] or null (kept so readers of the old single-slot shape keep working), suggestions = the
 //      requests recorded but not added because the owner did not make them (readSuggestions).
@@ -27,6 +27,7 @@ const path = require('path');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
+const { assertExplicitSlotDir, logSlotChange } = require('./critical-slot-guard.js');
 
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
@@ -78,6 +79,36 @@ function lookupProject(id) {
     }
   }
   return null;
+}
+
+// Does this project's queue (pending, review or adhoc) hold the task <id>, or a hub piece of it? Same rule as lookupProject, for one named project.
+function queueHolds(pipelineDir, id) {
+  for (const sub of ['pending', 'review', 'adhoc']) {
+    const queueDir = path.join(pipelineDir, 'queue', sub);
+    let files = [];
+    try { files = fs.readdirSync(queueDir); } catch { continue; }
+    for (const f of files) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const task = JSON.parse(fs.readFileSync(path.join(queueDir, f), 'utf8'));
+        if (task && typeof task === 'object' && (task.id === id || task.hubPieceOf === id)) return true;
+      } catch { /* skip this file */ }
+    }
+  }
+  return false;
+}
+
+// One line in the slot folder's critical-claim-audit.log when a name was given and that project did not hold the id. Best-effort: a failed append
+// is reported on stderr and never blocks the set.
+function recordNamedMiss(pipelineDir, requested, found, id, setBy) {
+  const line = `requested=${requested} found=${found || 'not found'} id=${id} by=${setBy || 'none'}\n`;
+  try {
+    const file = path.join(path.dirname(statePath(pipelineDir)), AUDIT_FILE);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, line);
+  } catch (err) {
+    process.stderr.write(`critical: could not write ${AUDIT_FILE}: ${err.message}\n`);
+  }
 }
 
 function writeJson(file, value) {
@@ -159,7 +190,8 @@ function readSuggestions(pipelineDir) {
 
 // Add one item. -> { ok: true, state } or { ok: false, refused: true|false, error }. Setting a listed item again is ok and changes nothing. A request
 // that is not the owner's is recorded as a suggestion (suggested: true); an owner's request on a full list is refused and names what is listed.
-function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
+function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()) {
+  assertExplicitSlotDir(pipelineDir);
   if (!TYPES.includes(type)) return { ok: false, refused: false, error: `critical: type must be task or feature` };
   const clean = String(id || '').trim();
   if (!ID_RE.test(clean)) return { ok: false, refused: false, error: `critical: ${type === 'task' ? 'a task id' : 'a feature slug'} is needed (letters, digits, dots, dashes, underscores)` };
@@ -167,6 +199,26 @@ function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
   const state = { type, id: clean, setAt: now.toISOString(), setBy: setBy ? String(setBy).slice(0, 80) : null };
   const listed = list.find((item) => sameItem(item, state));
   if (listed) return { ok: true, state: listed, unchanged: true };
+  // The lookup runs before the owner gate (it only reads). A named project is tried first; the all-project scan is the fallback.
+  const named = type === 'task' && typeof project === 'string' && project.trim() ? project.trim() : null;
+  let lookup = null;   // { scanned, project }: only for a task that named a project, so every other answer is unchanged
+  if (type === 'task') {
+    let hit = null;
+    if (named) {
+      try { hit = require('./pool-projects.js').registeredProjects().find((p) => p.label === named) || null; } catch { hit = null; }
+    }
+    if (hit && queueHolds(hit.pipelineDir, clean)) {
+      state.project = hit.repoRoot;
+      lookup = { scanned: false, project: named };
+    } else {
+      const found = lookupProject(clean);
+      if (found) state.project = found;
+      if (named) {
+        lookup = { scanned: true, project: found || null };
+        recordNamedMiss(pipelineDir, named, found, clean, state.setBy);
+      }
+    }
+  }
   if (state.setBy !== OWNER && !(state.setBy === LOAD_SPIKE && type === 'task')) {
     writeJson(suggestionsPath(pipelineDir), [...readSuggestions(pipelineDir).filter((s) => !sameItem(s, state)), state]);
     return { ok: false, refused: true, suggested: true, error: `refused: only the owner adds critical items. ${type} ${clean} (asked by ${state.setBy || 'an unnamed caller'}) is recorded as a suggestion and was not added.` };
@@ -175,20 +227,21 @@ function setCritical({ type, id, setBy }, pipelineDir, now = new Date()) {
   if (list.length >= max) {
     return { ok: false, refused: true, current: list[0], items: list, error: `refused: the critical list is full (${list.length} of ${max}): ${list.map(describe).join('; ')}. Clear one first.` };
   }
-  if (type === 'task') {
-    const project = lookupProject(clean);
-    if (project) state.project = project;
-  }
   writeList([...list, state], pipelineDir);
-  return { ok: true, state };
+  // The slot is already changed on disk here; a failed log write throws to the caller on purpose. prevId = the head before, newId = the id this write set.
+  logSlotChange(pipelineDir, { pid: process.pid, prevId: list[0] ? list[0].id : null, newId: state.id, setBy: state.setBy });
+  return lookup ? { ok: true, state, ...lookup } : { ok: true, state };
 }
 
 // Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
 function clearCritical(pipelineDir, id) {
+  assertExplicitSlotDir(pipelineDir);
   const list = readCriticalList(pipelineDir);
   const keep = id ? list.filter((item) => item.id !== id) : [];
   const cleared = list.find((item) => !keep.includes(item)) || null;
   if (cleared || !id) writeList(keep, pipelineDir);
+  // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
+  if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: null });
   return { ok: true, cleared };
 }
 
@@ -275,13 +328,18 @@ function featureFinished(slug, queuePipelineDir) {
 // Remove every finished item from the list. A task item is looked up in the queue being claimed from, so a task of another project is removed by that
 // project's tick. Called from the claim tick with the item it holds; returns true when THAT item was removed.
 function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
+  assertExplicitSlotDir(statePipelineDir);
   if (!state || !queuePipelineDir) return false;
   const finished = readCriticalList(statePipelineDir).filter((item) => (item.type === 'task'
     ? taskFinishState(queuePipelineDir, item.id) === 'done'
     : featureFinished(item.id, queuePipelineDir)));
   if (!finished.length) return false;
   // Read again just before writing: an item the owner added while the checks ran is kept.
-  writeList(readCriticalList(statePipelineDir).filter((item) => !finished.some((f) => sameItem(f, item))), statePipelineDir);
+  const before = readCriticalList(statePipelineDir);
+  const after = before.filter((item) => !finished.some((f) => sameItem(f, item)));
+  writeList(after, statePipelineDir);
+  // Logged only when an item actually left; the slot is already changed when this line runs, a failed log throws to the caller.
+  if (after.length !== before.length) logSlotChange(statePipelineDir, { pid: process.pid, prevId: before[0] ? before[0].id : null, newId: after[0] ? after[0].id : null, setBy: null });
   return finished.some((f) => sameItem(f, state));
 }
 
@@ -304,6 +362,8 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   const [cmd, arg] = argv;
   const byIdx = argv.indexOf('--by');
   const setBy = byIdx >= 0 ? argv[byIdx + 1] : undefined;
+  const projIdx = argv.indexOf('--project');
+  const project = projIdx >= 0 ? argv[projIdx + 1] : undefined;
   const print = (o) => out(`${JSON.stringify(o)}\n`);
   if (cmd === 'status') {
     // critical = the first item (kept for consumers that only know the single slot), items = the whole list, suggestions = the non-owner requests.
@@ -318,11 +378,15 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
     return 0;
   }
   if (cmd === 'set-task' || cmd === 'set-feature') {
-    const r = setCritical({ type: cmd === 'set-task' ? 'task' : 'feature', id: arg, setBy }, pipelineDir, now());
+    if (projIdx >= 0 && (!project || project.startsWith('--'))) {
+      print({ ok: false, error: '--project needs a registered project name' });
+      return 2;
+    }
+    const r = setCritical({ type: cmd === 'set-task' ? 'task' : 'feature', id: arg, setBy, project }, pipelineDir, now());
     print(r);
     return r.ok ? 0 : (r.refused ? 3 : 2);
   }
-  print({ ok: false, error: 'usage: critical-state.js status | set-task <task id> [--by who] | set-feature <slug> [--by who] | clear' });
+  print({ ok: false, error: 'usage: critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear' });
   return 2;
 }
 

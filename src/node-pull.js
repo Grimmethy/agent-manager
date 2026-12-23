@@ -91,6 +91,21 @@ function giveUpAfterFailuresFrom(env = process.env) {
   }
 }
 
+// The marker file named by heartbeat.okMarker in the nodes config (same file and never-throws rules as giveUpAfterFailuresFrom). null when unset or unreadable.
+// A gave-up daemon watches this file and resumes on a change (resumeFromGaveUp in startDaemon).
+function okMarkerFrom(env = process.env) {
+  try {
+    const configPath = String((env && env.AGENT_MANAGER_NODES_CONFIG) || '').trim();
+    if (!configPath) return null;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const heartbeat = parsed && typeof parsed === 'object' ? parsed.heartbeat : null;
+    const marker = heartbeat && typeof heartbeat === 'object' ? heartbeat.okMarker : null;
+    return typeof marker === 'string' && marker.trim() ? marker.trim() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 // Strips the query string, fragment and user:pass@ credentials from every http(s) URL in a log line, so a token or password in a URL never reaches the log.
 function redactForLog(text) {
   return String(text).replace(/(https?:\/\/)([^\s\/?#@]*@)?([^\s?#]*)(\?[^\s#]*)?(#\S*)?/gi, (m, scheme, userinfo, rest) => scheme + rest);
@@ -226,10 +241,11 @@ async function maybeRecover(d, env, state) {
   }
 }
 
-async function pullOnce({ env = process.env, deps = {}, state = makeState() } = {}) {
+// resume: true lets exactly this one call run while state.gaveUp is set (used only by resumeFromGaveUp); the default is unchanged.
+async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false } = {}) {
   const d = resolveDeps(deps);
   d.giveUpAfter = giveUpAfterFailuresFrom(env);
-  if (state.gaveUp) return { error: 'gave up after consecutive failures', gaveUp: true };
+  if (state.gaveUp && !resume) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
     if (!claimUrl) return failure(d, state, 'AGENT_MANAGER_CLAIM_URL is not set');
@@ -403,6 +419,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   const queueWatchers = [];
   const draftWatchers = new Map();
   let safetyTimer = null;
+  let markerWatcher = null;
 
   const clear = (t) => {
     if (t) d.clearTimeout(t);
@@ -428,6 +445,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         // Gave up: no retry and no safety timer until restart or a manual trigger.
         safetyTimer = clear(safetyTimer);
         retryTimer = clear(retryTimer);
+        watchMarker();
       } else if (state.nextAllowedAt > d.now()) {
         // Error or retryAfterSec: retry only. Never a safety timer alongside it.
         safetyTimer = clear(safetyTimer);
@@ -440,6 +458,45 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         trigger();
       }
     });
+  };
+
+  // Resume from a gave-up state on a marker-file event: one fetch through pullOnce, under the in-flight guard. No timers.
+  // Success clears gaveUp and the failure count; failure leaves the daemon gave-up.
+  const resumeFromGaveUp = (source) => {
+    if (!state.gaveUp) return;
+    if (stopped || inFlight) return;
+    inFlight = true;
+    const since = state.gaveUpSince;
+    pullOnce({ env, deps: d, state, resume: true }).then((res) => {
+      inFlight = false;
+      if (stopped) return;
+      if (res && !res.error) {
+        state.gaveUp = false;
+        state.gaveUpSince = null;
+        state.consecutiveFailures = 0;
+        state.backoffMs = 0;
+        d.log(`node-pull: resumed from gave-up on ${source || 'marker event'}`);
+        // Re-enter the normal path: the same follow-up the trigger() handler does after a pull.
+        if (state.nextAllowedAt > d.now()) armRetry();
+        else armSafety();
+        if (pending) {
+          pending = false;
+          trigger();
+        }
+      } else {
+        state.gaveUp = true;
+        state.gaveUpSince = since;
+        d.log(`node-pull: resume on ${source || 'marker event'} failed; still gave up`);
+      }
+    });
+  };
+
+  // Watches the heartbeat.okMarker file once the daemon has given up; each change calls resumeFromGaveUp.
+  const watchMarker = () => {
+    if (markerWatcher || stopped) return;
+    const markerPath = okMarkerFrom(env);
+    if (!markerPath) return;
+    markerWatcher = watchDir(markerPath, 'heartbeat.okMarker', () => resumeFromGaveUp('ok-marker'));
   };
 
   const armRetry = () => {
@@ -521,6 +578,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   return {
     trigger,
     onWatch,
+    resumeFromGaveUp,
     stop() {
       stopped = true;
       debounceTimer = clear(debounceTimer);
@@ -530,6 +588,8 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         if (w && typeof w.close === 'function') w.close();
       }
       queueWatchers.length = 0;
+      if (markerWatcher && typeof markerWatcher.close === 'function') markerWatcher.close();
+      markerWatcher = null;
       for (const w of draftWatchers.values()) {
         if (w && typeof w.close === 'function') w.close();
       }

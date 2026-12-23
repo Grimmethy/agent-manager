@@ -557,7 +557,7 @@ def record_project_registry_entry(repo_root: str, pipeline_dir: str, domains_pat
         # upsert silently drop it. `pool` (docs/design-notes/idle-pool-borrowing.md) is the same kind of
         # hand-set opt-in: an idle lane may borrow work from this project; switching to the
         # project from the Project tab must not silently un-opt it.
-        for k in ("applyRepoRoot", "grepDirs", "pool"):
+        for k in ("applyRepoRoot", "grepDirs", "pool", "applyMode"):
             if prior.get(k):
                 entry[k] = prior[k]
         entries.insert(0, entry)
@@ -3391,6 +3391,16 @@ def _build_pipeline_env(raw_path: str, include_apply: bool, skip_push: bool) -> 
         remove_env_value(ENV_FILE_PATH, "AGENT_MANAGER_GREP_DIRS")
         os.environ.pop("AGENT_MANAGER_GREP_DIRS", None)
 
+    # AGENT_MANAGER_APPLY_MODE is 'dedicated' only for an exact registry applyMode of 'dedicated'
+    # (the same exact-match rule as poolEnvFor in src/pool-projects.js). Any other value, or none,
+    # clears it so a stale value cannot carry over from a previous project.
+    if existing_registration and existing_registration.get("applyMode") == "dedicated":
+        write_env_value(ENV_FILE_PATH, "AGENT_MANAGER_APPLY_MODE", "dedicated")
+        os.environ["AGENT_MANAGER_APPLY_MODE"] = "dedicated"
+    else:
+        remove_env_value(ENV_FILE_PATH, "AGENT_MANAGER_APPLY_MODE")
+        os.environ.pop("AGENT_MANAGER_APPLY_MODE", None)
+
     env_overrides = read_env_file(ENV_FILE_PATH)
     env_overrides["AGENT_MANAGER_REPO_ROOT"] = raw_path
     return {**os.environ, **env_overrides}
@@ -3579,6 +3589,7 @@ from routes.lane_idle import lane_idle_bp  # noqa: E402
 from routes.stranded_sources import stranded_sources_bp  # noqa: E402
 from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp; from routes.wikilink_card import wikilink_card_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
 from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
+from routes.unlaunched_workers import unlaunched_workers_bp  # noqa: E402
 
 app.register_blueprint(reports_bp)
 app.register_blueprint(event_stream_bp)
@@ -3602,6 +3613,7 @@ app.register_blueprint(instances_bp)
 app.register_blueprint(chat_bp)
 app.register_blueprint(internal_chat_bp)
 app.register_blueprint(plugin_proxy_bp)
+app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
 app.register_blueprint(concerns_bp)
 app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)

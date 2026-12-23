@@ -6,7 +6,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## agent
 
 - `scripts/agent-manager-common-skip.test.js` -- Tests that verify the skip argument to the bash single-flight lock bypasses the Discuss-priority backoff, while non-skip calls still block.
-- `scripts/agent-manager-common.sh` -- Shared Bash helper library, sourced by the local worker, review-runner, and queue-watcher scripts, that defines functions for DB mirroring, per-model stats, model overrides, GPU broker URL, and Ollama reachability checks.
+- `scripts/agent-manager-common.sh` -- This bash file defines shared helper functions for agent managers, including a best-effort task database mirror, per-model-call stats logging, dashboard-based model override lookup, GPU broker URL resolution, and an Ollama endpoint reachability check.
 
 ## apply
 
@@ -119,7 +119,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/local-worker-borrow.test.js` -- Integration tests that run the local-worker.sh script in a sandbox to verify that its single-tick mode and idle-pool borrowing behave correctly, without touching a real model.
 - `scripts/local-worker-cloud-dial.test.js` -- This Node test file checks that the local worker script turns cloud lanes off via a cloud-agent dial count, using sandboxed real ticks and a bash harness.
 - `scripts/local-worker-cloud-plan-limit.test.js` -- Tests that a cloud worker lane holds itself (claims no tasks, heartbeats disabled with pass "planlimit") when its gateway reports a plan limit, and otherwise ticks normally.
-- `scripts/local-worker-cloud-review.test.js` -- It is a Node test file that checks how a cloud worker reviews queued items via a fake runner before drafting, without calling any model.
+- `scripts/local-worker-cloud-review.test.js` -- This file is a Node.js test suite that runs a cloud worker's review-first tick in a temp sandbox with a fake review runner, checking when the runner is called and when the worker proceeds to draft.
 - `scripts/local-worker-dispatch.test.js` -- It's a Node test file that runs the local worker script in a sandbox to verify that a lane claims dispatch-queue entries in their own project rather than its home project.
 - `scripts/local-worker-host-pause.test.js` -- It is a Node test file that checks a local worker pauses and returns drafts to pending/ uncounted when its model host is paused.
 - `scripts/local-worker-lane-off-release.test.js` -- Test file that checks a worker script returns a draft to pending/ without a failure count when its cloud lane was switched off mid-task, while other failures still count.
@@ -197,7 +197,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/queue-watcher-required-plugins.test.js` -- Tests that the queue-watcher script's required-plugins check runs correctly on each tick, reports unmet plugins as errors, and sits before the hub-tasks sweeps.
 - `scripts/queue-watcher-slow-detach.test.js` -- Tests that verify the queue-watcher's slow scripts (staleness flag, triage, fix-signature sweep) launch detached in the background so the watchdog tick never blocks on them.
 - `scripts/queue-watcher-stale-report.test.js` -- Tests that the queue watcher's stale-task scan writes one small, non-duplicating report per stale task into a fixed log folder instead of copying whole records into new temp folders.
-- `scripts/queue-watcher.sh` -- Runs as a long-lived watchdog daemon that checks queued draft items for staleness, restarts dead processes, and coordinates background health and maintenance loops.
+- `scripts/queue-watcher.sh` -- A bash daemon that periodically checks whether draft queue items are progressing and are not stuck in a pending state after pickup.
 
 ## record
 
@@ -269,6 +269,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `scripts/test-lane-guard.js` -- Starts a guard process that kills a detached test lane's process group once the test runner dies, so the lane can't be left behind.
 - `scripts/test-lane-guard.test.js` -- Regression tests confirming that a guarded test lane is killed within 15 seconds when its SIGKILLed test runner dies, while an unguarded lane survives.
+- `scripts/test-rust-fixture-gitignore.sh` -- A bash script that checks whether fixtures/rust-fixture/.gitignore contains exactly /target and Cargo.lock, then confirms git ignores those paths and reports PASS or FAIL.
 - `scripts/test_managed_section.py` -- Unit tests for the 'refresh_managed_section' and 'write_if_changed' helpers, which replace marked text blocks and write files only when content changes.
 
 ## with

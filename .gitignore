@@ -75,6 +75,7 @@ vendor/tokenfold/core/build/
 # since this path is a hardcoded literal in reclaim-orphaned-drafts.js, not exposed via
 # getConfig() the way that test's own coverage walks.
 reclaim-log.jsonl
+stalled-task-question.log.jsonl
 # task-logs/<id>.json (src/task-log-store.js) was previously deliberately git-tracked and
 # committed alongside every applied task's real change, as a durable snapshot surviving
 # queue/ archival -- see that module's own header. RE-EVALUATED 2026-09-15, Grimmethy:

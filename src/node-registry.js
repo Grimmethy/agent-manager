@@ -74,6 +74,30 @@ function readMap(file) {
   }
 }
 
+// Strict read for single-record lookups: a missing file gives null; every other read or parse error propagates. Unlike readMap it never turns an error into an empty map.
+function readNodesFileStrict(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+  return JSON.parse(text);
+}
+
+// Returns one node record by id, or null when the nodes file is missing, the file is not an object, the id has no entry, or the entry is not an object.
+// Read and parse errors propagate to the caller. The record is the stored node record; tokens are never in it.
+function readNodeRecord(id, env = process.env) {
+  const nodes = readNodesFileStrict(path.join(nodesDir(env), 'nodes.json'));
+  if (nodes === null) return null;
+  if (typeof nodes !== 'object' || Array.isArray(nodes)) return null;
+  if (!Object.prototype.hasOwnProperty.call(nodes, id)) return null;
+  const record = nodes[id];
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  return record;
+}
+
 const loadNodes = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes.json'));
 const loadTokens = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes-tokens.json'));
 
@@ -370,4 +394,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
