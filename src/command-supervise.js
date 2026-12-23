@@ -12,6 +12,8 @@ const fs = require('node:fs');
 
 const STUCK = 'command-supervise: ended as stuck: no output and no I/O across one window';
 const ENDED_STATUS = 124;
+// Bytes the tree must have written in one window to count as progress; a timer's few bytes stay under it.
+const WRITE_FLOOR_BYTES = 4096;
 
 // /proc/<pid>/io: the four counters that move when a process reads or writes.
 function ioCounters(ioText) {
@@ -45,7 +47,30 @@ function readProgress(pid, fsImpl = fs, seen = new Set()) {
   return parts.length ? parts.join('+') : null;
 }
 
-function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readProgress, timers = { set: setTimeout, clear: clearTimeout } }) {
+// One structured reading for the supervisor: which pids the tree has and how many bytes it has written (wchar). Reads are left out: a timer that reads a few
+// bytes is not progress. -> { pids, wrote } or null when nothing can be read.
+function readTree(pid, fsImpl = fs, seen = new Set()) {
+  if (!Number.isInteger(pid) || pid <= 1 || seen.has(pid)) return null;
+  seen.add(pid);
+  let wrote = null;
+  try { const m = /^wchar:\s+(\d+)/m.exec(String(fsImpl.readFileSync(`/proc/${pid}/io`, 'utf8'))); if (m) wrote = Number(m[1]); } catch { wrote = null; }
+  const pids = wrote === null ? [] : [pid];
+  let total = wrote === null ? 0 : wrote;
+  for (const k of childPids(pid, fsImpl)) { const r = readTree(k, fsImpl, seen); if (r !== null) { pids.push(...r.pids); total += r.wrote; } }
+  return pids.length ? { pids, wrote: total } : null;
+}
+
+// Did this window advance? Printed output, a different set of processes (one started or ended), or at least WRITE_FLOOR_BYTES written since the last window.
+// A few bytes moved by a process's own timer is not progress.
+function advanced(last, now) {
+  if (last === null) return true;
+  if (now.bytes !== last.bytes) return true;
+  if (now.pids !== last.pids) return true;
+  return now.wrote - last.wrote >= WRITE_FLOOR_BYTES;
+}
+
+function supervise({ command, args, windowMs, out = process.stdout, err = process.stderr, spawn = childProcess.spawn, read = readTree, timers = { set: setTimeout, clear: clearTimeout } }) {
+  read = read || readTree;
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let bytes = 0;
@@ -56,8 +81,9 @@ function supervise({ command, args, windowMs, out = process.stdout, err = proces
     // poll-ok: no event says "this process stopped progressing"; one reading per window, only while this one child runs.
     const arm = () => {
       timer = timers.set(() => {
-        const now = `${bytes}|${read(child.pid)}`;
-        if (now === last) { stuck = true; child.kill('SIGKILL'); return; }
+        const r = read(child.pid);
+        const now = { bytes, pids: r ? [...r.pids].sort((a, b) => a - b).join(',') : '', wrote: r ? r.wrote : 0 };
+        if (last !== null && !advanced(last, now)) { stuck = true; child.kill('SIGKILL'); return; }
         last = now;
         arm();
       }, windowMs);
@@ -83,4 +109,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { supervise, readProgress, ioCounters, STUCK, ENDED_STATUS };
+module.exports = { supervise, readProgress, readTree, WRITE_FLOOR_BYTES, ioCounters, STUCK, ENDED_STATUS };
