@@ -164,7 +164,7 @@ worker_switch_message() {
 # spawns node; every other tick is one file test. A failure is ignored: the watchdog settles too.
 cloud_settle_pin() {
   local id="${1:-}"
-  [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 0
+  [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 0
   [[ -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
   local here out rc
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
