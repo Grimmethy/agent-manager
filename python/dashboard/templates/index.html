@@ -1338,6 +1338,7 @@ document.getElementById('main').addEventListener('click', (e) => {
 // active-tab redirect before its own first renderNav(), so the very first call below
 // already folds in any plugin-declared tab before the first paint.
 refresh();  // always -- populates counts + renders nav regardless of which tab is active
+loadNavQuickSelect();   // FF-2: one read of the tab usage on page load; Quick select stays frozen after it
 if (activeTab === 'project') enterProjectTab();
 startPageLiveUpdates();   // the event stream (live-updates.js); the old 5 s refresh only runs if the stream is unavailable
 mountPersistentSidebarPlugins();

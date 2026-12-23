@@ -25,17 +25,85 @@ const LIVE = () => [
 const allKeys = (tabs) => tabs.flatMap((x) => (x.children ? x.children : [x])).map((x) => x.key);
 const keysOf = (section) => ns.navSectionTabs(section).map((x) => x.key);
 // The tabs with no button of their own: the Work queue page has a filter for each (FF-7).
-const LINKS = [...KEYS.status, 'adhoc'];
+// FF-2: Adhoc Tasks has its own Work button now, so it is no longer link-only.
+const LINKS = [...KEYS.status];
 
-test('the live tab list becomes seven sections in the agreed order', () => {
+test('FF-2: the owner\'s fixed order: Quick select, Work, Queue, Ideas, Business, Forges, Knowledge, System', () => {
+  assert.deepEqual(ns.NAV_SECTIONS.map((s) => s.key), ['quick', 'work', 'queue', 'ideas', 'business', 'forges', 'knowledge', 'system']);
+  assert.deepEqual(ns.NAV_SECTIONS.map((s) => s.label), ['Quick select', 'Work', 'Queue', 'Ideas', 'Business', 'Forges', 'Knowledge', 'System']);
+  const sections = ns.buildNavSections(LIVE(), { quickKeys: ['workers'] });
+  assert.deepEqual(sections.map((s) => s.key), ['quick', 'work', 'queue', 'ideas', 'business', 'forges', 'knowledge', 'system']);
+  assert.equal(sections[0].defaultOpen, true, 'Quick select is open by default');
+  assert.deepEqual(ns.NAV_SECTIONS.find((s) => s.key === 'forges').subgroups.map((g) => g.key), ['create', 'practice', 'other']);
+  assert.equal(ns.NAV_SECTIONS.find((s) => s.key === 'ideas').items[0], 'brain-dump', 'Brain Dump is first in Ideas');
+});
+
+test('FF-2: Work lists Feature Forge, Grill-bot review, Unmerged Branches, Adhoc Tasks, Workers, Project as buttons; adhoc is nobody\'s link-only key', () => {
+  const work = ns.NAV_SECTIONS.find((s) => s.key === 'work');
+  assert.deepEqual(work.items.slice(0, 6), ['featureforge', 'grillbot', 'branches', 'adhoc', 'workers', 'project']);
+  assert.equal(work.linkKeys, undefined);
+  for (const def of ns.NAV_SECTIONS) assert.ok(!(def.linkKeys || []).includes('adhoc'), def.key);
+  const tabs = LIVE();
+  tabs.find((x) => x.group === 'Forges').children.push(t('featureforge'), t('grillbot'));
+  const sections = ns.buildNavSections(tabs);
+  assert.deepEqual(keysOf(sections.find((s) => s.key === 'work')), ['featureforge', 'grillbot', 'branches', 'adhoc', 'workers', 'project']);
+  const other = sections.find((s) => s.key === 'forges').subgroups.find((g) => g.key === 'other').items.map((x) => x.key);
+  assert.ok(!other.includes('featureforge') && !other.includes('grillbot'), 'not in Forges > Other');
+});
+
+test('the live tab list becomes seven sections in the agreed order (no usage: no Quick select)', () => {
   const sections = ns.buildNavSections(LIVE());
-  assert.deepEqual(sections.map((s) => s.key), ['work', 'queue', 'ideas', 'system', 'forges', 'knowledge', 'business']);
-  assert.deepEqual(sections.map((s) => s.label), ['Work', 'Queue', 'Ideas', 'System', 'Forges', 'Knowledge', 'Business']);
+  assert.deepEqual(sections.map((s) => s.key), ['work', 'queue', 'ideas', 'business', 'forges', 'knowledge', 'system']);
+  assert.deepEqual(sections.map((s) => s.label), ['Work', 'Queue', 'Ideas', 'Business', 'Forges', 'Knowledge', 'System']);
+});
+
+// --- FF-2 Quick select ---
+const NOW = Date.parse('2026-12-22T12:00:00Z');
+const day = (n) => new Date(NOW - n * 86400000).toISOString().slice(0, 10);
+
+test('pickQuickSelect: most opens over the last 7 days first, visible time only breaks ties, old days and unopened tabs left out', () => {
+  const usage = {
+    workers: { [day(0)]: { opens: 9, visibleMs: 10 } },
+    branches: { [day(1)]: { opens: 4, visibleMs: 500 }, [day(3)]: { opens: 3, visibleMs: 0 } },
+    adhoc: { [day(2)]: { opens: 7, visibleMs: 9000 } },
+    project: { [day(6)]: { opens: 5, visibleMs: 1 } },
+    hardware: { [day(0)]: { opens: 5, visibleMs: 2 } },
+    models: { [day(0)]: { opens: 1, visibleMs: 99999 } },
+    books: { [day(7)]: { opens: 100, visibleMs: 100 }, [day(0)]: { opens: 2, visibleMs: 0 } },
+    mailroom: { [day(0)]: { opens: 0, visibleMs: 50000 } },
+  };
+  const ranked = ns.pickQuickSelect(usage, NOW);
+  // adhoc 7 (9000ms) beats branches 7 (500ms) on visible time; hardware 5 (2ms) beats project 5 (1ms); books' 8-day-old 100 opens do not count.
+  assert.deepEqual(ranked, ['workers', 'adhoc', 'branches', 'hardware', 'project', 'books', 'models']);
+  assert.deepEqual(ranked.slice(0, ns.NAV_QUICK_SELECT_SIZE), ['workers', 'adhoc', 'branches', 'hardware', 'project']);
+  assert.ok(!ranked.includes('mailroom'), 'visible time alone does not make a tab quick');
+  const sections = ns.buildNavSections(LIVE(), { quickKeys: ranked });
+  assert.deepEqual(keysOf(sections[0]), ['workers', 'adhoc', 'branches', 'hardware', 'project'], 'exactly 5');
+});
+
+test('pickQuickSelect tolerates bad input', () => {
+  for (const bad of [null, undefined, 3, 'x', [], { a: null }, { a: { [day(0)]: { opens: 'many' } } }]) assert.deepEqual(ns.pickQuickSelect(bad, NOW), []);
+  assert.deepEqual(ns.pickQuickSelect({ a: { [day(0)]: { opens: 1 } } }, NaN), []);
+  assert.deepEqual(ns.pickQuickSelect({ a: { 'not-a-day': { opens: 3 }, [day(0)]: { opens: 1, visibleMs: -5 } } }, NOW), ['a']);
+});
+
+test('Quick select tabs stay in their home sections; fewer than 5 shows what there is; unknown and link-only keys are skipped', () => {
+  const sections = ns.buildNavSections(LIVE(), { quickKeys: ['nope', 'blocked', 'sparforge', 'books', 'workers', 'books'] });
+  assert.equal(sections[0].key, 'quick');
+  assert.deepEqual(keysOf(sections[0]), ['sparforge', 'books', 'workers']);
+  const by = Object.fromEntries(sections.map((s) => [s.key, keysOf(s)]));
+  assert.ok(by.forges.includes('sparforge'));
+  assert.ok(by.business.includes('books'));
+  assert.ok(by.work.includes('workers'));
+  const home = sections.slice(1).flatMap(keysOf);
+  assert.equal(home.length, new Set(home).size, 'outside Quick select every tab is placed once');
+  assert.deepEqual(ns.buildNavSections(LIVE(), { quickKeys: [] }).map((s) => s.key), ns.buildNavSections(LIVE()).map((s) => s.key));
+  assert.deepEqual(ns.buildNavSections(LIVE(), { quickKeys: ['nope'] })[0].key, 'work');
 });
 
 test('Work holds the daily tabs in order, and only Work starts open', () => {
   const sections = ns.buildNavSections(LIVE());
-  assert.deepEqual(keysOf(sections[0]), ['branches', 'workers', 'project']);
+  assert.deepEqual(keysOf(sections[0]), ['branches', 'adhoc', 'workers', 'project']);
   assert.deepEqual(sections.map((s) => s.defaultOpen), [true, false, false, false, false, false, false]);
 });
 
@@ -58,7 +126,7 @@ test('Forges is split into Create, Practice and Other; GPU Cards belongs to Syst
   assert.deepEqual(sub.other, ['uiforge', 'annieforge', 'recipeforge', 'intakereel']);
 });
 
-test('every tab appears exactly once, and the queue states and Adhoc have no button', () => {
+test('every tab appears exactly once, and the queue states have no button', () => {
   const tabs = LIVE();
   const placed = ns.buildNavSections(tabs).flatMap(keysOf);
   assert.equal(placed.length, new Set(placed).size);
@@ -98,8 +166,8 @@ test('when a key appears twice the first tab object is the one placed', () => {
 test('section membership helpers', () => {
   const sections = ns.buildNavSections(LIVE());
   assert.equal(ns.navSectionContains(sections[1], 'blocked'), true, 'a link-only tab still belongs to Queue');
-  assert.equal(ns.navSectionContains(sections[1], 'adhoc'), true);
-  assert.equal(ns.navSectionContains(sections[0], 'adhoc'), false);
+  assert.equal(ns.navSectionContains(sections[1], 'adhoc'), false);
+  assert.equal(ns.navSectionContains(sections[0], 'adhoc'), true, 'Adhoc Tasks is a Work button (FF-2)');
   assert.equal(ns.navSectionContains(sections[1], 'workers'), false);
   assert.equal(ns.navSectionContains(sections.find((s) => s.key === 'forges'), 'sparforge'), true);
 });
@@ -160,11 +228,11 @@ test('wide renderNav draws section headers with dividers; only Work is open by d
   const env = makeEnv();
   env.ctx.renderNav();
   const headers = env.appended.filter((e) => e.className === 'nav-sh');
-  assert.deepEqual(headers.map((h) => env.text(h).replace(/\d+$/, '').trim()), ['Work', 'Queue', 'Ideas', 'System', 'Forges', 'Knowledge', 'Business']);
+  assert.deepEqual(headers.map((h) => env.text(h).replace(/\d+$/, '').trim()), ['Work', 'Queue', 'Ideas', 'Business', 'Forges', 'Knowledge', 'System']);
   assert.deepEqual(headers.map((h) => h.attrs['aria-expanded']), ['true', 'false', 'false', 'false', 'false', 'false', 'false']);
   assert.equal(env.appended.filter((e) => e.className === 'nav-div').length, 6);
   const tabButtons = env.appended.filter((e) => !/^nav-/.test(e.className));
-  assert.deepEqual(tabButtons.map((b) => env.text(b)), ['branches', 'workers', 'project']);
+  assert.deepEqual(tabButtons.map((b) => env.text(b)), ['branches', 'adhoc 0 0', 'workers', 'project'], 'Adhoc Tasks is a Work button with its two counts');
 });
 
 test('the Queue header shows the count of work waiting and an attention dot while folded', () => {
@@ -269,9 +337,9 @@ test('plain labels drop the leading emoji', () => {
 test('rail entries: a divider between sections, icons for open ones, one button for folded ones', () => {
   const sections = ns.buildNavSections(LIVE());
   const entries = ns.navRailEntries(sections, (s) => s.key === 'work');
-  assert.deepEqual(entries.map((e) => e.type), ['tab', 'tab', 'tab', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section']);
-  assert.deepEqual(entries.filter((e) => e.type === 'tab').map((e) => e.tab.key), ['branches', 'workers', 'project']);
-  assert.deepEqual(entries.filter((e) => e.type === 'section').map((e) => e.section.key), ['queue', 'ideas', 'system', 'forges', 'knowledge', 'business']);
+  assert.deepEqual(entries.map((e) => e.type), ['tab', 'tab', 'tab', 'tab', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section', 'divider', 'section']);
+  assert.deepEqual(entries.filter((e) => e.type === 'tab').map((e) => e.tab.key), ['branches', 'adhoc', 'workers', 'project']);
+  assert.deepEqual(entries.filter((e) => e.type === 'section').map((e) => e.section.key), ['queue', 'ideas', 'business', 'forges', 'knowledge', 'system']);
   const allOpen = ns.navRailEntries(sections, () => true);
   assert.equal(allOpen.filter((e) => e.type === 'tab').length, LIVE().flatMap((x) => x.children || [x]).length - LINKS.length);
   assert.equal(allOpen.filter((e) => e.type === 'section').length, 0);
@@ -318,11 +386,11 @@ test('the rail: nav-rail class, a single expand button without the pill, icon bu
   assert.equal(top.children[0].attrs['aria-expanded'], 'false');
   assert.match(top.children[0].innerHTML, /M6 3l5 5-5 5/);
   const tabs = env.appended.filter((e) => /rail-btn/.test(e.className) && !/rail-section/.test(e.className));
-  assert.deepEqual(tabs.map((b) => b.title), ['branches', 'workers', 'project']);
-  assert.deepEqual(tabs.map((b) => b.attrs['aria-label']), ['branches', 'workers', 'project']);
+  assert.deepEqual(tabs.map((b) => b.title), ['branches', 'adhoc', 'workers', 'project']);
+  assert.deepEqual(tabs.map((b) => b.attrs['aria-label']), ['branches', 'adhoc', 'workers', 'project']);
   const folded = env.appended.filter((e) => /rail-section/.test(e.className));
-  assert.deepEqual(folded.map((b) => b.attrs['aria-label']), ['Open Queue', 'Open Ideas', 'Open System', 'Open Forges', 'Open Knowledge', 'Open Business']);
-  assert.deepEqual(folded.map((b) => env.text(b).replace(/\s+/g, '')), ['Q', 'I', 'S', 'F', 'K', 'B']);
+  assert.deepEqual(folded.map((b) => b.attrs['aria-label']), ['Open Queue', 'Open Ideas', 'Open Business', 'Open Forges', 'Open Knowledge', 'Open System']);
+  assert.deepEqual(folded.map((b) => env.text(b).replace(/\s+/g, '')), ['Q', 'I', 'B', 'F', 'K', 'S']);
   assert.equal(env.appended.filter((e) => e.className === 'nav-div').length, 6);
   assert.equal(env.appended.filter((e) => /nav-sh/.test(e.className)).length, 0, 'no section headers in the rail');
 });
@@ -385,8 +453,8 @@ test('with the icon module, a tab button is the line icon plus the name without 
   assert.match(branches.innerHTML, /^<span class="nav-tab-label"><svg class="nav-ic"/);
   assert.match(branches.innerHTML, /<\/svg><span>Unmerged Branches<\/span><\/span>/);
   assert.doesNotMatch(branches.innerHTML, /🌿/);
-  assert.match(tabs[1].innerHTML, /<span>Workers<\/span>/);
-  assert.equal(tabs.filter((b) => /nav-ic/.test(b.innerHTML)).length, 3);
+  assert.match(tabs[2].innerHTML, /<span>Workers<\/span>/);
+  assert.equal(tabs.filter((b) => /nav-ic/.test(b.innerHTML)).length, 4);
 });
 
 test('the adhoc tab keeps its two counts next to the icon label', () => {
@@ -410,7 +478,7 @@ test('the rail draws 20px line icons for tabs and for folded sections, and falls
   const env = makeEnv({ icons: true, tabs: EMOJI_TABS(), stored: { agentManagerNavRail: 'collapsed' } });
   env.ctx.renderNav();
   const rail = env.appended.filter((e) => /rail-btn/.test(e.className) && !/rail-section/.test(e.className));
-  assert.equal(rail.length, 3);
+  assert.equal(rail.length, 4);
   for (const b of rail) assert.match(b.innerHTML, /<span class="rail-glyph"><svg class="nav-ic"[^>]*width="20" height="20"/);
   const sections = env.appended.filter((e) => /rail-section/.test(e.className));
   assert.equal(sections.length, 6);
@@ -465,4 +533,30 @@ test('the Profession Concerns tab is in the Work group, not in System', () => {
   const system = ns.NAV_SECTIONS.find(s => s.key === 'system');
   assert.ok(work.items.includes('concerns'), 'concerns is listed under Work');
   assert.ok(!system.items.includes('concerns'), 'concerns is no longer under System');
+});
+
+test('FF-2: core-ui reads /api/nav/state once on load, freezes the ranking and draws Quick select first; a failure leaves it out', async () => {
+  const env = makeEnv();
+  const asked = [];
+  const today = new Date().toISOString().slice(0, 10);
+  env.ctx.fetchJson = async (url) => { asked.push(url); return { tabUsage: { workers: { [today]: { opens: 3, visibleMs: 1 } }, books: { [today]: { opens: 3, visibleMs: 9 } } } }; };
+  await env.ctx.loadNavQuickSelect();
+  await env.ctx.loadNavQuickSelect();
+  assert.deepEqual(asked, ['/api/nav/state'], 'fetched once');
+  env.appended.length = 0;
+  env.ctx.renderNav();
+  const headers = env.appended.filter((e) => e.className === 'nav-sh');
+  assert.equal(env.text(headers[0]), 'Quick select');
+  assert.equal(headers[0].attrs['aria-expanded'], 'true');
+  const failed = makeEnv();
+  failed.ctx.fetchJson = async () => { throw new Error('down'); };
+  failed.ctx.console = { warn() {}, error() {}, log() {} };
+  await failed.ctx.loadNavQuickSelect();
+  failed.appended.length = 0;
+  failed.ctx.renderNav();
+  assert.equal(failed.text(failed.appended.filter((e) => e.className === 'nav-sh')[0]), 'Work');
+  const src = fs.readFileSync(path.join(__dirname, 'core-ui.js'), 'utf8');
+  const fn = src.slice(src.indexOf('async function loadNavQuickSelect'), src.indexOf('function navBuildSections'));
+  assert.doesNotMatch(fn, /setInterval|setTimeout/);
+  assert.match(fs.readFileSync(path.join(__dirname, '..', '..', 'templates', 'index.html'), 'utf8'), /\nloadNavQuickSelect\(\);/);
 });

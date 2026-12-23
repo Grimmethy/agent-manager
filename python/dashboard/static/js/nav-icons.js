@@ -174,6 +174,7 @@ const NAV_TAB_ICONS = {
 
 // Section key (nav-sections.js) -> icon name, used for the folded-section buttons in the icon rail.
 const NAV_SECTION_ICONS = {
+  "quick": "zap",
   "work": "briefcase",
   "queue": "list-todo",
   "ideas": "lightbulb",
