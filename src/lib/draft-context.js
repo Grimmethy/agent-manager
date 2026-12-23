@@ -19,7 +19,7 @@ const { withLock: defaultWithLock } = require('../single-flight-lock.js');
 // Passes whose model calls each take their own GPU ticket (multi-turn tool loops); maybeLocked runs them without a whole-pass lock.
 const PER_CALL_LOCKED_PASSES = Object.freeze(new Set(['local-agentic-write']));
 const gpuArbiter = require('../gpu-arbiter.js');
-const { parseClarificationOptions, formatSubTaskProposalsForReview } = require('../agentic-draft-common.js');
+const { parseClarificationOptions, formatSubTaskProposalsForReview, BUILD_CHOICE_RE } = require('../agentic-draft-common.js');
 const { runDecomposePassIfAvailable } = require('../decompose-pass-route.js');
 const { checkDraft } = require('../fact-checker.js');
 const { resolveSourceName, getRegisteredSource } = require('../task-source-registry.js');
@@ -326,10 +326,7 @@ function ownerQuestion(response) {
   } catch { return ''; }
 }
 
-// A question that names a file, a code identifier or an "option A" asks how to build it, which is the planner's choice (owner 2026-12-13:
-// ask only for a product decision). Wording in the prompt did not stop the local model (replayed 2026-12-14), so it is asked once more. A
-// product question caught by this by mistake is asked again and still reaches the owner.
-const BUILD_CHOICE_RE = /`[^`]+`|\boption\s+[0-9]*[A-Z0-9]\b|\b[\w-]+\.(?:js|jsx|ts|py|sh|json|html|css|md)\b/i;
+
 
 // Runs the split plugin's size check and keeps what the model answered. The plugin turns a failed call into "no split", so the failure is
 // caught here: a request that could not be checked must wait, not be built uncut.
