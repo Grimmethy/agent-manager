@@ -77,6 +77,84 @@ test('write tier: disabled via the shared queue/.chat-write-tools-disabled kill 
   });
 });
 
+// --- stale-premise re-grounding (2026-12-23) ---
+function staleTask(text) {
+  return { id: 'sp1', source: 'manual', promptContext: { decomposedFrom: { pieces: [] }, rawText: text } };
+}
+function writeLines(dir, rel, lines) {
+  const abs = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, Array.from({ length: lines }, (_, i) => `// line ${i + 1}`).join('\n'));
+}
+
+test('stale premise (a): a cited line past the end goes on; the record holds stalePremiseReport', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/x.js', 10);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce the handler.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }) });
+    assert.notEqual(res.needsClarification && res.needsClarification.reason, 'stale-decompose-premise');
+    assert.match(task.stalePremiseReport.text, /^src\/x\.js: line 5000 is past the end \(10 lines\); the line moved, look for the code by name$/);
+    assert.ok(task.stalePremiseReport.at);
+  });
+});
+
+test('stale premise (b): a missing file still blocks and the open question holds the report', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/other.js', 3);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/gone.js at line 20, fix the handler.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => { throw new Error('must not run'); } });
+    assert.equal(res.blocked, true);
+    assert.equal(res.needsClarification.reason, 'stale-decompose-premise');
+    assert.match(res.needsClarification.openQuestions[0], /src\/gone\.js: not found/);
+    assert.equal(task.stalePremiseReport, undefined);
+  });
+});
+
+test('stale premise (c): a missing file together with an overshoot still blocks', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/x.js', 10);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce it. Then in src/gone.js at line 20, fix it.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => { throw new Error('must not run'); } });
+    assert.equal(res.blocked, true);
+    assert.equal(res.needsClarification.reason, 'stale-decompose-premise');
+  });
+});
+
+test('stale premise (d): a corrected re-run carries no STALE PREMISE paragraph and clears the old record', async () => {
+  // withRepo's finally runs at the first await of its callback, so this test sets and restores the env itself (two draft calls, awaited).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'law-draft-d-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test' });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try {
+    writeLines(dir, 'src/x.js', 10);
+    const adc = require('./agentic-draft-common.js');
+    const realRun = adc.runAgenticDraftInWorktree;
+    adc.runAgenticDraftInWorktree = async (_t, { runInWorktree }) => { await runInWorktree(dir, {}); return { succeeded: true, blocked: false, response: 'RESOLUTION: implemented' }; };
+    try {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const prompts = [];
+      const runPlan = async (opts) => { prompts.push(opts.prompt); return { response: 'RESOLUTION: implemented' }; };
+      const stale = staleTask('In src/x.js at line 5000, reduce the handler.');
+      await draftAdhocViaLocalAgenticWrite(stale, { runPlan });
+      assert.match(prompts[0], /STALE PREMISE/);
+      const fixed = staleTask('In src/x.js, reduce the handler.');
+      fixed.stalePremiseReport = { at: 'old', text: 'old report' };
+      await draftAdhocViaLocalAgenticWrite(fixed, { runPlan });
+      assert.doesNotMatch(prompts[1], /STALE PREMISE/);
+      assert.equal(fixed.stalePremiseReport, undefined);
+    } finally { adc.runAgenticDraftInWorktree = realRun; }
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // --- AC-13a: external-dependency feasibility gate (2026-09-06) -----------------------
 // Real field names verified against this codebase's actual task shape -- NOT task.ask/
 // task.plan (those fields don't exist anywhere here). See detectExternalDependency's
