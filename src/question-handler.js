@@ -58,7 +58,12 @@ function referencePages(q, env = process.env) {
   return pages;
 }
 
-function buildPrompt(task, page, references = [], checkAsked = false) {
+// FF-43: the read run's instruction, in place of the "use only facts above" line. It names the STALLED task's record, not the question's own id.
+function readRunLine(stalled) {
+  return `Read the STALLED task's record: id ${stalled.id}, in the queue folder ${stalled.queueDir}. That is the stalled task, not the question's own id. Read its history, its diff and the code it touches, then name the CAUSE of the stall. Do not trust the refusal text above: check it against the code. Give "evidence": the file and line, or the record's history entry, that shows the cause.`;
+}
+
+function buildPrompt(task, page, references = [], checkAsked = false, stalled = null) {
   const q = task.question;
   const trail = q.passes.map((p) => `- ${p.from} passed it to ${p.to}: ${p.reason}${p.recommendation ? `\n  Suggested answer: ${p.recommendation}` : ''}`);
   return [
@@ -85,9 +90,9 @@ function buildPrompt(task, page, references = [], checkAsked = false) {
     '- "up": nothing in the pages above settles it. Give "reason" and "recommendation" (the answer you would give).',
     'When a principle or an earlier decision above settles the question, ANSWER it and cite it. Pass it up only when nothing above settles it.',
     'If a suggested answer is above, confirm it by answering with it, or correct it by answering differently.',
-    'Use only facts written above. Do not invent numbers, dates, names or rules.',
+    ...(stalled ? [readRunLine(stalled)] : ['Use only facts written above. Do not invent numbers, dates, names or rules.']),
     ...(checkAsked ? ['The suggested answer above has a trusted kind. Also give "check": "confirmed" when it was right as it stands, or "corrected" when your answer differs in what the asker should do.'] : []),
-    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."' + (checkAsked ? ', "check": "..."' : '') + '}',
+    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."' + (stalled ? ', "evidence": "..."' : '') + (checkAsked ? ', "check": "..."' : '') + '}',
   ].join('\n');
 }
 
@@ -111,7 +116,7 @@ function checkOf(reply) {
 }
 
 // The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }, each with "check" when asked. Throws on anything else.
-function parseReply(response, checkAsked = false) {
+function parseReply(response, checkAsked = false, needEvidence = false) {
   const s = String(response || '');
   const start = s.indexOf('{');
   const end = s.lastIndexOf('}');
@@ -121,8 +126,9 @@ function parseReply(response, checkAsked = false) {
   if (kind !== OTHER_KIND && !isOwnerOnly(kind) && !TRUSTABLE.includes(kind)) throw new Error(`question worker: unknown kind "${kind}"`);
   const action = need(reply, 'action');
   const check = checkAsked ? checkOf(reply) : undefined;
-  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check };
-  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation'), check };
+  const evidence = needEvidence ? need(reply, 'evidence') : undefined;
+  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check, evidence };
+  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation'), check, evidence };
   throw new Error(`question worker: unknown action "${action}" (one of answer, up)`);
 }
 
@@ -167,6 +173,72 @@ function record(task, reply, label) {
   return 'answered';
 }
 
+// FF-43: a critical stalled task is read by the claude client, with read-only tools, before the holder decides. Each failure moves the question up; none throws.
+const NOTHING_READ = 'nothing was read';
+const READ_TOOLS = 'Read,Grep,Glob';
+const READ_CONSUMER = 'question-handler:stalled-critical';
+const FOUND_CHARS = 1500;
+
+function stalledCritical(q) {
+  const s = q.stalledTask;
+  return s && s.critical === true ? s : null;
+}
+
+function found(value) {
+  return String(value || '').trim().slice(0, FOUND_CHARS) || NOTHING_READ;
+}
+
+// The registered project whose pipeline folder (or repo) is stalledTask.project: real records carry the pipeline folder.
+function registeredFor(stalled, ctx) {
+  const want = String(stalled.project || '').trim();
+  if (!want) return null;
+  const same = (p) => Boolean(p) && path.resolve(p) === path.resolve(want);
+  const projects = ctx.projects || require('./pool-projects.js').registeredProjects();
+  return projects.find((p) => p && (same(p.pipelineDir) || same(p.repoRoot))) || null;
+}
+
+function outcomeOf(task, holder, outcome) {
+  return { outcome, summary: `${holder} ${outcome}: ${task.title}`.slice(0, 300), detail: { state: task.question.state, holder: task.question.holder } };
+}
+
+// One of the failure states: the question moves up one step, with the reason and what was found.
+function stalledUp(task, by, reason, what) {
+  const holder = task.question.holder;
+  questions.decide(task, { action: 'up', reason, recommendation: found(what) }, { by });
+  return outcomeOf(task, holder, 'passed-up');
+}
+
+async function readStalledQuestion(task, stalled, ctx, page, references) {
+  const q = task.question;
+  const model = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
+  const by = `${q.holder} (${model})`;
+  const project = registeredFor(stalled, ctx);
+  if (!project) return stalledUp(task, by, `project not registered: ${stalled.project}`, NOTHING_READ);
+  const queueDir = path.join(project.pipelineDir, 'queue');
+  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir });
+  let response;
+  try {
+    const claude = ctx.claude || require('./claude-client.js');
+    const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER });
+    response = result && result.response;
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    return stalledUp(task, by, `claude call failed: ${msg}`, msg);
+  }
+  let reply;
+  try {
+    reply = parseReply(response, asksCheck(q), true);
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    const reason = /"evidence"/.test(msg) ? `evidence missing: ${msg}` : `reply not one valid JSON object: ${msg}`;
+    return stalledUp(task, by, reason, response);
+  }
+  if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
+  else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;
+  return outcomeOf(task, q.holder, record(task, reply, model));
+}
+
+
 async function handleQuestion(task, ctx = {}) {
   if (!questions.isQuestion(task)) throw new Error('question worker: not a question record');
   const q = task.question;
@@ -177,6 +249,8 @@ async function handleQuestion(task, ctx = {}) {
   const env = ctx.env || process.env;
   const page = readRolePage(q.holder, env);
   const references = referencePages(q, env);
+  const stalled = stalledCritical(q);
+  if (stalled) return readStalledQuestion(task, stalled, ctx, page, references);
   const provider = ctx.provider || require('./model-provider.js').providerFor(task);
   const label = ctx.label || require('./model-provider.js').labelFor(task);
   const response = await provider.call({ prompt: buildPrompt(task, page, references, asksCheck(q)), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
