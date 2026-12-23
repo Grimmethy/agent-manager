@@ -605,6 +605,47 @@ function extractEchoMarkers(text) {
   return new Set([...text.matchAll(ECHO_MARKER_RE)].map((m) => m[1]));
 }
 
+// 2026-12-22 (printed-and-read marker): a capital-letter marker that the draft's own ADDED lines
+// both print (echo or printf) and read back (inside a regex literal, or on a line that calls
+// grep, match or matchAll) is a script artifact the draft defines for itself, not a claimed value.
+// The print and the read must sit on different added lines. A name that is only read, or only
+// printed, stays flagged. Context and removed lines never count.
+const MARKER_NAME_RE = /\b([A-Z][A-Z0-9]*_[A-Z0-9_]+)\b/g;
+const MARKER_PRINT_RE = /\b(?:echo|printf)\b/;
+const MARKER_READ_CALL_RE = /\b(?:grep|match|matchAll)\b/;
+const MARKER_REGEX_LITERAL_RE = /\/[^/\n]*\//g;
+
+function extractPrintedAndReadMarkers(text) {
+  const printedAt = new Map();
+  const readAt = new Map();
+  const addAt = (map, name, index) => {
+    if (!map.has(name)) map.set(name, new Set());
+    map.get(name).add(index);
+  };
+  String(text || '').split('\n').forEach((line, index) => {
+    if (!line.startsWith('+') || line.startsWith('+++')) return;
+    const body = line.slice(1);
+    if (MARKER_PRINT_RE.test(body)) {
+      for (const m of body.matchAll(MARKER_NAME_RE)) addAt(printedAt, m[1], index);
+    }
+    const readNames = new Set();
+    for (const lit of body.matchAll(MARKER_REGEX_LITERAL_RE)) {
+      for (const m of lit[0].matchAll(MARKER_NAME_RE)) readNames.add(m[1]);
+    }
+    if (MARKER_READ_CALL_RE.test(body)) {
+      for (const m of body.matchAll(MARKER_NAME_RE)) readNames.add(m[1]);
+    }
+    for (const name of readNames) addAt(readAt, name, index);
+  });
+  const out = new Set();
+  for (const [name, printLines] of printedAt) {
+    const readLines = readAt.get(name);
+    if (!readLines) continue;
+    if ([...printLines].some((p) => [...readLines].some((r) => r !== p))) out.add(name);
+  }
+  return out;
+}
+
 // 2026-08-25, root-caused live via a real blocked adhoc task: a human design-decision note
 // in the task's own promptContext.rawText named a real third-party webhook service by name
 // ("Default to ntfy") without ever spelling out its literal URL -- the draft correctly cited
@@ -805,6 +846,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
   const envReads = extractEnvReadIdentifiers(draftText);
   const testFixtureFields = fieldsOnlyInAddedTestFiles(draftText);
   const echoMarkers = extractEchoMarkers(draftText);
+  const printedAndRead = extractPrintedAndReadMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
   const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
 
@@ -827,6 +869,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (envReads.has(field)) continue;
     if (testFixtureFields.has(field)) continue;
     if (echoMarkers.has(field)) continue;
+    if (printedAndRead.has(field)) continue;
     if (templatePlaceholders.has(field)) continue;
     if (isPlatformConstant(field)) continue;
     if (stdlibConstants.has(field)) continue;
