@@ -994,23 +994,40 @@ function applyPlanAcceptanceCriteria(task) {
   task.acceptanceCriteriaSource = ac.source;
 }
 
-// The P- lines of the task text, parsed against the principles file. Both empty when the text has none or the file is unreadable (P-4): the skip then goes on as today.
+// The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
+// Empty when the text has none or the principles file is unreadable (P-4): the skip then goes on as today.
+const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
 function citedInTaskText(task) {
-  const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
-  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => /^P-\d+\s*:/.test(l));
-  if (!rawLines.length) return { lines: [], principles: [] };
-  const read = readPrinciples({ repoRoot });
-  if (!read || !read.principles.length) return { lines: [], principles: [] };
-  const knownIds = read.principles.map((p) => p.id);
-  return { lines: rawLines, principles: parsePrinciplesSection(['## Principles', ...rawLines].join('\n'), knownIds).principles };
+  let fenced = false;
+  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => {
+    if (/^\s*```/.test(l)) fenced = !fenced;
+    return !fenced && /^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l);
+  });
+  if (!rawLines.length) return [];
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return [];
+  return parsePrinciplesSection(['## Principles', ...rawLines].join('\n'), read.principles.map((p) => p.id)).principles;
 }
 
-// The cited lines go in front of the CRITERIA block under '## Principles'; nothing is added when there are none.
-function withCitedPrinciples(lines, text) {
-  return lines.length ? `## Principles\n${lines.join('\n')}\n\n${text}` : text;
+// The first list wins an id; a later list only adds the ids it lacks.
+function mergeAnswers(...lists) {
+  const out = [];
+  for (const p of lists.flat()) if (p && p.id && !out.some((o) => o.id === p.id)) out.push(p);
+  return out;
 }
 
-// A skipped plan that adds a new non-Rust module needs the P-2 line from the task text. Without it the skip is refused and the plan pass runs.
+// The answers of a skipped plan: the task text's, then those the planner gave earlier for this task. A retry skips the plan pass, so an answer dropped here could never be given again.
+function answersForSkippedPlan(task) {
+  const earlier = task.plan && Array.isArray(task.plan.principles) ? task.plan.principles : [];
+  return mergeAnswers(citedInTaskText(task), earlier);
+}
+
+// The answers go in front of the CRITERIA block under '## Principles'; nothing is added when there are none.
+function withCitedPrinciples(principles, text) {
+  return principles.length ? `## Principles\n${principles.map((p) => `${p.id}: ${p.answer}`).join('\n')}\n\n${text}` : text;
+}
+
+// A skipped plan that adds a new non-Rust module needs a P-2 answer, from the task text or an earlier plan of this task. Without it the skip is refused and the plan pass runs.
 // Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
 function refuseSkipForNewModule(task, text) {
   const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
@@ -1018,8 +1035,8 @@ function refuseSkipForNewModule(task, text) {
   if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
   const newFiles = plannedNewNonRustModules(text, repoRoot);
   if (!newFiles.length) return false;
-  if (citedInTaskText(task).principles.some((p) => p.id === 'P-2')) return false;
-  appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and the task text has no P-2 line; the plan pass runs`);
+  if (answersForSkippedPlan(task).some((p) => p.id === 'P-2')) return false;
+  appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and neither the task text nor an earlier plan answers P-2; the plan pass runs`);
   return true;
 }
 
@@ -1037,13 +1054,12 @@ function reusePriorPlanForContinuation(task, attempt) {
   // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
   const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
   if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
-  // The reused plan's own Principles answers, plus the task text's P- lines for the ids it does not name. The plan text itself is not changed.
+  // The reused plan's own Principles answers, plus the task text's and the earlier plan's for the ids it does not name. The plan text itself is not changed.
   const reuseRepoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
   const read = readPrinciples({ repoRoot: reuseRepoRoot });
   const knownIds = read && read.principles.length ? read.principles.map((p) => p.id) : undefined;
   const fromPlan = parsePrinciplesSection(plan, knownIds).principles;
-  const named = new Set(fromPlan.map((p) => p.id));
-  const principles = [...fromPlan, ...citedInTaskText(task).principles.filter((p) => !named.has(p.id))];
+  const principles = mergeAnswers(fromPlan, answersForSkippedPlan(task));
   task.plan = { ...(task.plan || {}), principles };
   task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
   task.lastGoodPlan = plan;
@@ -1076,8 +1092,8 @@ function skipPlanForDeterministicChecklist(task, attempt) {
   const { criteria } = resolveAcceptanceCriteria(task);
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
   if (refuseSkipForNewModule(task, text)) return false;
-  const { lines, principles } = citedInTaskText(task);
-  const planText = withCitedPrinciples(lines, text);
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, text);
   task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
   task.lastGoodPlan = planText;
   task.plan = { ...(task.plan || {}), principles };
@@ -1130,8 +1146,8 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   if (!d.skip) return false;
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
   if (refuseSkipForNewModule(task, text)) return false;
-  const { lines, principles } = citedInTaskText(task);
-  const planText = withCitedPrinciples(lines, text);
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, text);
   task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
   task.lastGoodPlan = planText;
   task.plan = { ...(task.plan || {}), principles };

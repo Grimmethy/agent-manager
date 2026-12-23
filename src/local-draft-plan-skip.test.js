@@ -194,7 +194,7 @@ test('a reused plan with a Principles section lands its answers in task.plan.pri
       source: 'adhoc',
       isAgenticContinuation: true,
       lastGoodPlan: plan,
-      promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'P-9: the change answers the question it is asked.' },
+      promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'P-9: the change answers the question it is asked.\nP-2: a second answer.' },
       generatedForRepoRoot: dir,
     });
     const calls = { n: 0 };
@@ -205,5 +205,62 @@ test('a reused plan with a Principles section lands its answers in task.plan.pri
     assert.deepEqual(ids, ['P-2', 'P-9']);
     assert.equal(task.plan.principles[0].answer, 'JavaScript, because the repo is JavaScript.');
     assert.equal(task.lastGoodPlan, plan);
+  });
+});
+
+// 2026-12-23: a retry skips the plan pass, so an answer the planner gave earlier must not be lost.
+test('a retry keeps the answers the planner gave earlier, twice in a row, and the task text wins an id both name', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({
+      promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'P-9: from the text.' },
+      generatedForRepoRoot: dir,
+      plan: { principles: [{ id: 'P-2', answer: 'from the planner' }, { id: 'P-9', answer: 'older, from the planner' }] },
+    });
+    for (let retry = 0; retry < 2; retry += 1) {
+      const calls = { n: 0 };
+      await runPlanPass(task, planOptions(calls));
+      assert.equal(calls.n, 0);
+      assert.deepEqual(task.plan.principles, [{ id: 'P-9', answer: 'from the text.' }, { id: 'P-2', answer: 'from the planner' }]);
+      assert.match(task.planResponse, /^## Principles\nP-9: from the text\.\nP-2: from the planner\n\nCRITERIA:/);
+    }
+  });
+});
+
+test('an earlier P-2 answer of the planner lets a new module skip the plan pass again', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({
+      promptContext: { acceptanceCriteria: NEW_SH_CHECKLIST, rawText: 'In scripts/new-check.sh add a check.' },
+      generatedForRepoRoot: dir, plan: { principles: [{ id: 'P-2', answer: 'shell' }] },
+    });
+    const calls = { n: 0 };
+    await runPlanPass(task, planOptions(calls));
+    assert.equal(calls.n, 0);
+    assert.equal(task.history.some((e) => e.stage === 'plan-skip-refused'), false);
+  });
+});
+
+test('a placeholder, a line in a code block and a P-2 in the middle of a line are no answer', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const texts = ['P-2: n/a', 'P-2: <your answer>', 'P-2:', 'P-2: not applicable.', '```\nP-2: shell\n```', 'The refusal said P-2: shell', '> P-2: shell'];
+    for (const rawText of texts) {
+      const task = makeTask({ promptContext: { acceptanceCriteria: NEW_SH_CHECKLIST, rawText }, generatedForRepoRoot: dir });
+      try { await runPlanPass(task, planOptions({ n: 0 })); } catch (_) { /* only the skip decision is under test */ }
+      assert.ok(task.history.some((e) => e.stage === 'plan-skip-refused'), rawText);
+    }
+    const real = makeTask({ promptContext: { acceptanceCriteria: NEW_SH_CHECKLIST, rawText: '```\nx\n```\nP-2: n/a would be wrong, it is shell' }, generatedForRepoRoot: dir });
+    await runPlanPass(real, planOptions({ n: 0 }));
+    assert.equal(real.plan.principles[0].id, 'P-2');
+  });
+});
+
+test('a named change that adds a new module without a P-2 answer runs the plan pass', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const criteria = ['scripts/new-check.sh prints ok', 'src/foo.js exports bar'];
+    const task = makeTask({ promptContext: { acceptanceCriteria: criteria, rawText: 'Create scripts/new-check.sh and in src/foo.js export bar.' }, generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    try { await runPlanPass(task, planOptions(calls, { fileExistsFn: () => true })); } catch (_) { /* only the skip decision is under test */ }
+    assert.ok(task.history.some((e) => e.stage === 'plan-skip-named-change' && /plan-skipped-named-change/.test(JSON.stringify(e))), 'the named-change path must be the one reached');
+    assert.ok(task.history.some((e) => e.stage === 'plan-skip-refused'));
+    assert.ok(calls.n >= 1);
   });
 });
