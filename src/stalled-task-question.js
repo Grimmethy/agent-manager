@@ -21,6 +21,7 @@ const LOG_FILE = 'stalled-task-question.log.jsonl';
 const KEY_REASON_CHARS = 200;
 const HISTORY_LINES = 5;
 const WAIT_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification'];
+const ALL_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'review', 'approved', 'coordinating', 'done'];
 
 function readTask(fs, file) {
   let raw;
@@ -99,9 +100,59 @@ function start(opts = {}) {
     return false;
   }
 
-  // Every skipped stall is written to the pipeline's dismissal log: the code, the reason's length and a hash of the full reason.
-  function dismiss(pipelineDir, ev, code, reason) {
-    const line = { at: new Date().toISOString(), taskId: ev.taskId, stage: ev.stage, code, reasonLength: reason.length, reasonSha256: sha256(reason) };
+  // The Feature Forge folder, found the way critical-state.js's featureFinished finds it; null when it cannot be found.
+  function featuresFolder() {
+    try {
+      let projects = [];
+      try { projects = require('./pool-projects.js').registeredProjects(); } catch { /* only the environment is used */ }
+      return require('./work-queue-data.js').featuresDir(process.env, projects);
+    } catch { return null; }
+  }
+
+  // The task ids that the open items of one feature's checklist link (`- [ ] FF-n ... <!-- task: <id> -->`). A checklist that cannot be read is logged and gives none.
+  function checklistTaskIds(dir, slug) {
+    let text;
+    try {
+      if (!dir) throw new Error('no features folder');
+      text = fs.readFileSync(path.join(dir, slug, 'checklist.md'), 'utf8');
+    } catch (e) {
+      log(`stalled-task-question: checklist of feature ${slug} cannot be read (${e.message}); its open items are not used`);
+      return [];
+    }
+    return Array.from(text.matchAll(/^- \[ \][^\n]*<!-- task: ([A-Za-z0-9._-]+)/gm), (m) => m[1]);
+  }
+
+  // The ids a record names as blocked: its blocks and friction.blocks, each a string or a list of strings.
+  function namedBlocks(record) {
+    const out = [];
+    for (const v of [record.blocks, record.friction && record.friction.blocks]) {
+      for (const x of (Array.isArray(v) ? v : [v])) if (typeof x === 'string' && x.trim()) out.push(x.trim());
+    }
+    return out;
+  }
+
+  // Built once per pass that has stall events: the listed items, the critical task ids (every listed task, the checklist-linked ids of every listed feature, and everything reached from those by dependsOn) and the listed feature slugs.
+  function criticalScope(pipelineDir) {
+    const list = crit.readCriticalList(homeDir);
+    const dir = featuresFolder();
+    const ids = new Set(list.filter((item) => item.type === 'task').map((item) => item.id));
+    for (const item of list) {
+      if (item.type === 'feature') for (const id of checklistTaskIds(dir, item.id)) ids.add(id);
+    }
+    const queue = [...ids];
+    while (queue.length) {
+      const r = findTask(pipelineDir, queue.shift(), ALL_FOLDERS);
+      if (!r.rec || !Array.isArray(r.rec.dependsOn)) continue;
+      for (const dep of r.rec.dependsOn) {
+        if (typeof dep === 'string' && dep && !ids.has(dep)) { ids.add(dep); queue.push(dep); }
+      }
+    }
+    return { list, ids, slugs: new Set(list.filter((item) => item.type === 'feature').map((item) => item.id)) };
+  }
+
+  // Every skipped stall is written to the pipeline's dismissal log: the code, the reason's length, a hash of the full reason and, for a not-critical stall, the rules checked.
+  function dismiss(pipelineDir, ev, code, reason, rules) {
+    const line = { at: new Date().toISOString(), taskId: ev.taskId, stage: ev.stage, code, reasonLength: reason.length, reasonSha256: sha256(reason), ...(rules ? { rules } : {}) };
     try {
       fs.appendFileSync(path.join(pipelineDir, LOG_FILE), `${JSON.stringify(line)}\n`);
     } catch (e) {
@@ -125,7 +176,7 @@ function start(opts = {}) {
   }
 
   // Handles one task_stalled event. true = asked or dismissed; false = not handled, so the pass is not committed.
-  function handleStall(pipelineDir, ev) {
+  function handleStall(pipelineDir, ev, scope) {
     const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
     const stage = typeof ev.stage === 'string' ? ev.stage : '';
     const reason = typeof ev.reason === 'string' ? ev.reason : '';
@@ -134,9 +185,14 @@ function start(opts = {}) {
     if (found.error) { log(`stalled-task-question: ${taskId} in ${pipelineDir} cannot be read: ${found.error}`); return false; }
     if (found.missing) { dismiss(pipelineDir, ev, 'record-missing', reason); return true; }
     const record = found.rec;
-    const list = crit.readCriticalList(homeDir);
-    const critical = crit.isCritical(record, list, { pipelineDir, cache: new Map() }) || listedTaskWaitsOn(pipelineDir, list, taskId);
-    if (!critical) { dismiss(pipelineDir, ev, 'not-critical', reason); return true; }
+    const list = scope.list;
+    const rules = {
+      isCritical: crit.isCritical(record, list, { pipelineDir, cache: new Map() }),
+      listedTaskWaits: listedTaskWaitsOn(pipelineDir, list, taskId),
+      inCriticalSet: scope.ids.has(taskId),
+      namedByBlocks: namedBlocks(record).some((n) => scope.ids.has(n) || scope.slugs.has(n)),
+    };
+    if (!Object.values(rules).some(Boolean)) { dismiss(pipelineDir, ev, 'not-critical', reason, rules); return true; }
     const key = stallKey(taskId, stage, reason);
     if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(key))) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
@@ -155,10 +211,14 @@ function start(opts = {}) {
   function pass(pipelineDir) {
     const drained = events.drain(pipelineDir, CONSUMER, { fs });
     let allHandled = true;
+    let scope = null;
     for (const ev of drained.events) {
       if (!ev || ev.type !== 'task_stalled') continue;
       let ok;
-      try { ok = handleStall(pipelineDir, ev); } catch (e) {
+      try {
+        if (!scope) scope = criticalScope(pipelineDir);
+        ok = handleStall(pipelineDir, ev, scope);
+      } catch (e) {
         log(`stalled-task-question: ${pipelineDir}: ${ev.taskId}: ${e.message}`);
         ok = false;
       }
