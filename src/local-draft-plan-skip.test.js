@@ -3,6 +3,9 @@
 const test = require('node:test');
 process.env.AGENT_MANAGER_PRINCIPLES = 'false'; // a principles skill installed on this machine must not gate the stub plans
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 // config.js throws at load unless a repo root is set; the test has no real consumer repo, so point it at this checkout.
 process.env.AGENT_MANAGER_REPO_ROOT = process.env.AGENT_MANAGER_REPO_ROOT || process.cwd();
 const { isDeterministicChecklist, runPlanPass } = require('./local-draft.js');
@@ -13,6 +16,22 @@ const CHECKLIST = [
   'src/foo.js contains the string "bar"',
 ];
 
+const NEW_SH_CHECKLIST = [
+  'scripts/new-check.sh exists and `bash scripts/new-check.sh` exits 0',
+  'src/foo.js contains the string "bar"',
+  'src/foo.test.js contains a case for bar returning 42',
+];
+
+const PRINCIPLES_SKILL = `---
+name: principles
+---
+## P-2 Language
+Plan question: Which language does a new module use, and why?
+
+## P-9 Naming
+Plan question: Does the change answer the question it is asked?
+`;
+
 function makeTask(overrides = {}) {
   return {
     id: 'test-plan-skip',
@@ -21,6 +40,38 @@ function makeTask(overrides = {}) {
     promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'In src/foo.js add bar. In src/foo.test.js add a test.' },
     history: [],
     ...overrides,
+  };
+}
+
+// A temporary repo with src/foo.js present (so it is not a new module) and a principles file, read through AGENT_MANAGER_PRINCIPLES_PATH.
+async function withPrinciplesRepo(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-skip-'));
+  fs.mkdirSync(path.join(dir, 'src'));
+  fs.writeFileSync(path.join(dir, 'src', 'foo.js'), 'module.exports = {};\n');
+  fs.writeFileSync(path.join(dir, 'src', 'foo.test.js'), '\n');
+  const skill = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(skill, PRINCIPLES_SKILL);
+  const saved = { off: process.env.AGENT_MANAGER_PRINCIPLES, file: process.env.AGENT_MANAGER_PRINCIPLES_PATH };
+  delete process.env.AGENT_MANAGER_PRINCIPLES;
+  process.env.AGENT_MANAGER_PRINCIPLES_PATH = skill;
+  try {
+    return await fn(dir);
+  } finally {
+    if (saved.off === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES; else process.env.AGENT_MANAGER_PRINCIPLES = saved.off;
+    if (saved.file === undefined) delete process.env.AGENT_MANAGER_PRINCIPLES_PATH; else process.env.AGENT_MANAGER_PRINCIPLES_PATH = saved.file;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function planOptions(calls, extra = {}) {
+  return {
+    maybeLocked: (_l, fn) => fn(),
+    resolvedCallIsLocal: false,
+    resolvedLocalCall: async () => { calls.n += 1; return { text: 'Plan.\n\nCRITERIA:\n- src/foo.js exports bar' }; },
+    profileSupportsThink: false,
+    attempt: {},
+    runOrientPassFn: async () => ({ skipped: true, turnsUsed: 0 }),
+    ...extra,
   };
 }
 
@@ -58,4 +109,101 @@ test('a skipped plan writes a plan-done history event with the skip prefix', asy
   const ev = task.history.find((e) => e.stage === 'plan-done');
   assert.ok(ev, 'expected a plan-done history event');
   assert.match(JSON.stringify(ev), /skipped plan pass: deterministic checklist/);
+});
+
+test('a checklist naming a new .sh file with a P-2 line is skipped, and the P-2 answer lands in task.plan.principles', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({
+      promptContext: { acceptanceCriteria: NEW_SH_CHECKLIST, rawText: 'P-2: JavaScript and shell, because the repo is JavaScript and the check is a shell script.' },
+      generatedForRepoRoot: dir,
+    });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0, 'the plan pass must not run');
+    assert.ok(task.history.find((e) => e.stage === 'plan-done' && /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))));
+    assert.equal(task.plan.principles.length, 1);
+    assert.equal(task.plan.principles[0].id, 'P-2');
+    assert.match(task.plan.principles[0].answer, /^JavaScript and shell/);
+    assert.match(task.planResponse, /## Principles\nP-2: JavaScript and shell/);
+    assert.doesNotMatch(task.planResponse, /P-9|not applicable/);
+  });
+});
+
+test('the same checklist without a P-2 line is not skipped, and history names the refused file', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({
+      promptContext: { acceptanceCriteria: NEW_SH_CHECKLIST, rawText: 'In scripts/new-check.sh add a check.' },
+      generatedForRepoRoot: dir,
+    });
+    const calls = { n: 0 };
+    try { await runPlanPass(task, planOptions(calls)); } catch (_) { /* the model stub's plan may not parse; only the skip decision is under test */ }
+    const refused = task.history.find((e) => e.stage === 'plan-skip-refused');
+    assert.ok(refused, 'expected a plan-skip-refused history event');
+    assert.match(JSON.stringify(refused), /scripts\/new-check\.sh/);
+    assert.equal(task.history.some((e) => /skipped plan pass: deterministic checklist/.test(JSON.stringify(e))), false);
+    assert.equal(calls.n >= 1, true, 'the plan pass must run');
+  });
+});
+
+test('a checklist creating no new module with no P- lines is skipped with the same plan text as today', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({ generatedForRepoRoot: dir });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0);
+    assert.equal(task.planResponse, `CRITERIA:\n${CHECKLIST.map((c) => `- ${c}`).join('\n')}`);
+    assert.deepEqual(task.plan.principles, []);
+  });
+});
+
+test('a named-change skip with a P-9 line gives task.plan.principles P-9', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const task = makeTask({
+      promptContext: { acceptanceCriteria: ['src/foo.js exports bar', 'src/foo.test.js contains a case for bar'], rawText: 'P-9: the change answers the question it is asked.\nIn src/foo.js export bar.' },
+      generatedForRepoRoot: dir,
+    });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls, { fileExistsFn: (p) => ['src/foo.js', 'src/foo.test.js'].includes(p) }));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0, 'the named-change skip must apply');
+    assert.ok(task.history.find((e) => e.stage === 'plan-done' && /skipped plan pass: named change/.test(JSON.stringify(e))));
+    assert.equal(task.plan.principles.length, 1);
+    assert.equal(task.plan.principles[0].id, 'P-9');
+    assert.match(task.planResponse, /## Principles\nP-9:/);
+  });
+});
+
+test('a reused plan with a Principles section lands its answers in task.plan.principles', async () => {
+  await withPrinciplesRepo(async (dir) => {
+    const plan = [
+      '## Principles',
+      'P-2: JavaScript, because the repo is JavaScript.',
+      '',
+      'CRITERIA:',
+      '- src/foo.js exports bar and `node -e "require(\'./src/foo.js\')"` exits 0',
+      '- src/foo.test.js contains a case for bar returning 42',
+      '',
+      'Steps:',
+      '1. In src/foo.js add a bar export that returns 42.',
+      '2. In src/foo.test.js add a test for bar returning 42.',
+      '3. Run the node check in the criteria above.',
+    ].join('\n');
+    const task = makeTask({
+      source: 'adhoc',
+      isAgenticContinuation: true,
+      lastGoodPlan: plan,
+      promptContext: { acceptanceCriteria: CHECKLIST, rawText: 'P-9: the change answers the question it is asked.' },
+      generatedForRepoRoot: dir,
+    });
+    const calls = { n: 0 };
+    const result = await runPlanPass(task, planOptions(calls));
+    assert.equal(result.blocked, false);
+    assert.equal(calls.n, 0, 'the reused plan must skip the model call');
+    const ids = task.plan.principles.map((p) => p.id);
+    assert.deepEqual(ids, ['P-2', 'P-9']);
+    assert.equal(task.plan.principles[0].answer, 'JavaScript, because the repo is JavaScript.');
+    assert.equal(task.lastGoodPlan, plan);
+  });
 });

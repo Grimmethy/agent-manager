@@ -1000,23 +1000,48 @@ function applyPlanAcceptanceCriteria(task) {
 
 // P-2 routing: every plan text stored on a task goes through withP2Line (src/plan-principles.js). Returns the plan text with the P-2 line added when
 // it creates a new non-Rust module, or null when withP2Line threw (a p2-line-failed history event is recorded then). withP2Line does nothing for a
-// plan without a '## Principles' section, so with addSection (the skipped and reused plans, which are never gated) a section answering nothing but
-// P-2 is put in front of the text when a new module is planned.
-function withP2LineForPlan(task, text, { addSection = false } = {}) {
+// plan without a '## Principles' section.
+function withP2LineForPlan(task, text) {
   try {
     const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
     const read = readPrinciples({ repoRoot });
     if (!read || !read.principles.length) return text;
     const knownIds = read.principles.map((p) => p.id);
-    let planText = text;
-    if (addSection && knownIds.includes('P-2') && !parsePrinciplesSection(text, knownIds).found && plannedNewNonRustModules(text, repoRoot).length) {
-      planText = `## Principles\nnot applicable: ${knownIds.join(', ')}\n\n${text}`;
-    }
+    const planText = text;
     return withP2Line(planText, { repoRoot, knownIds });
   } catch (e) {
     appendHistoryEvent(task, 'p2-line-failed', `withP2Line threw: ${String(e && e.message || e).slice(0, 200)}`);
     return null;
   }
+}
+
+// The P- lines of the task text, parsed against the principles file. Both empty when the text has none or the file is unreadable (P-4): the skip then goes on as today.
+function citedInTaskText(task) {
+  const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => /^P-\d+\s*:/.test(l));
+  if (!rawLines.length) return { lines: [], principles: [] };
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.length) return { lines: [], principles: [] };
+  const knownIds = read.principles.map((p) => p.id);
+  return { lines: rawLines, principles: parsePrinciplesSection(['## Principles', ...rawLines].join('\n'), knownIds).principles };
+}
+
+// The cited lines go in front of the CRITERIA block under '## Principles'; nothing is added when there are none.
+function withCitedPrinciples(lines, text) {
+  return lines.length ? `## Principles\n${lines.join('\n')}\n\n${text}` : text;
+}
+
+// A skipped plan that adds a new non-Rust module needs the P-2 line from the task text. Without it the skip is refused and the plan pass runs.
+// Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
+function refuseSkipForNewModule(task, text) {
+  const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
+  const newFiles = plannedNewNonRustModules(text, repoRoot);
+  if (!newFiles.length) return false;
+  if (citedInTaskText(task).principles.some((p) => p.id === 'P-2')) return false;
+  appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and the task text has no P-2 line; the plan pass runs`);
+  return true;
 }
 
 // Agentic-continuation plan reuse (2026-10-16): an adhoc task that already ran an agentic implement pass and was requeued as a continuation
@@ -1033,12 +1058,18 @@ function reusePriorPlanForContinuation(task, attempt) {
   // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
   const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
   if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
-  const planText = withP2LineForPlan(task, plan, { addSection: true });
-  if (planText === null) return false; // p2-line-failed is recorded: fall through to the model plan pass
-  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
-  task.lastGoodPlan = planText;
+  // The reused plan's own Principles answers, plus the task text's P- lines for the ids it does not name. The plan text itself is not changed.
+  const reuseRepoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const read = readPrinciples({ repoRoot: reuseRepoRoot });
+  const knownIds = read && read.principles.length ? read.principles.map((p) => p.id) : undefined;
+  const fromPlan = parsePrinciplesSection(plan, knownIds).principles;
+  const named = new Set(fromPlan.map((p) => p.id));
+  const principles = [...fromPlan, ...citedInTaskText(task).principles.filter((p) => !named.has(p.id))];
+  task.plan = { ...(task.plan || {}), principles };
+  task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
+  task.lastGoodPlan = plan;
   if (process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE !== 'false') applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text: planText, seededFromPrior: true });
+  recordPlan(attempt, { text: plan, seededFromPrior: true });
   appendHistoryEvent(task, 'plan-done', 'reused the prior plan for an agentic continuation -- no model call');
   return true;
 }
@@ -1064,12 +1095,15 @@ function isDeterministicChecklist(task) {
 function skipPlanForDeterministicChecklist(task, attempt) {
   if (!isDeterministicChecklist(task)) return false;
   const { criteria } = resolveAcceptanceCriteria(task);
-  const text = withP2LineForPlan(task, `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`, { addSection: true });
-  if (text === null) return false; // p2-line-failed is recorded: fall through to the model plan pass
-  task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
-  task.lastGoodPlan = text;
+  const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
+  if (refuseSkipForNewModule(task, text)) return false;
+  const { lines, principles } = citedInTaskText(task);
+  const planText = withCitedPrinciples(lines, text);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text, seededFromPrior: false });
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: deterministic checklist (${criteria.length} items) -- ${criteria.map((c) => c.slice(0, 80)).join(' | ')}`);
   return true;
 }
@@ -1115,12 +1149,15 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   const evt = d.skip ? 'plan-skipped-named-change' : 'plan-not-skipped-named-change';
   appendHistoryEvent(task, 'plan-skip-named-change', `${evt}: reason=${d.reason} targets=${JSON.stringify(d.targets)} unmatched=${JSON.stringify(d.unmatched.map((c) => c.slice(0, 120)))} criteria=${JSON.stringify(criteria.map((c) => c.slice(0, 120)))}`);
   if (!d.skip) return false;
-  const text = withP2LineForPlan(task, `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`, { addSection: true });
-  if (text === null) return false; // p2-line-failed is recorded: fall through to the model plan pass
-  task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
-  task.lastGoodPlan = text;
+  const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
+  if (refuseSkipForNewModule(task, text)) return false;
+  const { lines, principles } = citedInTaskText(task);
+  const planText = withCitedPrinciples(lines, text);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text, seededFromPrior: false });
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: named change (${criteria.length} items) -- ${d.targets.join(', ')}`);
   return true;
 }
