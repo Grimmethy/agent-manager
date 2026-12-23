@@ -2568,6 +2568,28 @@ async function runDraftPasses(task, attempt, {
   }
 }
 
+// One-time re-admission of a task parked in needs-clarification by the P-2 review rejection ('diff introduces new non-Rust module'): the plan paths
+// now add the P-2 line, so the task gets a fresh retry budget on its next pick-up. Read from the task's own record only; nothing scans the queue.
+// The 'p2-readmitted' history event is the once-only guard. Returns true when the task was re-admitted.
+const P2_REJECTION_RE = /\bP-2\b[^\n]*new non-Rust module/i;
+function readmitP2ParkedTask(task) {
+  if (!task || typeof task !== 'object') return false;
+  const history = Array.isArray(task.history) ? task.history : [];
+  if (history.some((h) => h && h.stage === 'p2-readmitted')) return false;
+  const parked = task.status === 'needs-clarification' || !!task.needsClarification || history.some((h) => h && h.stage === 'needs-clarification');
+  if (!parked) return false;
+  const nc = task.needsClarification || {};
+  const texts = [task.blockedReason, nc.openQuestions, ...(Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : []), ...history.map((h) => h && h.detail)];
+  if (!texts.some((t) => typeof t === 'string' && P2_REJECTION_RE.test(t))) return false;
+  delete task.needsClarification;
+  delete task.localRejectCount;
+  delete task.blockedReason;
+  delete task.blockedStage;
+  if (task.status === 'needs-clarification') task.status = 'pending';
+  appendHistoryEvent(task, 'p2-readmitted', 'parked by the P-2 review rejection; re-admitted once now that every plan path adds the P-2 line');
+  return true;
+}
+
 async function main() {
   const taskPath = process.argv[2];
   if (!taskPath) {
@@ -2660,6 +2682,7 @@ async function main() {
   setHistoryPersistHook(() => {
     try { writeTaskJson(taskPath, task); } catch (_) { /* best-effort */ }
   });
+  readmitP2ParkedTask(task);
 
   // 2026-09-07 (Grimmethy, live-testing the Workers-tab assign-task override: "kicking
   // out the old task but not loading in the task I selected"): root-caused via
@@ -2816,7 +2839,7 @@ function tryGroundingRefreshFallback(task) {
   }
 }
 
-module.exports = { skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, runPlanPathStage, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll, applyPlanAcceptanceCriteria };
+module.exports = { readmitP2ParkedTask, skipPlanForNamedChange, applyNamedChangePlanSkip, reusePriorPlanForContinuation, isDeterministicChecklist, runPlanPass, runPlanPathStage, draftTask, tryPreDispatchGate, selectDraftStrategy, resolveCallOpts, findUnverifiedEdit, extractCandidateSnippet, parseCandidateSplit, concludeDraft, draftDoneDetail, computeImplementBudget, computePlanNumPredict, planIsThin, bestPriorPlan, refreshCandidateFetchedFiles, isCandidateFulfillmentSource, RETRY_TEMPERATURE, SPLIT_TRUNCATION_MAX_RETRIES, localOllamaLockKey, callImplementModel, installStdoutEpipeGuard, tryGroundingRefreshFallback, attemptSeedReroll, applyPlanAcceptanceCriteria };
 
 // 2026-09-17, pipeline hardening: process.stdout is an EventEmitter -- a write that hits a
 // broken pipe (the parent shell/Python reader already exited, e.g. because IT crashed on
