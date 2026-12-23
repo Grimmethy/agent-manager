@@ -405,6 +405,8 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     lines.push('These come from a literal-text check, not proof of a defect: a name may live in a different real file, or be one this draft proposes to create. Verify each against the real grounding source; reject only if a claim about EXISTING code is actually false.');
     lines.push('');
   }
+  for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
+  lines.push('');
   if (groundingText) {
     lines.push('--- Real grounding source (the material the drafter was actually given -- use this to verify SPECIFIC claims, not just the fact-check above) ---');
     lines.push(groundingText.length > 40000 ? `${groundingText.slice(0, 40000)}\n...[truncated]` : groundingText);
