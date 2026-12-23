@@ -115,6 +115,9 @@ function finishedStamps(stamps, record) {
       reviewOpen = false;
     } else if (stage === 'draft-done' && hasDraftResult(record)) {
       done.add(sorted[i]);
+    } else if (stage === 'script-handler-done') {
+      // A question's script handler that ran to the end is the claim's result, even when no draft came of it. A failed handler (script-handler-failed) is not listed here, so its claim still counts.
+      done.add(sorted[i]);
     }
     if (STOP_STAGES.includes(stage)) stopSeen = true;
     // Words not seen before on this task, after a recorded stop, start the count again: every earlier claim is finished.
