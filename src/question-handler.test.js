@@ -2,6 +2,7 @@
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
@@ -507,3 +508,66 @@ test('a good reply carries its evidence into the pass', () => withModel(undefine
   assert.strictEqual(res.outcome, 'suggested');
   assert.match(task.question.passes[0].reason, /src\/q\.js:12/);
 }));
+
+// The lane's own project is found with no ctx.projects: pool-projects.js reads AGENT_MANAGER_PROJECTS_PATH when it loads, so each case runs in a child process.
+const { execFileSync } = require('child_process');
+const tmpDirs = [];
+afterEach(() => { for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+
+function homeFixture(registered) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'question-home-'));
+  tmpDirs.push(root);
+  assert.ok(root.startsWith(os.tmpdir() + path.sep), 'the fixture must be a temp folder');
+  const repoRoot = path.join(root, 'agent-manager');
+  const pipelineDir = path.join(root, 'agent-manager-pipeline');
+  const otherRepo = path.join(root, 'other');
+  const otherPipe = path.join(root, 'other-pipeline');
+  for (const d of [repoRoot, otherRepo]) fs.mkdirSync(d);
+  for (const d of [pipelineDir, otherPipe]) fs.mkdirSync(path.join(d, 'queue'), { recursive: true });
+  const entries = registered
+    ? [{ label: 'agent-manager', repoRoot, pipelineDir }]
+    : [{ label: 'other', repoRoot: otherRepo, pipelineDir: otherPipe }];
+  const projectsFile = path.join(root, 'projects.json');
+  fs.writeFileSync(projectsFile, JSON.stringify(entries));
+  const pagesDir = pages().QUESTION_ROLE_SKILLS_DIR;
+  tmpDirs.push(pagesDir);
+  return { projectsFile, repoRoot, pipelineDir, pagesDir };
+}
+
+const CHILD = `
+const { handleQuestion } = require(process.env.QH_PATH);
+const questions = require(process.env.Q_PATH);
+const pipelineDir = process.env.QH_PIPELINE_DIR;
+const task = questions.fileQuestion({ fromRole: 'developer', chatId: 'c1', title: 'Which port', body: 'Which port should the page use?' }, { pipelineDir, workerRegistered: () => true, enqueue: () => {}, dequeue: () => {} });
+task.question.stalledTask = { id: 'HUB0042', project: pipelineDir, stage: 'pending', reason: 'refused', critical: true };
+const calls = [];
+const claude = { callOnce: async (opts) => { calls.push({ cwd: opts.cwd, addDirs: opts.addDirs }); return { response: JSON.stringify({ kind: 'other', action: 'up', reason: 'the stall is a bad path', recommendation: 'Fix the path.', evidence: 'src/q.js:12' }) }; } };
+handleQuestion(task, { env: { QUESTION_ROLE_SKILLS_DIR: process.env.QH_PAGES_DIR }, claude }).then((res) => {
+  console.log('RESULT ' + JSON.stringify({ outcome: res.outcome, calls, passes: task.question.passes }));
+}, (e) => { console.error(e); process.exit(1); });
+`;
+
+function runChild(fx) {
+  const env = { ...process.env, AGENT_MANAGER_PROJECTS_PATH: fx.projectsFile, AGENT_MANAGER_REPO_ROOT: fx.repoRoot, AGENT_MANAGER_PIPELINE_DIR: fx.pipelineDir, QH_PIPELINE_DIR: fx.pipelineDir, QH_PAGES_DIR: fx.pagesDir, QH_PATH: path.join(__dirname, 'question-handler.js'), Q_PATH: path.join(__dirname, 'question.js') };
+  const out = execFileSync(process.execPath, ['-e', CHILD], { encoding: 'utf8', env });
+  const line = out.split('\n').find((l) => l.startsWith('RESULT '));
+  assert.ok(line, 'the child printed a result, got: ' + out);
+  return JSON.parse(line.slice('RESULT '.length));
+}
+
+test('with no ctx.projects, the home project of the lane is read in its repo and queue', () => {
+  const fx = homeFixture(true);
+  const got = runChild(fx);
+  assert.strictEqual(got.calls.length, 1);
+  assert.strictEqual(got.calls[0].cwd, fx.repoRoot);
+  assert.deepStrictEqual(got.calls[0].addDirs, [path.join(fx.pipelineDir, 'queue')]);
+  assert.match(got.passes[0].reason, /the stall is a bad path/);
+});
+
+test('a stalled project not in projects.json goes up as project not registered, with no read', () => {
+  const fx = homeFixture(false);
+  const got = runChild(fx);
+  assert.strictEqual(got.calls.length, 0);
+  assert.match(got.passes[0].reason, /project not registered/);
+});
+
