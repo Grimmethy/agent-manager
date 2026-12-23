@@ -9,7 +9,7 @@ const { appendHistoryEvent } = require('./task-history.js');
 const { detectTruncatedImplementResponse } = require('./validate-implement-truncation.js');
 const { classifyNullOutcome } = require('./advisory-null-outcome.js');
 const { isHubChildTask } = require('./review-executed-verification.js');
-const { findStubMarkers } = require('./draft-stub-check.js');
+const { findAddedStubs } = require('./draft-stub-check.js');
 
 // A source declaring deterministicReview replaces the whole LLM majority-vote path with a
 // mechanical validate function (brain_dump_sort: parse the classification JSON, check the
@@ -59,10 +59,14 @@ function truncationGuard({ task, recordModelOutcome }) {
 function stubMarkerGate({ task, recordModelOutcome }) {
   const rawImplementResponse = task.implementResponse || '';
   if (!rawImplementResponse.trim() || deterministicReviewValidator(resolveSourceName(task))) return null;
-  const hits = findStubMarkers(rawImplementResponse.split('\n').map((text, i) => ({ line: i + 1, text })));
-  if (!hits.length) return null;
+  // Only lines the draft ADDS count (its diff, or its fenced code); prose, removed lines, UI attribute names and quoted text do not block.
+  const { hits, skipped } = findAddedStubs({ rawDiff: task.rawDiff, text: rawImplementResponse });
+  if (!hits.length) {
+    if (skipped.length) appendHistoryEvent(task, 'stub-gate-skip', `${skipped.length} marker line(s) not blocked (prose, UI attribute or quoted text): ${JSON.stringify(skipped.slice(0, 5))}`);
+    return null;
+  }
   const hit = hits[0];
-  const file = task.file || 'draft';
+  const file = hit.file || task.file || 'draft';
   const reason = `Stub left in draft: ${file} line ${hit.lineNo} contains '${hit.marker}': ${hit.line.trim()}`;
   task.reviewProvider = 'deterministic-stub-gate';
   recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });

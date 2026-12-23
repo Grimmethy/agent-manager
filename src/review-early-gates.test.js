@@ -109,19 +109,54 @@ test('end to end through reviewTask: the registered validator receives the secon
 });
 
 test('stubMarkerGate blocks a placeholder left in a drafted function, naming the line; a clean draft passes', () => {
-  const draft = ['function listChildren(node) {', '  // For now, return a placeholder', '  return { children: [] };', '}'].join('\n');
+  const draft = ['```js', 'function listChildren(node) {', '  // For now, return a placeholder', '  return { children: [] };', '}', '```'].join('\n');
   const ctx = Fx.ctx({ task: Fx.task({ implementResponse: draft }) });
   const result = gates.stubMarkerGate(ctx);
   assert.equal(result.verdict, 'blocked');
   assert.equal(result.factCheckVerdict, 'skipped');
   assert.equal(ctx.task.reviewProvider, 'deterministic-stub-gate');
   assert.equal(ctx.outcomes[0].outcome, 'rejected');
-  assert.match(result.blockedReason, /line 2/);
+  assert.match(result.blockedReason, /line 3/);
   assert.match(result.blockedReason, /placeholder/);
   assert.equal(gates.stubMarkerGate(Fx.ctx({ task: Fx.task({ implementResponse: 'function listChildren(node) {\n  return { children: [] };\n}' }) })), null);
   const early = gates.runEarlyGates(Fx.ctx({ task: Fx.task({ implementResponse: draft }) }));
   assert.equal(early.verdict, 'blocked');
-  assert.match(early.blockedReason, /line 2/);
+  assert.match(early.blockedReason, /line 3/);
+});
+
+const diffOf = (body) => ['diff --git a/src/x.js b/src/x.js', '--- a/src/x.js', '+++ b/src/x.js', '@@ -1,3 +1,3 @@', ...body, ''].join('\n');
+
+test('stubMarkerGate passes prose, removed lines, UI attribute names and comments that only discuss a marker word', () => {
+  const passing = [
+    'The cache stays as it is for now, we will revisit it.\n' + diffOf(['   const a = 1;', '+  const b = 2;']),
+    diffOf(['+  <input type="text" placeholder="Search">']),
+    diffOf(['-  // TODO: remove me', '   // TODO legacy path kept', '+  const b = 2;']),
+    'Task text says: "replace the placeholder with the real query"\n' + diffOf(['+  const b = 2;']),
+    diffOf(['+  // the gate matches "for now" literally']),
+  ];
+  for (const implementResponse of passing) {
+    assert.equal(gates.stubMarkerGate(Fx.ctx({ task: Fx.task({ implementResponse }) })), null, implementResponse);
+  }
+  const ctx = Fx.ctx({ task: Fx.task({ implementResponse: diffOf(['+  // the gate matches "for now" literally']) }) });
+  assert.equal(gates.stubMarkerGate(ctx), null);
+  assert.ok(ctx.task.history.some((h) => h.stage === 'stub-gate-skip'), 'the skipped line is recorded in history');
+});
+
+test('stubMarkerGate still blocks a real stub in added code', () => {
+  const blocked = [
+    diffOf(['+  // TODO: wire this']),
+    diffOf(['+  return []; // for now']),
+    diffOf(['+  <input placeholder="x"> // TODO: finish']),
+    diffOf(["+  return 'placeholder'"]),
+    '```js\nfunction f() {\n  // TODO\n  return 1;\n}\n```',
+  ];
+  for (const implementResponse of blocked) {
+    const ctx = Fx.ctx({ task: Fx.task({ implementResponse }) });
+    const result = gates.stubMarkerGate(ctx);
+    assert.equal(result.verdict, 'blocked', implementResponse);
+    assert.equal(ctx.task.reviewProvider, 'deterministic-stub-gate');
+  }
+  assert.match(gates.stubMarkerGate(Fx.ctx({ task: Fx.task({ implementResponse: diffOf(['+  // TODO: wire this']) }) })).blockedReason, /src\/x\.js line 1/);
 });
 
 test('the early-gates module does not require review-task.js (no import cycle)', () => {
