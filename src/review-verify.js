@@ -926,7 +926,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
             if (b.ran && b.timedOut) baseTimedOut = true;
             if (!b.ran || b.timedOut) attributable = null;                       // cannot tell -- do not block
             else if (b.exitCode !== 0) {
-              const baseNames = f.s.parse(b.output);
+              const baseNames = f.s.parse(b.fullOutput || b.output);
               const fresh = f.names.filter((n) => !baseNames.includes(n));
               result.tests.preexisting = [...(result.tests.preexisting || []), ...f.names.filter((n) => baseNames.includes(n))];
               attributable = (baseNames.length && fresh.length) ? fresh : null;   // base fails with no nameable test = a whole-suite/env failure: not the diff's doing
