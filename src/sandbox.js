@@ -12,6 +12,10 @@
 // genuinely needed, not before (see model-provider.js's own header on model-strategies.js
 // shipping unused abstraction the same way).
 //
+// Inside the sandbox, /etc/passwd and /etc/group are replaced by two one-line files for the
+// running uid (home /tmp/sandbox-home), so user-database lookups such as os.userInfo() answer.
+// The host's own /etc/passwd and /etc/group are never bound in.
+//
 // Scope: filesystem containment ONLY. Network stays open -- Claude's own subscription API
 // calls need it to function at all, and domain-scoped egress filtering (allow
 // api.anthropic.com, block everything else a Bash-invoked curl could reach) needs a real
@@ -25,7 +29,9 @@
 // under bwrap."
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 let cachedBwrapPath;
@@ -75,6 +81,37 @@ function linkedWorktreeBinds(workDir) {
   return { readOnlyBinds: [mainGitDir], writableBinds: [worktreeGitDir] };
 }
 
+// Writes the sandbox's own one-line /etc/passwd and /etc/group (for the running uid, home
+// /tmp/sandbox-home) into dir, so user-database lookups such as os.userInfo() inside the
+// sandbox answer instead of finding no entry. Writes a file only when it is missing or its
+// content differs, via a temporary name in the same folder and a rename, so two lanes never
+// read a half-written file. Returns the two host paths. Throws if the folder cannot be written.
+function sandboxUserFiles(dir = path.join(os.homedir(), '.local/state/agent-manager/sandbox-user')) {
+  fs.mkdirSync(dir, { recursive: true });
+  const uid = process.getuid();
+  const gid = process.getgid();
+  const wanted = {
+    passwd: [path.join(dir, 'passwd'), `sandbox:x:${uid}:${gid}:sandbox:/tmp/sandbox-home:/bin/sh\n`],
+    group: [path.join(dir, 'group'), `sandbox:x:${gid}:\n`],
+  };
+  const out = {};
+  for (const [key, [file, content]] of Object.entries(wanted)) {
+    let current = null;
+    try {
+      current = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      current = null;
+    }
+    if (current !== content) {
+      const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+      fs.writeFileSync(tmp, content);
+      fs.renameSync(tmp, file);
+    }
+    out[key] = file;
+  }
+  return out;
+}
+
 // Builds a bwrap argv from a bind list. Read-only binds are applied first, writable binds
 // second -- bwrap applies binds in argv order, so a writable bind whose path is NESTED
 // inside an already-bound read-only tree correctly overrides just that subpath (this is
@@ -87,7 +124,7 @@ function linkedWorktreeBinds(workDir) {
 // read access to the shared main .git and write access to the worktree-local gitdir --
 // without that, git inside the sandbox errors "not a git repository" or fails to refresh
 // the worktree's index/HEAD (adhoc-brain-dump-bd-1788863683714 acceptance criterion 4).
-function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env = {} }) {
+function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env = {}, userFilesDir }) {
   const wt = linkedWorktreeBinds(workDir);
   readOnlyBinds = [...readOnlyBinds, ...wt.readOnlyBinds];
   writableBinds = [...writableBinds, ...wt.writableBinds];
@@ -97,6 +134,17 @@ function buildBwrapArgs({ workDir, readOnlyBinds = [], writableBinds = [], env =
   }
   for (const p of writableBinds) {
     if (fs.existsSync(p)) args.push('--bind', p, p);
+  }
+  // The sandbox's own one-line passwd and group (see sandboxUserFiles). Added last, so they win
+  // over any /etc bind a caller passed in. If the folder cannot be written, neither is bound.
+  let userFiles = null;
+  try {
+    userFiles = sandboxUserFiles(userFilesDir);
+  } catch (e) {
+    process.stderr.write(`sandbox: could not write the sandbox user files, so /etc/passwd and /etc/group are not replaced inside the sandbox: ${e.message}\n`);
+  }
+  if (userFiles) {
+    args.push('--ro-bind', userFiles.passwd, '/etc/passwd', '--ro-bind', userFiles.group, '/etc/group');
   }
   args.push(
     '--tmpfs', '/tmp/sandbox-home',
@@ -142,4 +190,4 @@ function wrapWithSandbox(bin, binArgs, opts) {
   return { available: true, command: bwrap, args: [...sandboxArgs, '--', bin, ...binArgs] };
 }
 
-module.exports = { wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds };
+module.exports = { wrapWithSandbox, isolationFailure, buildBwrapArgs, clearBwrapPathCache, linkedWorktreeBinds, sandboxUserFiles };
