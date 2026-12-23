@@ -60,6 +60,15 @@ function writeJson(p, data) { fs.mkdirSync(path.dirname(p), { recursive: true })
 
 function isAdhocTask(task) { return task && task.domain === 'adhoc'; }
 
+// True only when a real test stage executed: at least one covering test file ran, or at least one
+// claimed command was actually executed. An inconclusive verification with neither checked nothing.
+function testStageRan(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  if (ev.tests && Array.isArray(ev.tests.ran) && ev.tests.ran.length > 0) return true;
+  if (Array.isArray(ev.commands) && ev.commands.some((c) => ['confirmed', 'contradicted', 'confirmed-fail', 'inconclusive'].includes(c.outcome))) return true;
+  return false;
+}
+
 function appendHistoryEvent(task, stage, detail) {
   task.history = Array.isArray(task.history) ? task.history : [];
   const event = { stage, at: new Date().toISOString() };
@@ -196,6 +205,16 @@ async function sweepGroundingRecheck({
             // reviewInconclusive, so a later run -- or the normal review gate -- gets the chance
             // to execute it); only the history note changes.
             appendHistoryEvent(task, 'review', 'grounding-recheck-sweep: grounding gate now passes, but this diff has never been executed and inline verification could not run -- left in review rather than auto-approved');
+            if (!dryRun) fs.writeFileSync(filePath, JSON.stringify(task, null, 2));
+            summary.blocked.push({ id: task.id, from: dir, disposition: 'left-in-review' });
+            continue;
+          }
+          // An inconclusive verification in which no test stage executed (no worktree, no sandbox,
+          // a diff that does not apply, ...) checked nothing: the draft stays where it is, with the
+          // check's own reasons in its history, and is never auto-approved.
+          if (ev.status === 'inconclusive' && !testStageRan(ev)) {
+            const why = (Array.isArray(ev.reasons) && ev.reasons.length) ? ev.reasons.join('; ') : 'no reason given';
+            appendHistoryEvent(task, 'review', `grounding-recheck-sweep: grounding gate now passes, but no test stage ran for this never-executed diff -- left in ${dir} rather than auto-approved: ${why}`);
             if (!dryRun) fs.writeFileSync(filePath, JSON.stringify(task, null, 2));
             summary.blocked.push({ id: task.id, from: dir, disposition: 'left-in-review' });
             continue;
