@@ -241,3 +241,52 @@ test('an unreadable checklist logs a line and rule (1) still opens a question', 
   assert.equal(openQuestions(dir).length, 1);
   assert.ok(logs.some((m) => m.includes('feat-missing') && m.includes('cannot be read')));
 })));
+
+test('namedByParent: a piece whose parent names a listed feature opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '- [x] FF-1 done\n');
+  putTask(dir, 'done', { id: 'P1', title: 'Parent', blocks: ['feat-a'] });
+  putTask(dir, 'blocked', { id: 'S1', title: 'Piece', blockedReason: 'x', promptContext: { decomposedFrom: 'P1' } });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'S1', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Piece');
+})));
+
+test('namedByParent: a piece whose parent names nothing opens no question and logs namedByParent false', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '- [x] FF-1 done\n');
+  putTask(dir, 'done', { id: 'P2', title: 'Parent', blocks: ['other'] });
+  putTask(dir, 'blocked', { id: 'S2', title: 'Piece', blockedReason: 'x', promptContext: { decomposedFrom: 'P2' } });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'S2', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  const log = fs.readFileSync(path.join(dir, 'stalled-task-question.log.jsonl'), 'utf8');
+  assert.ok(log.includes('"namedByParent":false'));
+})));
+
+test('namedByParent: records whose decomposedFrom name each other open no question and the pass ends', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'LA', title: 'A', blockedReason: 'x', promptContext: { decomposedFrom: 'LB' } });
+  putTask(dir, 'done', { id: 'LB', title: 'B', blockedReason: 'x', promptContext: { decomposedFrom: 'LA' } });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'LA', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  assert.ok(fs.existsSync(positionFile(dir)), 'the pass was committed');
+}));
+
+test('namedByParent: a parent with no record opens no question and the log line names it as parentNotRead', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '- [x] FF-1 done\n');
+  putTask(dir, 'blocked', { id: 'S3', title: 'Piece', blockedReason: 'x', promptContext: { decomposedFrom: 'GHOST' } });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'S3', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  const log = fs.readFileSync(path.join(dir, 'stalled-task-question.log.jsonl'), 'utf8');
+  assert.ok(log.includes('"parentNotRead":"GHOST"'));
+})));
