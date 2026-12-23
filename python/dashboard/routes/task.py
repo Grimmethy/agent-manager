@@ -1079,7 +1079,7 @@ def api_task_requeue(state, task_id):
     # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
     # and go back to approved/ so apply is tried again (not pending/drafting).
     if _is_apply_only_failure(data):
-        _now = now_iso()
+        _now = datetime.now(timezone.utc).isoformat()
         _history = list(data.get("history") or [])
         _history.append({
             "stage": "requeued_with_diff",
