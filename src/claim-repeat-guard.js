@@ -47,6 +47,9 @@ function writeLedger(pipelineDir, ledger) {
 }
 
 const FINISHED_REVIEW_STAGES = ['approved', 'needs-work', 'blocked'];
+const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop'];
+// The detail the guard writes on its own blocked entry; that entry never finishes a claim.
+const GUARD_DETAIL = 'claim-repeat-guard';
 
 // The task record, or null when it is missing or unreadable (the guard then counts every claim, as before).
 function lookupTask(taskId, pipelineDir) {
@@ -63,6 +66,17 @@ function hasDraftResult(record) {
   return typeof record.implementResponse === 'string' && record.implementResponse.trim() !== '';
 }
 
+// What a requeue or an answer brings that is new, as a comparable text, or null when it brings nothing.
+// A carry's feedback also quotes the latest stop, so only its node and model count: the same carry again is not a new try.
+function resetWord(entry, lastQuestion) {
+  if (entry.stage === 'needs-clarification-resolved') return `answer to: ${lastQuestion}`;
+  if (entry.stage !== 'requeued' || !/^manually requeued/.test(entry.note || '')) return null;
+  const words = typeof entry.requeueFeedback === 'string' ? entry.requeueFeedback.replace(/\s+/g, ' ').trim() : '';
+  if (!words) return null;
+  const carry = words.match(/Carried to node \S+ on \S+/);
+  return `requeue: ${carry ? carry[0] : words}`;
+}
+
 // The claim stamps whose claim ended in a finished draft or a completed review. Each history entry belongs to the latest claim at or before its timestamp.
 // A completed review is an outcome entry after a review-started in the same claim; an outcome with no review-started before it is a sweep's, not a review's.
 // The newest claim is never finished: its own work has not happened yet.
@@ -73,9 +87,19 @@ function finishedStamps(stamps, record) {
   const sorted = stamps.slice().sort((a, b) => a - b);
   let seg = -1;
   let reviewOpen = false;
+  let stopSeen = false;
+  let lastQuestion = '';
+  const seenWords = new Set();
   for (const entry of history) {
     const t = entry && typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
     if (!Number.isFinite(t)) continue;
+    // The guard's own blocked entry never finishes a claim: it is the guard's record of a trip, not the claim's outcome.
+    if (typeof entry.detail === 'string' && entry.detail.includes(GUARD_DETAIL)) continue;
+    // Words are remembered from the whole history, claims outside the window included, so a slow loop does not count as new each time.
+    if (STOP_STAGES.includes(entry.stage) && entry.stage !== 'blocked') lastQuestion = typeof entry.detail === 'string' ? entry.detail.trim() : '';
+    const word = resetWord(entry, lastQuestion);
+    const isNew = word !== null && !seenWords.has(word);
+    if (isNew) seenWords.add(word);
     let i = -1;
     for (let k = 0; k < sorted.length; k += 1) if (sorted[k] <= t) i = k;
     if (i < 0) continue;
@@ -91,6 +115,13 @@ function finishedStamps(stamps, record) {
       reviewOpen = false;
     } else if (stage === 'draft-done' && hasDraftResult(record)) {
       done.add(sorted[i]);
+    }
+    if (STOP_STAGES.includes(stage)) stopSeen = true;
+    // Words not seen before on this task, after a recorded stop, start the count again: every earlier claim is finished.
+    // The note "manually requeued" proves nothing by itself: the overseer and the hub worker use the same route.
+    if (isNew && stopSeen) {
+      for (let k = 0; k <= i; k += 1) done.add(sorted[k]);
+      stopSeen = false;
     }
   }
   done.delete(sorted[sorted.length - 1]);

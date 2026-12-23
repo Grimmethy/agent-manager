@@ -49,6 +49,50 @@ class VerdictReadbackError(RuntimeError):
     code = "verdict_readback_failed"
 
 
+# A merge may not replace a standing needs-work or hold (with reasons) on the same commit, unless the request names that verdict's time and gives a reason.
+SUPERSEDE_GUARDED = ("needs-work", "hold")
+
+
+class VerdictSupersedeRefused(RuntimeError):
+    """A merge verdict was refused because the commit already carries a needs-work or hold with reasons."""
+    code = "verdict_supersede_refused"
+
+    def __init__(self, current):
+        self.current = dict(current)
+        verdict, src, when = self.current.get("verdict"), self.current.get("source"), self.current.get("verifiedAt")
+        super().__init__(f"this commit already has a {verdict} verdict from {src} at {when}; a merge cannot replace it unless the request names that time (replaces_time) and gives supersede_reason")
+
+    def current_view(self):
+        return {"verdict": self.current.get("verdict"), "verifiedAt": self.current.get("verifiedAt"), "source": self.current.get("source"), "reasons": list(self.current.get("reasons") or [])}
+
+
+def _supersede_allowed(existing, replaces_time, supersede_reason):
+    """True only when the request names the standing verdict's exact time and gives a non-empty reason."""
+    return bool(replaces_time) and replaces_time == existing.get("verifiedAt") and isinstance(supersede_reason, str) and supersede_reason.strip() != ""
+
+
+def _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason):
+    """Raise when a merge would replace a person's standing needs-work or hold (with reasons). Only a person may replace it, by naming its time and giving a reason."""
+    if (verdict == "merge" and existing and existing.get("verdict") in SUPERSEDE_GUARDED and existing.get("reasons")
+            and existing.get("source") in HUMAN_SOURCES):
+        if source not in HUMAN_SOURCES or not _supersede_allowed(existing, replaces_time, supersede_reason):
+            raise VerdictSupersedeRefused(existing)
+
+
+def check_supersede(queue_dir, branch, sha, verdict, source, replaces_time=None, supersede_reason=None):
+    """The same refusal for a verdict that is parked now and recorded later, so the caller hears it at once."""
+    _refuse_supersede((load_verdicts(queue_dir).get(branch) or {}).get(sha), verdict, source, replaces_time, supersede_reason)
+
+
+def history_reasons(reasons, verdict, prior, supersede_reason):
+    """The reasons written to the history line. A merge that replaced a standing needs-work or hold also names the replaced verdict (time, source, reasons) and why."""
+    out = list(reasons)
+    if verdict == "merge" and prior and prior.get("verdict") in SUPERSEDE_GUARDED and prior.get("source") in HUMAN_SOURCES:
+        # First, because the task log keeps only the start of a long text.
+        out.insert(0, f"replaced {prior.get('verdict')} verdict from {prior.get('verifiedAt')} ({prior.get('source')}), because: {supersede_reason} -- it said: " + "; ".join(prior.get("reasons") or []))
+    return out
+
+
 OWNER_MERGE_REASON = "owner clicked Merge in the dashboard"
 
 
@@ -113,7 +157,7 @@ def _emit_verdict_event(queue_dir, branch, sha, verdict, source):
         logger.warning("queue-events: verdict_recorded not journaled for %s: %s", branch, exc)
 
 
-def record_verdict(queue_dir, branch, sha, verdict, reasons, source):
+def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
     """Persist a verdict for (branch, sha). Returns (record, written).
 
     A deterministic verdict never replaces a chat/manual one for the same SHA -- returns the existing
@@ -126,7 +170,11 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source):
         raise ValueError("sha is required")
     verdicts = load_verdicts(queue_dir)
     per_branch = verdicts.setdefault(branch, {})
+    for name, val in (("replaces_time", replaces_time), ("supersede_reason", supersede_reason)):
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"{name} must be a string")
     existing = per_branch.get(sha)
+    _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
     if existing and source == "deterministic" and existing.get("source") != "deterministic":
         return existing, False
     if existing and source == "worker" and existing.get("source") in HUMAN_SOURCES:
@@ -147,7 +195,10 @@ def record_owner_merge_verdict(queue_dir, branch, sha):
     Goes through record_verdict (the single store writer). Returns the row as read back from the store.
     Raises VerdictReadbackError when the row is missing or does not match what was written.
     """
-    record_verdict(queue_dir, branch, sha, "merge", [OWNER_MERGE_REASON], "manual")
+    # The owner's click is the explicit decision that the supersede guard asks for, so it names the standing verdict itself.
+    standing = (load_verdicts(queue_dir).get(branch) or {}).get(sha) or {}
+    record_verdict(queue_dir, branch, sha, "merge", [OWNER_MERGE_REASON], "manual",
+                   replaces_time=standing.get("verifiedAt"), supersede_reason=OWNER_MERGE_REASON)
     stored = (load_verdicts(queue_dir).get(branch) or {}).get(sha)
     if (not isinstance(stored, dict) or stored.get("verdict") != "merge"
             or stored.get("source") != "manual" or stored.get("reasons") != [OWNER_MERGE_REASON]):
