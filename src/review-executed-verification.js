@@ -321,6 +321,11 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     } catch (e) {
       console.error(`[review] executed verification errored for ${task.id} (non-fatal, continuing to the vote): ${e && e.message}`);
     }
+    if (ev && !['passed', 'failed', 'inconclusive'].includes(ev.status)) {
+      // Never drop an answer silently: verifyDiff once answered with a shape that had no status and every run was thrown away.
+      console.error(`[review] executed verification answered without a known status for ${task.id} (recorded as inconclusive, continuing to the vote)`);
+      ev = { status: 'inconclusive', reasons: ['the check answered without a status'], apply: null, tests: null, commands: [] };
+    }
     if (ev && ev.status) {
       task.executedVerification = summariseExecutedVerification(ev);
       const reproLib = require('./review-repro.js');
