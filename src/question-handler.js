@@ -25,6 +25,7 @@ const { readChain, nextHolder, isOwnerOnly } = require('./chain.js');
 const questions = require('./question.js');
 const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
 const { isTrusted, recordCheck } = require('./question-trust.js');
+const { ACTIONS, takeAction } = require('./manager-action.js');
 
 const OWNER = 'owner';
 const OTHER_KIND = 'other';
@@ -33,6 +34,8 @@ const DEVELOPER_ROLE = 'developer';
 const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 // The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
 const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
+// FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -90,9 +93,9 @@ function buildPrompt(task, page, references = [], checkAsked = false, stalled = 
     '- "up": nothing in the pages above settles it. Give "reason" and "recommendation" (the answer you would give).',
     'When a principle or an earlier decision above settles the question, ANSWER it and cite it. Pass it up only when nothing above settles it.',
     'If a suggested answer is above, confirm it by answering with it, or correct it by answering differently.',
-    ...(stalled ? [readRunLine(stalled)] : ['Use only facts written above. Do not invent numbers, dates, names or rules.']),
+    ...(stalled ? [readRunLine(stalled), DO_LINE] : ['Use only facts written above. Do not invent numbers, dates, names or rules.']),
     ...(checkAsked ? ['The suggested answer above has a trusted kind. Also give "check": "confirmed" when it was right as it stands, or "corrected" when your answer differs in what the asker should do.'] : []),
-    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."' + (stalled ? ', "evidence": "..."' : '') + (checkAsked ? ', "check": "..."' : '') + '}',
+    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."' + (stalled ? ', "evidence": "...", "do": {"action": "...", "text": "...", "reason": "..."}' : '') + (checkAsked ? ', "check": "..."' : '') + '}',
   ].join('\n');
 }
 
@@ -127,7 +130,7 @@ function parseReply(response, checkAsked = false, needEvidence = false) {
   const action = need(reply, 'action');
   const check = checkAsked ? checkOf(reply) : undefined;
   const evidence = needEvidence ? need(reply, 'evidence') : undefined;
-  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check, evidence };
+  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check, evidence, do: reply.do && typeof reply.do === 'object' ? reply.do : null };
   if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation'), check, evidence };
   throw new Error(`question worker: unknown action "${action}" (one of answer, up)`);
 }
@@ -208,6 +211,38 @@ function stalledUp(task, by, reason, what) {
   return outcomeOf(task, holder, 'passed-up');
 }
 
+// FF-44: the "do" the dev manager gave, when its action is one of ACTIONS; otherwise null.
+function usableDo(reply) {
+  const d = reply.do;
+  return d && typeof d === 'object' && ACTIONS.includes(d.action) ? d : null;
+}
+
+// A refused or failed action moves the question up one step, with the action and the refusal, and the action wanted as the recommendation.
+function refusedUp(task, by, wanted, why) {
+  const holder = task.question.holder;
+  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}` }, { by });
+  return outcomeOf(task, holder, 'passed-up');
+}
+
+// FF-44: carries out the dev manager's action through takeAction, once, and answers the question with the action, its text, reason and evidence.
+async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
+  const takeIt = ctx.takeAction || takeAction;
+  let result;
+  try {
+    const makeRoutes = ctx.actionRoutes || require('./manager-action-routes.js').actionRoutes;
+    const routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir });
+    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind } }, action: wanted.action, reason: wanted.reason, by }, routes);
+  } catch (e) {
+    return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
+  }
+  if (!result || result.ok !== true) return refusedUp(task, by, wanted, (result && result.reason) || 'refused');
+  // questions.decide takes a string answer, so the action, text, reason and evidence go in one JSON string.
+  const answer = JSON.stringify({ action: wanted.action, text: text(wanted.text), reason: text(wanted.reason), evidence: found(reply.evidence) });
+  questions.decide(task, { action: 'answer', answer }, { by });
+  appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
+  return outcomeOf(task, task.question.holder, 'acted');
+}
+
 async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
   const model = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
@@ -232,6 +267,11 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     const msg = (e && e.message) || String(e);
     const reason = /"evidence"/.test(msg) ? `evidence missing: ${msg}` : `reply not one valid JSON object: ${msg}`;
     return stalledUp(task, by, reason, response);
+  }
+  // FF-44: a dev manager's answer with a usable "do" is carried out at once; owner-only kinds, "up" and a missing or unknown "do" keep the path below.
+  if (q.holder === 'dev-manager' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
+    const wanted = usableDo(reply);
+    if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by);
   }
   if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
   else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;
