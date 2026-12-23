@@ -163,7 +163,7 @@ function prepareFactCheck({ task, repoRoot, secondBrainDir, domainsPath, deepDiv
   const groundingRef = (repoRootForCheck === workDir) ? resolveGroundingRef(task, repoRootForCheck) : null;
   const early = preValidationGate({ task, repoRootForCheck, factCheckExtraRoots, pipelineDir, recordModelOutcome });
   if (early) return { early };
-  const factCheck = checkDraft(task.implementResponse || '', repoRootForCheck, groundingText || undefined, factCheckExtraRoots, groundingRef, task);
+  const factCheck = checkDraft(task.implementResponse || '', repoRootForCheck, groundingText || undefined, factCheckExtraRoots, groundingRef);
   // `imprecise-file-path` is informational (a real file cited with a sloppy prefix) --
   // it must not by itself flip the verdict label to "flagged".
   const factCheckVerdict = (factCheck.flags || []).some((f) => f.type !== 'imprecise-file-path') ? 'flagged' : 'pass';
