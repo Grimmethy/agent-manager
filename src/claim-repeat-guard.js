@@ -46,6 +46,57 @@ function writeLedger(pipelineDir, ledger) {
   fs.renameSync(tmp, file);
 }
 
+const FINISHED_REVIEW_STAGES = ['approved', 'needs-work', 'blocked'];
+
+// The task record, or null when it is missing or unreadable (the guard then counts every claim, as before).
+function lookupTask(taskId, pipelineDir) {
+  try {
+    const loc = find(taskId, { pipelineDir });
+    return loc && loc.data && typeof loc.data === 'object' ? loc : null;
+  } catch {
+    return null;
+  }
+}
+
+// A draft's result is its implementResponse: a draft-done on a record with no draft text is an empty draft, not a finished one.
+function hasDraftResult(record) {
+  return typeof record.implementResponse === 'string' && record.implementResponse.trim() !== '';
+}
+
+// The claim stamps whose claim ended in a finished draft or a completed review. Each history entry belongs to the latest claim at or before its timestamp.
+// A completed review is an outcome entry after a review-started in the same claim; an outcome with no review-started before it is a sweep's, not a review's.
+// The newest claim is never finished: its own work has not happened yet.
+function finishedStamps(stamps, record) {
+  const done = new Set();
+  const history = record && Array.isArray(record.history) ? record.history : null;
+  if (!history || !stamps.length) return done;
+  const sorted = stamps.slice().sort((a, b) => a - b);
+  let seg = -1;
+  let reviewOpen = false;
+  for (const entry of history) {
+    const t = entry && typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    if (!Number.isFinite(t)) continue;
+    let i = -1;
+    for (let k = 0; k < sorted.length; k += 1) if (sorted[k] <= t) i = k;
+    if (i < 0) continue;
+    if (i !== seg) {
+      seg = i;
+      reviewOpen = false;
+    }
+    const stage = entry.stage;
+    if (stage === 'review-started') {
+      reviewOpen = true;
+    } else if (FINISHED_REVIEW_STAGES.includes(stage) && reviewOpen) {
+      done.add(sorted[i]);
+      reviewOpen = false;
+    } else if (stage === 'draft-done' && hasDraftResult(record)) {
+      done.add(sorted[i]);
+    }
+  }
+  done.delete(sorted[sorted.length - 1]);
+  return done;
+}
+
 // Records one claim of taskId. -> { trip, count, limit }. A trip moves the record to blocked (best effort: a failed move never throws) and clears the task's count.
 function noteClaim(taskId, opts = {}) {
   const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.cwd();
@@ -63,7 +114,9 @@ function noteClaim(taskId, opts = {}) {
   }
   const stamps = (kept[taskId] || []).concat(now);
   kept[taskId] = stamps;
-  const count = stamps.length;
+  const loc = lookupTask(taskId, pipelineDir);
+  const done = finishedStamps(stamps, loc && loc.data);
+  const count = stamps.filter((t) => !done.has(t)).length;
   const trip = count >= limit;
   if (trip) delete kept[taskId];
   const ids = Object.keys(kept);
@@ -73,7 +126,6 @@ function noteClaim(taskId, opts = {}) {
   if (trip) {
     const detail = `claimed ${count} times in ${Math.round(windowMs / 60000)} minutes with no result (claim-repeat-guard)`;
     try {
-      const loc = find(taskId, { pipelineDir });
       if (loc) {
         const at = new Date(now).toISOString();
         const history = (Array.isArray(loc.data.history) ? loc.data.history : []).concat({ stage: 'blocked', at, detail });
