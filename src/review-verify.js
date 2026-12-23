@@ -195,7 +195,11 @@ function runSandboxed({ worktreeDir, bin, args, timeoutMs, pythonBin, mainRepoRo
     const timedOut = (r.error && r.error.code === 'ETIMEDOUT') || r.signal === 'SIGTERM';
     const fullOutput = `${r.stdout || ''}${r.stderr || ''}`;
     // Read from the FULL output: the 4000-char tail can cut the one line that names the missing module.
-    const missingModules = [...new Set([...fullOutput.matchAll(/Cannot find (?:module|package) '([^']+)'/g)].map((m) => m[1]))];
+    // Python: `No module named 'pkg.sub'` names the top-level package the sandbox lacks. Same list; the Python branch reads it (pythonSandboxUnresolvedDependency).
+    const missingModules = [...new Set([
+      ...[...fullOutput.matchAll(/Cannot find (?:module|package) '([^']+)'/g)].map((m) => m[1]),
+      ...[...fullOutput.matchAll(/No module named '([^']+)'/g)].map((m) => m[1].split('.')[0]),
+    ])];
     return { ran: true, exitCode: timedOut ? null : (typeof r.status === 'number' ? r.status : 1), timedOut: !!timedOut, output: fullOutput.slice(-MAX_OUTPUT_CHARS), fullOutput, missingModules };
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort */ }
@@ -236,6 +240,30 @@ function sandboxUnresolvedDependency(missingModules, repoRoot) {
     try { resolveFromRepo.resolve(spec); return spec; } catch { /* missing on the host too: the diff's fault */ }
   }
   return null;
+}
+
+// The Python twin of sandboxUnresolvedDependency. `No module named '<name>'` is the SANDBOX's doing when the host's Python can import <name> and <name> is not
+// one of the repo's own modules (<repoRoot>/<name>.py or <repoRoot>/<name>/). A repo module, or one missing on the host too, stays a failure. `probe(name)` says
+// whether the host imports it and is injected for tests. Returns the first such name, or null.
+function pythonSandboxUnresolvedDependency(missingModules, repoRoot, probe) {
+  for (const raw of missingModules || []) {
+    const name = String(raw || '').split('.')[0];
+    if (!/^[A-Za-z_]\w*$/.test(name)) continue;
+    if (fs.existsSync(path.join(repoRoot, `${name}.py`)) || fs.existsSync(path.join(repoRoot, name))) continue;
+    if (probe(name)) return name;
+  }
+  return null;
+}
+
+// Host-side probe: `find_spec` on a TOP-LEVEL name imports nothing, so no package code runs. -I keeps the repo out of sys.path. Any error answers false (fail-safe: stays failed).
+function hostPythonProbe(pythonBin, repoRoot) {
+  return (name) => {
+    if (!pythonBin) return false;
+    try {
+      const r = spawnSync(pythonBin, ['-I', '-c', 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)', name], { cwd: repoRoot, timeout: 10000, stdio: 'ignore' });
+      return r.status === 0;
+    } catch { return false; }
+  };
 }
 
 // Per-failure cap for deterministic gate outputs: keep every failing test name, cap each failure's
@@ -713,7 +741,7 @@ function checkChangedFilesSyntax({ worktreeDir, files, rawDiff, run, py, repoRoo
 function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBranch, pythonBin, budgetMs = TOTAL_BUDGET_MS, checkUnpinned = false, pipelineDir = null, checkReplay = false, checkRepro = false, deps = {} }) {
   const d = {
     prepare: prepareAdhocWorktree, applyDiff: applyPartialDiff, unapplyDiff: unapplyPartialDiff, cleanup: cleanupAdhocWorktree, run: runSandboxed,
-    relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: findTestsWithSymbolFallback, replay: (args) => require('./gate-replay.js').replayGates(args), ...deps,
+    relink: relinkExternalDependencies, provision: copyPackageNodeModules, resolvePy: resolvePython, findTests: findTestsWithSymbolFallback, pyProbe: hostPythonProbe, replay: (args) => require('./gate-replay.js').replayGates(args), ...deps,
   };
   const result = { status: 'inconclusive', reasons: [], apply: null, tests: null, commands: [] };
   const inconclusive = (reason) => { result.reasons.push(reason); return result; };
@@ -913,7 +941,7 @@ function verifyDiff({ taskId, rawDiff, acceptanceResults = [], repoRoot, mainBra
         if (result.tests && failedSuites.some((f) => !f.dependent)) result.tests.passed = null;
       } else {
         for (const f of failedSuites) {
-          const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : null;
+          const unresolved = f.s.label === 'js' ? sandboxUnresolvedDependency(f.missing, repoRoot) : f.s.label === 'py' ? pythonSandboxUnresolvedDependency(f.missing, repoRoot, d.pyProbe(py, repoRoot)) : null;
           if (unresolved) {
             unverifiedOrUnattributable(f, `covering ${f.s.label} tests (${f.s.files.join(', ')}) could not run: sandbox cannot resolve ${unresolved} (present on the host, missing in the review sandbox), so the failure says nothing about the diff`);
             continue;
@@ -1055,7 +1083,7 @@ module.exports = {
   unpinnedBlockDecision,
   extraCoveringMax,
   pythonTestArgs, checkChangedFilesSyntax, splitCoveringTiers, extractChangedSymbols, findSymbolCoveringTests, findTestsWithSymbolFallback,
-  verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths, capFailureMessages,
+  verifyDiff, addedTestNames, relinkExternalDependencies, sandboxUnresolvedDependency, pythonSandboxUnresolvedDependency, unapplyPartialDiff, parseModifiedHunks, isTrivialHunk, isTestFile, checkUnpinnedHunks, MAX_UNPINNED_HUNKS, extractChangedFiles, extractRunnableCommands, classifyCommand, tokenize, runSandboxed, worktreePaths, capFailureMessages,
   COMMAND_TIMEOUT_MS, TEST_TIMEOUT_MS, TOTAL_BUDGET_MS, resolveTestTimeoutMs, DEFAULT_TEST_TIMEOUT_MS,
   checkFailsOnBase, splitDiffFiles, checkTestPinning,
 };
