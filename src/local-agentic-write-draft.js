@@ -1020,11 +1020,15 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
     // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
     const followNote = checkFollowUpNote(task, result);
+    // The first answer and its Acceptance block are kept on the task record (task.followUp, set only when a follow-up runs). result itself is unchanged here.
+    const firstAnswerText = String(result.response || result.text || result.summary || '');
+    const firstAcceptance = (/Acceptance:[\s\S]*/i.exec(firstAnswerText) || [''])[0];
     // An uncapped run (claude-*) gets the same pass with no turn cap and the repeat stop: runLimits(task, carry, true). A capped run keeps its turns-left budget.
     const followLeft = uncapped ? Infinity : LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
     const followLimits = uncapped ? runLimits(task, carry, true) : { maxTurns: followLeft, leafMustEdit: leafDecomposeLocked(task) };
     if (followNote && followLeft > 0) {
       const followSink = {};
+      task.followUp = { firstAnswer: { acceptance: firstAcceptance, response: firstAnswerText }, triggerLines: followNote, outcome: null };
       let followed = null;
       try {
         followed = await recordIfThrows(runPlan({
@@ -1043,8 +1047,9 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
           startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
         }));
-      } catch (e) { if (isForgePause(e)) throw e; followed = null; }
+      } catch (e) { if (isForgePause(e)) throw e; followed = null; task.followUp.error = String((e && e.message) || e).slice(0, 300); }
       if (followed && /RESOLUTION:\s*implemented/i.test(String(followed.response || followed.text || ''))) {
+        task.followUp.outcome = 'replaced';
         appendHistoryEvent(task, 'implement-started', `adhoc: one more pass before review for ${followNote.split('\n')[0].slice(0, 160)}`);
         result = {
           ...followed,
@@ -1052,6 +1057,11 @@ async function draftAdhocViaLocalAgenticWrite(task, {
           toolCallLog: [...(result.toolCallLog || []), ...(followed.toolCallLog || [])],
         };
       }
+    }
+    // Every follow-up outcome gets a history line, so a failed or discarded follow-up leaves a trace. 'replaced' is set above; the rest are decided here.
+    if (task.followUp) {
+      if (!task.followUp.outcome) task.followUp.outcome = task.followUp.error ? 'failed' : 'kept-first';
+      appendHistoryEvent(task, 'implement-started', `adhoc: follow-up pass ${task.followUp.outcome}`);
     }
     task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
