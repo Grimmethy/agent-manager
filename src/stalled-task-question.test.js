@@ -55,6 +55,28 @@ function startConsumer(dir, extra = {}) {
 const openQuestions = (dir) => questionStore.listOpen({ pipelineDir: dir });
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
+// Critical items: tasks as { type: 'task', id }, features as { type: 'feature', id }.
+function putCriticalItems(stateDir, items) {
+  const full = items.map((i) => ({ setAt: null, setBy: 'operator-ui', project: i.type === 'task' ? null : undefined, ...i }));
+  fs.writeFileSync(path.join(stateDir, 'critical-state.json'), JSON.stringify({ ...full[0], items: full }));
+}
+
+// A features folder inside the sandbox, found through the environment the way the real one is.
+function withFeatures(dir, body) {
+  const featuresDir = path.join(dir, 'features');
+  fs.mkdirSync(featuresDir, { recursive: true });
+  const prior = process.env.AGENT_MANAGER_FEATURES_DIR;
+  process.env.AGENT_MANAGER_FEATURES_DIR = featuresDir;
+  try { return body(featuresDir); } finally {
+    if (prior === undefined) delete process.env.AGENT_MANAGER_FEATURES_DIR; else process.env.AGENT_MANAGER_FEATURES_DIR = prior;
+  }
+}
+
+function putChecklist(featuresDir, slug, text) {
+  fs.mkdirSync(path.join(featuresDir, slug), { recursive: true });
+  fs.writeFileSync(path.join(featuresDir, slug, 'checklist.md'), text);
+}
+
 test('1: a listed critical task that is blocked opens exactly one question for dev-manager', () => sandbox((dir, stateDir) => {
   putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', status: 'blocked', blockedReason: 'waiting on the key', history: [{ at: '2026-12-22T10:00:00.000Z', stage: 'blocked', detail: 'worker stuck' }] });
   putTask(dir, 'pending', { id: 'C1', title: 'After', dependsOn: ['T1'] });
@@ -147,3 +169,75 @@ test('7: the question it opens carries the five stalledTask values', () => sandb
   assert.equal(open.length, 1);
   assert.deepEqual(open[0].stalledTask, { id: 'T1', project: dir, stage: 'blocked', reason: 'waiting on the key', critical: true });
 }));
+
+test('rule (2): a task that an open checklist item links to opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '# Checklist\n- [x] FF-1 done <!-- task: OLD1 -->\n- [ ] FF-2 step <!-- task: R1 premium: true -->\n');
+  putTask(dir, 'blocked', { id: 'R1', title: 'Replacement step', blockedReason: 'x' });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'R1', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Replacement step');
+})));
+
+test('protected case: a replacement with no featureSlug, linked from an open background-sweeps checklist item, opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'background-sweeps', '- [ ] FF-3 sweep <!-- task: R-FF3-1797996661695 -->\n- [ ] FF-4 sweep <!-- task: R-FF4-1797996573974 -->\n');
+  putTask(dir, 'blocked', { id: 'R-FF3-1797996661695', title: 'Sweep replacement', blockedReason: 'x' });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'background-sweeps' }]);
+  stall(dir, 'R-FF3-1797996661695', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Sweep replacement');
+})));
+
+test('rule (3): a task that a checklist-linked critical task depends on through dependsOn opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '- [ ] FF-1 step <!-- task: R1 -->\n');
+  putTask(dir, 'pending', { id: 'R1', title: 'Linked', dependsOn: ['R2'] });
+  putTask(dir, 'blocked', { id: 'R2', title: 'Dependency', blockedReason: 'x' });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'R2', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Dependency');
+})));
+
+test('rule (4): a task whose friction.blocks names a listed feature opens one question', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '- [x] FF-1 done\n');
+  putTask(dir, 'blocked', { id: 'R5', title: 'Fix for feat-a', blockedReason: 'x', friction: { blocks: 'feat-a' } });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'R5', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Fix for feat-a');
+})));
+
+test('a task that no rule covers opens no question, and the dismissal names the rules checked', () => sandbox((dir, stateDir) => withFeatures(dir, (featuresDir) => {
+  putChecklist(featuresDir, 'feat-a', '- [x] FF-1 done <!-- task: DONE1 -->\n');
+  putTask(dir, 'blocked', { id: 'U1', title: 'Other', blockedReason: 'x', friction: { blocks: 'feat-b' } });
+  putCriticalItems(stateDir, [{ type: 'feature', id: 'feat-a' }]);
+  stall(dir, 'U1', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  const log = fs.readFileSync(path.join(dir, 'stalled-task-question.log.jsonl'), 'utf8');
+  assert.ok(log.includes('"code":"not-critical"'));
+  assert.ok(log.includes('"namedByBlocks":false'));
+})));
+
+test('an unreadable checklist logs a line and rule (1) still opens a question', () => sandbox((dir, stateDir) => withFeatures(dir, () => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'Listed', blockedReason: 'x' });
+  putCriticalItems(stateDir, [{ type: 'task', id: 'T1' }, { type: 'feature', id: 'feat-missing' }]);
+  stall(dir, 'T1', 'blocked', 'x');
+  const { handle, logs } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+  assert.ok(logs.some((m) => m.includes('feat-missing') && m.includes('cannot be read')));
+})));
