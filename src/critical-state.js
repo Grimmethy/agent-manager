@@ -27,6 +27,7 @@ const path = require('path');
 const { sharedInstancesDir } = require('./instances-dir.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
+const { assertExplicitSlotDir, logSlotChange } = require('./critical-slot-guard.js');
 
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
@@ -190,6 +191,7 @@ function readSuggestions(pipelineDir) {
 // Add one item. -> { ok: true, state } or { ok: false, refused: true|false, error }. Setting a listed item again is ok and changes nothing. A request
 // that is not the owner's is recorded as a suggestion (suggested: true); an owner's request on a full list is refused and names what is listed.
 function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()) {
+  assertExplicitSlotDir(pipelineDir);
   if (!TYPES.includes(type)) return { ok: false, refused: false, error: `critical: type must be task or feature` };
   const clean = String(id || '').trim();
   if (!ID_RE.test(clean)) return { ok: false, refused: false, error: `critical: ${type === 'task' ? 'a task id' : 'a feature slug'} is needed (letters, digits, dots, dashes, underscores)` };
@@ -226,15 +228,20 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
     return { ok: false, refused: true, current: list[0], items: list, error: `refused: the critical list is full (${list.length} of ${max}): ${list.map(describe).join('; ')}. Clear one first.` };
   }
   writeList([...list, state], pipelineDir);
+  // The slot is already changed on disk here; a failed log write throws to the caller on purpose. prevId = the head before, newId = the id this write set.
+  logSlotChange(pipelineDir, { pid: process.pid, prevId: list[0] ? list[0].id : null, newId: state.id, setBy: state.setBy });
   return lookup ? { ok: true, state, ...lookup } : { ok: true, state };
 }
 
 // Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
 function clearCritical(pipelineDir, id) {
+  assertExplicitSlotDir(pipelineDir);
   const list = readCriticalList(pipelineDir);
   const keep = id ? list.filter((item) => item.id !== id) : [];
   const cleared = list.find((item) => !keep.includes(item)) || null;
   if (cleared || !id) writeList(keep, pipelineDir);
+  // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
+  if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: null });
   return { ok: true, cleared };
 }
 
@@ -321,13 +328,18 @@ function featureFinished(slug, queuePipelineDir) {
 // Remove every finished item from the list. A task item is looked up in the queue being claimed from, so a task of another project is removed by that
 // project's tick. Called from the claim tick with the item it holds; returns true when THAT item was removed.
 function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
+  assertExplicitSlotDir(statePipelineDir);
   if (!state || !queuePipelineDir) return false;
   const finished = readCriticalList(statePipelineDir).filter((item) => (item.type === 'task'
     ? taskFinishState(queuePipelineDir, item.id) === 'done'
     : featureFinished(item.id, queuePipelineDir)));
   if (!finished.length) return false;
   // Read again just before writing: an item the owner added while the checks ran is kept.
-  writeList(readCriticalList(statePipelineDir).filter((item) => !finished.some((f) => sameItem(f, item))), statePipelineDir);
+  const before = readCriticalList(statePipelineDir);
+  const after = before.filter((item) => !finished.some((f) => sameItem(f, item)));
+  writeList(after, statePipelineDir);
+  // Logged only when an item actually left; the slot is already changed when this line runs, a failed log throws to the caller.
+  if (after.length !== before.length) logSlotChange(statePipelineDir, { pid: process.pid, prevId: before[0] ? before[0].id : null, newId: after[0] ? after[0].id : null, setBy: null });
   return finished.some((f) => sameItem(f, state));
 }
 
