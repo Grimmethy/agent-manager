@@ -399,6 +399,10 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
     && !isFeatureForgePiece(task) // a piece of a Feature Forge item is already a decomposition leaf -- never split it again here
     && !shapeBlocksDecompose(task); // a one-file-fix (task-shape.js) is off the table for the preliminary split
+  // A task that was rejected before (and is not being redone with review reasons) skips the size check. Record that skip once, so a human can see why no split happened.
+  if (!isFreshAdhoc && !neverRejected && (task.localRejectCount || (Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length))) {
+    appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check was skipped because the task was rejected before (${task.id})`);
+  }
   if (preliminaryDecomposeEnabled && isFreshAdhoc) {
     const sizes = namedFileSizes([task.title, task.promptContext?.rawText, task.planResponse], { repoRoot: getConfig().repoRoot });
     if (sizes.large.length) {
