@@ -130,3 +130,84 @@ test('local-worker.sh SIGTERM trap: restart marker -> heartbeat status restartin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Reviewer daemon (review-runner.sh): signalled with one SIGTERM only when /proc/<pid>/cmdline is review-runner.sh <name>; anything else is refused.
+function reviewerSandbox() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'restart-lane-test-'));
+  const instances = path.join(dir, 'instances');
+  const pids = path.join(dir, 'pids');
+  fs.mkdirSync(instances);
+  fs.mkdirSync(pids);
+  return { dir, instances, pids };
+}
+
+function runReviewerScript(sb, lane) {
+  const res = spawnSync('bash', [SCRIPT, lane], {
+    env: { ...process.env, AGENT_MANAGER_INSTANCES_DIR: sb.instances, AGENT_MANAGER_PID_DIR: sb.pids },
+    encoding: 'utf8',
+  });
+  return { status: res.status, out: JSON.parse(res.stdout.trim().split('\n').pop()) };
+}
+
+// A stand-in daemon: `exec -a` makes its /proc/<pid>/cmdline read as the given argv0 (plus its own argument).
+function reviewerStandIn(argv0) {
+  return spawn('bash', ['-c', `exec -a "${argv0}" sleep 30`], { stdio: 'ignore' });
+}
+
+function reviewerWaitExit(child) {
+  return new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+}
+
+const reviewerSettle = () => new Promise((r) => setTimeout(r, 300)); // let bash exec the stand-in so its cmdline is final
+
+test('reviewer stand-in (review-runner.sh reviewer) gets one SIGTERM and no restart marker', async () => {
+  const sb = reviewerSandbox();
+  const child = reviewerStandIn('review-runner.sh reviewer');
+  try {
+    await reviewerSettle();
+    fs.writeFileSync(path.join(sb.pids, 'reviewer.pid'), String(child.pid));
+    const exited = reviewerWaitExit(child);
+    const { status, out } = runReviewerScript(sb, 'reviewer');
+    assert.strictEqual(status, 0);
+    assert.strictEqual(out.ok, true);
+    assert.strictEqual(out.pid, child.pid);
+    assert.strictEqual(out.after, 'its current review');
+    const exit = await exited;
+    assert.strictEqual(exit.signal, 'SIGTERM', 'the reviewer must receive SIGTERM');
+    assert.strictEqual(fs.existsSync(path.join(sb.instances, 'reviewer.restart')), false, 'a reviewer writes no restart marker');
+  } finally {
+    child.kill('SIGKILL');
+    fs.rmSync(sb.dir, { recursive: true, force: true });
+  }
+});
+
+test('a pid file naming another process is refused with the reason and not signalled', async () => {
+  const sb = reviewerSandbox();
+  const other = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    await reviewerSettle();
+    fs.writeFileSync(path.join(sb.pids, 'reviewer.pid'), String(other.pid));
+    const { status, out } = runReviewerScript(sb, 'reviewer');
+    assert.strictEqual(status, 1);
+    assert.strictEqual(out.ok, false);
+    assert.match(out.error, /is not review-runner\.sh reviewer/);
+    assert.strictEqual(other.exitCode, null, 'the other process must still be alive');
+    assert.strictEqual(other.signalCode, null, 'the other process must not be signalled');
+  } finally {
+    other.kill('SIGKILL');
+    fs.rmSync(sb.dir, { recursive: true, force: true });
+  }
+});
+
+test('a bad lane name is refused', () => {
+  const sb = reviewerSandbox();
+  try {
+    for (const lane of ['foo', 'reviewer-x/../y', 'review-runner']) {
+      const { status, out } = runReviewerScript(sb, lane);
+      assert.strictEqual(status, 1, lane);
+      assert.strictEqual(out.ok, false, lane);
+    }
+  } finally {
+    fs.rmSync(sb.dir, { recursive: true, force: true });
+  }
+});

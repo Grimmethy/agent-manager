@@ -211,11 +211,18 @@ def api_instance_restart(instance_id):
     daemon pid really is local-worker.sh <lane>, writes the restart marker instances/<lane>.restart and sends that one pid SIGTERM. The watchdog starts
     the lane again at its next tick (no 300 s stale wait); the new pid shows on the card once its first heartbeat lands. Only defined worker lanes
     (src/lanes.js) can be restarted. 200 {"ok": true, "pid": <old pid>, ...}; 404 unknown lane; 409 {"ok": false, "error"} when the script refused."""
+    import re
     from app import instances_dir, worker_lane_ids
     lanes = worker_lane_ids()
-    if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
-        abort(404, description=f"'{instance_id}' is not a defined worker lane")
     inst_dir = instances_dir()
+    # A reviewer daemon (reviewer or reviewer-<id>) is not a pipeline lane: it restarts after its current review. It is restartable only while its heartbeat
+    # file instances/<name>.json exists. Every other unknown name stays a 404.
+    is_reviewer = re.fullmatch(r"reviewer(-[A-Za-z0-9._-]+)?", instance_id) is not None
+    if is_reviewer:
+        if inst_dir is None or not os.path.isfile(os.path.join(str(inst_dir), instance_id + ".json")):
+            abort(404, description=f"'{instance_id}' is not a defined worker lane")
+    elif not instance_id.startswith("worker-") or instance_id not in (lanes or []):
+        abort(404, description=f"'{instance_id}' is not a defined worker lane")
     if inst_dir is None:
         abort(404, description="no active pipeline")
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -229,7 +236,9 @@ def api_instance_restart(instance_id):
         body = json.loads((res.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         body = {"ok": False, "lane": instance_id, "error": (res.stderr or res.stdout or "restart-lane.sh printed nothing").strip()[:300]}
-    if body.get("ok"):
+    if body.get("ok") and is_reviewer:
+        body["note"] = "the reviewer restarts after its current review; the dead-process loop starts it again"
+    elif body.get("ok"):
         body["note"] = "the watchdog starts the lane again at its next tick"
     return jsonify(body), (200 if body.get("ok") else 409)
 

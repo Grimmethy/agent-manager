@@ -1064,6 +1064,32 @@ def _git_busy_response(step, exc, changed):
                     "reason": f"Git did not answer in time while {step} (`{cmd}` took longer than {exc.timeout:g} s; the machine is busy). {after}"}), 503
 
 
+# Files a reviewer daemon loads when it starts: scripts/review-runner.sh sources the first four and scripts/lib/*.sh is what they source. A merge that
+# changes one of them goes live only after the reviewer restarts, so the merge answer names 'reviewer' in restartNeeded, as it names other services.
+REVIEWER_LOADED_PATHS = frozenset({
+    "scripts/review-runner.sh",
+    "scripts/agent-manager-common.sh",
+    "scripts/orc-common.sh",
+    "scripts/wake-common.sh",
+})
+
+
+def _reviewer_loaded(path):
+    return path in REVIEWER_LOADED_PATHS or (path.startswith("scripts/lib/") and path.endswith(".sh"))
+
+
+def _branch_changed_paths(repo_root, main_branch, branch):
+    """Paths the branch changes against main. Read BEFORE the merge: once merged, the branch diff is empty. A failure is logged and gives [], so
+    the merge answer is never broken by it."""
+    from app import _run_git, logger
+    try:
+        out = _run_git(["diff", "--name-only", "-z", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    except Exception:
+        logger.warning("Non-fatal: could not list the files the merged branch changes", exc_info=True)
+        return []
+    return [p for p in out.split("\0") if p]
+
+
 @pipeline_1_more_bp.route("/api/git/branches/<path:branch>/merge", methods=["POST"])
 def api_git_merge_branch(branch):
     from app import get_active_repo_root, logger
@@ -1094,6 +1120,7 @@ def api_git_merge_branch(branch):
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("checking the branch", e, changed=False)
 
+    changed_paths = _branch_changed_paths(repo_root, context["main_branch"], branch)
     try:
         _t_merge = time.monotonic()
         _execute_git_merge(context)
@@ -1157,6 +1184,9 @@ def api_git_merge_branch(branch):
 
     # Plugins the merge left behind; the UI offers the same Restart button for these.
     restart_available = list(restart_needed)
+    # The reviewer is named in restartNeeded only (the Restart button list above is for plugins).
+    if any(_reviewer_loaded(p) for p in changed_paths) and "reviewer" not in restart_needed:
+        restart_needed.append("reviewer")
 
     totalS = round(time.monotonic() - _t_start, 1)
 
