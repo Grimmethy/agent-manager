@@ -5,7 +5,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## app
 
-- `python/dashboard/app.py` -- This file is a read-only Flask monitoring dashboard for an agent-manager pipeline that reads queue and instance JSON files from disk and binds to localhost by default.
+- `python/dashboard/app.py` -- A Flask-based read-only monitoring dashboard for the agent-manager pipeline that reads queue and instance JSON files from disk, with notes on its port, host binding, and TLS options.
 - `python/dashboard/app_branch_helpers.py` -- This Python module contains helper functions for unmerged-branch merge and conflict checks, worktree cleanup, and main-branch detection, and was moved out of app.py.
 - `python/dashboard/app_catalog_helpers.py` -- Helper module that holds dashboard catalog utilities (task-source topology fallbacks, task-family grouping, architecture-candidate parsing, and related constants), split out of app.py and re-exported from it.
 - `python/dashboard/app_proactive_sweep.py` -- Helpers that start the proactive file-decompose sweep once, using a shared flock lock so the watchdog and dashboard never run duplicate copies.
@@ -141,7 +141,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_concepts_routes.py` -- Tests for the Flask /api/concepts routes, covering listing, creating, slug-based idempotency, and the chronological concept timeline.
 - `python/dashboard/test_connection_budget.py` -- Unit test that checks the dashboard's JavaScript stays within the browser's per-host limit of persistent connections, such as EventSource, WebSocket, and chat iframe connections.
 - `python/dashboard/test_context_worker.py` -- A unit test module that checks the Workers tab's payload for the three context workers, using only faked data and temp directories.
-- `python/dashboard/test_critical_state_routes.py` -- This Python unittest file tests the /api/critical routes, using an injected fake runner for pure-function checks and a real 'node src/critical-state.js' run against a temporary instances folder for end-to-end checks.
+- `python/dashboard/test_critical_state_routes.py` -- This Python unittest file tests the GET/POST /api/critical and POST /api/critical/clear routes, using an injected runner for pure function tests and an end-to-end test against a temporary instances folder.
 - `python/dashboard/test_deep_dive_manual_lead.py` -- Unit tests for the dashboard's "+ Add repo" endpoint, verifying that manually entered GitHub repos are written to INDEX.md in the same format as auto-discovered Strong leads.
 - `python/dashboard/test_deep_dive_project_tie.py` -- Tests that the deep-dive projects API links each scouted repo to the project it was scouted for, showing only the active project's leads unless 'scope=all' is requested.
 - `python/dashboard/test_dependency_move.py` -- Unit tests for the dashboard's dependency-move logic, checking that when a task is re-filed or replaced, its open dependents are repointed to the new task ID.
@@ -297,6 +297,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_task_project_scope.py` -- Unit tests verifying that the task archive and requeue endpoints act on the project named by '?project=' (or body 'project'), returning 404 for unregistered projects and falling back to the active project only when none is given.
 - `python/dashboard/test_task_requeue_premium.py` -- Tests that the dashboard's Requeue button keeps premium-priority and human-queue fields intact when moving a task from blocked, done, or archived back to pending.
 - `python/dashboard/test_task_routes_project_param.py` -- Unit tests verifying that the single-task dashboard routes (detail, needs-clarification answer, and resolve) correctly use the optional 'project' parameter to target the right project's queue, using temp pipelines and a stubbed registry.
+- `python/dashboard/test_task_stop_route.py` -- A Python unittest file that tests the POST /api/task/drafting/<task_id>/stop route, covering lane resolution, repeated stops, a 404 for unknown IDs, and a 409 when a record leaves its lane mid-request.
 - `python/dashboard/test_token_efficiency_routes.py` -- Unit tests for the /api/token-efficiency dashboard route, using an injected fake runner so the real Node command and model-stats.db are never touched.
 - `python/dashboard/test_trajectories.py` -- Unit tests for the read-only trajectory viewer routes, checking run listing, page rendering, HTML escaping, and 404 handling for bad run names.
 - `python/dashboard/test_triage_branch_title.py` -- Tests that verify the dashboard shows the candidate-doc count, not the tip commit's "1", as the title for the rolling triage-queue branch in the Unmerged Branches list.

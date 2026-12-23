@@ -79,6 +79,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/wiki-index/rollout.js` -- Runs the one-time manual indexing pass over registered repos, building their wiki pages, codebase maps, and system index, and reports per-repo results.
 - `src/wiki-index/rollout.test.js` -- Tests for the wiki-index rollout, checking that repos are indexed, reported on failure, published once when enabled, and that project registration runs the map step.
 
+## split
+
+- `src/wiki-index/split-describe.js` -- The file is a JavaScript module that splits a long source file into pieces, describes each piece through an injected call function, and joins the answers into one description.
+- `src/wiki-index/split-describe.test.js` -- This file is a Node.js test suite that checks a module named split-describe.js, covering piece splitting, ordered combination of model responses, error propagation, degenerate-piece reporting, argument validation, and a ban on certain client and call settings.
+
 ## stage1
 
 - `src/wiki-index/stage1-check.js` -- Runs a manual Stage 1 check that verifies every tracked file in the repo is within three steps of the system index, printing pass/fail, counts, and any islands or broken links.
