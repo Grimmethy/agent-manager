@@ -109,6 +109,143 @@ function extractCreateModeTargets(text) {
   return targets;
 }
 
+// A split (adhocResolution 'decompose', or a task carrying candidateSplitProposals) has no JSON create edit and no diff header, so the two extractors above find
+// nothing and every file its sub-tasks will CREATE was reported as a missing, un-declared file. A path is a create target only under the accepted wordings
+// below (owner decision 2026-12-23); every other mention keeps the missing-file flag.
+const ACCEPTED_CREATE_WORD_RE = /^(?:a|an|the|new|small|helper|self-contained|test|file|module|[`'"*]+)$/;
+const ACCEPTED_CREATE_TAIL_WORD_RE = /^(?:with|that|which|for|exporting|containing|holding)$/;
+
+// -> 'create' when this mention of a path is an accepted create wording, else null (the path keeps its missing-file flag).
+// Accepted: (a) a clause or list item starts with Create or Add (optionally after "then" or "Piece n:"), followed only by words from
+// ACCEPTED_CREATE_WORD_RE, then the path as a whole token, then the end of the clause, punctuation, or an ACCEPTED_CREATE_TAIL_WORD_RE word;
+// (b) "X (new)" or "X (new file)" with the bracket closing at once and nothing else in the clause before or after it.
+// A bullet under a heading line ending in ":" that holds out of scope, not, never or don't is a negated block: its create wording stays flagged.
+function underNegatedHeading(text, idx) {
+  const lines = text.split('\n');
+  const lineNo = text.slice(0, idx).split('\n').length - 1;
+  const bullet = /^\s*(?:[-*+]|\d+[.)])\s+/;
+  if (!bullet.test(lines[lineNo] || '')) return false;
+  let h = lineNo - 1;
+  while (h >= 0 && lines[h].trim() !== '' && bullet.test(lines[h])) h -= 1;
+  if (h < 0 || lines[h].trim() === '' || !/:\s*$/.test(lines[h])) return false;
+  let end = lineNo;
+  while (end + 1 < lines.length && lines[end + 1].trim() !== '') end += 1;
+  return /\b(?:out of scope|not|never|don't)\b/i.test(lines.slice(h, end + 1).join('\n'));
+}
+
+function classifySplitMention(text, idx, len) {
+  if (underNegatedHeading(text, idx)) return null;
+  let start = 0;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const ch = text[i];
+    if (ch === '\n' || ch === ';' || ((ch === '.' || ch === '!' || ch === '?') && /\s/.test(text[i + 1] || ''))) { start = i + 1; break; }
+  }
+  // The path must be a whole token on its left ...
+  if (idx > 0 && /[\w.\-/\\]/.test(text[idx - 1])) return null;
+  const after = text.slice(idx + len);
+  // ... and on its right (a longer path, or a possessive such as "X's", is a different token).
+  if (/^[\w\-/\\]|^\.[\w\-/\\]/.test(after) || /^['\u2019]s\b/i.test(after)) return null;
+  // The clause head before the path: a list bullet and a leading "then" or "Piece n:" are not part of the clause.
+  const clause = text.slice(start, idx).replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').replace(/^\s*(?:then\s+|Piece\s+\d+:\s*)/i, '');
+  const paren = /^\s*\(\s*new(?:\s+file)?\s*\)/i.exec(after);
+  if (paren) {
+    const rest = after.slice(paren[0].length);
+    return clause.trim() === '' && /^\s*(?:$|[.;:!?\n])/.test(rest) ? 'create' : null;
+  }
+  const verb = /^(Create|Add)\b/.exec(clause);
+  if (!verb) return null;
+  const between = clause.slice(verb[0].length);
+  if (verb[1] === 'Add' && !/\b(?:new|file|module)\b/.test(between)) return null;
+  if (between && !/[\s`'"*]$/.test(between)) return null;
+  const words = between.trim() === '' ? [] : between.trim().split(/\s+/);
+  if (!words.every((w) => ACCEPTED_CREATE_WORD_RE.test(w))) return null;
+  // Closing quote or * may sit between the path and the clause end; then end, punctuation, or an accepted tail word.
+  if (/\b(?:already|exists|done)\b/i.test(after.split(/[.!?;\n]/)[0])) return null;
+  const tail = after.replace(/^[`'"*]+/, '');
+  if (/^\s*(?:$|[.,;:!)\n])/.test(tail)) return 'create';
+  const tw = /^\s*([A-Za-z-]+)\b/.exec(tail);
+  if (tw && ACCEPTED_CREATE_TAIL_WORD_RE.test(tw[1])) return 'create';
+  return null;
+}
+
+function isUnsafeSplitPath(p) {
+  const s = String(p).replace(/\\/g, '/');
+  return s.startsWith('/') || /^[A-Za-z]:/.test(s) || s.split('/').includes('..');
+}
+
+function normalizeSplitPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function splitPieceList(task) {
+  if (!task || typeof task !== 'object') return [];
+  // An 'implemented' record is a finished change, not a split: it yields no create targets.
+  if (task.adhocResolution === 'implemented') return [];
+  const asList = (v) => {
+    let parsed = v;
+    if (typeof v === 'string') { try { parsed = JSON.parse(v); } catch (e) { return []; } }
+    return Array.isArray(parsed) ? parsed : [];
+  };
+  const candidates = asList(task.candidateSplitProposals);
+  const isSplit = task.adhocResolution !== 'implemented' && (task.adhocResolution === 'decompose' || candidates.length > 0);
+  if (!isSplit) return [];
+  const subTasks = asList(task.subTaskProposals);
+  return subTasks.length > 0 ? subTasks : candidates;
+}
+
+// -> Set of repo-relative paths the split's pieces say they create. Empty for a non-split or 'implemented' task, or on malformed input. Pure: no model, no fs.
+// A path is a create target only when every mention of it in the piece's text is an accepted create wording (no other mention of it in that text).
+function extractSplitCreateTargets(task) {
+  const targets = new Set();
+  const earlierOther = new Set();
+  try {
+    for (const piece of splitPieceList(task)) {
+      let text = '';
+      let filesRaw = '';
+      if (typeof piece === 'string') text = piece;
+      else if (piece && typeof piece === 'object') {
+        text = ['title', 'rawText', 'problem', 'fix', 'description', 'text'].map((k) => (typeof piece[k] === 'string' ? piece[k] : '')).filter(Boolean).join('\n');
+        if (Array.isArray(piece.files)) filesRaw = piece.files.map(String).join('\n');
+        else if (typeof piece.files === 'string') filesRaw = piece.files;
+      }
+      if (!text) continue;
+      const votes = new Map();
+      const vote = (p, kind) => {
+        const key = normalizeSplitPath(p);
+        const v = votes.get(key) || { create: 0, other: 0 };
+        v[kind] += 1;
+        votes.set(key, v);
+      };
+      // A mention in the piece's files list is not prose: it can only confirm a create, never block one.
+      const scan = (src, needle, requireStandalone, isProse) => {
+        let from = 0;
+        while (needle) {
+          const at = src.indexOf(needle, from);
+          if (at < 0) break;
+          from = at + needle.length;
+          const before = at > 0 ? src[at - 1] : '';
+          if (requireStandalone && /[\w.\-/\\]/.test(before)) continue;
+          const kind = classifySplitMention(src, at, needle.length);
+          if (kind) vote(needle, 'create');
+          else if (isProse) vote(needle, 'other');
+        }
+      };
+      for (const p of extractFilePaths(text)) scan(text, p, false, true);
+      // A files list never lifts a path to a create target: only the prose wording counts.
+      for (const [p, v] of votes) {
+        if (v.create > 0 && v.other === 0 && !earlierOther.has(p) && !isUnsafeSplitPath(p)) targets.add(p);
+      }
+      for (const [p, v] of votes) {
+        if (v.other > 0) earlierOther.add(p);
+      }
+    }
+  } catch (err) {
+    console.error(`[fact-checker] extractSplitCreateTargets failed: ${err.message}`);
+    return new Set();
+  }
+  return targets;
+}
+
 // Same skip-list unused-export-scan.js already uses for its own directory walk --
 // deliberately not walking into these regardless of repo size.
 // '.claude' skipped too -- confirmed live 2026-07-21: a stray leftover git worktree at
@@ -1111,7 +1248,7 @@ function checkCitationsAgainstHarnessFiles(draftText, harnessFiles) {
 // list means "nothing suspicious found by this cheap pass" -- it does NOT mean the
 // draft is correct. `sourceText` (optional) is the material the local model was actually given for
 // this task; when provided, the grounded-value check runs against it.
-function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
+function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task) {
   const rawFileChecks = checkFilePaths(draftText, repoRoot, extraRoots, ref);
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
@@ -1129,6 +1266,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
     strippedFileLineCitations = unconfirmedCitations;
   }
   const createModeTargets = extractCreateModeTargets(draftText);
+  const splitCreateTargets = extractSplitCreateTargets(task);
   const commitChecks = checkCommitClaims(draftText, repoRoot);
   const revertChecks = checkRevertsAPriorFix(draftText, repoRoot);
 
@@ -1141,7 +1279,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref) {
   // unaware that suppression already happened one layer up. The field name doubles as the
   // reviewer-prompt's own explanation for why this particular exists:false isn't suspicious.
   const fileChecks = rawFileChecks.map((f) => (
-    createModeTargets.has(f.claimedPath) ? { ...f, isCreateTarget: true } : f
+    (createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)))) ? { ...f, isCreateTarget: true } : f
   ));
 
   const flags = [];
@@ -1343,6 +1481,7 @@ module.exports = {
   extractFilePaths,
   extractCreateModeTargets,
   extractDiffCreateTargets,
+  extractSplitCreateTargets,
   extractClaimedRelationships,
   extractClaimedCommits,
   resolveAgainstRepo,
