@@ -1,10 +1,8 @@
 'use strict';
 
-const { describe, it, beforeEach, afterEach, after } = require('node:test');
+const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { runGitWithStall, STALL_MESSAGE_PREFIX } = require('../src/git-stall-deadline.js');
 
 const startedAt = Date.now();
@@ -12,86 +10,113 @@ after(() => {
   console.log(`git-runner-stall tests: ${Date.now() - startedAt} ms total`);
 });
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// TEST DOUBLES. Nothing in this file starts a process or sends a signal.
+// makeFake returns a fake spawn that yields an EventEmitter replaying a scripted plan with one-shot
+// timers, and a fake kill that only records (pid, signal). FAKE_PID is not a real pid.
+const FAKE_PID = 424242;
 
-describe('runGitWithStall', () => {
-  let dir;
-  let savedPath;
+function makeFake(plan = {}) {
+  const { chunks = [], closeAfterMs = null, code = 0 } = plan;
+  const fake = { spawnCount: 0, kills: [] };
+  let child = null;
+  let timers = [];
+  const later = (fn, ms) => { timers.push(setTimeout(fn, ms)); };
+  const stopTimers = () => {
+    for (const t of timers) clearTimeout(t);
+    timers = [];
+  };
 
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-stall-'));
-    savedPath = process.env.PATH;
-    process.env.PATH = dir + path.delimiter + savedPath;
-  });
+  // Test double for child_process.spawn.
+  fake.spawn = () => {
+    fake.spawnCount += 1;
+    child = new EventEmitter();
+    child.pid = FAKE_PID;
+    child.stdout = new EventEmitter();
+    child.stdout.setEncoding = () => {};
+    child.stderr = new EventEmitter();
+    child.stderr.setEncoding = () => {};
+    for (const [at, text] of chunks) later(() => child.stdout.emit('data', text), at);
+    if (closeAfterMs !== null) {
+      later(() => {
+        child.emit('exit', code, null);
+        child.emit('close', code, null);
+      }, closeAfterMs);
+    }
+    return child;
+  };
 
-  afterEach(() => {
-    process.env.PATH = savedPath;
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  // Test double for the signal: records the call. SIGTERM stops the fake child's timers and
+  // reports the exit asynchronously, as a real child would.
+  fake.kill = (pid, signal) => {
+    fake.kills.push({ pid, signal });
+    if (signal === 'SIGTERM') {
+      stopTimers();
+      setImmediate(() => {
+        child.emit('exit', null, signal);
+        child.emit('close', null, signal);
+      });
+    }
+  };
+  return fake;
+}
 
-  // Writes a fake 'git' shell script first on PATH. No real repo or remote is used.
-  function fakeGit(lines) {
-    const file = path.join(dir, 'git');
-    fs.writeFileSync(file, ['#!/bin/sh', ...lines, ''].join('\n'));
-    fs.chmodSync(file, 0o755);
-  }
+function runFake(plan, opts) {
+  const fake = makeFake(plan);
+  const promise = runGitWithStall(['status'], { ...opts, spawn: fake.spawn, kill: fake.kill });
+  return { fake, promise };
+}
 
+describe('runGitWithStall (fakes only)', () => {
   it('progress case: steady output for longer than stallMs completes unstalled', async () => {
-    fakeGit([
-      'i=0',
-      'while [ $i -lt 10 ]; do echo "progress $i"; sleep 0.1; i=$((i+1)); done',
-      'echo finished',
-    ]);
-    const result = await runGitWithStall(['status'], { stallMs: 300 });
+    const chunks = Array.from({ length: 10 }, (_, i) => [10 * (i + 1), `progress ${i}\n`]);
+    chunks.push([110, 'finished\n']);
+    const { fake, promise } = runFake({ chunks, closeAfterMs: 130, code: 0 }, { stallMs: 100 });
+    const result = await promise;
     assert.equal(result.stalled, false);
     assert.equal(result.killedBy, null);
     assert.equal(result.code, 0);
     assert.match(result.stdout, /progress 9/);
     assert.match(result.stdout, /finished/);
+    assert.equal(fake.spawnCount, 1);
+    assert.deepEqual(fake.kills, []);
   });
 
-  it('silent case: no output past stallMs is reported as stalled and the child is killed', async () => {
-    const marker = path.join(dir, 'survived');
-    fakeGit([`sleep 1`, `touch "${marker}"`]);
-    const result = await runGitWithStall(['status'], { stallMs: 300 });
+  it('silent case: no output past stallMs is reported as stalled and the child is signalled', async () => {
+    const { fake, promise } = runFake({ chunks: [], closeAfterMs: null }, { stallMs: 50 });
+    const result = await promise;
     assert.equal(result.stalled, true);
     assert.equal(result.killedBy, 'stall');
     assert.ok(result.message.startsWith(STALL_MESSAGE_PREFIX), result.message);
-    // If the child had survived the kill, it would create the marker after its sleep.
-    await sleep(1200);
-    assert.equal(fs.existsSync(marker), false, 'child survived the stall kill');
+    assert.deepEqual(fake.kills, [{ pid: FAKE_PID, signal: 'SIGTERM' }]);
   });
 
-  it('silent wall-clock case: output that keeps coming is still killed at silentWallMs', async () => {
-    const marker = path.join(dir, 'survived');
-    fakeGit([
-      'i=0',
-      'while [ $i -lt 30 ]; do echo "tick $i"; sleep 0.1; i=$((i+1)); done',
-      `touch "${marker}"`,
-    ]);
-    const result = await runGitWithStall(['status'], { stallMs: 300, silent: true, silentWallMs: 500 });
+  it('silent wall-clock case: output that keeps coming is killed at silentWallMs', async () => {
+    const chunks = Array.from({ length: 30 }, (_, i) => [10 * (i + 1), `tick ${i}\n`]);
+    const { fake, promise } = runFake(
+      { chunks, closeAfterMs: 400, code: 0 },
+      { stallMs: 1000, silent: true, silentWallMs: 100 },
+    );
+    const result = await promise;
     assert.equal(result.killedBy, 'wall');
     assert.equal(result.stalled, false);
     assert.equal(result.code, null);
-    await sleep(3000);
-    assert.equal(fs.existsSync(marker), false, 'child survived the wall-clock kill');
+    assert.deepEqual(fake.kills, [{ pid: FAKE_PID, signal: 'SIGTERM' }]);
   });
 
-  it('rejects non-positive or non-finite limits with TypeError and never spawns git', async () => {
-    const ranMarker = path.join(dir, 'ran');
-    fakeGit([`touch "${ranMarker}"`]);
+  it('rejects non-positive or non-finite limits with TypeError and never spawns', async () => {
     const bad = [
       { stallMs: 0 },
       { stallMs: -1 },
       { stallMs: NaN },
+      { stallMs: Infinity },
       { stallMs: undefined },
-      { stallMs: 300, silent: true, silentWallMs: 0 },
-      { stallMs: 300, silent: true, silentWallMs: Infinity },
+      ...[0, -1, NaN, Infinity, undefined].map((silentWallMs) => ({ stallMs: 300, silent: true, silentWallMs })),
     ];
     for (const opts of bad) {
-      await assert.rejects(() => runGitWithStall(['status'], opts), TypeError);
+      const { fake, promise } = runFake({ chunks: [[5, 'x\n']], closeAfterMs: 10, code: 0 }, opts);
+      await assert.rejects(promise, TypeError, `accepted ${JSON.stringify(opts)}`);
+      assert.equal(fake.spawnCount, 0, `spawned for ${JSON.stringify(opts)}`);
+      assert.deepEqual(fake.kills, []);
     }
-    await sleep(200);
-    assert.equal(fs.existsSync(ranMarker), false, 'fake git ran despite invalid options');
   });
 });

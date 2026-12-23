@@ -32,9 +32,16 @@ async function runGitWithStall(args, opts = {}) {
   const silent = opts.silent === true;
   if (silent) assertPositiveNumber('silentWallMs', opts.silentWallMs);
 
+  // Injection points (test doubles): opts.spawn replaces child_process.spawn and
+  // opts.kill(pid, signal) replaces the process-group signal. Callers that pass neither are unchanged.
+  const spawnFn = opts.spawn || spawn;
+  const sendSignal = (child, signal) => (opts.kill
+    ? opts.kill(child.pid, signal)
+    : signalGroup(child, signal));
+
   return new Promise((resolve, reject) => {
     // detached: the child leads its own process group, so a kill also reaches grandchildren
-    const child = spawn('git', args, {
+    const child = spawnFn('git', args, {
       cwd: opts.cwd,
       env: opts.env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -62,9 +69,9 @@ async function runGitWithStall(args, opts = {}) {
 
     const terminate = (killedBy) => {
       if (settled) return;
-      signalGroup(child, 'SIGTERM');
+      sendSignal(child, 'SIGTERM');
       // A child that ignores SIGTERM is force-killed after a short grace period.
-      graceTimer = setTimeout(() => signalGroup(child, 'SIGKILL'), SIGKILL_GRACE_MS);
+      graceTimer = setTimeout(() => sendSignal(child, 'SIGKILL'), SIGKILL_GRACE_MS);
       const message = killedBy === 'stall'
         ? `${STALL_MESSAGE_PREFIX} ${opts.stallMs} ms; git was killed`
         : `git ran past silentWallMs (${opts.silentWallMs} ms); git was killed`;
