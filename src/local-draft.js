@@ -40,7 +40,7 @@ const fs = require('fs');
 const path = require('path');
 const { buildPlanPrompt, buildImplementPrompt, buildCritiquePrompt, buildRevisionPrompt } = require('./prompts.js');
 const { buildPlanGrounding } = require('./plan-grounding.js');
-const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate } = require('./plan-principles.js');
+const { preparePlanPrompt, sendBackPrompt, enforcePrinciples, stripPrinciplesSection, passesGate, readPrinciples, parsePrinciplesSection, plannedNewNonRustModules } = require('./plan-principles.js');
 const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 const { recordPlanCall } = require('./plan-call-record.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
@@ -994,6 +994,52 @@ function applyPlanAcceptanceCriteria(task) {
   task.acceptanceCriteriaSource = ac.source;
 }
 
+// The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
+// Empty when the text has none or the principles file is unreadable (P-4): the skip then goes on as today.
+const NO_ANSWER_RE = /^P-\d+\s*:\s*(<[^>]*>|n\/?a|not applicable|todo|tbd)?[\s.]*$/i;
+function citedInTaskText(task) {
+  let fenced = false;
+  const rawLines = String((task.promptContext && task.promptContext.rawText) || '').split('\n').filter((l) => {
+    if (/^\s*```/.test(l)) fenced = !fenced;
+    return !fenced && /^P-\d+\s*:/.test(l) && !NO_ANSWER_RE.test(l);
+  });
+  if (!rawLines.length) return [];
+  const read = readPrinciples({ repoRoot: task.generatedForRepoRoot || getConfig().repoRoot });
+  if (!read || !read.principles.length) return [];
+  return parsePrinciplesSection(['## Principles', ...rawLines].join('\n'), read.principles.map((p) => p.id)).principles;
+}
+
+// The first list wins an id; a later list only adds the ids it lacks.
+function mergeAnswers(...lists) {
+  const out = [];
+  for (const p of lists.flat()) if (p && p.id && !out.some((o) => o.id === p.id)) out.push(p);
+  return out;
+}
+
+// The answers of a skipped plan: the task text's, then those the planner gave earlier for this task. A retry skips the plan pass, so an answer dropped here could never be given again.
+function answersForSkippedPlan(task) {
+  const earlier = task.plan && Array.isArray(task.plan.principles) ? task.plan.principles : [];
+  return mergeAnswers(citedInTaskText(task), earlier);
+}
+
+// The answers go in front of the CRITERIA block under '## Principles'; nothing is added when there are none.
+function withCitedPrinciples(principles, text) {
+  return principles.length ? `## Principles\n${principles.map((p) => `${p.id}: ${p.answer}`).join('\n')}\n\n${text}` : text;
+}
+
+// A skipped plan that adds a new non-Rust module needs a P-2 answer, from the task text or an earlier plan of this task. Without it the skip is refused and the plan pass runs.
+// Only applies when the principles file is readable and names P-2 (P-4). Returns true when the skip is refused.
+function refuseSkipForNewModule(task, text) {
+  const repoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const read = readPrinciples({ repoRoot });
+  if (!read || !read.principles.some((p) => p.id === 'P-2')) return false;
+  const newFiles = plannedNewNonRustModules(text, repoRoot);
+  if (!newFiles.length) return false;
+  if (answersForSkippedPlan(task).some((p) => p.id === 'P-2')) return false;
+  appendHistoryEvent(task, 'plan-skip-refused', `skip refused: the plan adds a new module (${newFiles.join(', ')}) and neither the task text nor an earlier plan answers P-2; the plan pass runs`);
+  return true;
+}
+
 // Agentic-continuation plan reuse (2026-10-16): an adhoc task that already ran an agentic implement pass and was requeued as a continuation
 // (isAgenticContinuation, priorPartialDiff) keeps its plan (lastGoodPlan survives the requeue) and its orientNotes, yet the plan pass ran again
 // on every attempt -- and kept ending in 'Plan pass degenerate: truncated' (the extend-the-merged-doc task: six blocked attempts, ~33k-char prompt,
@@ -1008,6 +1054,13 @@ function reusePriorPlanForContinuation(task, attempt) {
   // This path skips the plan pass and so its principles gate: once the gate has rejected a plan of this task, a plan it would still reject goes through the plan pass.
   const sentBack = (task.history || []).some((h) => h && h.stage === 'plan-rejected' && /Principles section|P-5/.test(String(h.detail)));
   if (sentBack && !passesGate(plan, { repoRoot: getConfig().repoRoot })) return false;
+  // The reused plan's own Principles answers, plus the task text's and the earlier plan's for the ids it does not name. The plan text itself is not changed.
+  const reuseRepoRoot = task.generatedForRepoRoot || getConfig().repoRoot;
+  const read = readPrinciples({ repoRoot: reuseRepoRoot });
+  const knownIds = read && read.principles.length ? read.principles.map((p) => p.id) : undefined;
+  const fromPlan = parsePrinciplesSection(plan, knownIds).principles;
+  const principles = mergeAnswers(fromPlan, answersForSkippedPlan(task));
+  task.plan = { ...(task.plan || {}), principles };
   task.planResponse = capPlanForTask(task, plan, appendHistoryEvent);
   task.lastGoodPlan = plan;
   if (process.env.AGENT_MANAGER_ADHOC_ACCEPTANCE !== 'false') applyPlanAcceptanceCriteria(task);
@@ -1038,10 +1091,14 @@ function skipPlanForDeterministicChecklist(task, attempt) {
   if (!isDeterministicChecklist(task)) return false;
   const { criteria } = resolveAcceptanceCriteria(task);
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
-  task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
-  task.lastGoodPlan = text;
+  if (refuseSkipForNewModule(task, text)) return false;
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, text);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text, seededFromPrior: false });
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: deterministic checklist (${criteria.length} items) -- ${criteria.map((c) => c.slice(0, 80)).join(' | ')}`);
   return true;
 }
@@ -1088,10 +1145,14 @@ function applyNamedChangePlanSkip(task, attempt, fileExistsFn) {
   appendHistoryEvent(task, 'plan-skip-named-change', `${evt}: reason=${d.reason} targets=${JSON.stringify(d.targets)} unmatched=${JSON.stringify(d.unmatched.map((c) => c.slice(0, 120)))} criteria=${JSON.stringify(criteria.map((c) => c.slice(0, 120)))}`);
   if (!d.skip) return false;
   const text = `CRITERIA:\n${criteria.map((c) => `- ${c}`).join('\n')}`;
-  task.planResponse = capPlanForTask(task, text, appendHistoryEvent);
-  task.lastGoodPlan = text;
+  if (refuseSkipForNewModule(task, text)) return false;
+  const principles = answersForSkippedPlan(task);
+  const planText = withCitedPrinciples(principles, text);
+  task.planResponse = capPlanForTask(task, planText, appendHistoryEvent);
+  task.lastGoodPlan = planText;
+  task.plan = { ...(task.plan || {}), principles };
   applyPlanAcceptanceCriteria(task);
-  recordPlan(attempt, { text, seededFromPrior: false });
+  recordPlan(attempt, { text: planText, seededFromPrior: false });
   appendHistoryEvent(task, 'plan-done', `skipped plan pass: named change (${criteria.length} items) -- ${d.targets.join(', ')}`);
   return true;
 }
