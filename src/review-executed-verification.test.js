@@ -122,6 +122,38 @@ function stackedFixture({ withHubBranch }) {
   return { repo, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
+test('a failed status blocks on a real small repo with an origin and leaves no base-scratch folder', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+  const fx = stackedFixture({ withHubBranch: false });
+  const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-pipe-'));
+  try {
+    const task = Fx.task({ rawDiff: 'diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-a\n+b\n' });
+    const result = stage.runExecutedVerificationStage({ task, repoRoot: fx.repo, pipelineDir: pdir,
+      verifyDiffFn: () => ({ status: 'failed', reasons: ['covering tests failed'], tests: { ran: ['src/a.test.js'], passed: false, failures: [{ file: 'src/a.test.js', name: 'boom' }], raw: 'not ok 1 - boom' }, commands: [] }),
+      recordModelOutcome: () => {}, factCheckVerdict: 'pass' });
+    assert.equal(result.verdict, 'blocked');
+    assert.deepEqual(fs.readdirSync(pdir).filter((n) => n.startsWith('base-scratch-')), []);
+  } finally {
+    fx.cleanup();
+    fs.rmSync(pdir, { recursive: true, force: true });
+  }
+});
+
+test('a failed status with no parsed failure names still blocks', () => {
+  const task = Fx.task();
+  const { result } = Fx.run(task, { status: 'failed', reasons: ['tests failed'], tests: { ran: ['a.test.js'], passed: false, failures: [], raw: '' }, commands: [] });
+  assert.equal(result.verdict, 'blocked');
+});
+
+test('a 3 MB test output gives a block reason under 1600 characters', () => {
+  const task = Fx.task();
+  const { result } = Fx.run(task, { status: 'failed', reasons: ['tests failed'], tests: { ran: ['a.test.js'], passed: false, failures: [], raw: 'x'.repeat(3 * 1024 * 1024) }, commands: [] });
+  assert.equal(result.verdict, 'blocked');
+  assert.ok(result.blockedReason.length < 1600, `reason is ${result.blockedReason.length} chars`);
+});
+
 const HUB_ONLY_DIFF = 'diff --git a/src/hub-only.js b/src/hub-only.js\n--- a/src/hub-only.js\n+++ b/src/hub-only.js\n@@ -1 +1 @@\n-x\n+y\n';
 
 function runStageOn(repo, task) {
