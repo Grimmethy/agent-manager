@@ -38,6 +38,11 @@ function parseCriteriaBlock(planText) {
   const out = [];
   for (const line of rest) {
     if (!line.trim()) { if (out.length) break; else continue; }
+    // AFTER MERGE: lines are kept in the plan text for the human reviewer but are
+    // NOT criteria -- the draft sandbox cannot run them (no browser, no live service,
+    // no network). Mirrors the same contract as GIT_OWNERSHIP_RULE in lib/git-ownership.js.
+    // Handles both bare "AFTER MERGE: ..." and bullet-formatted "- AFTER MERGE: ..." / "1. AFTER MERGE: ...".
+    if (/^(?:[-*]|\d+[.)])?\s*AFTER MERGE:/.test(line.trim())) continue;
     const b = line.match(/^\s*(?:[-*]|\d+[.)])\s+(.+?)\s*$/);
     if (!b) { if (out.length) break; else continue; }
     out.push(b[1].trim());
