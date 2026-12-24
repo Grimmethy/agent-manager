@@ -29,8 +29,8 @@
 <h1>Waiting questions</h1>
 <p class="done" id="done" role="status" hidden></p>
 <p class="error" id="error" role="alert" hidden></p>
-<div id="cases"></div>
 <div id="list">Loading...</div>
+<details id="cases"></details>
 <button type="button" id="refresh">Refresh</button>
 <script>
 (function () {
@@ -236,21 +236,54 @@
     box.appendChild(el('div', 'Outcome: ' + c.outcome, 'meta'));
     return box;
   }
+  // The id ends in its creation time as a number before the last dash. No number sorts last.
+  function createdOf(id) {
+    var parts = String(id || '').split('-');
+    var part = parts.length > 1 ? parts[parts.length - 2] : '';
+    return /^\d+$/.test(part) ? Number(part) : -Infinity;
+  }
+  // Not-merged cases first; inside each group, newest first.
+  function byOrder(a, b) {
+    var aOpen = a.outcome !== 'merged';
+    var bOpen = b.outcome !== 'merged';
+    if (aOpen !== bOpen) return aOpen ? -1 : 1;
+    var ca = createdOf(a.id);
+    var cb = createdOf(b.id);
+    if (ca === cb) return 0;
+    return ca < cb ? 1 : -1;
+  }
   function drawCases() {
     var box = document.getElementById('cases');
+    var wasOpen = box.open;
+    var openIds = {};
+    box.querySelectorAll('details[data-case-id]').forEach(function (d) {
+      if (d.open) openIds[d.getAttribute('data-case-id')] = true;
+    });
     box.textContent = '';
-    if (!cases.length) return;
-    var today = cases.filter(function (c) { return c.usageLog.some(function (e) { return isToday(e.at); }); });
+    box.open = wasOpen;
+    var sorted = cases.slice().sort(byOrder);
+    var today = sorted.filter(function (c) { return c.usageLog.some(function (e) { return isToday(e.at); }); });
     var tokens = 0;
+    var known = 0;
     today.forEach(function (c) {
       c.usageLog.forEach(function (e) {
         var t = tokensOf(e.usage);
-        if (isToday(e.at) && t !== null) tokens += t;
+        if (isToday(e.at) && t !== null) { tokens += t; known += 1; }
       });
     });
-    box.appendChild(el('h2', 'Stalled critical cases (' + cases.length + ')'));
-    box.appendChild(el('p', 'Today: ' + today.length + ' case(s), ' + tokens + ' tokens recorded', 'meta'));
-    cases.forEach(function (c) { box.appendChild(caseCard(c)); });
+    var notMerged = sorted.filter(function (c) { return c.outcome !== 'merged'; }).length;
+    var line = cases.length
+      ? 'Stalled critical cases: ' + cases.length + ', ' + notMerged + ' not merged · today: ' + today.length + ' case(s), ' + (known ? tokens + ' tokens recorded' : 'tokens not recorded')
+      : 'Stalled critical cases: 0';
+    box.appendChild(el('summary', line));
+    sorted.forEach(function (c) {
+      var d = el('details');
+      d.setAttribute('data-case-id', c.id);
+      d.open = !!openIds[c.id];
+      d.appendChild(el('summary', (c.title || c.id) + ' · ' + (c.outcome || 'outcome unknown')));
+      d.appendChild(caseCard(c));
+      box.appendChild(d);
+    });
   }
 
   function group(list, title, items) {
