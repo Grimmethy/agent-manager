@@ -6,7 +6,7 @@
 
 const { readChain, isOwnerOnly } = require('./chain');
 
-const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium', 'file-fix'];
+const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium', 'file-fix', 'leave'];
 const REFUSED_NAMES = ['merge', 'discard', 'archive', 'add-critical', 'clear-critical', 'switch-lane-on'];
 
 // Refusal counts keyed on task id plus action, so one refused case does not hide another task's case.
@@ -53,6 +53,20 @@ async function takeAction({ task, action, reason, by } = {}, routes = {}) {
   // (c) the question's kind, when one exists, decides whether the owner must answer.
   const kind = task.question && task.question.kind;
   if (kind && isOwnerOnly(kind, chain)) return refuse('owner-only', `owner-only:${kind}`);
+
+  // leave: nothing changes on the task and no route runs. The reason was required by (a); the ledger line is the only write.
+  if (action === 'leave') {
+    try {
+      await record('manager-action-left-alone', { result: 'left-alone' });
+    } catch (err) {
+      return { ok: false, refusedBy: 'error', reason: err.message };
+    }
+    return { ok: true, action, result: { reason } };
+  }
+  // premium on a task that is already premium is refused, and the refusal names leave.
+  if (action === 'premium' && task.premiumPriority === true) {
+    return refuse('premium-already-set', 'premium is already set: use leave with a reason');
+  }
 
   // (e) the injected route carries out the action.
   const route = routes[action];
