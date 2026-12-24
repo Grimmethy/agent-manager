@@ -363,17 +363,19 @@ test('requireRemote: a task whose project has no origin URL is skipped before an
 });
 
 test('requireRemote: a task that names its repo (generatedForRepoRoot) uses that repo\'s remote, not the pipeline dir\'s', () => {
-  const { pipe, pending, env } = setup();
-  writeTask(pending, 'named-repo-task', { generatedForRepoRoot: '/repos/separate-project' }, 100);
+  const { root, pipe, pending, env } = setup();
+  const separate = path.join(root, 'separate');
+  fs.mkdirSync(separate);
+  writeTask(pending, 'named-repo-task', { generatedForRepoRoot: separate }, 100);
   const asked = [];
   const r = claimNext({
     claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), skipped: [], requireRemote: true,
-    readRemote: (dir) => { asked.push(dir); return dir === '/repos/separate-project' ? 'git@github.com:org/separate.git' : ''; },
+    readRemote: (dir) => { asked.push(dir); return dir === separate ? 'git@github.com:org/separate.git' : ''; },
   });
   assert.ok(r, 'claimed although the pipeline dir itself has no remote');
   assert.strictEqual(r.task.id, 'named-repo-task');
-  assert.deepStrictEqual(r.repo, { root: '/repos/separate-project', remoteUrl: 'git@github.com:org/separate.git' });
-  assert.deepStrictEqual(asked, ['/repos/separate-project']);
+  assert.deepStrictEqual(r.repo, { root: separate, remoteUrl: 'git@github.com:org/separate.git' });
+  assert.deepStrictEqual(asked, [separate]);
 });
 
 test('requireRemote off (the default) still lends a task whose project has no origin URL', () => {
@@ -446,6 +448,7 @@ test('a task without generatedForRepoRoot in a split pipeline dir is claimed for
 test('generatedForRepoRoot still wins over the registered project', () => {
   const { root, pipe, pending, env } = setup();
   const named = path.join(root, 'named-repo');
+  fs.mkdirSync(named);
   env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'x', repoRoot: path.join(root, 'other'), pipelineDir: pipe }]);
   writeTask(pending, 'named-task', { generatedForRepoRoot: named }, 100);
   const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === named ? 'https://example.invalid/named.git' : '') });

@@ -248,18 +248,37 @@ test('a task the node already holds is passed over without being claimed (no ski
 });
 
 test('a record that names its repo (generatedForRepoRoot) gets that repo\'s remote, so a project whose pipeline dir is not a git repo is claimable', () => {
-  const w = world(['t1'], { t1: { generatedForRepoRoot: '/repos/other-project' } });
+  const named = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-other-'));
+  const w = world(['t1'], { t1: { generatedForRepoRoot: named } });
   try {
     const asked = [];
-    const got = claim(w, { readRemote: (dir) => { asked.push(dir); return dir === '/repos/other-project' ? 'https://example.invalid/other.git' : null; } });
+    const got = claim(w, { readRemote: (dir) => { asked.push(dir); return dir === named ? 'https://example.invalid/other.git' : null; } });
     assert.equal(got.task.id, 't1');
-    assert.deepEqual(asked, ['/repos/other-project']);
-    assert.deepEqual(got.repo, { root: '/repos/other-project', remoteUrl: 'https://example.invalid/other.git' });
+    assert.deepEqual(asked, [named]);
+    assert.deepEqual(got.repo, { root: named, remoteUrl: 'https://example.invalid/other.git' });
+  } finally { w.restore(); }
+});
+
+test('a stored repo folder that does not exist here is ignored: the task is lent with the pipeline repo and its remote', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: path.join(os.tmpdir(), 'nc-missing-' + crypto.randomUUID()) } });
+  try {
+    const got = claim(w, { readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) });
+    assert.equal(got.task.id, 't1');
+    assert.deepEqual(got.repo, { root: w.pipe, remoteUrl: 'https://example.invalid/pipe.git' });
+  } finally { w.restore(); }
+});
+
+test('a stored repo folder that does not exist here and a pipeline repo with no remote: the task is skipped as no-remote', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: path.join(os.tmpdir(), 'nc-missing-' + crypto.randomUUID()) } });
+  try {
+    const skipped = [];
+    assert.equal(claim(w, { skipped, readRemote: () => null }), null);
+    assert.equal(skipped[0].reason, 'no-remote');
   } finally { w.restore(); }
 });
 
 test('without generatedForRepoRoot the pipeline dir is still the repo, and a named repo with no remote is still no-remote', () => {
-  const w = world(['t1'], { t1: { generatedForRepoRoot: '/repos/no-remote-here' } });
+  const w = world(['t1'], { t1: { generatedForRepoRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'nc-named-')) } });
   try {
     const skipped = [];
     assert.equal(claim(w, { skipped, readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) }), null);
