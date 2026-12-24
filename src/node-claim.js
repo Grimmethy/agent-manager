@@ -238,13 +238,16 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const remoteUrl = readRemote(repoRoot);
     if (requireRemote && !remoteUrl) { giveBack('no-remote'); continue; }
     // Usable: claim it. Every earlier candidate is judged or held, so the claim lands on this entry; anything else is given back and passed over.
-    const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged] });
-    if (!claimed) return null;
-    if (claimed.taskId !== entry.taskId) {
+    // A claim that lands on another entry (a stale-claimed one the walk skipped) is given back and judged, and the claim is tried again for this same walked entry,
+    // still counting against MAX_DISPATCH_TRIES. When the tries run out, the entry claimed last has been given back and null is returned.
+    for (;;) {
+      const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged] });
+      if (!claimed) return null;
+      if (claimed.taskId === entry.taskId) break;
       dispatchRelease(claimed.taskId, claimant, { now, env });
       judged.add(claimed.taskId);
       failedClaims += 1;
-      continue;
+      if (failedClaims >= MAX_DISPATCH_TRIES) return null;
     }
     try {
       writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
