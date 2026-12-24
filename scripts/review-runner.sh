@@ -54,7 +54,8 @@ filter_node_draft_names() {
 
 # Graceful stop: same reasoning as local-worker.sh's trap -- deferred until the current
 # foreground review call returns, so this exits between items rather than mid-vote.
-trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT
+STOP_REQUESTED=false
+trap 'printf "[review-%s] SIGTERM/SIGINT received -- finishing the current item, then exiting.\n" "$INSTANCE_ID" >&2; STOP_REQUESTED=true' TERM INT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files (so each daemon writes to its own file in a common folder rather than clobbering one another). Same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern.
 LOG_FILE="${HOME_LOGS}/review-runner-${INSTANCE_ID}.log"          # per-instance log file — keeps reviewer status separate from worker (so operator can grep one without seeing other loops' output mixed in). Same pattern as PowerShell's `Start-Transcript -Path $jobLog` which each daemon script opens for its own status tracking.
@@ -187,6 +188,7 @@ borrow_premium_review_from_projects() {
 }
 
 while :; do
+  if "$STOP_REQUESTED"; then break; fi   # a TERM/INT stop was requested: leave before taking any new work (see the trap above)
   LAST_TICK_START="$(date +%s)"; LAST_TICK_START_MS="$(date +%s%3N)"                 # the idle wait measures its minimum gap from here and reports any review item that arrived after it (catch-up)
   # infinite iteration until script exits (or is SIGTERM'd by system). Bash doesn't have Python-style 'while True:' so uses ':' no-op as condition which always returns 0=success so loop body executes forever; same semantic effect of PowerShell's `$true` boolean we use above.
   refresh_active_model                                                          # pick up a dashboard model-override change (or its removal) before this tick does any real work.
@@ -294,6 +296,7 @@ while :; do
     fi
   fi
   for name in "${items[@]}"; do
+    if "$STOP_REQUESTED"; then break; fi   # stop requested: the item in flight already finished and moved; take no further item
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
     file="${review_dir}/${name}"
     [[ -f "$file" && -s "$file" ]]                                             || continue        # skip non-file / empty (likely mid-write by another process) — same safety check local-worker.sh's claim loop uses.
@@ -546,6 +549,7 @@ while :; do
     if "$did_work"; then exit 10; fi
     exit 0
   fi
+  if "$STOP_REQUESTED"; then break; fi   # stop requested: do not borrow another project's tick or wait for the next queue change
   if ! "$did_work"; then borrow_review_from_pool; fi
 
   if "$did_work"; then
