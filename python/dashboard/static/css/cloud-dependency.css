@@ -1,0 +1,38 @@
+/* Cloud-dependency health-strip line and its list (phone view).
+   Phone-first: everything is one column at 375px with no horizontal overflow.
+   - .cloud-dependency-line is ONE row in the health strip: it does not wrap, and it
+     ellipsizes instead of pushing the strip wider than the screen.
+   - .cloud-dependency-list / .cloud-dependency-row are a single flex column whose text
+     breaks anywhere, so a long model name or task id never forces a horizontal scroll.
+   No fixed widths: every width here is relative (100%) so nothing exceeds 375px. */
+
+.cloud-dependency-line {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cloud-dependency-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.cloud-dependency-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
