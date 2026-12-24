@@ -32,6 +32,7 @@ const { findTaskAnywhere } = require('./task-anywhere.js');
 const { isReviewRejection } = require('./lib/reject-retry-check.js');
 const { isLeafTask } = require('./lib/task-leaf.js');
 const { stampTaskShape, shapeBlocksDecompose } = require('./task-shape.js');
+const { gitTimeoutMs } = require('./lib/git-timeout.js');
 
 function readJsonSafe(fullPath) {
   try {
@@ -294,10 +295,47 @@ function isRejectedSplit(data, state) {
   return !shapeBlocksDecompose(probe);
 }
 
+// True when the task is being requeued because of a needs-work verdict (promptContext.priorVerdict, the field branch-defect-readmit-sweep.js defectVerdict reads).
+function isNeedsWorkRequeue(data) {
+  const pc = data && data.promptContext && typeof data.promptContext === 'object' ? data.promptContext : null;
+  const pv = pc ? pc.priorVerdict : null;
+  return !!(pv && typeof pv === 'object' && pv.verdict === 'needs-work');
+}
+
+// The finished work on `branch` as one diff: `git merge-base <branch> main`, then `git diff <merge-base> <branch-head>`. The pushed copy (origin/<name>)
+// is tried before a local ref of the same name, since the pushed one is what the requeue deletes. `--full-index --binary` so applyPartialDiff
+// (agentic-draft-common.js) can `git apply` it exactly. maxBuffer is unbounded so a large diff is never mistaken for an unreadable one.
+// Never throws: { ok: true, diff } or { ok: false, reason }.
+function readBranchDiff(repoRoot, branch, mainBranch = 'main') {
+  const run = (args) => execFileSync('git', args, {
+    cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, timeout: gitTimeoutMs(), maxBuffer: Infinity,
+  });
+  const why = (e) => {
+    const err = String((e && e.stderr) || '').trim().split('\n')[0];
+    const msg = String((e && e.message) || e).trim().split('\n')[0];
+    return (err ? `${msg} (${err})` : msg).slice(0, 300);
+  };
+  const resolve = (names) => {
+    for (const name of names) {
+      try { return { ref: name, sha: run(['rev-parse', '--verify', '--quiet', `${name}^{commit}`]).trim() }; } catch { /* try the next name */ }
+    }
+    return null;
+  };
+  const head = resolve([`origin/${branch}`, branch]);
+  if (!head || !head.sha) return { ok: false, reason: `branch ${branch} could not be resolved` };
+  const main = resolve([`origin/${mainBranch}`, mainBranch]);
+  if (!main) return { ok: false, reason: `${mainBranch} could not be resolved` };
+  let base;
+  try { base = run(['merge-base', head.ref, main.ref]).trim(); } catch (e) { return { ok: false, reason: `git merge-base ${branch} ${mainBranch} failed: ${why(e)}` }; }
+  if (!base) return { ok: false, reason: `git merge-base ${branch} ${mainBranch} returned nothing` };
+  try { return { ok: true, diff: run(['diff', '--full-index', '--binary', base, head.sha]) }; } catch (e) { return { ok: false, reason: `git diff ${base.slice(0, 7)} ${head.sha.slice(0, 7)} failed: ${why(e)}` }; }
+}
+
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
-async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback } = {}) {
+async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force = false, feedback, needsWork = false } = {}) {
   if (typeof taskId !== 'string' || !taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
@@ -341,6 +379,8 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   // Superseded-branch abandonment (task.py:269-313, a real 2026-09-13 incident: a
   // requeue silently orphaned the prior unmerged branch, left pushed to GitHub forever
   // with no record anywhere that a later attempt superseded it).
+  // A needs-work requeue keeps the finished branch's work as task.priorPartialDiff so the redraft starts from it rather than from nothing.
+  let capturedDiff = null;
   if (data.terminalDisposition !== 'merged') {
     let appliedBranch = null;
     for (const ev of [...(data.history || [])].reverse()) {
@@ -349,13 +389,27 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
     // A branch other live work sits on (a hub's shared branch) is KEPT: deleting it destroyed the siblings' approved, unmerged commits (HUB0018-01,
     // 2026-10-07; see lib/shared-branch.js). A failing sibling check also keeps it -- a stale pushed branch is the cheap mistake. The redraft stacks on top.
     const shared = appliedBranch ? liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id }) : { siblings: [] };
-    if (appliedBranch && (shared.error || shared.siblings.length)) {
+    const isShared = !!(appliedBranch && (shared.error || shared.siblings.length));
+    // A needs-work requeue reads the branch's diff BEFORE the delete. When it cannot be read, the branch is the only copy of the work:
+    // it is kept, the reason is logged, and the requeue still goes ahead.
+    let diffUnreadable = false;
+    if (appliedBranch && repoRoot && !isShared && (needsWork || isNeedsWorkRequeue(data))) {
+      const read = readBranchDiff(repoRoot, appliedBranch);
+      if (read.ok) {
+        if (read.diff.trim()) { data.priorPartialDiff = read.diff; capturedDiff = read.diff; }
+      } else {
+        diffUnreadable = true;
+        data.history = data.history || [];
+        data.history.push({ reason: `priorPartialDiff not captured, branch ${appliedBranch} kept: ${read.reason}`, at: Date.now(), by: 'system' });
+      }
+    }
+    if (isShared) {
       data.history = data.history || [];
       data.history.push({
         stage: 'branch-kept', at: nowIso(),
         detail: `requeue (via Chat) kept ${appliedBranch}: ${shared.error ? `sibling check failed (${shared.error})` : `shared with ${shared.siblings.map((x) => x.id).join(', ')}`}; the redraft stacks on it`,
       });
-    } else if (appliedBranch && repoRoot) {
+    } else if (appliedBranch && repoRoot && !diffUnreadable) {
       try {
         execFileSync('git', ['push', 'origin', '--delete', appliedBranch], { cwd: repoRoot, stdio: 'pipe' });
         recordBranchRemoval(pipelineDir, { branch: appliedBranch, taskId: data.id, cause: 'superseded-by-requeue', detail: `requeued from ${state}/`, actor: 'chat-requeue' });
@@ -403,6 +457,8 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt', 'featureSlug']) {
     if (key in data) fresh[key] = data[key];
   }
+  // Only a diff captured by THIS requeue is carried (a stale priorPartialDiff left on the record by an earlier pass is not).
+  if (capturedDiff) fresh.priorPartialDiff = capturedDiff;
 
   // A rejected split (decompose verdict that review refused) is redone with the reviewers' reasons rather than built whole (lib/draft-context.js reads redoSplit).
   // Only that shape gets the two fields; every other record keeps today's shape.
