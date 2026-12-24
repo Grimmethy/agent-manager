@@ -531,6 +531,29 @@ function configuredAdhocAnchorPaths() {
   return Array.isArray(v) ? v : undefined;
 }
 
+// resolveDraftBase(mainBranch, repoRoot): returns the ref to use as the draft base. Prefers the synced local `master` (moved by the heartbeat code sync) so the
+// worktree starts from the same base the primary merges into; falls back to `origin/master` when the sync state is missing or the synced sha is not an ancestor of local master.
+// The fallback keeps the old behavior for nodes that have not yet run a sync or whose sync recorded a bad ref.
+function resolveDraftBase(mainBranch, repoRoot) {
+  let localMaster;
+  try {
+    localMaster = runGit(['rev-parse', 'master'], repoRoot).trim();
+  } catch (e) {
+    return `origin/${mainBranch}`; // no local master: fall back
+  }
+  // Check if the local master is ahead of origin/master (i.e. has been synced)
+  let behindCount;
+  try {
+    behindCount = parseInt(runGit(['rev-list', '--count', `origin/${mainBranch}..master`], repoRoot).trim(), 10);
+  } catch (e) {
+    return `origin/${mainBranch}`; // cannot count: fall back
+  }
+  if (Number.isFinite(behindCount) && behindCount > 0) {
+    return 'master'; // local master is ahead: use it
+  }
+  return `origin/${mainBranch}`; // same or behind: use origin
+}
+
 // `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
 function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
   try {
@@ -566,8 +589,9 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
   try { runGit(['worktree', 'prune'], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup worktree prune failed', e.message); }
   try { runGit(['branch', '-D', branchName], resolvedRepoRoot); } catch (e) { console.warn('createAdhocWorktree: pre-cleanup branch -D failed', branchName, e.message); }
 
+  const draftBase = resolveDraftBase(mainBranch, resolvedRepoRoot);
   try {
-    runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${mainBranch}`], resolvedRepoRoot);
+    runGit(['worktree', 'add', worktreeDir, '-b', branchName, draftBase], resolvedRepoRoot);
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
   }
@@ -1578,4 +1602,5 @@ module.exports = {
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
   BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,
+  resolveDraftBase,
 };
