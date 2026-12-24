@@ -215,6 +215,10 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     criticalList = readCriticalList(pipelineDir);
   }
   const noHubKey = { rank: Infinity, createdAt: null };
+  // AGENT_MANAGER_CRITICAL_BORROW_TICK=true (local-worker.sh sets it on the borrowed tick, borrow_critical_from_project): only tasks on the critical list are
+  // claimable this tick, pinned ones included. Nothing critical waiting = nothing returned, so the borrowed tick ends and the lane's home tick runs.
+  // Without the variable nothing here changes.
+  const borrowOnly = process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK === 'true';
 
   const { sourceEligibleHere, activeRepoIsCore } = require('./lib/source-scope.js');
   const coreActive = activeRepoIsCore();
@@ -262,6 +266,8 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     const premium = !!(task && task.premiumPriority === true); // same test the shell side used to re-read every file for
     const pinnedWorker = task && task.pinnedWorker;
     if (pinnedWorker && pinnedWorker !== instanceId) continue; // pinned to another instance -- not a candidate for this one
+    // Critical-borrow tick: a task not on the critical list is not claimable here, pinned or not (see borrowOnly above).
+    if (borrowOnly && (!task || criticalRank(task, criticalList, { pipelineDir, cache: featureSlugCache }) === Infinity)) continue;
     // Hold check: a task whose own hold is active (hold.id names this task) is skipped. Predicate only skips; it never accepts a task.
     if (task && task.hold && task.hold.active === true && task.hold.id === task.id) { skippedHeld.push(task.id); continue; }
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
