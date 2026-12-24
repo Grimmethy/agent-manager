@@ -17,7 +17,7 @@
 //   - no timer. A finished item leaves the list on the claim tick that sees it (clearIfTaskFinished): a task once its record in queue/done is
 //     merged (or archived with no action), a feature once its checklist has no open item and each of its tasks is finished that way.
 //
-// CLI: node src/critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear [<id>] [--by who]
+// CLI: node src/critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear [<id>] [--all] [--by who]
 //      Each prints one JSON object; set exits 3 when refused. status prints { ok, critical, items, suggestions }: items = every listed item in the
 //      order added (readCriticalList), critical = items[0] or null (kept so readers of the old single-slot shape keep working), suggestions = the
 //      requests recorded but not added because the owner did not make them (readSuggestions).
@@ -233,13 +233,15 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
   return lookup ? { ok: true, state, ...lookup } : { ok: true, state };
 }
 
-// Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
-function clearCritical(pipelineDir, id) {
+// Remove the item with this id, or every item when { all: true } is given. With neither, nothing is changed and the caller gets a refusal.
+// -> { ok: true, cleared: the first item removed, or null } | { ok: false, refused: true, error }.
+function clearCritical(pipelineDir, id, { all } = {}) {
   assertExplicitSlotDir(pipelineDir);
+  if (!id && !all) return { ok: false, refused: true, error: 'refused: clear needs an id or all: true; nothing was cleared.' };
   const list = readCriticalList(pipelineDir);
   const keep = id ? list.filter((item) => item.id !== id) : [];
   const cleared = list.find((item) => !keep.includes(item)) || null;
-  if (cleared || !id) writeList(keep, pipelineDir);
+  if (cleared) writeList(keep, pipelineDir);
   // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
   if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: null });
   return { ok: true, cleared };
@@ -372,8 +374,14 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
     return 0;
   }
   if (cmd === 'clear') {
+    // clear <id> removes one item; clear --all removes every item. With neither, print the refusal and exit 3; the list is untouched.
+    const id = arg && !arg.startsWith('--') ? arg : undefined;
+    const r = clearCritical(pipelineDir, id, { all: argv.includes('--all') });
+    if (r.refused) {
+      print(r);
+      return 3;
+    }
     // cleared = the item removed (or null), remaining = every item still listed after the clear.
-    const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined);
     print({ ok: r.ok, cleared: r.cleared, remaining: readCriticalList(pipelineDir) });
     return 0;
   }
@@ -386,7 +394,7 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
     print(r);
     return r.ok ? 0 : (r.refused ? 3 : 2);
   }
-  print({ ok: false, error: 'usage: critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear' });
+  print({ ok: false, error: 'usage: critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear [<id>] [--all] [--by who]' });
   return 2;
 }
 

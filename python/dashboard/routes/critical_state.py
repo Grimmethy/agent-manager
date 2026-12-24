@@ -102,7 +102,7 @@ def clear(ident, run=None):
     (for an id not on the list). Returns (payload, 200) on success, (payload,
     500) when the JS command fails or answers unexpectedly.
     """
-    args = ("clear", ident) if ident else ("clear",)
+    args = ("clear", ident) if ident else ("clear", "--all")
     data, code, err = _answer(run, *args)
     if data is None or code != 0 or data.get("ok") is not True:
         return {"ok": False, "error": err or "clear failed"}, 500

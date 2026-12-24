@@ -3984,10 +3984,10 @@ test('nextAdhocTask: the critical task or feature goes before premium; with noth
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
     critical.setCritical({ type: 'task', id: 'plain-critical', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'plain-critical');
-    critical.clearCritical(dir);
+    critical.clearCritical(dir, undefined, { all: true });
     critical.setCritical({ type: 'feature', id: 'feature-a', setBy: 'operator-ui' }, dir);
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'feature-piece');
-    critical.clearCritical(dir);
+    critical.clearCritical(dir, undefined, { all: true });
     assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'premium-old');
   });
 });
@@ -4003,7 +4003,7 @@ test('nextAdhocTask: a task covered only by the second critical item goes before
     assert.equal(critical.readCriticalList(dir).length, 2);
     try {
       assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'second-critical');
-    } finally { critical.clearCritical(dir); }
+    } finally { critical.clearCritical(dir, undefined, { all: true }); }
   });
 });
 
@@ -4016,7 +4016,7 @@ test('nextAdhocTask: a task covered by the first critical item goes before one c
     assert.equal(critical.setCritical({ type: 'task', id: 'x-second', setBy: 'operator-ui' }, dir).ok, true);
     try {
       assert.equal(firstAdhoc(adhocRepoWith(tasks)), 'y-first');
-    } finally { critical.clearCritical(dir); }
+    } finally { critical.clearCritical(dir, undefined, { all: true }); }
   });
 });
 

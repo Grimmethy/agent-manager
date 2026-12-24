@@ -51,6 +51,12 @@ class CriticalClearTests(unittest.TestCase):
         self.assertEqual(self.calls, [("clear", "T-9")])
         self.assertIsNone(resp.get_json()["cleared"])
 
+    def test_all_true_body_runs_clear_with_all_flag(self):
+        self.use({"ok": True, "cleared": {"type": "task", "id": "T-1"}, "remaining": []})
+        resp = self.client.post("/api/critical/clear", json={"all": True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.calls, [("clear", "--all")])
+
     def test_clear_without_body_is_400_and_never_calls_cli(self):
         self.use({"ok": True, "cleared": None})
         resp = self.client.post("/api/critical/clear")
