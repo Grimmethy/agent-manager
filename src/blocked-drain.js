@@ -114,6 +114,8 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
       promptContext: data.promptContext,
       retryPromptContext: data.retryPromptContext,
       requeuedForSignatures: [...already, signature],
+      networkAttempts: data.networkAttempts,
+      networkFailureReason: data.networkFailureReason,
       status: 'pending',
       createdAt: nowIso,
       history: [],
@@ -172,4 +174,78 @@ function requeueBlockedTasksForSignature(pipelineDir, signature, { dirs = ['bloc
   return { requeuedIds };
 }
 
-module.exports = { requeueBlockedTasksForSignature };
+// Moves tasks whose blockedReason is exactly 'network_unavailable' back to pending while
+// networkAttempts is below MAX_APPLY_RETRIES. Does not write requeuedForSignatures.
+// Returns { requeuedIds, kept }: kept counts network-blocked tasks that stayed in blocked/
+// (attempts at the limit, a move that failed, or an unreadable file).
+function requeueNetworkBlockedTasks(pipelineDir, { dirs = ['blocked'] } = {}) {
+  // Required inside the function to keep apply-retry-check.js out of this module's top-level load graph.
+  const { MAX_APPLY_RETRIES } = require('./apply-retry-check.js');
+  if (typeof MAX_APPLY_RETRIES !== 'number') {
+    throw new Error('[blocked-drain] MAX_APPLY_RETRIES is not exported as a number');
+  }
+  const pendingDir = path.join(pipelineDir, 'queue', 'pending');
+  const nowIso = new Date().toISOString();
+  const requeuedIds = [];
+  let kept = 0;
+
+  for (const dir of dirs) {
+    const stateDir = path.join(pipelineDir, 'queue', dir);
+    let names;
+    try {
+      names = fs.readdirSync(stateDir).filter((f) => f.endsWith('.json'));
+    } catch {
+      continue; // dir doesn't exist yet
+    }
+
+    for (const name of names) {
+      const filePath = path.join(stateDir, name);
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (err) {
+        console.warn(`[blocked-drain] skipping unreadable or malformed state file: ${filePath} -- ${err.message}`);
+        kept += 1;
+        continue;
+      }
+      if (data.blockedReason !== 'network_unavailable') continue;
+
+      const attempts = data.networkAttempts == null ? 0 : Number(data.networkAttempts);
+      if (!(attempts < MAX_APPLY_RETRIES)) {
+        kept += 1;
+        continue;
+      }
+
+      try {
+        const destPath = path.join(pendingDir, name);
+        if (fs.existsSync(destPath)) {
+          kept += 1;
+          continue;
+        }
+        const fresh = {
+          id: data.id,
+          domain: data.domain,
+          source: data.source,
+          title: data.title,
+          promptContext: data.promptContext,
+          networkAttempts: data.networkAttempts,
+          networkFailureReason: data.networkFailureReason,
+          status: 'pending',
+          createdAt: nowIso,
+          history: [],
+        };
+        appendHistoryEvent(fresh, 'pending', `auto-requeued from ${dir}/: network_unavailable retry (attempt ${attempts} of ${MAX_APPLY_RETRIES})`);
+        fs.mkdirSync(pendingDir, { recursive: true });
+        fs.writeFileSync(destPath, JSON.stringify(fresh, null, 2));
+        fs.unlinkSync(filePath);
+        requeuedIds.push(data.id);
+      } catch (err) {
+        console.warn(`[blocked-drain] could not requeue ${filePath} -- ${err.message}`);
+        kept += 1;
+      }
+    }
+  }
+  return { requeuedIds, kept };
+}
+
+module.exports = { requeueBlockedTasksForSignature, requeueNetworkBlockedTasks };
