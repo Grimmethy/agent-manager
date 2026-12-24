@@ -42,7 +42,7 @@ const { claimNext } = require('./node-claim.js');
 const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases } = require('./lease-ledger.js');
 const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
-const { findRecordFile, releaseStaleLeasedTo, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
+const { findRecordFile, releaseStaleLeasedTo, releaseStaleLeasedToAsync, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
 const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
 const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
@@ -55,6 +55,11 @@ const MAX_HELD_ID_LENGTH = 300;
 const MAX_INFLIGHT_IDS = 200;   // the ids a node has in flight and the ids it ended as blocked (src/node-pull-entry.js inFlightTaskIds, blockedTaskIds)
 const MAX_BLOCKED_IDS = 200;
 const RETRY_AFTER_SEC = 60;
+// A claim that finds the dispatch queue lock busy is tried again inside the same request: CLAIM_LOCK_ATTEMPTS tries in all, CLAIM_LOCK_WAIT_MS apart.
+// Worst case: 3 waits of 300 ms, 900 ms in all, well under the node's 30 s limit. Still busy: the idle answer with CLAIM_LOCK_RETRY_AFTER_SEC.
+const CLAIM_LOCK_ATTEMPTS = 4;
+const CLAIM_LOCK_WAIT_MS = 300;
+const CLAIM_LOCK_RETRY_AFTER_SEC = 5;
 const EVENTS = ['drafted', 'reviewed', 'applied', 'merged', 'blocked', 'failed'];
 // Node events: about a machine, not a lease, so they carry no taskId and never reach the lease ledger.
 const NODE_EVENTS = ['shutting-down'];
@@ -162,6 +167,21 @@ function idleSkipLine(skipped) {
   const skippedPart = [...counts].map(([reason, n]) => `${reason}=${n}`).join(' ');
   const samplePart = [...samples].map(([reason, ids]) => `${reason}=${ids.join(',')}`).join(' ');
   return `dispatch idle: looked at ${skipped.length} entries; skipped: ${skippedPart}; sample: ${samplePart}`;
+}
+
+// A claim that finds the dispatch queue lock held throws 'dispatch queue lock busy' (src/dispatch-claim.js acquireLock).
+function isBusyLock(err) {
+  return Boolean(err) && typeof err.message === 'string' && err.message.startsWith('dispatch queue lock busy');
+}
+
+// One line for a request the catch-all answers 500 to: route, node id, error message, first stack frame. No token, header or body. A failed write is swallowed.
+function logRequestFailure(req, nodeId, err) {
+  try {
+    const route = String(req.url || '').split('?')[0];
+    const message = err && err.message ? err.message : String(err);
+    const frame = err && typeof err.stack === 'string' ? (err.stack.split('\n')[1] || '').trim() : '';
+    console.error(`node-registry: ${req.method} ${route} node=${nodeId || '-'} failed: ${message}${frame ? ` at ${frame}` : ''}`);
+  } catch (_) { /* the 500 is sent either way */ }
 }
 
 function createServer({
@@ -276,7 +296,7 @@ function createServer({
   // A pass that is still reading the task files blocks the next orphan read (orphanReading), so the reads never stack.
   let orphanReading = false;
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
-  const onDue = () => { runSettlePass('timer'); };
+  const onDue = () => { requestSettlePass('timer'); };
   const runSettlePass = async (via) => {
     refreshPipelineDirs();
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
@@ -297,7 +317,11 @@ function createServer({
       console.error('settle: settleExpired failed', e);
     }
     try {
-      releaseStaleLeasedTo({ pipelineDirs, env });
+      const stale = await releaseStaleLeasedToAsync({ pipelineDirs, env });
+      for (const f of stale.failed || []) {
+        counts.failed += 1;
+        console.error(`settle: stale leasedTo release failed file=${f.file}: ${f.reason}`);
+      }
     } catch (e) {
       counts.failed += 1;
       console.error('settle: releaseStaleLeasedTo failed', e);
@@ -330,6 +354,25 @@ function createServer({
     console.log(`settle: settled=${counts.settled} reclaimed=${counts.reclaimed} renewed=${counts.renewed} failed=${counts.failed} via=${via}`);
     return counts;
   };
+  // Single-flight guard: a trigger during a running pass sets rerunRequested instead of starting another pass; the loop runs one more pass per flagged round and inFlight is released in finally.
+  let inFlight = null;
+  let rerunRequested = false;
+  const requestSettlePass = (via) => {
+    if (inFlight) { rerunRequested = true; return inFlight; }
+    inFlight = (async () => {
+      try {
+        do {
+          rerunRequested = false;
+          await runSettlePass(via);
+        } while (rerunRequested);
+      } catch (e) {
+        console.error('settle: pass failed', e);
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
   // Arms a settle timer for every lease already 'lent' in the ledger. Called once at startup.
   const armExistingLeases = () => {
     for (const lease of listLeases(env)) {
@@ -351,7 +394,7 @@ function createServer({
     };
     // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
     if (registered && pauseHoldsNodeWork(registered)) return idle();
-    await runSettlePass('claim');
+    await requestSettlePass('claim');
     // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
     if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {
       const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
@@ -371,7 +414,20 @@ function createServer({
       return;
     }
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
-    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+    // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
+    // Any other error reaches the catch-all (500, one log line).
+    let result = null;
+    for (let attempt = 1; ; attempt += 1) {
+      skipped.length = 0;
+      try {
+        result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+        break;
+      } catch (e) {
+        if (!isBusyLock(e)) throw e;
+        if (attempt >= CLAIM_LOCK_ATTEMPTS) return send(res, 200, { ok: true, task: null, retryAfterSec: CLAIM_LOCK_RETRY_AFTER_SEC, ...shutdownField() });
+        await new Promise((resolve) => setTimeout(resolve, CLAIM_LOCK_WAIT_MS));
+      }
+    }
     if (!result || !result.task) {
       if (skipped.length > 0) logIdleSkips(skipped);
       return idle();
@@ -424,6 +480,7 @@ function createServer({
   };
 
   const server = http.createServer(async (req, res) => {
+    let nodeId = '';
     try {
       const url = String(req.url || '').split('?')[0];
       const route = Object.prototype.hasOwnProperty.call(routes, url) ? routes[url] : null;
@@ -441,6 +498,7 @@ function createServer({
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return send(res, 400, { ok: false, error: 'body must be a JSON object' });
 
       if (!verifyToken(payload.id, bearer(req.headers.authorization), env)) return send(res, 401, { ok: false, error: 'bad or missing token' });
+      nodeId = payload.id;
       const registered = loadNodes(env)[payload.id];
       if (registered && registered.address && normalizeIp(req.socket.remoteAddress) !== registered.address) {
         return send(res, 403, { ok: false, error: 'request does not come from the registered address' });
@@ -448,6 +506,7 @@ function createServer({
 
       return await route(res, payload, registered);
     } catch (e) {
+      logRequestFailure(req, nodeId, e);
       return send(res, 500, { ok: false, error: 'internal error' });
     }
   });

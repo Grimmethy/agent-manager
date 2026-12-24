@@ -279,6 +279,30 @@ test('boundaries: a task pinned to this node, a premium task without the knob, a
   } finally { w5.restore(); }
 });
 
+test('a stale-claimed entry before a usable one: the claim gives the stale entry back once and returns the usable entry', () => {
+  const w = world(['stale', 't2'], { stale: {}, t2: {} });
+  try {
+    const q = readQueue().map((e) => (e.taskId === 'stale' ? { ...e, claimedBy: 'node-gone', claimedAt: new Date(0).toISOString() } : e));
+    writeQueue(q);
+    const got = claim(w);
+    assert.equal(got.task.id, 't2');
+    assert.equal(readQueue().find((e) => e.taskId === 't2').claimedBy, 'node-a');
+    assert.equal(readQueue().find((e) => e.taskId === 'stale').claimedBy, undefined, 'the stale entry is given back');
+  } finally { w.restore(); }
+});
+
+test('when the tries run out no entry stays claimed by the node', () => {
+  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
+  const staleIds = Array.from({ length: MAX_DISPATCH_TRIES + 1 }, (_, i) => `stale-${i}`);
+  const w = world(staleIds.concat(['good']), { good: {} });
+  try {
+    const q = readQueue().map((e) => (e.taskId === 'good' ? e : { ...e, claimedBy: 'node-gone', claimedAt: new Date(0).toISOString() }));
+    writeQueue(q);
+    assert.equal(claim(w), null);
+    assert.equal(readQueue().filter((e) => e.claimedBy === 'node-a').length, 0);
+  } finally { w.restore(); }
+});
+
 test('held tasks are passed over without costing a try: a usable entry behind more than the per-call limit of held ones is still taken', () => {
   const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
   const heldIds = Array.from({ length: MAX_DISPATCH_TRIES + 5 }, (_, i) => `held-${i}`);
