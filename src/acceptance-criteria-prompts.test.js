@@ -49,6 +49,9 @@ describe('plan prompt criteria rules', () => {
     assert.ok(p.includes('must not require a grep for an identifier name'));
     assert.ok(p.includes('from a sentence of the request'));
     assert.ok(p.includes('the lines the change ADDS'));
+    assert.ok(p.includes('asks to remove, rename or replace something, a "no match" grep for it over the whole files is the right check'));
+    assert.ok(!p.includes('never the whole file'));
+    assert.ok(p.includes('a grep or a file check is enough when the request changes only comments, docs or config'));
     assert.ok(p.includes('AFTER MERGE:'));
   });
 });
