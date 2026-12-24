@@ -222,8 +222,10 @@ function maxTasks(env) {
 
 // The task ids this node already has a copy of, for the claim request's held list: every record in adhoc, pending and each drafting folder, then each terminal folder of DEAD_DUPLICATE_DIRS (a task
 // this node handled before). The registry never offers a task named here again, so a task that came back from this node, was refused or blocked there is not pulled a second time. Ids are file names
-// without .json, each once: working claims first, then finished ids newest file first; at most `limit` of them (the registry reads at most MAX_HELD_IDS). When the list is cut, log is called once with one line. Missing folders count as empty; never throws.
+// without .json, each once: working claims first, then finished ids newest file first; at most `limit` of them (the registry reads at most REGISTRY_MAX_HELD_IDS; MAX_HELD_IDS is the default limit). When the list is cut, log is called once with one line. Missing folders count as empty; never throws.
 const noop = () => {};
+// REGISTRY_MAX_HELD_IDS is the most ids the registry reads from one claim (src/node-registry-server.js); MAX_HELD_IDS is the local default limit.
+const REGISTRY_MAX_HELD_IDS = 5000;
 const MAX_HELD_IDS = 1000;
 function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS, log = noop) {
   const ids = [];
@@ -333,7 +335,7 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       }
     },
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
-    heldIds: () => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
+    heldIds: (log, limit) => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim(), limit, log),
     inFlightIds: () => inFlightTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     blockedIds: () => blockedTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
@@ -343,4 +345,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { heldTaskIds, MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { heldTaskIds, MAX_HELD_IDS, REGISTRY_MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
