@@ -341,3 +341,86 @@ test('postJson and postJsonStream: a switched-off cloud lane sends nothing; swit
     }
   });
 });
+
+// --- premature close, silent socket, trickle, deadline and lease (step 1 of 4) ---
+const DEADLINE_TEST_MS = 200;
+
+test('postJson: headers and part of a body, then close -> STREAM_ERROR', async () => {
+  await withServer(
+    (req, res) => {
+      res.on('error', () => {});
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 1000 });
+        res.write('{"partial":');
+        setTimeout(() => res.socket && res.socket.destroy(), 20);
+      });
+    },
+    async (base) => {
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+        (e) => e.code === OLLAMA_ERROR_CODES.STREAM_ERROR,
+      );
+    }
+  );
+});
+
+test('postJson: accepts and sends nothing -> TIMEOUT at the deadline', async () => {
+  await withServer(() => {}, async (base) => {
+    await assert.rejects(
+      postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+      (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT && e.timeoutMs === DEADLINE_TEST_MS,
+    );
+  });
+});
+
+test('postJson: trickles one byte at a time past the deadline -> TIMEOUT', async () => {
+  await withServer(
+    (req, res) => {
+      res.on('error', () => {});
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100000 });
+        const trickle = (n) => {
+          if (res.destroyed || n > 100) return;
+          res.write(' ');
+          setTimeout(() => trickle(n + 1), 10);
+        };
+        trickle(0);
+      });
+    },
+    async (base) => {
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+        (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT,
+      );
+    }
+  );
+});
+
+test('a failed call releases the GPU lease (withGpu releases on the failure path)', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { withGpu, liveTickets } = require('./gpu-arbiter.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lease-test-'));
+  try {
+    await withServer(() => {}, async (base) => {
+      await assert.rejects(
+        withGpu(dir, { cls: 'direct', model: 'lease-test-model', taskId: null, phase: null }, () =>
+          postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS })),
+        (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT,
+      );
+      assert.equal([...liveTickets(dir, 'lease-test-model')].length, 0, 'the lease ticket is released after the failed call');
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('strictDeadline with no deadlineMs fails at once, naming the deadlineMs key', async () => {
+  await assert.rejects(
+    postJson('http://127.0.0.1:9/api/generate', { a: 1 }, 5000, undefined, { strictDeadline: true }),
+    (e) => e.code === OLLAMA_ERROR_CODES.DEADLINE_MISSING && /deadlineMs/.test(e.message),
+  );
+});
