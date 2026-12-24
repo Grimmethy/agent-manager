@@ -1363,6 +1363,29 @@ function repeatedCallTail(log, n) {
   return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
 }
 
+// Resolves the writable and read-only root lists for runPlanWithTools. One shared `seen`
+// set spans both loops, so a read-only root whose realpath equals a writable root is
+// dropped and the writable list keeps it once. Unresolvable roots are skipped; an empty
+// writable list falls back to repoRoot.
+function resolveToolRoots({ primaryRoot, extraRoots, rawReadOnlyRoots, repoRoot }) {
+  const rawRoots = [primaryRoot || repoRoot, ...(Array.isArray(extraRoots) ? extraRoots : [])];
+  const seen = new Set();
+  const allowedRoots = [];
+  for (const r of rawRoots) {
+    let real;
+    try { real = fs.realpathSync(r); } catch { continue; }
+    if (!seen.has(real)) { seen.add(real); allowedRoots.push(real); }
+  }
+  if (allowedRoots.length === 0) allowedRoots.push(path.resolve(repoRoot));
+  const readOnlyRoots = [];
+  for (const r of Array.isArray(rawReadOnlyRoots) ? rawReadOnlyRoots : []) {
+    let real;
+    try { real = fs.realpathSync(r); } catch { continue; }
+    if (!seen.has(real)) { seen.add(real); readOnlyRoots.push(real); }
+  }
+  return { allowedRoots, readOnlyRoots, readableRoots: [...allowedRoots, ...readOnlyRoots] };
+}
+
 async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass, allowWholeSuite = false }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
@@ -1377,24 +1400,10 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // primary root + a list of additional accessible repo roots. Every non-chat caller
   // passes neither, so allowedRoots is just [repoRoot] and every tool behaves exactly
   // as it did before. Deduped on realpath, primary first.
-  const rawRoots = [primaryRoot || repoRoot, ...(Array.isArray(extraRoots) ? extraRoots : [])];
-  const seen = new Set();
-  const allowedRoots = [];
-  for (const r of rawRoots) {
-    let real;
-    try { real = fs.realpathSync(r); } catch { continue; }
-    if (!seen.has(real)) { seen.add(real); allowedRoots.push(real); }
-  }
-  if (allowedRoots.length === 0) allowedRoots.push(path.resolve(repoRoot));
   // Read-only sibling repos (the implement pass only, see accessible-roots.js resolveReadOnlySiblingRoots): readable by every read tool, never in the write handlers'
   // roots, mounted read-only for run_bash. Deduped on realpath and never overlapping a writable root.
-  const readOnlyRoots = [];
-  for (const r of Array.isArray(rawReadOnlyRoots) ? rawReadOnlyRoots : []) {
-    let real;
-    try { real = fs.realpathSync(r); } catch { continue; }
-    if (!seen.has(real)) { seen.add(real); readOnlyRoots.push(real); }
-  }
-  const readableRoots = [...allowedRoots, ...readOnlyRoots];
+  const { allowedRoots, readOnlyRoots, readableRoots } =
+    resolveToolRoots({ primaryRoot, extraRoots, rawReadOnlyRoots, repoRoot });
 
   // Chat (source:'chat') gets CHAT_TOOLS instead of the full WRITE_TOOLS even when it
   // opts into allowWrite -- see CHAT_TOOLS' own header. Every OTHER allowWrite caller
@@ -2023,7 +2032,7 @@ function installStdoutEpipeGuard(label, stream = process.stdout) {
 }
 
 module.exports = {
-  runPlanWithTools, readFileTool, listDirectoryTool, listRootsTool, LIST_DIR_MAX_ENTRIES,
+  runPlanWithTools, resolveToolRoots, readFileTool, listDirectoryTool, listRootsTool, LIST_DIR_MAX_ENTRIES,
   buildToolLogDigest, capToolResultForHistory, TOOL_DIGEST_MAX_TOOLS, TOOL_DIGEST_MAX_TEXT, TOOL_DIGEST_MAX_CHARS, MAX_TOOL_RESULT_CHARS,
   resolveInsideRepo, resolveInsideRoots, TOOLS,
   writeFileTool, editFileTool, runBashTool, WRITE_TOOLS, CHAT_TOOLS,
