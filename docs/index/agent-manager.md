@@ -8,7 +8,7 @@
 
 ## Areas
 
-- [[doc/index/agent-manager-root|./]] -- 22 files
+- [[doc/index/agent-manager-root|./]] -- 24 files
 - [[doc/index/agent-manager-docs|Docs/]] -- 12 files
 - [[doc/index/agent-manager-projects|Projects/]] -- 1 file
 - [[doc/index/agent-manager-references|References/]] -- 1 file
@@ -43,17 +43,17 @@
 - [[doc/index/agent-manager-mutations|mutations/]] -- 6 files
 - [[doc/index/agent-manager-pipeline|pipeline/]] -- 1 file
 - [[doc/index/agent-manager-python|python/]] -- 16 files
-- [[doc/index/agent-manager-python-dashboard|python/dashboard/]] -- 309 files
-- [[doc/index/agent-manager-python-dashboard-routes|python/dashboard/routes/]] -- 79 files
+- [[doc/index/agent-manager-python-dashboard|python/dashboard/]] -- 310 files
+- [[doc/index/agent-manager-python-dashboard-routes|python/dashboard/routes/]] -- 80 files
 - [[doc/index/agent-manager-python-dashboard-routes-tests|python/dashboard/routes/tests/]] -- 1 file
 - [[doc/index/agent-manager-python-dashboard-static|python/dashboard/static/]] -- 3 files
-- [[doc/index/agent-manager-python-dashboard-static-js|python/dashboard/static/js/]] -- 202 files
+- [[doc/index/agent-manager-python-dashboard-static-js|python/dashboard/static/js/]] -- 204 files
 - [[doc/index/agent-manager-python-dashboard-static-js-lib|python/dashboard/static/js/lib/]] -- 7 files
 - [[doc/index/agent-manager-python-dashboard-static-js-test|python/dashboard/static/js/test/]] -- 3 files
 - [[doc/index/agent-manager-python-dashboard-static-js-work-queue|python/dashboard/static/js/work-queue/]] -- 8 files
 - [[doc/index/agent-manager-python-dashboard-templates|python/dashboard/templates/]] -- 8 files
 - [[doc/index/agent-manager-python-dashboard-test-support|python/dashboard/test_support/]] -- 3 files
-- [[doc/index/agent-manager-python-dashboard-tests|python/dashboard/tests/]] -- 55 files
+- [[doc/index/agent-manager-python-dashboard-tests|python/dashboard/tests/]] -- 58 files
 - [[doc/index/agent-manager-python-tests|python/tests/]] -- 5 files
 - [[doc/index/agent-manager-python-visualize-assets|python/visualize_assets/]] -- 17 files
 - [[doc/index/agent-manager-scripts|scripts/]] -- 198 files
@@ -63,7 +63,7 @@
 - [[doc/index/agent-manager-scripts-p40-vm-memory-guest|scripts/p40-vm-memory/guest/]] -- 1 file
 - [[doc/index/agent-manager-scripts-ssh|scripts/ssh/]] -- 1 file
 - [[doc/index/agent-manager-scripts-systemd|scripts/systemd/]] -- 5 files
-- [[doc/index/agent-manager-src|src/]] -- 1328 files
+- [[doc/index/agent-manager-src|src/]] -- 1338 files
 - [[doc/index/agent-manager-src-apply|src/apply/]] -- 1 file
 - [[doc/index/agent-manager-src-browser-service|src/browser-service/]] -- 5 files
 - [[doc/index/agent-manager-src-config|src/config/]] -- 2 files
@@ -79,7 +79,7 @@
 - [[doc/index/agent-manager-src-forges-model-forge|src/forges/model-forge/]] -- 2 files
 - [[doc/index/agent-manager-src-forges-world-forge|src/forges/world-forge/]] -- 2 files
 - [[doc/index/agent-manager-src-grill|src/grill/]] -- 13 files
-- [[doc/index/agent-manager-src-lib|src/lib/]] -- 179 files
+- [[doc/index/agent-manager-src-lib|src/lib/]] -- 180 files
 - [[doc/index/agent-manager-src-lib-tests|src/lib/__tests__/]] -- 1 file
 - [[doc/index/agent-manager-src-lib-fixtures|src/lib/fixtures/]] -- 1 file
 - [[doc/index/agent-manager-src-lib-poll-rules|src/lib/poll-rules/]] -- 20 files
@@ -94,10 +94,10 @@
 - [[doc/index/agent-manager-src-search-adapters|src/search/adapters/]] -- 7 files
 - [[doc/index/agent-manager-src-test|src/test/]] -- 1 file
 - [[doc/index/agent-manager-src-utils|src/utils/]] -- 2 files
-- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 41 files
+- [[doc/index/agent-manager-src-wiki-index|src/wiki-index/]] -- 49 files
 - [[doc/index/agent-manager-src-wok|src/wok/]] -- 1 file
 - [[doc/index/agent-manager-src-workers|src/workers/]] -- 3 files
-- [[doc/index/agent-manager-test|test/]] -- 203 files
+- [[doc/index/agent-manager-test|test/]] -- 207 files
 - [[doc/index/agent-manager-test-fixtures-manifest-tab-example-plugin|test-fixtures/manifest-tab-example-plugin/]] -- 1 file
 - [[doc/index/agent-manager-test-fixtures-manifest-tab-example-plugin-ui|test-fixtures/manifest-tab-example-plugin/ui/]] -- 1 file
 - [[doc/index/agent-manager-test-corpus|test/corpus/]] -- 2 files

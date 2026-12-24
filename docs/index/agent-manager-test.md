@@ -86,6 +86,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/hub-priority-sibling-deps.test.js` -- Unit tests for the hub-priority sibling-dependency gating, checking that hubHasUnmergedEarlierSibling blocks or allows hub children based on stacked branches, dependsOn, and sibling status.
 - `test/hub-retire-gate.test.js` -- Tests for the evaluateRetire function in src/hub-retire-gate.js, checking that it returns the correct retire, ask-owner, or wait outcome for various sets of pieces.
 
+## implement
+
+- `test/implement-critique-budget.test.js` -- It tests that the implementation critique budget computation gives larger token limits for forensics and debrief pipelines with large evidence, but keeps the 2800 floor for other sources.
+- `test/implement-requeue.test.js` -- A test file containing Node.js tests for a 'nextRequeueRecord' function, covering requeue counts, labels, escalation, worktree retention, continuation handling, input immutability, and TypeError validation.
+- `test/implement-stop-reason.test.js` -- This file contains Node.js tests asserting that a classifyImplementStop function returns 'stop', 'budget-exhausted', 'unknown', or pass-through endClass values based on turnsUsed, maxTurns, and endClass inputs.
+
 ## llama
 
 - `test/llama-spec.test.js` -- The file is a Node.js test suite containing three tests that check the argv, environment variables, and ready-message pattern produced by a 'llamaSpec' builder, and that confirm the measurement script re-exports that builder.
@@ -176,6 +182,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/review-executed-verification-differential.test.js` -- Fixture tests for the differential gate that check covering-test failures are classified as blocking (new on the branch) or advisory (pre-existing on the base).
 - `test/review-grounding-domain-self-heal.test.js` -- Tests that verify the domain self-heal behavior in getDomainConfig, covering unknown, standard, deprecated, near-miss, and read-only registry cases.
 - `test/review-picker-critical.test.js` -- Tests that verify the review picker's ordering logic, ensuring critical hub items and their pieces rank first while preserving baseline mtime and tier order.
+- `test/review-runner-needs-work-reason.test.js` -- This test file checks that the needs-work branch of review-runner.sh records the review's own reason, and falls back to a no-reason note rather than claiming the draft is empty, using five test cases run under bash.
 - `test/review-runner.test.js` -- Tests that verify the queue-owner module moves and updates pipeline queue records safely, and that review-runner.sh no longer writes to the queue directly.
 - `test/review-symbol-claim.test.js` -- This file is a Node.js test suite with named tests that create temporary git repositories and check symbol-claim verification, extraction, and a prompt-text rule.
 - `test/review-task-premium.test.js` -- Tests that verify the review-task writer preserves premium priority flags on disk and handles corrupt or missing files correctly.
@@ -255,6 +262,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/executed-verification-rendering.test.js` -- Tests that verify the failure-message rendering helpers (renderFailureText, failedEntries, summarizeRunnerFailures) in src/lib/verification-failure-text.js.
 - `test/expiry-sweep-premium.test.js` -- Tests that verify sweepExpiry keeps the premium priority fields intact when moving expired pipeline tasks to archive or approved folders.
 - `test/extract-task-points.test.js` -- Tests for the 'extractTaskPoints' parser, which pulls WANTED and ACCEPTANCE bullet or numbered items from task text.
+- `test/fetched-content-set.test.js` -- Test file that checks citation grounding in a fetched content set, isolating HOME and XDG directories and blocking connections to local port 11434.
 - `test/file-resolver.test.js` -- Tests that the FileResolver module finds files by name under a repo root, covering exact matches, multiple candidates, case-insensitivity, invalid inputs, and skipping hidden or node_modules directories.
 - `test/filename-sanitizer.test.js` -- Tests that verify the filename sanitizer for the apply module, covering cleanup of decorated paths, basename fallback, and rejection of ambiguous, out-of-scope, unsafe, or overlong names.
 - `test/forge-mode-marker.test.js` -- Tests for the forge-mode 'on()' command, checking that failed or interrupted activations roll back their marker and that stale or live markers are handled correctly.
@@ -263,7 +271,6 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `test/health-ledger-collector.test.js` -- Tests that verify the health-ledger collector's date guards (the date must be a YYYY-MM-DD string) and that collect() writes each day's row to the correct UTC-dated file.
 - `test/heartbeat-thresholds.test.js` -- Test file checking that the uptime-log module re-exports the same heartbeat and worker-zombie threshold values as the shared heartbeat-thresholds module.
 - `test/hygiene-inventory-cache.test.js` -- It's a regression test confirming that a task moved from queue/pending to queue/done is counted under its done disposition, not a stale pending entry, after the hygiene inventory is rebuilt.
-- `test/implement-critique-budget.test.js` -- It tests that the implementation critique budget computation gives larger token limits for forensics and debrief pipelines with large evidence, but keeps the 2800 floor for other sources.
 - `test/implementation-response-classifier.test.js` -- Unit tests for the implementation response classifier, checking that it sorts responses into tool-call requests, meta-commentary, concrete changes, or non-implementation.
 - `test/journalforge-handoff.test.js` -- Tests that verify the JournalForge keep-and-resurface handoff sends journal entries to a fake HTTP receiver in a separate process, checking that non-actionable journal entries are sent once and marked kept, and that other cases are not.
 - `test/lane-health-eviction.test.js` -- Tests that verify the lane health probe logic, including how it handles model loads during probes and records valid samples for resident models.

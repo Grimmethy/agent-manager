@@ -300,6 +300,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/deterministic-extract.js` -- Thin wrappers and helpers that route a task to the matching deterministic draft handler (script-extract, one-pass, node-module, blueprint decompose, and literal find/replace) and compute the plan token budget.
 - `src/lib/dismissal-history.ts` -- Tracks task plan dismissals as structured audit events and provides lookup by task or bucket for retry and observability.
 - `src/lib/escalate-oversized-draft.js` -- Escalates structurally oversized draft-call failures to a needs-clarification directory for a human to decide how to split or narrow the task.
+- `src/lib/fetched-content-set.js` -- The file defines JavaScript helpers that build a set of fetched content paths, extract backticked path citations from a draft, and find citations not present in that set.
 - `src/lib/file-resolver.js` -- Resolves a bare filename to its full path(s) in a repository by case-insensitive basename search, reporting an exact match, candidates, or nothing.
 - `src/lib/gpu-broker-url.js` -- Resolves the GPU broker base URL from the 'GPU_BROKER_URL' environment variable, falling back to a caller-provided value and stripping any trailing slash.
 - `src/lib/inconclusive-review-retry.js` -- Bounded retry module that re-queues an inconclusive review block for the same draft up to a cap, then escalates the task to a human.

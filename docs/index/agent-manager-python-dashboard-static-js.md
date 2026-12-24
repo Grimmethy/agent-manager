@@ -59,7 +59,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## core
 
-- `python/dashboard/static/js/core-ui.js` -- JavaScript with project path and history helpers, a fetch wrapper with failure memory, render staleness guards, and first-fetch retry.
+- `python/dashboard/static/js/core-ui.js` -- The file is a JavaScript fragment defining dashboard helpers for localStorage-backed project paths, project history loading, and a fetch layer with failure memory, in-flight dedupe, and a retry on first load.
 - `python/dashboard/static/js/core-ui.test.js` -- Node test file that checks the dashboard's core-ui.js helpers, covering the safeSourceNames fallback and the refresh and stale-render guards.
 
 ## critical
@@ -121,12 +121,14 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `python/dashboard/static/js/nav-diff.js` -- Computes the ordered list of DOM update operations needed to transform one dashboard navigation state into another, for minimal re-rendering.
 - `python/dashboard/static/js/nav-diff.test.js` -- Tests that verify the 'navChanges' function in 'nav-diff.js' correctly computes the minimal set of dashboard navigation update operations (badges, adds, removes, active-tab changes) between two nav states.
+- `python/dashboard/static/js/nav-drag.js` -- This JavaScript file implements drag-and-drop reordering for navigation tabs and sections, with HTML5 drag on desktop and long-press dragging on phones, and saves the order by POSTing it to /api/nav/order.
 - `python/dashboard/static/js/nav-expand-overlay.js` -- JavaScript module that builds an expand overlay listing navigation sections and tabs, with open, close, and toggle functions.
 - `python/dashboard/static/js/nav-icons.js` -- A JavaScript file of Lucide-derived sidebar icon markup strings and helpers, with ISC and MIT license notices.
 - `python/dashboard/static/js/nav-icons.test.js` -- Node test file that checks the dashboard's navigation icons: every live tab and section has a valid icon, the SVG markup is safe, and the Lucide license notice and page wiring are present.
 - `python/dashboard/static/js/nav-notch.js` -- Adds an animated floating-notch ball indicator to the sidebar nav, hopping between the active tab positions with reduced-motion support.
 - `python/dashboard/static/js/nav-notch.test.js` -- Unit tests for the nav-notch.js module, covering the sliding active-tab indicator's positioning, animation keyframes, and DOM update behavior.
-- `python/dashboard/static/js/nav-sections.js` -- Defines sidebar navigation sections grouping navigation tabs, plus functions to rank Quick select tabs and flatten tab lists.
+- `python/dashboard/static/js/nav-order.test.js` -- A test file that checks navigation section and tab ordering helpers, drag-and-drop order handling, and that nav-drag.js has no setInterval, posts to /api/nav/order, and uses one setTimeout.
+- `python/dashboard/static/js/nav-sections.js` -- The file is a JavaScript module that groups sidebar navigation tabs into collapsible sections and provides a pure function, pickQuickSelect, that ranks tabs by usage.
 - `python/dashboard/static/js/nav-sections.test.js` -- A Node.js test file for nav-sections.js that checks the navigation section order, Work and Forges tab placement, and Quick select ranking by recent opens and visible time.
 - `python/dashboard/static/js/nav-usage.js` -- The file is a browser and Node module that counts tab opens and visible time per dashboard tab and sends the batched counts to /api/nav/usage.
 - `python/dashboard/static/js/nav-usage.test.js` -- This test file checks that a navigation usage counter records tab opens and visible time, sends them in batches with retry on failure, avoids timers, and that core-ui.js dispatches the tab-open event.
