@@ -169,5 +169,80 @@ class ReviewerRestartNeededTest(unittest.TestCase):
         self.assertFalse(pipeline_1_more._reviewer_loaded("python/dashboard/routes/instances.py"))
 
 
+class ReviewerSignalRouteTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.inst = self.root / "instances"
+        self.inst.mkdir()
+        self.pids = self.root / "pids"
+        self.pids.mkdir()
+        self.procs = []
+        self._patches = [
+            mock.patch.object(app, "instances_dir", return_value=self.inst),
+            mock.patch("plugin_process_manager.PID_DIR", self.pids),
+        ]
+        for p in self._patches:
+            p.start()
+        app.app.config["TESTING"] = True
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self._tmp.cleanup()
+
+    def _proc(self, argv):
+        proc = subprocess.Popen(argv)
+        self.procs.append(proc)
+        return proc
+
+    def test_right_pid_gets_one_sigterm(self):
+        import signal
+        proc = self._proc(["bash", "-c", "sleep 30", "review-runner.sh"])
+        self.assertTrue(_wait(lambda: b"review-runner.sh" in Path(f"/proc/{proc.pid}/cmdline").read_bytes()))
+        (self.pids / "review-runner.pid").write_text(str(proc.pid))
+        (self.inst / "reviewer.json").write_text("{}")
+        with mock.patch("routes.instances.send_reviewer_signal") as sig:
+            resp = self.client.post("/api/instances/reviewer/restart")
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        self.assertTrue(resp.get_json()["ok"])
+        sig.assert_called_once_with(proc.pid, signal.SIGTERM)
+
+    def test_pid_not_running_review_runner_is_refused_with_no_signal(self):
+        import signal  # noqa: F401
+        other = self._proc(["sleep", "30"])
+        (self.pids / "review-runner.pid").write_text(str(other.pid))
+        (self.inst / "reviewer.json").write_text("{}")
+        with mock.patch("routes.instances.send_reviewer_signal") as sig:
+            resp = self.client.post("/api/instances/reviewer/restart")
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("review-runner.sh", body["error"])
+        sig.assert_not_called()
+
+    def test_unknown_name_is_404_and_no_signal(self):
+        (self.inst / "foo.json").write_text("{}")
+        with mock.patch("routes.instances.send_reviewer_signal") as sig:
+            resp = self.client.post("/api/instances/foo/restart")
+        self.assertEqual(resp.status_code, 404)
+        sig.assert_not_called()
+
+
+class ReviewerRestartNeededListTest(unittest.TestCase):
+    def test_changed_agent_manager_common_puts_reviewer_in_restart_needed(self):
+        out = pipeline_1_more.reviewer_restart_needed([], ["scripts/agent-manager-common.sh"])
+        self.assertIn("reviewer", out)
+
+    def test_unrelated_changed_file_does_not_put_reviewer_in_restart_needed(self):
+        out = pipeline_1_more.reviewer_restart_needed([], ["docs/merger-worker.md"])
+        self.assertNotIn("reviewer", out)
+
+
 if __name__ == "__main__":
     unittest.main()

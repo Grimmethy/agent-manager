@@ -205,6 +205,45 @@ def api_instance_set_enabled(instance_id):
     })
 
 
+def send_reviewer_signal(pid, sig):
+    """Send one signal to a reviewer daemon's pid. Module-level so the route tests can patch it; the default is os.kill."""
+    os.kill(pid, sig)
+
+
+def _restart_reviewer(instance_id, inst_dir):
+    """Restart a reviewer daemon (reviewer, or reviewer-<n>): SIGTERM its own pid, once. The daemon stops after its current review; the start is left to
+    scripts/lib/dead-process-loop.sh, so nothing here starts it, times it, or kills by name. Refused (409, with a reason) when its pid file is missing
+    or unreadable, the pid is dead, or /proc/<pid>/cmdline does not name review-runner.sh. A pid already gone at signal time counts as done; a
+    PermissionError is an error, with no retry."""
+    import plugin_process_manager
+    import signal
+    if inst_dir is None or not os.path.isfile(os.path.join(str(inst_dir), instance_id + ".json")):
+        abort(404, description=f"'{instance_id}' is not a defined worker lane")
+    pid_file = os.path.join(str(plugin_process_manager.PID_DIR), f"review-runner{instance_id[len('reviewer'):]}.pid")
+    try:
+        with open(pid_file, encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return jsonify({"ok": False, "lane": instance_id, "error": f"refused: no reviewer pid file for '{instance_id}' ({pid_file})"}), 409
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmdline = fh.read().decode("utf-8", "replace")
+    except OSError:
+        cmdline = ""
+    if "review-runner.sh" not in cmdline:
+        return jsonify({"ok": False, "lane": instance_id, "pid": pid,
+                        "error": f"refused: pid {pid} is not a running review-runner.sh (no live reviewer there)"}), 409
+    try:
+        send_reviewer_signal(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return jsonify({"ok": True, "lane": instance_id, "pid": pid, "alreadyGone": True,
+                        "note": "the reviewer was already gone; the dead-process loop starts it again"}), 200
+    except PermissionError as e:
+        return jsonify({"ok": False, "lane": instance_id, "pid": pid, "error": f"could not signal pid {pid}: {e}"}), 500
+    return jsonify({"ok": True, "lane": instance_id, "pid": pid,
+                    "note": "the reviewer restarts after its current review; the dead-process loop starts it again"}), 200
+
+
 @instances_bp.route("/api/instances/<instance_id>/restart", methods=["POST"])
 def api_instance_restart(instance_id):
     """Planned restart of one worker lane (Workers tab Restart button; HUB1316, 2026-12-08): runs scripts/restart-lane.sh, which checks the lane's
@@ -215,13 +254,11 @@ def api_instance_restart(instance_id):
     from app import instances_dir, worker_lane_ids
     lanes = worker_lane_ids()
     inst_dir = instances_dir()
-    # A reviewer daemon (reviewer or reviewer-<id>) is not a pipeline lane: it restarts after its current review. It is restartable only while its heartbeat
-    # file instances/<name>.json exists. Every other unknown name stays a 404.
-    is_reviewer = re.fullmatch(r"reviewer(-[A-Za-z0-9._-]+)?", instance_id) is not None
-    if is_reviewer:
-        if inst_dir is None or not os.path.isfile(os.path.join(str(inst_dir), instance_id + ".json")):
-            abort(404, description=f"'{instance_id}' is not a defined worker lane")
-    elif not instance_id.startswith("worker-") or instance_id not in (lanes or []):
+    # A reviewer daemon (reviewer or reviewer-<n>) is not a pipeline lane: it is signalled through _restart_reviewer, which is checked before the
+    # worker-lane lookup below. Every other unknown name stays a 404.
+    if re.fullmatch(r"reviewer(-\d+)?", instance_id):
+        return _restart_reviewer(instance_id, inst_dir)
+    if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
         abort(404, description=f"'{instance_id}' is not a defined worker lane")
     if inst_dir is None:
         abort(404, description="no active pipeline")
@@ -236,9 +273,7 @@ def api_instance_restart(instance_id):
         body = json.loads((res.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         body = {"ok": False, "lane": instance_id, "error": (res.stderr or res.stdout or "restart-lane.sh printed nothing").strip()[:300]}
-    if body.get("ok") and is_reviewer:
-        body["note"] = "the reviewer restarts after its current review; the dead-process loop starts it again"
-    elif body.get("ok"):
+    if body.get("ok"):
         body["note"] = "the watchdog starts the lane again at its next tick"
     return jsonify(body), (200 if body.get("ok") else 409)
 
