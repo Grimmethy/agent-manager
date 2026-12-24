@@ -62,6 +62,7 @@ function resolveDeps(deps = {}) {
     inFlightIds: deps.inFlightIds,
     blockedIds: deps.blockedIds,
     isWorkerFree: deps.isWorkerFree || (() => true),
+    fullNodeSummary: deps.fullNodeSummary || (() => null),
     codeSha: deps.codeSha || null,
     masterSha: deps.masterSha || null,
     countBehind: deps.countBehind || (() => null),
@@ -416,6 +417,8 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   let inFlight = false;
   let pending = false;
   let stopped = false;
+  // In-memory only: true after the first 'node full' line of an episode; reset when a worker slot is free.
+  let fullNodeLogged = false;
   const queueWatchers = [];
   const draftWatchers = new Map();
   let safetyTimer = null;
@@ -432,7 +435,19 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
       pending = true;
       return;
     }
-    if (d.isPaused() || !d.isWorkerFree()) return;
+    if (d.isPaused()) return;
+    if (!d.isWorkerFree()) {
+      if (!fullNodeLogged) {
+        let summary = null;
+        try { summary = d.fullNodeSummary(); } catch (e) { summary = null; }
+        if (summary && Number.isFinite(summary.held) && Number.isFinite(summary.max)) {
+          fullNodeLogged = true;
+          d.log(`node full: holding ${summary.held} of ${summary.max} claimed tasks; not pulling until a slot frees`);
+        }
+      }
+      return;
+    }
+    fullNodeLogged = false;
     if (d.now() < state.nextAllowedAt) {
       armRetry();
       return;
