@@ -1837,8 +1837,9 @@ test('premature-stop: not applied when the pass used most of its turns, made an 
     assert.equal(late.prematureStopNote, undefined);
     const edited = { id: 'premature-stop-edited-1' };
     const outEdited = resolveAgenticDraft(edited, { result: prematureReplayResult({ toolCallLog: [{ tool: 'read_file' }, { tool: 'edit_file' }] }), worktreeDir: wt, maxTurns: 35 });
-    assert.doesNotMatch(String(outEdited.blockedReason || ''), /premature-stop/);
-    assert.equal(edited.prematureStopNote, undefined);
+    // 2026-12-24: an edit that landed alongside the no-tools claim is a premature stop too (no diff captured here, so it retries with the note).
+    assert.match(String(outEdited.blockedReason || ''), /premature-stop/);
+    assert.match(edited.prematureStopNote, /Already written by that pass: an unnamed file/);
     const unforced = { id: 'premature-stop-unforced-1' };
     const outUnforced = resolveAgenticDraft(unforced, { result: prematureReplayResult({ forcedSummary: false }), worktreeDir: wt, maxTurns: 35 });
     assert.doesNotMatch(String(outUnforced.blockedReason || ''), /premature-stop/);
@@ -1851,6 +1852,70 @@ test('premature-stop: a stale note from an earlier attempt is cleared when the n
     const task = { id: 'premature-stop-stale-1', prematureStopNote: 'old note' };
     resolveAgenticDraft(task, { result: prematureReplayResult({ turnsUsed: 30 }), worktreeDir: wt, maxTurns: 35 });
     assert.equal(task.prematureStopNote, undefined);
+  });
+});
+
+test('premature-stop: a no-tools claim after two successful write_file calls keeps the diff, continues, and names both files (no infraErrorDetail)', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'first file\n');
+    fs.writeFileSync(path.join(wt, 'b.txt'), 'second file\n');
+    const task = { id: 'edit-claim-cont-1', agenticContinuationCount: 0 };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ toolCallLog: [
+        { tool: 'write_file', args: { path: 'a.txt', content: 'x' }, result: 'ok' },
+        { tool: 'write_file', args: { path: 'b.txt', content: 'y' }, result: 'ok' },
+      ] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, undefined);
+    assert.match(out.blockedReason, /continuation 1\/2/);
+    assert.match(out.blockedReason, /a\.txt, b\.txt/);
+    assert.doesNotMatch(out.blockedReason, /infra-error --/);
+    assert.equal(task.infraErrorDetail, undefined);
+    assert.equal(task.infraErrorNote, undefined);
+    assert.equal(task.isAgenticContinuation, true);
+    assert.equal(task.agenticContinuationCount, 1);
+    assert.match(task.priorPartialDiff, /a\.txt/);
+    assert.match(task.priorPartialDiff, /b\.txt/);
+    assert.match(task.agenticContinuationNote, /a\.txt, b\.txt/);
+    assert.match(task.agenticContinuationNote, /It was wrong: you have file tools/);
+  });
+});
+
+test('premature-stop: a no-tools claim whose last tool call really failed is still infra-error with infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'first file\n');
+    const task = { id: 'edit-claim-failed-1' };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ toolCallLog: [
+        { tool: 'write_file', args: { path: 'a.txt', content: 'x' }, result: 'ok' },
+        { tool: 'edit_file', args: { path: 'b.txt' }, result: { error: 'unable to create .git/index.lock' } },
+      ] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.ok(task.infraErrorDetail, 'infraErrorDetail must be set');
+    assert.equal(task.infraErrorDetail.tool, 'edit_file');
+    assert.doesNotMatch(String(out.blockedReason || ''), /premature-stop/);
+  });
+});
+
+test('premature-stop: edits with a no-tools claim and no captured diff retry with the premature-stop note naming the files', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'edit-claim-nodiff-1' };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ toolCallLog: [
+        { tool: 'write_file', args: { path: 'a.txt' }, result: 'ok' },
+        { tool: 'write_file', args: { path: 'b.txt' }, result: 'ok' },
+      ] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /premature-stop/);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.match(task.prematureStopNote, /a\.txt, b\.txt/);
+    assert.equal(task.infraErrorDetail, undefined);
   });
 });
 

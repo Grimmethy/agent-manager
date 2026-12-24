@@ -718,12 +718,54 @@ function resolveDegenerate(ctx) {
 const NO_TOOLS_CLAIM_RE = /\bno\s+(?:[a-z_-]+,?\s+){0,6}?tools?\b|\b(?:tools?|edit_file|write_file|run_bash)\s+(?:is|are|was|were)\s+(?:not\s+available|unavailable)\b/i;
 const PREMATURE_STOP_RATIO = 0.8;
 
+// 2026-12-24: a forced summary that says there were no tools, after edits already landed, is a stop in the middle of the work, not an infra-error:
+// the pass had tools. With a captured diff it continues from that diff (priorPartialDiff) and its note names the files already written; with no
+// diff captured it retries with the premature-stop note. A pass whose last tool call really failed returns null and keeps the infra-error path.
+function detectEditedNoToolsStop(ctx, capturedDiff, editCalls) {
+  const { task, result, summary, meta } = ctx;
+  if (!NO_TOOLS_CLAIM_RE.test(String(summary || ''))) return null;
+  const log = result.toolCallLog || [];
+  if (log.length && toolCallFailed(log[log.length - 1])) return null;
+  const written = editCalls.filter((c) => !toolCallFailed(c));
+  if (written.length === 0) return null;
+  const files = [...new Set(written.map((c) => (c.args && typeof c.args === 'object' && typeof c.args.path === 'string' && c.args.path.trim() ? c.args.path.trim() : 'an unnamed file')))].join(', ');
+  const note = `The previous pass stopped in the middle of its work and its forced final summary said it had no tools. It was wrong: you have file tools (read_file, run_bash, edit_file, write_file) for the whole pass. Already written by that pass: ${files}. Finish from the partial diff, then run the tests for the files you changed (node --test) before summarising.`;
+  if (!capturedDiff) {
+    task.prematureStopNote = note;
+    task.retryableDraftBlock = true;
+    appendHistoryEvent(task, 'premature-stop', `edits to ${files} landed, forced summary claimed no tools, no diff captured -- retry with the note`);
+    return {
+      succeeded: true,
+      blocked: true,
+      blockedReason: `Agentic implement pass stopped mid-work (premature-stop): edits to ${files} landed, but its forced final summary claimed it had no tools -- the pass had tools; no diff could be captured, so requeued with a note, not an infra-error`,
+      ...meta,
+      capturedDiff: undefined,
+    };
+  }
+  const continuations = Number(task.agenticContinuationCount) || 0;
+  if (continuations >= MAX_AGENTIC_CONTINUATIONS) return null;
+  task.agenticContinuationCount = continuations + 1;
+  task.agenticContinuationNote = note;
+  task.priorPartialDiff = capturedDiff;
+  task.retryableDraftBlock = true;
+  task.isAgenticContinuation = true;
+  appendHistoryEvent(task, 'premature-stop', `edits to ${files} landed, forced summary claimed no tools -- continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS} from the partial diff`);
+  return {
+    succeeded: true,
+    blocked: true,
+    blockedReason: `Agentic implement pass stopped mid-work (premature-stop): edits to ${files} already landed, and its forced final summary claimed it had no tools -- the pass had tools; requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS} from the partial diff, not an infra-error`,
+    ...meta,
+    capturedDiff,
+  };
+}
+
 /** premature-stop check, shared by resolveNoResolutionForced and resolveNeedsHuman. Returns the block verdict, or null when it does not apply. */
 function detectPrematureStop(ctx, capturedDiff) {
   const { task, result, summary, meta } = ctx;
-  if (!result || !result.forcedSummary || capturedDiff) return null;
-  const edits = (result.toolCallLog || []).filter((c) => c && /^(edit_file|write_file)$/.test(c.tool)).length;
-  if (edits > 0) return null;
+  if (!result || !result.forcedSummary) return null;
+  const editCalls = (result.toolCallLog || []).filter((c) => c && /^(edit_file|write_file)$/.test(c.tool));
+  if (editCalls.length > 0) return detectEditedNoToolsStop(ctx, capturedDiff, editCalls);
+  if (capturedDiff) return null;
   const turnsUsed = result.turnsUsed;
   const maxTurns = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
   if (typeof turnsUsed !== 'number' || turnsUsed >= PREMATURE_STOP_RATIO * maxTurns) return null;
