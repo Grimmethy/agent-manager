@@ -124,10 +124,15 @@ function underNegatedHeading(text, idx) {
   const lines = text.split('\n');
   const lineNo = text.slice(0, idx).split('\n').length - 1;
   const bullet = /^\s*(?:[-*+]|\d+[.)])\s+/;
-  if (!bullet.test(lines[lineNo] || '')) return false;
+  const blank = (s) => s.trim() === '';
+  const isBullet = bullet.test(lines[lineNo] || '');
   let h = lineNo - 1;
-  while (h >= 0 && lines[h].trim() !== '' && bullet.test(lines[h])) h -= 1;
-  if (h < 0 || lines[h].trim() === '' || !/:\s*$/.test(lines[h])) return false;
+  // A bullet walks up past blank lines and earlier bullets to its heading; a bare line only checks the line directly above it.
+  if (isBullet) {
+    while (h >= 0 && (blank(lines[h]) || bullet.test(lines[h]))) h -= 1;
+  }
+  if (h < 0 || blank(lines[h]) || bullet.test(lines[h])) return false;
+  if (!/:\s*$/.test(lines[h]) && !/^\s*#{1,6}\s/.test(lines[h])) return false;
   let end = lineNo;
   while (end + 1 < lines.length && lines[end + 1].trim() !== '') end += 1;
   return /\b(?:out of scope|not|never|don't)\b/i.test(lines.slice(h, end + 1).join('\n'));
@@ -198,6 +203,9 @@ function splitPieceList(task) {
 function extractSplitCreateTargets(task) {
   const targets = new Set();
   const earlierOther = new Set();
+  // Paths and bare basenames an earlier piece cites in any wording (rule 9): they block a later piece's create of the same path.
+  const earlierRefs = new Set();
+  const earlierBase = new Set();
   try {
     for (const piece of splitPieceList(task)) {
       let text = '';
@@ -231,12 +239,20 @@ function extractSplitCreateTargets(task) {
         }
       };
       for (const p of extractFilePaths(text)) scan(text, p, false, true);
+      const pieceRefs = (text.match(/[A-Za-z0-9_.\-/\\]+\.(?:js|jsx|ts|tsx|rs|py|sh|json|md|csv)\b(?::\d+)?/g) || []).map((s) => normalizeSplitPath(s.replace(/:\d+$/, '')));
+      const blockedByEarlier = (p) => earlierOther.has(p) || earlierRefs.has(p) || earlierBase.has(p.split('/').pop());
       // A files list never lifts a path to a create target: only the prose wording counts.
+      const made = new Set();
       for (const [p, v] of votes) {
-        if (v.create > 0 && v.other === 0 && !earlierOther.has(p) && !isUnsafeSplitPath(p)) targets.add(p);
+        if (v.create > 0 && v.other === 0 && !blockedByEarlier(p) && !isUnsafeSplitPath(p)) { targets.add(p); made.add(p); }
       }
       for (const [p, v] of votes) {
         if (v.other > 0) earlierOther.add(p);
+      }
+      for (const r of pieceRefs) {
+        if (made.has(r)) continue;
+        earlierRefs.add(r);
+        if (!r.includes('/')) earlierBase.add(r);
       }
     }
   } catch (err) {

@@ -1903,3 +1903,68 @@ test('split correction 5: a files list alone never lifts a path to a create targ
 test('split correction 6: a create wording plus another mention of X in the same piece keeps X flagged (the v.other === 0 rule)', () => {
   assert.equal(splitTargets(['Create src/ghost.js with tests. Then read src/ghost.js.']).has('src/ghost.js'), false);
 });
+
+// --- split check guard: one test per wording rule. Rules 1-7 hold on the existing code; 8 and 9 are the two fixes. ---
+
+function splitGuard(pieces, claimed) {
+  const dir = makeRepo();
+  const task = { adhocResolution: 'decompose', subTaskProposals: pieces.map((rawText, i) => ({ title: `Piece ${i + 1}`, rawText })) };
+  const result = checkDraft(pieces.join('\n'), dir, undefined, ['src'], undefined, task);
+  const isCreate = result.fileChecks.some((c) => c.claimedPath.endsWith(claimed) && c.isCreateTarget);
+  const missing = result.flags.some((f) => f.type === 'missing-file' && f.detail.endsWith(claimed));
+  return { isCreate, missing };
+}
+
+function assertStaysFlagged(pieces) {
+  const r = splitGuard(pieces, 'g.js');
+  assert.equal(r.isCreate, false, JSON.stringify(pieces));
+  assert.equal(r.missing, true, JSON.stringify(pieces));
+}
+
+test('split check guard rule 1: a bullet walks up past earlier bullets to a negated heading and stays flagged', () => {
+  assertStaysFlagged(['Not in this piece:\n- Read a.\n- Create src/g.js.']);
+});
+
+test('split check guard rule 2: bullets after a create bullet can negate it and it stays flagged', () => {
+  assertStaysFlagged(['Files:\n- Create src/g.js.\n- never do it']);
+});
+
+test('split check guard rule 3: a longer token (src/g.js.bak) is not the path and stays flagged', () => {
+  assertStaysFlagged(['Create src/g.js.bak']);
+});
+
+test('split check guard rule 4: nothing may follow a (new) marker and stay a create', () => {
+  assertStaysFlagged(['src/g.js (new) is imported by a']);
+});
+
+test('split check guard rule 5: only listed words may follow the create wording and stay a create', () => {
+  assertStaysFlagged(['Create src/g.js tests']);
+});
+
+test('split check guard rule 6: ./src/g.js in a later piece is the same path as src/g.js read earlier and stays flagged', () => {
+  assertStaysFlagged(['Read src/g.js', 'Create ./src/g.js']);
+});
+
+test('split check guard rule 7: a lower-case create verb does not lift the path', () => {
+  assertStaysFlagged(['create src/g.js']);
+});
+
+test('split check guard rule 8a: a blank line between a negated heading and its bullet keeps the path flagged', () => {
+  assertStaysFlagged(['Out of scope:\n\n- Create src/g.js.']);
+});
+
+test('split check guard rule 8b: a markdown negated heading above a bullet keeps the path flagged', () => {
+  assertStaysFlagged(['## Out of scope\n- Create src/g.js.']);
+});
+
+test('split check guard rule 8c: a negated heading above a bare line (no bullet) keeps the path flagged', () => {
+  assertStaysFlagged(['Do not:\nCreate src/g.js.']);
+});
+
+test('split check guard rule 9a: an earlier piece citing src/g.js:12 blocks a later Create src/g.js', () => {
+  assertStaysFlagged(['Read src/g.js:12 first.', 'Create src/g.js.']);
+});
+
+test('split check guard rule 9b: an earlier piece naming only g.js blocks a later Create src/g.js', () => {
+  assertStaysFlagged(['Read g.js first.', 'Create src/g.js.']);
+});
