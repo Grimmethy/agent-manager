@@ -148,6 +148,22 @@ async function readPipelineTasks(pipelineDirs, readText = (file) => fs.promises.
   return tasks;
 }
 
+// The idle skip line (src/node-registry-server.js): one line per idle claim that looked at unusable entries. N is the entries looked at (every one of them was unusable,
+// since the claim lent nothing); each reason gets its count and the first 5 task ids that hit it.
+function idleSkipLine(skipped) {
+  const counts = new Map();
+  const samples = new Map();
+  for (const { taskId, reason } of skipped) {
+    counts.set(reason, (counts.get(reason) || 0) + 1);
+    const ids = samples.get(reason) || [];
+    if (ids.length < 5) ids.push(taskId);
+    samples.set(reason, ids);
+  }
+  const skippedPart = [...counts].map(([reason, n]) => `${reason}=${n}`).join(' ');
+  const samplePart = [...samples].map(([reason, ids]) => `${reason}=${ids.join(',')}`).join(' ');
+  return `dispatch idle: looked at ${skipped.length} entries; skipped: ${skippedPart}; sample: ${samplePart}`;
+}
+
 function createServer({
   env = process.env,
   now = () => Date.now(),
@@ -165,6 +181,7 @@ function createServer({
   settleAskNode: settleAskNodeOpt,
   settleExpired: settleExpiredFn = settleExpired,
   notify: sendNotice = notify,
+  logIdle = (line) => console.error(line),
 } = {}) {
   const settleAskNode = settleAskNodeOpt ?? makeAskNode({env});
   // pipelineDirs is an array or a function returning one. A function is called at the start of every claim and settle pass and its answer replaces the
@@ -327,6 +344,11 @@ function createServer({
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
+    // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
+    const skipped = [];
+    const logIdleSkips = (list) => {
+      try { logIdle(idleSkipLine(list)); } catch (e) { console.error(`node-registry: cannot write the idle skip line for ${payload.id}`, e); }
+    };
     // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
     if (registered && pauseHoldsNodeWork(registered)) return idle();
     await runSettlePass('claim');
@@ -349,8 +371,11 @@ function createServer({
       return;
     }
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
-    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
-    if (!result || !result.task) return idle();
+    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+    if (!result || !result.task) {
+      if (skipped.length > 0) logIdleSkips(skipped);
+      return idle();
+    }
     if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);
     return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo, ...shutdownField() });
   };

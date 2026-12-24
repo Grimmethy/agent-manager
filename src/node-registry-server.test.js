@@ -222,6 +222,25 @@ test('normalizeIp strips the IPv4-mapped prefix and bearer reads exactly one tok
   for (const bad of ['', 'bearer abc', 'Bearer', 'Bearer a b', 'Basic abc', undefined]) assert.equal(bearer(bad), '', String(bad));
 });
 
+test('an idle claim that looked at unusable entries writes one log line with the count and each reason count', async () => {
+  const lines = [];
+  const s = await start({ server: {
+    claimNext: ({ skipped }) => {
+      skipped.push({ taskId: 'a', reason: 'past-cloud-pass-cap' }, { taskId: 'b', reason: 'past-cloud-pass-cap' }, { taskId: 'c', reason: 'node-blocked-twice' });
+      return null;
+    },
+    logIdle: (line) => lines.push(line),
+  } });
+  try {
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^dispatch idle: looked at 3 entries; skipped: /);
+    assert.match(lines[0], /past-cloud-pass-cap=2/);
+    assert.match(lines[0], /node-blocked-twice=1/);
+  } finally { await s.close(); }
+});
+
 // --- FF-9: /claim serves dispatch claims to the nodes the registry is told to serve from the queue; /release gives a dispatch claim back ---
 
 const claimSeen = async (envExtra, node = 'grimm') => {
