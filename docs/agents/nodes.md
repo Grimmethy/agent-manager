@@ -146,6 +146,7 @@ Do not enable it before wok's registry service has `AGENT_MANAGER_NODE_PIPELINE_
     timeout 10 node src/node-pull.js --daemon
 
 A claim with nothing to hand out is answered idle (`handleClaim` in `src/node-registry-server.js` returns `task: null, retryAfterSec`).
+A claim that names a task (`task` in the body, sent by `src/node-pull.js --task`) is handed that task, or `task: null` with `reason: 'named-task-not-lendable'` when that task cannot be lent, and it never leases a different task.
 
 ### 5. Pausing claims
 
