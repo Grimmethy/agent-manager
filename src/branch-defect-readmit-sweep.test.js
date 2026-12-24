@@ -719,3 +719,68 @@ test('a refused verdict_recorded event is ignored: the task is not examined and 
   assert.equal(s.journal.eventRun, false);
   assert.equal(s.checked, 0);
 });
+
+// --- needs-work requeue keeps the finished branch's work as task.priorPartialDiff (chat-task-requeue.js requeueBlockedTask) ---
+const { requeueBlockedTask } = require('./chat-task-requeue.js');
+const branchOnOrigin = (w, branch) => git(w.repo, 'ls-remote', '--heads', 'origin', branch).trim() !== '';
+const readPendingTask = (w, id) => JSON.parse(fs.readFileSync(path.join(w.pipelineDir, 'queue', 'pending', `${id}.json`), 'utf8'));
+const requeueRealTask = (w, id = 't1') => requeueBlockedTask(w.pipelineDir, w.repo, id, { state: 'done', force: true });
+
+test('needs-work requeue stores the branch diff as priorPartialDiff and deletes the branch', async () => {
+  const w = defectWorld();
+  assert.equal(branchOnOrigin(w, 'agent/t1'), true);
+  const res = await requeueRealTask(w);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  const moved = readPendingTask(w, 't1');
+  assert.equal(typeof moved.priorPartialDiff, 'string');
+  assert.match(moved.priorPartialDiff, /a\.txt/);
+  assert.match(moved.priorPartialDiff, /^\+TWO$/m);
+  assert.match(moved.priorPartialDiff, /^-two$/m);
+  assert.equal(branchOnOrigin(w, 'agent/t1'), false, 'the branch is deleted once its diff is on the task');
+  assert.equal(moved.history.some((e) => e.by === 'system'), false);
+});
+
+test('an unreadable diff keeps the branch and writes a system history entry with the reason', async () => {
+  const w = makeWorld();
+  // A branch with no history in common with main: git merge-base fails, so the diff cannot be read.
+  git(w.repo, 'checkout', '-q', '--orphan', 'agent/t1');
+  fs.writeFileSync(path.join(w.repo, 'a.txt'), 'unrelated\n');
+  git(w.repo, 'add', '-A'); git(w.repo, 'commit', '-q', '-m', 'orphan'); git(w.repo, 'push', '-q', '-f', 'origin', 'agent/t1');
+  git(w.repo, 'checkout', '-q', '-f', 'main');
+  putTask(w.pipelineDir, 't1', 'agent/t1', verdict(w.head('agent/t1')));
+  const res = await requeueRealTask(w);
+  assert.equal(res.ok, true, 'the task is still requeued');
+  assert.equal(fs.existsSync(path.join(w.pipelineDir, 'queue', 'done', 't1.json')), false);
+  const moved = readPendingTask(w, 't1');
+  assert.equal('priorPartialDiff' in moved, false);
+  assert.equal(branchOnOrigin(w, 'agent/t1'), true, 'the branch is the only copy of the work: kept');
+  const logged = moved.history.filter((e) => e.by === 'system');
+  assert.equal(logged.length, 1);
+  assert.equal(typeof logged[0].at, 'number');
+  assert.match(logged[0].reason, /kept/);
+  assert.match(logged[0].reason, /merge-base/);
+  assert.equal(moved.history.some((e) => e.stage === 'abandoned'), false);
+});
+
+test('the stored priorPartialDiff is the full branch diff byte-for-byte and applies with git apply --check', async () => {
+  const w = defectWorld();
+  const base = git(w.repo, 'merge-base', 'agent/t1', 'main').trim();
+  const expected = git(w.repo, 'diff', base, 'agent/t1');
+  assert.ok(expected.length > 0);
+  assert.equal((await requeueRealTask(w)).ok, true);
+  const moved = readPendingTask(w, 't1');
+  assert.equal(moved.priorPartialDiff, expected, 'stored byte-for-byte');
+  execFileSync('git', ['apply', '--check', '-'], { cwd: w.repo, input: moved.priorPartialDiff, stdio: ['pipe', 'pipe', 'pipe'] });
+});
+
+test('a non-needs-work requeue has no priorPartialDiff and deletes the branch as today', async () => {
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', null);
+  assert.equal((await requeueRealTask(w)).ok, true);
+  const moved = readPendingTask(w, 't1');
+  assert.equal('priorPartialDiff' in moved, false);
+  assert.equal(moved.history.some((e) => e.by === 'system'), false);
+  assert.equal(moved.history.some((e) => e.stage === 'abandoned'), true);
+  assert.equal(branchOnOrigin(w, 'agent/t1'), false, 'the branch is deleted as today');
+});

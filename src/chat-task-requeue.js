@@ -294,6 +294,36 @@ function isRejectedSplit(data, state) {
   return !shapeBlocksDecompose(probe);
 }
 
+// True when the task is being requeued because a needs-work verdict named defects in its branch (promptContext.priorVerdict).
+function isNeedsWorkRequeue(data) {
+  const pv = data && data.promptContext && data.promptContext.priorVerdict;
+  return !!pv && typeof pv === 'object' && pv.verdict === 'needs-work';
+}
+
+function firstLine(e) {
+  return String((e && (e.stderr || e.message)) || '').trim().split('\n')[0];
+}
+
+// The branch's full diff, so the redraft can see the work it replaces: git merge-base <branch> main, then git diff <merge-base> <branch-head>.
+// Returns { diff } or { error } and never throws.
+function readPriorPartialDiff(repoRoot, branch) {
+  const gitOut = (args) => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: Infinity });
+  let base;
+  let head;
+  try {
+    base = gitOut(['merge-base', branch, 'main']).trim();
+    head = gitOut(['rev-parse', branch]).trim();
+  } catch (e) {
+    return { error: `merge-base of ${branch} and main unreadable (${firstLine(e)})` };
+  }
+  if (!base || !head) return { error: `merge-base of ${branch} and main is empty` };
+  try {
+    return { diff: gitOut(['diff', base, head]) };
+  } catch (e) {
+    return { error: `diff ${base}..${head} unreadable (${firstLine(e)})` };
+  }
+}
+
 // Mirrors api_task_requeue, task.py:188-367 (state ∈ blocked/done/archived -> pending),
 // the most complex of the four -- repeated-blocker guard, superseded-branch abandonment,
 // and the exact fresh-record field allowlist, all ported.
@@ -349,13 +379,29 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
     // A branch other live work sits on (a hub's shared branch) is KEPT: deleting it destroyed the siblings' approved, unmerged commits (HUB0018-01,
     // 2026-10-07; see lib/shared-branch.js). A failing sibling check also keeps it -- a stale pushed branch is the cheap mistake. The redraft stacks on top.
     const shared = appliedBranch ? liveSiblingsOnBranch({ pipelineDir, branch: appliedBranch, selfId: data.id }) : { siblings: [] };
+    // A needs-work requeue keeps the finished branch's work on the task before the branch is deleted. Unreadable: keep the branch, log why, still requeue.
+    let branchKept = false;
+    if (appliedBranch && repoRoot && !(shared.error || shared.siblings.length) && isNeedsWorkRequeue(data)) {
+      const prior = readPriorPartialDiff(repoRoot, appliedBranch);
+      if (typeof prior.diff === 'string') {
+        data.priorPartialDiff = prior.diff;
+      } else {
+        delete data.priorPartialDiff;
+        branchKept = true;
+        data.history = data.history || [];
+        data.history.push({
+          reason: `requeue (via Chat) kept ${appliedBranch}: ${prior.error}; the redraft stacks on it`,
+          at: Date.now(), by: 'system',
+        });
+      }
+    }
     if (appliedBranch && (shared.error || shared.siblings.length)) {
       data.history = data.history || [];
       data.history.push({
         stage: 'branch-kept', at: nowIso(),
         detail: `requeue (via Chat) kept ${appliedBranch}: ${shared.error ? `sibling check failed (${shared.error})` : `shared with ${shared.siblings.map((x) => x.id).join(', ')}`}; the redraft stacks on it`,
       });
-    } else if (appliedBranch && repoRoot) {
+    } else if (appliedBranch && repoRoot && !branchKept) {
       try {
         execFileSync('git', ['push', 'origin', '--delete', appliedBranch], { cwd: repoRoot, stdio: 'pipe' });
         recordBranchRemoval(pipelineDir, { branch: appliedBranch, taskId: data.id, cause: 'superseded-by-requeue', detail: `requeued from ${state}/`, actor: 'chat-requeue' });
@@ -400,7 +446,7 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   for (const key of ['stacked', 'dependsOn', 'prerequisiteHubs', 'atomic', 'noDecompose']) {
     if (key in data) fresh[key] = data[key];
   }
-  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt', 'featureSlug']) {
+  for (const key of ['humanQueued', 'premiumPriority', 'premiumSetBy', 'premiumSetAt', 'featureSlug', 'priorPartialDiff']) {
     if (key in data) fresh[key] = data[key];
   }
 
