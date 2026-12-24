@@ -253,6 +253,35 @@ test('an instance path that cannot be read (not just missing) counts as stale ev
   assert.strictEqual(dispatchClaimNext('worker-2', 'node', nodeOpts({ unreadable: fresh })).id, a.id);
 });
 
+// --- onlyTaskId: a restricted claim takes exactly the named entry, or nothing ---
+
+test('onlyTaskId: a target held by another holder returns null and writes nothing (no stale takeover)', () => {
+  writeHeartbeat('only-holder', stale);
+  const held = entry(['node'], { taskId: 'only-held', claimedBy: 'only-holder', claimedAt: fresh, takenAt: fresh });
+  writeQueue([held]);
+  const past = new Date('2020-01-01T00:00:00Z');
+  fs.utimesSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE, past, past);
+  const before = fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs;
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), onlyTaskId: 'only-held' }), null);
+  assert.strictEqual(readQueue()[0].claimedBy, 'only-holder');
+  assert.strictEqual(fs.statSync(process.env.AGENT_MANAGER_DISPATCH_QUEUE).mtimeMs, before);
+});
+
+test('onlyTaskId: a free target is claimed and returned; other entries are left alone', () => {
+  writeQueue([entry(['node'], { taskId: 'only-a' }), entry(['node'], { taskId: 'only-b' })]);
+  const got = dispatchClaimNext('worker-1', 'node', { ...opts(), onlyTaskId: 'only-b' });
+  assert.strictEqual(got.taskId, 'only-b');
+  assert.strictEqual(got.claimedBy, 'worker-1');
+  const q = readQueue();
+  assert.strictEqual(q.find((e) => e.taskId === 'only-a').claimedBy, undefined);
+});
+
+test('onlyTaskId: a missing target returns null', () => {
+  writeQueue([entry(['node'], { taskId: 'only-c' })]);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', { ...opts(), onlyTaskId: 'no-such-task' }), null);
+  assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
 // --- skipTaskIds: entries a claimer must not take are passed over without being claimed ---
 
 test('skipTaskIds passes over the listed tasks without claiming them and takes the next eligible entry', () => {
