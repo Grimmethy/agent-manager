@@ -44,3 +44,25 @@ def dedup_needs_clarification(rows: list[dict]) -> list[dict]:
         suppressed_id = row.get("id", position)
         target["suppressedRowIds"].append(suppressed_id)
     return kept
+
+
+def gather_needs_clarification(projects, read_rows) -> dict:
+    """Needs Clarification rows from every project, deduplicated together.
+
+    read_rows(project) returns the project's rows as dicts. A project whose read raises,
+    or returns something that is not a list of dicts, is listed by name (exception class
+    name only, never its message or row content) in projectErrors; the others still return.
+    """
+    project_errors: list[dict] = []
+    all_rows: list[dict] = []
+    for project in projects:
+        try:
+            rows = read_rows(project)
+        except Exception as exc:
+            project_errors.append({"project": project, "error": type(exc).__name__})
+            continue
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            project_errors.append({"project": project, "error": "NotARowList"})
+            continue
+        all_rows.extend(rows)
+    return {"items": dedup_needs_clarification(all_rows), "projectErrors": project_errors}
