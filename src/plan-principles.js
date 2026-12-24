@@ -139,7 +139,7 @@ const P2_SOURCE_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)$/i;
 function isTestFile(file) {
   return /(?:^|\/)[^/]*\.test\.[a-z]+$/i.test(file)
     || /(?:^|\/)tests?\//i.test(file)
-    || /(?:^|\/)test_[^/]*$/i.test(file)
+    || /(?:^|\/)test_[^/]*\.(?:py|sh|gd)$/i.test(file)
     || /(?:^|\/)[^/]*_test\.[a-z]+$/i.test(file);
 }
 const P2_PATH_RE = /[A-Za-z0-9_.][A-Za-z0-9_./-]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)\b/g;
