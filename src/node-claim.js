@@ -189,6 +189,39 @@ function findDispatchRecord(taskId, { project, pipelineDirs = [] } = {}) {
   return null;
 }
 
+// Stamps leasedTo on the record at file from a FRESH read taken at the moment of the write. The file is first renamed aside, so a path that is gone is
+// never created again: a missing file gives { ok: false, reason: 'moved-before-stamp' } and nothing is written. The stamped copy goes back with a hard link,
+// which refuses to overwrite: when a lane or an operator has created the file meanwhile the result is 'recreated-during-stamp' and the aside copy is kept.
+function stampFreshRecord(file, claimant) {
+  const aside = path.join(path.dirname(file), `.${path.basename(file)}.stamp-${process.pid}-${Date.now()}`);
+  try {
+    fs.renameSync(file, aside);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: false, reason: 'moved-before-stamp' };
+    throw e;
+  }
+  // Puts the aside copy back at file without overwriting. False when the file exists again.
+  const putBack = () => {
+    try { fs.linkSync(aside, file); } catch (e) { if (e && e.code === 'EEXIST') return false; throw e; }
+    fs.unlinkSync(aside);
+    return true;
+  };
+  const fresh = readJson(aside);
+  if (!fresh || typeof fresh !== 'object') {
+    if (!putBack()) return { ok: false, reason: 'recreated-during-stamp', aside };
+    return { ok: false, reason: 'record-unreadable' };
+  }
+  const stamped = { ...fresh, leasedTo: claimant };
+  try {
+    writeJsonAtomicSync(aside, stamped);
+  } catch (e) {
+    try { putBack(); } catch (_) { /* the aside copy stays for a person */ }
+    throw e;
+  }
+  if (!putBack()) return { ok: false, reason: 'recreated-during-stamp', aside };
+  return { ok: true, record: stamped };
+}
+
 function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord }) {
   // The same node rules as the lease path (premium knob, filtered pipeline dirs, classes, blocked twice, hub branches): the dispatch queue orders the work, it does not widen what a node may take.
   const filtered = new Set(filteredDirs(env));
@@ -249,15 +282,21 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
       failedClaims += 1;
       if (failedClaims >= MAX_DISPATCH_TRIES) return null;
     }
+    // The stamp is taken from a fresh read at the write (stampFreshRecord), so an amend made during readRemote is kept and a file moved meanwhile is not recreated.
+    let stamp;
     try {
-      writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
+      stamp = stampFreshRecord(file, claimant);
     } catch (e) {
+      stamp = { ok: false, reason: 'stamp-failed' };
+    }
+    if (!stamp.ok) {
       dispatchRelease(entry.taskId, claimant, { now, env });
-      giveBack('stamp-failed');
+      giveBack(stamp.reason);
       failedClaims += 1;
       continue;
     }
-    const { dependsOn, ...rest } = record;
+    const fresh = stamp.record;
+    const { dependsOn, ...rest } = fresh;
     const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
     const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
     return { task: lent, lease: null, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0, dispatch: true };
@@ -403,20 +442,20 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       continue;
     }
 
+    // Read again right before the stamp (stampFreshRecord): the stamped copy is the fresh one, and a file moved meanwhile is not recreated.
     const file = findRecordFile(c.pipelineDir, c.taskId);
-    const record = file ? readJson(file) : null;
-    if (!record || typeof record !== 'object') {
-      cancelLease(c.taskId, { env });
-      skipped.push({ taskId: c.taskId, reason: 'record-unreadable' });
-      continue;
-    }
+    let stamp;
     try {
-      writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
+      stamp = file ? stampFreshRecord(file, claimant) : { ok: false, reason: 'moved-before-stamp' };
     } catch (e) {
+      stamp = { ok: false, reason: 'stamp-failed' };
+    }
+    if (!stamp.ok) {
       cancelLease(c.taskId, { env });
-      skipped.push({ taskId: c.taskId, reason: 'stamp-failed' });
+      skipped.push({ taskId: c.taskId, reason: stamp.reason });
       continue;
     }
+    const record = stamp.record;
     const repoRoot = repoRootOf(c.task, c.pipelineDir, env);
     const remoteUrl = remoteFor(repoRoot);
     // Handed-out copy only (the wok file above keeps dependsOn). The deps were verified satisfied on wok by the filter
