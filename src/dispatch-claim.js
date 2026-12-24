@@ -186,6 +186,15 @@ function isUrgentEntry(entry, urgent) {
   } catch (_) { return false; }
 }
 
+// A question entry: a person or chat is waiting on it (the question writer's id prefix 'question-', or its reason). Never throws; false on any error.
+function isQuestionEntry(entry) {
+  try {
+    if (!entry || typeof entry !== 'object') return false;
+    if (typeof entry.taskId === 'string' && entry.taskId.startsWith('question-')) return true;
+    return typeof entry.reason === 'string' && entry.reason.includes('question: a person or chat is waiting');
+  } catch (_) { return false; }
+}
+
 // The same lane checks the claim applies (laneTypes and scope). The skip list is not checked here: a skipped task is reported, not hidden.
 function laneCouldRun(entry, laneType, lane, instanceId, opts) {
   if (!Array.isArray(entry.laneTypes)) return false;
@@ -301,8 +310,11 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
     const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR;
     const urgent = readUrgentInputs(opts, pipelineDir);
     const tookUrgent = idx !== -1 && isUrgentEntry(entries[idx], urgent);
+    // A pass that takes a question announces nothing, the same as one that takes an urgent entry (a person is already waiting on the question).
+    const tookQuestion = idx !== -1 && isQuestionEntry(entries[idx]);
+    const announceNothing = tookUrgent || tookQuestion;
     stall = {
-      leftBehind: tookUrgent ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts), urgent, skip),
+      leftBehind: announceNothing ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts), urgent, skip),
       record: readStallRecord(stateDir),
       unclaimed: null,
     };

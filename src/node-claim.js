@@ -16,7 +16,7 @@
 // eligibleForNode holds (source 'manual', not stacked, domain in AGENT_MANAGER_NODE_FILTER_DOMAINS (default ['adhoc', 'default']),
 // and filed for this repo or unscoped). Other tasks there are recorded in skipped as 'not-eligible-for-node'.
 // Pipeline dirs not listed in AGENT_MANAGER_NODE_FILTERED_DIRS are unfiltered, exactly as before.
-// A question (source 'role_question') is never offered to a node, in any dir: its answer is recorded in the record itself, which would stay on the node,
+// A question (source 'role_question') and a CEO concern (source 'ceo_concern') are never offered to a node, in any dir (NEVER_OFFERED): its answer is recorded in the record itself, which would stay on the node,
 // and a node with an older checkout has no worker for it and would draft it as a code change.
 // AGENT_MANAGER_NODE_SKIP_PREMIUM (true, 1 or on, trimmed and case-insensitive; default off) refuses tasks with premiumPriority true in every pipeline dir, filtered or not.
 // `held` (array of task ids, default []) is a client-provided set of task ids this node already holds elsewhere. Tasks whose id is in `held` are skipped before
@@ -37,11 +37,19 @@ const { isHubBlocked } = require('./hub-stickiness.js');
 const { readRemoteUrl } = require('./remote-url.js');
 const { workerNode } = require('./node-affinity.js');
 const { rankPriorityResolved } = require('./rank-priority.js');
-const { dispatchClaimNext, dispatchRelease } = require('./dispatch-claim.js');
+const { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims } = require('./dispatch-claim.js');
 const { readQueue } = require('./dispatch-queue-store.js');
 const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
 const { overCap } = require('./cloud-pass-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
+const { SOURCE: CONCERN_SOURCE } = require('./concern.js');
+
+// Script-handled sources that write the primary queue. A node is never offered one of these, in any dir, and the reason is recorded in skipped.
+// A node with an older checkout has no worker for them and would draft them as code changes, and their results stay on the node.
+const NEVER_OFFERED = new Map([
+  [QUESTION_SOURCE, 'question-stays-on-primary'],
+  [CONCERN_SOURCE, 'concern-stays-on-primary'],
+]);
 
 // Node eligibility (filtered pipeline dirs only): work this node may take. By default plain manual work: not stacked hub pieces, not
 // non-manual sources, not tasks filed for another repo. Premium tasks (premiumPriority true) are refused when skipPremium is on (AGENT_MANAGER_NODE_SKIP_PREMIUM, default off). Two settings widen it (owner decision 2026-11-16, to
@@ -189,7 +197,40 @@ function findDispatchRecord(taskId, { project, pipelineDirs = [] } = {}) {
   return null;
 }
 
-function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord }) {
+// Stamps leasedTo on the record at file from a FRESH read taken at the moment of the write. The file is first renamed aside, so a path that is gone is
+// never created again: a missing file gives { ok: false, reason: 'moved-before-stamp' } and nothing is written. The stamped copy goes back with a hard link,
+// which refuses to overwrite: when a lane or an operator has created the file meanwhile the result is 'recreated-during-stamp' and the aside copy is kept.
+function stampFreshRecord(file, claimant) {
+  const aside = path.join(path.dirname(file), `.${path.basename(file)}.stamp-${process.pid}-${Date.now()}`);
+  try {
+    fs.renameSync(file, aside);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: false, reason: 'moved-before-stamp' };
+    throw e;
+  }
+  // Puts the aside copy back at file without overwriting. False when the file exists again.
+  const putBack = () => {
+    try { fs.linkSync(aside, file); } catch (e) { if (e && e.code === 'EEXIST') return false; throw e; }
+    fs.unlinkSync(aside);
+    return true;
+  };
+  const fresh = readJson(aside);
+  if (!fresh || typeof fresh !== 'object') {
+    if (!putBack()) return { ok: false, reason: 'recreated-during-stamp', aside };
+    return { ok: false, reason: 'record-unreadable' };
+  }
+  const stamped = { ...fresh, leasedTo: claimant };
+  try {
+    writeJsonAtomicSync(aside, stamped);
+  } catch (e) {
+    try { putBack(); } catch (_) { /* the aside copy stays for a person */ }
+    throw e;
+  }
+  if (!putBack()) return { ok: false, reason: 'recreated-during-stamp', aside };
+  return { ok: true, record: stamped };
+}
+
+function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord, releaseClaims = releaseOrphanedClaims }) {
   // The same node rules as the lease path (premium knob, filtered pipeline dirs, classes, blocked twice, hub branches): the dispatch queue orders the work, it does not widen what a node may take.
   const filtered = new Set(filteredDirs(env));
   const allowedDomains = filterDomains(env);
@@ -207,6 +248,13 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     }
     return null;
   };
+  // Release dead claims before the queue is read (the same rule and history line as the lane path), so a claim a lane left behind is visible to this node.
+  // A failed release is logged and the claim goes on.
+  try {
+    releaseClaims({ now, env });
+  } catch (err) {
+    process.stderr.write(`node-claim: dead-claim release failed: ${err.message}\n`);
+  }
   const heldSet = new Set(Array.isArray(held) ? held : []);
   // Ids judged this call (unusable, or passed over after a failed claim): never judged twice, and never offered to dispatchClaimNext again.
   const judged = new Set();
@@ -225,7 +273,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const { pipelineDir, file, record } = found;
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
-    if (record.source === QUESTION_SOURCE) { giveBack('question-stays-on-primary'); continue; }
+    if (NEVER_OFFERED.has(record.source)) { giveBack(NEVER_OFFERED.get(record.source)); continue; }
     if (skipPremium && record.premiumPriority === true) { giveBack('premium-skipped'); continue; }
     if (cloudOnly && record.pinnedWorker !== claimant && pastCloudCap(record)) { giveBack('past-cloud-pass-cap'); continue; }
     if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(record, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) { giveBack('not-eligible-for-node'); continue; }
@@ -238,23 +286,32 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const remoteUrl = readRemote(repoRoot);
     if (requireRemote && !remoteUrl) { giveBack('no-remote'); continue; }
     // Usable: claim it. Every earlier candidate is judged or held, so the claim lands on this entry; anything else is given back and passed over.
-    const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged] });
-    if (!claimed) return null;
-    if (claimed.taskId !== entry.taskId) {
+    // A claim that lands on another entry (a stale-claimed one the walk skipped) is given back and judged, and the claim is tried again for this same walked entry,
+    // still counting against MAX_DISPATCH_TRIES. When the tries run out, the entry claimed last has been given back and null is returned.
+    for (;;) {
+      const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged] });
+      if (!claimed) return null;
+      if (claimed.taskId === entry.taskId) break;
       dispatchRelease(claimed.taskId, claimant, { now, env });
       judged.add(claimed.taskId);
       failedClaims += 1;
-      continue;
+      if (failedClaims >= MAX_DISPATCH_TRIES) return null;
     }
+    // The stamp is taken from a fresh read at the write (stampFreshRecord), so an amend made during readRemote is kept and a file moved meanwhile is not recreated.
+    let stamp;
     try {
-      writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
+      stamp = stampFreshRecord(file, claimant);
     } catch (e) {
+      stamp = { ok: false, reason: 'stamp-failed' };
+    }
+    if (!stamp.ok) {
       dispatchRelease(entry.taskId, claimant, { now, env });
-      giveBack('stamp-failed');
+      giveBack(stamp.reason);
       failedClaims += 1;
       continue;
     }
-    const { dependsOn, ...rest } = record;
+    const fresh = stamp.record;
+    const { dependsOn, ...rest } = fresh;
     const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
     const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
     return { task: lent, lease: null, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0, dispatch: true };
@@ -262,12 +319,12 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   return null;
 }
 
-function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], dispatchQueue = false, recordLookup } = {}) {
+function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], dispatchQueue = false, recordLookup, releaseClaims } = {}) {
   if (!claimant) return null;
   // Dispatch-queue mode (laneType 'node'): claim the first usable 'node' entry from the dispatch queue and hand the node the REAL record, its repo and a leasedTo stamp.
   // Opt-in only (the registry passes it for the nodes it is told to serve from the queue). No lease row, no expireLeases, no lendLease: the claim lives on the queue entry and the node's heartbeat
   // (src/dispatch-claim.js), and src/dispatch-hold.js keeps the stamp from being healed while that claim is live.
-  if (dispatchQueue === true) return claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup });
+  if (dispatchQueue === true) return claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup, releaseClaims });
   // Same owner id claimableOnNode uses: AGENT_MANAGER_NODE_ID, or 'wok' when unset.
   const ownerId = workerNode(env.AGENT_MANAGER_NODE_ID);
   // AGENT_MANAGER_NODE_STAMPED_ONLY (comma separated node ids, read from the registry's env): a claimant listed there is offered only the tasks stamped for it (pinnedWorker equals the
@@ -333,8 +390,8 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         if (!task || typeof task !== 'object') continue;
         const taskId = name.replace(/\.json$/, '');
         if (seen.has(taskId)) continue;
-        if (task.source === QUESTION_SOURCE) {
-          skipped.push({ taskId, reason: 'question-stays-on-primary' });
+        if (NEVER_OFFERED.has(task.source)) {
+          skipped.push({ taskId, reason: NEVER_OFFERED.get(task.source) });
           continue;
         }
         // Deliberately before seen.add (not after the classes check): an ineligible copy in a filtered dir must not
@@ -400,20 +457,20 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       continue;
     }
 
+    // Read again right before the stamp (stampFreshRecord): the stamped copy is the fresh one, and a file moved meanwhile is not recreated.
     const file = findRecordFile(c.pipelineDir, c.taskId);
-    const record = file ? readJson(file) : null;
-    if (!record || typeof record !== 'object') {
-      cancelLease(c.taskId, { env });
-      skipped.push({ taskId: c.taskId, reason: 'record-unreadable' });
-      continue;
-    }
+    let stamp;
     try {
-      writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
+      stamp = file ? stampFreshRecord(file, claimant) : { ok: false, reason: 'moved-before-stamp' };
     } catch (e) {
+      stamp = { ok: false, reason: 'stamp-failed' };
+    }
+    if (!stamp.ok) {
       cancelLease(c.taskId, { env });
-      skipped.push({ taskId: c.taskId, reason: 'stamp-failed' });
+      skipped.push({ taskId: c.taskId, reason: stamp.reason });
       continue;
     }
+    const record = stamp.record;
     const repoRoot = repoRootOf(c.task, c.pipelineDir, env);
     const remoteUrl = remoteFor(repoRoot);
     // Handed-out copy only (the wok file above keeps dependsOn). The deps were verified satisfied on wok by the filter

@@ -587,6 +587,15 @@ test('task_stalled: an urgent entry taken while another urgent one waits announc
   assert.deepStrictEqual(sent, []);
 });
 
+test('task_stalled: a question claimed while a critical task waits announces nothing', () => {
+  resetStall();
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'question-st-q1', reason: 'question: a person or chat is waiting' }), entry(['node'], { taskId: 'st-q-crit' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-q-crit' }] }));
+  assert.strictEqual(got.taskId, 'question-st-q1');
+  assert.deepStrictEqual(sent, []);
+});
+
 test('task_stalled: premium priority alone announces nothing', () => {
   resetStall();
   const sent = [];

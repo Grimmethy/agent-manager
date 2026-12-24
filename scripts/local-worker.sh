@@ -914,6 +914,7 @@ pinned_project_draft() {
 # Backoff: AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS (default 300, 0 = no backoff). If the critical task is stuck in another project, skip borrowing for the backoff period.
 borrow_critical_from_project() {
   [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick never leaves its task for a critical one
+  [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] || return 1   # a dispatched tick does its one dispatched task and nothing else (no borrow, no review)
   if (( CRITICAL_BORROW_TICKS > 0 )); then printf 'critical-borrow %s: recursion guard (already in a borrowed tick)\n' "$INSTANCE_ID" >>"$LOG_FILE"; return 1; fi
   local backoff_secs=$(( ${AGENT_MANAGER_CRITICAL_BORROW_BACKOFF_SECS:-300} ))
   if (( backoff_secs > 0 && CRITICAL_BORROW_TICKS > 0 )); then
@@ -955,7 +956,7 @@ borrow_critical_from_project() {
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
     CRITICAL_BORROW_LAST_AT="$(date +%s)"
     rc=0
-    env "${env_args[@]}" AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once </dev/null || rc=$?
+    env "${env_args[@]}" AGENT_MANAGER_DISPATCH_TASK_ID= AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once </dev/null || rc=$?
     CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
     if (( rc == 10 )); then
       did_work=true
@@ -1252,7 +1253,7 @@ while :; do                                                                     
 
   # Cloud agents review before they draft (cloud_take_review, scripts/agent-manager-common.sh): when queue/review/ holds an item no live reviewer has claimed, this cloud lane
   # reviews ONE item and ends the tick; when every waiting review is already claimed (or there is none) it goes on to draft. A premium-only borrowed tick never reviews.
-  if ! "$PREMIUM_ONLY" && cloud_take_review "$INSTANCE_ID"; then
+  if ! "$PREMIUM_ONLY" && [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] && cloud_take_review "$INSTANCE_ID"; then
     did_work=true
     if "$ONCE"; then exit 10; fi
     end_of_tick_pause
@@ -1260,7 +1261,7 @@ while :; do                                                                     
   fi
 
   # A non-cloud lane does ONE review as a task when AGENT_MANAGER_LANE_DOES_REVIEW is exactly 'true' (lane_take_review, scripts/agent-manager-common.sh); off by default.
-  if ! "$PREMIUM_ONLY" && lane_take_review "$INSTANCE_ID"; then
+  if ! "$PREMIUM_ONLY" && [[ -z "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]] && lane_take_review "$INSTANCE_ID"; then
     did_work=true
     if "$ONCE"; then exit 10; fi
     end_of_tick_pause

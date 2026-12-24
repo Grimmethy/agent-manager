@@ -561,6 +561,16 @@ function runBashTool(a, b) {
         + 'for conflicts first). Investigate and recommend; do not queue a task to merge, push or commit.',
     };
   }
+  // A builder's whole-suite run is refused here, before anything starts: the answer names the covering test files instead (costs no sandbox run).
+  // A task whose own text asks for the whole suite passes allowWholeSuite and runs as before. Chat (readOnly) is not a builder and is never refused.
+  if (!readOnly && args.allowWholeSuite !== true) {
+    const { isWholeSuiteCommand, wholeSuiteAnswer } = require('./scoped-test-runner.js');
+    if (isWholeSuiteCommand(command)) {
+      let repoForSelection = allowedRoots[0];
+      try { repoForSelection = fs.realpathSync(allowedRoots[0]); } catch { /* keep the raw root */ }
+      return { error: wholeSuiteAnswer(repoForSelection, args.changedFiles, command) };
+    }
+  }
   const realRoots = allowedRoots.map((r) => fs.realpathSync(r));
   // args.sandboxWrap / args.lockPath / args.registeredRoots are test seams (the tool handlers never set them).
   const wrap = typeof args.sandboxWrap === 'function' ? args.sandboxWrap : wrapWithSandbox;

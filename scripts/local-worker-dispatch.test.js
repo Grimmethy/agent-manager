@@ -350,3 +350,49 @@ test('an assigned task (live pin record for this lane) is claimed before an olde
     assert.doesNotMatch(lane.log(), /dispatch queue: working older-premium/);
   } finally { stop(lane.child); }
 });
+
+// Dispatched ticks do only their dispatched task: no critical borrow, no review first (scripts/local-worker.sh).
+function setCritical(sb, id, project) {
+  const dir = path.join(sb.root, 'state');
+  fs.mkdirSync(dir, { recursive: true });
+  const item = { type: 'task', id, project, setAt: new Date().toISOString(), setBy: 'test' };
+  fs.writeFileSync(path.join(dir, 'critical-state.json'), JSON.stringify({ ...item, items: [item] }));
+}
+
+function onceIn(sb, pipeline, repo, extra = {}) {
+  return spawnSync('bash', [SCRIPT, 'worker-x', '--once'], {
+    encoding: 'utf8', timeout: 120000,
+    env: { ...sb.env, AGENT_MANAGER_REPO_ROOT: repo, AGENT_MANAGER_PIPELINE_DIR: pipeline, AGENT_MANAGER_DOMAINS_PATH: path.join(pipeline, 'task-domains.json'), AGENT_MANAGER_INSTANCES_DIR: path.join(sb.A, 'instances'), AGENT_MANAGER_CRITICAL_STATE_DIR: path.join(sb.root, 'state'), ...extra },
+  });
+}
+
+test('a dispatched task in project B is claimed in B while the critical list names a task of project A', () => {
+  const sb = sandbox();
+  task(sb.B, 'zzz-wanted');
+  task(sb.A, 'crit-a');
+  setCritical(sb, 'crit-a', sb.repoA);
+  const r = onceIn(sb, sb.B, sb.repoB, { AGENT_MANAGER_DISPATCH_TASK_ID: 'zzz-wanted' });
+  const out = r.stdout + r.stderr;
+  assert.match(out, /claiming zzz-wanted\.json/, out);
+  assert.doesNotMatch(out, /borrowing a tick from/, out);
+});
+
+test('a dispatched task is claimed although the review queue of its project holds an unclaimed item', () => {
+  const sb = sandbox();
+  task(sb.B, 'zzz-wanted');
+  fs.writeFileSync(path.join(sb.B, 'queue', 'review', 'rev-item.json'), JSON.stringify({ id: 'rev-item', domain: 'default', source: 'trouble_log', title: 'r', promptContext: {} }));
+  const runner = path.join(sb.root, 'fake-review.sh');
+  fs.writeFileSync(runner, '#!/bin/bash\nexit 10\n', { mode: 0o755 });   // a review that took one item: exit 10, as review-runner.sh does
+  const r = onceIn(sb, sb.B, sb.repoB, { AGENT_MANAGER_DISPATCH_TASK_ID: 'zzz-wanted', AGENT_MANAGER_LANE_DOES_REVIEW: 'true', AGENT_MANAGER_LANE_REVIEW_RUNNER: runner });
+  const out = r.stdout + r.stderr;
+  assert.match(out, /claiming zzz-wanted\.json/, out);
+});
+
+test('an ordinary tick (no dispatch id) still borrows a critical task of another project', () => {
+  const sb = sandbox();
+  task(sb.B, 'home-b');
+  task(sb.A, 'crit-a');
+  setCritical(sb, 'crit-a', sb.repoA);
+  const r = onceIn(sb, sb.B, sb.repoB);
+  assert.match(r.stdout + r.stderr, /borrowing a tick from/, r.stdout + r.stderr);
+});

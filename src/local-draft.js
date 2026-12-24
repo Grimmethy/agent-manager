@@ -983,14 +983,24 @@ async function handlePlanResult(task, attempt, { planResult, totalAttempts, reRo
 
 // The acceptance-criteria step of runPlanPass, unchanged, as its own function so the plan-reuse path below applies exactly the same rules.
 function applyPlanAcceptanceCriteria(task) {
-  const ac = resolveAcceptanceCriteria(task, { repoRoot: getConfig().repoRoot });
+  const repoRoot = getConfig().repoRoot;
   // A plan-derived criterion that needs a JS toolchain (tsc, build, tests) is dropped when the draft sandbox will have none (lib/draft-sandbox.js):
-  // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01).
-  const sandboxFiltered = filterCriteriaForSandbox({ criteria: ac.criteria, source: ac.source, repoRoot: getConfig().repoRoot });
+  // the draft cannot run it, and review rejects an unverified criterion (PF HUB0005-01). It reads the text before a made-up name is tagged.
+  let sandboxFiltered = { dropped: [] };
+  const ac = resolveAcceptanceCriteria(task, {
+    repoRoot,
+    filterPlanCriteria: (criteria) => (sandboxFiltered = filterCriteriaForSandbox({ criteria, source: 'plan-derived', repoRoot })).criteria,
+  });
   if (sandboxFiltered.dropped.length) {
     appendHistoryEvent(task, 'advisory', `dropped ${sandboxFiltered.dropped.length} plan-derived acceptance criterion(s) that need a JS toolchain the draft sandbox does not have: ${sandboxFiltered.dropped.map((c) => c.slice(0, 90)).join(' | ')}`);
   }
-  task.acceptanceCriteria = sandboxFiltered.criteria;
+  if (Array.isArray(ac.invented) && ac.invented.length) {
+    appendHistoryEvent(task, 'advisory', `${ac.invented.length} plan-derived acceptance criterion(s) name an identifier that is not in the request, the plan steps or the repo (tagged as invented, none dropped): ${ac.invented.map((c) => c.slice(0, 90)).join(' | ')}`);
+  }
+  if (ac.inventedSkipped) {
+    appendHistoryEvent(task, 'advisory', `invented-identifier check skipped (lookup failed: ${String(ac.inventedSkipped).slice(0, 120)}); plan-derived criteria kept as written`);
+  }
+  task.acceptanceCriteria = ac.criteria;
   task.acceptanceCriteriaSource = ac.source;
 }
 

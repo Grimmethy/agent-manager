@@ -18,6 +18,14 @@ test('stale with a live process says "idle, waiting" in the grey class', () => {
   assert.deepEqual(badge({ stale: true, processAlive: true }), { label: 'idle, waiting', cls: 'idle' });
 });
 
+test('stale with a live process and a task says it is working, with the heartbeat age, not idle', () => {
+  const b = badge({ stale: true, processAlive: true, currentTaskId: 'T1', heartbeatAgeSeconds: 1740 });
+  assert.equal(b.label, 'working · heartbeat 29m ago');
+  assert.match(b.label, /working/);
+  assert.doesNotMatch(b.label, /idle/);
+  assert.equal(badge({ stale: true, processAlive: true, currentTaskId: 'T1' }).label, 'working');
+});
+
 test('stale with the process gone says "dead" in the red class', () => {
   assert.deepEqual(badge({ stale: true, processAlive: false }), { label: 'dead', cls: 'bad' });
 });

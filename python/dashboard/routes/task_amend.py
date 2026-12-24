@@ -106,6 +106,52 @@ def _find_lane_holding(qdir: Path, task_id: str):
     return None
 
 
+def _nodes_dir() -> Path:
+    # Same resolution as src/node-registry.js nodesDir(): AGENT_MANAGER_NODES_DIR, else $HOME/.local/state/agent-manager/nodes.
+    override = os.environ.get("AGENT_MANAGER_NODES_DIR", "").strip()
+    if override:
+        return Path(override)
+    home = os.environ.get("HOME") or str(Path.home())
+    return Path(home) / ".local" / "state" / "agent-manager" / "nodes"
+
+
+def _node_holding(record, task_id):
+    """Return (node_id, None) when a node holds the task, (None, "unreadable") when the lease ledger cannot be read,
+    and (None, None) when no node holds it. Read only.
+
+    A record stamped leasedTo holds it. Otherwise a row for task_id in leases.json holds it while its state is 'lent'
+    and its expiresAt is in the future. An unreadable ledger is a refusal, never read as an empty ledger (P-4).
+    """
+    leased = record.get("leasedTo")
+    if leased:
+        return str(leased), None
+    ledger = _nodes_dir() / "leases.json"
+    if not ledger.exists():
+        return None, None
+    try:
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if not isinstance(data, dict):
+        return None, "unreadable"
+    row = data.get(task_id)
+    if row is None:
+        return None, None
+    if not isinstance(row, dict) or not row.get("nodeId"):
+        return None, "unreadable"
+    if row.get("state") != "lent":
+        return None, None
+    try:
+        expires = datetime.fromisoformat(str(row.get("expiresAt")).replace("Z", "+00:00"))
+    except ValueError:
+        return None, "unreadable"
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires > datetime.now(timezone.utc):
+        return str(row["nodeId"]), None
+    return None, None
+
+
 def amend_pending_criteria(task_id: str, operator_id: str, correction_text: str, qdir: Path):
     """Append a dated CORRECTED CRITERIA block to a pending task's text in place.
 
@@ -265,6 +311,13 @@ def api_task_amend(state, task_id):
     record = json.loads(original.decode("utf-8"))
     if state in UNCLAIMED_STATES and record.get("claimedBy"):
         return jsonify({"ok": False, "error": f"task '{task_id}' is claimed by {record['claimedBy']}; amend only applies to unclaimed tasks"}), 400
+    # A node holding the task is drafting it: an amend written now would be overwritten when that draft comes back.
+    # Refused before any write. An unreadable lease ledger is refused too, not read as empty (P-4).
+    holder, ledger_problem = _node_holding(record, task_id)
+    if ledger_problem:
+        return jsonify({"ok": False, "error": f"the node lease ledger at {_nodes_dir() / 'leases.json'} cannot be read, so the amend is refused; send the change again once it can be read."}), 409
+    if holder:
+        return jsonify({"ok": False, "error": f"task {task_id} is leased to node {holder}; the node is drafting it and an amend now would be lost when the draft comes back. Wait for the draft to come back, then send the change again."}), 409
     # In blocked and needs-clarification the requeue view below applies the new list, once.
     if state in UNCLAIMED_STATES and "acceptanceCriteria" in body:
         from acceptance_override import apply_acceptance_override

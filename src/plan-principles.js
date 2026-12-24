@@ -134,7 +134,14 @@ function stripPrinciplesSection(planText) {
 // P-2 (2026-12-13): a plan that creates a new higher-level-language module always carries the P-2 line, whether or not
 // the planner wrote it. The review fails a diff that adds such a module when the plan did not cite P-2.
 const P2_SOURCE_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)$/i;
-const P2_TEST_RE = /(?:^|\/)(?:tests?|__tests__|test-fixtures?)\/|\.(?:test|spec)\.[a-z]+$|(?:^|\/)test_[^/]*$|_test\.[a-z]+$/i;
+// The shared test-file rule: *.test.<ext>, a test/ or tests/ path segment, basenames test_* and *_test.<ext>.
+// Basename patterns are anchored at the start of the basename, so testing.py and contest_x.py do not match.
+function isTestFile(file) {
+  return /(?:^|\/)[^/]*\.test\.[a-z]+$/i.test(file)
+    || /(?:^|\/)tests?\//i.test(file)
+    || /(?:^|\/)test_[^/]*$/i.test(file)
+    || /(?:^|\/)[^/]*_test\.[a-z]+$/i.test(file);
+}
 const P2_PATH_RE = /[A-Za-z0-9_.][A-Za-z0-9_./-]*\.(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash)\b/g;
 
 // The language of the repo the plan is for, from its manifest; null when it cannot be told.
@@ -168,7 +175,7 @@ function plannedNewNonRustModules(planText, repoRoot) {
       if (!absolute.startsWith(root)) continue;
       file = absolute.slice(root.length);
     }
-    if (!file.includes('/') || P2_TEST_RE.test(file) || found.includes(file)) continue;
+    if (!file.includes('/') || isTestFile(file) || found.includes(file)) continue;
     if (!fs.existsSync(path.join(repoRoot, file))) found.push(file);
   }
   return found;
@@ -302,5 +309,5 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
+  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile,
 };

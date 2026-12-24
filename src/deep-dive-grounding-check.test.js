@@ -431,3 +431,36 @@ test('checkTypeFidelity still flags a real function TRULY called a class in the 
   assert.match(r[0].detail, /`parse`/);
   assert.match(r[0].detail, /function/);
 });
+
+// --- extractCitedPaths + missingCitedPaths (step 1 of 3) ---
+{
+  const nodeTest = require('node:test');
+  const nodeAssert = require('node:assert/strict');
+  const groundingMod = require('./deep-dive-grounding-check.js');
+
+  nodeTest('extractCitedPaths returns deduped path-shaped citations and skips builtins', () => {
+    const draft = 'See `src/a/b.js` and `src/a/b.js` and `fs.promises.writeFile`.';
+    nodeAssert.deepEqual(groundingMod.extractCitedPaths(draft, {}), ['src/a/b.js']);
+  });
+
+  nodeTest('a cited path listed in missingCitedPaths is flagged by name', () => {
+    const task = { promptContext: { files: [{ path: 'src/other.js', content: 'const x = 1;' }], missingCitedPaths: ['src/gone.js'] } };
+    const out = groundingMod.checkFabricatedSymbols(task, 'Cites `src/gone.js` here.', { grep: () => [] });
+    nodeAssert.equal(out.length, 1);
+    nodeAssert.equal(out[0].verdict, 'ungrounded');
+    nodeAssert.ok(out[0].detail.includes('src/gone.js'));
+    nodeAssert.ok(out[0].detail.includes('which does not exist in the repository'));
+  });
+
+  nodeTest('a missing cited path is accepted when its final segment appears in fetched content', () => {
+    const task = { promptContext: { files: [{ path: 'src/other.js', content: 'function gone() {}' }], missingCitedPaths: ['src/gone.js'] } };
+    nodeAssert.deepEqual(groundingMod.checkFabricatedSymbols(task, 'Cites `src/gone.js` here.', { grep: () => [] }), []);
+  });
+
+  nodeTest('without missingCitedPaths nothing throws and the generic message is kept', () => {
+    const task = { promptContext: { files: [{ path: 'src/other.js', content: 'const x = 1;' }] } };
+    const out = groundingMod.checkFabricatedSymbols(task, 'Cites `zz/gone.js` here.', { grep: () => [] });
+    nodeAssert.equal(out.length, 1);
+    nodeAssert.ok(!out[0].detail.includes('does not exist in the repository'));
+  });
+}

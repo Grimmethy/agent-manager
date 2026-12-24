@@ -72,7 +72,8 @@ def api_git_record_branch_verdict(branch):
                 bv.check_supersede(qdir, branch, head_sha, verdict, source, **replaces)
             except bv.VerdictSupersedeRefused as e:
                 return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
-            bvp.store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, **replaces)
+            bvp.store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, **replaces,
+                                      _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
             return jsonify({"succeeded": True, "recorded": False, "pending": True, "headSha": head_sha,
                             "reason": "branch is on origin but not yet listed after refresh; verdict parked until it appears"}), 200
         except (RuntimeError, OSError):
@@ -201,7 +202,8 @@ def api_git_record_branch_verdicts_batch():
                 except bv.VerdictSupersedeRefused as e:
                     results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
                     continue
-                bvp.store_pending_verdict(item_qdir, branch, head_sha, verdict, reasons, source, **replaces)
+                bvp.store_pending_verdict(item_qdir, branch, head_sha, verdict, reasons, source, **replaces,
+                                          _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
                 touched_active = touched_active or not scope
                 results.append({"branch": branch, "succeeded": True, "pending": True, "headSha": head_sha})
                 continue
