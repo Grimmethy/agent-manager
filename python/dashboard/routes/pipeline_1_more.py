@@ -350,6 +350,24 @@ def _registered_projects_payload():
     return out
 
 
+def _active_apply_fields(active_root):
+    """applyMode ('dedicated' only for an exact registry match, else 'in-place') and the hand-set applyRepoRoot
+    ('' when absent) for the ACTIVE project's registry entry. Reads projects.json through app.read_project_registry."""
+    from app import read_project_registry
+    entry = {}
+    if active_root:
+        want = os.path.realpath(str(active_root))
+        for e in read_project_registry() or []:
+            if isinstance(e, dict) and isinstance(e.get("repoRoot"), str) and os.path.realpath(e["repoRoot"]) == want:
+                entry = e
+                break
+    apply_root = entry.get("applyRepoRoot")
+    return {
+        "applyMode": "dedicated" if entry.get("applyMode") == "dedicated" else "in-place",
+        "applyRepoRoot": apply_root if isinstance(apply_root, str) else "",
+    }
+
+
 @pipeline_1_more_bp.route("/api/pipeline/status")
 def api_pipeline_status():
     from app import ENV_FILE_PATH, _pipeline_running, _pipeline_stoppable, get_active_repo_root, queue_dir, read_env_file
@@ -370,6 +388,7 @@ def api_pipeline_status():
         # implied by mode; they're per-repoRoot and persisted the same way REPO_ROOT is.
         "includeApply": env.get("AGENT_MANAGER_INCLUDE_APPLY", "false") == "true",
         "skipPush": env.get("AGENT_MANAGER_APPLY_SKIP_PUSH", "true") == "true",
+        **_active_apply_fields(get_active_repo_root()),
     })
 
 
