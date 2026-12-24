@@ -254,7 +254,7 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   let response;
   try {
     const claude = ctx.claude || require('./claude-client.js');
-    const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER });
+    const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
     response = result && result.response;
   } catch (e) {
     const msg = (e && e.message) || String(e);
