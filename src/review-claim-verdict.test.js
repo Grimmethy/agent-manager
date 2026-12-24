@@ -89,6 +89,30 @@ test('a reason that names no covering file and no title is kept', () => {
   assert.equal(r.votes.length, 1);
 });
 
+test('a REJECT quoting a test absent from output and test texts under a passed run is dropped with the advisory', () => {
+  const file = 'a.test.js';
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('not ok 52 - a missing case fails')]]), executedVerification: PASS([file]), testTexts: { [file]: "test('parses input', () => {});" } });
+  assert.equal(r.votes.length, 0);
+  assert.deepEqual(r.advisories, ['quoted test not found']);
+  assert.equal(r.dropped.length, 0);
+});
+
+test('the same quote is still refused when the name is present in the executed output', () => {
+  const file = 'a.test.js';
+  const ev = { ...PASS([file]), output: 'not ok 52 - a missing case fails' };
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('not ok 52 - a missing case fails')]]), executedVerification: ev, testTexts: { [file]: "test('parses input', () => {});" } });
+  assert.equal(r.votes.length, 1);
+  assert.deepEqual(r.advisories, []);
+});
+
+test('a REJECT that quotes no test name is unchanged by the quoted-name rule', () => {
+  const file = 'a.test.js';
+  const r = c.applyClaimVerification({ votes: votes([['REJECT', CLAIM('the draft also edits docs/readme.md')]]), executedVerification: PASS([file]), testTexts: { [file]: "test('parses input', () => {});" } });
+  assert.equal(r.votes.length, 1);
+  assert.deepEqual(r.advisories, []);
+  assert.equal(r.needNewVote, false);
+});
+
 test('testTextsFor reads the base file and adds the diff lines; a missing file is left out', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-verdict-'));
   try {
