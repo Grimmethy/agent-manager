@@ -1078,6 +1078,14 @@ def _reviewer_loaded(path):
     return path in REVIEWER_LOADED_PATHS or (path.startswith("scripts/lib/") and path.endswith(".sh"))
 
 
+def reviewer_restart_needed(restart_needed, changed_paths):
+    """The merge answer's restartNeeded list with 'reviewer' appended once when any changed path is loaded by the reviewer daemon. Returns a new list; the input is not modified."""
+    out = list(restart_needed)
+    if any(_reviewer_loaded(p) for p in changed_paths) and "reviewer" not in out:
+        out.append("reviewer")
+    return out
+
+
 def _branch_changed_paths(repo_root, main_branch, branch):
     """Paths the branch changes against main. Read BEFORE the merge: once merged, the branch diff is empty. A failure is logged and gives [], so
     the merge answer is never broken by it."""
@@ -1185,8 +1193,7 @@ def api_git_merge_branch(branch):
     # Plugins the merge left behind; the UI offers the same Restart button for these.
     restart_available = list(restart_needed)
     # The reviewer is named in restartNeeded only (the Restart button list above is for plugins).
-    if any(_reviewer_loaded(p) for p in changed_paths) and "reviewer" not in restart_needed:
-        restart_needed.append("reviewer")
+    restart_needed = reviewer_restart_needed(restart_needed, changed_paths)
 
     totalS = round(time.monotonic() - _t_start, 1)
 
