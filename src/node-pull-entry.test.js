@@ -361,6 +361,41 @@ test('the pause marker keeps the started daemon from claiming at all', async (t)
 // ---- dead duplicates: a leased adhoc/pending record whose name also sits in a sibling queue does not hold a slot ----
 const { isDeadDuplicate } = require('./node-pull-entry.js');
 
+test('countHeldTasks: a leased adhoc record with no claimedAt, whose copy in done/ or node-undeliverable/ has the same createdAt and a claimedAt, is ignored', (t) => {
+  for (const dead of ['done', 'node-undeliverable']) {
+    const { pipelineDir } = setup(t);
+    put(pipelineDir, 'adhoc', 'd1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+    put(pipelineDir, dead, 'd1', { createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-02T00:00:00.000Z' });
+    assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 }, dead);
+  }
+});
+
+test('countHeldTasks: a leased adhoc record with a claimedAt later than its done/ copy is counted', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'r1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-03T00:00:00.000Z' });
+  put(pipelineDir, 'done', 'r1', { createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-02T00:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+});
+
+test('countHeldTasks: a leased adhoc record with no copy in any terminal folder is counted', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'n1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+});
+
+test('countHeldTasks: a done/ folder with other names is not read, and a malformed file there does not throw', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'x1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+  const doneDir = path.join(pipelineDir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'other.json'), '{ not json');
+  const orig = fs.readFileSync;
+  const reads = [];
+  t.mock.method(fs, 'readFileSync', (...args) => { reads.push(String(args[0])); return orig(...args); });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+  assert.equal(reads.some((p) => p.endsWith(path.join('done', 'other.json'))), false);
+});
+
 for (const sib of ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-outbox']) {
   test(`a leased adhoc record also present in ${sib} is a dead duplicate and is not counted`, (t) => {
     const { env, pipelineDir } = setup(t);
@@ -425,13 +460,13 @@ test('grimm-shaped queue: many stale copies and a few live drafts leave the work
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the eighth live record fills the limit');
 });
 
-test('the same name in done (not a dead-duplicate directory) still counts', (t) => {
+test('a same-named done copy with no timestamps on either side makes the adhoc record a duplicate (not a newer attempt)', (t) => {
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'done', 'dup', {});
   const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held_counted, 1);
-  assert.equal(duplicates_ignored, 0);
+  assert.equal(held_counted, 0);
+  assert.equal(duplicates_ignored, 1);
 });
 
 test('a leased drafting record with a same-named needs-clarification file still counts', (t) => {

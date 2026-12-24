@@ -50,6 +50,8 @@ function claimDirs(pipelineDir) {
 
 // Sibling queues whose presence of the same file name marks an adhoc/pending record as a dead duplicate (the work already left or stopped).
 const DEAD_DUPLICATE_DIRS = ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-outbox'];
+// The folders countHeldTasks looks in for a copy of a held adhoc/pending name: the dead-duplicate folders plus done/ and node-undeliverable/. Kept apart from DEAD_DUPLICATE_DIRS, which also drives isDeadDuplicate and heldTaskIds; done/ holds thousands of records, so countHeldTasks checks names by existence and never lists or reads that folder.
+const COUNT_COPY_DIRS = [...DEAD_DUPLICATE_DIRS, 'done', 'node-undeliverable'];
 
 // True when queueName (adhoc or pending, relative to <pipelineDir>/queue) holds a record fileName whose exact name also exists in one of DEAD_DUPLICATE_DIRS.
 // drafting/<worker> records are never dead. A missing sibling directory counts as empty; other read errors throw.
@@ -137,36 +139,28 @@ function stampOf(record, field) {
   const t = Date.parse(record[field]);
   return Number.isFinite(t) ? t : NaN;
 }
-// The newest claimedAt and the newest createdAt among the copies of one file name in the terminal queues (needs-clarification, blocked, node-sent, node-refused, node-outbox, the
-// same DEAD_DUPLICATE_DIRS list). The map is keyed by FILE NAME, like isDeadDuplicate; a copy whose record is unreadable still marks the name as present.
-function buildTerminalStamps(pipelineDir) {
+// The newest claimedAt and the newest createdAt among the copies of one file name in COUNT_COPY_DIRS. A copy whose record is unreadable still marks the name as present, with no stamps.
+// Stamps of the copies of one file name in COUNT_COPY_DIRS: one existence check per folder, and a parse only for a copy that exists. undefined when no copy exists.
+function terminalStampsFor(pipelineDir, fileName) {
   const queue = path.join(pipelineDir, 'queue');
-  const map = new Map();
-  for (const dir of DEAD_DUPLICATE_DIRS) {
-    let entries;
+  let found = false;
+  const cur = { claimedAt: NaN, createdAt: NaN };
+  for (const dir of COUNT_COPY_DIRS) {
+    const file = path.join(queue, dir, fileName);
+    if (!fs.existsSync(file)) continue;
+    found = true;
+    let record = null;
     try {
-      entries = fs.readdirSync(path.join(queue, dir), { withFileTypes: true });
+      record = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch (e) {
-      if (e.code === 'ENOENT') continue;
-      throw e;
+      // unreadable: the name still counts as present, with no stamps
     }
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      let record = null;
-      try {
-        record = JSON.parse(fs.readFileSync(path.join(queue, dir, entry.name), 'utf8'));
-      } catch (e) {
-        // unreadable: the name still counts as present, with no stamps
-      }
-      const cur = map.get(entry.name) || { claimedAt: NaN, createdAt: NaN };
-      const claimed = stampOf(record, 'claimedAt');
-      const created = stampOf(record, 'createdAt');
-      if (Number.isFinite(claimed) && !(claimed <= cur.claimedAt)) cur.claimedAt = claimed;
-      if (Number.isFinite(created) && !(created <= cur.createdAt)) cur.createdAt = created;
-      map.set(entry.name, cur);
-    }
+    const claimed = stampOf(record, 'claimedAt');
+    const created = stampOf(record, 'createdAt');
+    if (Number.isFinite(claimed) && !(claimed <= cur.claimedAt)) cur.claimedAt = claimed;
+    if (Number.isFinite(created) && !(created <= cur.createdAt)) cur.createdAt = created;
   }
-  return map;
+  return found ? cur : undefined;
 }
 // True when this adhoc/pending record is a NEWER attempt than every terminal copy of its name: they have the same field (claimedAt, else createdAt) readable on both sides and
 // the record's is strictly later. Anything else (equal, older, or not comparable) means the terminal copy is the same or a later attempt, so the record is a dead duplicate.
@@ -181,7 +175,6 @@ function isNewerAttempt(record, terminal) {
 // duplicate (duplicates_ignored) unless it is a newer attempt than that copy (isNewerAttempt, a requeue after a block). drafting/<worker> records are never dead. A drafting record
 // whose deferUntil is still in the future is skipped from every count (FF-1). Returns { held_total, held_counted, duplicates_ignored }; held_total counts every leased record.
 function countHeldTasks(pipelineDir, nodeId) {
-  const terminalStamps = buildTerminalStamps(pipelineDir);
   let held_total = 0;
   let held_counted = 0;
   let duplicates_ignored = 0;
@@ -208,7 +201,7 @@ function countHeldTasks(pipelineDir, nodeId) {
       }
       if (!record || record.leasedTo !== nodeId) continue;
       held_total += 1;
-      const terminal = queueName === 'adhoc' || queueName === 'pending' ? terminalStamps.get(name) : undefined;
+      const terminal = queueName === 'adhoc' || queueName === 'pending' ? terminalStampsFor(pipelineDir, name) : undefined;
       if (terminal !== undefined && !isNewerAttempt(record, terminal)) duplicates_ignored += 1;
       else held_counted += 1;
     }
