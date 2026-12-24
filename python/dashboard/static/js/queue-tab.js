@@ -49,7 +49,11 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
     const opts = { method: 'POST' };
     const sendBody = taskActionBody(body, project);
     if (sendBody) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = JSON.stringify(sendBody); }
-    const res = await fetch(`/api/task/${state}/${encodeURIComponent(id)}/${action}`, opts);
+    // The adhoc archive takes its project in the query string (the body also carries it, for the other actions).
+    const url = (state === 'adhoc' && action === 'archive')
+      ? `/api/task/adhoc/${encodeURIComponent(id)}/archive?project=${encodeURIComponent(project)}`
+      : `/api/task/${state}/${encodeURIComponent(id)}/${action}`;
+    const res = await fetch(url, opts);
     if (!res.ok) {
       let errorMessage;
       try {
@@ -79,6 +83,7 @@ async function postTaskAction(state, id, action, confirmMessage, body, project) 
         showToast(done.dependentsReleased ? `Archived '${id}'. Released: ${shown}.` : `Archived '${id}'. ${done.dependents.length} task(s) wait on it and keep waiting: ${shown}. Change what they wait on from their own Waits on... button.`, 'info');
       }
     }
+    if (state === 'adhoc' && typeof renderAdhocTasksTab === 'function') { await renderAdhocTasksTab(); return; }   // adhoc rows live on the Adhoc Tasks tab
     await (activeTab === state ? renderQueueTab(state) : renderMain());   // the Work queue page's row buttons come through here too
   } catch (e) {
     showToast(`Could not ${action} '${id}': ${e.message}`, 'error');

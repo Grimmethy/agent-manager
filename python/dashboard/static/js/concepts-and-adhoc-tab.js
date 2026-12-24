@@ -31,7 +31,7 @@ function renderAdhocTasksTable(main, tasks, deps, opts = {}) {
     const repoCell = `<td><span class="chip">${deps.escapeHtml(repoName)}</span></td>`;
     const isOwnProject = !activeProject || t.project === activeProject;
     const actionCell = isOwnProject
-      ? `<td><button data-adhoc-action="${deps.escapeAttr(t.id)}" data-action="view">View</button></td>`
+      ? `<td><button data-adhoc-action="${deps.escapeAttr(t.id)}" data-action="view">View</button> <span class="adhoc-reject-cell"><button class="secondary" data-action="archive" data-adhoc-reject="${deps.escapeAttr(t.id)}">Reject</button></span></td>`
       : `<td><button class="is-disabled" disabled>switch project to act</button></td>`;
     return `<tr class="${rowClass}" data-id="${deps.escapeAttr(t.id)}">
       ${projectCell}${repoCell}<td>${deps.escapeHtmlBright(t.title)}${excerptHtml}${dependsHtml}${typeof principlesCardHtml === 'function' ? principlesCardHtml(t) : ''}</td>
@@ -53,6 +53,41 @@ function renderAdhocTasksTable(main, tasks, deps, opts = {}) {
   main.innerHTML = `<table><thead><tr><th>Project</th><th>Repo</th><th>Title</th><th>State</th><th>Created</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>${banner}${footer}`;
   main.querySelectorAll('tr.clickable').forEach(row => {
     row.onclick = () => deps.openTaskAnywhere(row.dataset.id);
+  });
+  wireAdhocRejectButtons(main, tasks);
+}
+
+// Reject on an own-project adhoc row: the first tap swaps in the shared reason box (rejectBoxHtml, queue-tab.js).
+// Send confirms and archives through postTaskAction('adhoc', id, 'archive'); Cancel puts the Reject button back.
+// A task with dependents gets a warning in the confirm text only -- it never blocks the archive.
+function wireAdhocRejectButtons(main, tasks) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  main.querySelectorAll('[data-adhoc-reject]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const id = btn.dataset.adhocReject;
+      const cell = btn.closest('.adhoc-reject-cell');
+      if (!cell || typeof rejectBoxHtml !== 'function') return;
+      cell.innerHTML = rejectBoxHtml(id);
+      cell.querySelector('.reject-box').onclick = (e) => e.stopPropagation();
+      cell.querySelector('.reject-cancel-btn').onclick = (e) => {
+        e.stopPropagation();
+        cell.innerHTML = `<button class="secondary" data-action="archive" data-adhoc-reject="${escapeAttr(id)}">Reject</button>`;
+        wireAdhocRejectButtons(main, tasks);
+      };
+      cell.querySelector('.reject-send-btn').onclick = (e) => {
+        e.stopPropagation();
+        const t = byId.get(id) || {};
+        const reason = cell.querySelector('.reject-reason').value;
+        const dependents = Array.isArray(t.dependents) ? t.dependents : [];
+        let msg = `Reject adhoc task '${id}'? It will be archived to queue/done/_archived_no_action.`;
+        if (dependents.length) {
+          const shown = dependents.slice(0, 3).join(', ') + (dependents.length > 3 ? ` and ${dependents.length - 3} more` : '');
+          msg += `\n\n${dependents.length} task(s) wait on '${id}' and keep waiting: ${shown}.`;
+        }
+        postTaskAction('adhoc', id, 'archive', msg, rejectBody(reason), t.project);
+      };
+    };
   });
 }
 
