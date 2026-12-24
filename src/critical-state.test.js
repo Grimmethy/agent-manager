@@ -174,6 +174,55 @@ test('setCritical, clearCritical and clearIfTaskFinished each add exactly one lo
   check(got[0], ['adhoc-log-2', null, null]);
 }));
 
+// criticalTaskIsWorkable: every fixture is a temp pipeline dir; the live pipeline is never read.
+function taskFixture(files) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-workable-'));
+  for (const [folder, id, record] of files) {
+    fs.mkdirSync(path.join(pipe, 'queue', folder), { recursive: true });
+    fs.writeFileSync(path.join(pipe, 'queue', folder, `${id}.json`), typeof record === 'string' ? record : JSON.stringify(record));
+  }
+  return pipe;
+}
+const CRIT = { type: 'task', id: 'adhoc-crit-1' };
+for (const folder of ['blocked', 'done', 'approved', 'drafting']) {
+  test(`criticalTaskIsWorkable: a critical task in queue/${folder} is not workable`, () => {
+    const pipe = taskFixture([[folder, 'adhoc-crit-1', { id: 'adhoc-crit-1' }]]);
+    assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'not-workable' });
+  });
+}
+for (const folder of ['pending', 'adhoc', 'review']) {
+  test(`criticalTaskIsWorkable: a free critical task in queue/${folder} is workable`, () => {
+    const pipe = taskFixture([[folder, 'adhoc-crit-1', { id: 'adhoc-crit-1' }]]);
+    assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
+  });
+}
+for (const [label, extra] of [['claimed', { claimedBy: 'lane-1' }], ['leased', { leasedBy: 'lane-1' }], ['held', { held: true }]]) {
+  test(`criticalTaskIsWorkable: a ${label} critical task in queue/pending is not workable`, () => {
+    const pipe = taskFixture([['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', ...extra }]]);
+    assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'not-workable' });
+  });
+}
+test('criticalTaskIsWorkable: a blocked critical task whose dependsOn task is in queue/pending is workable', () => {
+  const pipe = taskFixture([
+    ['blocked', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['adhoc-dep-1'] }],
+    ['pending', 'adhoc-dep-1', { id: 'adhoc-dep-1' }],
+  ]);
+  assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
+});
+test('criticalTaskIsWorkable: an unreadable critical record gives reason unreadable', () => {
+  const pipe = taskFixture([['pending', 'adhoc-crit-1', '{broken']]);
+  assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'unreadable' });
+});
+test('criticalTaskIsWorkable: a damaged critical-state file gives reason unreadable', () => withInstances((dir) => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-pipe-'));
+  fs.writeFileSync(path.join(dir, cs.FILE_NAME), '{broken');
+  assert.deepEqual(cs.criticalTaskIsWorkable(pipe, 'adhoc-x-1'), { workable: false, reason: 'unreadable' });
+}));
+test('criticalTaskIsWorkable: a task in no queue folder is not workable', () => {
+  const pipe = taskFixture([]);
+  assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'not-workable' });
+});
+
 test('compareCritical: critical first, no difference otherwise', () => {
   assert.deepEqual([cs.compareCritical(true, false), cs.compareCritical(false, true), cs.compareCritical(true, true), cs.compareCritical(false, false)], [-1, 1, 0, 0]);
 });

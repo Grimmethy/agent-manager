@@ -142,12 +142,16 @@ function writeList(items, pipelineDir) {
 }
 
 // -> every critical item [{ type, id, setAt, setBy, project }], in the order added; [] when there is no file, it cannot be read, or nothing in it is valid.
-function readCriticalList(pipelineDir) {
+// -> { items, unreadable }: items as readCriticalList; unreadable = null, or 'unreadable' when the file exists but cannot be read or parsed (only a
+// missing file is "nothing critical"). criticalTaskIsWorkable reads this so a damaged file is reported, not mistaken for an empty slot.
+function readCriticalState(pipelineDir) {
   let stored;
   try {
     const s = JSON.parse(fs.readFileSync(statePath(pipelineDir), 'utf8'));
     stored = (Array.isArray(s && s.items) ? s.items : [s]).filter(isItem);
-  } catch { return []; }   // nothing critical
+  } catch (err) {
+    return { items: [], unreadable: err && err.code === 'ENOENT' ? null : 'unreadable' };
+  }
   let found = false;
   const items = stored.map((s) => {
     if (s.project !== undefined || s.type !== 'task') return toItem(s);
@@ -159,7 +163,12 @@ function readCriticalList(pipelineDir) {
   if (found) {
     try { writeList(items, pipelineDir); } catch { /* keep the answer for this read */ }
   }
-  return items;
+  return { items, unreadable: null };
+}
+
+// -> every critical item [{ type, id, setAt, setBy, project }], in the order added; [] when there is no file, it cannot be read, or nothing in it is valid.
+function readCriticalList(pipelineDir) {
+  return readCriticalState(pipelineDir).items;
 }
 
 // -> the first critical item, or null when nothing is critical. For callers that act on one item.
@@ -276,6 +285,57 @@ function compareCriticalRank(aRank, bRank) {
   return aRank < bRank ? -1 : 1;
 }
 
+// Queue folders a critical task can sit in. A copy in one of FREE_FOLDERS is claimable unless something holds it.
+const WORK_FOLDERS = ['blocked', 'done', 'approved', 'drafting', 'pending', 'adhoc', 'review'];
+const FREE_FOLDERS = ['pending', 'adhoc', 'review'];
+
+// -> the parsed record, null when this folder has no such file, or 'unreadable' when the file exists but cannot be read or is not a JSON object.
+function readQueueRecord(pipelineDir, folder, id) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(pipelineDir, 'queue', folder, `${id}.json`), 'utf8');
+  } catch (err) {
+    return err && err.code === 'ENOENT' ? null : 'unreadable';
+  }
+  try {
+    const record = JSON.parse(raw);
+    return record && typeof record === 'object' && !Array.isArray(record) ? record : 'unreadable';
+  } catch { return 'unreadable'; }
+}
+
+// A claim, a lease or a hold on the record: a lane may not take the task.
+const isHeld = (record) => !!(record.claimedBy || record.leasedBy || record.leaseUntil || record.held || record.hold);
+
+// Is the critical task (slot = { type, id }, or the id string) free for a lane to take? -> { workable, reason }, reason 'workable' | 'not-workable' |
+// 'unreadable'. A copy in pending, adhoc or review that nothing holds is workable. A blocked copy is workable only when one of its dependsOn tasks is
+// in queue/pending. Anything else (blocked, done, approved, drafting, claimed, leased or held) is not workable. A damaged record is 'unreadable'.
+function criticalTaskIsWorkable(pipelineDir, slot) {
+  // A damaged critical-state file is 'unreadable' too: it cannot say what is critical, so the slot cannot be trusted as empty.
+  if (readCriticalState(pipelineDir).unreadable) return { workable: false, reason: 'unreadable' };
+  const id = typeof slot === 'string' ? slot : (slot && slot.id);
+  if (!id || typeof id !== 'string') return { workable: false, reason: 'not-workable' };
+  const copies = [];
+  for (const folder of WORK_FOLDERS) {
+    const record = readQueueRecord(pipelineDir, folder, id);
+    if (record === 'unreadable') return { workable: false, reason: 'unreadable' };
+    if (record) copies.push({ folder, record });
+  }
+  if (!copies.length) return { workable: false, reason: 'not-workable' };
+  if (copies.every((c) => FREE_FOLDERS.includes(c.folder) && !isHeld(c.record))) return { workable: true, reason: 'workable' };
+  if (copies.every((c) => c.folder === 'blocked' && !isHeld(c.record))) {
+    for (const c of copies) {
+      const deps = Array.isArray(c.record.dependsOn) ? c.record.dependsOn : [];
+      for (const dep of deps) {
+        if (typeof dep !== 'string') continue;
+        const pendingDep = readQueueRecord(pipelineDir, 'pending', dep);
+        if (pendingDep === 'unreadable') return { workable: false, reason: 'unreadable' };
+        if (pendingDep) return { workable: true, reason: 'workable' };
+      }
+    }
+  }
+  return { workable: false, reason: 'not-workable' };
+}
+
 const isOpen = (pipelineDir, id) => OPEN_FOLDERS.some((folder) => fs.existsSync(path.join(pipelineDir, 'queue', folder, `${id}.json`)));
 
 // 'done' = finished (merged, or closed with nothing to merge), 'open' = not finished, null = this pipeline has no record of it.
@@ -390,6 +450,6 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   return 2;
 }
 
-module.exports = { readCritical, readCriticalList, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+module.exports = { readCritical, readCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
 
 if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));
