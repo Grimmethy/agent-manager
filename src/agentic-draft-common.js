@@ -27,6 +27,7 @@ const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
 const { assertOwnsPlan } = require('./adhoc-root-check.js');
+const { priorFeedbackBlock } = require('./lib/prior-feedback-block.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
@@ -86,13 +87,7 @@ function runGit(args, cwd) {
 
 // Renders the prior-review-rejection block for an implement prompt, if any.
 function priorRejectionBlock(task) {
-  const feedback = Array.isArray(task.priorRejectionFeedback) ? task.priorRejectionFeedback : [];
-  if (feedback.length === 0) return '';
-  return [
-    `HARD CONSTRAINT -- this task has been attempted ${feedback.length} time(s) and rejected each time. You MUST NOT repeat the same approach. Address each rejection below:`,
-    ...feedback.map((r, i) => `  ${i + 1}. ${r}`),
-    '',
-  ].join('\n');
+  return priorFeedbackBlock(task, 'implement');
 }
 
 // Renders the grounded-only retry block: lists the repo-relative files an implement pass
