@@ -12,6 +12,65 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { postJson, OLLAMA_ERROR_CODES } = require('./ollama-http.js');
 
+// --- HTTP 429: plan-limit vs rate-limit retry policy (stubbed HTTP layer, no live Ollama) ---
+test('429 with a plan limit body: one attempt, classified plan-limit, no retry', async () => {
+  let hits = 0;
+  await withServer(
+    (req, res) => {
+      hits += 1;
+      req.on('data', () => {});
+      req.on('end', () => { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end('{"error":"You have reached your plan limit"}'); });
+    },
+    async (base) => {
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000),
+        (e) => e.statusCode === 429 && e.classification === 'plan-limit',
+      );
+      assert.equal(hits, 1, 'a plan-limit 429 must not be retried');
+    }
+  );
+});
+
+test('generic 429: 3 attempts total with a 2s wait between them, then rethrows as rate-limit', async () => {
+  let hits = 0;
+  await withServer(
+    (req, res) => {
+      hits += 1;
+      req.on('data', () => {});
+      req.on('end', () => { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end('{"error":"too many requests"}'); });
+    },
+    async (base) => {
+      const started = Date.now();
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000),
+        (e) => e.statusCode === 429 && e.classification === 'rate-limit',
+      );
+      assert.equal(hits, 3, 'MAX_RATE_LIMIT_RETRIES = 3 attempts in total');
+      assert.ok(Date.now() - started >= 4000, 'two 2000ms waits between three attempts');
+    }
+  );
+});
+
+test('429 then 200: the rate-limit retry succeeds on attempt 2', async () => {
+  let hits = 0;
+  await withServer(
+    (req, res) => {
+      hits += 1;
+      const attempt = hits;
+      req.on('data', () => {});
+      req.on('end', () => {
+        if (attempt === 1) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end('{"error":"busy"}'); return; }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      assert.deepEqual(await postJson(`${base}/api/generate`, { a: 1 }, 5000), { ok: true });
+      assert.equal(hits, 2);
+    }
+  );
+});
+
 function withServer(handler, fn) {
   return new Promise((resolve, reject) => {
     const server = http.createServer(handler);

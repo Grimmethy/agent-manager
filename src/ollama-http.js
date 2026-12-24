@@ -48,6 +48,7 @@
 // restart the affected lane -- do NOT bypass the arbiter.
 
 const http = require('http');
+const { logPipelineEvent } = require('./pipeline-history.js');
 
 // 2026-09-08, Second Brain [[dspy]] research applied (dspy/utils/exceptions.py's LMError
 // hierarchy -- LMTimeoutError, LMRateLimitError, ContextWindowExceededError, etc. -- each
@@ -216,6 +217,22 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
 const MAX_429_ATTEMPTS = 5;
 const BASE_429_DELAY_MS = 1000;
 
+// Per-class 429 policy (task: classify 429 as rate-limit or plan-limit). A 'rate-limit' 429 is retried up to MAX_RATE_LIMIT_RETRIES total attempts with a fixed
+// RATE_LIMIT_WAIT_MS one-shot wait between them. A 'plan-limit' 429 (body contains 'plan limit') is not transient: it is never retried and is not
+// counted as a failure; the caller must defer the task. Every outcome is logged with logPipelineEvent (type 'ollama-429').
+const RATE_LIMIT_WAIT_MS = 2000;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const PLAN_LIMIT_PATTERN = /plan limit/i;
+function classify429(err) {
+  return PLAN_LIMIT_PATTERN.test(String((err && err.message) || '')) ? 'plan-limit' : 'rate-limit';
+}
+function bodyPreview(err) {
+  return String((err && err.message) || '').slice(0, 200);
+}
+function log429(outcome, fields) {
+  logPipelineEvent(process.env.AGENT_MANAGER_PIPELINE_DIR, 'ollama-429', { outcome, ...fields });
+}
+
 // The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
 // AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
 function defaultLeaseClass(env = process.env) {
@@ -244,7 +261,7 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
     }
     return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts);
   };
-  return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
+  return retryOn429(baseCall, MAX_RATE_LIMIT_RETRIES, RATE_LIMIT_WAIT_MS);
 }
 
 // Retry a postJsonInner call on HTTP 429 with exponential backoff. Non-429 errors are
@@ -258,15 +275,27 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      return await call();
+      const result = await call();
+      if (attempt > 0) log429('rate-limit-recovered', { attempt: attempt + 1 });
+      return result;
     } catch (err) {
+      if (err && err.statusCode === 429) {
+        err.classification = classify429(err);
+        if (err.classification === 'plan-limit') {
+          // Not transient throttling: no retry and no failure count. The caller defers the task. No deferred QUEUE_STATES value fits this, so a new state is needed to park it (not added here).
+          log429('plan-limit-deferred', { attempt: attempt + 1, statusCode: 429, body: bodyPreview(err) });
+          throw err;
+        }
+      }
       if (err && err.statusCode === 429 && attempt < maxAttempts - 1) {
         lastError = err;
-        const delay = baseDelayMs * Math.pow(2, attempt);
+        log429('rate-limit-retry', { attempt: attempt + 1, statusCode: 429, body: bodyPreview(err) });
+        const delay = baseDelayMs;
         await new Promise((resolve) => setTimeout(resolve, delay));
         // Continue to next iteration (retry).
       } else {
         // Non-429, or last attempt exhausted: propagate the error.
+        if (err && err.statusCode === 429) log429('rate-limit-exhausted', { attempt: attempt + 1, statusCode: 429, body: bodyPreview(err) });
         throw err;
       }
     }
