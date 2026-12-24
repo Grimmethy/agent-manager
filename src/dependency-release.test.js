@@ -43,6 +43,11 @@ const CASES = {
   'dep-archived-no-action': [true, 'done/_archived_no_action', { terminalDisposition: 'superseded' }],
   'dep-hand-merged': [true, 'done', { status: 'done' }],
   'dep-not-built': [false, 'blocked', { status: 'blocked' }],
+  'dep-applied-abandoned': [false, 'done', { terminalDisposition: 'abandoned', history: [{ stage: 'applied', detail: 'agent/x' }, { stage: 'abandoned', detail: 'mistaken mark' }] }],
+  'dep-applied-abandoned-merged': [true, 'done', { terminalDisposition: 'abandoned', mergedAt: '2026-12-13T00:00:00Z', history: [{ stage: 'applied', detail: 'agent/x' }] }],
+  'dep-applied-abandoned-discarded': [true, 'done', { terminalDisposition: 'abandoned', history: [{ stage: 'applied', detail: 'agent/x' }, { stage: 'branch-verdict', detail: 'discard: superseded on main' }] }],
+  'dep-abandoned-never-applied': [true, 'done', { terminalDisposition: 'abandoned', history: [{ stage: 'abandoned', detail: 'no branch' }] }],
+  'dep-applied-abandoned-stacked': [true, 'done', { terminalDisposition: 'abandoned', stacked: { branch: 'agent/x' }, history: [{ stage: 'applied', detail: 'agent/x' }] }],
 };
 const EXPECTED = Object.fromEntries(Object.entries(CASES).map(([id, c]) => [id, c[0]]));
 
