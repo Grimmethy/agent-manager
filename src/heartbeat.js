@@ -23,7 +23,7 @@ const { writeAtomicSync } = require('./atomic-write.js');
 const { releaseOrphanedClaims } = require('./dispatch-claim.js');
 
 // Kind tag on the error writeHeartbeatFile throws for an unapproved currentPass. A caller
-// (draft retry logic) reads err.kind to tell a configuration error from a transient one.
+// (src/configuration-failure.js, read by scripts/local-worker.sh) matches the message text to tell a configuration error from a transient one.
 const CONFIG_ERROR_KIND = 'configuration';
 
 // Approved currentPass values (SHARED CONTRACT, HUB1142). Covers the spec set plus every
