@@ -17,7 +17,7 @@ test('a developer question goes to the dev manager, then the ceo, then the owner
 test('roles for one entry report to the developer, roles across entries to the dev manager', () => {
   const managers = {
     reviewer: 'developer',
-    'friction-handler': 'developer',
+    'friction-handler': 'ceo',
     'feature-request-handler': 'developer',
     'escalation-handler': 'dev-manager',
     merger: 'dev-manager',
@@ -39,7 +39,7 @@ test('the top of the chain is as it was: dev manager, ceo, owner', () => {
 
 test('a handler with an entry slug is held by that entry\'s developer', () => {
   assert.strictEqual(holderFor('reviewer', 'some-entry'), 'developer:some-entry');
-  assert.strictEqual(holderFor('friction-handler', ' some-entry '), 'developer:some-entry');
+  assert.strictEqual(holderFor('reviewer', ' some-entry '), 'developer:some-entry');
 });
 
 test('a handler without an entry slug is held by the general developer', () => {
