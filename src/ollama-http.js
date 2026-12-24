@@ -69,6 +69,7 @@ const OLLAMA_ERROR_CODES = {
   BAD_JSON: 'OLLAMA_BAD_JSON', // 200 response, body didn't parse
   STREAM_ERROR: 'OLLAMA_STREAM_ERROR', // connection dropped mid-body (ECONNRESET/EPIPE/etc.)
   TIMEOUT: 'OLLAMA_TIMEOUT', // socket timeout -- the one with 3 confirmed different root causes this session
+  DEADLINE_MISSING: 'OLLAMA_DEADLINE_MISSING', // strictDeadline set with no deadlineMs: the call never started
   CONNECTION_ERROR: 'OLLAMA_CONNECTION_ERROR', // request-level error before/without a response (ECONNREFUSED/DNS/etc.)
 };
 
@@ -239,9 +240,9 @@ function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, c
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
     if (instancesDir && needsGpuLease(bodyObj)) {
-      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls));
+      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts));
     }
-    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls);
+    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts);
   };
   return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
 }
@@ -274,7 +275,19 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
   throw lastError;
 }
 
-function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls) {
+// One-shot deadline for a whole call (ADR-0024: setTimeout only). Armed at call start and cleared on settle; it fires whatever the socket is doing, so a
+// trickle of bytes cannot keep a call alive past it. Built-in default = the 240_000 ms ceiling both current callers pass (see the timeoutMs note above).
+// A caller overrides it with opts.deadlineMs. With opts.strictDeadline === true and no deadlineMs the call fails at once with OLLAMA_DEADLINE_MISSING,
+// naming the deadlineMs key. That strict mode is off by default.
+const DEFAULT_DEADLINE_MS = 240000;
+function resolveDeadlineMs(opts) {
+  const v = opts && opts.deadlineMs;
+  if (Number.isFinite(v) && v > 0) return v;
+  if (opts && opts.strictDeadline === true) return null;
+  return DEFAULT_DEADLINE_MS;
+}
+
+function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls, opts) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
@@ -292,8 +305,38 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cl
     headers['X-Arbiter-Ticket'] = ticketId;
     headers['X-Arbiter-Class'] = cls;
   }
-  return new Promise((resolve, reject) => {
-    const req = http.request({
+  return new Promise((resolveRaw, rejectRaw) => {
+    // Settle once: every resolve/reject (end, error, timeout, close, deadline) goes through this guard, so the first outcome wins and the deadline is cleared.
+    let settled = false;
+    let timer = null;
+    const resolve = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolveRaw(value); };
+    const reject = (err) => { if (settled) return; settled = true; clearTimeout(timer); rejectRaw(err); };
+    const deadlineMs = resolveDeadlineMs(opts);
+    if (deadlineMs === null) {
+      reject(taggedError('Ollama call has no deadline: opts.deadlineMs is not set and strictDeadline is on (config key: deadlineMs)', OLLAMA_ERROR_CODES.DEADLINE_MISSING, { configKey: 'deadlineMs' }));
+      return;
+    }
+    let req = null;
+    // One-shot deadline (setTimeout, cleared on settle): fires whatever the socket is doing.
+    timer = setTimeout(() => {
+      const err = taggedError(`Ollama request exceeded its ${deadlineMs}ms deadline`, OLLAMA_ERROR_CODES.TIMEOUT, { timeoutMs: deadlineMs, deadline: true });
+      reject(err);
+      if (req) req.destroy(err);
+    }, deadlineMs);
+    // Premature close: the response closed before its 'end' (STREAM_ERROR), or the socket closed with no response at all (CONNECTION_ERROR).
+    // After a normal 'end' both are no-ops, because the settle guard above has already resolved.
+    const watchPrematureClose = (r) => {
+      let gotResponse = false;
+      r.on('response', (res) => {
+        gotResponse = true;
+        res.on('close', () => reject(taggedError('Ollama response closed before end', OLLAMA_ERROR_CODES.STREAM_ERROR)));
+      });
+      r.on('close', () => {
+        if (!gotResponse) reject(taggedError('Ollama socket closed with no response', OLLAMA_ERROR_CODES.CONNECTION_ERROR));
+      });
+    };
+    const requestWatched = (o, cb) => { const r = http.request(o, cb); watchPrematureClose(r); return r; };
+    req = requestWatched({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
