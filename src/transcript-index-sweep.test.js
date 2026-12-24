@@ -245,3 +245,73 @@ test('FF-3: an untagged session writes no Tags line', () => {
   const r = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
   assert.doesNotMatch(fs.readFileSync(r.notePath, 'utf8'), /^Tags:/m);
 });
+
+test('FF-4: a throwing rebuild leaves onTranscriptEnd returning the same status shape as unstubbed', () => {
+  const plain = setup();
+  writeLines(plain.transcriptPath, [userMsg('hello')]);
+  const expected = mod.onTranscriptEnd(plain.transcriptPath, { secondBrainDir: plain.sb, pipelineDir: plain.pipe, now: NOW });
+
+  const stubbed = setup();
+  writeLines(stubbed.transcriptPath, [userMsg('hello')]);
+  const dm = require('./discussed-in-sweep.js');
+  const saved = dm.rebuildDiscussedIn;
+  dm.rebuildDiscussedIn = () => { throw new Error('boom'); };
+  try {
+    const got = mod.onTranscriptEnd(stubbed.transcriptPath, { secondBrainDir: stubbed.sb, pipelineDir: stubbed.pipe, now: NOW });
+    assert.equal(got.status, expected.status);
+    assert.deepEqual(Object.keys(got).sort(), Object.keys(expected).sort());
+    assert.notEqual(got.status, 'error');
+  } finally {
+    dm.rebuildDiscussedIn = saved;
+  }
+});
+
+test('FF-4: one finished session calls the rebuild once with the note path; a dry-run calls it zero times', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [userMsg('hello')]);
+  const dm = require('./discussed-in-sweep.js');
+  const saved = dm.rebuildDiscussedIn;
+  const calls = [];
+  dm.rebuildDiscussedIn = (p) => { calls.push(p); return { status: 'rebuilt', updated: [] }; };
+  try {
+    const res = mod.onTranscriptEnd(transcriptPath, { secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    assert.equal(res.status, 'swept');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0], res.notePath);
+
+    const dry = setup();
+    writeLines(dry.transcriptPath, [userMsg('hello again')]);
+    const dryRes = mod.onTranscriptEnd(dry.transcriptPath, { secondBrainDir: dry.sb, pipelineDir: dry.pipe, now: NOW, dryRun: true });
+    assert.equal(dryRes.status, 'swept');
+    assert.equal(calls.length, 1);
+  } finally {
+    dm.rebuildDiscussedIn = saved;
+  }
+});
+
+test('FF-4: running the hook twice with the gate on leaves linked notes byte-identical', () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [userMsg('please look at the alpha entry')]);
+  fs.mkdirSync(path.join(sb, 'Entries'), { recursive: true });
+  const entry = path.join(sb, 'Entries', 'Alpha.md');
+  fs.writeFileSync(entry, '# Alpha\n\nBody.\n');
+  const linker = path.join(sb, mod.MACHINE_SUBDIR, 'linker.md');
+  fs.mkdirSync(path.dirname(linker), { recursive: true });
+  fs.writeFileSync(linker, 'Worked on [[Alpha]].\n');
+
+  const savedRoot = process.env.SECOND_BRAIN_DIR;
+  const savedGate = process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP;
+  process.env.SECOND_BRAIN_DIR = sb;
+  process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP = '1';
+  try {
+    const opts = { secondBrainDir: sb, pipelineDir: pipe, now: NOW };
+    mod.onTranscriptEnd(transcriptPath, opts);
+    const first = fs.readFileSync(entry, 'utf8');
+    assert.ok(first.includes('- [[linker]]'));
+    mod.onTranscriptEnd(transcriptPath, opts);
+    assert.equal(fs.readFileSync(entry, 'utf8'), first);
+  } finally {
+    if (savedRoot === undefined) delete process.env.SECOND_BRAIN_DIR; else process.env.SECOND_BRAIN_DIR = savedRoot;
+    if (savedGate === undefined) delete process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP; else process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP = savedGate;
+  }
+});

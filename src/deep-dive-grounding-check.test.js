@@ -5,8 +5,11 @@ const assert = require('node:assert/strict');
 
 const {
   runGroundingCheck, checkFabricatedSymbols, parseGroundingVerdict, checkTypeFidelity,
-  detectClaimedKind,
+  detectClaimedKind, setGrepForTesting,
 } = require('./deep-dive-grounding-check.js');
+
+// No test may reach the real repo grep: default to an empty grep here.
+setGrepForTesting(() => []);
 
 // Real incident shape: the draft cites `TextFileConverter`/`ConversionError`, but the
 // real file names the class `TextFileToDocument`.
@@ -70,6 +73,51 @@ test('checkFabricatedSymbols flags a dotted module path whose final segment is a
   assert.equal(r.length, 1);
   assert.equal(r[0].kind, 'import');
   assert.match(r[0].detail, /haystack\.converters\.TextFileConverter/);
+});
+
+test('checkFabricatedSymbols returns regroundable when the final segment exists in the repo', () => {
+  setGrepForTesting(() => [{ file: 'src/utils/helper.js', line: 1, text: 'function helper() {}' }]);
+  try {
+    const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.');
+    assert.equal(r.length, 1);
+    assert.equal(r[0].kind, 'import');
+    assert.equal(r[0].verdict, 'regroundable');
+    assert.equal(r[0].finalSegment, 'helper');
+    assert.equal(r[0].matches.length, 1);
+  } finally {
+    setGrepForTesting(() => []);
+  }
+});
+
+test('checkFabricatedSymbols stays ungrounded when the repo grep finds nothing', () => {
+  const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].verdict, 'ungrounded');
+});
+
+test('checkFabricatedSymbols stays ungrounded when the repo grep throws', () => {
+  setGrepForTesting(() => { throw new Error('boom'); });
+  try {
+    const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.');
+    assert.equal(r.length, 1);
+    assert.equal(r[0].verdict, 'ungrounded');
+    assert.match(r[0].detail, /boom/);
+  } finally {
+    setGrepForTesting(() => []);
+  }
+});
+
+test('checkFabricatedSymbols passes repoRoot through to the grep and stays ungrounded on no hits', () => {
+  let seen = null;
+  const r = checkFabricatedSymbols(task(), 'Defined in `src/utils/helper`.', {
+    grep: (args) => { seen = args; return []; },
+    repoRoot: '/fixture',
+  });
+  assert.equal(seen.repoRoot, '/fixture');
+  assert.equal(seen.query, 'helper');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].kind, 'import');
+  assert.equal(r[0].verdict, 'ungrounded');
 });
 
 test('checkFabricatedSymbols flags a slash-separated file path absent from every real file', () => {
