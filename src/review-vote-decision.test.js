@@ -102,6 +102,14 @@ test('a confident APPROVE approves: verdict text with the first approving respon
   assert.equal(ev.detail, 'votes: 3/3 real');
 });
 
+test('blockedReasons lists each distinct REJECT reason once, and blockedReason keeps the joined string', async () => {
+  const vote = { confident: true, verdict: 'REJECT', votes: Fx.votes(['REJECT', 'REJECT', 'REJECT'], ['REJECT: same', 'REJECT: same', 'REJECT: other']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
+  const ctx = Fx.ctx(vote);
+  const r = await voteDecision.runVoteAndDecide(ctx);
+  assert.deepEqual(r.blockedReasons, ['same', 'other']);
+  assert.equal(r.blockedReason, 'same; other');
+});
+
 test('hard-failed votes are named in the summary', async () => {
   const vote = { confident: true, verdict: 'APPROVE', votes: Fx.votes(['APPROVE', 'APPROVE'], ['a', 'b']), realVoteCount: 2, requestedVotes: 3, voteErrors: ['boom'] };
   const ctx = Fx.ctx(vote);
@@ -113,7 +121,7 @@ test('a confident REJECT blocks with the reasons after each REJECT: marker, and 
   const withReason = { confident: true, verdict: 'REJECT', votes: Fx.votes(['APPROVE', 'REJECT', 'REJECT'], ['ok', 'REJECT: the claim is stale', 'REJECT: other']), realVoteCount: 3, requestedVotes: 3, voteErrors: [] };
   const ctx1 = Fx.ctx(withReason);
   const r1 = await voteDecision.runVoteAndDecide(ctx1);
-  assert.deepEqual(r1, { succeeded: true, verdict: 'blocked', blockedReason: 'the claim is stale; other', blockedStage: 'review', factCheckVerdict: 'flagged' });
+  assert.deepEqual(r1, { succeeded: true, verdict: 'blocked', blockedReason: 'the claim is stale; other', blockedStage: 'review', blockedReasons: ['the claim is stale', 'other'], factCheckVerdict: 'flagged' });
   assert.equal(ctx1.task.reviewProvider, 'local');
   assert.equal(ctx1.task.localVotes, withReason.votes);
   assert.deepEqual(ctx1.outcomes, [{ callId: 'call-vd', outcome: 'rejected', outcomeStage: 'review', outcomeReason: 'the claim is stale; other' }]);
