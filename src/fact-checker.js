@@ -1451,7 +1451,11 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
     // fabrication -- see extractCreateModeTargets' own header for the live incident this
     // fixes. Still recorded in fileChecks (now flagged isCreateTarget) for transparency;
     // only the flag derived from it is suppressed.
-    if (!f.exists && !f.isCreateTarget) {
+    // Step 2 of 4: an absolute path outside the repo that is on disk is not missing; the
+    // resolver only looks inside repoRoot, so it would otherwise be flagged falsely.
+    const { isAbsoluteOutsideRepo, isPresentOnDisk } = require('./outside-repo-path.js');
+    const existsOutsideRepo = isAbsoluteOutsideRepo(f.claimedPath, repoRoot) && isPresentOnDisk(f.claimedPath);
+    if (!f.exists && !f.isCreateTarget && !existsOutsideRepo) {
       flags.push({ type: 'missing-file', detail: f.claimedPath });
     } else if (f.exists && f.resolvedVia && f.resolvedVia !== 'exact') {
       // The file IS real -- it was just cited with a missing/wrong directory prefix
