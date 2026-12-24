@@ -44,19 +44,18 @@ def api_git_record_branch_verdict(branch):
         return jsonify({"succeeded": False, "reason": err}), 400
 
     # Only branches this process itself lists are accepted -- same gate as the merge/discard endpoints (another project: its cached list).
+    listed_head = None  # the listed head a claimed sha did not match
     if scope:
         real, match = branch_projects.find_or_refresh_other_project_branch(scope, branch)
     else:
-        match = next((b for b in list_unmerged_branches(force=False) if b["branch"] == branch), None)
-        # One forced refresh, active project only, on a miss or a claimed-sha mismatch: the cached list can lag a fresh push.
-        # A failed refresh is non-fatal and keeps the cached result.
+        # Serve the last good list at once (stale_ok): no request-time rebuild of the branch list here.
+        match = next((b for b in list_unmerged_branches(stale_ok=True) if b["branch"] == branch), None)
+        # A claimed sha that is not the listed head: the list may be older than a fresh push, so drop the match and let the pending path below
+        # answer from origin's real head (409 for a sha that is not that head, parked with the new head otherwise). Equal, or none claimed: no git call.
         claimed = body.get("sha")
-        if not match or (claimed and claimed != match.get("headSha")):
-            try:
-                match = next((b for b in list_unmerged_branches(force=True) if b["branch"] == branch), None)
-            except Exception as e:
-                import logging
-                logging.getLogger("branch-verdicts").warning(f"[branches] refresh for verdict on {branch} failed (non-fatal): {e}")
+        if match and claimed and claimed != match.get("headSha"):
+            listed_head = match.get("headSha")
+            match = None
     if not match:
         # Check if the branch exists on origin (held hub branch or listing hasn't caught up yet)
         try:
@@ -77,6 +76,9 @@ def api_git_record_branch_verdict(branch):
             return jsonify({"succeeded": True, "recorded": False, "pending": True, "headSha": head_sha,
                             "reason": "branch is on origin but not yet listed after refresh; verdict parked until it appears"}), 200
         except (RuntimeError, OSError):
+            if listed_head:
+                # Listed, but origin did not answer: the claimed sha is still not the known head.
+                return jsonify({"succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": listed_head}), 409
             # Branch doesn't exist on origin, 404 as before
             abort(404, description=f"'{branch}' is not a currently-listed, pushed-but-unmerged agent/* branch")
 
