@@ -88,4 +88,123 @@ function reconcileDuplicates(id, opts) {
   return { action: 'marked', reasonPath, kept: reason.kept, stale: reason.stale, historyEntry: entry };
 }
 
-module.exports = { reconcileDuplicates };
+// Lifecycle rank for choosing which copy to keep. Only pending and review are queue folders in
+// QUEUE_STATES; adhoc and drafting are listed as the contract requires but never appear as copy states.
+const PROGRESS_RANK = { pending: 0, adhoc: 1, drafting: 2, review: 3 };
+
+// Lists one folder. ENOENT is an empty folder; any other failure is reported, never swallowed.
+function listFolder(dir, readdir) {
+  try {
+    return { entries: readdir(dir, { withFileTypes: true }) };
+  } catch (e) {
+    if (e.code === 'ENOENT') return { entries: [] };
+    return { error: e.code || String(e.message) };
+  }
+}
+
+// Like copiesOf, but also finds queue/<state>/<lane>/<id>.json. Each entry carries lane (null when flat).
+// A folder that cannot be listed yields an error entry for every id, because absence cannot be proven.
+function copiesOfWithLanes(pipelineDir, id, opts) {
+  checkId(id);
+  const readdir = (opts && opts.readdir) || fs.readdirSync;
+  const out = [];
+  QUEUE_STATES.forEach((state, order) => {
+    const stateDir = path.join(pipelineDir, 'queue', state);
+    const probe = (file, lane) => {
+      try {
+        const st = fs.statSync(file);
+        out.push({ state, lane, path: file, mtimeMs: st.mtimeMs, order });
+      } catch (e) {
+        if (e.code !== 'ENOENT') out.push({ state, lane, path: file, error: e.code || String(e.message), order });
+      }
+    };
+    probe(path.join(stateDir, `${id}.json`), null);
+    const listing = listFolder(stateDir, readdir);
+    if (listing.error) {
+      out.push({ state, lane: null, path: stateDir, error: listing.error, order });
+      return;
+    }
+    for (const d of listing.entries) {
+      if (!d.isDirectory()) continue;
+      const laneDir = path.join(stateDir, d.name);
+      const laneListing = listFolder(laneDir, readdir);
+      if (laneListing.error) {
+        out.push({ state, lane: d.name, path: laneDir, error: laneListing.error, order });
+        continue;
+      }
+      probe(path.join(laneDir, `${id}.json`), d.name);
+    }
+  });
+  return out;
+}
+
+// Pure: decides from PROGRESS_RANK only, never from mtime. Returns { kept, stale, ambiguous, reason }.
+// kept is null whenever ambiguous is true, and stale is then always empty.
+function planRetirements(copies) {
+  const list = Array.isArray(copies) ? copies : [];
+  if (list.length === 0) return { kept: null, stale: [], ambiguous: false, reason: 'no-copies' };
+  if (list.some((c) => 'error' in c)) return { kept: null, stale: [], ambiguous: true, reason: 'read-error' };
+  if (list.some((c) => !Object.prototype.hasOwnProperty.call(PROGRESS_RANK, c.state))) {
+    return { kept: null, stale: [], ambiguous: true, reason: 'unranked-state' };
+  }
+  const top = Math.max(...list.map((c) => PROGRESS_RANK[c.state]));
+  const tops = list.filter((c) => PROGRESS_RANK[c.state] === top);
+  if (tops.length > 1) return { kept: null, stale: [], ambiguous: true, reason: 'rank-tie' };
+  const kept = tops[0];
+  return { kept, stale: list.filter((c) => c !== kept), ambiguous: false, reason: null };
+}
+
+// Read-only: names every id with two or more copies, or with an error entry (ambiguous), plus its
+// planRetirements result. It archives nothing and writes nothing. complete is false when any folder could
+// not be listed; ids whose only copies sit inside such a folder cannot be named and appear only in unreadable.
+function sweepDuplicates(pipelineDir, opts) {
+  const readdir = (opts && opts.readdir) || fs.readdirSync;
+  const unreadable = [];
+  const names = new Set();
+  let skippedInvalid = 0;
+  const addName = (name) => {
+    if (!name.endsWith('.json')) return;
+    const id = name.slice(0, -5);
+    try {
+      checkId(id);
+      names.add(id);
+    } catch (e) {
+      skippedInvalid += 1;
+    }
+  };
+  QUEUE_STATES.forEach((state) => {
+    const stateDir = path.join(pipelineDir, 'queue', state);
+    const listing = listFolder(stateDir, readdir);
+    if (listing.error) {
+      unreadable.push({ path: stateDir, error: listing.error });
+      return;
+    }
+    for (const d of listing.entries) {
+      if (!d.isDirectory()) {
+        addName(d.name);
+        continue;
+      }
+      const laneDir = path.join(stateDir, d.name);
+      const laneListing = listFolder(laneDir, readdir);
+      if (laneListing.error) {
+        unreadable.push({ path: laneDir, error: laneListing.error });
+        continue;
+      }
+      for (const f of laneListing.entries) {
+        if (!f.isDirectory()) addName(f.name);
+      }
+    }
+  });
+  const sorted = Array.from(names).sort();
+  const records = [];
+  for (const id of sorted) {
+    const copies = copiesOfWithLanes(pipelineDir, id, { readdir });
+    const readable = copies.filter((c) => !('error' in c));
+    const decision = planRetirements(copies);
+    if (readable.length < 2 && !decision.ambiguous) continue;
+    records.push({ id, copies, decision });
+  }
+  return { records, scanned: sorted.length, skippedInvalid, unreadable, complete: unreadable.length === 0 };
+}
+
+module.exports = { reconcileDuplicates, copiesOfWithLanes, planRetirements, sweepDuplicates, PROGRESS_RANK };
