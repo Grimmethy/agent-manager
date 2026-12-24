@@ -72,3 +72,47 @@ test('an HTTP 409 refusal comes back as a refusal with its reason', async () => 
     fs.rmSync(pipelineDir, { recursive: true, force: true });
   }
 });
+
+test('leave with a reason writes one left-alone line, calls no route and leaves the task unchanged', async () => {
+  const task = { id: 'T3', premiumPriority: false };
+  const before = JSON.stringify(task);
+  const hist = fakeHistory();
+  let routeCalls = 0;
+  const routes = {
+    appendHistory: hist.appendHistory,
+    readChain: () => ({ ownerOnlyKinds: [] }),
+    pin: async () => { routeCalls += 1; return { ok: true }; },
+  };
+  const out = await takeAction({ task, action: 'leave', reason: 'the lane is working on it', by: 'dev-manager' }, routes);
+  assert.equal(out.ok, true);
+  assert.equal(out.action, 'leave');
+  assert.equal(routeCalls, 0);
+  assert.equal(hist.calls.length, 1);
+  assert.equal(hist.calls[0].event, 'manager-action-left-alone');
+  assert.equal(hist.calls[0].fields.reason, 'the lane is working on it');
+  assert.equal(JSON.stringify(task), before);
+});
+
+test('leave without a reason is refused as input', async () => {
+  const hist = fakeHistory();
+  const out = await takeAction({ task: { id: 'T4' }, action: 'leave', by: 'dev-manager' }, { appendHistory: hist.appendHistory, readChain: () => ({ ownerOnlyKinds: [] }) });
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'input');
+  assert.equal(hist.calls.length, 1);
+  assert.equal(hist.calls[0].event, 'manager-action-refused');
+});
+
+test('premium on a premium task is refused, names leave, and calls no route', async () => {
+  const hist = fakeHistory();
+  let routeCalls = 0;
+  const routes = {
+    appendHistory: hist.appendHistory,
+    readChain: () => ({ ownerOnlyKinds: [] }),
+    premium: async () => { routeCalls += 1; return { ok: true }; },
+  };
+  const out = await takeAction({ task: { id: 'T5', premiumPriority: true }, action: 'premium', reason: 'r', by: 'dev-manager' }, routes);
+  assert.equal(out.ok, false);
+  assert.equal(out.refusedBy, 'premium-already-set');
+  assert.match(out.reason, /leave/);
+  assert.equal(routeCalls, 0);
+});

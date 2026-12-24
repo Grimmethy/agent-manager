@@ -13,6 +13,7 @@
 
 const fs = require('fs');
 const os = require('os');
+const { isTestFile } = require('./plan-principles.js');
 const path = require('path');
 const { loadPrinciples } = require('./principles.js');
 
@@ -343,10 +344,6 @@ function runPrincipleReview({ task, repoRoot, rawDiff, env = process.env, homeDi
   }
 
   return { findings, checked: findings.map((f) => f.principle), isDraft: loaded.isDraft, problem: null };
-}
-
-function isTestFile(file) {
-  return /(^|\/)[^/]*\.test\.[a-z]+$|(^|\/)tests?\//.test(file);
 }
 
 // The '+' lines of the non-test files in a unified diff: what the change newly adds. Context, removed lines and test fixtures do not count as touching a principle.

@@ -35,7 +35,7 @@ const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 // The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
 const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
 // FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
-const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix.';
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -330,6 +330,20 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
   if (q.holder === 'dev-manager' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
     const wanted = usableDo(reply);
     if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by);
+  }
+  // FF-47: the CEO's answer on a critical stalled task is carried out through the same path. 'none' closes it with its reason; a missing or unusable "do" goes up; owner-only kinds keep the path below (to the owner, never carried out).
+  if (q.holder === 'ceo' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
+    if (reply.do && reply.do.action === 'none') {
+      if (typeof reply.do.reason === 'string' && reply.do.reason.trim()) {
+        questions.decide(task, { action: 'answer', answer: JSON.stringify({ action: 'none', reason: text(reply.do.reason), evidence: found(reply.evidence) }) }, { by });
+        appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
+        return outcomeOf(task, task.question.holder, 'answered');
+      }
+      return stalledUp(task, by, 'none given with no reason', response);
+    }
+    const ceoWanted = usableDo(reply);
+    if (!ceoWanted) return stalledUp(task, by, 'no usable "do" from the ceo', response);
+    return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by);
   }
   if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
   else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;

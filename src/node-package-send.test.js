@@ -591,3 +591,27 @@ test('--archive-no-draft lists undrafted records by default, moves them to node-
   assert.deepEqual(fs.readdirSync(archive).sort(), ['b.json', 'b.json.reason.txt']);
   assert.deepEqual(fs.readdirSync(s.outbox), ['a.json']);
 });
+
+test('the log line after a 409 move names the task id, reason and since-when, and the run still exits 0', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 11, 19, 11, 48, 0);
+  const now = () => t;
+  const post = async (url) => { if (url.endsWith('/undeliverable')) return { status: 200 }; return { status: 409, body: 'no original record for this task' }; };
+  let last;
+  for (let i = 0; i < 5; i++) { last = await run(s, { post, now }); t += 11 * 60 * 1000; }
+  assert.equal(last.code, 0);
+  const errs = last.errs.join('');
+  assert.match(errs, /undeliverable 1: a "HTTP 409 at [^"]*no original record for this task" since 2026-12-19T12:\d\d:00\.000Z/);
+});
+
+test('a run with only skipped no-draft leftovers exits 0 and sends nothing', async () => {
+  const s = setup();
+  put(s, 'a.json', { ...REC('a'), implementResponse: '' });
+  put(s, 'b.json', { ...REC('b'), implementResponse: '   ' });
+  let posts = 0;
+  const r = await run(s, { post: async () => { posts += 1; return { status: 200 }; } });
+  assert.equal(r.code, 0);
+  assert.equal(posts, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 2 });
+});
