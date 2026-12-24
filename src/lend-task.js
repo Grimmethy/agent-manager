@@ -112,49 +112,6 @@ function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '' } = {}) {
   return clearLeasedToInDirs((pipelineDirs || []).filter(Boolean), taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail });
 }
 
-// Heals a record that still names a node while the ledger row for it is no longer 'lent' (expired or returned): clears leasedTo. Runs from
-// the claim path, no timer. Walks both ledger rows and queue records so orphaned record references (where leasedTo has no corresponding ledger row)
-// are also cleared with a 'lease-healed-no-row' history event. Returns the task ids healed.
-function releaseStaleLeasedTo({ pipelineDirs = [], env = process.env } = {}) {
-  const healed = new Map();
-  const dirs = pipelineDirs.filter(Boolean);
-
-  // Walk ledger rows: clear leasedTo where the row is no longer 'lent'.
-  for (const row of listLeases(env)) {
-    if (!row || row.state === 'lent' || !row.taskId || !row.nodeId) continue;
-    const changed = clearLeasedToInDirs(dirs, row.taskId, row.nodeId);
-    if (changed.length) {
-      if (!healed.has(row.taskId)) healed.set(row.taskId, { nodeId: row.nodeId, source: 'ledger' });
-    }
-  }
-
-  // Walk queue records: clear leasedTo where there is no ledger row at all for it.
-  const rows = listLeases(env);
-  const taskIdsWithRows = new Set(rows.map((r) => r.taskId));
-  for (const dir of dirs) {
-    for (const q of QUEUES) {
-      const queueDir = path.join(dir, 'queue', q);
-      let files;
-      try { files = fs.readdirSync(queueDir).filter((f) => f.endsWith('.json')); } catch (e) { continue; }
-      for (const file of files) {
-        const taskId = file.replace(/\.json$/, '');
-        const record = readJson(path.join(queueDir, file));
-        if (!record || typeof record !== 'object' || !record.leasedTo) continue;
-        if (taskIdsWithRows.has(taskId)) continue;
-        // A task a node holds through a LIVE dispatch-queue claim has no lease row by design: its stamp stays while the claim is live (src/dispatch-hold.js).
-        if (hasLiveDispatchClaim(taskId, record.leasedTo, { env })) continue;
-        const nodeId = record.leasedTo;
-        delete record.leasedTo;
-        appendHistoryEvent(record, 'lease-healed-no-row', JSON.stringify({ type: 'lease-healed-no-row', node: nodeId, recordId: taskId }));
-        writeJsonAtomicSync(path.join(queueDir, file), record);
-        if (!healed.has(taskId)) healed.set(taskId, { nodeId, source: 'record' });
-      }
-    }
-  }
-
-  return Array.from(healed.keys());
-}
-
 // P-4 (step 1 of 3): a record that cannot be read, parsed or written is a failure state, not a silent skip. The walk leaves that record as it is,
 // goes on with the next, and returns the failure as `failed: [{ file, reason }]`. The record keeps its lease stamp, so the next heartbeat pass
 // tries it again: that is the retry. Step 2 moves the caller over and passes a non-empty `failed` on.
@@ -283,4 +240,4 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedTo, releaseStaleLeasedToAsync, clearLeasedToInDirs, clearLeasedToInDirsAsync, findRecordFile, main, POST_TIMEOUT_MS };
+module.exports = { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedToAsync, clearLeasedToInDirs, clearLeasedToInDirsAsync, findRecordFile, main, POST_TIMEOUT_MS };
