@@ -348,3 +348,50 @@ test('namedByParent: a parent with no record opens no question and the log line 
   const log = fs.readFileSync(path.join(dir, 'stalled-task-question.log.jsonl'), 'utf8');
   assert.ok(log.includes('"parentNotRead":"GHOST"'));
 })));
+
+test('two different stalls of one task leave one waiting question that names the second stall', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'first reason' });
+  putCritical(stateDir, ['T1']);
+  stall(dir, 'T1', 'blocked', 'first reason');
+  const first = startConsumer(dir);
+  first.handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+  putTask(dir, 'pending', { id: 'T1', title: 'Ship the thing', blockedReason: 'second reason' });
+  stall(dir, 'T1', 'pending', 'second reason');
+  const second = startConsumer(dir);
+  second.handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.ok(open[0].body.includes('second reason'), 'the body names the second stall');
+  assert.ok(open[0].body.includes('Stall key: T1 | pending | second reason'));
+  assert.equal(open[0].stalledTask.stage, 'pending');
+  assert.equal(open[0].stalledTask.reason, 'second reason');
+}));
+
+test('a stall while the first question is in drafting leaves two questions', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', blockedReason: 'first reason' });
+  putCritical(stateDir, ['T1']);
+  stall(dir, 'T1', 'blocked', 'first reason');
+  const first = startConsumer(dir);
+  first.handle.stop();
+  const [held] = openQuestions(dir);
+  const lane = path.join(dir, 'queue', 'drafting', 'worker-1');
+  fs.mkdirSync(lane, { recursive: true });
+  fs.renameSync(path.join(dir, 'queue', 'pending', `${held.id}.json`), path.join(lane, `${held.id}.json`));
+  putTask(dir, 'pending', { id: 'T1', title: 'Ship the thing', blockedReason: 'second reason' });
+  stall(dir, 'T1', 'pending', 'second reason');
+  const second = startConsumer(dir);
+  second.handle.stop();
+  assert.equal(openQuestions(dir).length, 2);
+}));
+
+test('stalls of two tasks leave two questions', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'T1', title: 'First task', blockedReason: 'r1' });
+  putTask(dir, 'blocked', { id: 'T2', title: 'Second task', blockedReason: 'r2' });
+  putCritical(stateDir, ['T1', 'T2']);
+  stall(dir, 'T1', 'blocked', 'r1');
+  stall(dir, 'T2', 'blocked', 'r2');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 2);
+}));
