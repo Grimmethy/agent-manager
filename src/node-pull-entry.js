@@ -229,14 +229,14 @@ function maxTasks(env) {
 
 // The task ids this node already has a copy of, for the claim request's held list: every record in adhoc, pending and each drafting folder, then each terminal folder of DEAD_DUPLICATE_DIRS (a task
 // this node handled before). The registry never offers a task named here again, so a task that came back from this node, was refused or blocked there is not pulled a second time. Ids are file names
-// without .json, each once, in that order, at most `limit` of them (the registry reads at most MAX_HELD_IDS). Missing folders count as empty; never throws.
+// without .json, each once: working claims first, then finished ids newest file first; at most `limit` of them (the registry reads at most MAX_HELD_IDS). When the list is cut, log is called once with one line. Missing folders count as empty; never throws.
+const noop = () => {};
 const MAX_HELD_IDS = 1000;
-function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS) {
+function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS, log = noop) {
   const ids = [];
   const seen = new Set();
   const queue = path.join(String(pipelineDir || ''), 'queue');
-  const dirs = [...claimDirs(pipelineDir), ...DEAD_DUPLICATE_DIRS.map((d) => path.join(queue, d))];
-  for (const dir of dirs) {
+  for (const dir of claimDirs(pipelineDir)) {
     let names;
     try { names = fs.readdirSync(dir); } catch (e) { continue; }
     for (const name of names) {
@@ -245,8 +245,29 @@ function heldTaskIds(pipelineDir, limit = MAX_HELD_IDS) {
       if (seen.has(id)) continue;
       seen.add(id);
       ids.push(id);
-      if (ids.length >= limit) return ids;
     }
+  }
+  const finished = [];
+  for (const d of DEAD_DUPLICATE_DIRS) {
+    const dir = path.join(queue, d);
+    let names;
+    try { names = fs.readdirSync(dir); } catch (e) { names = []; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      let mtime;
+      try { mtime = fs.statSync(path.join(dir, name)).mtimeMs; } catch (e) { mtime = 0; }
+      finished.push({ id: name.slice(0, -5), mtime });
+    }
+  }
+  finished.sort((a, b) => b.mtime - a.mtime || (a.id < b.id ? -1 : 1));
+  for (const row of finished) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    ids.push(row.id);
+  }
+  if (ids.length > limit) {
+    log(`held list cut: ${ids.length} held ids, sent ${limit}`);
+    return ids.slice(0, limit);
   }
   return ids;
 }
