@@ -123,7 +123,7 @@ function appendHistory(file, entry) {
   return true;
 }
 
-// Incoming record (different taskId from the destination's) goes to queue/clash/<taskId>.clash,
+// Incoming record (different content from the destination's) goes to queue/clash/<taskId>.clash,
 // is removed from its source, and a history line is appended to the existing destination record.
 function quarantine(loc, dst, toState, pipelineDir, taskId) {
   const clashDir = path.join(pipelineDir, 'queue', 'clash');
@@ -166,8 +166,9 @@ function move(taskId, toState, opts) {
   }
 
   const existing = readJsonSafe(dst);
-  if (existing && existing.taskId === loc.data.taskId) {
-    // Another writer already placed this same record; drop our duplicate source.
+  if (existing && JSON.stringify(canonical(existing)) === JSON.stringify(canonical(loc.data))) {
+    // Another writer already placed this same record; drop our duplicate source. The whole record is compared, history included:
+    // both files have the same id, so only equal content proves that nothing is lost.
     fs.rmSync(loc.path, { force: true });
     return { moved: false, reason: 'raced' };
   }

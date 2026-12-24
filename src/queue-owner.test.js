@@ -148,3 +148,29 @@ test('update with opts.from and no copy in that state answers not-in-from and ch
   assert.equal(fs.readFileSync(fileAt(p, 'pending', 'T9'), 'utf8'), before);
   assert.equal(countCopies(p, 'T9'), 1);
 });
+
+test('a different record of the same id in the target folder: the source is set aside in clash, never deleted', () => {
+  const event = { at: '2026-12-24T13:00:00Z', stage: 'approved' };
+  for (const source of [{ id: 'X', m: 'reviewed' }, { id: 'X', m: 'other', history: [event] }]) {
+    const p = mkPipeline();
+    put(p, 'review', 'X', source);
+    put(p, 'approved', 'X', { id: 'X', m: 'other' });
+    const r = move('X', 'approved', { pipelineDir: p });
+    assert.equal(r.reason, 'clash');
+    assert.deepEqual(readJson(r.quarantine), source);
+    assert.equal(fs.existsSync(fileAt(p, 'review', 'X')), false);
+    const kept = readJson(fileAt(p, 'approved', 'X'));
+    assert.equal(kept.m, 'other');
+    assert.deepEqual(kept.history.map((h) => h.type), ['clash']);
+  }
+});
+
+test('the same record already in the target folder: raced, and the duplicate source is removed', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'X', { id: 'X', m: 'same' });
+  put(p, 'approved', 'X', { m: 'same', id: 'X' });
+  const r = move('X', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'raced');
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'X')), false);
+  assert.equal(countCopies(p, 'X'), 1);
+});
