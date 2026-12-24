@@ -21,6 +21,8 @@ const DEFAULT_GIVE_UP_AFTER_FAILURES = 20;
 const RECOVERY_FAILURE_THRESHOLD = 3;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
 const RETRY_AFTER_MAX_SEC = 3600;
+// The held-id cap before a registry reply says otherwise: the same value as MAX_HELD_IDS in the daemon entry module beside this file (src/node-pull with an -entry suffix). Kept as a literal so this file does not require that module.
+const HELD_IDS_DEFAULT = 1000;
 // Bound on the claim POST so a stuck server cannot hang a pull forever.
 const CLAIM_TIMEOUT_MS = 30000;
 const SAFETY_RECHECK_MS = 10 * 60 * 1000;
@@ -72,7 +74,7 @@ function resolveDeps(deps = {}) {
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+  return { backoffMs: 0, nextAllowedAt: 0, maxHeldIds: HELD_IDS_DEFAULT, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
 }
 
 // Give-up bound from the nodes config: the top-level "pull" key, {"pull": {"giveUpAfterFailures": N}}, in the file named by AGENT_MANAGER_NODES_CONFIG.
@@ -155,8 +157,14 @@ function recoveryAllowed(state, targetId = null, { now = Date.now(), log = defau
 }
 
 // Applies a registry reply (claim or heartbeat) to the gate: a successful reply clears the flag, then a shuttingDown it names sets it again.
+// The held-id cap a reply advertises: its maxHeldIds when that is a positive integer, else HELD_IDS_DEFAULT (an older registry sends none).
+function heldCapFrom(value) {
+  return Number.isInteger(value) && value > 0 ? value : HELD_IDS_DEFAULT;
+}
+
 function applyRegistryReply(state, body, now = Date.now(), targetId = null) {
   clearOnSuccess(state);
+  state.maxHeldIds = heldCapFrom(body && body.maxHeldIds);
   if (body && body.shuttingDown && typeof body.shuttingDown === 'object') {
     onRegistryEvent(state, { event: 'shutting-down', id: body.shuttingDown.id, at: body.shuttingDown.at }, now, targetId);
   }
@@ -279,7 +287,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
     const classes = Array.isArray(d.classes) ? d.classes : [];
     // The task ids this node already has (held or handled before): the registry never offers them again. An empty or unreadable list is not sent.
     let held = [];
-    try { held = d.heldIds(); } catch (e) { held = []; }
+    try { held = d.heldIds(d.log, state.maxHeldIds ?? HELD_IDS_DEFAULT); } catch (e) { held = []; }
     held = Array.isArray(held) ? held.filter((x) => typeof x === 'string' && x) : [];
     // What the node has in flight and what it ended as blocked: the registry gives back its dispatch claims for any other task. An unreadable or absent in-flight list is not sent (the registry then releases nothing).
     let inflight = null;
@@ -296,10 +304,14 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
       signal: AbortSignal.timeout(CLAIM_TIMEOUT_MS),
     });
     if (!res || !res.ok) {
+      state.maxHeldIds = HELD_IDS_DEFAULT; // a refused claim: the next claim asks for the default cap
       return failure(d, state, `claim request failed with HTTP ${res ? res.status : 'no response'}`);
     }
     const body = await res.json();
-    if (!body || body.ok !== true) return failure(d, state, 'claim response was not ok');
+    if (!body || body.ok !== true) {
+      state.maxHeldIds = HELD_IDS_DEFAULT; // a refused claim: the next claim asks for the default cap
+      return failure(d, state, 'claim response was not ok');
+    }
     state.backoffMs = 0;
     state.consecutiveFailures = 0;
     if (d.wokRecover && typeof d.wokRecover.reset === 'function') d.wokRecover.reset();
@@ -354,7 +366,7 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
   try {
     if (!taskId) return refused('no task id given');
     let held = [];
-    try { held = d.heldIds(); } catch (e) { held = []; }
+    try { held = d.heldIds(d.log, HELD_IDS_DEFAULT); } catch (e) { held = []; }
     if (Array.isArray(held) && held.includes(taskId)) return { taskId, result: 'held', reason: 'already held by this node' };
     claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
     if (!claimUrl) return refused('AGENT_MANAGER_CLAIM_URL is not set');
