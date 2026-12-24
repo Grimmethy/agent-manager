@@ -990,6 +990,12 @@ function applyPlanAcceptanceCriteria(task) {
   if (sandboxFiltered.dropped.length) {
     appendHistoryEvent(task, 'advisory', `dropped ${sandboxFiltered.dropped.length} plan-derived acceptance criterion(s) that need a JS toolchain the draft sandbox does not have: ${sandboxFiltered.dropped.map((c) => c.slice(0, 90)).join(' | ')}`);
   }
+  if (Array.isArray(ac.invented) && ac.invented.length) {
+    appendHistoryEvent(task, 'advisory', `${ac.invented.length} plan-derived acceptance criterion(s) name an identifier that is not in the request, the plan steps or the repo (tagged as invented, none dropped): ${ac.invented.map((c) => c.slice(0, 90)).join(' | ')}`);
+  }
+  if (ac.inventedSkipped) {
+    appendHistoryEvent(task, 'advisory', `invented-identifier check skipped (lookup failed: ${String(ac.inventedSkipped).slice(0, 120)}); plan-derived criteria kept as written`);
+  }
   task.acceptanceCriteria = sandboxFiltered.criteria;
   task.acceptanceCriteriaSource = ac.source;
 }
