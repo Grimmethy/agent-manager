@@ -422,7 +422,51 @@ function release(opts = {}) {
   return moved;
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor };
+// Restarts a stalled-task question: it goes back to the dev manager with the new stage, reason and body. Refused (returns { ok: false, reason } and
+// changes nothing) while a lane holds it in drafting/, or when it is not waiting. The old body is kept as one `Earlier stall:` line after the new body.
+// Never throws.
+function restall(questionId, { stage, reason } = {}, bodyText, opts = {}) {
+  try {
+    if (typeof questionId !== 'string' || !/^question-[a-z0-9-]+$/.test(questionId)) return { ok: false, reason: 'bad id' };
+    const pipelineDir = opts.pipelineDir || defaultPipelineDir();
+    const queue = path.join(pipelineDir, 'queue');
+    for (const lane of laneFolders(queue)) {
+      if (fs.existsSync(path.join(queue, 'drafting', lane, `${questionId}.json`))) return { ok: false, reason: 'a lane holds it (drafting/)' };
+    }
+    for (const dir of PERSON_MOVABLE) {
+      const file = recordPath(pipelineDir, dir, questionId);
+      const { record, error } = readRecord(file);
+      if (error) return { ok: false, reason: `cannot read ${file}: ${error}` };
+      if (!record) continue;
+      const q = record.question;
+      if (q.state !== 'waiting') return { ok: false, reason: `not waiting (${q.state})` };
+      if (!q.stalledTask) return { ok: false, reason: 'not a stalled-task question' };
+      const newStage = need(stage, 'stage');
+      const newReason = need(reason, 'reason');
+      const newBody = need(bodyText, 'body');
+      const holder = nextHolder(q.fromRole);
+      if (!holder) return { ok: false, reason: 'nobody above to ask' };
+      const now = new Date().toISOString();
+      const oldBody = text(record.promptContext && record.promptContext.rawText).replace(/\s+/g, ' ');
+      const keep = oldBody ? `\nEarlier stall: ${oldBody}` : '';
+      record.promptContext = { ...(record.promptContext || {}), rawText: `${newBody}${keep}` };
+      q.stalledTask = { ...q.stalledTask, stage: newStage, reason: newReason };
+      q.holder = holder;
+      q.since = now;
+      delete record.blockedReason;
+      delete record.blockedStage;
+      record.status = 'waiting';
+      appendHistoryEvent(record, 'restalled', `${newStage}: ${newReason}`.slice(0, 200));
+      place(pipelineDir, record, file, opts);
+      return { ok: true };
+    }
+    return { ok: false, reason: 'no such open question' };
+  } catch (e) {
+    return { ok: false, reason: (e && e.message) || String(e) };
+  }
+}
+
+module.exports = { SOURCE, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor, restall };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
