@@ -401,7 +401,7 @@ function sweep(opts = {}) {
 // Never throws; any failure is reported as a status object.
 function onTranscriptEnd(transcriptPath, opts = {}) {
   try {
-    return sweep({
+    const result = sweep({
       transcriptPath,
       repoRoot: opts.repoRoot,
       pipelineDir: opts.pipelineDir,
@@ -410,8 +410,25 @@ function onTranscriptEnd(transcriptPath, opts = {}) {
       now: opts.now,
       privateTopics: opts.privateTopics,
     });
+    // FF-4: rebuild the 'Discussed in' sections only after the FF-2 note is written.
+    if (!opts.dryRun && result.status === 'swept' && result.notePath) {
+      rebuildDiscussedInSafe(result.notePath);
+    }
+    return result;
   } catch (err) {
     return { status: 'error', reason: err.message };
+  }
+}
+
+// Lazily required: discussed-in-sweep.js requires this module, so a top-level require would be a cycle.
+// A failure is logged and never changes the status returned by onTranscriptEnd.
+function rebuildDiscussedInSafe(notePath) {
+  try {
+    const discussedIn = require('./discussed-in-sweep.js');
+    return discussedIn.rebuildDiscussedIn(notePath);
+  } catch (err) {
+    console.log(`discussed-in: rebuild failed: ${err.message}`);
+    return null;
   }
 }
 
