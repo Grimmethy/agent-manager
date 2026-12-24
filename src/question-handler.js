@@ -225,6 +225,19 @@ function refusedUp(task, by, wanted, why) {
   return outcomeOf(task, holder, 'passed-up');
 }
 
+// The stalled task's record as it is now: { premiumPriority } or { error }. Read at the moment of the action, never from an earlier read.
+async function recordNow(stalled, ctx, project) {
+  const find = ctx.find || require('./queue-owner.js').find;
+  let loc;
+  try {
+    loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+  if (!loc || !loc.data || typeof loc.data !== 'object') return { error: 'the stalled task record was not found' };
+  return { premiumPriority: loc.data.premiumPriority === true };
+}
+
 // FF-44: carries out the dev manager's action through takeAction, once, and answers the question with the action, its text, reason and evidence.
 async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   const takeIt = ctx.takeAction || takeAction;
@@ -233,7 +246,17 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   try {
     const makeRoutes = ctx.actionRoutes || require('./manager-action-routes.js').actionRoutes;
     routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
-    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind } }, action: wanted.action, reason: wanted.reason, by }, routes);
+    // The stalled task's record, read now (the moment of the action), so the gate sees its real premium mark. Unreadable: refused, and the gate is not called.
+    const now = await recordNow(stalled, ctx, project);
+    if (now.error) {
+      try {
+        await routes.appendHistory(stalled.id, 'manager-action-refused', { action: wanted.action, by, reason: wanted.reason, result: 'refused', refusedBy: 'record', refusal: `record unreadable: ${now.error}` });
+      } catch {
+        // the question still goes up below, with the reason
+      }
+      return refusedUp(task, by, wanted, `record unreadable: ${now.error}`);
+    }
+    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind }, premiumPriority: now.premiumPriority }, action: wanted.action, reason: wanted.reason, by }, routes);
   } catch (e) {
     return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
   }
