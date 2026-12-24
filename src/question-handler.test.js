@@ -498,13 +498,51 @@ test('a throw goes up with the reason and does not throw out of handleQuestion',
   assert.match(task.question.passes[0].reason, /pin refused: threw: boom/);
 }));
 
-test('a critical question held by the ceo and a non-critical question never call takeAction', () => withModel(undefined, async () => withTrust({}, async () => {
+test('a critical question held by the ceo with a correction calls takeAction once, for the stalled task', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const takes = [];
+  const res = await runActing(task, doReply({ do: { action: 'correction', text: 'fix it', reason: 'why' } }), async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(takes.length, 1);
+  assert.strictEqual(takes[0].task.id, STALL.id);
+  assert.match(takes[0].by, /^ceo \(/);
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.state, 'answered');
+}));
+
+test('a CEO none closes the question with its reason and never calls takeAction', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const takes = [];
+  const res = await runActing(task, doReply({ do: { action: 'none', reason: 'no change needed' } }), async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(res.outcome, 'answered');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.strictEqual(JSON.parse(task.question.answer.text).reason, 'no change needed');
+}));
+
+test('a CEO refusal goes to the owner with the reason', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const res = await runActing(task, doReply({ do: { action: 'pin', text: 'fix it', reason: 'why' } }), async () => ({ ok: false, reason: 'lane is busy' }));
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'owner');
+  assert.match(task.question.passes[0].reason, /pin refused: lane is busy/);
+}));
+
+test('a CEO owner-only kind never calls takeAction and goes to the owner', () => withModel(undefined, async () => withTrust({}, async () => {
+  const task = stalledClaim();
+  task.question.holder = 'ceo';
+  const takes = [];
+  const res = await runActing(task, doReply({ kind: 'money' }), async (a) => { takes.push(a); return { ok: true }; });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'owner');
+})));
+
+test('a CEO question without stalledTask never calls takeAction', () => withModel(undefined, async () => withTrust({}, async () => {
   const takes = [];
   const spy = async (a) => { takes.push(a); return { ok: true }; };
-  const ceoTask = claimed({ ...FILE_Q, fromRole: 'dev-manager' });
-  ceoTask.question.stalledTask = { ...STALL };
-  const ceoRes = await runActing(ceoTask, { kind: 'other', action: 'answer', answer: 'Do it.', basis: 'the record', evidence: 'src/q.js:12', do: { action: 'pin', text: 'x', reason: 'y' } }, spy);
-  assert.strictEqual(ceoRes.outcome, 'answered');
   const plain = claimed(FILE_Q);
   const provider = { call: async () => ({ response: JSON.stringify(doReply()) }) };
   await handleQuestion(plain, { env: pages(), provider, label: 'local-model', takeAction: spy });
