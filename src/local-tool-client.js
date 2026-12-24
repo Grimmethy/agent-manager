@@ -1776,6 +1776,8 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // narrationNudges' own budget -- the two correct unrelated omissions and neither should
   // starve the other's one chance.
   let contextLogNudgeFired = false;
+  // The first (nudged-away) reply, kept so a summary-only retry does not replace the answer the user already saw.
+  let contextLogEarlierAnswer = null;
   const CONTEXT_LOG_NUDGE_MESSAGE = 'You forgot the mandatory CONTEXT-LOG: block. Add it now, at the end of your response.';
 
   for (let turn = 0; turn < maxTurns; turn++) {
@@ -1912,6 +1914,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (contextLogSessionId && !contextLogNudgeFired && turn < maxTurns - 1
           && !content.includes('CONTEXT-LOG:')) {
         contextLogNudgeFired = true;
+        if (content.trim()) contextLogEarlierAnswer = content;
         // Preserve the first reply so the retry builds on the original answer instead
         // of discarding it -- the model already produced real work, keep it in context.
         if (content.trim()) {
@@ -1964,7 +1967,14 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
           && content.trim().length < CHAT_DEGENERATE_ANSWER_MAX_LEN) {
         return runForcedSummaryTurn('degenerate');
       }
-      return withUsage({ response: content, toolCallLog, turnsUsed, toolsDisabled: false });
+      // Chat summary-only retry: when the final reply is only a CONTEXT-LOG block, store the
+      // earlier answer text followed by the block (withUsage extracts the block into the inbox).
+      let finalContent = content;
+      if (contextLogSessionId && contextLogEarlierAnswer && content.includes('CONTEXT-LOG:')
+          && !extractContextLog(content).cleanText.trim()) {
+        finalContent = `${contextLogEarlierAnswer.trim()}\n\n${content.trim()}`;
+      }
+      return withUsage({ response: finalContent, toolCallLog, turnsUsed, toolsDisabled: false });
     }
     const toolLogStart = toolCallLog.length;
     const execT0 = Date.now();
