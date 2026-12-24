@@ -762,13 +762,16 @@ function withGrepDirsHint(tools) {
 
 // readOnlyRoots: sibling repos the implement pass may read but not write -- they are NOT in allowedRoots here (so write_file/edit_file refuse them) and run_bash
 // mounts them read-only.
-function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
-  const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots });
+function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], options = {}) {
+  // Paths this drafting pass has written so far: run_bash uses them to name the covering test files when it refuses a whole-suite command.
+  const changedFiles = [];
+  const noteChanged = (p) => { if (typeof p === 'string' && p && !changedFiles.includes(p)) changedFiles.push(p); };
+  const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots, changedFiles, allowWholeSuite: options.allowWholeSuite === true });
   // A drafting command ends itself only when stuck (runBashTool), so executeToolCalls puts no tool time limit on it: that limit would discard the result of a long test.
   runBash.endsOnlyWhenStuck = true;
   return {
-    write_file: (args) => writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }),
-    edit_file: (args) => editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }),
+    write_file: (args) => { noteChanged(args.path); return writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }); },
+    edit_file: (args) => { noteChanged(args.path); return editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }); },
     run_bash: runBash,
     queue_reviewed_task: (args) => queueReviewedTaskTool(pipelineDir, { title: args.title, description: args.description }),
   };
@@ -1360,7 +1363,7 @@ function repeatedCallTail(log, n) {
   return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
 }
 
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass }) {
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass, allowWholeSuite = false }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1404,7 +1407,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   const toolHandlers = allowWrite
     ? {
       ...buildToolHandlers(readableRoots, pipelineDir, readOnlyRoots),
-      ...(isChatCaller ? buildChatToolHandlers(allowedRoots, pipelineDir, repoRoot) : buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots)),
+      ...(isChatCaller ? buildChatToolHandlers(allowedRoots, pipelineDir, repoRoot) : buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots, { allowWholeSuite })),
     }
     : buildToolHandlers(readableRoots, pipelineDir, readOnlyRoots);
   // 2026-08-24 -- caught live via the Chat panel's first real message: this loop's own
