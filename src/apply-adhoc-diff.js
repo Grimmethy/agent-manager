@@ -650,7 +650,9 @@ function buildDecomposedPlan(task, pipelineDir) {
   // every child reaches done/. See recordApplyOutcome + apply-task.sh for the routing.
   return {
     coordinating: true,
-    reason: `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
+    reason: queued.length === 1
+      ? `Folded down to one task (no hub): ${queued[0].title}`
+      : `Decomposed into ${queued.length} sub-task(s), now coordinating: ${queued.map((t) => t.title).join('; ')}`,
     subTasks: queued.map((t) => ({ id: t.id, title: t.title, status: 'pending' })),
     hubSerial: queued.hubSerial,
     hubLabel: queued.hubLabel,
