@@ -35,10 +35,15 @@ function link(text, name) {
   return `[${cell(text)}](${name})`;
 }
 
-function renderFolder(f, folders) {
+// writtenAt (ms or ISO string, optional): when the page itself is written. When given, "Last written" shows it and the
+// newest change under the folder moves to its own "Newest change" line. Without it the old single line is kept.
+function renderFolder(f, folders, writtenAt) {
+  const head = writtenAt === undefined || writtenAt === null
+    ? [`Last written: ${stamp(f.last)}`]
+    : [`Last written: ${new Date(writtenAt).toISOString()}`, `Newest change: ${stamp(f.last)}`];
   const out = [
     `# ${cell(f.path)}`, '',
-    `Last written: ${stamp(f.last)}`, '',
+    ...head, '',
     link('Machine page', MACHINE_PAGE), '',
     '## Folders', '',
   ];
@@ -131,7 +136,7 @@ function buildMachinePages(entries, options = {}) {
   const pages = [...folders.values()].map((f) => ({
     folder: f.path,
     name: pageName(f.path),
-    content: renderFolder(f, folders),
+    content: renderFolder(f, folders, options.writtenAt),
   }));
 
   const renderMachine = (kept = []) => {
@@ -167,9 +172,27 @@ function buildMachinePages(entries, options = {}) {
 // Writes every page into stateDir (created if missing) and nothing else. Folder pages first, then the machine page,
 // which names each folder page that could not be written and the mtime of the file it kept.
 // options: { writeFile?, rename? } stubs for tests. -> { written, failures, machine }
-async function writeMachinePages(stateDir, model, options = {}) {
+// Writes one page into stateDir through a temp file then a rename. -> null on success, else an error code/message.
+// The old page file stays in place when the write fails. options: { writeFile?, rename? }.
+async function writeOnePage(stateDir, name, content, options = {}) {
   const writeFile = options.writeFile || fs.promises.writeFile;
   const rename = options.rename || fs.promises.rename;
+  const root = path.resolve(stateDir);
+  await fs.promises.mkdir(root, { recursive: true });
+  const target = path.resolve(root, name);
+  if (path.dirname(target) !== root) throw new Error(`page name would leave the state folder: ${name}`);
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, content);
+    await rename(tmp, target);
+    return null;
+  } catch (e) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    return e.code || e.message;
+  }
+}
+
+async function writeMachinePages(stateDir, model, options = {}) {
   const root = path.resolve(stateDir);
   await fs.promises.mkdir(root, { recursive: true });
 
@@ -185,18 +208,7 @@ async function writeMachinePages(stateDir, model, options = {}) {
       return null;
     }
   };
-  const put = async (name, content) => {
-    const target = dest(name);
-    const tmp = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    try {
-      await writeFile(tmp, content);
-      await rename(tmp, target);
-      return null;
-    } catch (e) {
-      await fs.promises.unlink(tmp).catch(() => {});
-      return e.code || e.message;
-    }
-  };
+  const put = (name, content) => writeOnePage(stateDir, name, content, options);
 
   const written = [];
   const failures = [];
@@ -223,4 +235,4 @@ async function writeMachinePages(stateDir, model, options = {}) {
   };
 }
 
-module.exports = { buildMachinePages, writeMachinePages, pageName, MACHINE_PAGE, DEFAULT_BULK_EXTS };
+module.exports = { buildMachinePages, writeMachinePages, writeOnePage, pageName, MACHINE_PAGE, DEFAULT_BULK_EXTS };
