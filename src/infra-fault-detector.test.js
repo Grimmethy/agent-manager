@@ -1,0 +1,72 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { classifySession } = require('./infra-fault-detector.js');
+
+function rec(overrides = {}) {
+  return {
+    toolSessionTelemetry: {
+      toolsEnabled: true,
+      toolClientInitialized: true,
+      toolCallCount: 3,
+      toolResultCount: 3,
+      toolFailureReason: null,
+      ...overrides,
+    },
+  };
+}
+
+test('worker-infra-fault: tools on, client up, zero results', () => {
+  const r = rec({ toolCallCount: 2, toolResultCount: 0, toolFailureReason: 'no-tool-results' });
+  assert.equal(classifySession(r), 'worker-infra-fault');
+});
+
+test('normal: tools on, client up, results returned', () => {
+  assert.equal(classifySession(rec()), 'normal');
+});
+
+test('tools-disabled-intentional: toolsEnabled false', () => {
+  const r = rec({ toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0 });
+  assert.equal(classifySession(r), 'tools-disabled-intentional');
+});
+
+test('contradictory: toolsEnabled false with calls and zero results -> tools-disabled-intentional (rule order)', () => {
+  const r = rec({ toolsEnabled: false, toolCallCount: 2, toolResultCount: 0 });
+  assert.equal(classifySession(r), 'tools-disabled-intentional');
+});
+
+test('open decision pinned: toolsEnabled true, client NOT initialized, zero results -> normal (literal AND)', () => {
+  const r = rec({ toolClientInitialized: false, toolCallCount: 1, toolResultCount: 0 });
+  assert.equal(classifySession(r), 'normal');
+});
+
+test('TypeError: record is null', () => {
+  assert.throws(() => classifySession(null), TypeError);
+});
+
+test('TypeError: toolSessionTelemetry missing', () => {
+  assert.throws(() => classifySession({}), TypeError);
+});
+
+test('TypeError: toolsEnabled is a string', () => {
+  assert.throws(() => classifySession(rec({ toolsEnabled: 'true' })), /toolsEnabled/);
+});
+
+test('TypeError: toolClientInitialized missing', () => {
+  const r = rec();
+  delete r.toolSessionTelemetry.toolClientInitialized;
+  assert.throws(() => classifySession(r), /toolClientInitialized/);
+});
+
+test('TypeError: toolCallCount is a string', () => {
+  assert.throws(() => classifySession(rec({ toolCallCount: '3' })), /toolCallCount/);
+});
+
+test('TypeError: toolResultCount is a string', () => {
+  assert.throws(() => classifySession(rec({ toolResultCount: '0' })), /toolResultCount/);
+});
+
+test('TypeError: toolFailureReason is a number', () => {
+  assert.throws(() => classifySession(rec({ toolFailureReason: 5 })), /toolFailureReason/);
+});
