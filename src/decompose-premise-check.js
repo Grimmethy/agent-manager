@@ -259,12 +259,36 @@ function sentenceAround(text, index) {
   return text.slice(a, b);
 }
 
+// Requeue feedback (promptContext.priorRejectionFeedback) can name the file a corrected
+// citation really points at. Read-only here: this gate never writes the field.
+function feedbackFilePaths(entries) {
+  const out = [];
+  const re = new RegExp(PATH_RE.source, 'g');
+  for (const e of entries) {
+    const text = typeof e === 'string' ? e : (e && typeof e === 'object' ? String(e.text || e.reason || '') : '');
+    let m;
+    while ((m = re.exec(text))) if (!out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+// True when a file the feedback names still contains the cited target: the citation was
+// corrected by the requeue feedback, so it is not a stale premise.
+function relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors }) {
+  for (const fp of feedbackPaths) {
+    const text = textFn(repoRoot, fp);
+    if (typeof text === 'string' && relocateTarget(text, anchors) !== null) return true;
+  }
+  return false;
+}
+
 function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, textFn = readRealFileText, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
   if (!pc.decomposedFrom) return null; // only ever a decompose product -- see header
   const rawText = String(pc.rawText || '');
   const overshootAnchors = anchorsFor(undefined, rawText, task && task.title);
+  const feedbackPaths = feedbackFilePaths(Array.isArray(pc.priorRejectionFeedback) ? pc.priorRejectionFeedback : []);
   if (!rawText || !repoRoot) return null;
 
   // Context from the decomposition: which files this sub-task creates, and which files
@@ -459,7 +483,7 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         continue;
       }
       if (ref.line > lines + LINE_OVERSHOOT_SLACK) {
-        const detail = overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines });
+        const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines });
         if (detail !== null) {
           findings.push({
             kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lines, detail,
@@ -567,7 +591,7 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
       continue;
     }
     if (ref.line > lineCount + LINE_OVERSHOOT_SLACK) {
-      const detail = overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines: lineCount });
+      const detail = relocatedByFeedback(feedbackPaths, { repoRoot, textFn, anchors: overshootAnchors }) ? null : overshootDetail({ text: textFn(repoRoot, resolvedPath || relPath), anchors: overshootAnchors, relPath, resolvedPath, citedLine: ref.line, lines: lineCount });
       if (detail !== null) {
         findings.push({
           kind: 'line-overshoot', relPath, resolvedPath: resolvedPath || undefined, citedLine: ref.line, realLineCount: lineCount, detail,
