@@ -396,6 +396,13 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
     blocked: true,
     reason: 'plan cites missing-file target(s): ' + paths.join(', ') + feedback + (hasHumanDecision(task) ? HUMAN_DECISION_HINT : ''),
     missing: paths,
+    // Records, per missing path, which resolution was attempted, so a stuck block is distinguishable from an unattempted one.
+    attempted: resolvedMissing.map((e) => ({
+      path: e.effectivePath,
+      createIntent: false,
+      correction: Array.isArray(e.candidates) && e.candidates.length > 1 ? 'ambiguous:' + e.candidates.length : 'none',
+      revisionCount,
+    })),
     targetSummary: { create: createPaths, modify: modifyPaths },
   };
 }
