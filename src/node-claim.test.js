@@ -647,3 +647,100 @@ test('dispatch path: a throwing release does not stop the claim', () => {
   assert.ok(r);
   assert.strictEqual(r.task.id, 'free-task');
 });
+
+// Lanes folder (2026-12-24): the hand-out service runs with no pipeline folder in its settings, so the lanes must be judged in the folder they write to,
+// not in <queue dir>/instances. Each case clears AGENT_MANAGER_PIPELINE_DIR and AGENT_MANAGER_INSTANCES_DIR and keeps the queue apart from the lanes folder.
+const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds.js');
+function withLaneFolder(fn) {
+  const keys = ['AGENT_MANAGER_DISPATCH_QUEUE', 'AGENT_MANAGER_INSTANCES_DIR', 'AGENT_MANAGER_PIPELINE_DIR'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const s = setup();
+  const lanes = path.join(s.root, 'lanes');
+  fs.mkdirSync(lanes, { recursive: true });
+  const queueDir = path.join(s.root, 'state');
+  fs.mkdirSync(queueDir, { recursive: true });
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(queueDir, 'dispatch-queue.json');
+  delete process.env.AGENT_MANAGER_INSTANCES_DIR;
+  delete process.env.AGENT_MANAGER_PIPELINE_DIR;
+  try {
+    return fn({ ...s, lanes });
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+// Queue: 'lane-task' claimed by worker-cloud2 two minutes ago, then the unclaimed 'free-task'. The lane file says worker-cloud2 works on lane-task.
+function laneWorld({ pipe, pending, lanes }, now, heartbeatAgoMs) {
+  writeTask(pending, 'lane-task', {}, 200);
+  writeTask(pending, 'free-task', {}, 100);
+  fs.writeFileSync(path.join(lanes, 'worker-cloud2.json'), JSON.stringify({ instanceId: 'worker-cloud2', status: 'working', currentTaskId: 'lane-task', lastHeartbeat: new Date(now - heartbeatAgoMs).toISOString() }));
+  writeQueue([
+    { id: randomUUID(), taskId: 'lane-task', project: pipe, laneTypes: ['node'], size: 'normal', reason: 'r', claimedBy: 'worker-cloud2', claimedAt: new Date(now - 120 * 1000).toISOString(), takenAt: new Date(now - 120 * 1000).toISOString() },
+    { id: randomUUID(), taskId: 'free-task', project: pipe, laneTypes: ['node'], size: 'normal', reason: 'r' },
+  ]);
+}
+const laneOf = (taskId) => require('./dispatch-queue-store.js').readQueue().find((e) => e.taskId === taskId).claimedBy;
+
+test('lanes folder: an entry a lane works on with a fresh heartbeat keeps its claim, and the next unclaimed entry is handed out in the same request', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, 5 * 1000);
+    const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: w.lanes });
+    assert.ok(r);
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2');
+    assert.strictEqual(laneOf('free-task'), 'node-a');
+  });
+});
+
+test('lanes folder: an entry whose lane heartbeat is stale is still taken over', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, (STALE_HEARTBEAT_SECONDS + 60) * 1000);
+    const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: w.lanes });
+    assert.ok(r);
+    assert.notStrictEqual(laneOf('lane-task'), 'worker-cloud2', 'the dead lane loses its claim');
+  });
+});
+
+test('lanes folder: AGENT_MANAGER_INSTANCES_DIR in the settings alone is the lanes folder', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, 5 * 1000);
+    const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: { ...w.env, AGENT_MANAGER_INSTANCES_DIR: w.lanes }, now, readRemote: () => '' });
+    assert.ok(r);
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2');
+  });
+});
+
+test('lanes folder: with no setting and no option the core checkout\'s instances folder is judged (release and claim)', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    writeTask(w.pending, 'free-task', {}, 100);
+    writeQueue([{ id: randomUUID(), taskId: 'free-task', project: w.pipe, laneTypes: ['node'], size: 'normal', reason: 'r' }]);
+    const seen = [];
+    claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', releaseClaims: (o) => { seen.push(o.instancesDir); return 0; } });
+    assert.deepStrictEqual(seen, [path.join(__dirname, '..', 'instances')]);
+  });
+});
+
+test('lanes folder unreadable: no lane-claimed entry is taken, the unclaimed entry is handed out, one line is logged', () => {
+  withLaneFolder((w) => {
+    const now = Date.now();
+    laneWorld(w, now, 5 * 1000);
+    const notDir = path.join(w.root, 'not-a-folder');
+    fs.writeFileSync(notDir, 'x');
+    const lines = [];
+    const orig = process.stderr.write;
+    process.stderr.write = (chunk, ...rest) => { lines.push(String(chunk)); return true; };
+    let r;
+    try {
+      r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: notDir });
+    } finally { process.stderr.write = orig; }
+    assert.ok(r);
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2');
+    assert.strictEqual(lines.length, 1);
+    assert.match(lines[0], /lanes folder unreadable/);
+  });
+});
