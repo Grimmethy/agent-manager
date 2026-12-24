@@ -111,7 +111,7 @@ def questions_page():
 
 @concerns_bp.route("/api/questions", methods=["GET"])
 def questions_list():
-    return jsonify({"questions": _question("list")})
+    return jsonify({"questions": _question("list"), "cases": _question("cases")})
 
 
 def _response_queue():
