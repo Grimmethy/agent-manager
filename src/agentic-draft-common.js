@@ -1010,6 +1010,24 @@ function resolveNeedsHuman(ctx) {
     const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
     const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
     if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    if (premature) {
+      task.prematureStopCount = (Number(task.prematureStopCount) || 0) + 1;
+      appendHistoryEvent(task, 'premature-budget-stop', { taskId: task.id, count: task.prematureStopCount, round: continuations });
+      if (task.prematureStopCount >= 2) {
+        const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- premature budget tags are capped at 2 and are not requeued again; needs a human`;
+        task.blockedStage = 'needs-clarification';
+        task.blockedReason = prematureLimitReason;
+        return {
+          succeeded: true,
+          blocked: true,
+          blockedStage: 'needs-clarification',
+          blockedReason: prematureLimitReason,
+          ...meta,
+          capturedDiff: undefined,
+          needsClarification: true,
+        };
+      }
+    }
     const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       if (!premature) task.agenticContinuationCount = continuations + 1;
