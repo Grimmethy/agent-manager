@@ -461,3 +461,16 @@ test('clarificationHistoryDetail: a credential in the question is redacted befor
   assert.doesNotMatch(out, /hunter2secret/);
   assert.match(out, /redacted/i);
 });
+
+// 2026-12-24: a run_bash call saves the markers its FULL command prints as `prints`; no markers means no key.
+test('summariseToolCalls saves prints from the FULL run_bash command, past the 120-char preview cut', () => {
+  const command = 'printf "%s\\n" ' + 'a'.repeat(130) + ' ; echo GREP_EXIT=$?';
+  const s = summariseToolCalls([{ tool: 'run_bash', args: { command }, result: {} }]);
+  assert.ok(command.length > PREVIEW_CAP);
+  assert.deepEqual(s.calls[0].prints, ['GREP_EXIT']);
+});
+
+test('summariseToolCalls leaves the prints key off a run_bash call that prints no markers', () => {
+  const s = summariseToolCalls([{ tool: 'run_bash', args: { command: 'python3 x.py && grep -n foo bar.js' }, result: {} }]);
+  assert.equal('prints' in s.calls[0], false);
+});
