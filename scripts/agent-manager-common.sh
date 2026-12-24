@@ -493,6 +493,55 @@ mem_pressure_high() {
 # elsewhere in these scripts, so there's no risk of collision.
 SINGLE_FLIGHT_LOCK_FD=200
 
+# Holder record (src/endpoint-lock-holder.js owns the format: <lockfile>.holder.json). Bash only calls it; every helper fails open so a
+# record problem never fails an acquired lock.
+_sf_holder_js() {
+  printf '%s/endpoint-lock-holder.js' "${PACKAGE_SRC_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../src}"
+}
+
+# single_flight_holder_write <lockfile>: records lane (AGENT_MANAGER_INSTANCE_ID), task (AGENT_MANAGER_TASK_ID, else AGENT_MANAGER_TASK), since and the endpoint key.
+single_flight_holder_write() {
+  local lockfile="$1"
+  node -e '
+    const path = require("path");
+    const h = require(process.argv[1]);
+    const { localOllamaLockKey } = require(path.join(path.dirname(process.argv[1]), "lib", "ollama-lock-key.js"));
+    h.writeHolder(process.argv[2], {
+      lane: process.env.AGENT_MANAGER_INSTANCE_ID || "unknown",
+      task: process.env.AGENT_MANAGER_TASK_ID || process.env.AGENT_MANAGER_TASK || "unknown",
+      since: new Date().toISOString(),
+      endpointKey: localOllamaLockKey(process.env),
+    });
+  ' "$(_sf_holder_js)" "$lockfile" 2>/dev/null || printf '[single-flight] could not write holder record for %s\n' "$lockfile" >&2
+  return 0
+}
+
+# single_flight_holder_report <lockfile>: prints who holds the lock, from the record.
+single_flight_holder_report() {
+  local line
+  line="$(node -e '
+    const r = require(process.argv[1]).readHolder(process.argv[2]);
+    if (!r) { console.log("holder unknown"); process.exit(0); }
+    console.log("held by lane=" + r.lane + " task=" + r.task + " since=" + r.since + " endpoint=" + r.endpointKey + " stale=" + r.stale);
+  ' "$(_sf_holder_js)" "$1" 2>/dev/null)" || line="holder unknown"
+  printf '[single-flight] %s\n' "${line:-holder unknown}" >&2
+  return 0
+}
+
+# single_flight_holder_probe_release <lockfile> <url>: one probe of the holder's own endpoint. On connection refused the record is marked stale
+# (and kept) and the flock is released so a dead endpoint does not block other lanes; returns 1 then, else 0.
+single_flight_holder_probe_release() {
+  local out
+  out="$(node -e '
+    require(process.argv[1]).probeHolderEndpoint(process.argv[2], process.argv[3]).then((r) => console.log(r.refused ? "refused" : "ok"), () => console.log("ok"));
+  ' "$(_sf_holder_js)" "$1" "$2" 2>/dev/null)" || return 0
+  if [[ "$out" == "refused" ]]; then
+    eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
 acquire_single_flight_lock() {
   # 2026-08-24 (Grimmethy: "move the user interaction to the highest priority possible...
   # no matter what other tasks may be in queue, if a user interaction shows up, it's
@@ -639,6 +688,13 @@ acquire_single_flight_lock() {
     # first added for).
     eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
     printf '[single-flight] lock acquisition timed out after %ss waiting for lock '\''%s'\'' (never reached the head of the FIFO queue)\n' "$timeout_secs" "${key:-(default)}" >&2
+    single_flight_holder_report "$lockfile"
+    return 1
+  fi
+  single_flight_holder_write "$lockfile"
+  # The holder checks its own endpoint once (only when OLLAMA_URL is set): a refused endpoint marks the record stale and frees the flock.
+  if [[ -n "${OLLAMA_URL:-}" ]] && ! single_flight_holder_probe_release "$lockfile" "$OLLAMA_URL"; then
+    printf '[single-flight] endpoint %s refused; holder marked stale and lock released\n' "$OLLAMA_URL" >&2
     return 1
   fi
   return 0
