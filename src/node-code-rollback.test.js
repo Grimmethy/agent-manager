@@ -397,3 +397,17 @@ test('the restart planned by a rollback starts a new wait: it does not inherit t
   assert.equal(after.stuckAlerted, undefined);
   assert.equal(after.newSha, OLD);
 });
+
+test('a build that finishes 25 minutes after apply, with a pending restart record, does not roll back', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: NEW, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 25 * MIN, fs, env: {} }).decision, 'waiting');
+});
+
+test('past the drain limit with a pending restart record still rolls back as today', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: NEW, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 31 * MIN, fs, env: {} }).decision, 'rollback');
+});
