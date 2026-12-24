@@ -29,6 +29,59 @@ function withServer(handler, fn) {
   });
 }
 
+// --- HTTP 429 policy: 1 request + MAX_RATE_LIMIT_RETRIES (3) retries = exactly 4 requests; rate-limit vs plan-limit classification ---
+const fs429 = require('node:fs');
+const os429 = require('node:os');
+const path429 = require('node:path');
+const { readPipelineHistory } = require('./pipeline-history.js');
+
+function serve429(body) {
+  return (req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(body); });
+  };
+}
+
+test('429 rate-limit: exactly 4 requests (1 + 3 retries), then rethrows classed rate-limit', async () => {
+  let hits = 0;
+  await withServer((req, res) => { hits += 1; serve429('{"error":"too many requests"}')(req, res); }, async (base) => {
+    await assert.rejects(
+      postJson(`${base}/api/generate`, { a: 1 }, 5000),
+      (e) => e.statusCode === 429 && e.rateLimitClass === 'rate-limit',
+    );
+    assert.equal(hits, 4, 'exactly 4 requests: the first plus MAX_RATE_LIMIT_RETRIES = 3 retries');
+  });
+});
+
+test('429 plan-limit: bounded to exactly 4 requests, then rethrown classed plan-limit (the caller defers it)', async () => {
+  let hits = 0;
+  await withServer((req, res) => { hits += 1; serve429('{"error":"You have reached your plan limit"}')(req, res); }, async (base) => {
+    await assert.rejects(
+      postJson(`${base}/api/generate`, { a: 1 }, 5000),
+      (e) => e.statusCode === 429 && e.rateLimitClass === 'plan-limit',
+    );
+    assert.equal(hits, 4, 'a plan-limit 429 is bounded to the same 4 requests');
+  });
+});
+
+test('429 outcomes are logged to pipeline history (type ollama-429) once per outcome; the error body is never logged', async () => {
+  const dir = fs429.mkdtempSync(path429.join(os429.tmpdir(), 'ollama-429-'));
+  const saved = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
+  try {
+    await withServer(serve429('{"error":"You have reached your plan limit"}'), async (base) => {
+      await assert.rejects(postJson(`${base}/api/generate`, { a: 1 }, 5000), (e) => e.rateLimitClass === 'plan-limit');
+    });
+    const outcomes = readPipelineHistory(dir, { type: 'ollama-429' }).map((e) => e.outcome);
+    assert.deepEqual(outcomes, ['rate-limit-retry', 'rate-limit-retry', 'rate-limit-retry', 'plan-limit-deferred']);
+    const raw = fs429.readFileSync(path429.join(dir, 'instances', 'pipeline-history.log'), 'utf8');
+    assert.ok(!raw.includes('plan limit'), 'the 429 body (account or plan details) is never written to the log');
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_PIPELINE_DIR; else process.env.AGENT_MANAGER_PIPELINE_DIR = saved;
+    fs429.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('postJson sends extraHeaders alongside the standard ones', async () => {
   let receivedHeaders = null;
   await withServer(
