@@ -189,6 +189,46 @@ function findDispatchRecord(taskId, { project, pipelineDirs = [] } = {}) {
   return null;
 }
 
+// Pure node-gating predicate shared by the lease scan, the dispatch-queue scan and claimNamed. Returns { ok: true } or { ok: false, reason }.
+// Checks run in this order: question, premium, cloud pass cap (only when ctx.pastCloudCap is a function), node eligibility in filtered dirs, blocked twice,
+// pinned to another worker, stamped-only, classes, dependsOn (skipped when ctx.checkDeps is false; the dispatch path keeps its own dependsOn check after its hub/held rules).
+// ctx: { claimant, pipelineDir, filtered (Set of resolved dirs), domains, sources, allowStacked, skipPremium, classes, stampedOnly, checkDeps = true, pastCloudCap (fn or null) }.
+// It writes nothing.
+function isLendable(task, ctx = {}) {
+  if (!task || typeof task !== 'object') return { ok: false, reason: 'record-missing' };
+  const { claimant, pipelineDir, filtered, domains, sources, allowStacked, skipPremium, classes, stampedOnly, checkDeps = true, pastCloudCap } = ctx;
+  if (task.source === QUESTION_SOURCE) return { ok: false, reason: 'question-stays-on-primary' };
+  if (skipPremium && task.premiumPriority === true) return { ok: false, reason: 'premium-skipped' };
+  if (typeof pastCloudCap === 'function' && task.pinnedWorker !== claimant && pastCloudCap(task)) return { ok: false, reason: 'past-cloud-pass-cap' };
+  if (filtered && filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(task, { pipelineDir, domains, sources, allowStacked, skipPremium })) return { ok: false, reason: 'not-eligible-for-node' };
+  if (nodeBlockedCount(task, claimant) >= MAX_NODE_BLOCKS) return { ok: false, reason: 'node-blocked-twice' };
+  if (task.pinnedWorker && task.pinnedWorker !== claimant) return { ok: false, reason: 'pinned-to-another-worker' };
+  if (stampedOnly && task.pinnedWorker !== claimant) return { ok: false, reason: 'not-stamped-for-node' };
+  if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) return { ok: false, reason: 'class-not-offered' };
+  if (checkDeps && Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) return { ok: false, reason: 'dependency-not-merged' };
+  return { ok: true };
+}
+
+// The one lease-and-stamp write path (claimNext and claimNamed): lend the lease, re-read the record, stamp leasedTo.
+// Returns { ok: true, lease, record } or { ok: false, reason } with reason 'already-leased', 'record-unreadable' or 'stamp-failed'; a lease taken is cancelled on failure.
+function leaseAndStamp(taskId, pipelineDir, claimant, { now, env }) {
+  const lease = lendLease(taskId, claimant, { ttlMs: 3600000, now, env });
+  if (!lease) return { ok: false, reason: 'already-leased' };
+  const file = findRecordFile(pipelineDir, taskId);
+  const record = file ? readJson(file) : null;
+  if (!record || typeof record !== 'object') {
+    cancelLease(taskId, { env });
+    return { ok: false, reason: 'record-unreadable' };
+  }
+  try {
+    writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
+  } catch (e) {
+    cancelLease(taskId, { env });
+    return { ok: false, reason: 'stamp-failed' };
+  }
+  return { ok: true, lease, record };
+}
+
 function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord }) {
   // The same node rules as the lease path (premium knob, filtered pipeline dirs, classes, blocked twice, hub branches): the dispatch queue orders the work, it does not widen what a node may take.
   const filtered = new Set(filteredDirs(env));
@@ -225,12 +265,8 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const { pipelineDir, file, record } = found;
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
-    if (record.source === QUESTION_SOURCE) { giveBack('question-stays-on-primary'); continue; }
-    if (skipPremium && record.premiumPriority === true) { giveBack('premium-skipped'); continue; }
-    if (cloudOnly && record.pinnedWorker !== claimant && pastCloudCap(record)) { giveBack('past-cloud-pass-cap'); continue; }
-    if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(record, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) { giveBack('not-eligible-for-node'); continue; }
-    if (nodeBlockedCount(record, claimant) >= MAX_NODE_BLOCKS) { giveBack('node-blocked-twice'); continue; }
-    if (Array.isArray(classes) && !classes.includes(taskClassOf(record))) { giveBack('class-not-offered'); continue; }
+    const verdict = isLendable(record, { claimant, pipelineDir, filtered, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium, classes, checkDeps: false, pastCloudCap: cloudOnly ? pastCloudCap : null });
+    if (!verdict.ok) { giveBack(verdict.reason); continue; }
     if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) { giveBack('hub-blocked'); continue; }
     if (Array.isArray(held) && held.includes(entry.taskId)) { giveBack('node-holds-it'); continue; }
     if (Array.isArray(record.dependsOn) && record.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) { giveBack('dependency-not-merged'); continue; }
@@ -336,31 +372,20 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         if (!task || typeof task !== 'object') continue;
         const taskId = name.replace(/\.json$/, '');
         if (seen.has(taskId)) continue;
-        if (task.source === QUESTION_SOURCE) {
-          skipped.push({ taskId, reason: 'question-stays-on-primary' });
-          continue;
-        }
-        // Deliberately before seen.add (not after the classes check): an ineligible copy in a filtered dir must not
-        // shadow an eligible same-id record in a later, unfiltered dir.
-        // Premium gate for every pipeline dir (filtered or not), so unfiltered dirs cannot lend premium tasks when the knob is on.
-        if (skipPremium && task.premiumPriority === true) {
-          skipped.push({ taskId, reason: 'premium-skipped' });
-          continue;
-        }
-        if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(task, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) {
-          skipped.push({ taskId, reason: 'not-eligible-for-node' });
+        // isLendable runs the gates in the old inline order. The first three reasons (question, premium, not eligible) are recorded in skipped and come BEFORE seen.add:
+        // an ineligible copy in a filtered dir must not shadow an eligible same-id record in a later, unfiltered dir. Premium is gated in every dir, filtered or not.
+        const verdict = isLendable(task, { claimant, pipelineDir, filtered, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium, classes, stampedOnly });
+        if (!verdict.ok && ['question-stays-on-primary', 'premium-skipped', 'not-eligible-for-node'].includes(verdict.reason)) {
+          skipped.push({ taskId, reason: verdict.reason });
           continue;
         }
         seen.add(taskId);
         if (leasedIds.has(taskId)) continue; // leased (unexpired)
-        if (nodeBlockedCount(task, claimant) >= MAX_NODE_BLOCKS) {
-          skipped.push({ taskId, reason: 'node-blocked-twice' }); // this node reported it blocked twice: another node (or wok) should try
+        if (!verdict.ok) {
+          // Only a node that blocked it twice is recorded (another node or wok should try); pinned, stamped-only, dependsOn and class skips stay silent as before.
+          if (verdict.reason === 'node-blocked-twice') skipped.push({ taskId, reason: 'node-blocked-twice' });
           continue;
         }
-        if (task.pinnedWorker && task.pinnedWorker !== claimant) continue; // pinned to another worker
-        if (stampedOnly && task.pinnedWorker !== claimant) continue; // this claimant takes stamped tasks only
-        if (Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) continue;
-        if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) continue;
         const sticky = Boolean(task.stacked && task.stacked.branch && stickyBranches.has(task.stacked.branch));
         const stamped = Boolean(task.pinnedWorker) && task.pinnedWorker === claimant; // wok stamped this task for this node (src/node-stamp-task.js): it goes first
         list.push({ taskId, pipelineDir, task, sticky, stamped, rank: rankPriorityResolved(task), mtimeMs: mtimeOf(file) });
@@ -397,26 +422,12 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
       heldSkips++;
       continue;
     }
-    const lease = lendLease(c.taskId, claimant, { ttlMs: 3600000, now, env });
-    if (!lease) {
-      skipped.push({ taskId: c.taskId, reason: 'already-leased' }); // lost the race to another claimer
+    const stamped = leaseAndStamp(c.taskId, c.pipelineDir, claimant, { now, env });
+    if (!stamped.ok) {
+      skipped.push({ taskId: c.taskId, reason: stamped.reason }); // already-leased = lost the race to another claimer
       continue;
     }
-
-    const file = findRecordFile(c.pipelineDir, c.taskId);
-    const record = file ? readJson(file) : null;
-    if (!record || typeof record !== 'object') {
-      cancelLease(c.taskId, { env });
-      skipped.push({ taskId: c.taskId, reason: 'record-unreadable' });
-      continue;
-    }
-    try {
-      writeJsonAtomicSync(file, { ...record, leasedTo: claimant });
-    } catch (e) {
-      cancelLease(c.taskId, { env });
-      skipped.push({ taskId: c.taskId, reason: 'stamp-failed' });
-      continue;
-    }
+    const { lease, record } = stamped;
     const repoRoot = repoRootOf(c.task, c.pipelineDir, env);
     const remoteUrl = remoteFor(repoRoot);
     // Handed-out copy only (the wok file above keeps dependsOn). The deps were verified satisfied on wok by the filter
@@ -429,4 +440,41 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   return null;
 }
 
-module.exports = { claimNext, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
+// Named pull: lease exactly one task by id, only when isLendable says so. Never falls back to another task. Every null return comes before any write
+// (leaseAndStamp is the first write). Does not use the dispatch-queue try counter.
+function claimNamed(taskId, { nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), readRemote = readRemoteUrl, requireRemote = false, skipped = [] } = {}) {
+  if (!claimant || typeof taskId !== 'string' || !taskId) return null;
+  const found = findDispatchRecord(taskId, { pipelineDirs });
+  if (!found) return null;
+  const { pipelineDir, record } = found;
+  if (record.leasedTo && record.leasedTo !== claimant) return null;
+  if (listLeases(env).some((l) => l && l.taskId === taskId && l.state === 'lent' && Date.parse(l.expiresAt) > now)) return null;
+  const stampedOnly = splitList(env.AGENT_MANAGER_NODE_STAMPED_ONLY).includes(claimant);
+  const verdict = isLendable(record, {
+    claimant, pipelineDir, filtered: new Set(filteredDirs(env)), domains: filterDomains(env), sources: filterSources(env),
+    allowStacked: allowStackedFrom(env), skipPremium: skipPremiumFrom(env), classes, stampedOnly,
+  });
+  if (!verdict.ok) { skipped.push({ taskId, reason: verdict.reason }); return null; }
+  if (nodeId) {
+    if (countOutstandingLent(nodeId, now, env) >= resolveNodeCap(nodeId, env)) return null;
+  }
+  const readRecord = (id) => {
+    for (const dir of pipelineDirs) {
+      const f = findRecordFile(dir, id);
+      if (f) return readJson(f);
+    }
+    return null;
+  };
+  if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) { skipped.push({ taskId, reason: 'hub-blocked' }); return null; }
+  const repoRoot = repoRootOf(record, pipelineDir, env);
+  const remoteUrl = readRemote(repoRoot);
+  if (requireRemote && !remoteUrl) { skipped.push({ taskId, reason: 'no-remote' }); return null; }
+  const stamped = leaseAndStamp(taskId, pipelineDir, claimant, { now, env });
+  if (!stamped.ok) { skipped.push({ taskId, reason: stamped.reason }); return null; }
+  const { dependsOn, ...rest } = stamped.record;
+  const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
+  const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
+  return { task: lent, lease: stamped.lease, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0 };
+}
+
+module.exports = { claimNext, claimNamed, isLendable, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
