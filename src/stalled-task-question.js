@@ -26,6 +26,8 @@ const KEY_REASON_CHARS = 200;
 const HISTORY_LINES = 5;
 const WAIT_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification'];
 const ALL_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'review', 'approved', 'coordinating', 'done'];
+// Verdict sources that are a person's (src/queue-events.js and python/dashboard/branch_verdicts.py HUMAN_SOURCES); any other source is the system.
+const HUMAN_SOURCES = ['chat', 'manual'];
 
 function readTask(fs, file) {
   let raw;
@@ -275,17 +277,50 @@ function start(opts = {}) {
     return true;
   }
 
-  // One pass: handle every task_stalled event, then commit the journal position only when every event was handled.
+  // Handles one verdict_recorded event: a needs-work verdict, or a system hold, on a critical task (or one a critical task waits on) files one question for the dev manager. Merge verdicts and a person's hold are skipped. true = filed or skipped; false = not handled, so the pass is not committed.
+  function handleVerdict(pipelineDir, ev, scope) {
+    const verdict = typeof ev.verdict === 'string' ? ev.verdict : '';
+    const source = typeof ev.source === 'string' ? ev.source : '';
+    if (verdict !== 'needs-work' && !(verdict === 'hold' && !HUMAN_SOURCES.includes(source))) return true;
+    const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
+    if (!taskId) return true;
+    const found = findTask(pipelineDir, taskId, ALL_FOLDERS);
+    if (found.error) { log(`stalled-task-question: verdict on ${taskId} in ${pipelineDir} cannot be read: ${found.error}`); return false; }
+    if (found.missing) return true;
+    const ctx = () => ({ pipelineDir, cache: new Map() });
+    const critical = crit.isCritical(found.rec, scope.list, ctx()) || waitingOn(pipelineDir, taskId).some((id) => {
+      const r = findTask(pipelineDir, id, ['adhoc', 'pending']);
+      return !!r.rec && crit.isCritical(r.rec, scope.list, ctx());
+    });
+    if (!critical) return true;
+    const head = typeof ev.sha === 'string' ? ev.sha : '';
+    const reason = oneLine(typeof ev.reason === 'string' && ev.reason ? ev.reason : `${verdict} verdict from ${source || 'unknown source'}`).slice(0, KEY_REASON_CHARS);
+    const marker = `Verdict key sha256: ${sha256(`Verdict key: ${taskId} | ${head} | ${reason}`)}`;
+    try {
+      if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(marker))) return true;
+      questions.fileQuestion({
+        fromRole: 'overseer',
+        title: `Verdict on critical task: ${found.rec.title || taskId}`,
+        body: [`Task: ${taskId}`, `Project folder: ${pipelineDir}`, 'Stage: merge', `Verdict: ${verdict} (${source || 'unknown source'})`, `Branch: ${ev.branch || ''}`, `Reason: ${reason}`, marker].join('\n'),
+      }, { pipelineDir: homeDir });
+      return true;
+    } catch (e) {
+      log(`stalled-task-question: verdict question for ${taskId} in ${pipelineDir} not filed: ${e.message}`);
+      return false;
+    }
+  }
+
+  // One pass: handle every task_stalled and verdict_recorded event, then commit the journal position only when every event was handled.
   function pass(pipelineDir) {
     const drained = events.drain(pipelineDir, CONSUMER, { fs });
     let allHandled = true;
     let scope = null;
     for (const ev of drained.events) {
-      if (!ev || ev.type !== 'task_stalled') continue;
+      if (!ev || (ev.type !== 'task_stalled' && ev.type !== 'verdict_recorded')) continue;
       let ok;
       try {
         if (!scope) scope = criticalScope(pipelineDir);
-        ok = handleStall(pipelineDir, ev, scope);
+        ok = ev.type === 'verdict_recorded' ? handleVerdict(pipelineDir, ev, scope) : handleStall(pipelineDir, ev, scope);
       } catch (e) {
         log(`stalled-task-question: ${pipelineDir}: ${ev.taskId}: ${e.message}`);
         ok = false;
