@@ -37,7 +37,8 @@ def _is_apply_only_failure(task):
     
     A carried task whose apply failed keeps its rawDiff across requeue only when:
     - The failure was at apply stage (blockedStage == 'apply')
-    - The record carried a reviewed diff (localVerdict == 'approved' with 2+ votes)
+    - The record carried a reviewed diff (localVerdict 'approved' with 2+ votes, or the review's
+      'Confident majority APPROVE ...' text with 2+ votes whose verdict is APPROVE)
     - The task has a rawDiff field
     
     Otherwise the rawDiff was cleared and the task went to pending/drafting, losing
@@ -47,13 +48,19 @@ def _is_apply_only_failure(task):
         return False
     if task.get('blockedStage') != 'apply':
         return False
-    # Check if this is an approved record (localVerdict 'approved' with 2+ real votes)
-    if task.get('localVerdict') != 'approved':
-        return False
     local_votes = task.get('localVotes', [])
-    if not isinstance(local_votes, list) or len(local_votes) < 2:
+    if not isinstance(local_votes, list):
         return False
-    return True
+    verdict = task.get('localVerdict')
+    # Legacy exact shape: localVerdict 'approved' with two or more votes.
+    if verdict == 'approved':
+        return len(local_votes) >= 2
+    # The shape the review really writes: 'Confident majority APPROVE (votes: N/M real) ...'
+    # with at least two votes whose verdict is APPROVE. Any other verdict text is not approved.
+    if not isinstance(verdict, str) or not verdict.startswith('Confident majority APPROVE'):
+        return False
+    approve_votes = [v for v in local_votes if isinstance(v, dict) and v.get('verdict') == 'APPROVE']
+    return len(approve_votes) >= 2
 
 
 def _registered_project_entry(value, registry):
