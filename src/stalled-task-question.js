@@ -15,8 +15,12 @@ const queueEvents = require('./queue-events.js');
 const { listProjects } = require('./chat-projects.js');
 const criticalState = require('./critical-state.js');
 const questionStore = require('./question.js');
+const failureCase = require('./failure-case.js');
 
 const CONSUMER = 'stalled-task-question';
+// The general developer role (src/chain.js): holds a failure case when the stalled task has no entry developer.
+const GENERAL_DEVELOPER = 'developer';
+const NO_NEXT_STEP_REASON_CLASS = 'stalled-no-next-step';
 const LOG_FILE = 'stalled-task-question.log.jsonl';
 const KEY_REASON_CHARS = 200;
 const HISTORY_LINES = 5;
@@ -194,6 +198,20 @@ function start(opts = {}) {
     ].join('\n');
   }
 
+  // A stalled non-critical task with no retry or upgrade queued opens one failure case for its holder. A repeat of the same task, stage and reason opens none.
+  function openNoNextStepCase(pipelineDir, taskId, stage, reason, record) {
+    if (findTask(pipelineDir, taskId, ['adhoc', 'pending']).rec) return 'retry-queued';
+    try {
+      const repeat = failureCase.listFailureCases(pipelineDir).some((c) => c.taskId === taskId && c.stage === stage && c.reasonClass === NO_NEXT_STEP_REASON_CLASS);
+      if (repeat) return 'case-already-open';
+      failureCase.openFailureCase(pipelineDir, { taskId, stage, reasonClass: NO_NEXT_STEP_REASON_CLASS, entry: record, fallbackDeveloper: GENERAL_DEVELOPER });
+      return 'case-opened';
+    } catch (e) {
+      log(`stalled-task-question: failure case for ${taskId} in ${pipelineDir} not opened: ${e.message}`);
+      return 'case-failed';
+    }
+  }
+
   // Handles one task_stalled event. true = asked or dismissed; false = not handled, so the pass is not committed.
   function handleStall(pipelineDir, ev, scope) {
     const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
@@ -213,7 +231,11 @@ function start(opts = {}) {
       namedByBlocks: namedBlocks(record).some((n) => scope.ids.has(n) || scope.slugs.has(n)),
       namedByParent: parent.named,
     };
-    if (!Object.values(rules).some(Boolean)) { dismiss(pipelineDir, ev, 'not-critical', reason, parent.notRead ? { ...rules, parentNotRead: parent.notRead } : rules); return true; }
+    if (!Object.values(rules).some(Boolean)) {
+      openNoNextStepCase(pipelineDir, taskId, stage, reason, record);
+      dismiss(pipelineDir, ev, 'not-critical', reason, parent.notRead ? { ...rules, parentNotRead: parent.notRead } : rules);
+      return true;
+    }
     const key = stallKey(taskId, stage, reason);
     if (questions.listOpen({ pipelineDir: homeDir }).some((q) => String(q.body || '').split('\n').includes(key))) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
