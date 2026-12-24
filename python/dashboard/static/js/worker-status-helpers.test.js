@@ -19,7 +19,10 @@ test('workerStaleLabel: a worker that is not stale never claims to be yielding',
 });
 
 test('strandedClaimLabel: only a stale worker that still holds a task is flagged', () => {
-  assert.equal(strandedClaimLabel({ stale: true, currentTaskId: 'T1' }), 'worker gone: claim not released');
+  assert.equal(strandedClaimLabel({ stale: true, currentTaskId: 'T1', processAlive: false }), 'worker gone: claim not released');
+  assert.equal(strandedClaimLabel({ stale: true, currentTaskId: 'T1', processAlive: true }), null);
+  assert.equal(strandedClaimLabel({ stale: true, currentTaskId: 'T1', processAlive: null }), null);
+  assert.equal(strandedClaimLabel({ stale: true, currentTaskId: 'T1' }), null);
   assert.equal(strandedClaimLabel({ stale: true, currentTaskId: null }), null);
   assert.equal(strandedClaimLabel({ stale: true, currentTaskId: '' }), null);
   assert.equal(strandedClaimLabel({ stale: false, currentTaskId: 'T1' }), null);

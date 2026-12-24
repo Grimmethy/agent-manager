@@ -44,6 +44,18 @@ const DESTRUCTURING_CASES = [
   ['arrow parameter', ['const run = ([first, second]) => first + second;', ''], '([first, second])', '([second, first])'],
   ['catch', ['function run() {', '  try {', '    go();', '  } catch ({ message }) {', '    log(message);', '  }', '}', ''], 'go();', 'go(1);'],
 ];
+test('a name removed in one function and still a destructured parameter with a default in another is not reported', () => {
+  const base = ['function plan(input) {', '  const { overrides, now } = input;', '  return overrides ?? now;', '}', 'function switchBackCarries({ overrides, now = Date.now(), nodePass, retry } = {}) {', '  return overrides;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const { overrides, now } = input;', replace: 'const now = input.now;' }] }, { 'src/a.js': base });
+  assert.ok(!names(res).includes('overrides'));
+});
+
+test('a name removed with no remaining declaration anywhere is still reported', () => {
+  const base = ['function plan(input) {', '  const { overrides } = input;', '  return overrides;', '}', ''].join('\n');
+  const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const { overrides } = input;', replace: 'const other = input;' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(res), ['overrides']);
+});
+
 for (const [label, lines, f, r] of DESTRUCTURING_CASES) {
   test(`destructuring in a ${label} head: a rewritten head that still declares the names gives no finding`, () => {
     const res = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: f, replace: r }] }, { 'src/a.js': lines.join('\n') });

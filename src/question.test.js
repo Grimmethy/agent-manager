@@ -411,3 +411,41 @@ test('stalledTask is kept on the record, returned by listOpen, and absent when n
   assert.deepStrictEqual(list.find((q) => q.id === withIt.id).stalledTask, st);
   assert.ok(!('stalledTask' in list.find((q) => q.id === without.id)));
 });
+
+test('restall refuses a question a lane holds in drafting/, and changes nothing', () => {
+  const box = sandbox();
+  const r = ask(box, { stalledTask: { id: 'T1', stage: 'implement', reason: 'x' } });
+  const lane = path.join(box.dir, 'queue', 'drafting', 'lane-1');
+  fs.mkdirSync(lane, { recursive: true });
+  fs.renameSync(path.join(box.dir, 'queue', 'pending', `${r.id}.json`), path.join(lane, `${r.id}.json`));
+  const res = questions.restall(r.id, { stage: 'plan', reason: 'y' }, 'new body', box.opts);
+  assert.strictEqual(res.ok, false);
+  assert.ok(res.reason);
+  const saved = JSON.parse(fs.readFileSync(path.join(lane, `${r.id}.json`), 'utf8'));
+  assert.strictEqual(saved.question.stalledTask.stage, 'implement');
+});
+
+test('restall moves a questions/ item back to pending with its new stage, reason and body', () => {
+  const box = sandbox({ worker: false });
+  const r = ask(box, { stalledTask: { id: 'T2', stage: 'implement', reason: 'old reason' } });
+  assert.deepStrictEqual(box.where(r.id), ['questions']);
+  box.opts.workerRegistered = () => true;
+  const res = questions.restall(r.id, { stage: 'plan', reason: 'new reason' }, 'The new stall text', box.opts);
+  assert.deepStrictEqual(res, { ok: true });
+  assert.deepStrictEqual(box.where(r.id), ['pending']);
+  const saved = box.read('pending', r.id);
+  assert.strictEqual(saved.question.stalledTask.stage, 'plan');
+  assert.strictEqual(saved.question.stalledTask.reason, 'new reason');
+  assert.strictEqual(saved.question.holder, 'dev-manager');
+  assert.strictEqual(saved.promptContext.rawText.split('\n')[0], 'The new stall text');
+  assert.deepStrictEqual(box.queued, [r.id]);
+});
+
+test('restall keeps the old stall text as an Earlier stall: line in the body', () => {
+  const box = sandbox();
+  const r = ask(box, { stalledTask: { id: 'T3', stage: 'implement', reason: 'r' } });
+  const res = questions.restall(r.id, { stage: 'plan', reason: 'r2' }, 'Fresh stall', box.opts);
+  assert.deepStrictEqual(res, { ok: true });
+  const body = box.read('pending', r.id).promptContext.rawText;
+  assert.ok(body.split('\n').includes('Earlier stall: Which port should the page use?'), body);
+});

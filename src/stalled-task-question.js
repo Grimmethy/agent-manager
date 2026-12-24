@@ -212,6 +212,19 @@ function start(opts = {}) {
     }
   }
 
+  // The open question that waits on taskId and carries its stalledTask, as { id, folder, stalledTask }, or null. Two or more matches are logged and give null.
+  // A question a lane holds is listed as folder 'working'. An answered question that is undelivered is skipped.
+  function findWaitingForTask(taskId) {
+    const matches = questions.listOpen({ pipelineDir: homeDir })
+      .filter((q) => !q.unreadable && !q.undelivered && q.stalledTask && q.stalledTask.id === taskId)
+      .map((q) => ({ id: q.id, folder: q.where, stalledTask: q.stalledTask }));
+    if (matches.length > 1) {
+      log(`stalled-task-question: ${matches.length} open questions wait on ${taskId} (${matches.map((m) => m.id).join(', ')}); a new one is filed`);
+      return null;
+    }
+    return matches[0] || null;
+  }
+
   // Handles one task_stalled event. true = asked or dismissed; false = not handled, so the pass is not committed.
   function handleStall(pipelineDir, ev, scope) {
     const taskId = typeof ev.taskId === 'string' ? ev.taskId : '';
@@ -241,11 +254,23 @@ function start(opts = {}) {
       dismiss(pipelineDir, ev, 'already-asked', reason);
       return true;
     }
+    const body = bodyOf(pipelineDir, taskId, stage, reason, record, key);
+    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true };
+    const waiting = findWaitingForTask(taskId);
+    // A question no lane has started yet takes the new stall in place. One a lane holds gets a new question, as before.
+    if (waiting && ['adhoc', 'pending', 'questions'].includes(waiting.folder)) {
+      const r = questions.restall(waiting.id, { stage, reason }, body, { pipelineDir: homeDir });
+      if (!r || !r.ok) {
+        log(`stalled-task-question: ${waiting.id} for ${taskId} not restarted: ${r && r.reason ? r.reason : 'no result'}`);
+        return false;
+      }
+      return true;
+    }
     questions.fileQuestion({
       fromRole: 'overseer',
       title: `Stalled critical task: ${record.title || taskId}`,
-      body: bodyOf(pipelineDir, taskId, stage, reason, record, key),
-      stalledTask: { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true },
+      body,
+      stalledTask,
     }, { pipelineDir: homeDir });
     return true;
   }

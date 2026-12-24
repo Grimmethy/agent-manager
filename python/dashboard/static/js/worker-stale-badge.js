@@ -6,6 +6,11 @@
 function workerStaleBadge(inst, gpuSessionActive) {
   const stale = !!(inst && inst.stale);
   if (stale && gpuSessionActive) return { label: workerStaleLabel({ stale, gpuSessionActive }), cls: 'bad' };
+  // A live daemon holding a task is working (a long draft); its heartbeat age is shown when the payload carries it (instances.py heartbeatAgeSeconds, null when unknown).
+  if (stale && inst.processAlive === true && inst.currentTaskId) {
+    const age = inst.heartbeatAgeSeconds;
+    return { label: 'working' + (age == null ? '' : ' · heartbeat ' + fmtAge(age) + ' ago'), cls: 'ok' };
+  }
   if (stale && inst.processAlive === true) return { label: 'idle, waiting', cls: 'idle' };
   if (stale && inst.processAlive === false) return { label: 'dead', cls: 'bad' };
   return { label: workerStaleLabel({ stale, gpuSessionActive }), cls: 'bad' };

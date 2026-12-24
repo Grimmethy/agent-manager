@@ -413,14 +413,14 @@ while :; do
         const qo = require(process.argv[1]);
         const taskId = process.argv[2];
         const pipelineDir = process.argv[3];
-        const loc = qo.find(taskId, {pipelineDir});
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
         if (!loc) process.exit(0);
         const rec = loc.data;
         rec.history = rec.history || [];
         const last = rec.history[rec.history.length - 1];
         if (!last || last.stage !== "config-error") {
           rec.history.push({ stage: "config-error", at: new Date().toISOString(), detail: "review cannot run: the pipeline task-domains.json does not list this task domain -- run scripts/ensure-task-domains.sh <pipeline dir>; not counted as a failure" });
-          qo.update(taskId, { history: rec.history }, { pipelineDir });
+          qo.update(taskId, { history: rec.history }, { pipelineDir, from: "review" });
         }
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.."
     elif hold_note="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/review-call-failure.js" classify --url "${OLLAMA_URL:-}" 2>>"$LOG_FILE")"; [[ -n "$hold_note" ]]; then
@@ -466,11 +466,11 @@ while :; do
         const qo = require(process.argv[1]);
         const taskId = process.argv[2];
         const pipelineDir = process.argv[3];
-        const loc = qo.find(taskId, {pipelineDir});
+        const loc = qo.find(taskId, {pipelineDir, from: "review"});
         if (!loc) { console.log(1); process.exit(0); }
         const rec = loc.data;
         rec.reviewFailureCount = (rec.reviewFailureCount || 0) + 1;
-        qo.update(taskId, { reviewFailureCount: rec.reviewFailureCount }, { pipelineDir });
+        qo.update(taskId, { reviewFailureCount: rec.reviewFailureCount }, { pipelineDir, from: "review" });
         console.log(rec.reviewFailureCount);
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/..")"
 
@@ -488,7 +488,7 @@ while :; do
           // 404 a draft call can (e.g. a review vote falling back to a cheap model tag),
           // so the pattern gap fixed there applies here too.
           const INFRA_FAILURE_PATTERN = /review-inconclusive|timed out|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|econnreset|socket hang up|bad gateway|service unavailable|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|model \x27[^\x27]*\x27 not found|\b50[0-9]\b/i;
-          const loc = qo.find(taskId, {pipelineDir});
+          const loc = qo.find(taskId, {pipelineDir, from: "review"});
           if (!loc) { console.log("block"); process.exit(0); }
           const o = loc.data;
           // 2026-08-26, Grimmethy: "we have one big problem that keeps repeating" -- same
@@ -509,7 +509,7 @@ while :; do
               at: new Date().toISOString(),
               detail: `review call failed ${failureCount} times in a row on an apparent infra outage (most recent: ${reviewResult}) -- staying in review/ for another round (survived outage round ${o.reviewInfraRequeueCount}/${infraRequeueLimit}) instead of retrying forever unbounded`,
             });
-            qo.update(taskId, { reviewInfraRequeueCount: o.reviewInfraRequeueCount, reviewFailureCount: 0, history: o.history }, { pipelineDir });
+            qo.update(taskId, { reviewInfraRequeueCount: o.reviewInfraRequeueCount, reviewFailureCount: 0, history: o.history }, { pipelineDir, from: "review" });
             console.log("continue");
           } else {
             const reason = isInfra
@@ -518,7 +518,7 @@ while :; do
             o.blockedStage = "review";
             o.blockedReason = reason;
             o.history.push({ stage: "blocked", at: new Date().toISOString(), detail: reason });
-            qo.update(taskId, { blockedStage: "review", blockedReason: reason, history: o.history }, { pipelineDir });
+            qo.update(taskId, { blockedStage: "review", blockedReason: reason, history: o.history }, { pipelineDir, from: "review" });
             console.log("block");
           }
         ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_result" "$review_failure_count" "${REVIEW_INFRA_REQUEUE_LIMIT:-3}")"
@@ -526,8 +526,12 @@ while :; do
         if [[ "$action" == "block" ]]; then
           mkdir -p "${QUEUE_DIR}/blocked" >/dev/null 2>&1
           # FF-4/4a: queue-owner.move() replaces review-move.js here as well (quarantines on clash, never clobbers).
-          node -e "require(process.argv[1]).move(process.argv[2], 'blocked', {pipelineDir: process.argv[3]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." >/dev/null
-          printf '[review-%s] giving up on %s after %s failed review attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" >&2
+          move_out="$(node -e "const r=require(process.argv[1]).move(process.argv[2], 'blocked', {pipelineDir: process.argv[3], from: 'review'});process.stdout.write(r.moved?'moved':r.reason+(r.reason==='raced'?' (the target folder already holds this id, so the copy in review/ was removed)':r.quarantine?' (set aside at '+r.quarantine+')':''))" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/..")"
+          if [[ "$move_out" == "moved" ]]; then
+            printf '[review-%s] giving up on %s after %s failed review attempts -- moved to blocked/\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" >&2
+          else
+            printf '[review-%s] giving up on %s after %s failed review attempts -- NOT moved to blocked, the copy stays in review/: %s\n' "$INSTANCE_ID" "$task_id" "$review_failure_count" "$move_out" >&2
+          fi
         fi
         # action == "continue": stays in review/, counter reset -- next tick's normal
         # retry-in-place already picks it up again, nothing more to do here.

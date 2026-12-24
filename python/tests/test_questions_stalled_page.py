@@ -151,5 +151,24 @@ class TemplateTest(unittest.TestCase):
         self.assertIn("tokens recorded", text)
 
 
+class PageLayoutTest(unittest.TestCase):
+    def setUp(self):
+        self.text = TEMPLATE.read_text(encoding="utf-8")
+
+    def test_waiting_list_comes_before_the_cases(self):
+        self.assertLess(self.text.index('id="list"'), self.text.index('id="cases"'))
+
+    def test_cases_are_a_closed_details_with_one_details_per_case(self):
+        start = self.text.index('<details id="cases"')
+        tag = self.text[start:self.text.index(">", start)]
+        self.assertNotIn(" open", tag)
+        self.assertLess(self.text.index("sorted.forEach"), self.text.index("var d = el('details');"))
+        self.assertLess(self.text.index("sorted.forEach"), self.text.index("d.setAttribute('data-case-id'"))
+
+    def test_not_merged_cases_sort_before_merged_ones(self):
+        self.assertIn("outcome !== 'merged'", self.text)
+        self.assertLess(self.text.index("outcome !== 'merged'"), self.text.index("createdOf(a.id)"))
+
+
 if __name__ == "__main__":
     unittest.main()

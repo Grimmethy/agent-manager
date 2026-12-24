@@ -29,6 +29,7 @@ const { mapStatus } = require('./map-status.js');
 const { writeFeatureStatus } = require('./feature-status.js');
 const state = require('./state.js');
 const { resolveHead, hasFile } = require('./remote-head.js');
+const { MAP_REL } = require('../codebase-map-check.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 const OPEN_STATES = ['adhoc', 'pending', 'drafting', 'review', 'approved', 'awaiting-confirm', 'blocked', 'needs-clarification', 'coordinating'];
@@ -39,6 +40,13 @@ function inScope(repoRoot) {
   const rel = pagePath(state.repoNameFor(repoRoot));
   const head = resolveHead(repoRoot);
   return head.kind === 'ref' ? hasFile(repoRoot, head.ref, rel) : head.kind === 'local' && fs.existsSync(path.join(repoRoot, rel));
+}
+
+// Is the follow-on codebase map in the checkout's tree: the file is there, and on origin's base head when the repo has an origin.
+function mapInCheckout(repoRoot) {
+  if (!fs.existsSync(path.join(repoRoot, MAP_REL))) return false;
+  const head = resolveHead(repoRoot);
+  return head.kind !== 'ref' || hasFile(repoRoot, head.ref, MAP_REL);
 }
 
 // The agent-manager queue the friction task goes into: this checkout's registered pipeline folder.
@@ -115,9 +123,14 @@ async function runOnMerge(repoRoot, options = {}) {
     if (!status.ok) problems.push(status.reason);
     const system = writeSystemIndex(options.repos, { env });
     if (!system.ok) problems.push(system.reason);
-    const reach = measureReach(repoRoot, { env });
-    row.reach = { state: reach.state, files: reach.files, islands: reach.islands, reason: reach.reason };
-    if (reach.state !== 'checked') problems.push(`the files could not be counted: ${reach.reason}`);
+    // Right after a publish the map may not be merged yet: then the count would be taken against a checkout without its input.
+    if (mode === 'on' && !mapInCheckout(repoRoot)) {
+      row.reach = { state: 'pending-map' };
+    } else {
+      const reach = measureReach(repoRoot, { env });
+      row.reach = { state: reach.state, files: reach.files, islands: reach.islands, reason: reach.reason };
+      if (reach.state !== 'checked') problems.push(`the files could not be counted: ${reach.reason}`);
+    }
   } catch (e) {
     problems.push(`a step failed: ${String((e && e.message) || e).slice(0, 300)}`);
   }

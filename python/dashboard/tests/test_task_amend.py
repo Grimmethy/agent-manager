@@ -140,6 +140,70 @@ class AmendUnclaimedTests(unittest.TestCase):
         self.assertEqual(_stub.requeued, [])
 
 
+class NodeLeaseHoldTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name)
+        self.nodes = self.pdir / "nodes"
+        (self.pdir / "queue" / "pending").mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {"AGENT_MANAGER_PIPELINE_DIR": str(self.pdir), "AGENT_MANAGER_NODES_DIR": str(self.nodes)})
+        self.env.start()
+        app = Flask(__name__)
+        app.register_blueprint(mod.task_amend_bp)
+        self.client = app.test_client()
+        _stub.requeued.clear()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _write(self, tid, extra=None):
+        rec = {"id": tid, "promptContext": {"rawText": "Old text."}}
+        rec.update(extra or {})
+        f = self.pdir / "queue" / "pending" / f"{tid}.json"
+        f.write_text(json.dumps(rec), encoding="utf-8")
+        return f
+
+    def _ledger(self, payload):
+        self.nodes.mkdir(parents=True, exist_ok=True)
+        (self.nodes / "leases.json").write_text(payload, encoding="utf-8")
+
+    def _amend(self, tid):
+        return self.client.post(f"/api/task/pending/{tid}/amend", json={"reason": "fix", "rawText": "New text."})
+
+    def test_record_leased_to_node_refuses_and_keeps_bytes(self):
+        f = self._write("N1", {"leasedTo": "grimm"})
+        before = f.read_bytes()
+        r = self._amend("N1")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("grimm", r.get_json()["error"])
+        self.assertEqual(f.read_bytes(), before)
+
+    def test_live_ledger_row_refuses_and_keeps_bytes(self):
+        f = self._write("N2")
+        self._ledger(json.dumps({"N2": {"taskId": "N2", "nodeId": "grimm", "state": "lent", "expiresAt": "2099-01-01T00:00:00.000Z"}}))
+        before = f.read_bytes()
+        r = self._amend("N2")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("grimm", r.get_json()["error"])
+        self.assertEqual(f.read_bytes(), before)
+
+    def test_unleased_task_is_amended_as_today(self):
+        self._write("N3")
+        r = self._amend("N3")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["amended"])
+
+    def test_unreadable_ledger_refuses_and_keeps_bytes(self):
+        f = self._write("N4")
+        self._ledger("{oops")
+        before = f.read_bytes()
+        r = self._amend("N4")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("cannot be read", r.get_json()["error"])
+        self.assertEqual(f.read_bytes(), before)
+
+
 class BlocksAmendTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

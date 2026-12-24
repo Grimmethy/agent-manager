@@ -114,6 +114,62 @@ const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = r
 // failure is recorded on task.planPathResolutions and the stage continues with an empty
 // tracked list. Only an ambiguous resolution (two or more basename candidates) blocks.
 // Returns { blocked: true, reason } or null. The old planTargetGuard still runs after this.
+// Short-name resolution: a basename with several tracked matches is resolved, not blocked,
+// when exactly one of those matches is named in full as an edit target elsewhere in the plan
+// (and not in a negated line) or is in the task's own file list. A match the plan names only
+// in a negated line ("do not edit", "leave alone", "untouched", ...) never counts as named,
+// so the file list decides then. Returns the full path, or null (block as today).
+const NEGATION_RE = /do not edit|don't edit|do not touch|leave alone|stays as it is|needs no change|follow the pattern in|not touched|untouched/i;
+
+function mentionsPath(line, p) {
+  let from = 0;
+  for (;;) {
+    const i = line.indexOf(p, from);
+    if (i < 0) return false;
+    const before = i === 0 ? '' : line[i - 1];
+    const after = line[i + p.length] || '';
+    if (!/[\w./@-]/.test(before) && !/[\w@-]/.test(after)) return true;
+    from = i + 1;
+  }
+}
+
+function taskFileList(task) {
+  const ctx = (task && task.promptContext) || {};
+  const out = [];
+  if (Array.isArray(ctx.files)) out.push(...ctx.files);
+  else if (typeof ctx.files === 'string') out.push(...ctx.files.split(','));
+  const m = String(ctx.rawText || '').match(/^\s*Files:\s*(.+)$/im);
+  if (m) out.push(...m[1].split(','));
+  return out.map((s) => String(s).replace(/[`*]/g, '').trim()).filter(Boolean);
+}
+
+function resolveShortNameFromPlan(candidates, planText, task, editSet) {
+  const fullCands = candidates.filter((c) => c.includes('/'));
+  const positives = new Set();
+  const untouched = new Set();
+  for (const line of String(planText || '').split('\n')) {
+    const negated = NEGATION_RE.test(line);
+    for (const c of fullCands) {
+      if (!mentionsPath(line, c)) continue;
+      if (negated) untouched.add(c);
+      else if (editSet && editSet.has(c)) positives.add(c);
+    }
+  }
+  const listed = new Set(taskFileList(task));
+  const inList = candidates.filter((c) => listed.has(c));
+  if (positives.size > 1) return null;
+  if (untouched.size > 0) {
+    if (inList.length !== 1) return null;
+    const pick = inList[0];
+    return untouched.has(pick) && !positives.has(pick) ? null : pick;
+  }
+  if (positives.size === 1) {
+    const only = [...positives][0];
+    return inList.length === 0 || (inList.length === 1 && inList[0] === only) ? only : null;
+  }
+  return inList.length === 1 ? inList[0] : null;
+}
+
 function runPlanPathStage(task, planText, repoRoot) {
   const { execFileSync } = require('child_process');
   if (!Array.isArray(task.planPathResolutions)) task.planPathResolutions = [];
@@ -137,7 +193,11 @@ function runPlanPathStage(task, planText, repoRoot) {
     if (!all.includes(m[1])) all.push(m[1]);
   }
   const createMarkers = all.filter((p) => !editSet.has(p));
-  const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked });
+  const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked }).map((r) => {
+    if (r.action !== 'ambiguous') return r;
+    const picked = resolveShortNameFromPlan(r.candidates, planText, task, editSet);
+    return picked ? { path: r.path, action: 'corrected', from: r.path, to: picked } : r;
+  });
   for (const r of resolutions) task.planPathResolutions.push(r);
   task.planPathLines = formatPlanPathLines(resolutions);
   const ambiguous = resolutions.filter((r) => r.action === 'ambiguous');
