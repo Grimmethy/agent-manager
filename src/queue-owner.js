@@ -79,7 +79,10 @@ function candidateDirs(pipelineDir) {
 function find(taskId, opts) {
   checkId(taskId);
   const pipelineDir = requirePipelineDir(opts);
+  // opts.from (a state name) restricts the lookup to that one state; without it every folder is scanned.
+  const from = opts.from;
   for (const { state, dir } of candidateDirs(pipelineDir)) {
+    if (from && state !== from) continue;
     const file = path.join(dir, `${taskId}.json`);
     const data = readJsonSafe(file);
     if (data) return { data, state, path: file };
@@ -141,13 +144,14 @@ function quarantine(loc, dst, toState, pipelineDir, taskId) {
 }
 
 // Move a record to queue/<toState>/<taskId>.json. Returns { moved, reason, ... }.
-// reason: gone | already-there | moved-elsewhere | raced | clash
+// reason: gone | not-in-from | already-there | moved-elsewhere | raced | clash
+// opts.from (optional state name): only the record in that state is looked up and moved.
 function move(taskId, toState, opts) {
   checkId(taskId);
   const pipelineDir = requirePipelineDir(opts);
   if (!QUEUE_STATES.includes(toState)) throw new Error(`queue-owner: unknown target state ${toState}`);
   const loc = find(taskId, opts);
-  if (!loc) return { moved: false, reason: 'gone' };
+  if (!loc) return { moved: false, reason: opts.from ? 'not-in-from' : 'gone' };
   if (loc.state === toState) return { moved: false, reason: 'already-there' };
 
   const dstDir = path.join(pipelineDir, 'queue', toState);
@@ -176,7 +180,7 @@ function update(taskId, patch, opts) {
   checkId(taskId);
   requirePipelineDir(opts);
   const loc = find(taskId, opts);
-  if (!loc) return { updated: false, reason: 'gone' };
+  if (!loc) return { updated: false, reason: opts.from ? 'not-in-from' : 'gone' };
   if (opts.expectedState && loc.state !== opts.expectedState) {
     return { updated: false, reason: 'moved-elsewhere', state: loc.state };
   }

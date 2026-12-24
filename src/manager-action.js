@@ -64,6 +64,8 @@ async function takeAction({ task, action, reason, by } = {}, routes = {}) {
     await record('manager-action-error', { result: 'error', error: err.message });
     return { ok: false, refusedBy: 'error', reason: err.message };
   }
+  // A movedOn result is the route's own answer, not a refusal: it goes back to the caller unchanged, with its folder and text. No history line here.
+  if (result && result.movedOn === true) return result;
   // A route that refuses returns its reason to the caller in this same call.
   if (!result || result.ok !== true) {
     return refuse('route', (result && result.reason) || `${action}: route refused`);

@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,23 @@ def remove_pending_verdict(qdir, branch):
         except OSError:
             return False
     return False
+
+
+def _update_pending(qdir, branch, fields):
+    """Merge `fields` into a parked record and rewrite it atomically. Best-effort: a failed write leaves the record as it was."""
+    data = get_pending_verdict(qdir, branch)
+    if data is None:
+        return False
+    data.update(fields)
+    pending_path = _pending_path(qdir, branch)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(pending_path.parent), prefix="pending.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, pending_path)
+        return True
+    except OSError:
+        return False
 
 
 def list_pending_verdicts(qdir):
@@ -157,6 +175,11 @@ def apply_pending_verdicts(qdir, repo_root, list_unmerged_branches, _run_git, bv
             )
             continue
 
+        if pending.get("attachedAt"):
+            # Already recorded on an earlier pass: only the removal is retried, so it is never recorded twice.
+            if remove_pending_verdict(qdir, branch):
+                logger.info(f"Applied pending verdict for {branch}: parked_sha={parked_sha} outcome=applied_removal_retried")
+            continue
         try:
             bv.record_verdict(
                 qdir, branch, listed_sha,
@@ -176,9 +199,14 @@ def apply_pending_verdicts(qdir, repo_root, list_unmerged_branches, _run_git, bv
                 f"Pending verdict for {branch} kept: parked_sha={parked_sha} "
                 f"listed_sha={listed_sha} outcome=record_failed_kept: {exc}"
             )
+            _update_pending(qdir, branch, {"drainError": f"{type(exc).__name__}: {exc}"})
             continue
 
-        remove_pending_verdict(qdir, branch)
+        if not remove_pending_verdict(qdir, branch):
+            # Recorded, but the parked file would not go: mark it so no later pass records it again.
+            _update_pending(qdir, branch, {"attachedAt": time.time()})
+            logger.warning(f"Pending verdict for {branch} recorded but parked file not removed: removal retried next listing")
+            continue
         logger.info(
             f"Applied pending verdict for {branch}: parked_sha={parked_sha} "
             f"listed_sha={listed_sha} outcome=applied"

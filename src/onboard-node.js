@@ -43,9 +43,8 @@ async function onboardNode({
   env = process.env,
   sshRun,
   readRecord = readNodeRecord,
-  // sleep and now are accepted for the heartbeat wait (a later step); unused here.
-  sleep,
-  now,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = () => Date.now(),
   stdout = process.stdout,
   stderr = process.stderr,
 } = {}) {
@@ -86,14 +85,6 @@ async function onboardNode({
     return fail(`registration failed for ${id}: ${e.message}`);
   }
 
-  let record;
-  try {
-    record = readRecord(id, env);
-  } catch (e) {
-    return fail(`could not read record for ${id}: ${e.message}`);
-  }
-  if (!record) return fail(`no record for ${id} after registration`);
-
   let token;
   try {
     token = ensureToken(settings.tokenFile);
@@ -116,8 +107,35 @@ async function onboardNode({
     return fail(`ssh token delivery to ${id} failed (exit ${result ? result.code : 'none'}): ${detail}`);
   }
 
-  stdout.write(`onboard: ${id} registered and token delivered\n`);
-  return 0;
+  const start = now();
+  const timeoutSec = settings.heartbeatTimeoutSec;
+  const intervalSec = settings.heartbeatIntervalSec;
+  const attempts = Math.max(1, Math.ceil(timeoutSec / intervalSec));
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    let record = null;
+    try {
+      record = await readRecord(id, env);
+    } catch (e) {
+      record = null;
+    }
+    if (record && seenSince(record.lastSeen, start)) {
+      stdout.write(`onboard: ${id} registered and token delivered\n`);
+      return 0;
+    }
+    await sleep(intervalSec * 1000);
+  }
+  return fail(`heartbeat not seen for ${id} after ${attempts} attempts (${timeoutSec}s)`);
+}
+
+// True when the record's lastSeen (a number of ms, a Date, or a parseable date string) is at or after start.
+function seenSince(lastSeen, start) {
+  if (typeof lastSeen === 'number') return Number.isFinite(lastSeen) && lastSeen >= start;
+  if (lastSeen instanceof Date) return lastSeen.getTime() >= start;
+  if (typeof lastSeen === 'string') {
+    const t = Date.parse(lastSeen);
+    return !Number.isNaN(t) && t >= start;
+  }
+  return false;
 }
 
 // Default transport: ssh with a fixed argv (no shell), the token written to stdin only.
@@ -150,3 +168,9 @@ async function main(argv = [], deps = {}) {
 }
 
 module.exports = { onboardNode, main };
+
+if (require.main === module) {
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}

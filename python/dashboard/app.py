@@ -2532,15 +2532,43 @@ def _branch_content_state(repo_root, main_branch, full_ref):
         return None      # git failed: the answer is False for the listing (the branch stays), but it is not final, so a memo must not keep it
 
 
+def drain_parked_for_project(project, branches):
+    """Drain one project's parked verdicts into its branch list. `project` is a dict with
+    "repo_root" and "qdir" (the project's queue dir). A verdict that attaches is removed from
+    the parked dir and never recorded twice (branch_verdicts_pending.apply_pending_verdicts). A
+    failed record is written onto its parked record as drainError and retried on the next listing.
+    Best-effort: a drain failure is logged and the rows are returned unchanged."""
+    qdir = project.get("qdir")
+    repo_root = project.get("repo_root")
+    if not qdir or not repo_root:
+        return branches
+    try:
+        import branch_verdicts_pending as bvp
+        import branch_verdicts  # lazy: keeps app.py's import block untouched
+        qdir = Path(qdir)
+        repo_root = Path(repo_root)
+        parked = len(bvp.list_pending_verdicts(qdir))
+        bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, branch_verdicts)      # returns at once when nothing is parked
+        if len(bvp.list_pending_verdicts(qdir)) != parked:
+            branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
+    except Exception as exc:  # noqa: BLE001 -- listing must never fail because of a parked verdict
+        print(f"[branches] pending verdict drain for {repo_root} failed (non-fatal): {exc}", file=sys.stderr)
+    return branches
+
+
 def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """One build of a project's list at a time (branch_build_gate): a request that arrives while one runs waits and shares its result instead of starting a second
     pass of one git checkout per branch. force_fetch=True is the caller that just changed something (a verdict, a merge, a discard, an action on another project): it
     only takes a build that started after it arrived. The work itself is _build_unmerged_branch_list."""
     import branch_build_gate
-    return branch_build_gate.run(
+    branches = branch_build_gate.run(
         str(repo_root) if repo_root else "",
         lambda: _build_unmerged_branch_list(force_fetch=force_fetch, repo_root=repo_root, pipeline_dir=pipeline_dir, fetch_timeout=fetch_timeout),
         must_start_after_arrival=bool(force_fetch))
+    if repo_root and isinstance(branches, list):
+        # The other project's parked verdicts drain here, once its list is built (idempotent: a drained verdict is never recorded twice).
+        drain_parked_for_project({"repo_root": str(repo_root), "qdir": Path(pipeline_dir or repo_root) / "queue"}, branches)
+    return branches
 
 
 def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
@@ -2662,18 +2690,6 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
     _annotate_hub_sibling_conflicts(repo_root, branches)
     import branch_verdicts  # lazy: keeps app.py's import block untouched
     branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
-    if other and qdir:
-        # A verdict posted for a branch this project's list did not (yet) show waits in ITS queue/pending_verdicts. The active project's list applies its own after every
-        # refresh (_store_branch_list); no one drained the others', so those verdicts never reached a card. Apply them here, after the cards carry headSha (the apply drops a
-        # verdict whose listing row has none), then enrich again so THIS refresh already returns the verdict. A held hub branch is not in `branches`: its verdict keeps waiting.
-        try:
-            import branch_verdicts_pending as bvp
-            parked = len(bvp.list_pending_verdicts(qdir))
-            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, branch_verdicts)      # returns at once when nothing is parked
-            if len(bvp.list_pending_verdicts(qdir)) != parked:
-                branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
-        except Exception as exc:  # noqa: BLE001 -- listing must never fail because of a parked verdict
-            print(f"[branches] pending verdict apply for {repo_root} failed (non-fatal): {exc}", file=sys.stderr)
     branches.sort(key=lambda b: b["pushedAt"])
     return branches
 

@@ -1008,13 +1008,17 @@ function resolveNeedsHuman(ctx) {
     // (e.g. 9 of 35). Such a tag does not spend a continuation.
     const turnsUsedNum = ctx.result && ctx.result.turnsUsed;
     const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
-    const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
-    if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    const { classifyImplementStop } = require('./implement-stop-reason.js');
+    const { nextRequeueRecord } = require('./implement-requeue.js');
+    // The model said it stopped (endClass 'stop'); the real turn count decides whether that is budget exhaustion.
+    const stopReason = classifyImplementStop({ turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, endClass: 'stop' });
+    const premature = stopReason !== 'budget-exhausted';
+    if (premature) task.earlyStop = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum, reason: stopReason };
     if (premature) {
       task.prematureStopCount = (Number(task.prematureStopCount) || 0) + 1;
       appendHistoryEvent(task, 'premature-budget-stop', { taskId: task.id, count: task.prematureStopCount, round: continuations });
       if (task.prematureStopCount >= 2) {
-        const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- premature budget tags are capped at 2 and are not requeued again; needs a human`;
+        const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- early stops are capped at 2 and are not requeued again; needs a human`;
         task.blockedStage = 'needs-clarification';
         task.blockedReason = prematureLimitReason;
         return {
@@ -1028,9 +1032,10 @@ function resolveNeedsHuman(ctx) {
         };
       }
     }
-    const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
+    const prematureNote = premature ? ` (stopped early: ${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
-      if (!premature) task.agenticContinuationCount = continuations + 1;
+      const requeue = nextRequeueRecord({ task: { continuation: continuations }, tag: stopReason, turnsUsed: turnsUsedNum, keepWork: true });
+      task.agenticContinuationCount = requeue.count;
       task.agenticContinuationNote = summary;
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
@@ -1043,9 +1048,22 @@ function resolveNeedsHuman(ctx) {
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${displayContinuations}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}`,
+        blockedReason: premature ? `Agentic implement pass stopped early -- requeued as continuation ${displayContinuations}/${MAX_AGENTIC_CONTINUATIONS}${prematureNote}` : `Agentic implement pass tagged BLOCKER-TYPE: budget-exhausted with partial work landed -- requeued as continuation ${displayContinuations}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
+      };
+    }
+    if (premature) {
+      // An early stop with no partial work still advances the continuation count (never requeued without it).
+      const requeue = nextRequeueRecord({ task: { continuation: continuations }, tag: stopReason, turnsUsed: turnsUsedNum, keepWork: false });
+      task.agenticContinuationCount = requeue.count;
+      task.retryableDraftBlock = true;
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedReason: `Agentic implement pass stopped early (${stopReason}, ${turnsUsedNum} of ${maxTurnsNum} turns) -- requeued as continuation ${requeue.label}`,
+        ...meta,
+        capturedDiff: undefined,
       };
     }
     task.turnBudgetExhausted = true;

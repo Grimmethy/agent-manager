@@ -423,6 +423,8 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
     // per-token -- kept only as an observability breadcrumb, never treated as billing.
     costUsd: parsed.total_cost_usd,
     sessionId: parsed.session_id,
+    // usage: the CLI's own token counts, present only when the CLI gave them. Never a 0 stand-in.
+    ...(parsed.usage && typeof parsed.usage === 'object' ? { usage: parsed.usage } : {}),
     // stopReason/numTurns (2026-08-23, Grimmethy: "Fix: Claude agentic adhoc drafts that
     // exhaust their turn budget get blindly retried at the same budget, wasting real
     // spend") -- previously discarded entirely, even though the raw CLI JSON always
