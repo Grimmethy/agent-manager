@@ -365,8 +365,69 @@ function runScopedTests(repoRoot, changedFiles, opts = {}) {
   };
 }
 
+// Whole-suite detector for run_bash (the builder's own shell). A builder runs its covering test files by name; the whole suite
+// (npm test, node --test with no file, unittest discover over a tree) belongs to review and the checker, and starting it holds
+// the shared lock and load for 25-50 minutes. Splits on shell separators and substitution boundaries, so `cd x && npm test`,
+// `$(npm test)` and `npm test | tail` are caught. A segment that names a test file is never whole-suite: `npm test -- src/x.test.js` runs.
+const SHELL_SEGMENT_SPLIT_RE = /&&|\|\||;|\||\$\(|\)|`|\n/;
+const NAMED_TEST_FILE_RE = /\.test\.[cm]?[jt]sx?\b|(?:^|[\s\/])test_[^\s\/]*\.py\b/;
+const WHOLE_SUITE_SEGMENT_RES = [
+  /^npm\s+(?:run\s+)?test\b/,
+  /^node\s+--test(?=\s|$)/,
+  /\bunittest\s+discover\b/,
+  /-m\s+unittest\s*$/,
+];
+
+function isWholeSuiteCommand(command) {
+  if (typeof command !== 'string') return false;
+  for (const raw of command.split(SHELL_SEGMENT_SPLIT_RE)) {
+    const seg = raw.trim();
+    if (!seg || NAMED_TEST_FILE_RE.test(seg)) continue;
+    if (/^node\s+--test\b/.test(seg) && /\S+\.[cm]?[jt]sx?\b|\S+\//.test(seg.replace(/^node\s+--test\b/, ''))) continue;
+    if (/\bunittest\s+discover\b/.test(seg) && /(?:^|\s)-s(?:\s|=|$)/.test(seg)) continue;
+    if (WHOLE_SUITE_SEGMENT_RES.some((re) => re.test(seg))) return true;
+  }
+  return false;
+}
+
+// The answer a builder gets back instead of a whole-suite run: the covering test files for the files changed so far, by name.
+// Never throws; a failed selection still refuses the command and says so.
+function wholeSuiteAnswer(repoRoot, changedFiles, command) {
+  let affected = { js: [], py: [] };
+  try { affected = findAffectedTestFiles(repoRoot, Array.isArray(changedFiles) ? changedFiles : []); } catch (e) {
+    return `The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes). Test selection failed (${e && e.message ? e.message : e}); name the test file you need explicitly, e.g. node --test src/<name>.test.js.`;
+  }
+  const files = [...affected.js, ...affected.py];
+  if (!files.length) {
+    return 'The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes). No changed file has a covering test yet: name the test file explicitly, e.g. `node --test src/<name>.test.js` or `python3 -m unittest <dir>/test_<name>.py`.';
+  }
+  const parts = [];
+  if (affected.js.length) parts.push(`node --test ${affected.js.join(' ')}`);
+  if (affected.py.length) parts.push(affected.py.map((f) => `python3 -m unittest ${f}`).join(' && '));
+  return `The whole test suite is not run from run_bash (it holds the shared lock and load for 25-50 minutes); review and the checker run it. Run the covering test files instead: ${parts.join(' ; ')}. To judge a failure against the base, run that same file on the base copy.`;
+}
+
+// Whether the task's own words (rawText or acceptance criteria) ask for the whole suite. A sentence that forbids it ('never the whole suite',
+// 'not the whole suite') wins; otherwise a whole-suite command or a sentence that asks to run the whole or full test suite makes it true.
+const FORBIDS_WHOLE_SUITE_RE = /\b(?:never|not)\s+(?:the\s+)?(?:whole|full)\s+(?:test\s+)?suite\b/i;
+const ASKS_WHOLE_SUITE_RE = /\b(?:run|runs|running|execute)\b[^.\n]*\b(?:whole|full)\s+(?:test\s+)?suite\b/i;
+
+function taskAsksWholeSuite(task) {
+  const pc = task && task.promptContext;
+  if (!pc || typeof pc !== 'object') return false;
+  const ac = pc.acceptanceCriteria;
+  const texts = [typeof pc.rawText === 'string' ? pc.rawText : '', ...(Array.isArray(ac) ? ac.map(String) : [typeof ac === 'string' ? ac : ''])];
+  // Sentences and lines only: splitting on bare dots would cut `npm test -- src/x.test.js` apart.
+  const sentences = texts.flatMap((t) => t.split(/\n+|\.\s+/)).map((s) => s.trim()).filter(Boolean);
+  if (sentences.some((s) => FORBIDS_WHOLE_SUITE_RE.test(s))) return false;
+  return sentences.some((s) => isWholeSuiteCommand(s) || ASKS_WHOLE_SUITE_RE.test(s));
+}
+
 module.exports = {
   childEnv,
+  taskAsksWholeSuite,
+  isWholeSuiteCommand,
+  wholeSuiteAnswer,
   findAffectedTestFiles,
   reverseDependentsPy,
   runScopedTests,
