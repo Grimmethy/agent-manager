@@ -218,7 +218,7 @@ async function describeFiles(files, previous = {}, options = {}) {
     ...extra,
   });
   // Public repo (stated in local config): a file whose content the remote default branch holds goes to cloud Haiku.
-  const published = todo.length && cloud.statedPublic(options.repoRoot, env) ? cloud.publishedBlobs(options.repoRoot) : new Set();
+  const published = todo.length && !options.localOnly && cloud.statedPublic(options.repoRoot, env) ? cloud.publishedBlobs(options.repoRoot) : new Set();
   const isPublic = (file) => published.has(`${file.sha}\t${file.path}`);
   const gateway = todo.some(isPublic) ? await cloud.findGateway(env, options.cloudGet) : null;
   let refusal = null;
