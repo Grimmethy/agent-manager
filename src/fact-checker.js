@@ -995,7 +995,108 @@ function stripVendoredDiffSections(text) {
   }).join('\n');
 }
 
-const { isCodeAddressUrl, extractStdlibConstants } = require('./fact-check-exemptions.js');
+const { isCodeAddressUrl, extractStdlibConstants, namesOnUnchangedOrRemovedLines, errorCodeNames, fsConstantsAliasNames, NODE_ERROR_CODES } = require('./fact-check-exemptions.js');
+
+// 2026-12-24: a name is exempt only where the draft DEFINES it (array destructuring, a Python tuple at statement level, the new name of a { key: NEW } rename,
+// the first argument of a throw, an err.code assignment) or it is a real fs.constants key. A bare name inside { } reads a key and declares nothing. Only hunk lines count.
+const NEW_DECL_KIND_RE = /^\s*(?:const|let|var)\s+(\[|\{)([^\]}]*)[\]}]\s*=\s*(.*)$/;
+const NEW_DECL_PY_TUPLE_RE = /^\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s*=(?!=)/;
+const NEW_DECL_PY_FROM_IMPORT_RE = /^\s*from\s+[\w.]+\s+import\b/;
+const NEW_DECL_REQUIRE_RE = /^\s*(?:await\s+)?(?:require|import)\s*\(/;
+// atStatementLevel: false inside an open bracket (a call's argument list on its own line is not a tuple assignment).
+function declaredNewNames(addedLine, atStatementLevel = true) {
+  const out = new Set();
+  if (typeof addedLine !== 'string') return out;
+  const line = addedLine.startsWith('+') && !addedLine.startsWith('+++') ? addedLine.slice(1) : addedLine;
+  if (NEW_DECL_PY_FROM_IMPORT_RE.test(line)) return out;
+  const d = NEW_DECL_KIND_RE.exec(line);
+  if (d) {
+    if (NEW_DECL_REQUIRE_RE.test(d[3])) return out;
+    const isArray = d[1] === '[';
+    for (const part of d[2].split(',')) {
+      const bare = part.trim().replace(/^\.\.\./, '');
+      let name = null;
+      if (isArray) name = bare.split('=')[0].trim();
+      else if (bare.includes(':')) name = bare.split(':')[1].split('=')[0].trim();
+      if (name && /^[A-Za-z_$][\w$]*$/.test(name)) out.add(name);
+    }
+    return out;
+  }
+  const p = atStatementLevel ? NEW_DECL_PY_TUPLE_RE.exec(line) : null;
+  if (p) for (const part of p[1].split(',')) out.add(part.trim());
+  return out;
+}
+// Net open brackets an added line leaves open (opens minus closes), so a Python tuple inside a call's argument list is not counted as a statement.
+function bracketDelta(addedLine) {
+  const body = String(addedLine).replace(/^\+/, '');
+  return (body.match(/[(\[{]/g) || []).length - (body.match(/[)\]}]/g) || []).length;
+}
+// The hunk lines of a diff section: a line counts only inside a hunk (after an @@ header, until the next diff --git header).
+function hunkLinesOfDiff(diffText) {
+  const out = [];
+  let inHunk = false;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('diff --git ')) { inHunk = false; continue; }
+    if (line.startsWith('@@')) { inHunk = true; continue; }
+    if (inHunk) out.push(line);
+  }
+  return out.join('\n');
+}
+// A thrown or raised call whose FIRST argument is the name. Not throw new Error(f('NAME')): there the name is not the first argument.
+const THROWN_FIRST_ARG_RE = /\b(?:throw|raise)\s+(?:new\s+)?[A-Za-z_$][\w$.]*\(\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/;
+const COMMENT_LINE_RE = /^\+\s*(?:\/\/|#|\/\*|\*)/;
+// err.code = 'NAME' (an error object's code). A comparison (err.code === 'NAME') has a second '=' and does not match.
+const ERR_CODE_ASSIGN_RE = /\berr(?:or)?\.code\s*=\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/;
+const DRAFT_TEST_PATH_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/|(?:^|\/)tests?\/|(?:^|\/)test_[^/]*\.py$|_test\.py$/;
+// Error-code names on the added lines: only a throw/raise line's code argument and an err.code assignment count. Comments and other { code: X } properties do not.
+function errorCodeCandidates(lines, file) {
+  const out = new Set();
+  const throwLines = lines.filter((l) => !COMMENT_LINE_RE.test(l) && /\b(?:throw|raise)\b/.test(l));
+  for (const n of errorCodeNames(throwLines, file)) out.add(n);
+  if (!DRAFT_TEST_PATH_RE.test(file)) {
+    for (const l of lines) { if (COMMENT_LINE_RE.test(l)) continue; const m = ERR_CODE_ASSIGN_RE.exec(l); if (m) out.add(m[1]); }
+  }
+  return out;
+}
+// Names read as a member or key on an added line (row.NAME, arr[NAME], row['NAME']). A definition elsewhere in the diff does not free such a name.
+const MEMBER_READ_RE = /(?:\.\s*|(?<=[A-Za-z0-9_$)\]])\[\s*['"]?)([A-Z][A-Z0-9]*_[A-Z0-9_]+)\b/g;
+function namesReadAsMembers(lines) {
+  const out = new Set();
+  for (const l of lines) for (const m of l.matchAll(MEMBER_READ_RE)) out.add(m[1]);
+  return out;
+}
+
+// The draft's own diff: the text after the LAST line that is exactly the DIFF marker, so a marker quoted inside a line does not move the start.
+function diffSectionOf(draftText) {
+  const lines = String(draftText || '').split('\n');
+  let at = -1;
+  for (let k = 0; k < lines.length; k++) if (lines[k].trim() === '=== DIFF ===') at = k;
+  return at === -1 ? '' : lines.slice(at + 1).join('\n');
+}
+
+function addedLinesByFile(diffText) {
+  const out = [];
+  let cur = null;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('+++ ')) { cur = { file: line.slice(4).replace(/^b\//, ''), lines: [] }; out.push(cur); continue; }
+    if (cur && line.startsWith('+') && !line.startsWith('+++')) cur.lines.push(line);
+  }
+  return out;
+}
+
+// An evidence label: a PASS/FAIL line made only of NAME=value pairs (LOAD_EXIT=0, ISLENDABLE_CALLS=3). Any line with prose around the pairs is not one.
+function isEvidenceLabelOnly(name, draftText) {
+  const occ = new RegExp('(?<![A-Za-z0-9_])' + name + '(?![A-Za-z0-9_])', 'g');
+  const evidenceLine = /^ *(?:PASS|FAIL)(?![A-Za-z])[ :]*(?:[A-Z0-9_]+=[^ ]+ *)+$/;
+  if ((diffSectionOf(draftText).match(occ) || []).length) return false;
+  let seen = false;
+  for (const line of String(draftText).split('\n')) {
+    if (!(line.match(occ) || []).length) continue;
+    seen = true;
+    if (!evidenceLine.test(line)) return false;
+  }
+  return seen;
+}
 
 function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared) {
   if (!sourceText) return [];
@@ -1011,6 +1112,34 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
   const printedAndRead = extractPrintedAndReadMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
   const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
+
+  // 2026-12-24: names the draft's own diff or the language defines (helpers above); isEvidenceLabelOnly is the evidence-label rule.
+  const diffPart = diffSectionOf(draftText);
+  const addedFiles = addedLinesByFile(diffPart);
+  const allAddedLines = addedFiles.flatMap((f) => f.lines);
+  const addedIdents = new Set(allAddedLines.join('\n').match(/[A-Za-z_$][A-Za-z0-9_$]*/g) || []);
+  const codeDefined = new Set([...namesOnUnchangedOrRemovedLines(hunkLinesOfDiff(diffPart))].filter((n) => !addedIdents.has(n)));
+  for (const f of addedFiles) {
+    for (const n of errorCodeCandidates(f.lines, f.file)) codeDefined.add(n);
+    let depth = 0;
+    for (const l of f.lines) {
+      for (const n of declaredNewNames(l, depth === 0)) codeDefined.add(n);
+      depth = Math.max(0, depth + bracketDelta(l));
+    }
+    if (!DRAFT_TEST_PATH_RE.test(f.file)) {
+      for (const l of f.lines) { if (COMMENT_LINE_RE.test(l)) continue; const t = THROWN_FIRST_ARG_RE.exec(l); if (t) codeDefined.add(t[1]); }
+    }
+  }
+  for (const n of namesReadAsMembers(allAddedLines)) codeDefined.delete(n);
+  const quotedInProductionCode = new Set();
+  for (const f of addedFiles) {
+    if (DRAFT_TEST_PATH_RE.test(f.file)) continue;
+    for (const l of f.lines) for (const m of l.matchAll(/['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/g)) quotedInProductionCode.add(m[1]);
+  }
+  const fsAliases = [...fsConstantsAliasNames(allAddedLines, '')];
+  const fsReadCode = allAddedLines.join('\n');
+  const fsConstantKeys = new Set(Object.keys(require('fs').constants));
+  const readsFsConstant = (field) => fsConstantKeys.has(field) && fsAliases.some((a) => new RegExp('(?<![A-Za-z0-9_$.])' + a + '[.]' + field + '(?![A-Za-z0-9_])').test(fsReadCode));
 
   const urls = [...new Set(scannableText.match(URL_RE) || [])];
   for (const raw of urls) {
@@ -1035,6 +1164,10 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (templatePlaceholders.has(field)) continue;
     if (isPlatformConstant(field)) continue;
     if (stdlibConstants.has(field)) continue;
+    if (codeDefined.has(field)) continue;
+    if (NODE_ERROR_CODES.has(field) && quotedInProductionCode.has(field)) continue;
+    if (readsFsConstant(field)) continue;
+    if (isEvidenceLabelOnly(field, draftText)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
     flags.push({ type: 'ungrounded-field', detail: field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
