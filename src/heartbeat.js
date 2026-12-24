@@ -22,6 +22,10 @@ const path = require('path');
 const { writeAtomicSync } = require('./atomic-write.js');
 const { releaseOrphanedClaims } = require('./dispatch-claim.js');
 
+// Kind tag on the error writeHeartbeatFile throws for an unapproved currentPass. A caller
+// (draft retry logic) reads err.kind to tell a configuration error from a transient one.
+const CONFIG_ERROR_KIND = 'configuration';
+
 // Approved currentPass values (SHARED CONTRACT, HUB1142). Covers the spec set plus every
 // value the live call sites write today, so nothing that runs now changes behaviour.
 const APPROVED_PASS_SET = new Set([
@@ -84,7 +88,9 @@ function writeHeartbeatFile(instancesDir, instanceId, status, model, taskId, pas
     // missing/corrupt heartbeat file -- fresh state, nothing to preserve.
   }
   if (pass && !APPROVED_PASS_SET.has(pass)) {
-    throw new Error(`writeHeartbeatFile: unapproved currentPass "${pass}"`);
+    const err = new Error(`writeHeartbeatFile: unapproved currentPass "${pass}"`);
+    err.kind = CONFIG_ERROR_KIND;
+    throw err;
   }
   const hb = {
     instanceId, pid: process.pid, model: model || null, status,
@@ -127,4 +133,4 @@ function isNonAssignableHeartbeat(hb) {
   return !!hb && typeof hb === 'object' && hb.assignable === false;
 }
 
-module.exports = { writeHeartbeatFile, isNonAssignableHeartbeat, APPROVED_PASS_SET, appendLaneStateRow };
+module.exports = { writeHeartbeatFile, isNonAssignableHeartbeat, APPROVED_PASS_SET, appendLaneStateRow, CONFIG_ERROR_KIND };
