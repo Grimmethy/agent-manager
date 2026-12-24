@@ -67,14 +67,30 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
   const hasText = typeof text === 'string' && text.trim() !== '';
   const noText = { ok: false, reason: 'no text to send' };
   const pin = (task, { reason } = {}) => call(request, 'POST', '/api/work-queue/pin', { id: task.id, number: 1, note: reason });
+  // The record's folder at the moment of acting; null when the record is not found.
+  const folderOf = (taskId) => {
+    const loc = findRecord(taskId, { pipelineDir });
+    return loc ? loc.state : null;
+  };
+  // The task moved on: send nothing and return the unsent text with the folder it is now in.
+  const movedOn = (folder) => ({ ok: false, movedOn: true, folder, reason: `the task is now in ${folder}`, text });
+  const sendAnswer = (task) => call(request, 'POST', `/api/task/needs-clarification/${enc(task.id)}/answer`, { project, answer: text });
+  const sendRequeue = (task, reason) => call(request, 'POST', `/api/task/blocked/${enc(task.id)}/requeue`, { project, feedback: text, causeFixed: reason });
 
   return {
-    answer: async (task) => (hasText
-      ? call(request, 'POST', `/api/task/needs-clarification/${enc(task.id)}/answer`, { project, answer: text })
-      : noText),
-    correction: async (task, { reason } = {}) => (hasText
-      ? call(request, 'POST', `/api/task/blocked/${enc(task.id)}/requeue`, { project, feedback: text, causeFixed: reason })
-      : noText),
+    answer: async (task) => {
+      if (!hasText) return noText;
+      const folder = folderOf(task.id);
+      if (folder !== null && folder !== 'needs-clarification') return movedOn(folder);
+      return sendAnswer(task);
+    },
+    correction: async (task, { reason } = {}) => {
+      if (!hasText) return noText;
+      const folder = folderOf(task.id);
+      if (folder === 'needs-clarification') return sendAnswer(task);
+      if (folder !== null && folder !== 'blocked') return movedOn(folder);
+      return sendRequeue(task, reason);
+    },
     pin,
     'give-to-idle-lane': pin,
     premium: async (task) => call(request, 'POST', `/api/task-anywhere/${enc(task.id)}/premium-priority`, { project, premium: true }),
