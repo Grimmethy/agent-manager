@@ -56,7 +56,9 @@ function acquireLock(lockPath) {
       if (err.code !== 'EEXIST') throw err;
     }
   }
-  throw new Error(`dispatch queue lock busy: ${lockPath}`);
+  const busy = new Error(`dispatch queue lock busy: ${lockPath}`);
+  busy.code = 'DISPATCH_LOCK_BUSY';
+  throw busy;
 }
 
 function releaseLock(fd, lockPath) {
