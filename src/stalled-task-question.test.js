@@ -53,6 +53,64 @@ function startConsumer(dir, extra = {}) {
 }
 
 const openQuestions = (dir) => questionStore.listOpen({ pipelineDir: dir });
+
+// Failure cases opened by a non-critical stall with no next step (src/failure-case.js).
+const casesOf = (dir) => require('./failure-case.js').listFailureCases(dir);
+
+test('case A: a non-critical blocked task opens one case for its entry developer', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC1', title: 'Plain', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC1', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const cases = casesOf(dir);
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].taskId, 'NC1');
+  assert.equal(cases[0].stage, 'blocked');
+  assert.equal(cases[0].holder, 'dev-x');
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('case B: with no entry developer the case goes to the general developer', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC2', title: 'No owner', blockedReason: 'stuck' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC2', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const cases = casesOf(dir);
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].holder, 'developer');
+}));
+
+test('case C: a non-critical task with a retry already queued opens no case', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC3', title: 'Retried', developer: 'dev-x', blockedReason: 'stuck' });
+  putTask(dir, 'pending', { id: 'NC3', title: 'Retried', developer: 'dev-x' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC3', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(casesOf(dir).length, 0);
+}));
+
+test('case D: a repeated event for the same task, stage and reason opens no second case', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'NC4', title: 'Repeat', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['T9']);
+  stall(dir, 'NC4', 'blocked', 'stuck');
+  stall(dir, 'NC4', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(casesOf(dir).length, 1);
+}));
+
+test('case E: a critical task opens a question and no failure case', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'blocked', { id: 'C5', title: 'Critical', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['C5']);
+  stall(dir, 'C5', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+  assert.equal(casesOf(dir).length, 0);
+}));
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
 // Critical items: tasks as { type: 'task', id }, features as { type: 'feature', id }.
