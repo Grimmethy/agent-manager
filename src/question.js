@@ -331,7 +331,50 @@ function release(opts = {}) {
   return moved;
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor };
+// Where a task record is searched for. A separate list: OPEN_DIRS (what listOpen reads) is not changed. drafting/<lane> is searched one level down.
+// worklogs and node-packages are never searched.
+const SEARCH_DIRS = ['adhoc', 'pending', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'done'];
+
+// The path of a task record (a queue record, read only) under the queue directory root, or null. An id with a slash, a backslash or '..' is refused.
+function findTaskFile(id, root) {
+  if (typeof id !== 'string' || !id || /[\/\\]|\.\./.test(id)) return null;
+  for (const dir of SEARCH_DIRS) {
+    const file = path.join(root, dir, `${id}.json`);
+    if (fs.existsSync(file)) return file;
+  }
+  let lanes = [];
+  try {
+    lanes = fs.readdirSync(path.join(root, 'drafting'));
+  } catch (e) {
+    lanes = [];
+  }
+  for (const lane of lanes) {
+    const file = path.join(root, 'drafting', lane, `${id}.json`);
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+// The outcome of a stalled case, read from the task record under root. Returns one of: 'merged', 'moved', 'stalled again', 'no outcome yet', 'task record unreadable'.
+function outcomeFor(record, root, hasAnswer) {
+  const file = findTaskFile(record && record.id, root);
+  if (!file) return 'no outcome yet';
+  let task;
+  try {
+    task = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    return 'task record unreadable';
+  }
+  if (!task || typeof task !== 'object') return 'task record unreadable';
+  const dir = path.basename(path.dirname(file));
+  const parent = path.basename(path.dirname(path.dirname(file)));
+  if (parent === 'drafting') return 'moved';
+  if (dir === 'done' && task.status === 'done' && task.mergedAt) return 'merged';
+  if (dir === 'blocked' || dir === 'needs-clarification') return hasAnswer ? 'stalled again' : 'no outcome yet';
+  return 'no outcome yet';
+}
+
+module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor, findTaskFile, outcomeFor };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
