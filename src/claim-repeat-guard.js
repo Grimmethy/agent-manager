@@ -66,6 +66,22 @@ function hasDraftResult(record) {
   return typeof record.implementResponse === 'string' && record.implementResponse.trim() !== '';
 }
 
+// True when the claim made at claimStamp (ms) ended in a verdict in FINISHED_REVIEW_STAGES. History rule: lastOutcome is only written by update() when a caller
+// passes opts.outcome, skips an unchanged fingerprint, and keeps just the latest outcome with no link to a claim, so it cannot say which claim ended in a verdict.
+// A split draft with no implementResponse text counts, so this does not look at hasDraftResult. The guard's own blocked entry (GUARD_DETAIL) is ignored.
+function endedInReviewedDraft(record, claimStamp) {
+  const history = record && Array.isArray(record.history) ? record.history : null;
+  if (!history || !Number.isFinite(claimStamp)) return false;
+  for (const entry of history) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.detail === 'string' && entry.detail.includes(GUARD_DETAIL)) continue;
+    const t = typeof entry.at === 'string' ? Date.parse(entry.at) : NaN;
+    if (!Number.isFinite(t) || t < claimStamp) continue;
+    if (FINISHED_REVIEW_STAGES.includes(entry.stage)) return true;
+  }
+  return false;
+}
+
 // What a requeue or an answer brings that is new, as a comparable text, or null when it brings nothing.
 // A carry's feedback also quotes the latest stop, so only its node and model count: the same carry again is not a new try.
 function resetWord(entry, lastQuestion) {
@@ -172,7 +188,7 @@ function noteClaim(taskId, opts = {}) {
   return { trip, count, limit };
 }
 
-module.exports = { noteClaim, limitOf, DEFAULT_LIMIT, DEFAULT_WINDOW_MIN };
+module.exports = { noteClaim, endedInReviewedDraft, limitOf, DEFAULT_LIMIT, DEFAULT_WINDOW_MIN };
 
 // CLI: node src/claim-repeat-guard.js <id>   exit 3 = tripped (skip the claim), 0 = proceed, 2 = usage or read error.
 if (require.main === module) {
