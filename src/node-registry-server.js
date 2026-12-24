@@ -42,7 +42,7 @@ const { claimNext } = require('./node-claim.js');
 const { leaseFor, returnLease, settleExpired, findOrphanedLeasedTo, listLeases } = require('./lease-ledger.js');
 const { armSettle, disarmSettle } = require('./lease-settle-timer.js');
 const { makeAskNode } = require('./node-status-client.js');
-const { findRecordFile, releaseStaleLeasedTo, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
+const { findRecordFile, releaseStaleLeasedTo, releaseStaleLeasedToAsync, reclaimExpired, applyNodeBlock } = require('./lend-task.js');
 const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-hold.js');
 const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
@@ -296,7 +296,7 @@ function createServer({
   // A pass that is still reading the task files blocks the next orphan read (orphanReading), so the reads never stack.
   let orphanReading = false;
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
-  const onDue = () => { runSettlePass('timer'); };
+  const onDue = () => { requestSettlePass('timer'); };
   const runSettlePass = async (via) => {
     refreshPipelineDirs();
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
@@ -317,7 +317,11 @@ function createServer({
       console.error('settle: settleExpired failed', e);
     }
     try {
-      releaseStaleLeasedTo({ pipelineDirs, env });
+      const stale = await releaseStaleLeasedToAsync({ pipelineDirs, env });
+      for (const f of stale.failed || []) {
+        counts.failed += 1;
+        console.error(`settle: stale leasedTo release failed file=${f.file}: ${f.reason}`);
+      }
     } catch (e) {
       counts.failed += 1;
       console.error('settle: releaseStaleLeasedTo failed', e);
@@ -350,6 +354,25 @@ function createServer({
     console.log(`settle: settled=${counts.settled} reclaimed=${counts.reclaimed} renewed=${counts.renewed} failed=${counts.failed} via=${via}`);
     return counts;
   };
+  // Single-flight guard: a trigger during a running pass sets rerunRequested instead of starting another pass; the loop runs one more pass per flagged round and inFlight is released in finally.
+  let inFlight = null;
+  let rerunRequested = false;
+  const requestSettlePass = (via) => {
+    if (inFlight) { rerunRequested = true; return inFlight; }
+    inFlight = (async () => {
+      try {
+        do {
+          rerunRequested = false;
+          await runSettlePass(via);
+        } while (rerunRequested);
+      } catch (e) {
+        console.error('settle: pass failed', e);
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
   // Arms a settle timer for every lease already 'lent' in the ledger. Called once at startup.
   const armExistingLeases = () => {
     for (const lease of listLeases(env)) {
@@ -371,7 +394,7 @@ function createServer({
     };
     // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
     if (registered && pauseHoldsNodeWork(registered)) return idle();
-    await runSettlePass('claim');
+    await requestSettlePass('claim');
     // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
     if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {
       const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
