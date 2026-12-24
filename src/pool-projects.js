@@ -564,8 +564,59 @@ function orderPoolPipes(pipes, facts) {
   ].map((x) => x.pipe);
 }
 
+// Facts for one pipe entry, read by the housekeeping pass. Impure: reads critical-state.json (through readCriticalList), the queue/blocked folder and the
+// pass stamp. Never throws.
+//   critical: the critical list names an item for this pipeline.
+//   premium:  queue/blocked holds a task with premiumPriority === true.
+//   changed:  queue/ was modified after the stamp's time. The stamp is line 1 of <pipelineDir>/pool-pass-stamp (an ISO time of the last visit). A missing or
+//             unreadable stamp counts as changed, so a new pipe is never starved.
+//   lastPass: the stamp time in ms, or null when there is no usable stamp.
+function readPoolPassFacts(entry) {
+  const facts = { critical: false, premium: false, changed: true, lastPass: null };
+  try {
+    const pipelineDir = entry && entry.pipelineDir;
+    if (!pipelineDir) return facts;
+    try {
+      const { readCriticalList } = require('./critical-state.js');
+      facts.critical = readCriticalList(pipelineDir).length > 0;
+    } catch (e) { facts.factsError = `critical: ${e && e.message}`; }
+    try {
+      const dir = path.join(pipelineDir, 'queue', 'blocked');
+      facts.premium = fs.readdirSync(dir).some((n) => {
+        if (!n.endsWith('.json')) return false;
+        try { const t = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); return !!t && t.premiumPriority === true; } catch { return false; }
+      });
+    } catch { /* no blocked folder: no premium work held there */ }
+    try {
+      const line1 = fs.readFileSync(path.join(pipelineDir, 'pool-pass-stamp'), 'utf8').split('\n')[0].trim();
+      const at = Date.parse(line1);
+      if (Number.isFinite(at)) {
+        facts.lastPass = at;
+        facts.changed = fs.statSync(path.join(pipelineDir, 'queue')).mtimeMs > at;
+      }
+    } catch { /* no stamp: changed stays true */ }
+    return facts;
+  } catch (e) {
+    return { ...facts, factsError: String(e && e.message) };
+  }
+}
+
+// Ordering for one visit of the housekeeping pass. Keeps only the entries whose key is in `visited` (an array or Set of pipe keys, the same key
+// orderPoolPipes uses), builds facts with readFacts(entry) once per kept entry, and returns orderPoolPipes(kept, facts). The caller calls it again with the
+// grown `visited` set, so the order can change mid-pass. readFacts is injected so tests never touch live files. Does not mutate its arguments.
+function poolPassOrder(entries, visited, readFacts) {
+  if (!Array.isArray(entries)) throw new TypeError('poolPassOrder: entries must be an array');
+  if (typeof readFacts !== 'function') throw new TypeError('poolPassOrder: readFacts must be a function');
+  const seen = visited instanceof Set ? visited : new Set(visited || []);
+  const keyOf = (e) => (e && typeof e === 'object' ? (e.pipe || e.pipelineDir || e.id) : e);
+  const kept = entries.filter((e) => seen.has(keyOf(e)));
+  const facts = new Map();
+  for (const e of kept) facts.set(keyOf(e), readFacts(e));
+  return orderPoolPipes(kept, facts);
+}
+
 module.exports = {
-  enabled, poolProjects, poolEnvFor, orderPoolPipes, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
+  enabled, poolProjects, poolEnvFor, orderPoolPipes, readPoolPassFacts, poolPassOrder, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
   stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };

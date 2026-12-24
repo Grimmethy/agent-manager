@@ -20,6 +20,25 @@ process.on('exit', () => { try { fs.rmSync(CACHE_ROOT, { recursive: true, force:
 const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled, orderPoolPipes } = require('./pool-projects.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
 
+const { poolPassOrder } = require('./pool-projects.js');
+
+test('poolPassOrder keeps only visited entries and orders them with orderPoolPipes, calling readFacts once per kept entry', () => {
+  const entries = [{ pipelineDir: 'p1' }, { pipelineDir: 'p2' }, { pipelineDir: 'p3' }, { pipelineDir: 'p4' }];
+  const stub = { p1: { lastPass: 5 }, p2: { critical: true, lastPass: 9 }, p3: { premium: true }, p4: { critical: true, lastPass: 1 } };
+  const calls = [];
+  const readFacts = (e) => { calls.push(e.pipelineDir); return stub[e.pipelineDir]; };
+  const out = poolPassOrder(entries, ['p1', 'p2', 'p4'], readFacts);
+  assert.deepEqual(out.map((e) => e.pipelineDir), ['p4', 'p2', 'p1']);
+  assert.deepEqual(calls.sort(), ['p1', 'p2', 'p4']);
+});
+
+test('poolPassOrder re-run with a grown visited set moves a critical entry ahead of earlier list order', () => {
+  const entries = [{ pipelineDir: 'p1' }, { pipelineDir: 'p2' }];
+  const readFacts = (e) => (e.pipelineDir === 'p2' ? { critical: true } : {});
+  assert.deepEqual(poolPassOrder(entries, ['p1'], readFacts).map((e) => e.pipelineDir), ['p1']);
+  assert.deepEqual(poolPassOrder(entries, ['p1', 'p2'], readFacts).map((e) => e.pipelineDir), ['p2', 'p1']);
+});
+
 test('orderPoolPipes groups critical, premium, changed, rest and sorts each group by lastPass', () => {
   const pipes = ['a', 'b', 'c', 'd', 'e'];
   const facts = {
