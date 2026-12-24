@@ -21,6 +21,8 @@ task_bp = Blueprint("task-bp", __name__)
 # Valid reasonCode values for a manual archive (api_task_archive's optional body key). Omitted -> stamped 'MANUAL'.
 VALID_ARCHIVE_REASONS = ['STALLED', 'MODEL_FAILURE', 'INFRA_ERROR', 'BUDGET_EXHAUSTED', 'MANUAL']
 REQUEUE_FEEDBACK_MAX_CHARS = 2000
+# Requester identity recorded on a priorCorrections mark (same literal the acceptance override uses).
+REQUEUE_CORRECTION_BY = "operator terminal"
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -1269,15 +1271,25 @@ def api_task_requeue(state, task_id):
     if "premiumSetAt" in current_src:
         fresh["premiumSetAt"] = current_src["premiumSetAt"]
     if requeue_feedback is not None:
-        # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
-        prior = data.get("priorRejectionFeedback")
-        if isinstance(prior, list):
-            prior_list = list(prior)
-        elif isinstance(prior, str) and prior:
-            prior_list = [prior]
+        if state == "blocked":
+            # A person's correction on a blocked requeue is a mark, not a rejection reason the lane must not repeat.
+            # `by`: the route has no per-request identity (no session user, no body field); the only identity it
+            # uses is the literal "operator terminal" passed to the acceptance override, so reuse that.
+            # The lane reader of priorCorrections arrives in a later step; the text also stays in the requeued history event.
+            corrections = data.get("priorCorrections")
+            corrections = list(corrections) if isinstance(corrections, list) else []
+            corrections.append({"text": requeue_feedback, "by": REQUEUE_CORRECTION_BY, "at": now_iso})
+            fresh["priorCorrections"] = corrections
         else:
-            prior_list = []
-        fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+            # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
+            prior = data.get("priorRejectionFeedback")
+            if isinstance(prior, list):
+                prior_list = list(prior)
+            elif isinstance(prior, str) and prior:
+                prior_list = [prior]
+            else:
+                prior_list = []
+            fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
         for ev in reversed(fresh.get("history") or []):
             if isinstance(ev, dict) and ev.get("stage") == "requeued":
                 ev["requeueFeedback"] = requeue_feedback
