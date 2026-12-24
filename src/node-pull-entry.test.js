@@ -11,6 +11,40 @@ const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
 const { maxTasks, countHeldTasks } = require('./node-pull-entry.js');
+const { blockedTaskDetails, planBlockedDetails } = require('./node-pull-entry.js');
+
+test('blockedTaskDetails: an unreadable or missing blocked record gives { id } and never throws', (t) => {
+  const { pipelineDir } = setup(t);
+  const dir = path.join(pipelineDir, 'queue', 'blocked');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'broken.json'), '{ not json');
+  assert.deepEqual(blockedTaskDetails(pipelineDir, ['broken', 'missing']), [{ id: 'broken' }, { id: 'missing' }]);
+});
+
+test('blockedTaskDetails maps a readable record and includes optional fields only when present', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'plain', { blockedReason: 'dirty clone' });
+  put(pipelineDir, 'blocked', 'agentic', { blockedReason: 'turns', priorPartialDiff: 'diff', agenticContinuationNote: 'n', agenticContinuationCount: 2, isAgenticContinuation: true });
+  assert.deepEqual(blockedTaskDetails(pipelineDir, ['plain']), [{ id: 'plain', reason: 'dirty clone' }]);
+  assert.deepEqual(blockedTaskDetails(pipelineDir, ['agentic']), [{ id: 'agentic', reason: 'turns', priorPartialDiff: 'diff', agenticContinuationNote: 'n', agenticContinuationCount: 2, isAgenticContinuation: true }]);
+});
+
+test('planBlockedDetails skips an acked mtime, sends an oversize detail reason-only, and defers what does not fit', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'acked', { blockedReason: 'a' });
+  put(pipelineDir, 'blocked', 'big', { blockedReason: 'short', priorPartialDiff: 'x'.repeat(500) });
+  const ackedMtime = fs.statSync(path.join(pipelineDir, 'queue', 'blocked', 'acked.json')).mtimeMs;
+  const out = planBlockedDetails(pipelineDir, ['acked', 'big'], { acked: ackedMtime }, 200);
+  assert.deepEqual(out.details, [{ id: 'big', reason: 'short', diffOmitted: true }]);
+  assert.equal('priorPartialDiff' in out.details[0], false);
+  assert.deepEqual(out.deferred, []);
+  assert.equal(out.mtimes.acked, undefined);
+  assert.equal(typeof out.mtimes.big, 'number');
+  const tight = planBlockedDetails(pipelineDir, ['big'], {}, 10);
+  assert.deepEqual(tight.details, []);
+  assert.deepEqual(tight.deferred, ['big']);
+  assert.deepEqual(tight.mtimes, {});
+});
 
 const NODE = 'grimm';
 

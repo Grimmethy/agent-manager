@@ -291,6 +291,53 @@ function blockedTaskIds(pipelineDir, limit = MAX_BLOCKED_IDS) {
   return rows.slice(0, limit).map((r) => r.id);
 }
 
+// The detail of each id in queue/blocked: blockedReason as reason, plus the optional agentic fields only when the record has them. An unreadable or unparsable record gives { id }. Never throws.
+function blockedTaskDetails(pipelineDir, ids) {
+  const dir = path.join(String(pipelineDir || ''), 'queue', 'blocked');
+  const list = Array.isArray(ids) ? ids : [];
+  return list.map((id) => {
+    let rec;
+    try { rec = JSON.parse(fs.readFileSync(path.join(dir, String(id) + '.json'), 'utf8')); } catch (e) { return { id }; }
+    if (!rec || typeof rec !== 'object') return { id };
+    const out = { id, reason: rec.blockedReason };
+    for (const key of ['priorPartialDiff', 'agenticContinuationNote', 'agenticContinuationCount', 'isAgenticContinuation']) {
+      if (rec[key] !== undefined) out[key] = rec[key];
+    }
+    return out;
+  });
+}
+
+// The blocked details to send now: ids in the order given, skipping any whose file mtime equals ackedMtimes[id]. A detail whose full size is over maxBytes is sent with reason only and diffOmitted: true (priorPartialDiff is never cut). A detail that does not fit the remaining budget goes to deferred and its mtime is not recorded. Returns { details, mtimes, deferred }. Never throws.
+function planBlockedDetails(pipelineDir, ids, ackedMtimes, maxBytes) {
+  const dir = path.join(String(pipelineDir || ''), 'queue', 'blocked');
+  const acked = ackedMtimes && typeof ackedMtimes === 'object' ? ackedMtimes : {};
+  const budget = Number.isFinite(maxBytes) ? maxBytes : Infinity;
+  const details = [];
+  const mtimes = {};
+  const deferred = [];
+  let used = 0;
+  const list = Array.isArray(ids) ? ids : [];
+  for (const id of list) {
+    let mtimeMs = null;
+    try { mtimeMs = fs.statSync(path.join(dir, String(id) + '.json')).mtimeMs; } catch (e) { mtimeMs = null; }
+    if (mtimeMs !== null && acked[id] === mtimeMs) continue;
+    const [full] = blockedTaskDetails(pipelineDir, [id]);
+    let detail = full;
+    if (Buffer.byteLength(JSON.stringify(full)) > budget) {
+      detail = { id, reason: full.reason, diffOmitted: true };
+    }
+    const size = Buffer.byteLength(JSON.stringify(detail));
+    if (used + size > budget) {
+      deferred.push(id);
+      continue;
+    }
+    used += size;
+    details.push(detail);
+    if (mtimeMs !== null) mtimes[id] = mtimeMs;
+  }
+  return { details, mtimes, deferred };
+}
+
 function buildDaemonDeps(env = process.env, overrides = {}) {
   const ensure = overrides.ensure || ((spec, opts) => require('./node-repo-ensure.js').ensureRepo(spec, opts));
   const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
@@ -329,4 +376,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { heldTaskIds, MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { blockedTaskDetails, planBlockedDetails, heldTaskIds, MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
