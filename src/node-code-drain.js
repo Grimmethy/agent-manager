@@ -133,7 +133,9 @@ function drainStep({ pipelineDir, env = process.env, now = Date.now, pauses = wo
   }
 
   const current = pauses.readPause('node', env, nowMs);
-  if (current && current.source !== OWN_SOURCE) {
+  // A lane-scoped marker (non-empty lanes list) does not pause the whole node, so it does not block this drain.
+  const lanePaused = !!(current && Array.isArray(current.lanes) && current.lanes.length);
+  if (current && !lanePaused && current.source !== OWN_SOURCE) {
     if (!record.alerted) {
       send(`code-restart-blocked:${sha8}`, 'Node code restart blocked', `A ${current.source || 'foreign'} pause holds this node. The restart for ${sha8} waits for it to clear. Nothing was changed.`);
       writeRecord(file, { ...record, alerted: true });

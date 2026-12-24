@@ -341,7 +341,9 @@ function createMonitor({ env = process.env, recentFile = recentPausesPath(env), 
     const load = Math.round(loadavg()[0] * 100) / 100;
     const freeGb = freeRamGb(readMeminfo, freemem);
     const overLimits = load > cfg.maxLoad || freeGb < cfg.minFreeGb;
-    let current = readPause('node', env, at);
+    // A lane-scoped marker (non-empty lanes list) does not pause the whole node, so the monitor reads it as no pause.
+    const wholeNode = (m) => (m && !(Array.isArray(m.lanes) && m.lanes.length) ? m : null);
+    let current = wholeNode(readPause('node', env, at));
     let action = 'none';
     const foreign = () => current && !OWN_SOURCES.includes(current.source);
 
@@ -373,7 +375,7 @@ function createMonitor({ env = process.env, recentFile = recentPausesPath(env), 
       }
     }
 
-    current = readPause('node', env, at);
+    current = wholeNode(readPause('node', env, at));
     if (overLimits) {
       if (!current || current.source === 'site-backstop') {
         setPause('node', pauseOpts('site-backstop', load > cfg.maxLoad ? `load ${load}` : `free RAM ${freeGb} GB`), env, at);
@@ -390,7 +392,7 @@ function createMonitor({ env = process.env, recentFile = recentPausesPath(env), 
       state.backstopOn = false;
     }
 
-    current = readPause('node', env, at);
+    current = wholeNode(readPause('node', env, at));
     state.paused = current !== null;
     if (current === null) {
       state.pausedSince = null;
