@@ -326,6 +326,58 @@ test('a completed review (review-started then blocked) stops counting its claim'
   assert.deepEqual([r.trip, r.count], [false, 2]);
 });
 
+test('a requeue whose note is not the manual route is not a new try', (t) => {
+  const r = claimRun(t, 'T-40', [
+    ['draft-started', 'blocked', { stage: 'requeued', note: 'automatic requeue', requeueFeedback: 'Carried to node wok on claude-sonnet-5-5' }],
+    ['draft-started', 'blocked', { stage: 'requeued', note: 'automatic requeue', requeueFeedback: 'Carried to node wok on claude-opus-5-5' }],
+    [],
+  ]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a manual-route note on a non-requeue entry is not a new try', (t) => {
+  const r = claimRun(t, 'T-41', [
+    ['draft-started', 'blocked', { stage: 'draft-attempt', note: 'manually requeued from blocked/', requeueFeedback: 'Carried to node wok on claude-sonnet-5-5' }],
+    ['draft-started', 'blocked'],
+    [],
+  ]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a draft-done on a record with no implementResponse finishes nothing: three claims trip', (t) => {
+  const pipelineDir = withRecord(t, 'T-42', { history: [{ stage: 'draft-done', at: atMs(T0 + 1000) }] });
+  noteClaim('T-42', { pipelineDir, env: {}, now: T0 });
+  noteClaim('T-42', { pipelineDir, env: {}, now: T0 + MIN });
+  const r = noteClaim('T-42', { pipelineDir, env: {}, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a negative window falls back to the default 15 minutes', (t) => {
+  const { pipelineDir, id } = setup(t, 'T-44');
+  const env = { AGENT_MANAGER_CLAIM_REPEAT_WINDOW_MIN: '-5' };
+  noteClaim(id, { pipelineDir, env, now: T0 });
+  noteClaim(id, { pipelineDir, env, now: T0 + MIN });
+  const r = noteClaim(id, { pipelineDir, env, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a sweep approval with no review-started before it does not finish a claim: three claims trip', (t) => {
+  const pipelineDir = withRecord(t, 'T-45', { implementResponse: 'a real draft', history: [{ stage: 'approved', at: atMs(T0 + 1000) }] });
+  noteClaim('T-45', { pipelineDir, env: {}, now: T0 });
+  noteClaim('T-45', { pipelineDir, env: {}, now: T0 + MIN });
+  const r = noteClaim('T-45', { pipelineDir, env: {}, now: T0 + 2 * MIN });
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('the same manually requeued carry on the same model twice is one try: the count does not grow on the second', (t) => {
+  const r = claimRun(t, 'T-46', [
+    ['draft-started', 'blocked', carry('claude-sonnet-5-5', 'a')],
+    ['draft-started', 'blocked', carry('claude-sonnet-5-5', 'b')],
+    [],
+  ]);
+  assert.deepEqual([r.trip, r.count], [false, 2]);
+});
+
 test('an unreadable task record counts every claim, as before', (t) => {
   const id = 'T-7';
   const pipelineDir = withRecord(t, id, '{not json');
