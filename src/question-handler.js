@@ -83,6 +83,7 @@ function buildPrompt(task, page, references = [], checkAsked = false, stalled = 
     `Title: ${task.title}`,
     task.promptContext.rawText,
     '',
+    ...(stalled && stalled.tried ? ['=== WHAT WAS TRIED ON THE STALLED TASK ===', stalled.tried, ''] : []),
     '=== WHAT HAS HAPPENED TO IT ===',
     trail.length ? trail.join('\n') : '(nothing yet)',
     '',
@@ -257,14 +258,48 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   return outcomeOf(task, task.question.holder, 'acted');
 }
 
+// FF-45: the attempts the dev manager made on this stalled task since its last merge, read from the record's history (FF-39). Returns { attempts } or { error }.
+async function attemptsSinceMerge(stalled, ctx, project) {
+  const find = ctx.find || require('./queue-owner.js').find;
+  let loc;
+  try {
+    loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+  if (!loc || !loc.data) return { error: 'the stalled task record was not found' };
+  const history = loc.data.history;
+  if (!Array.isArray(history)) return { error: 'the record has no history list' };
+  let start = 0;
+  history.forEach((e, i) => { if (e && e.stage === 'merged') start = i + 1; });
+  return { attempts: history.slice(start).filter((e) => e && e.stage === 'manager-action') };
+}
+
+// FF-45: the earlier attempts and how the stall went on, for the prompt of a second read or the CEO's question.
+function triedText(attempts, stalled) {
+  const lines = attempts.map((a, i) => `attempt ${i + 1}: ${a.detail}`);
+  lines.push(`it stalled again: stage ${stalled.stage}, reason: ${stalled.reason}`);
+  return lines.join('\n');
+}
+
 async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
-  const model = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
-  const by = `${q.holder} (${model})`;
+  const defaultModel = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
   const project = registeredFor(stalled, ctx);
-  if (!project) return stalledUp(task, by, `project not registered: ${stalled.project}`, NOTHING_READ);
+  if (!project) return stalledUp(task, `${q.holder} (${defaultModel})`, `project not registered: ${stalled.project}`, NOTHING_READ);
+  // FF-45: a dev manager's stall is read on the default model first, on Opus after one manager action, and goes to the CEO after two.
+  let attempts = [];
+  if (q.holder === 'dev-manager') {
+    const read = await attemptsSinceMerge(stalled, ctx, project);
+    if (read.error) return stalledUp(task, `${q.holder} (${defaultModel})`, `history unreadable: ${read.error}`, NOTHING_READ);
+    attempts = read.attempts;
+  }
+  if (attempts.length >= 2) return stalledUp(task, `${q.holder} (${defaultModel})`, 'stalled again after two manager actions', triedText(attempts, stalled));
+  const model = attempts.length === 1 ? (process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus') : defaultModel;
+  const by = `${q.holder} (${model})`;
   const queueDir = path.join(project.pipelineDir, 'queue');
-  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir });
+  const tried = attempts.length === 1 ? triedText(attempts, stalled) : null;
+  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried });
   let response;
   try {
     const claude = ctx.claude || require('./claude-client.js');
