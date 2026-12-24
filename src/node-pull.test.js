@@ -574,6 +574,20 @@ test('a failing /release never throws and the pull still reports the missing rem
 
 // --- the claim request carries the node's held task ids (never an empty list) ---
 
+test('pullOnce passes its log function to deps.heldIds', async (t) => {
+  const { env } = setup(t);
+  const log = () => {};
+  let received = null;
+  const deps = {
+    log,
+    heldIds: (l) => { received = l; return []; },
+    ensureRepo: async () => {},
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: null, retryAfterSec: 0 }) }),
+  };
+  await pullOnce({ env: { ...env, AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' }, deps });
+  assert.equal(received, log);
+});
+
 test('deps.heldIds adds a held key with the ids to the request body, next to id and classes', async (t) => {
   assert.deepEqual(await bodyFor(t, { heldIds: () => ['a', 'b'] }), { id: NODE_ID, held: ['a', 'b'] });
   assert.deepEqual(await bodyFor(t, { classes: ['adhoc'], heldIds: () => ['a'] }), { id: NODE_ID, classes: ['adhoc'], held: ['a'] });

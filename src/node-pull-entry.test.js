@@ -541,3 +541,16 @@ test('buildDaemonDeps wires inFlightIds and blockedIds to the node pipeline dir'
   assert.deepEqual([...deps.inFlightIds()].sort(), ['o1', 'p1']);
   assert.deepEqual(deps.blockedIds(), ['b1']);
 });
+
+test('buildDaemonDeps heldIds(log) logs once when the list is cut at MAX_HELD_IDS, and heldIds() with no argument does not throw', () => {
+  const { buildDaemonDeps, MAX_HELD_IDS } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-log-'));
+  const adhoc = path.join(dir, 'queue', 'adhoc');
+  fs.mkdirSync(adhoc, { recursive: true });
+  for (let i = 0; i < MAX_HELD_IDS + 1; i += 1) fs.writeFileSync(path.join(adhoc, `t${i}.json`), '{}');
+  const deps = buildDaemonDeps({ AGENT_MANAGER_PIPELINE_DIR: dir });
+  const lines = [];
+  assert.equal(deps.heldIds((m) => lines.push(m)).length, MAX_HELD_IDS);
+  assert.equal(lines.length, 1, 'one log line when the list is cut');
+  assert.doesNotThrow(() => deps.heldIds());
+});

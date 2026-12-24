@@ -279,7 +279,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
     const classes = Array.isArray(d.classes) ? d.classes : [];
     // The task ids this node already has (held or handled before): the registry never offers them again. An empty or unreadable list is not sent.
     let held = [];
-    try { held = d.heldIds(); } catch (e) { held = []; }
+    try { held = d.heldIds(d.log); } catch (e) { held = []; }
     held = Array.isArray(held) ? held.filter((x) => typeof x === 'string' && x) : [];
     // What the node has in flight and what it ended as blocked: the registry gives back its dispatch claims for any other task. An unreadable or absent in-flight list is not sent (the registry then releases nothing).
     let inflight = null;
@@ -354,7 +354,7 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
   try {
     if (!taskId) return refused('no task id given');
     let held = [];
-    try { held = d.heldIds(); } catch (e) { held = []; }
+    try { held = d.heldIds(d.log); } catch (e) { held = []; }
     if (Array.isArray(held) && held.includes(taskId)) return { taskId, result: 'held', reason: 'already held by this node' };
     claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
     if (!claimUrl) return refused('AGENT_MANAGER_CLAIM_URL is not set');

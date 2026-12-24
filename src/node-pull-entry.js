@@ -340,7 +340,7 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       }
     },
     isPaused: () => fs.existsSync(path.join(stateDir(env), PAUSE_MARKER)),
-    heldIds: () => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
+    heldIds: (log) => heldTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim(), MAX_HELD_IDS, log),
     inFlightIds: () => inFlightTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     blockedIds: () => blockedTaskIds(String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim()),
     classes: parseClasses(env.AGENT_MANAGER_NODE_CLASSES),
