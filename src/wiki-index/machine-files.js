@@ -17,6 +17,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { configPath } = require('./cloud.js');
+const { mayDescribeContents } = require('./machine-secrets.js');
 const state = require('./state.js');
 
 const DEFAULT_MAP_REL = 'docs/agents/codebase-map.md';
@@ -93,7 +94,7 @@ async function* walkMachine(options = {}) {
       continue;
     }
     if (!top.isDirectory()) {
-      yield { kind: 'file', path: root, size: top.size, mtimeMs: top.mtimeMs };
+      yield { kind: 'file', path: root, size: top.size, mtimeMs: top.mtimeMs, contentsMayBeDescribed: mayDescribeContents(root).mayDescribe };
       continue;
     }
     const stack = [root];
@@ -131,7 +132,9 @@ async function* walkMachine(options = {}) {
           if (ent.isDirectory()) { stack.push(full); continue; }
           try {
             const f = await fs.promises.lstat(full);
-            yield { kind: ent.isFile() ? 'file' : 'other', path: full, size: f.size, mtimeMs: f.mtimeMs };
+            yield ent.isFile()
+              ? { kind: 'file', path: full, size: f.size, mtimeMs: f.mtimeMs, contentsMayBeDescribed: mayDescribeContents(full).mayDescribe }
+              : { kind: 'other', path: full, size: f.size, mtimeMs: f.mtimeMs };
           } catch (e) {
             yield { kind: 'unreadable', path: full, reason: e.code || e.message };
           }
