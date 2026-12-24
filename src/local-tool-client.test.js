@@ -2374,7 +2374,7 @@ test('read-only sibling: read_file, list_directory and list_roots work there, an
     const roots = h.list_roots().roots;
     assert.equal(roots.find((r) => r.path === sib).readOnly, true);
     assert.equal(roots.find((r) => r.path === dir).primary, true);
-    assert.equal(roots.find((r) => r.path === dir).readOnly, undefined);
+    assert.strictEqual(roots.find((r) => r.path === dir).readOnly, false);
     assert.ok(Array.isArray(h.grep_codebase({ query: 'acquire', root: sib })), 'grep accepts the sibling as a root');
   });
 });
@@ -2866,7 +2866,9 @@ test('a chat turn that calls propose_command returns the accepted proposals on i
   const argv = ['python3', '-m', 'inventory', 'sales', 'email'];
   fs.writeFileSync(file, JSON.stringify({ commands: [{ repo, argv }] }));
   const prev = process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH;
+  const prevRoots = process.env.AGENT_MANAGER_CHAT_REPO_ROOTS;
   process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH = file;
+  process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = root;
   const call = (a) => ({ role: 'assistant', content: 'proposing', tool_calls: [{ function: { name: 'propose_command', arguments: a } }] });
   try {
     await withMockedChat([call({ repo, argv, why: 'ingest' }), call({ repo, argv: ['rm', '-rf', '/'], why: 'bad' }), { role: 'assistant', content: 'Waiting for your confirmation.' }], async (mod) => {
@@ -2878,6 +2880,7 @@ test('a chat turn that calls propose_command returns the accepted proposals on i
     });
   } finally {
     if (prev === undefined) delete process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH; else process.env.AGENT_MANAGER_CHAT_COMMAND_ALLOWLIST_PATH = prev;
+    if (prevRoots === undefined) delete process.env.AGENT_MANAGER_CHAT_REPO_ROOTS; else process.env.AGENT_MANAGER_CHAT_REPO_ROOTS = prevRoots;
   }
 });
 
