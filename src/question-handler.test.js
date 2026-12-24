@@ -535,7 +535,9 @@ test('the read run gets read-only tools, the repo as cwd, the queue folder and n
   assert.deepStrictEqual(o.addDirs, ['/home/x/ops-pipeline/queue']);
   assert.strictEqual(o.model, 'sonnet');
   assert.strictEqual(o.maxTurns, Infinity);
+  assert.strictEqual(o.subscriptionLogin, true);
   assert.strictEqual(o.consumer, 'question-handler:stalled-critical');
+  assert.strictEqual(o.subscriptionLogin, true);
 }));
 
 test('STALLED_CRITICAL_MODEL sets the model, and the record names it', () => withModel('opus-test', async () => {

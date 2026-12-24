@@ -95,6 +95,51 @@ function buildChildEnv() {
   return env;
 }
 
+// The five variables that choose another account than the subscription login. Any one set and non-empty refuses.
+const NON_LOGIN_ACCOUNT_VARS = ['ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+// The subscription plans that count as a subscription login (compared in lower case).
+const SUBSCRIPTION_TYPES = ['pro', 'max', 'team', 'enterprise'];
+
+// Verifies the machine's `claude` CLI is logged into a subscription (Pro/Max/Team/Enterprise),
+// not the metered Console API. Runs `claude auth status` and inspects the parsed JSON for
+// the four fields that distinguish a subscription login from an API-key login or a logged-out
+// state. Never includes `email` or `organisation` (or any other raw status field) in error
+// messages or logs -- those are PII and not relevant to the billing question.
+function assertSubscriptionLogin(workDir) {
+  for (const name of NON_LOGIN_ACCOUNT_VARS) {
+    if (process.env[name]) throw new Error(`claude-client.js: no subscription login: ${name} is set`);
+  }
+  let raw;
+  try {
+    raw = execFileSync(CLAUDE_BIN, ['auth', 'status'], { encoding: 'utf8', timeout: REQUEST_TIMEOUT_MS, env: buildChildEnv(), cwd: workDir });
+  } catch (e) {
+    throw new Error('claude-client.js: no subscription login: status command failed');
+  }
+  let status;
+  try {
+    status = JSON.parse(raw);
+  } catch (e) {
+    throw new Error('claude-client.js: no subscription login: status is not JSON');
+  }
+  if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    throw new Error('claude-client.js: no subscription login: status is not JSON');
+  }
+  if (status.loggedIn !== true) {
+    throw new Error(`claude-client.js: no subscription login: loggedIn=${status.loggedIn}`);
+  }
+  if (status.authMethod !== 'claude.ai') {
+    throw new Error(`claude-client.js: no subscription login: authMethod=${status.authMethod}`);
+  }
+  if (status.apiProvider !== 'firstParty') {
+    throw new Error(`claude-client.js: no subscription login: apiProvider=${status.apiProvider}`);
+  }
+  const type = typeof status.subscriptionType === 'string' ? status.subscriptionType.toLowerCase() : '';
+  if (!SUBSCRIPTION_TYPES.includes(type)) {
+    throw new Error(`claude-client.js: no subscription login: subscriptionType is not one of ${SUBSCRIPTION_TYPES.join(', ')}`);
+  }
+  return status;
+}
+
 // cwd lets a caller run this against a real project directory instead of the
 // isolated scratch dir -- e.g. the dashboard's Discuss sessions (2026-08-17, brain-
 // dump entry: "Claude in the agent-manager has no access to... the system it's
@@ -102,9 +147,15 @@ function buildChildEnv() {
 // allowedTools list, so Read/Grep/Glob actually resolve real files instead of an
 // empty directory. Falls back to CLAUDE_CWD (the isolated scratch dir) for every
 // caller that doesn't explicitly ask for this -- the existing, safer default.
-function resolveWorkDir(cwd) {
-  assertSubscriptionAuthAvailable();
+function resolveWorkDir(cwd, subscriptionLogin) {
   const workDir = cwd || CLAUDE_CWD;
+  if (subscriptionLogin === true && !process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+    // The status runs in the folder the call runs in, because a project's own settings can change the login.
+    fs.mkdirSync(workDir, { recursive: true });
+    assertSubscriptionLogin(workDir);
+    return workDir;
+  }
+  assertSubscriptionAuthAvailable();
   fs.mkdirSync(workDir, { recursive: true });
   return workDir;
 }
@@ -385,8 +436,8 @@ function parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable }) {
   };
 }
 
-async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, permissionMode = 'dontAsk', cwd, timeoutMs, sandbox, resume, addDirs, allowSideFindings = true, allowAmplification = false, conceptId = null, consumer, taskId, taskClass }) {
-  const workDir = resolveWorkDir(cwd);
+async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, permissionMode = 'dontAsk', cwd, timeoutMs, sandbox, resume, addDirs, allowSideFindings = true, allowAmplification = false, conceptId = null, consumer, taskId, taskClass, subscriptionLogin = false }) {
+  const workDir = resolveWorkDir(cwd, subscriptionLogin);
   const usageHeaders = buildUsageHeaders({ consumer: consumer || 'other:claude-client', taskId, taskClass });
   const datedPrompt = buildEffectivePrompt({ prompt, allowSideFindings, allowAmplification, conceptId });
   // Hard ceiling (see DRAFT_MAX_TURNS above, brain-dump bd-1788707820332) -- a
@@ -410,6 +461,8 @@ async function callOnce({ prompt, model, effort, maxTurns = 1, allowedTools, per
   // turn-limit check, and the exact result object (sandboxUnavailable threaded
   // through) live in parseAndExtract. The side-finding / amplification / concept-build
   // extraction chain stays in call() below -- see HUB0059 3/3.
+  // User-only settings: a key in a project settings file would otherwise bill claude -p.
+  if (subscriptionLogin === true && !process.env.CLAUDE_CODE_OAUTH_TOKEN) args.push('--setting-sources', 'user');
   const { stdout, sandboxUnavailable } = spawnAndCollect(workDir, args, { timeoutMs, sandbox, effectiveMaxTurns, input: datedPrompt, usageHeaders });
   return parseAndExtract(stdout, { effectiveMaxTurns, sandboxUnavailable });
 }
