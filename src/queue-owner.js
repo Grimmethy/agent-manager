@@ -199,4 +199,4 @@ function update(taskId, patch, opts) {
   return { updated: true, state: loc.state, record: next };
 }
 
-module.exports = { find, move, update, fingerprint };
+module.exports = { find, move, update, fingerprint, placeNoClobber };

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -30,10 +31,10 @@ function fixture() {
   return { root, bare, owner, pipelineDir, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
-test('default in-place resolves to repoRoot and creates nothing', () => {
+test('explicit in-place resolves to repoRoot and creates nothing', () => {
   const f = fixture();
   try {
-    assert.equal(resolveApplyWorkdir({ repoRoot: f.owner, pipelineDir: f.pipelineDir, env: {} }), f.owner);
+    assert.equal(resolveApplyWorkdir({ repoRoot: f.owner, pipelineDir: f.pipelineDir, mode: 'in-place', env: {} }), f.owner);
     assert.equal(fs.existsSync(path.join(f.pipelineDir, 'apply-workdir')), false);
   } finally {
     f.cleanup();

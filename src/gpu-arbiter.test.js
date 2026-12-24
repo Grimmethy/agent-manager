@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -142,25 +143,58 @@ test('holdPlace: another pid at the same class waits behind the place; the place
   }
 });
 
+// Resolve once `predicate()` is true. It re-checks every 20 ms and has no limit of its own: the test runner's
+// per-test timeout is the only bound, so a machine under load only makes the test slower, not wrong.
+async function until(predicate) {
+  while (!predicate()) await sleep(20);
+}
+
 test('status: reports the holder and the waiting queue', async () => {
   const inst = tmpInst();
-  const holder = child(`
+  // The holder keeps the lock until its stdin closes, so how long the children take to start cannot
+  // change what status sees (a fixed sleep(400) before status() was a race under load).
+  const holder = spawn(process.execPath, ['-e', `
+    const arb = require(${JSON.stringify(MOD)});
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv' });
-    setTimeout(() => { h.release(); process.exit(0); }, 1500);
-  `);
-  await sleep(400);
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
   const waiter = child(`
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'w1' });
     setTimeout(() => { h.release(); process.exit(0); }, 200);
   `);
-  await sleep(400);
+  await until(() => arb.status(inst, 'm').waiting.some((w) => w.taskId === 'w1'));
 
   const st = arb.status(inst, 'm');
   assert.equal(st.holder && st.holder.cls, 'review');
   assert.equal(st.holder.taskId, 'rv');
   assert.ok(st.waiting.some((w) => w.cls === 'draft' && w.taskId === 'w1'), JSON.stringify(st));
 
+  holder.stdin.end();
   await Promise.all([waitExit(holder), waitExit(waiter)]);
+});
+
+test('acquire: the flock holder record names the class, phase and model of the ticket that holds it', async () => {
+  const inst = tmpInst();
+  const holder = spawn(process.execPath, ['-e', `
+    const arb = require(${JSON.stringify(MOD)});
+    const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv', phase: 'verdict' });
+    process.stdout.write('ready');
+    process.stdin.on('end', () => { h.release(); process.exit(0); });
+    process.stdin.resume();
+  `], { stdio: ['pipe', 'pipe', 'pipe'] });
+  await ready(holder);
+  const sfl = require('./single-flight-lock.js');
+  const rec = JSON.parse(fs.readFileSync(`${sfl.lockFilePath(inst, 'm')}.holder`, 'utf8'));
+  assert.equal(rec.pid, holder.pid);
+  assert.equal(rec.cls, 'review');
+  assert.equal(rec.phase, 'verdict');
+  assert.equal(rec.model, 'm');
+  holder.stdin.end();
+  await waitExit(holder);
+  assert.equal(fs.existsSync(`${sfl.lockFilePath(inst, 'm')}.holder`), false, 'the record is removed on release');
 });
 
 test('status: lists a place ticket under reserved (with ownerPid) -- holder and waiting unchanged', () => {
@@ -432,4 +466,55 @@ test('only the arbiter (and the existing reasoning bench) sends a model unload: 
     .filter((f) => /keep_alive['"]?\s*:\s*0\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')))
     .sort();
   assert.deepEqual(senders, ['gpu-arbiter.js', 'reasoning-bench.js']);
+});
+
+test('acquire() passes its class rank to the flock queue, so the lock honours the same class order', () => {
+  const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
+  const sflMod = require('./single-flight-lock.js');
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'arbiter-rank-test-'));
+  const holder = sflMod.acquire(dir, undefined, { skipPriorityBackoff: true });   // the flock is taken: the arbiter call below waits in the queue
+  const { spawn } = require('child_process');
+  const code = `require(${JSON.stringify(path2.join(__dirname, 'gpu-arbiter.js'))}).acquire(${JSON.stringify(dir)}, { cls: 'review' }).release();`;
+  const child = spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
+  const qdir = sflMod.queueDirPath(dir, undefined);
+  const until = Date.now() + 10000;
+  let seen = null;
+  while (Date.now() < until && seen === null) {
+    try { const n = fs2.readdirSync(qdir)[0]; if (n) { const t = fs2.readFileSync(path2.join(qdir, n), 'utf8'); if (t !== '') seen = t; } } catch { /* not there yet */ }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  sflMod.release(holder);
+  child.kill('SIGTERM');   // the child this test started itself
+  assert.equal(seen, '1');  // 'review' is rank 1
+});
+
+// ---- load gate + OOM-kill hold (2026-12-21) ----
+const memMb = (mb) => () => ({ availableMb: mb, swapFreeMb: null, swapTotalMb: null });
+
+test('checkLoadFits refuses a load when fake MemAvailable is below the model size, and names both numbers', () => {
+  const inst = tmpInst();
+  const r = arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: memMb(12 * 1024) });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /m:35b needs ~17\.0 GB to load, 12\.0 GB available/);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: memMb(20 * 1024) }).ok, true);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: () => null }).ok, true, 'unreadable meminfo fails open');
+});
+
+test('after recordLoadKill the gate refuses at equal memory, allows at more, and status shows the kill count', () => {
+  const inst = tmpInst();
+  const rec = arb.recordLoadKill({ instancesDir: inst, model: 'm:35b', memAvailableMb: 18 * 1024, at: '2026-12-17T19:04:31Z', detail: 'signal: killed' });
+  assert.equal(rec.killCount, 1);
+  const held = arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', readMem: memMb(18 * 1024) });
+  assert.equal(held.ok, false);
+  assert.match(held.reason, /killed at 2026-12-17T19:04:31Z with 18\.0 GB available \(kills: 1\)/);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', readMem: memMb(19 * 1024) }).ok, true);
+  const st = arb.status(inst, 'm:35b').loadGuard;
+  assert.equal(st.held, true);
+  assert.equal(st.killCount, 1);
+  assert.equal(st.lastKillAt, '2026-12-17T19:04:31Z');
+  assert.match(st.line, /^load held since 2026-12-17T19:04:31Z: .*\(kills 1\)$/);
+  arb.recordLoadSuccess({ instancesDir: inst, model: 'm:35b' });
+  const after = arb.status(inst, 'm:35b').loadGuard;
+  assert.equal(after.held, false);
+  assert.equal(after.killCount, 1, 'kill count kept as history');
 });

@@ -33,6 +33,7 @@
 const fs = require('fs');
 const path = require('path');
 const { citedFileOnHub } = require('./cited-file-on-hub.js');
+const { findInNamedProject } = require('./premise-cross-repo.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
@@ -223,7 +224,7 @@ function sentenceAround(text, index) {
   return text.slice(a, b);
 }
 
-function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {} } = {}) {
+function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
   if (!pc.decomposedFrom) return null; // only ever a decompose product -- see header
@@ -311,6 +312,9 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
 
   const findings = [];
   const suppressions = [];
+  // Paths found in another named project (see premise-cross-repo.js). Only reported when a
+  // projects list is passed, so the no-projects result shape stays unchanged.
+  const dismissed = [];
   const checkedFiles = new Map(); // relPath -> lineCount | null | 'ambiguous', avoid re-reading the same file per ref
   for (const ref of lineRefs) {
     const owners = ownersFor(ref.index);
@@ -324,6 +328,62 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
     }
     const p = owners.length === 1 ? owners[0] : nearestPathFor(ref.index);
     const relPath = p.relPath;
+    // Compute the primary owner's line count early so we can check if another file
+    // covers the cited line when this one is too short.
+    let primaryLineCount;
+    if (p.bare) {
+      if (!checkedFiles.has(relPath)) {
+        let entry;
+        const r = resolveFn(repoRoot, relPath);
+        if (r && r.status === 'unique') {
+          entry = { lines: lineCountFn(repoRoot, r.relPath), resolvedPath: r.relPath };
+        } else if (r && r.status === 'ambiguous') {
+          entry = { lines: 'ambiguous', resolvedPath: null };
+        } else {
+          entry = { lines: null, resolvedPath: null };
+        }
+        checkedFiles.set(relPath, entry);
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    } else {
+      if (!checkedFiles.has(relPath)) {
+        let lines = lineCountFn(repoRoot, relPath);
+        let resolvedPath = null;
+        if (lines === null) {
+          const r = resolveFn(repoRoot, relPath);
+          if (r && r.status === 'unique') {
+            lines = lineCountFn(repoRoot, r.relPath);
+            resolvedPath = r.relPath;
+          } else if (r && r.status === 'ambiguous') {
+            lines = 'ambiguous';
+          }
+        }
+        checkedFiles.set(relPath, { lines, resolvedPath });
+      }
+      const { lines } = checkedFiles.get(relPath);
+      primaryLineCount = lines;
+    }
+    // If the primary owner file is too short for the cited line, check if another
+    // named file in the text can cover it. This prevents the nearest-path fallback
+    // from incorrectly attributing the line to a one-line file when a longer file
+    // (mentioned elsewhere in the text) actually contains it.
+    if (typeof primaryLineCount === 'number' && ref.line > primaryLineCount + LINE_OVERSHOOT_SLACK) {
+      const otherOwner = allPaths.find((other) =>
+        other.relPath !== p.relPath &&
+        typeof ownerLineCount(other) === 'number' &&
+        ref.line <= ownerLineCount(other) + LINE_OVERSHOOT_SLACK
+      );
+      if (otherOwner) {
+        suppressions.push({
+          path: otherOwner.relPath,
+          reason: 'other-named-file-covers',
+          sentence: sentenceAround(rawText, ref.index),
+          lineRef: ref.line,
+        });
+        continue;
+      }
+    }
     if (p.bare) {
       // Bare filename (no directory prefix): never pin to the nearest preceding PREFIXED
       // path (that was the old nearestPathFor misattribution). Resolve it on its own
@@ -452,6 +512,19 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         checkedFiles.set(relPath, { lines: null, resolvedPath: null, hubOnly: true });
         continue;
       }
+      // Cross-repo guard: the task names another registered project and the cited path exists
+      // under that project's root. Not a missing file -- record it as dismissed, with the repo it
+      // was found in. Checked only after the create-target, sibling and hub checks above.
+      if (projects) {
+        const sentence = sentenceAround(rawText, p.index);
+        const xrepo = findInNamedProject(relPath, sentence, projects);
+        if (xrepo) {
+          if (!dismissed.some((d) => d.path === relPath && d.repo === xrepo.repo)) {
+            dismissed.push({ kind: 'cross-repo-path', path: relPath, repo: xrepo.repo, sentence });
+          }
+          continue;
+        }
+      }
       findings.push({ kind: 'missing-file', relPath, detail: `cites \`${relPath}\`, but that file does not exist in the repo` });
       continue;
     }
@@ -484,11 +557,11 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   }
 
   if (!dedupedFindings.length) {
-    if (!dedupedSuppressions.length) return null;
+    if (!dedupedSuppressions.length && !dismissed.length) return null;
     // Dismissals only, no blocking finding: consumers that gate on the verdict must
     // check .stale, not just truthiness (local-agentic-write-draft.js, lib/reject-
     // retry-check.js both do).
-    return { stale: false, findings: [], suppressions: dedupedSuppressions, reason: null };
+    return { stale: false, findings: [], suppressions: dedupedSuppressions, reason: null, ...(projects ? { dismissed } : {}) };
   }
   // Classify findings by kind for the error message: missing-file findings are split
   // into "expected to be created" (no, those were suppressed above) and "expected to
@@ -504,6 +577,7 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   }
   return {
     stale: true,
+    ...(projects ? { dismissed } : {}),
     findings: dedupedFindings,
     suppressions: dedupedSuppressions,
     reason: `This sub-task's premise may be stale (filed by an internal decompose, then the codebase moved on): ${reasons.join('; ')}.`,

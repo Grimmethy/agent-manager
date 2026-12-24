@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB1207 1/2: applyBrainDumpSort must report postcondition-failed when a success-path status
 // write does not persist. The writeJsonAtomicSync stub is a no-op, so the brain-dump file still

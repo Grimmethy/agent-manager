@@ -237,3 +237,30 @@ test('usesOf reports each line once and only real uses', () => {
   const post = 'const x = f(name, name);\nobj.name = 1;\nreturn { name: 1 };\nreturn { name };\n';
   assert.deepEqual(usesOf(post, 'name').map((u) => u.line), [1, 4]);
 });
+
+// 2026-12-14 (agent-manager task ...1797305054574): a key on its own line of a multi-line object literal is a property name, not a use of the removed binding.
+test('an object key on its own line, and a member access after a dot, are not uses of the removed declaration', () => {
+  const base = 'const hubCache = new Map();\nconst ctx = {\n  hubCache: (dir) => dir,\n  other: 1,\n};\nuse(ctx.hubCache(found.dir));\n';
+  const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const hubCache = new Map();\n', replace: '' }] }, { 'src/a.js': base });
+  assert.deepEqual(r.uses, []);
+});
+
+test('a key after a comment line or blank line in a multi-line literal is still a key', () => {
+  const base = 'const xx = 1;\nconst o = {\n  a: 1,\n\n  // the next key\n  xx: 2,\n};\n';
+  const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const xx = 1;\n', replace: '' }] }, { 'src/a.js': base });
+  assert.deepEqual(r.uses, []);
+});
+
+test('a bare use and the shorthand { xx } still block, also inside a multi-line literal', () => {
+  for (const tail of ['use(xx);\n', 'const o = { xx };\n', 'const o = {\n  a: 1,\n  xx,\n};\n', 'const o = {\n  a: xx,\n};\n', 'const t = c\n  ? xx : 1;\n', 'const w = c ?\n  xx : 2;\n', 'const w = f(a,\n  b) ||\n  xx : 2;\n']) {
+    const base = `const xx = 1;\n${tail}`;
+    const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const xx = 1;\n', replace: '' }] }, { 'src/a.js': base });
+    assert.deepEqual(names(r), ['xx'], JSON.stringify(tail));
+  }
+});
+
+test('a name after an ordinary line end (not { or ,) at the start of a line followed by a colon is still a use', () => {
+  const base = 'const xx = 1;\nconst t = cond\n  ? 1\n  : 2;\nconst v = c ? a :\n  xx ? 1 : 2;\nconst w = c ?\n  xx : 2;\n';
+  const r = find({ edits: [{ mode: 'edit', file: 'src/a.js', find: 'const xx = 1;\n', replace: '' }] }, { 'src/a.js': base });
+  assert.deepEqual(names(r), ['xx']);
+});

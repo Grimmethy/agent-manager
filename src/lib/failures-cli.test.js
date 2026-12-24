@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -98,4 +99,29 @@ test('--refresh writes grillModels into the cache when the reader returns a repo
   const res = await run(['--refresh', '--lock', path.join(dir, 'lock')], { readFailures: async () => report, marksPath: tmpMarks(), cachePath, clock: () => 0 });
   assert.equal(res.exitCode, 0);
   assert.deepEqual(JSON.parse(fs.readFileSync(cachePath, 'utf8')).grillModels, report.grillModels);
+});
+
+test('--drafting-model prints the report for --from and --to and passes only those to the reader (FF-5)', async () => {
+  const seen = [];
+  const report = { from: '2026-12-10', to: '2026-12-12', models: [{ model: 'Haiku', pieces: 2 }], turnsSource: 'model-stats.db', turnsError: null };
+  const res = await run(['--drafting-model', '--from', '2026-12-10', '--to', '2026-12-12'], { readDrafting: async (o) => { seen.push(o); return report; }, clock: () => 0 });
+  assert.deepEqual(seen, [{ from: '2026-12-10', to: '2026-12-12' }]);
+  assert.equal(res.exitCode, 0);
+  assert.deepEqual(JSON.parse(res.stdout), { computedAt: '1970-01-01T00:00:00.000Z', ...report });
+});
+
+test('--drafting-model with --cache writes the body, removes the lock, and an invalid date exits 2 with the reason in the cache too (FF-5)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'failures-cli-'));
+  const cache = path.join(dir, 'drafting.json');
+  const lock = path.join(dir, 'drafting.lock');
+  const ok = await run(['--drafting-model', '--cache', cache, '--lock', lock], { readDrafting: async () => ({ models: [] }), clock: () => 0 });
+  assert.equal(ok.exitCode, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(cache, 'utf8')), { computedAt: '1970-01-01T00:00:00.000Z', models: [] });
+  assert.ok(!fs.existsSync(lock), 'the lock is removed');
+  const bad = await run(['--drafting-model', '--from', 'nope', '--cache', cache, '--lock', lock], { readDrafting: async () => { throw new Error("invalid from date 'nope' (use YYYY-MM-DD)"); }, clock: () => 0 });
+  assert.equal(bad.exitCode, 2);
+  assert.match(JSON.parse(fs.readFileSync(cache, 'utf8')).error, /invalid from date/);
+  assert.ok(!fs.existsSync(lock));
+  const boom = await run(['--drafting-model'], { readDrafting: async () => { throw new Error('disk gone'); } });
+  assert.equal(boom.exitCode, 1);
 });

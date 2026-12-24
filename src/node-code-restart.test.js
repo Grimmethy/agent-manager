@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-code-restart.js: an injected runner and an in-memory fs for every branch, plus one run on a real temp repo.
 

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Skills sha (owner 2026-12-09, Q14): a session's push is recorded on the registry (POST /skills-sha from a node, or the CLI on wok), the heartbeat reply carries it,
 // the node's reported skillsSha keeps skillsBehindSince, and a node behind too long gets one notice per episode (src/node-registry.js, src/node-registry-server.js).

@@ -30,6 +30,7 @@ const { readProjects } = require('./pool-projects.js');
 const { isDependencySatisfied } = require('./task-sources.js');
 const { workerNode, claimableOnNode } = require('./node-affinity.js');
 const { setWorkerModelOverride } = require('./worker-model-override.js');
+const { removeOneShotLane } = require('./one-shot-lane-entries.js');
 
 function pinsDir(env = process.env) {
   const o = String(env.AGENT_MANAGER_PINNED_LANES_DIR || '').trim();
@@ -201,12 +202,14 @@ function settlePin(pin, { env = process.env, gateway = gw, force = false, onSett
     return { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: false, gatewayStopped: false };
   }
   setDisabled(pin.laneId, true, env);                       // 1. the lane stops claiming
-  const stopped = pin.gatewayStartedByPin === false ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
+  const leftRunning = pin.gatewayStartedByPin === false;     // a gateway that was already up before the pin is not ours to stop, and the answer must not say it was stopped
+  const stopped = leftRunning ? { ok: true } : gateway.stopGateway(pin.unit, { env });   // 2. the gateway goes down (only one this pin started)
   if (!stopped.ok) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: false, error: stopped.error };
   const restoreError = restoreModel();                      // 3. the lane's own model again
-  if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: true, error: restoreError };
+  if (restoreError) return { laneId: pin.laneId, taskId: pin.taskId, settled: false, position: 'left', laneOff: true, gatewayStopped: !leftRunning, error: restoreError };
   try { fs.unlinkSync(pinFile(pin.laneId, env)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-  const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: true };
+  removeOneShotLane(pin.laneId, { env, pipelineDir: pin.pipelineDir });   // 4. a one-shot lane ends with its task
+  const result = { laneId: pin.laneId, taskId: pin.taskId, settled: true, position: 'left', laneOff: true, gatewayStopped: !leftRunning };
   if (typeof onSettled === 'function') onSettled(pin, result);
   return result;
 }
@@ -373,4 +376,27 @@ function waitingOrWorkingPin(laneId, env = process.env) {
   return position === 'waiting' || position === 'working' ? pin : null;
 }
 
-module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, settlePin, settlePins, unpinLane, unpin, writePinnedRecord, addHistory, waitingOrWorkingPin };
+// Operator assignment to a RUNNING lane (assign-task route): writes the lane's pin record only. The lane is already on, so it starts no gateway and flips no
+// switch; wasOnBeforePin keeps settlePin from switching it off when the task leaves. Refusals come back as { ok:false, reason } and nothing is written.
+// A repeat assignment of the SAME task to the same lane is accepted (it rewrites the record).
+function assignRunningLane(taskId, laneId, opts = {}) {
+  const env = opts.env || process.env;
+  const refuse = (reason) => ({ ok: false, reason });
+  if (!LANE_RE.test(String(laneId))) return refuse(`'${laneId}' is not a worker lane id`);
+  const lane = laneById(laneId, env);
+  if (!lane) return refuse(`unknown lane: ${laneId}`);
+  if (lane.enabled === false || lane.provider === 'script') return refuse(`${laneId} is switched off or a script lane and cannot run a task`);
+  if (isSwitchedOff(laneId, env)) return refuse(`${laneId} is switched off and cannot run a task`);
+  if (!/^[A-Za-z0-9._-]+$/.test(String(taskId || ''))) return refuse(`'${taskId}' is not a task id`);
+  const existing = readPin(laneId, env);
+  if (existing && existing.taskId !== taskId) return refuse(`${laneId} already has a pin for ${existing.taskId}`);
+  if (!opts.queueDir) return refuse('queueDir is required');
+  const task = readJson(path.join(opts.queueDir, 'pending', `${taskId}.json`));
+  if (!task) return refuse(`'${taskId}' is not in queue/pending/`);
+  if (!claimableOnNode(task, env.AGENT_MANAGER_NODE_ID)) return refuse(`'${taskId}' is not claimable on this node`);
+  const pin = { taskId, laneId, unit: null, queueDir: opts.queueDir, pipelineDir: path.dirname(opts.queueDir), gatewayStartedByPin: false, wasOnBeforePin: true, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
+  writeJsonAtomic(pinFile(laneId, env), pin);
+  return { ok: true, pin };
+}
+
+module.exports = { pinsDir, readPin, listPins, taskPosition, pinTaskToLane, assignRunningLane, settlePin, settlePins, unpinLane, unpin, writePinnedRecord, addHistory, waitingOrWorkingPin };

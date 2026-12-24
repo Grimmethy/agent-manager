@@ -201,6 +201,11 @@ async function sweepBranchConflicts({
       } catch (e) {
         console.error(`size-refactor-on-merge: ${e && e.message ? e.message : e}`);
       }
+      try {                                                // and regenerate the wiki index pages and counts, in its own process (dry-run by default)
+        await require('./wiki-index/on-merge').onBranchMerged(repoRoot, { env, pipelineDir, detach: true });
+      } catch (e) {
+        console.error(`wiki-index-on-merge: ${e && e.message ? e.message : e}`);
+      }
     }
     summary.journal.fullScan = fullScan;
     if (fullScan || mergeEvent) {
@@ -323,7 +328,11 @@ if (require.main === module) {
   const { detectDefaultBranch } = require('./git-runner.js');
   const cfg = getConfig();
   const dryRun = process.argv.includes('--dry-run');
-  sweepBranchConflicts({ pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot), dryRun }).then((s) => {
+  // Publish the node code bundle first (FF-13): this run is the watchdog's "a remote ref changed" trigger. It only publishes, and a failure never stops the sweep.
+  const publish = dryRun ? Promise.resolve(null) : require('./live-checkout-sync.js').publishFromSweep(cfg.repoRoot, cfg.pipelineDir).then((r) => {
+    if (r.action !== 'skipped') console.error(`code-publish: ${JSON.stringify(r)}`);
+  }).catch((e) => console.error(`code-publish: ${(e && e.message) || e}`));
+  publish.then(() => sweepBranchConflicts({ pipelineDir: cfg.pipelineDir, repoRoot: cfg.repoRoot, mainBranch: detectDefaultBranch(cfg.repoRoot), dryRun })).then((s) => {
     const ids = (a) => (a.length ? ` [${a.map((x) => x.id).join(', ')}]` : '');
     process.stdout.write(`mode=${s.mode} checked=${s.checked} observed=${s.observed.length} settling=${s.settling.length} requeued=${s.requeued.length}${ids(s.requeued)} exhausted=${s.exhausted.length}${ids(s.exhausted)} cleared=${s.cleared.length} errors=${s.errors} superseded=${superseded}${dryRun ? ' (dry run)' : ''}\n`);
   }).catch((e) => { console.error('[branch-conflict-readmit]', (e && e.stack) || e); process.exit(1); });

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -23,10 +24,13 @@ function scratch() {
   return { root, registryPath, add };
 }
 
-test('an unset or empty list serves nothing, with or without projects', () => {
-  const s = scratch(); s.add('a');
-  assert.deepEqual(resolveNodePipelineDirs({ env: {}, registryPath: s.registryPath }), []);
-  assert.deepEqual(resolveNodePipelineDirs({ env: { AGENT_MANAGER_NODE_PIPELINE_DIRS: ' , ' }, registryPath: s.registryPath }), []);
+test('unset or empty AGENT_MANAGER_NODE_PIPELINE_DIRS defaults to every registered project, filtered by the deny list', () => {
+  const s = scratch(); const a = s.add('a');
+  assert.deepEqual(resolveNodePipelineDirs({ env: {}, registryPath: s.registryPath }), [a.pipelineDir]);
+  assert.deepEqual(resolveNodePipelineDirs({ env: { AGENT_MANAGER_NODE_PIPELINE_DIRS: ' , ' }, registryPath: s.registryPath }), [a.pipelineDir]);
+  // deny list still takes projects off the default
+  const s2 = scratch(); const a2 = s2.add('a'); const b2 = s2.add('b');
+  assert.deepEqual(resolveNodePipelineDirs({ env: { AGENT_MANAGER_NODE_PIPELINE_DENY: 'b' }, registryPath: s2.registryPath }), [a2.pipelineDir]);
 });
 
 test('an explicit list is served as written, in order, without duplicates', () => {

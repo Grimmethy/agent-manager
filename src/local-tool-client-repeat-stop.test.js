@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Escalation carries (owner 2026-12-10): no turn limit for Sonnet/Opus, one safety instead: runPlanWithTools({ repeatStop }) ends a run whose last repeatStop
 // tool calls are the same read-only call with the same arguments (a model stuck re-asking: 2026-12-10 a carry read one file ~20 times without an edit).

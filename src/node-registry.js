@@ -74,6 +74,30 @@ function readMap(file) {
   }
 }
 
+// Strict read for single-record lookups: a missing file gives null; every other read or parse error propagates. Unlike readMap it never turns an error into an empty map.
+function readNodesFileStrict(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+  return JSON.parse(text);
+}
+
+// Returns one node record by id, or null when the nodes file is missing, the file is not an object, the id has no entry, or the entry is not an object.
+// Read and parse errors propagate to the caller. The record is the stored node record; tokens are never in it.
+function readNodeRecord(id, env = process.env) {
+  const nodes = readNodesFileStrict(path.join(nodesDir(env), 'nodes.json'));
+  if (nodes === null) return null;
+  if (typeof nodes !== 'object' || Array.isArray(nodes)) return null;
+  if (!Object.prototype.hasOwnProperty.call(nodes, id)) return null;
+  const record = nodes[id];
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  return record;
+}
+
 const loadNodes = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes.json'));
 const loadTokens = (env = process.env) => readMap(path.join(nodesDir(env), 'nodes-tokens.json'));
 
@@ -114,6 +138,9 @@ function normalizeCapabilities(next, previous) {
   return merged;
 }
 
+// A blank spec value (absent, null, an empty or whitespace-only string, or an empty list) means the spec does not set the field, so the stored value stays.
+const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
+
 // Creates or updates a node and returns {record, token}. The token is returned only when a new one was made (a new node, or rotate true); updating an
 // existing node's details keeps its token and returns token null.
 function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
@@ -126,17 +153,18 @@ function registerNode(spec = {}, env = process.env, { rotate = false } = {}) {
   const record = {
     ...previous,
     id: spec.id,
-    address: String(spec.address || ''),
-    cores: positiveNumber(spec.cores, 'cores'),
-    ramGb: positiveNumber(spec.ramGb, 'ramGb'),
-    gpu: String(spec.gpu || ''),
-    allowedProviders: providers,
-    concurrencyCap: positiveNumber(spec.concurrencyCap, 'concurrencyCap'),
+    // A blank spec value (absent, null, '' or an empty list) keeps the stored value; a non-blank value replaces it.
+    address: isBlank(spec.address) ? String(previous.address || '') : String(spec.address),
+    cores: isBlank(spec.cores) ? (previous.cores ?? null) : positiveNumber(spec.cores, 'cores'),
+    ramGb: isBlank(spec.ramGb) ? (previous.ramGb ?? null) : positiveNumber(spec.ramGb, 'ramGb'),
+    gpu: isBlank(spec.gpu) ? String(previous.gpu || '') : String(spec.gpu),
+    allowedProviders: isBlank(spec.allowedProviders) ? (Array.isArray(previous.allowedProviders) ? previous.allowedProviders : []) : providers,
+    concurrencyCap: isBlank(spec.concurrencyCap) ? (previous.concurrencyCap ?? null) : positiveNumber(spec.concurrencyCap, 'concurrencyCap'),
     pauseRules: spec.pauseRules && typeof spec.pauseRules === 'object' ? spec.pauseRules : (previous.pauseRules || {}),
     lastSeen: previous.lastSeen || null,
     lanes: Array.isArray(spec.lanes) ? spec.lanes : (previous.lanes || []),
-    hourlyPrice: numberOrNull(spec.hourlyPrice),
-    startTimeout: positiveNumber(spec.startTimeout, 'startTimeout'),
+    hourlyPrice: isBlank(spec.hourlyPrice) ? (previous.hourlyPrice ?? null) : numberOrNull(spec.hourlyPrice),
+    startTimeout: isBlank(spec.startTimeout) ? (previous.startTimeout ?? null) : positiveNumber(spec.startTimeout, 'startTimeout'),
     capabilities,
   };
   nodes[spec.id] = record;
@@ -227,6 +255,8 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     load: numberOrNull(payload.load),
     freeRamGb: numberOrNull(payload.freeRamGb),
     paused: payload.paused === true,
+    // pauseSource (owner 2026-12-23): what set the node's pause, as the node reported it. Kept only while paused; a heartbeat without it counts as a full pause.
+    pauseSource: payload.paused === true && typeof payload.pauseSource === 'string' && payload.pauseSource ? payload.pauseSource.slice(0, 32) : undefined,
     capabilities,
     // pausedSince (rx580 FF-3): when this pause episode began, so a lane held by it can say since when (src/host-pause.js). Kept while paused, removed on resume.
     pausedSince: payload.paused === true ? (record.paused === true && record.pausedSince ? record.pausedSince : new Date(now).toISOString()) : undefined,
@@ -248,6 +278,7 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     else if (!updated.skillsBehindSince) updated.skillsBehindSince = updated.lastSeen;
   }
   if (updated.pausedSince === undefined) delete updated.pausedSince;
+  if (updated.pauseSource === undefined) delete updated.pauseSource;
   if (updated.escalation === undefined) { delete updated.escalation; delete updated.escalationFree; }
   // FF-2: in-flight and blocked task ids (report-only arrays of strings, dropped when invalid).
   if (Array.isArray(payload.inFlight) && payload.inFlight.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
@@ -291,6 +322,18 @@ function statusOf(record, env = process.env, now = Date.now()) {
   if (record.state === 'off') return 'off';
   if (record.paused === true) return 'paused';
   return 'up';
+}
+
+// Does this node's reported pause hold the work wok would lend it? A node paused by site-traffic only (a website visitor) still runs its cloud lanes, so wok
+// keeps lending; those tasks are claimed there only by lanes the pause does not hold (src/worker-switch.js pauseHoldsLane). Every other pause, a pause
+// without a source (an older node) or an unreadable record holds everything, as before. Not paused = holds nothing. Never throws.
+function pauseHoldsNodeWork(record) {
+  try {
+    if (!record || record.paused !== true) return false;
+    return record.pauseSource !== 'site-traffic';
+  } catch (e) {
+    return true;
+  }
 }
 
 function listNodes(env = process.env, now = Date.now()) {
@@ -341,7 +384,8 @@ function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n
   if (cmd === 'list') { log(JSON.stringify(listNodes(env))); return 0; }
   if (cmd === 'register') {
     const f = flags(rest);
-    const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    // An absent --providers flag is undefined, so registerNode keeps the stored list instead of clearing it.
+    const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
     const capabilities = parseCapabilitiesFlag(f.capabilities);
     const { record, token } = registerNode({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap, capabilities }, env, { rotate: f.rotate === true });
     log(JSON.stringify({ record, token }));
@@ -365,4 +409,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };

@@ -37,6 +37,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const { EventEmitter } = require('events');
+const net = require('net');
 const { setPause, clearPause, readPause } = require('./worker-switch.js');
 const { notify } = require('./notify.js');
 
@@ -84,18 +85,70 @@ function isLoopbackAddress(addr) {
 
 // Counts the ESTABLISHED sockets, and the TIME-WAIT sockets whose peer is not this machine, whose local port is a site port in the output of `ss -tanH`
 // (columns: state, recv-q, send-q, local, peer).
-function countSiteSockets(ssOutput, { ignoreLoopbackEstab = false, ports = SITE_PORTS } = {}) {
-  let count = 0;
+// The sockets the count is made of, from the output of `ss -tanH` (columns: state, recv-q, send-q, local, peer): every ESTABLISHED socket, and every TIME-WAIT
+// socket whose peer is not this machine, on a site local port. Returns [{peer, local, class}], class being classifyPeer of the peer address.
+function countedSockets(ssOutput, { ignoreLoopbackEstab = false, ports = SITE_PORTS } = {}) {
+  const sockets = [];
   for (const line of String(ssOutput || '').split('\n')) {
     const cols = line.trim().split(/\s+/);
     if (cols.length < 5 || !COUNTED_STATES.includes(cols[0])) continue;
-    const port = Number(cols[3].slice(cols[3].lastIndexOf(':') + 1));
-    if (!ports.includes(port)) continue;
+    const local = Number(cols[3].slice(cols[3].lastIndexOf(':') + 1));
+    if (!ports.includes(local)) continue;
     if (cols[0] === 'TIME-WAIT' && isLoopbackAddress(cols[4])) continue;
     if (ignoreLoopbackEstab && isLoopbackAddress(cols[4])) continue; // only ESTAB is left here: loopback TIME-WAIT was skipped above
-    count += 1;
+    const peer = cols[4];
+    sockets.push({ peer, local, class: classifyPeer(peer.slice(0, peer.lastIndexOf(':'))) });
   }
-  return count;
+  return sockets;
+}
+
+function countSiteSockets(ssOutput, opts) {
+  return countedSockets(ssOutput, opts).length;
+}
+
+// The pause line: 'paused: site in use (N sockets: peer->local class, ...)', one entry per counted socket.
+function formatPauseLine(sockets) {
+  return `paused: site in use (${sockets.length} sockets: ${sockets.map((s) => `${s.peer}->${s.local} ${s.class}`).join(', ')})`;
+}
+
+// Classifies a peer address (as ss prints it, without the port) for the recent-pauses list: 'loopback' (127/8, ::1), 'tailnet' (100.64.0.0/10), 'lan' (RFC 1918,
+// IPv6 unique-local fc00::/7 and link-local fe80::/10) or 'other'. Unparsable input is 'other'.
+function classifyPeer(ip) {
+  let host = String(ip || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const zone = host.indexOf('%');
+  if (zone >= 0) host = host.slice(0, zone);
+  if (host.startsWith('::ffff:') && net.isIPv4(host.slice(7))) host = host.slice(7);
+  if (net.isIPv4(host)) {
+    const [a, b] = host.split('.').map(Number);
+    if (a === 127) return 'loopback';
+    if (a === 100 && b >= 64 && b <= 127) return 'tailnet';
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'lan';
+    return 'other';
+  }
+  if (net.isIPv6(host)) {
+    const groups = host.split(':');
+    // ::1 in any spelling: every group before the last is zero (or empty, from '::'), and the last is 1.
+    if (groups.slice(0, -1).every((g) => /^0*$/.test(g)) && /^0*1$/.test(groups[groups.length - 1])) return 'loopback';
+    const first = parseInt(groups[0] || '0', 16);
+    if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80) return 'lan';
+    return 'other';
+  }
+  return 'other';
+}
+
+// Parses the ESTABLISHED rows of `ss -tanH` output into [{peer, local, class}]: peer is the remote address:port as ss prints it, local is the local port,
+// class is classifyPeer of the remote address. Rows in other states and malformed rows are skipped. Pure: no logging, no I/O.
+function parseEstabSockets(ssOutput) {
+  const sockets = [];
+  for (const line of String(ssOutput || '').split('\n')) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5 || cols[0] !== 'ESTAB') continue;
+    const local = Number(cols[3].slice(cols[3].lastIndexOf(':') + 1));
+    const peerIdx = cols[4].lastIndexOf(':');
+    if (peerIdx < 0 || !Number.isInteger(local) || local <= 0) continue;
+    sockets.push({ peer: cols[4], local, class: classifyPeer(cols[4].slice(0, peerIdx)) });
+  }
+  return sockets;
 }
 
 // Available memory in GB (MemAvailable counts reclaimable cache; os.freemem() does not), rounded to two places.
@@ -108,6 +161,112 @@ function freeRamGb(readMeminfo = () => fs.readFileSync('/proc/meminfo', 'utf8'),
   return Math.round((bytes / (1024 * 1024 * 1024)) * 100) / 100;
 }
 
+// The activity file pf-backend writes: one line per signed-in use, '<time> <account id>', the time as epoch milliseconds or an ISO date. Lines that do not parse
+// are skipped; a file with no valid line is 'no valid lines'. Returns {entries: [{at, account}]} or {error}. Account ids stay in memory and are never logged.
+function parseActivity(raw) {
+  const entries = [];
+  for (const line of String(raw || '').split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 2) continue;
+    const at = /^\d+$/.test(parts[0]) ? Number(parts[0]) : Date.parse(parts[0]);
+    if (!Number.isFinite(at)) continue;
+    entries.push({ at, account: parts[1] });
+  }
+  return entries.length ? { entries } : { error: 'no valid lines' };
+}
+
+function readActivityFile(file) {
+  try {
+    return parseActivity(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    return { error: 'unreadable' };
+  }
+}
+
+// The distinct accounts whose time is inside the idle window before `at`, and the newest of those times. Future times beyond 2 s are not trusted.
+function activeAccounts(entries, at, windowMs) {
+  const accounts = new Set();
+  let newest = null;
+  for (const e of entries) {
+    if (e.at > at + 2000 || at - e.at >= windowMs) continue;
+    accounts.add(e.account);
+    if (newest === null || e.at > newest) newest = e.at;
+  }
+  return { count: accounts.size, newest };
+}
+
+// The recent site-traffic pauses: a JSON array of {start, end, durationMs, peers: [{peer, local, class}]} in the monitor's state directory, newest last. Only the
+// last RECENT_PAUSES_KEEP are kept (the bound is for the owner to confirm). Written on a resume or a stop, never per pass.
+const RECENT_PAUSES_KEEP = 20;
+const RECENT_PEERS_KEEP = 20;
+
+function recentPausesPath(env = process.env) {
+  return path.join(env.HOME || os.homedir(), '.local', 'state', 'agent-manager', 'site-traffic-recent-pauses.json');
+}
+
+// {pauses} on success, {error} when the file exists but cannot be used. A missing file is an empty list.
+function readRecentPauses(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return e.code === 'ENOENT' ? { pauses: [] } : { error: String((e && e.message) || e).slice(0, 80) };
+  }
+  try {
+    const pauses = JSON.parse(raw);
+    return Array.isArray(pauses) ? { pauses } : { error: 'not a JSON array' };
+  } catch (e) {
+    return { error: 'not valid JSON' };
+  }
+}
+
+// Writes a temp file and renames it into place, so a crash cannot leave a half-written list.
+function writeRecentPauses(file, pauses) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(pauses, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+}
+
+// Appends one finished site-traffic pause. An unusable file is replaced by a fresh list (logged). A write failure is logged; the pause itself still stands.
+function appendRecentPause(file, episode, end, log) {
+  const { pauses, error } = readRecentPauses(file);
+  if (error) log(`recent pauses unreadable (${error}), starting empty`);
+  const list = error ? [] : pauses;
+  list.push({ start: new Date(episode.start).toISOString(), end: new Date(end).toISOString(), durationMs: end - episode.start, peers: episode.peers });
+  try {
+    writeRecentPauses(file, list.slice(-RECENT_PAUSES_KEEP));
+  } catch (e) {
+    log(`recent pauses not saved (${String((e && e.message) || e).slice(0, 80)})`);
+  }
+}
+
+// Remembers each distinct peer and local port seen during one pause, up to RECENT_PEERS_KEEP.
+function addPeers(list, sockets) {
+  for (const s of sockets) {
+    if (list.length >= RECENT_PEERS_KEEP) return;
+    if (!list.some((p) => p.peer === s.peer && p.local === s.local)) list.push({ peer: s.peer, local: s.local, class: s.class });
+  }
+}
+
+// --recent: prints the recent site-traffic pauses, oldest first. Returns the exit code.
+function printRecent(file, out, err) {
+  const { pauses, error } = readRecentPauses(file);
+  if (error) {
+    err(`recent pauses unreadable (${error}): ${file}`);
+    return 1;
+  }
+  if (pauses.length === 0) {
+    out('no recent pauses');
+    return 0;
+  }
+  for (const p of pauses) {
+    const peers = (p.peers || []).map((x) => `${x.peer}->${x.local} ${x.class}`).join(', ') || 'none';
+    out(`${p.start} -> ${p.end}  ${p.durationMs} ms  peers: ${peers}`);
+  }
+  return 0;
+}
+
 function runSsDefault() {
   return new Promise((resolve, reject) => {
     execFile('ss', ['-tanH'], { timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
@@ -118,10 +277,47 @@ function markerMtimeDefault(file) {
   try { return fs.statSync(file).mtimeMs; } catch (e) { return null; }
 }
 
-function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, now = () => Date.now(), runSs = runSsDefault, loadavg = os.loadavg, readMeminfo, freemem, send = notify, log = () => {}, hostname = os.hostname() } = {}) {
+function createMonitor({ env = process.env, recentFile = recentPausesPath(env), markerMtime = markerMtimeDefault, now = () => Date.now(), runSs = runSsDefault, loadavg = os.loadavg, readMeminfo, freemem, send = notify, log = () => {}, hostname = os.hostname() } = {}) {
   const cfg = config(env, hostname);
   const events = new EventEmitter();
-  const state = { lastTrafficAt: null, pausedSince: null, stuckAlerted: false, ssFailing: false, backstopOn: false, paused: false };
+  let episode = null; // the open site-traffic pause, from its first pass to its resume: {start (ms), peers}
+  // Finishes the open site-traffic pause at `end` and appends it to the recent-pauses file. Called on a resume or a stop, never per pass.
+  function closeEpisode(end) {
+    if (!episode) return;
+    appendRecentPause(recentFile, episode, end, log);
+    episode = null;
+  }
+  const state = { lastTrafficAt: null, pausedSince: null, stuckAlerted: false, ssFailing: false, backstopOn: false, paused: false, activityMode: null };
+  // The activity file cache: re-read only when its mtime or size changes (one stat per pass).
+  const activityCache = { key: null, result: null };
+  function readActivityCached(file) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch (e) {
+      activityCache.key = null;
+      return { error: e.code === 'ENOENT' ? 'missing' : 'unreadable' };
+    }
+    const key = `${st.mtimeMs}:${st.size}`;
+    if (key !== activityCache.key) {
+      activityCache.key = key;
+      activityCache.result = readActivityFile(file);
+    }
+    return activityCache.result;
+  }
+  // The activity from the pf-backend file: {entries} when the file is usable, null when connections decide. Logs on each change of mode, never per pass.
+  function activityFor() {
+    const file = env.AGENT_MANAGER_SITE_ACTIVITY_FILE || '';
+    const result = file ? readActivityCached(file) : { error: 'unset' };
+    const mode = result.error || 'usable';
+    if (mode !== state.activityMode) {
+      state.activityMode = mode;
+      if (mode === 'usable') log('reading the activity file');
+      else if (mode === 'unset') log('no activity file set, counting connections');
+      else log(`activity file ${mode}, counting connections`);
+    }
+    return result.error ? null : result;
+  }
   const pauseOpts = (source, reason) => ({ reason, source, ttlMin: PAUSE_TTL_MIN });
 
   async function pass() {
@@ -140,7 +336,8 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
     const mtime = markerMtime(cfg.probeMarker);
     const markerAge = typeof mtime === 'number' ? at - mtime : Infinity;
     const probeWindow = markerAge <= cfg.probeTtlS * 1000 && markerAge >= -2000;
-    const sockets = countSiteSockets(out, { ignoreLoopbackEstab: probeWindow, ports: cfg.sitePorts });
+    const counted = countedSockets(out, { ignoreLoopbackEstab: probeWindow, ports: cfg.sitePorts });
+    const sockets = counted.length;
     const load = Math.round(loadavg()[0] * 100) / 100;
     const freeGb = freeRamGb(readMeminfo, freemem);
     const overLimits = load > cfg.maxLoad || freeGb < cfg.minFreeGb;
@@ -148,15 +345,22 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
     let action = 'none';
     const foreign = () => current && !OWN_SOURCES.includes(current.source);
 
-    if (sockets >= cfg.minSockets) {
-      state.lastTrafficAt = at;
+    // With an activity file, a signed-in account decides (no connection starts a pause); otherwise the connection count does, as before.
+    const activity = activityFor();
+    const recent = activity ? activeAccounts(activity.entries, at, cfg.idleMin * 60 * 1000) : null;
+    const active = activity ? recent.count > 0 : sockets >= cfg.minSockets;
+    if (active) {
+      state.lastTrafficAt = activity ? Math.min(recent.newest, at) : at;
       if (!foreign()) {
         const newlyPaused = !current || current.source !== 'site-traffic';
-        setPause('node', pauseOpts('site-traffic', 'site in use'), env, at);
+        const reason = activity ? `signed-in account active (${recent.count} ${recent.count === 1 ? 'account' : 'accounts'})` : 'site in use';
+        setPause('node', pauseOpts('site-traffic', reason), env, at);
         if (newlyPaused) {
-          log(`paused: site in use (${sockets} sockets)`);
+          log(activity ? `paused: ${reason}` : formatPauseLine(counted));
           events.emit('node-pause', { source: 'site-traffic', paused: true });
         }
+        if (newlyPaused || !episode) episode = { start: at, peers: [] };
+        if (!activity) addPeers(episode.peers, counted);
         action = 'paused';
       }
     } else if (current && current.source === 'site-traffic') {
@@ -164,6 +368,7 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
       if (at - state.lastTrafficAt >= cfg.idleMin * 60 * 1000) {
         clearPause('node', env);
         log(`resumed: no site traffic for ${cfg.idleMin} minutes`);
+        closeEpisode(at);
         action = 'resumed';
       }
     }
@@ -207,6 +412,7 @@ function createMonitor({ env = process.env, markerMtime = markerMtimeDefault, no
     if (current && OWN_SOURCES.includes(current.source)) {
       clearPause('node', env);
       log('stopped: cleared my pause');
+      if (current.source === 'site-traffic') closeEpisode(now());
     }
   }
 
@@ -218,7 +424,9 @@ async function main(argv = process.argv.slice(2), env = process.env, io = {}) {
   const out = io.out || ((s) => process.stdout.write(`${s}\n`));
   const err = io.err || ((s) => process.stderr.write(`${s}\n`));
   const log = (line) => err(`[site-traffic] ${new Date().toISOString()} ${line}`);
-  const monitor = createMonitor({ env, log, runSs: io.runSs });
+  const recentFile = io.recentFile || recentPausesPath(env);
+  if (argv.includes('--recent')) return printRecent(recentFile, out, err);
+  const monitor = createMonitor({ env, log, runSs: io.runSs, recentFile });
   if (argv.includes('--once')) {
     out(JSON.stringify(await monitor.pass()));
     return 0;
@@ -240,4 +448,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; });
 }
 
-module.exports = { config, countSiteSockets, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN };
+module.exports = { config, countSiteSockets, countedSockets, classifyPeer, parseEstabSockets, formatPauseLine, recentPausesPath, freeRamGb, createMonitor, main, SITE_PORTS, PAUSE_TTL_MIN, RECENT_PAUSES_KEEP };

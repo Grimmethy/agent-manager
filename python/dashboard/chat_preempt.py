@@ -192,7 +192,7 @@ def _read_fresh_model_locks(inst_dir: Path) -> dict:
     return out
 
 
-def _kill_and_requeue_instance(instance_id: str, note: str) -> dict:
+def _kill_and_requeue_instance(instance_id: str, note: str, stage: str = "operator-preempted") -> dict:
     """Kill whatever `instance_id` is doing right now and requeue its in-flight task
     (content untouched -- 'current state' is already continuously checkpointed by the
     Node persist hook, see task-history.js's setHistoryPersistHook) with a history event
@@ -211,6 +211,9 @@ def _kill_and_requeue_instance(instance_id: str, note: str) -> dict:
     gpu-arbiter.js's own liveTickets() already self-heals a ticket whose pid has died
     (`!pidAlive(t.pid)` -> unlink) the next time anything reads tickets -- no phantom
     "still holding" state is left behind.
+
+    `stage` names the history line (default "operator-preempted"; the stop-task route passes "operator-stopped"). The `reviewer` lane's task lives in
+    queue/review/ and stays there (it is re-reviewed next tick): only the history line is stamped, nothing is moved.
 
     Returns {"killed": bool, "taskId": str|None}."""
     from app import instances_dir, queue_dir, read_json_safe
@@ -251,10 +254,19 @@ def _kill_and_requeue_instance(instance_id: str, note: str) -> dict:
                 import json
                 data = json.loads(src.read_text(encoding="utf-8"))
                 data.setdefault("history", []).append({
-                    "stage": "operator-preempted", "at": datetime.now(timezone.utc).isoformat(),
+                    "stage": stage, "at": datetime.now(timezone.utc).isoformat(),
                     "detail": note,
                 })
                 src.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            elif instance_id == "reviewer":
+                rev = qdir / "review" / f"{task_id}.json"
+                if rev.is_file():
+                    import json
+                    data = json.loads(rev.read_text(encoding="utf-8"))
+                    data.setdefault("history", []).append({
+                        "stage": stage, "at": datetime.now(timezone.utc).isoformat(), "detail": note,
+                    })
+                    rev.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except (OSError, ValueError):
             pass  # best-effort -- still proceed with the kill even if the history stamp failed
         dst = qdir / "pending" / f"{task_id}.json"

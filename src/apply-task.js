@@ -24,18 +24,21 @@ const { applyGroupB, batchContainsDeleteMode } = require('./apply-group-b.js');
 const { createRealGitRunner } = require('./git-runner.js');
 const { ungatedMainPushAllowed } = require('./lib/main-push-policy.js');
 const { appendHistoryEvent } = require('./task-history.js');
+const { recordFirstBuildHead } = require('./first-build.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
 const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
 const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
+const { isNonFastForward, pushFailureResult } = require('./apply-push-rejected.js');
 
 // Registers this package's 6 built-in sources FIRST (side effect of the require) -- the
 // consumer's own registration file (ensureRegistered, below) calls updateTaskSource on
 // some of these built-ins (e.g. attaching a custom `apply` to arch_discovery), which
 // throws if the base entry isn't registered yet. Order matters.
 require('./task-sources.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./lib/apply-core.js');
+const { refuseUnreviewedStaged, quarantinePartialWrites } = require('./lib/apply-commit-guard.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./lib/apply-core.js');
 const { applyDirectToMainBatch, mainPartition } = require('./lib/apply-main-batch.js');
 
 ensureRegistered();
@@ -131,6 +134,17 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
   if (inFlight.has(key)) return { succeeded: false, reason: 'apply already in flight for this task' };
   inFlight.add(key);
   try {
+    // A branch committed by an earlier pass whose push failed ('applied locally, push pending'): push the kept branch again instead of redoing the apply.
+    if (task && task.pushPending && task.pushPending.branch && gitRunner.branchExists(task.pushPending.branch)) {
+      const kept = task.pushPending.branch;
+      try {
+        gitRunner.push(kept);
+      } catch (pendingErr) {
+        return pushFailureResult(kept, pendingErr, `push still failing for the kept branch ${kept}`);
+      }
+      recordFirstBuildHead(task, gitRunner.headSha?.(kept));
+      return { succeeded: true, branch: kept, pushed: true };
+    }
     // 2026-12-06: an adhoc record whose NEWEST review verdict is 'blocked' was refused by review and is never applied
     // (a review-blocked premium fix was applied as 'no diff' and moved to done/ ten seconds after the block). It goes
     // back to blocked/ with the review's own reason.
@@ -402,6 +416,7 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     let artifact;
     try {
       artifact = writeArtifact(task, repoRoot, pipelineDir);
+      artifact = emptyDigestSkip(task, artifact) || artifact;
     } catch (writeErr) {
       // checkoutMain + deleteBranch here only ever cleans up the git branch pointer -- it
       // does NOT touch uncommitted working-tree writes (an untracked file persists
@@ -410,6 +425,8 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       // internal rollback of its already-applied items (see apply-group-b.js) by the time
       // it reaches here -- this block is not, and was never sufficient as, the only
       // guarantee against a partial multi-file write surviving a mid-batch failure.
+      // A failed apply rolls its partial writes into a labelled stash first, so the next apply starts clean and nothing is deleted.
+      quarantinePartialWrites({ gitRunner, task });
       if (branchName) {
         abandonBranch();
         // abandonBranch() only moves the branch pointer -- the partial write is still uncommitted in the working tree. Left there it
@@ -484,6 +501,11 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
       return { succeeded: true, doneMarker: artifact.reason };
     }
+    // A split request is now the last step of a chain (apply-adhoc-diff.js cutRequestIntoChain): it goes back to the queue.
+    if (artifact && artifact.requeue) {
+      abandonBranch();
+      return { requeue: true, reason: artifact.reason };
+    }
     if (artifact && artifact.coordinating) {
       abandonBranch();
       closeOriginatingBrainDumpEntry(task, brainDumpPath, artifact.reason);
@@ -520,6 +542,13 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // HUB0280-04: stamp the task's recorded model compute (tokens, model time) on the log; a missing database or any failure just leaves it off.
     writeTaskLogFile(repoRoot, task, { compute: taskComputeForLog(pipelineDir, task.id) });
     gitRunner.add(filesToAdd);
+    // The commit takes the whole index, so anything already staged beside the reviewed files would ride into the pushed branch unreviewed
+    // (2026-12-13: a branch carried two files the review never saw). Quarantine them in a labelled stash and fail, naming them.
+    const refused = refuseUnreviewedStaged({ gitRunner, filesToAdd, task });
+    if (refused) {
+      abandonBranch();
+      return { succeeded: false, reason: refused.reason };
+    }
 
     const msgPath = path.join(require('os').tmpdir(), `apply-commit-msg-${task.id}.txt`);
     const commitMessage = [
@@ -573,15 +602,22 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
     // branch for local inspection -- that part of "Implement mode" is still worth
     // keeping, since it's genuinely about convenience, not about hiding the change.
     try {
-      gitRunner.push(branchName);
+      try {
+        gitRunner.push(branchName);
+      } catch (firstPushErr) {
+        // A push that fails right after a good commit is often a server or network blip (2026-12-03: 'remote: fatal error in commit_refs_rules'): push the kept branch again before a paid redraft; a non-fast-forward rejection never succeeds again.
+        if (isNonFastForward(firstPushErr) || !(typeof gitRunner.retryPush === 'function' && gitRunner.retryPush(branchName))) throw firstPushErr;
+      }
     } catch (pushErr) {
       // Deliberately NOT rolled back, unlike the old behavior here: the commit is
       // real work that already passed review. Deleting the branch because a push
       // attempt failed would be strictly worse than leaving it local for a human (or
       // a later retry) to push by hand -- same reasoning as the direct-to-main path
       // above.
-      return { succeeded: false, branch: branchName, reason: `push failed after commit succeeded (kept local, not rolled back): ${pushErr.message}` };
+      return pushFailureResult(branchName, pushErr, 'push failed after commit succeeded (kept local, not rolled back)');
     }
+    // task.firstBuild (first-build.js): the branch head, when the pushed change is the first build.
+    recordFirstBuildHead(task, gitRunner.headSha?.(branchName));
     if (!skipPush) {
       gitRunner.checkoutMain();
     }
@@ -709,6 +745,26 @@ function recordApplyOutcome(task, result) {
     task.transientDeferrals = (task.transientDeferrals || 0) + 1;
     appendHistoryEvent(task, 'apply.deferred', `host=${result.host || 'unknown'} ${result.gitError || result.reason || ''}`.slice(0, 400));
     return 'apply-deferred';
+  }
+  // 'Applied locally, push pending' (a good commit whose push failed twice): the record stays in approved/ like a transient remote failure, and the next
+  // apply pass pushes the kept branch (see the top of applyTask) instead of sending the task back for a paid redraft.
+  if (result.pushPending && result.branch) {
+    const first = !task.pushPending;
+    task.status = 'retryable';
+    delete task.blockedStage;
+    delete task.blockedReason;
+    task.pushPending = { branch: result.branch, since: (task.pushPending && task.pushPending.since) || new Date().toISOString(), lastError: String(result.reason || '').slice(0, 400) };
+    if (first) appendHistoryEvent(task, 'apply.push-pending', `applied locally on ${result.branch}, push pending: ${task.pushPending.lastError}`.slice(0, 400));
+    return 'apply-push-pending';
+  }
+  if (result.succeeded && task.pushPending) delete task.pushPending;
+  // The request became the last step of a chain: an ordinary queued task again, not done and not failed.
+  if (result.requeue) {
+    delete task.status;
+    delete task.blockedStage;
+    delete task.blockedReason;
+    appendHistoryEvent(task, 'requeued', result.reason);
+    return 'requeue';
   }
   // Precedence matches apply-task.sh's move logic: `coordinating` (a decomposed parent
   // that now tracks its sub-tasks) and `needsConfirmation` (a human hold) are both checked

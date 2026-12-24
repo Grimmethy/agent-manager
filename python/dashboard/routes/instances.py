@@ -59,16 +59,16 @@ def lane_fields_for(instance_id, lane_defs):
 @instances_bp.route("/api/instances")
 def api_instances():
     from app import (
-        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids,
-        instances_dir, parse_hb_timestamp, read_json_safe, worker_lane_defs,
+        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids, _heartbeat_owner_alive,
+        instances_dir, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
     )
     results = []
     seen_ids = set()
     inst_dir = instances_dir()
     if inst_dir and inst_dir.is_dir():
         for f in sorted(inst_dir.glob("*.json")):
-            data = read_json_safe(f)
-            if not data or not data.get("instanceId") or not data.get("lastHeartbeat"):
+            data = read_heartbeat_safe(f)
+            if not data or not data.get("lastHeartbeat"):
                 continue
             seen_ids.add(data["instanceId"])
             last_hb = parse_hb_timestamp(data["lastHeartbeat"])
@@ -88,6 +88,8 @@ def api_instances():
                 "stateAgeSeconds": round(state_age) if state_age is not None else None,
                 "stale": age is not None and age > threshold,
                 "staleThresholdSeconds": threshold,
+                # Is the daemon behind a stale heartbeat still running? The Workers tab says "idle, waiting" for a live one and "dead" for a gone one. None when not stale.
+                "processAlive": _heartbeat_owner_alive(data) if age is not None and age > threshold else None,
             })
     # Fill in a placeholder "offline" card for every daemon launch.sh would normally start
     # but that has no (fresh-enough) heartbeat file on disk -- previously the Workers tab
@@ -649,6 +651,16 @@ def api_instance_assign_task(instance_id):
         data = json.loads(pending_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         abort(500, description="could not read the task file")
+    # The pin record first (src/pinned-lane.js assignRunningLane): a refused assignment writes no stamp, so the task is not left pinned to a lane that cannot run it.
+    status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent)])
+    if status != 200:
+        refusal = res.get("error") or "refused"
+        data.setdefault("history", []).append({
+            "stage": "assign-refused", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"not assigned to {instance_id}: {refusal}",
+        })
+        pending_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return jsonify({"error": refusal}), 409
     data["pinnedWorker"] = instance_id
     data.setdefault("history", []).append({
         "stage": "operator-assigned", "at": datetime.now(timezone.utc).isoformat(),
@@ -666,6 +678,68 @@ def api_instance_assign_task(instance_id):
         preempted = result["killed"]
 
     return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+
+
+@instances_bp.route("/api/instances/<instance_id>/stop-task", methods=["POST"])
+def api_instance_stop_task(instance_id):
+    """Operator stop (2026-12-20, owner: "We need you to be able to kill a task in progress... precedent in the chat plugin which
+    force kills a GPU process"): kill the lane's in-flight model child and put its task back, with no replacement task named (assign-task
+    is the only other way to stop one). Body, all optional: taskId (must equal the lane's current task, else 409), archive (true: archive the
+    task through the archive route's own code AFTER the kill), reason (written on the history line and the archive reason), dependents
+    ('release'|'keep', passed to the archive).
+
+    Worker lanes go through the same _worker_lane_refusal as assign-task (an assignable:false heartbeat is refused, so its process is never
+    killed); the reviewer lane is also stoppable here (its task stays in review/ and is re-reviewed; an archive of it is refused by the
+    archive route while the lane's heartbeat still claims it). Any other id -> 404. An idle lane answers killed false with a message."""
+    from app import _kill_and_requeue_instance, _worker_lane_refusal, instances_dir, read_json_safe
+    if instance_id == "reviewer":
+        inst_dir = instances_dir()
+        if not (inst_dir and (inst_dir / "reviewer.json").is_file()):
+            abort(404, description="'reviewer' is not running (no heartbeat)")
+    else:
+        refusal = _worker_lane_refusal(instance_id)
+        if refusal:
+            abort(404, description=refusal)
+
+    body = request.get_json(silent=True) or {}
+    want_task = body.get("taskId")
+    archive = body.get("archive")
+    if archive is not None and not isinstance(archive, bool):
+        abort(400, description="archive must be true or false")
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        abort(400, description="reason must be text")
+    reason = (reason or "").strip()
+
+    inst_dir = instances_dir()
+    hb = (read_json_safe(inst_dir / f"{instance_id}.json") if inst_dir else None) or {}
+    current = hb.get("currentTaskId")
+    if want_task and want_task != current:
+        return jsonify({"killed": False, "taskId": current, "archived": False,
+                        "message": f"'{instance_id}' is running {current or 'nothing'}, not '{want_task}' -- nothing was stopped"}), 409
+
+    note = f"stopped by operator on {instance_id}" + (f" -- {reason}" if reason else "") + " (no retry counted)"
+    result = _kill_and_requeue_instance(instance_id, note, stage="operator-stopped")
+    out = {"killed": result["killed"], "taskId": result["taskId"], "lane": instance_id, "archived": False}
+    if not result["killed"]:
+        out["message"] = (f"'{instance_id}' has no model call in flight to stop"
+                          + (f" (it holds {result['taskId']} between passes)" if result["taskId"] else " (it is idle)"))
+        return jsonify(out)
+    out["message"] = f"stopped {result['taskId'] or 'the in-flight call'} on {instance_id}; the task is back in the queue"
+    if archive and result["taskId"]:
+        from flask import current_app
+        from routes.task import api_task_archive
+        archive_body = {"reason": reason or f"stopped and archived by operator on {instance_id}"}
+        if body.get("dependents") is not None:
+            archive_body["dependents"] = body["dependents"]
+        with current_app.test_request_context(f"/api/task/pending/{result['taskId']}/archive", method="POST", json=archive_body):
+            resp = api_task_archive("pending", result["taskId"])
+        resp, status = (resp if isinstance(resp, tuple) else (resp, 200))
+        info = resp.get_json(silent=True) or {}
+        out["archived"] = status == 200 and bool(info.get("archived"))
+        out["archive"] = info
+        out["message"] += ("; archived" if out["archived"] else f"; NOT archived: {info.get('error') or status}")
+    return jsonify(out)
 
 
 @instances_bp.route("/api/instances/<instance_id>/pin-lane", methods=["POST"])

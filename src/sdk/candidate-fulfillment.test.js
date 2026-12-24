@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit coverage for the confidence-aware anchoring added 2026-09-05 (context-trim-sweep
 // plan): windowFetchedFileContent now returns { text, confidence, anchorCount,

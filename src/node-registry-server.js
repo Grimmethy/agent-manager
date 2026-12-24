@@ -18,6 +18,10 @@
 //                      (a paused node always gets the retryAfterSec answer)
 //   POST /event        JSON {id, taskId, event} -> 200 {ok: true}; 400 on an event outside drafted/reviewed/applied/merged/blocked/failed;
 //                      503 {ok: false, error: 'events unavailable'} when no recordEvent is injected
+//                      JSON {id, event: 'shutting-down'} (no taskId) -> 200 {ok: true}: a node event, posted by wok's crash-recover unit at the moment it stops
+//                      (ExecStop, src/announce-shutdown.js). It is kept in memory and named in every /heartbeat and /claim reply as
+//                      shuttingDown: {id, at} until that node next sends a heartbeat or a claim; an injected recordNodeEvent({id, event, at}) is also called.
+//                      src/node-pull.js uses it to hold back recovery (SSH / Wake-on-LAN) of a machine that stopped on purpose.
 //   POST /release      JSON {id, taskId} -> 200 {ok: true}; 409 unless the lease on taskId belongs to this node
 //   400 bad or oversized body or an unusable field, 401 missing or wrong token (the same answer for an unknown node, so ids cannot be probed),
 //   403 the request does not come from the address the node was registered with, 404 any other path, 405 any other method on a node route.
@@ -31,7 +35,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha } = require('./node-registry.js');
+const { verifyToken, recordHeartbeat, loadNodes, pauseHoldsNodeWork, sweepStale, publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha } = require('./node-registry.js');
 const { notify } = require('./notify.js');
 const { readPause } = require('./worker-switch.js');
 const { claimNext } = require('./node-claim.js');
@@ -52,6 +56,8 @@ const MAX_INFLIGHT_IDS = 200;   // the ids a node has in flight and the ids it e
 const MAX_BLOCKED_IDS = 200;
 const RETRY_AFTER_SEC = 60;
 const EVENTS = ['drafted', 'reviewed', 'applied', 'merged', 'blocked', 'failed'];
+// Node events: about a machine, not a lease, so they carry no taskId and never reach the lease ledger.
+const NODE_EVENTS = ['shutting-down'];
 
 function normalizeIp(ip) {
   return String(ip || '').replace(/^::ffff:/, '');
@@ -106,24 +112,56 @@ function clearLeasedTo(taskId, nodeId, pipelineDirs) {
   }
 }
 
-// Every task record (*.json) under the pipeline directories, for the orphan check. An unreadable file is logged and skipped.
-function readPipelineTasks(pipelineDirs) {
-  const tasks = [];
-  const walk = (dir) => {
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { console.error(`settle: cannot read ${dir}`, e); return; }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) { walk(full); continue; }
-      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
-      try {
-        const rec = JSON.parse(fs.readFileSync(full, 'utf8'));
-        if (rec && typeof rec === 'object') tasks.push(rec);
-      } catch (e) { console.error(`settle: cannot read ${full}`, e); }
-    }
+// The task records for the orphan check: every *.json under <pipelineDir>/queue, in the folders of queue other than done and worklogs, and one level below
+// drafting (queue/drafting/<lane>/). Nothing outside queue is opened. One file is read at a time, so a heartbeat is answered between two reads. Only a file whose
+// text names leasedTo is parsed, and only { id, taskId, leasedTo } of it is kept. A missing queue folder is skipped in silence; an unreadable or unparseable file is
+// logged with its path and skipped.
+async function readPipelineTasks(pipelineDirs, readText = (file) => fs.promises.readFile(file, 'utf8')) {
+  const listDir = async (dir) => {
+    try { return await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { if (e.code !== 'ENOENT') console.error(`settle: cannot read ${dir}`, e); return []; }
   };
-  for (const dir of pipelineDirs) walk(dir);
+  const jsonIn = (dir, entries) => entries.filter((ent) => ent.isFile() && ent.name.endsWith('.json')).map((ent) => path.join(dir, ent.name));
+  const files = [];
+  for (const pipelineDir of pipelineDirs) {
+    const queue = path.join(pipelineDir, 'queue');
+    for (const ent of await listDir(queue)) {
+      if (!ent.isDirectory() || ent.name === 'done' || ent.name === 'worklogs') continue;
+      const folder = path.join(queue, ent.name);
+      if (ent.name !== 'drafting') { files.push(...jsonIn(folder, await listDir(folder))); continue; }
+      for (const lane of await listDir(folder)) {
+        if (!lane.isDirectory()) continue;
+        const laneDir = path.join(folder, lane.name);
+        files.push(...jsonIn(laneDir, await listDir(laneDir)));
+      }
+    }
+  }
+  const tasks = [];
+  for (const file of files) {
+    let text;
+    try { text = await readText(file); } catch (e) { console.error(`settle: cannot read ${file}`, e); continue; }
+    if (!text.includes('leasedTo')) continue;
+    try {
+      const rec = JSON.parse(text);
+      if (rec && typeof rec === 'object' && rec.leasedTo != null) tasks.push({ id: rec.id, taskId: rec.taskId, leasedTo: rec.leasedTo });
+    } catch (e) { console.error(`settle: cannot read ${file}`, e); }
+  }
   return tasks;
+}
+
+// The idle skip line (src/node-registry-server.js): one line per idle claim that looked at unusable entries. N is the entries looked at (every one of them was unusable,
+// since the claim lent nothing); each reason gets its count and the first 5 task ids that hit it.
+function idleSkipLine(skipped) {
+  const counts = new Map();
+  const samples = new Map();
+  for (const { taskId, reason } of skipped) {
+    counts.set(reason, (counts.get(reason) || 0) + 1);
+    const ids = samples.get(reason) || [];
+    if (ids.length < 5) ids.push(taskId);
+    samples.set(reason, ids);
+  }
+  const skippedPart = [...counts].map(([reason, n]) => `${reason}=${n}`).join(' ');
+  const samplePart = [...samples].map(([reason, ids]) => `${reason}=${ids.join(',')}`).join(' ');
+  return `dispatch idle: looked at ${skipped.length} entries; skipped: ${skippedPart}; sample: ${samplePart}`;
 }
 
 function createServer({
@@ -132,6 +170,7 @@ function createServer({
   sweep = sweepStale,
   claimNext: claim = claimNext,
   recordEvent,
+  recordNodeEvent,
   returnLease: release = returnLease,
   leaseFor: lookupLease = leaseFor,
   hasLiveDispatchClaim: hasLiveClaim = hasLiveDispatchClaim,
@@ -140,7 +179,9 @@ function createServer({
   applyNodeBlock: blockOnWok = applyNodeBlock,
   pipelineDirs: pipelineDirsOpt = [],
   settleAskNode: settleAskNodeOpt,
+  settleExpired: settleExpiredFn = settleExpired,
   notify: sendNotice = notify,
+  logIdle = (line) => console.error(line),
 } = {}) {
   const settleAskNode = settleAskNodeOpt ?? makeAskNode({env});
   // pipelineDirs is an array or a function returning one. A function is called at the start of every claim and settle pass and its answer replaces the
@@ -184,6 +225,12 @@ function createServer({
     } catch (e) { console.error(`notify: skills behind notice for ${rec && rec.id} failed`, e); }
   };
   const sendBehindNotices = async (rec) => { await codeNotice(rec); await skillsNotice(rec); };
+  // Clean-shutdown announcements (POST /event {event: 'shutting-down'}), by node id. Kept until that node is heard from again (heartbeat or claim).
+  const nodeShutdowns = new Map();
+  const shutdownField = () => {
+    const latest = [...nodeShutdowns.values()].sort((a, b) => String(b.at).localeCompare(String(a.at)))[0];
+    return latest ? { shuttingDown: { id: latest.id, at: latest.at } } : {};
+  };
   const handleHeartbeat = async (res, payload) => {
     let rec;
     try {
@@ -191,6 +238,7 @@ function createServer({
     } catch (e) {
       return send(res, 400, { ok: false, error: e.message });
     }
+    nodeShutdowns.delete(payload.id);
     await sendBehindNotices(rec);
     try {
       await sweep(env, now());
@@ -212,7 +260,7 @@ function createServer({
     }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
-    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env) });
+    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() });
   };
 
   const handleSkillsSha = async (res, payload) => {
@@ -225,6 +273,8 @@ function createServer({
     return send(res, 200, { ok: true, ...entry });
   };
 
+  // A pass that is still reading the task files blocks the next orphan read (orphanReading), so the reads never stack.
+  let orphanReading = false;
   // One settle step, run by the armSettle timer (via 'timer') and by handleClaim (via 'claim'). It never throws: each failed step is logged and counted.
   const onDue = () => { runSettlePass('timer'); };
   const runSettlePass = async (via) => {
@@ -232,7 +282,7 @@ function createServer({
     const counts = { settled: 0, reclaimed: 0, renewed: 0, failed: 0 };
     let settled = null;
     try {
-      settled = await settleExpired({ askNode: settleAskNode, pipelineDirs, now: now(), env });
+      settled = await settleExpiredFn({ askNode: settleAskNode, pipelineDirs, now: now(), env });
       const released = settled.released || [];
       const blocked = settled.blocked || [];
       counts.renewed = settled.renewed.length;
@@ -268,14 +318,15 @@ function createServer({
     // The orphan report reads every task record of every pipeline (about 33,000 files on wok, 20,000 of them in agent-manager's done/) and only logs. On the claim
     // path it held each claim for ~65 s on wok's loaded disk (2026-12-10), past the node's 30 s bound, while wok still lent the task: three carries ended up leased to
     // a node that never received them. It runs on the settle timer only; a claim reads no task files for it.
-    if (via !== 'claim') try {
-      for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
+    if (via !== 'claim' && !orphanReading) try {
+      orphanReading = true;
+      for (const o of withoutLiveDispatchClaims(findOrphanedLeasedTo(await readPipelineTasks(pipelineDirs), listLeases(env)), { env })) {
         console.log(`settle: orphan leasedTo taskId=${o.taskId} node=${o.node}`);
       }
     } catch (e) {
       counts.failed += 1;
       console.error('settle: orphan check failed', e);
-    }
+    } finally { orphanReading = false; }
     console.log(`settle: settled=${counts.settled} reclaimed=${counts.reclaimed} renewed=${counts.renewed} failed=${counts.failed} via=${via}`);
     return counts;
   };
@@ -291,8 +342,15 @@ function createServer({
 
   const handleClaim = async (res, payload, registered) => {
     refreshPipelineDirs();
-    const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC });
-    if (registered && registered.paused) return idle();
+    nodeShutdowns.delete(payload.id);
+    const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
+    // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
+    const skipped = [];
+    const logIdleSkips = (list) => {
+      try { logIdle(idleSkipLine(list)); } catch (e) { console.error(`node-registry: cannot write the idle skip line for ${payload.id}`, e); }
+    };
+    // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
+    if (registered && pauseHoldsNodeWork(registered)) return idle();
     await runSettlePass('claim');
     // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
     if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {
@@ -306,15 +364,33 @@ function createServer({
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
+    // The node's connection can close while the settle pass above runs (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
+    // and sat on a one-hour lease). Nothing is lent to a client that is no longer there; the next claim asks again.
+    if (res.destroyed || !res.socket || res.socket.destroyed) {
+      console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
+      return;
+    }
     const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
-    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
-    if (!result || !result.task) return idle();
+    const result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+    if (!result || !result.task) {
+      if (skipped.length > 0) logIdleSkips(skipped);
+      return idle();
+    }
     if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);
-    return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo });
+    return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo, ...shutdownField() });
   };
 
   const handleEvent = async (res, payload) => {
-    if (!EVENTS.includes(payload.event)) return send(res, 400, { ok: false, error: `event must be one of ${EVENTS.join(', ')}` });
+    // Task events first, unchanged, so a task event can never be taken for a node event.
+    if (!EVENTS.includes(payload.event) && NODE_EVENTS.includes(payload.event)) {
+      const entry = { id: payload.id, event: payload.event, at: new Date(now()).toISOString() };
+      nodeShutdowns.set(payload.id, entry);
+      if (typeof recordNodeEvent === 'function') {
+        try { await recordNodeEvent(entry); } catch (e) { console.error(`node-registry: recording ${payload.event} of ${payload.id} failed: ${e.message}`); }
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (!EVENTS.includes(payload.event)) return send(res, 400, { ok: false, error: `event must be one of ${[...EVENTS, ...NODE_EVENTS].join(', ')}` });
     if (typeof payload.taskId !== 'string' || !payload.taskId) return send(res, 400, { ok: false, error: 'taskId required' });
     if (typeof recordEvent !== 'function') return send(res, 503, { ok: false, error: 'events unavailable' });
     await recordEvent({ id: payload.id, taskId: payload.taskId, event: payload.event });
@@ -379,6 +455,24 @@ function createServer({
   return server;
 }
 
+// Binds the intake and survives an address that is not assigned yet (a LAN address handed out by DHCP after boot). EADDRNOTAVAIL: one wait line, then a
+// one-shot retry every 5 s with no upper bound. Any other error logs and exits 1, as before. Defaults are the real log, exit and timer; tests inject fakes.
+function listenWithRetry(server, port, host, { log = (m) => process.stdout.write(m + '\n'), exit = (code) => process.exit(code), setTimer = setTimeout, retryMs = 5000 } = {}) {
+  let waiting = false;
+  server.on('listening', () => { log(`node registry intake listening on ${host}:${port}`); });
+  server.on('error', (err) => {
+    if (err && err.code === 'EADDRNOTAVAIL') {
+      if (!waiting) { waiting = true; log(`waiting for ${host} to be assigned`); }
+      // poll-ok: the kernel sends no event when DHCP assigns an address, so one failed bind() is retried every 5 s; the timer is re-armed only from this failure and stops once bound
+      setTimer(() => server.listen(port, host), retryMs);
+      return;
+    }
+    log(`node registry intake cannot listen on ${host}:${port}: ${err && err.message}`);
+    exit(1);
+  });
+  server.listen(port, host);
+}
+
 if (require.main === module) {
   const host = String(process.env.AGENT_MANAGER_NODES_BIND || '').trim() || '127.0.0.1';
   const port = Number(process.env.AGENT_MANAGER_NODES_PORT) || 7471;
@@ -388,7 +482,7 @@ if (require.main === module) {
     pipelineDirs: () => resolveNodePipelineDirs({ env: process.env }), // `all` and the deny list: src/node-pipeline-dirs.js; read again on every claim
   });
   server.armExistingLeases();
-  server.listen(port, host, () => process.stdout.write(`node registry intake listening on ${host}:${port}\n`));
+  listenWithRetry(server, port, host);
 }
 
-module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs };
+module.exports = { createServer, normalizeIp, bearer, parsePipelineDirs, listenWithRetry, readPipelineTasks };

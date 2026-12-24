@@ -126,7 +126,8 @@ class AmendUnclaimedTests(unittest.TestCase):
             last = rec["history"][-1]
             self.assertEqual(last["stage"], "amended")
             self.assertEqual(last["from"], state)
-        self.assertEqual(_stub.requeued, [("adhoc", "A1"), ("pending", "P1")])
+        self.assertEqual(_stub.requeued, [], "an unclaimed task is already in its state: no requeue, so no 409")
+        self.assertTrue(r.get_json()["amended"])
 
     def test_claimed_adhoc_and_pending_are_refused_without_writing(self):
         for state, tid in (("adhoc", "A2"), ("pending", "P2")):
@@ -137,6 +138,89 @@ class AmendUnclaimedTests(unittest.TestCase):
             self.assertIn("claimed", r.get_json()["error"])
             self.assertEqual(f.read_text(encoding="utf-8"), before)
         self.assertEqual(_stub.requeued, [])
+
+
+class BlocksAmendTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name)
+        (self.pdir / "queue" / "adhoc").mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {"AGENT_MANAGER_PIPELINE_DIR": str(self.pdir)})
+        self.env.start()
+        app = Flask(__name__)
+        app.register_blueprint(mod.task_amend_bp)
+        self.client = app.test_client()
+        _stub.requeued.clear()
+        self.f = self.pdir / "queue" / "adhoc" / "B1.json"
+        self.f.write_text(json.dumps({"id": "B1", "promptContext": {"rawText": "Old text."}}), encoding="utf-8")
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_blocks_stored_with_one_history_line_and_text_unchanged(self):
+        r = self.client.post("/api/task/adhoc/B1/amend", json={"reason": "critical feature waits", "blocks": [" F1 ", "F2", "F1"]})
+        self.assertEqual(r.status_code, 200)
+        rec = json.loads(self.f.read_text(encoding="utf-8"))
+        self.assertEqual(rec["blocks"], ["F1", "F2"])
+        self.assertEqual(rec["promptContext"]["rawText"], "Old text.")
+        lines = [h for h in rec["history"] if h["stage"] == "blocks-amended"]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("-> F1, F2", lines[0]["detail"])
+
+    def test_invalid_blocks_answer_400_and_write_nothing(self):
+        for bad in ("F1", [], ["a b"], ["a/b"], ["x..y"]):
+            before = self.f.read_bytes()
+            r = self.client.post("/api/task/adhoc/B1/amend", json={"reason": "x", "blocks": bad})
+            self.assertEqual(r.status_code, 400, repr(bad))
+            self.assertEqual(self.f.read_bytes(), before, repr(bad))
+
+    def test_amend_without_blocks_leaves_blocks_alone(self):
+        self.f.write_text(json.dumps({"id": "B1", "promptContext": {"rawText": "Old text."}, "blocks": ["K1"]}), encoding="utf-8")
+        r = self.client.post("/api/task/adhoc/B1/amend", json={"reason": "fix", "rawText": "New text."})
+        self.assertEqual(r.status_code, 200)
+        rec = json.loads(self.f.read_text(encoding="utf-8"))
+        self.assertEqual(rec["blocks"], ["K1"])
+        self.assertEqual([h for h in rec["history"] if h["stage"] == "blocks-amended"], [])
+
+
+class AmendGoneAfterWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name)
+        for st in ("adhoc", "pending"):
+            (self.pdir / "queue" / st).mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {"AGENT_MANAGER_PIPELINE_DIR": str(self.pdir)})
+        self.env.start()
+        app = Flask(__name__)
+        app.register_blueprint(mod.task_amend_bp)
+        self.client = app.test_client()
+        _stub.requeued.clear()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_file_gone_after_write_is_409_naming_new_folder_and_no_copy(self):
+        adhoc = self.pdir / "queue" / "adhoc" / "G1.json"
+        pending = self.pdir / "queue" / "pending" / "G1.json"
+        adhoc.write_text(json.dumps({"id": "G1", "promptContext": {"rawText": "Old."}}), encoding="utf-8")
+        real_replace = os.replace
+
+        def promote_after_write(src, dst):
+            real_replace(src, dst)
+            if Path(dst) == adhoc:
+                pending.write_text(adhoc.read_text(encoding="utf-8"), encoding="utf-8")
+                adhoc.unlink()
+
+        with mock.patch.object(mod.os, "replace", side_effect=promote_after_write):
+            r = self.client.post("/api/task/adhoc/G1/amend", json={"reason": "fix", "rawText": "New."})
+        self.assertEqual(r.status_code, 409)
+        body = r.get_json()
+        self.assertEqual(body["now_in"], "pending")
+        self.assertFalse(adhoc.exists())
+        copies = list((self.pdir / "queue").rglob("G1.json"))
+        self.assertEqual(copies, [pending])
 
 
 class InsertPieceRouteTests(unittest.TestCase):

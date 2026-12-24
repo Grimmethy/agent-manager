@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for git-runner.js's REAL adapter (createRealGitRunner), run against a real
 // throwaway git repo + bare "origin" in a temp dir -- never against this package's own
@@ -838,6 +839,27 @@ test('assertCleanTree passes on a clean tree and throws the stable DIRTY_CLONE_E
   assert.throws(() => runner.assertCleanTree(), (e) => e.message.startsWith(DIRTY_CLONE_ERROR_PREFIX) && /tracked\.txt/.test(e.message));
 });
 
+// --- retryPush: a plain second push of a kept local branch ---
+test('retryPush: pushes a committed local branch to origin and returns true', () => {
+  const { bareDir, repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local');
+  fs.writeFileSync(path.join(repoDir, 'kept.txt'), 'kept\n');
+  git(['add', 'kept.txt'], repoDir);
+  git(['commit', '-m', 'kept work'], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local'), true);
+  const remoteTip = git(['ls-remote', bareDir, 'refs/heads/agent/kept-local'], repoDir).trim().split(/\s+/)[0];
+  assert.equal(remoteTip, git(['rev-parse', 'agent/kept-local'], repoDir).trim());
+});
+
+test('retryPush: returns false (and throws nothing) when origin cannot be pushed to', () => {
+  const { repoDir } = makeRepoWithOrigin();
+  const runner = createRealGitRunner(repoDir);
+  runner.createBranch('agent/kept-local-2');
+  git(['remote', 'set-url', 'origin', path.join(repoDir, 'no-such-remote')], repoDir);
+  assert.equal(runner.retryPush('agent/kept-local-2'), false);
+});
+
 // --- retryPushAfterRebase (2026-09-24) ---------------------------------------------------
 // Reproduces the ordinary case behind the divergence incidents above one level earlier: a
 // push rejected non-fast-forward because someone else pushed to the SAME branch first, on a
@@ -1179,3 +1201,44 @@ test('prepareStackedBranch: when the merge conflicts but the rebase would not (m
   assert.ok(logged.some((l) => /conflicted; rebased onto main instead/.test(l)), 'the fallback is logged');
 });
 
+
+// A bare origin whose HEAD is master, plus a stray `main` with unrelated history: the default is master (origin/HEAD), not main.
+function makeOriginWithStrayMain() {
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayorigin-'));
+  const seedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayseed-'));
+  git(['init', '--bare', '-b', 'master', bareDir]);
+  git(['init', '-b', 'master', seedDir]);
+  git(['config', 'user.email', 'test@example.com'], seedDir);
+  git(['config', 'user.name', 'Test'], seedDir);
+  fs.writeFileSync(path.join(seedDir, 'a.txt'), 'a\n');
+  git(['add', 'a.txt'], seedDir);
+  git(['commit', '-m', 'real'], seedDir);
+  git(['push', bareDir, 'master'], seedDir);
+  git(['checkout', '--orphan', 'main'], seedDir);
+  fs.writeFileSync(path.join(seedDir, 'b.txt'), 'b\n');
+  git(['add', 'b.txt'], seedDir);
+  git(['rm', '-q', '-f', 'a.txt'], seedDir);
+  git(['commit', '-m', 'stray'], seedDir);
+  git(['push', bareDir, 'main'], seedDir);
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-runner-test-strayclone-'));
+  git(['clone', bareDir, repoDir]);
+  return { bareDir, repoDir };
+}
+
+test('detectDefaultBranch prefers origin/HEAD (master) over a stray unrelated main', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  assert.equal(detectDefaultBranch(repoDir), 'master');
+});
+
+test('detectDefaultBranch falls back to main-then-master when origin/HEAD is unset', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  git(['remote', 'set-head', 'origin', '-d'], repoDir);
+  assert.equal(detectDefaultBranch(repoDir), 'main');
+});
+
+test('detectDefaultBranch: AGENT_MANAGER_MAIN_BRANCH still wins over origin/HEAD', () => {
+  const { repoDir } = makeOriginWithStrayMain();
+  const old = process.env.AGENT_MANAGER_MAIN_BRANCH;
+  process.env.AGENT_MANAGER_MAIN_BRANCH = 'main';
+  try { assert.equal(detectDefaultBranch(repoDir), 'main'); } finally { if (old === undefined) delete process.env.AGENT_MANAGER_MAIN_BRANCH; else process.env.AGENT_MANAGER_MAIN_BRANCH = old; }
+});

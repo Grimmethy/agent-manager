@@ -60,27 +60,31 @@ const fetchInFlight = new Map();
 const fetchFailures = new Map();
 
 async function fetchJsonUncached(url, timeoutMs) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  let r;
-  try {
-    r = await fetch(url, { signal: controller.signal });
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let r;
+    try {
+      r = await fetch(url, { signal: controller.signal });
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        continue;
+      }
+      clearTimeout(timeoutId);
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+    if (!r.ok) {
+      const message = url + ' -> ' + r.status;
       fetchFailures.set(url, { message, at: Date.now() });
       throw new Error(message);
     }
-    throw e;
-  } finally {
-    clearTimeout(timeoutId);
+    return r.json();
   }
-  if (!r.ok) {
-    const message = url + ' -> ' + r.status;
-    fetchFailures.set(url, { message, at: Date.now() });
-    throw new Error(message);
-  }
-  return r.json();
+  const message = url + ' -> timed out after ' + (timeoutMs / 1000) + 's';
+  fetchFailures.set(url, { message, at: Date.now() });
+  throw new Error(message);
 }
 
 async function fetchJson(url, { timeoutMs = 8000 } = {}) {
@@ -218,6 +222,7 @@ function severityForTab(tabKey, count) {
 // docs/design-notes/hub-tasks-extraction-plan.md section 5) -- the redirect needs the real leave/enter
 // semantics, not just an activeTab assignment, so it reuses this instead of duplicating it.
 function switchToTab(key) {
+  if (typeof workQueueTabAsked === 'function') workQueueTabAsked(key);   // work-queue-page.js: a tapped queue tab name opens its filter
   bumpRenderGeneration(); // any in-flight render for the tab being left is now stale
   activeTab = key;
   persistActiveTab(key);
@@ -228,6 +233,8 @@ function switchToTab(key) {
   else if (key === 'branches') enterBranchesTab();
   else if (key === 'hygiene') enterHygieneTab();
   else renderMain();
+  // FF-1: nav-usage.js counts an open per tab-open event (and flushes the left tab's visible time).
+  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') document.dispatchEvent(new CustomEvent('dashboard:tab-open', { detail: { tabKey: key } }));
 }
 
 // The tab's label as drawn in the nav: its line icon (nav-icons.js) followed by the label without its old leading emoji. A tab without a known icon
@@ -583,11 +590,42 @@ function renderNavFoldHeader(label, { open, sub, severity, badge, here, path }) 
   return header;
 }
 
+// FF-2 Quick select: the ranking of FF-1's GET /api/nav/state, read ONCE when the page loads (loadNavQuickSelect, called from index.html's bootstrap) and
+// then frozen -- it is never re-fetched or re-sorted while the page is shown, so the buttons do not move under the user's finger. No timer, no poll. A
+// failed read leaves Quick select out and the rest of the nav as it was. Plugin tabs that arrive later only fill the frozen ranking's slots.
+let navQuickKeys = null;
+let navSavedOrder = null;   // FF-3: the saved tab/section order from /api/nav/state (shared by phone and desktop), or null for the default
+let navQuickSelectRequested = false;
+async function loadNavQuickSelect() {
+  if (navQuickSelectRequested) return;
+  navQuickSelectRequested = true;
+  try {
+    const data = await fetchJson('/api/nav/state');
+    navQuickKeys = pickQuickSelect(data && data.tabUsage, Date.now());
+    navSavedOrder = data && data.order ? data.order : null;
+  } catch (e) {
+    console.warn('loadNavQuickSelect: could not read /api/nav/state, Quick select is left out', e);
+    navQuickKeys = [];
+  }
+  if (typeof document !== 'undefined' && document.getElementById('nav')) renderNav();
+}
+
+function navBuildSections() {
+  return buildNavSections(TABS, { quickKeys: navQuickKeys || [], order: navSavedOrder });
+}
+
+// FF-3: nav-drag.js reads and sets the saved order through these.
+function navGetOrder() { return navSavedOrder; }
+function navSetOrder(order) {
+  navSavedOrder = order || null;
+  renderNav();
+}
+
 // The wide layout: sections (nav-sections.js) with a hairline divider between them. Fold choices persist per section / sub-group in localStorage.
 function renderNavSections(nav) {
   const countOf = (key) => counts[key];
   const severityOf = (key) => severityForTab(key, counts[key]);
-  buildNavSections(TABS).forEach((section, i) => {
+  navBuildSections().forEach((section, i) => {
     if (i > 0) {
       const divider = document.createElement('div');
       divider.className = 'nav-div';
@@ -596,18 +634,37 @@ function renderNavSections(nav) {
     const containsActive = navSectionContains(section, activeTab);
     const open = navSectionOpen({ stored: localStorage.getItem(navFoldKey(section.key)), defaultOpen: section.defaultOpen, containsActive });
     const { badge, severity } = navSectionSummary(section, { countOf, severityOf });
-    nav.appendChild(renderNavFoldHeader(section.label, { open, sub: false, severity, badge, here: containsActive, path: section.key }));
+    const head = renderNavFoldHeader(section.label, { open, sub: false, severity, badge, here: containsActive, path: section.key });
+    if (section.key !== 'quick') head.setAttribute('data-nav-section', section.key);
+    nav.appendChild(head);
     if (!open) return;
-    for (const tab of section.items) nav.appendChild(renderTabButton(tab, false));
+    for (const tab of section.items) {
+      const btn = renderTabButton(tab, false);
+      if (section.key !== 'quick') { btn.setAttribute('data-nav-tab', tab.key); btn.setAttribute('data-nav-group', section.key); }
+      nav.appendChild(btn);
+    }
     for (const sub of section.subgroups || []) {
       const path = `${section.key}.${sub.key}`;
       const subActive = sub.items.some((t) => t.key === activeTab);
       const subOpen = navSectionOpen({ stored: localStorage.getItem(navFoldKey(path)), defaultOpen: false, containsActive: subActive });
       const subSeverity = sub.items.map((t) => severityOf(t.key)).includes('bad') ? 'bad' : (sub.items.map((t) => severityOf(t.key)).includes('warn') ? 'warn' : null);
       nav.appendChild(renderNavFoldHeader(sub.label, { open: subOpen, sub: true, severity: subSeverity, badge: null, here: subActive, path }));
-      if (subOpen) for (const tab of sub.items) nav.appendChild(renderTabButton(tab, true));
+      if (subOpen) for (const tab of sub.items) {
+        const btn = renderTabButton(tab, true);
+        btn.setAttribute('data-nav-tab', tab.key);
+        btn.setAttribute('data-nav-group', path);
+        nav.appendChild(btn);
+      }
     }
   });
+  if (navSavedOrder && typeof navResetOrder === 'function') {
+    const reset = document.createElement('button');
+    reset.className = 'nav-reset-order';
+    reset.textContent = 'Reset order';
+    reset.title = 'Put the tabs and sections back in the default order';
+    reset.onclick = () => navResetOrder();
+    nav.appendChild(reset);
+  }
 }
 
 const NAV_COLLAPSE_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg>';
@@ -660,7 +717,7 @@ function renderNavRailButton(tab) {
 // The collapsed sidebar: an icon per tab for the sections that are open, one letter button per folded section (clicking it opens the section and widens
 // the sidebar again), and the same hairline dividers.
 function renderNavRail(nav) {
-  const sections = buildNavSections(TABS);
+  const sections = navBuildSections();
   const openOf = (section) => navSectionOpen({ stored: localStorage.getItem(navFoldKey(section.key)), defaultOpen: section.defaultOpen, containsActive: navSectionContains(section, activeTab) });
   for (const entry of navRailEntries(sections, openOf)) {
     if (entry.type === 'divider') {
@@ -721,6 +778,7 @@ function renderNav() {
     }
   }
   if (scrollLeft && isNarrowScreen()) nav.scrollLeft = scrollLeft;
+  if (typeof navDragInit === 'function' && sectioned && !rail) navDragInit(nav);
   if (typeof navNotchUpdate === 'function') navNotchUpdate(nav);
 }
 

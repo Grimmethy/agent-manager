@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for src/node-trust-check.js (Feature Forge 'grimm-as-a-node' FF-8): a temp home per test, real files and real permissions.
 // Run: node --test src/node-trust-check.test.js
 const test = require('node:test');

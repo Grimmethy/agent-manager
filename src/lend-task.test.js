@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -7,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
-const { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedTo, findRecordFile, main } = require('./lend-task.js');
+const { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedTo, releaseStaleLeasedToAsync, findRecordFile, main } = require('./lend-task.js');
 const { leaseFor, listLeases } = require('./lease-ledger.js');
 const { createServer } = require('./node-intake-server.js');
 
@@ -238,6 +239,59 @@ test('applyNodeBlock drops leasedTo and writes a node-blocked history event with
   assert.equal(rec.history.at(-1).detail, 'grimm: plan limit');
   assert.deepEqual(applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'tc', nodeId: 'grimm', reason: 'x' }), []);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'adhoc', 'tc.json')).leasedTo, 'elsewhere');
+});
+
+// --- step 1 of 3: async record walk (heartbeat-safe) and P-4 failures ---
+
+test('releaseStaleLeasedToAsync answers a heartbeat before a 500-record pass resolves', async () => {
+  const w = world();
+  for (let i = 0; i < 500; i += 1) w.put('pending', `r${i}`, { leasedTo: 'grimm' });
+  let passDone = false;
+  const pass = releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env });
+  pass.then(() => { passDone = true; });
+  const heartbeatBeforeDone = await new Promise((resolve) => setImmediate(() => resolve(!passDone)));
+  assert.equal(heartbeatBeforeDone, true, 'the heartbeat is answered while the pass is still pending');
+  const res = await pass;
+  assert.equal(res.healed.length, 500);
+  assert.deepEqual(res.failed, []);
+});
+
+test('releaseStaleLeasedToAsync lists an unreadable record in failed, clears the good ones, and clears the repaired one on the next pass', async () => {
+  const w = world();
+  const good1 = w.put('pending', 'g1', { leasedTo: 'grimm' });
+  const good2 = w.put('adhoc', 'g2', { leasedTo: 'grimm' });
+  const badFile = path.join(w.pipelineDir, 'queue', 'pending', 'bad.json');
+  fs.mkdirSync(badFile); // a directory where a record should be: readFile fails with EISDIR
+  const first = await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env });
+  assert.deepEqual(first.healed.sort(), ['g1', 'g2']);
+  assert.equal(first.failed.length, 1);
+  assert.equal(first.failed[0].file, badFile);
+  assert.match(first.failed[0].reason, /EISDIR/);
+  assert.equal('leasedTo' in read(good1), false);
+  assert.equal('leasedTo' in read(good2), false);
+  fs.rmdirSync(badFile);
+  fs.writeFileSync(badFile, JSON.stringify({ id: 'bad', leasedTo: 'grimm' }));
+  const second = await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env });
+  assert.deepEqual(second.healed, ['bad']);
+  assert.deepEqual(second.failed, []);
+  assert.equal('leasedTo' in read(badFile), false);
+});
+
+test('releaseStaleLeasedToAsync returns an unreadable queue folder in failed, and a record moved away during the pass is not a failure', async () => {
+  const w = world();
+  w.put('pending', 'g1', { leasedTo: 'grimm' });
+  const moved = path.join(w.pipelineDir, 'queue', 'pending', 'moved.json');
+  const adhocDir = path.join(w.pipelineDir, 'queue', 'adhoc');
+  const { readdir } = fs.promises;
+  fs.promises.readdir = async (dir, ...rest) => {
+    if (dir === adhocDir) throw Object.assign(new Error('EACCES: no access'), { code: 'EACCES' });
+    const names = await readdir.call(fs.promises, dir, ...rest);
+    return String(dir).endsWith('pending') ? [...names, path.basename(moved)] : names;
+  };
+  let res;
+  try { res = await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env }); } finally { fs.promises.readdir = readdir; }
+  assert.deepEqual(res.healed, ['g1']);
+  assert.deepEqual(res.failed, [{ file: adhocDir, reason: 'EACCES: no access' }]);
 });
 
 // --- FF-7: a live dispatch claim keeps its leasedTo stamp (no lease row by design) ---

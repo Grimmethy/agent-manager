@@ -6,9 +6,9 @@
 // (see the "Worker Queue Under One GPU" analysis). The arbiter is built ON TOP of
 // single-flight-lock.js's kernel flock (still the real mutual exclusion); what it adds:
 //
-//   1. PRIORITY CLASSES. interactive > review > draft > audit. A waiter proceeds only
-//      when no ticket of a HIGHER class exists and it holds the earliest ticket of its
-//      OWN class. Lower classes never block a higher one -- they yield.
+//   1. PRIORITY CLASSES. critical > interactive > review > draft > audit. A waiter goes only when nobody holds the GPU, no HIGHER class waits and it is the
+//      earliest of its OWN class; lower classes yield. Critical = the request names it or AGENT_MANAGER_GPU_CLASS=critical is set; it never interrupts
+//      running work.
 //   2. CROSS-PROCESS CANCELLATION. cancelBelow(cls) marks every lower-class ticket
 //      `cancelRequested` and SIGKILLs any that is actively holding; the holder's daemon
 //      requeues its task. This replaces _preempt_pipeline_for_chat's heartbeat/pidfile/
@@ -48,11 +48,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const sfl = require('./single-flight-lock.js');
+const memGuard = require('./mem-guard.js');
 
 // Compat shim (2026-09-02): the bash reviewer (agent-manager-common.sh) still checks
 // single-flight-lock.js's .discuss-waiting/ markers to yield for a user-interactive
 // waiter. Until the reviewer moves onto the arbiter, an `interactive`-class ticket also
-// drops one of those markers so that check keeps working with no bash change. Remove this
+// (critical too) drops one of those markers so that check keeps working with no bash change. Remove this
 // shim (and the bash check) in the stage that migrates the reviewer.
 //
 // The marker MUST be re-touched well inside single-flight-lock.js's DISCUSS_MARKER_FRESH_MS
@@ -63,7 +64,7 @@ const sfl = require('./single-flight-lock.js');
 // riding the caller's slower ticket-touch interval.
 const COMPAT_REFRESH_MS = 5_000;
 function interactiveCompatMarker(instancesDir, cls) {
-  if (cls !== 'interactive') return { refresh() {}, remove() {} };
+  if (cls !== 'interactive' && cls !== 'critical') return { refresh() {}, remove() {} };
   let m = null;
   try { m = sfl.dropPriorityMarker(instancesDir); } catch (err) { console.warn('interactiveCompatMarker: dropPriorityMarker failed:', err); m = null; }
   const iv = m ? setInterval(() => {
@@ -79,7 +80,7 @@ function interactiveCompatMarker(instancesDir, cls) {
   };
 }
 
-const CLASS_RANK = Object.freeze({ interactive: 0, review: 1, draft: 2, audit: 3, direct: 4 });
+const CLASS_RANK = Object.freeze({ critical: -1, interactive: 0, review: 1, draft: 2, audit: 3, direct: 4 });
 const DEFAULT_CLASS = 'draft';
 
 const TICKETS_DIRNAME = '.gpu-tickets';
@@ -97,6 +98,7 @@ function overallTimeoutMs() {
 function classRank(cls) {
   return Object.prototype.hasOwnProperty.call(CLASS_RANK, cls) ? CLASS_RANK[cls] : CLASS_RANK[DEFAULT_CLASS];
 }
+const effectiveClass = (cls) => (process.env.AGENT_MANAGER_GPU_CLASS === 'critical' ? 'critical' : cls); // set for one critical task's run
 
 // Same key-suffix scheme single-flight-lock.js uses, so the ticket dir and the lockfile
 // for a given key stay side by side and consistently named. `key` is the resolved
@@ -167,7 +169,6 @@ function patchTicket(fp, patch) {
   if (!cur) return;
   try { writeTicketAtomic(fp, { ...cur, ...patch }); } catch (err) { console.warn(`[gpu-arbiter] ticket write failed (best-effort, continuing) fp=${fp} state=${JSON.stringify({ ...cur, ...patch }).slice(0, 200)} err=${err.message}`); }
 }
-
 function nowIso() { return new Date().toISOString(); }
 
 // Synchronous sleep -- this module blocks the calling process by design, same as
@@ -214,7 +215,7 @@ function waitForSlot(ticket, instancesDir, { deadline }) {
         err.gpuArbiterCancelled = true;
         throw err;
       }
-      const higherExists = tickets.some((t) => t._name !== name && t.pid !== process.pid && classRank(t.cls) < myRank);
+      const higherExists = tickets.some((t) => t._name !== name && t.pid !== process.pid && (t.holding || classRank(t.cls) < myRank)); // a holder too: never queue in the flock
       // A ticket owned by THIS pid at our own class (typically a holdPlace() place-holder
       // for a chat tool loop, or a re-added ticket after a sweep) is not a competitor --
       // this process already has its spot.
@@ -267,11 +268,11 @@ function shouldSkipWait(instancesDir, key, myRank) {
 // Take the real mutex after winning the ticket queue: create the compat marker FIRST,
 // then acquire the flock; if the flock fails, undo the marker and unlink the ticket
 // before rethrowing. On success, mark the ticket as holding and hand back both handles.
-function acquireFlockWithCompat(instancesDir, key, cls, fp) {
+function acquireFlockWithCompat(instancesDir, key, cls, fp, holder) {
   const compat = interactiveCompatMarker(instancesDir, cls);
   let flockHandle;
   try {
-    flockHandle = sfl.acquire(instancesDir, key, { skipPriorityBackoff: true });
+    flockHandle = sfl.acquire(instancesDir, key, { skipPriorityBackoff: true, rank: classRank(cls), holder });
   } catch (err) {
     compat.remove();
     safeUnlink(fp);
@@ -281,12 +282,24 @@ function acquireFlockWithCompat(instancesDir, key, cls, fp) {
   return { flockHandle, compat };
 }
 
+// Acquire the GPU for `model` (or `lockKey` if provided) by registering a ticket,
+// waiting for the queue, then taking the underlying flock. Returns a handle:
+//   {
+//     release(),               // release the flock and unlink the ticket
+//     cancelled: () => boolean,// true once cancelRequested has landed
+//     ticketPath: string,      // absolute path to this ticket's .json file
+//     ticketId: string,        // ticket filename without the .json extension
+//   }
+// The caller MUST call handle.release() (use withGpu() to make that automatic). While
+// holding, a background interval re-touches the ticket and, if cancelRequested lands,
+// invokes onCancel() exactly once -- the caller wires that to abort its model call.
 function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = null, phase = null, onCancel = null } = {}) {
   // lockKey overrides model as the actual serialization key when a caller passes one
   // (see this file's own header) -- model is still carried on the ticket as metadata.
-  const key = lockKey || model;
+  const key = lockKey || model; cls = effectiveClass(cls);
   const ticket = createTicket(instancesDir, { cls, key, model, taskId, phase });
-  const { fp, myRank } = ticket;
+  const { fp, name, myRank } = ticket;
+  const ticketId = name.replace(/\.json$/, '');
 
   // If this pid already holds a place ticket (holdPlace) of equal-or-higher priority for
   // this key, FIFO position is already reserved -- an inner per-turn acquire must not
@@ -301,7 +314,7 @@ function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = n
 
   // At the head -- take the real mutex (compat marker + flock + ticket patch, with the
   // failure invariant, encapsulated in acquireFlockWithCompat).
-  const { flockHandle, compat } = acquireFlockWithCompat(instancesDir, key, cls, fp);
+  const { flockHandle, compat } = acquireFlockWithCompat(instancesDir, key, cls, fp, { cls, phase, model });
 
   let cancelled = false;
   let released = false;
@@ -330,6 +343,7 @@ function acquire(instancesDir, { cls = DEFAULT_CLASS, model, lockKey, taskId = n
     },
     cancelled: () => cancelled,
     ticketPath: fp,   // for a caller that wants to WATCH its ticket for cancelRequested (scripts/gpu-arbiter-cli.js lease) and not wait for the refresh above
+    ticketId,        // ticket filename sans .json -- stable across re-touches, useful as a short handle
   };
 }
 
@@ -355,7 +369,7 @@ async function withGpu(instancesDir, opts, fn) {
 // holder is a stand-in -- scripts/gpu-arbiter-cli.js `hold` keeps the ticket alive on behalf
 // of a non-Node runner. Metadata only: liveness still follows the ticket's own pid.
 function holdPlace(instancesDir, { cls = 'interactive', model, lockKey, taskId = null, phase = 'session', ownerPid = null } = {}) {
-  const key = lockKey || model;
+  const key = lockKey || model; cls = effectiveClass(cls);
   const dir = ticketsDir(instancesDir, key);
   fs.mkdirSync(dir, { recursive: true });
   const seq = String(Date.now()).padStart(16, '0');
@@ -377,7 +391,7 @@ function holdPlace(instancesDir, { cls = 'interactive', model, lockKey, taskId =
 // requeues its drafting task -- same net effect as the old preempt). Returns
 // [{ pid, cls, taskId, action }].
 function cancelBelow(instancesDir, model, cls) {
-  const myRank = classRank(cls);
+  const myRank = cls === 'critical' ? Infinity : classRank(cls); // a critical request never interrupts running work
   const affected = [];
   for (const t of liveTickets(instancesDir, model)) {
     if (classRank(t.cls) <= myRank) continue;
@@ -416,6 +430,105 @@ function status(instancesDir, model) {
     holder: holder ? { cls: holder.cls, pid: holder.pid, taskId: holder.taskId, phase: holder.phase, model: holder.model, startedAt: holder.startedAt } : null,
     waiting,
     reserved,
+    loadGuard: loadGuardStatus(instancesDir, model),
+  };
+}
+
+// ---- load gate + OOM-kill hold (2026-12-21) -----------------------------------------------------------------------------------------
+// Seen live 2026-12-17 on wok: the kernel OOM-killed llama-server every ~80-100 s for over 20 minutes. About 18 GB was free, the 35b model
+// peaks near 17 GB while loading, ollama restarted the server and the next caller loaded it again. Nothing remembered the kill. The
+// arbiter now owns two checks that src/model-resident.js asks for (under its model-warmup lock) before it starts a load:
+//   1. checkLoadFits: MemAvailable (src/mem-guard.js readMemory, injectable) against the model's configured load size, when one is set.
+//   2. the kill hold: recordLoadKill stores the MemAvailable at which a load was killed. Until a later load request finds MORE than that,
+//      every load request is refused with a plain reason. This is the ONE backoff and the arbiter owns it. It is not a timer: it ends on
+//      the first request that finds more memory, or on recordLoadSuccess.
+// The state is one small JSON file <instancesDir>/.gpu-load-guard.json { models: { <model>: { model, held, killCount, lastKillAt,
+// lastKillMemAvailableMb, reason } } }, written atomically (tmp + rename). status().loadGuard shows it.
+const LOAD_GUARD_FILE = '.gpu-load-guard.json';
+function loadGuardPath(instancesDir) { return path.join(instancesDir, LOAD_GUARD_FILE); }
+
+function readLoadGuard(instancesDir) {
+  try {
+    const j = JSON.parse(fs.readFileSync(loadGuardPath(instancesDir), 'utf8'));
+    return j && typeof j === 'object' && j.models && typeof j.models === 'object' ? j : { models: {} };
+  } catch { return { models: {} }; }
+}
+
+function writeLoadGuard(instancesDir, data) {
+  try {
+    fs.mkdirSync(instancesDir, { recursive: true });
+    writeTicketAtomic(loadGuardPath(instancesDir), data);
+    return true;
+  } catch (err) {
+    console.warn(`[gpu-arbiter] load-guard write failed (the gate falls back to the plain memory check): ${err.message}`);
+    return false;
+  }
+}
+
+const gbOf = (mb) => (Number(mb) / 1024).toFixed(1);
+
+// { ok: true, availableMb } or { ok: false, reason, availableMb, requiredMb }. Never throws; an unreadable meminfo does not gate (fail open,
+// same charter as mem-guard.js).
+function checkLoadFits({ instancesDir, model, requiredMb = 0, readMem = memGuard.readMemory } = {}) {
+  const rec = instancesDir ? readLoadGuard(instancesDir).models[model] || null : null;
+  let mem = null;
+  try { mem = readMem(); } catch { mem = null; }
+  const need = Number(requiredMb) > 0 ? Number(requiredMb) : 0;
+  if (!mem || !Number.isFinite(mem.availableMb)) return { ok: true, availableMb: null, requiredMb: need, note: 'meminfo unavailable: load not gated' };
+  const avail = mem.availableMb;
+  const held = !!(rec && rec.held && Number.isFinite(rec.lastKillMemAvailableMb));
+  const killPart = held ? `; last load was killed at ${rec.lastKillAt} with ${gbOf(rec.lastKillMemAvailableMb)} GB available (kills: ${rec.killCount})` : '';
+  if (held && avail <= rec.lastKillMemAvailableMb) {
+    const needPart = need ? `needs ~${gbOf(need)} GB to load` : `needs more than ${gbOf(rec.lastKillMemAvailableMb)} GB to load`;
+    return { ok: false, availableMb: avail, requiredMb: need, reason: `held: ${model} ${needPart}, ${gbOf(avail)} GB available${killPart}` };
+  }
+  if (need && avail < need) {
+    return { ok: false, availableMb: avail, requiredMb: need, reason: `held: ${model} needs ~${gbOf(need)} GB to load, ${gbOf(avail)} GB available${killPart}` };
+  }
+  return { ok: true, availableMb: avail, requiredMb: need };
+}
+
+// A load of `model` was killed (OOM) with memAvailableMb free when it started. A repeated kill while still held keeps the HIGHEST such value,
+// so the floor only rises. Returns the stored record.
+function recordLoadKill({ instancesDir, model, memAvailableMb = null, at = nowIso(), detail = '' } = {}) {
+  const g = readLoadGuard(instancesDir);
+  const prev = g.models[model] || { killCount: 0 };
+  const now = Number.isFinite(memAvailableMb) ? memAvailableMb : null;
+  const floor = prev.held && Number.isFinite(prev.lastKillMemAvailableMb) ? Math.max(prev.lastKillMemAvailableMb, now ?? 0) : now;
+  const rec = {
+    model,
+    held: floor !== null,
+    killCount: (prev.killCount || 0) + 1,
+    lastKillAt: at,
+    lastKillMemAvailableMb: floor,
+    reason: `${model} was killed while loading${detail ? ` (${String(detail).slice(0, 200)})` : ''}${now !== null ? ` with ${gbOf(now)} GB available` : ''}`,
+  };
+  g.models[model] = rec;
+  writeLoadGuard(instancesDir, g);
+  return rec;
+}
+
+// A load of `model` completed: clear the hold, keep killCount as history. Writes nothing when there is no record (no churn on healthy loads).
+function recordLoadSuccess({ instancesDir, model, at = nowIso() } = {}) {
+  const g = readLoadGuard(instancesDir);
+  const prev = g.models[model];
+  if (!prev) return null;
+  g.models[model] = { ...prev, held: false, lastLoadAt: at };
+  writeLoadGuard(instancesDir, g);
+  return g.models[model];
+}
+
+// { held, reason, killCount, lastKillAt, line } for `model`; when `model` has no record (status() is often keyed by an endpoint lockKey),
+// the held record if any, else the first one.
+function loadGuardStatus(instancesDir, model) {
+  const g = readLoadGuard(instancesDir);
+  const recs = Object.values(g.models);
+  const r = (model && g.models[model]) || recs.find((x) => x && x.held) || recs[0] || null;
+  if (!r) return { held: false, reason: null, killCount: 0, lastKillAt: null, line: '' };
+  const held = !!r.held;
+  return {
+    held, model: r.model, reason: r.reason || null, killCount: r.killCount || 0, lastKillAt: r.lastKillAt || null,
+    line: held ? `load held since ${r.lastKillAt}: ${r.reason} (kills ${r.killCount})` : '',
   };
 }
 
@@ -484,4 +597,5 @@ module.exports = {
   liveTickets, ticketsDir, pidAlive,
   CLASS_RANK, classRank,
   unloadLane, findLane,
+  checkLoadFits, recordLoadKill, recordLoadSuccess, loadGuardStatus, readLoadGuard,
 };

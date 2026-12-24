@@ -1,3 +1,4 @@
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Tests for ensure_blocked_reason in scripts/apply-task.sh.
 // The function is extracted from the script itself and run under `set -u` (as the script runs),
 // so the test exercises the real code. 2026-12-07: the main-loop caller passed only two arguments

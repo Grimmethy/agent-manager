@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // draftTask() runs a registered script handler instead of a model draft. Run: node --test src/local-draft-script-handler.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -75,4 +76,16 @@ test('a source with no handler does not take the script path', async () => {
   assert.equal(task.terminalDisposition, undefined);
   assert.ok(!events(task).includes('script-handler-done'));
   assert.ok(called || res.threw || res.succeeded === false || res.blocked, 'the normal draft path ran (model call, error or block), not the script path');
+});
+
+test('a repair of a branch origin no longer has is recorded before any model call', async () => {
+  const { execFileSync } = require('child_process');
+  const origin = path.join(tmp, 'origin.git');
+  execFileSync('git', ['init', '-q', '--bare', origin]);
+  execFileSync('git', ['init', '-q', tmp]);
+  execFileSync('git', ['-C', tmp, 'remote', 'add', 'origin', origin]);
+  const task = mkTask({ source: 'manual', stacked: { branch: 'agent/merged' }, promptContext: { rawText: 'REPAIR TASK for the existing branch agent/merged (head abc).' } });
+  assert.deepEqual(await draftTask(task, { localCall: noModel }), { succeeded: true, recorded: true });
+  assert.equal(task.terminalDisposition, 'recorded');
+  assert.match(task.history.at(-1).note || task.history.at(-1).detail, /agent\/merged is no longer on origin/);
 });

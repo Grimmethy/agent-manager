@@ -107,7 +107,8 @@ function enqueueTask(taskId, project, opts = {}) {
       id: crypto.randomUUID(),
       taskId,
       project: registered.repoRoot,
-      laneTypes: laneTypesFor(premium),
+      // A question is never a node's work (node-claim.js), so it gets no node lane type: it would only be claimed and given back.
+      laneTypes: laneTypesFor(premium).filter((t) => !(t === 'node' && rec !== null && rec.source === 'role_question')),
       size: 'normal',
       reason: `enqueued: ${event}`,
     };

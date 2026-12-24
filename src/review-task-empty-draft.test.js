@@ -115,3 +115,42 @@ test('a non-adhoc draft with an empty implementResponse is not refused by the em
   assert.ok(!(result && result.blockedReason === REASON));
   assert.ok(!task.history.some((h) => h.stage === 'needs-work' && h.detail === REASON));
 });
+
+// 2026-12-14: a summary with an empty diff section is not a draft either.
+const NO_DIFF = 'the draft has a summary but no diff: nothing to review';
+
+test('an implemented record with a summary, an empty rawDiff and nothing after === DIFF === is needs-work with zero votes', async () => {
+  for (const implementResponse of ['Changed the gate.\n\n=== DIFF ===\n', 'Changed the gate.\n\n=== DIFF ===', 'Changed the gate in src/x.js.']) {
+    const calls = [];
+    const task = adhocTask({ implementResponse, rawDiff: '' });
+    const result = await reviewTask(task, { localMajorityVote: voteSpy(calls), recordModelOutcome: () => {} });
+    assert.equal(result.verdict, 'needs-work', implementResponse);
+    assert.equal(result.blockedReason, NO_DIFF);
+    assert.equal(calls.length, 0, 'no vote call may be spent');
+    assert.ok(task.history.some((h) => h.stage === 'needs-work' && h.detail === NO_DIFF));
+  }
+});
+
+test('a summary whose diff lives after the === DIFF === marker (no rawDiff) is not refused as having no diff', async () => {
+  const calls = [];
+  const task = adhocTask({ implementResponse: 'Changed x.\n\n=== DIFF ===\ndiff --git a/x.js b/x.js\n--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-a\n+b\n' });
+  let result = null;
+  try {
+    result = await reviewTask(task, { localMajorityVote: approveSpy(calls), recordModelOutcome: () => {} });
+  } catch (e) { /* later gates may need more fixture; only the routing matters here */ }
+  assert.ok(!(result && result.blockedReason === NO_DIFF));
+  assert.ok(!task.history.some((h) => h.stage === 'needs-work' && h.detail === NO_DIFF));
+});
+
+test('decompose, research and no-changes-needed records, which have no diff, are not refused as having no diff', async () => {
+  for (const adhocResolution of ['decompose', 'research', 'no-changes-needed', undefined, 'other']) {
+    const calls = [];
+    const task = adhocTask({ adhocResolution, implementResponse: '1. first piece\n2. second piece' });
+    let result = null;
+    try {
+      result = await reviewTask(task, { localMajorityVote: approveSpy(calls), recordModelOutcome: () => {} });
+    } catch (e) { /* later gates may need more fixture; only the routing matters here */ }
+    assert.ok(!(result && result.blockedReason === NO_DIFF), adhocResolution);
+    assert.ok(!task.history.some((h) => h.stage === 'needs-work' && h.detail === NO_DIFF), adhocResolution);
+  }
+});

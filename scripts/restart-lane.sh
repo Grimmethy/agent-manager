@@ -24,7 +24,14 @@ pid="$(node -e 'try { const h = JSON.parse(require("fs").readFileSync(process.ar
 [[ "$pid" =~ ^[0-9]+$ ]] || fail "no pid recorded for $lane"
 
 cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
-[[ -n "$cmdline" ]] || fail "pid $pid is not running"
+if [[ -z "$cmdline" ]]; then
+  # The daemon is already gone (a dead lane on the Workers tab, owner 2026-12-15): nothing to signal. The marker alone tells the watchdog (planned
+  # restart, process gone) to start the lane again at its next tick.
+  marker="$INSTANCES_DIR/$lane.restart"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$marker" || fail "could not write $marker"
+  printf '{"ok":true,"lane":"%s","pid":%s,"marker":"%s","alreadyGone":true}\n' "$lane" "$pid" "$marker"
+  exit 0
+fi
 [[ "$cmdline" == *"local-worker.sh $lane "* || "$cmdline" == *"local-worker.sh $lane" ]] || fail "pid $pid is not local-worker.sh $lane"
 
 marker="$INSTANCES_DIR/$lane.restart"

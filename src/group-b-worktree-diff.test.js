@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Same real-throwaway-git-repo fixture pattern as adhoc-agentic-draft.test.js (see its own
 // header) -- the worktree lifecycle (create, apply, capture diff, clean up) runs against

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // FF-14: no repo is starved. The dispatch queue is claimed in its own order (dispatchClaimNext takes the first eligible entry),
 // so the top-ranked entry of a non-home project is claimed first, even when agent-manager has more work queued behind it.

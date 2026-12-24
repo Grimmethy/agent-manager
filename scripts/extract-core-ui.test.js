@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Regression coverage for the exact failure classes that defeated three prior attempts at
 // a hand-rolled character-by-character JS lexer (see extract-core-ui.js's own header): a

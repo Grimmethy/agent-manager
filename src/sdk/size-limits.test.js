@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for src/sdk/size-limits.js. Uses node:test (no jest/vitest).
 // All fixtures are inline template literals -- no external __fixtures__/ dir.

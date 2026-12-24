@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for adhoc tier-3 (local write-agentic). The worktree + resolveAgenticDraft path
 // is covered by agentic-draft-common.test.js; here we fake the whole worktree run
@@ -74,6 +75,84 @@ test('write tier: disabled via the shared queue/.chat-write-tools-disabled kill 
     assert.equal(res.blocked, true);
     assert.match(res.blockedReason, /chat-write-tools-disabled/);
   });
+});
+
+// --- stale-premise re-grounding (2026-12-23) ---
+function staleTask(text) {
+  return { id: 'sp1', source: 'manual', promptContext: { decomposedFrom: { pieces: [] }, rawText: text } };
+}
+function writeLines(dir, rel, lines) {
+  const abs = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, Array.from({ length: lines }, (_, i) => `// line ${i + 1}`).join('\n'));
+}
+
+test('stale premise (a): a cited line past the end goes on; the record holds stalePremiseReport', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/x.js', 10);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce the handler.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => ({ response: 'RESOLUTION: implemented' }) });
+    assert.notEqual(res.needsClarification && res.needsClarification.reason, 'stale-decompose-premise');
+    assert.match(task.stalePremiseReport.text, /^src\/x\.js: line 5000 is past the end \(10 lines\); the line moved, look for the code by name$/);
+    assert.ok(task.stalePremiseReport.at);
+  });
+});
+
+test('stale premise (b): a missing file still blocks and the open question holds the report', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/other.js', 3);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/gone.js at line 20, fix the handler.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => { throw new Error('must not run'); } });
+    assert.equal(res.blocked, true);
+    assert.equal(res.needsClarification.reason, 'stale-decompose-premise');
+    assert.match(res.needsClarification.openQuestions[0], /src\/gone\.js: not found/);
+    assert.equal(task.stalePremiseReport, undefined);
+  });
+});
+
+test('stale premise (c): a missing file together with an overshoot still blocks', async () => {
+  await withRepo(async (dir) => {
+    writeLines(dir, 'src/x.js', 10);
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = staleTask('In src/x.js at line 5000, reduce it. Then in src/gone.js at line 20, fix it.');
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runInWorktree: async () => { throw new Error('must not run'); } });
+    assert.equal(res.blocked, true);
+    assert.equal(res.needsClarification.reason, 'stale-decompose-premise');
+  });
+});
+
+test('stale premise (d): a corrected re-run carries no STALE PREMISE paragraph and clears the old record', async () => {
+  // withRepo's finally runs at the first await of its callback, so this test sets and restores the env itself (two draft calls, awaited).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'law-draft-d-'));
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test' });
+  delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
+  try {
+    writeLines(dir, 'src/x.js', 10);
+    const adc = require('./agentic-draft-common.js');
+    const realRun = adc.runAgenticDraftInWorktree;
+    adc.runAgenticDraftInWorktree = async (_t, { runInWorktree }) => { await runInWorktree(dir, {}); return { succeeded: true, blocked: false, response: 'RESOLUTION: implemented' }; };
+    try {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      const prompts = [];
+      const runPlan = async (opts) => { prompts.push(opts.prompt); return { response: 'RESOLUTION: implemented' }; };
+      const stale = staleTask('In src/x.js at line 5000, reduce the handler.');
+      await draftAdhocViaLocalAgenticWrite(stale, { runPlan });
+      assert.match(prompts[0], /STALE PREMISE/);
+      const fixed = staleTask('In src/x.js, reduce the handler.');
+      fixed.stalePremiseReport = { at: 'old', text: 'old report' };
+      await draftAdhocViaLocalAgenticWrite(fixed, { runPlan });
+      assert.doesNotMatch(prompts[1], /STALE PREMISE/);
+      assert.equal(fixed.stalePremiseReport, undefined);
+    } finally { adc.runAgenticDraftInWorktree = realRun; }
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // --- AC-13a: external-dependency feasibility gate (2026-09-06) -----------------------
@@ -294,6 +373,21 @@ test('write tier: the default advisory mode does not block a soft-marker task an
       delete process.env.AGENT_MANAGER_EXTERNAL_DEP_MODE;
     }
   });
+});
+
+test('the implement prompt offers BLOCKER-TYPE: missing-prerequisite and defines it', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const prompt = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
+  assert.match(prompt, /BLOCKER-TYPE: missing-prerequisite/);
+  assert.match(prompt, /missing-prerequisite: code, a file or an earlier piece this task needs is not on this branch yet/);
+  assert.match(prompt, /VERY NEXT line MUST be exactly one of these four/);
+  assert.match(prompt, /BLOCKER-TYPE: infra-error/);
+});
+
+test('write tier: buildWriteAgenticPrompt holds the split-copy sentence for an ordinary task', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const p = buildWriteAgenticPrompt({ id: 'x', title: 'Fix countPending', promptContext: { rawText: 'narrow the catch' } });
+  assert.ok(p.includes('If you split: copy each FAILURE STATES entry and the live-check line of the task word for word into the rawText of exactly one sub-task.'));
 });
 
 test('write tier: buildWriteAgenticPrompt asks for real edits + targeted checks + the 4 RESOLUTION verbs', async () => {
@@ -790,9 +884,9 @@ test('write tier: the implement pass hands the registered plugin repos to the to
   ]));
   // Pin the apply clone to its own dir: a harness that points AGENT_MANAGER_APPLY_REPO_ROOT at the tmpdir (the review sandbox does) would otherwise contain the sibling, and a repo inside the apply clone is rightly excluded.
   const applyClone = fs.mkdtempSync(path.join(os.tmpdir(), 'law-apply-'));
-  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'LOCAL_MODEL', 'AGENT_MANAGER_LOCAL_AGENTIC_WRITE', 'AGENT_MANAGER_PLUGINS_MANIFEST', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_PROJECTS_REGISTRY_PATH'];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
+  Object.assign(process.env, { AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'no-registry.json'), AGENT_MANAGER_REPO_ROOT: dir, AGENT_MANAGER_PIPELINE_DIR: dir, LOCAL_MODEL: 'qwen-test', AGENT_MANAGER_PLUGINS_MANIFEST: manifest, AGENT_MANAGER_CORE_REPO_ROOT: dir, AGENT_MANAGER_APPLY_REPO_ROOT: applyClone });
   delete process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE;
   for (const m of ['./plugins-manifest.js', './accessible-roots.js', './agentic-draft-common.js']) delete require.cache[require.resolve(m)];
   const adc = require('./agentic-draft-common.js');
@@ -892,7 +986,11 @@ test('TIME BUDGET line: buildTimeBudgetLine states the ceiling in seconds for 24
   const line = buildTimeBudgetLine(240000);
   assert.match(line, /Keep your thinking to a few sentences/);
   assert.match(line, /several small edit_file calls/);
-  assert.match(line, /~30 s/);
+  assert.match(line, /no time limit: it is ended only when it is stuck/);
+  assert.match(line, /must show progress as it runs/);
+  const prompt = freshModule().buildWriteAgenticPrompt({ title: 'T', promptContext: { rawText: 'the ask' } });
+  assert.match(prompt, /processor time does not count/);
+  assert.match(prompt, /do not pipe a long test run through `\| tail`/);
 });
 
 test('TIME BUDGET line: with the switch on the prompt gains exactly that line, after the TURN BUDGET line, using the lane ceiling', async () => {
@@ -1156,4 +1254,356 @@ test('implementTurnsOf records turns, model, cap and what stopped the run; the i
   assert.match(src, /task\.implementTurns = implementTurnsOf\(result, uncapped \? null : LOCAL_AGENTIC_WRITE_MAX_TURNS\);\n    return result;/);
   const dc = fs.readFileSync(path.join(__dirname, 'lib', 'draft-context.js'), 'utf8');
   assert.equal((dc.match(/resolution=\$\{task\.adhocResolution\}\$\{turnsNote\(task\)\}/g) || []).length, 2);
+});
+
+test('external-state gate: a phrase quoted in double quotes is a mention, not a request', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'add filing checks', promptContext: { rawText } });
+  assert.equal(of('1 was read as "create a repo" when it meant the Create button.'), null);
+  assert.equal(of('1 was read as “create a repo” when it meant the Create button.'), null);
+  // a real request still blocks: unquoted, after a closed quote, or with an unpaired quote before it
+  assert.equal(of('Then create a new repo for the plugin.').severity, 'hard');
+  assert.equal(of('Press "Save", then create a repo, then "Done".').severity, 'hard');
+  assert.equal(of('A 12" board. Then create a repo for it.').severity, 'hard');
+  assert.equal(of('He said "create a repo" twice. Now create a repo for real.').severity, 'hard');
+});
+
+test('external-state gate: a button named "Create repo" and "git remote" as a noun are not requests', () => {
+  const { classifyExternalDependency } = require('./local-agentic-write-draft.js');
+  const of = (rawText) => classifyExternalDependency({ title: 'fix a screen', promptContext: { rawText } });
+  assert.equal(of('I used Repo -> Create repo -> Create now.'), null);
+  assert.equal(of('Create repo cannot make a public repo.'), null);
+  assert.equal(of('When the git remote cannot be reached, run git fetch again later.'), null);
+  for (const real of ['create a repo', 'Create the new repository', 'create new repo', 'git init repo then init a git repo']) assert.equal(of(real).severity, 'hard', real);
+  for (const real of ['git push origin main', 'git remote add origin /tmp/x', 'git remote set-url origin /tmp/x']) assert.equal(of(real).label, 'a git remote operation', real);
+});
+
+// --- one more pass before review for a runnable could-not-check, or an edit after the last run (owner 2026-12-15, first-pass stage 1) ---------------------
+const IMPLEMENTED_COULD_NOT = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- could not check -- no time\n';
+const IMPLEMENTED_PASS = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- PASS 3 pass\n';
+
+// Runs the drafter with scripted runPlan answers; returns { calls: [opts], res, task }.
+async function followUpRun(answers, taskExtra = { acceptanceCriteria: ['the list shows held rows'] }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
+      const task = { id: 'follow-1', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
+      const calls = [];
+      const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      return { calls, res, task };
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+// Like followUpRun, but the caller scripts runPlan directly (needed for a follow-up that throws).
+async function followUpRunWith(runPlan, taskExtra = { acceptanceCriteria: ['the list shows held rows'] }) {
+  delete require.cache[require.resolve('./agentic-draft-common.js')];
+  const adc = require('./agentic-draft-common.js');
+  const realRun = adc.runAgenticDraftInWorktree;
+  adc.runAgenticDraftInWorktree = async (task, { runInWorktree }) => {
+    const r = await runInWorktree('/fake/worktree', {});
+    return { succeeded: true, blocked: false, response: r.response, turnsUsed: r.turnsUsed };
+  };
+  try {
+    return await heldRepo(async () => {
+      const { draftAdhocViaLocalAgenticWrite } = freshModule();
+      if (followModel) process.env.LOCAL_MODEL = followModel;
+      const task = { id: 'follow-rec', source: 'manual', promptContext: { rawText: 'do it' }, ...taskExtra };
+      const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+      return { res, task };
+    });
+  } finally { adc.runAgenticDraftInWorktree = realRun; }
+}
+
+test('follow-up record: a replacing follow-up keeps the first Acceptance block and the trigger lines, marked replaced', async () => {
+  const calls = [];
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ];
+  const { res, task } = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'replaced');
+  assert.match(task.followUp.firstAnswer.acceptance, /could not check/);
+  assert.match(task.followUp.firstAnswer.response, /could not check/);
+  assert.match(task.followUp.triggerLines, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+  assert.doesNotMatch(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass replaced/);
+});
+
+test('follow-up record: a follow-up with no RESOLUTION line is kept-first and the first answer stays the result', async () => {
+  const calls = [];
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: 'I looked but could not finish.', turnsUsed: 2, toolCallLog: [] },
+  ];
+  const { res, task } = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'kept-first');
+  assert.match(task.followUp.firstAnswer.response, /could not check/);
+  assert.match(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass kept-first/);
+});
+
+test('follow-up record: a follow-up that throws is marked failed, keeps the first answer, and writes a history line', async () => {
+  const calls = [];
+  const first = { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+  const { res, task } = await followUpRunWith(async (opts) => {
+    calls.push(opts);
+    if (calls.length === 2) throw new Error('model down');
+    return first;
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(task.followUp.outcome, 'failed');
+  assert.match(task.followUp.firstAnswer.acceptance, /could not check/);
+  assert.match(task.followUp.triggerLines, /says could not check for 1 line/);
+  assert.match(String(res.response), /could not check/);
+  assert.match(JSON.stringify(task), /follow-up pass failed/);
+});
+
+test('follow-up record: a build with no follow-up gets no followUp field and no follow-up history line', async () => {
+  const calls = [];
+  const { task } = await followUpRunWith(async (opts) => {
+    calls.push(opts);
+    return { response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] };
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(task.followUp, undefined);
+  assert.doesNotMatch(JSON.stringify(task), /follow-up pass/);
+});
+
+test('could-not-check helpers: a runnable line is found, a sandbox limit is not, and an edit after the last run is seen', () => {
+  const { couldNotCheckLines, editedAfterLastRun } = freshModule();
+  assert.equal(couldNotCheckLines(IMPLEMENTED_COULD_NOT).length, 1);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. it posts -- curl the live dashboard -- could not check -- no network here\n').length, 0);
+  assert.equal(couldNotCheckLines(IMPLEMENTED_PASS).length, 0);
+  assert.equal(editedAfterLastRun([{ tool: 'run_bash' }, { tool: 'edit_file' }]), true);
+  assert.equal(editedAfterLastRun([{ tool: 'edit_file' }, { tool: 'run_bash' }]), false);
+  assert.equal(editedAfterLastRun([{ tool: 'read_file' }]), false);
+  assert.equal(editedAfterLastRun(undefined), false);
+});
+
+test('not-run widening: not run, not checked and unverified list lines are found; a sandbox-limit line is not', () => {
+  const { couldNotCheckLines } = freshModule();
+  assert.equal(couldNotCheckLines('Acceptance:\n1. x -- y -- not run\n2. x -- not checked yet\n3. unverified: parser\n').length, 3);
+  assert.equal(couldNotCheckLines('Acceptance:\n1. not run: needs network\n').length, 0);
+  assert.equal(couldNotCheckLines('Some text: not run here, no list marker\n').length, 0);
+});
+
+test('fails-before route: the follow-up note and the implement prompt name git show HEAD and never a git write', () => {
+  const { checkFollowUpNote, buildWriteAgenticPrompt } = freshModule();
+  const note = checkFollowUpNote({ acceptanceCriteria: ['a'] }, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  assert.match(note, /git show HEAD:/);
+  assert.match(note, /new, empty temp folder/);
+  assert.doesNotMatch(note, /revert|checkout|stash|commit|branch/i);
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /git show HEAD:/);
+  assert.match(text, /new, empty temp folder/);
+});
+
+test('review input: the verdict carries exactly the final answer, with or without the follow-up record', async () => {
+  const noFollow = await followUpRunWith(async () => ({ response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] }));
+  const answers = [
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ];
+  const calls = [];
+  const withFollow = await followUpRunWith(async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; });
+  assert.equal(calls.length, 2);
+  assert.equal(task_followUp_outcome(withFollow.task), 'replaced');
+  assert.equal(String(withFollow.res.response), IMPLEMENTED_PASS);
+  assert.equal(String(withFollow.res.response), String(noFollow.res.response));
+  assert.doesNotMatch(String(withFollow.res.response), /could not check/);
+});
+
+function task_followUp_outcome(task) { return task.followUp && task.followUp.outcome; }
+
+test('checkFollowUpNote: a finished draft with a FAIL acceptance line gets a note that quotes it', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'Acceptance:\n1. the stub -- ran x -- FAIL as literally worded\nRESOLUTION: implemented';
+  const task = { id: 'test-1', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.ok(note.length > 0, 'expected a non-empty note');
+  assert.ok(note.includes('FAIL as literally worded'), 'note should quote the FAIL line');
+  assert.ok(note.includes('not met'), 'note should say "not met"');
+  assert.doesNotMatch(note, /change a FAIL to a PASS/);
+});
+
+test('checkFollowUpNote: a finished draft whose only FAIL is expected gets no note', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'Acceptance:\n1. the stub -- FAIL before: `# pass 0` / `# fail 5`. After ... -- PASS.\nRESOLUTION: implemented';
+  const task = { id: 'test-2', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.equal(note, '', `expected an empty note for an expected FAIL, got: ${JSON.stringify(note)}`);
+});
+
+test('checkFollowUpNote: a draft with no Acceptance header gets no note (marker skipped)', () => {
+  const { checkFollowUpNote } = freshModule();
+  const draftText = 'RESOLUTION: implemented';
+  const task = { id: 'test-3', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: draftText } };
+  const result = { turnsUsed: 5, response: draftText };
+  const note = checkFollowUpNote(task, result);
+  assert.equal(note, '', 'expected an empty note when no Acceptance header exists');
+});
+
+test('the Acceptance instruction says checks run after the last edit and could-not-check is only for sandbox limits', () => {
+  const { buildWriteAgenticPrompt } = freshModule();
+  const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
+  assert.match(text, /run AFTER your last edit/);
+  assert.match(text, /ONLY for what this sandbox cannot do/);
+});
+
+test('write tier: a runnable could-not-check gets one more pass, and the corrected answer is the one used', async () => {
+  const { calls, res } = await followUpRun([
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.equal(res.succeeded, true);
+  assert.match(String(res.response), /PASS 3 pass/);
+  assert.doesNotMatch(String(res.response), /could not check/);
+  assert.ok(calls[1].maxTurns > 0);
+});
+
+test('write tier: an edit after the last run gets one more pass; a run after the last edit does not', async () => {
+  const stale = await followUpRun([
+    { response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'run_bash' }, { tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 2, toolCallLog: [{ tool: 'run_bash' }] },
+  ]);
+  assert.equal(stale.calls.length, 2);
+  assert.match(stale.calls[1].prompt, /last edit came after your last command/);
+  const fresh = await followUpRun([{ response: IMPLEMENTED_PASS, turnsUsed: 5, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] }]);
+  assert.equal(fresh.calls.length, 1);
+});
+
+test('write tier: no more pass for a sandbox-limit could-not-check, a task without acceptance criteria, or when no turns are left', async () => {
+  const limit = await followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- could not check -- no network here\n', turnsUsed: 6, toolCallLog: [] }]);
+  assert.equal(limit.calls.length, 1);
+  const none = await followUpRun([{ response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [] }], {});
+  assert.equal(none.calls.length, 1);
+  const notDone = await followUpRun([{ response: 'RESOLUTION: needs-human-decision\n\nWhich file?\n\nAcceptance:\n1. x -- run it -- could not check -- no time\n', turnsUsed: 6, toolCallLog: [] }]);
+  assert.equal(notDone.calls.length, 1, 'only a draft that says implemented is followed up');
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const spent = await followUpRun([{ response: IMPLEMENTED_COULD_NOT, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]);
+  assert.equal(spent.calls.length, 1);
+});
+
+test('write tier: a follow-up pass that gives no RESOLUTION keeps the first result, and the follow-up runs once only', async () => {
+  const { calls, res } = await followUpRun([
+    { response: IMPLEMENTED_COULD_NOT, turnsUsed: 6, toolCallLog: [] },
+    { response: 'I am not sure what to do.', turnsUsed: 2, toolCallLog: [] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.match(String(res.response), /could not check/);
+});
+
+let followModel = null;
+async function withLocalModel(model, fn) {
+  followModel = model;
+  try { return await fn(); } finally { followModel = null; }
+}
+
+test('an uncapped claude-* lane with a not-run Acceptance line gets exactly one extra pass, with no turn cap and the repeat stop', async () => {
+  const { CARRY_REPEAT_STOP } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const { calls, res } = await withLocalModel('claude-haiku-5-5', () => followUpRun([
+    { response: notRun, turnsUsed: 6, toolCallLog: [{ tool: 'edit_file' }] },
+    { response: IMPLEMENTED_PASS, turnsUsed: 3, toolCallLog: [{ tool: 'run_bash' }] },
+  ]));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].maxTurns, Infinity);
+  assert.equal(calls[1].repeatStop, CARRY_REPEAT_STOP);
+  assert.match(calls[1].prompt, /says could not check for 1 line/);
+  assert.match(String(res.response), /PASS 3 pass/);
+});
+
+test('a line naming a real sandbox limit gets no extra pass on an uncapped lane', async () => {
+  const limit = await withLocalModel('claude-haiku-5-5', () => followUpRun([{ response: 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. it posts -- curl the live dashboard -- not run -- no network here\n', turnsUsed: 6, toolCallLog: [] }]));
+  assert.equal(limit.calls.length, 1);
+});
+
+test('a local lane with no turns left gets no extra pass', async () => {
+  const { LOCAL_AGENTIC_WRITE_MAX_TURNS } = freshModule();
+  const notRun = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. the list shows held rows -- node --test x.test.js -- not run\n';
+  const spent = await withLocalModel('ornith:35b', () => followUpRun([{ response: notRun, turnsUsed: LOCAL_AGENTIC_WRITE_MAX_TURNS, toolCallLog: [] }]));
+  assert.equal(spent.calls.length, 1);
+});
+
+// --- ask-back (step 2 of 3): the production path with a stand-in model. runPlan is the model boundary; runAgenticDraftInWorktree is NOT stubbed. ---
+const ASK_NEEDS_FILE = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould the parser go in `src/parse.js` or in `src/lib/parse.js`?\n';
+const ASK_NEEDS_SECOND = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nWhich naming scheme should the new config keys use?\n';
+const ASK_IMPLEMENTED = 'RESOLUTION: implemented\n\nDone.\n\nAcceptance:\n1. parser exists -- node --test x.test.js -- PASS 1 pass\n';
+const askAns = (response) => ({ response, turnsUsed: 4, toolCallLog: [{ tool: 'edit_file' }, { tool: 'run_bash' }] });
+
+// A real git repo with origin/main, so the production worktree path (git fetch origin main, git worktree add) can run without any stub.
+async function askBackRepo(fn) {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'askback-repo-'));
+  const g = (args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+  g(['init', '-q', '-b', 'main']);
+  g(['config', 'user.email', 'askback@example.invalid']);
+  g(['config', 'user.name', 'askback']);
+  fs.writeFileSync(path.join(dir, 'README.md'), 'x\n');
+  g(['add', '.']);
+  g(['commit', '-q', '-m', 'init']);
+  g(['remote', 'add', 'origin', dir]);
+  g(['fetch', '-q', 'origin', 'main']);
+  fs.mkdirSync(path.join(dir, 'queue'), { recursive: true });
+  const keys = ['AGENT_MANAGER_REPO_ROOT', 'AGENT_MANAGER_PIPELINE_DIR', 'AGENT_MANAGER_CORE_REPO_ROOT', 'AGENT_MANAGER_APPLY_REPO_ROOT'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) process.env[k] = dir;
+  try { return await fn(); } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}
+
+async function askBackRun(answers) {
+  return askBackRepo(async () => {
+    const { draftAdhocViaLocalAgenticWrite } = freshModule();
+    const task = { id: 'askback-1', source: 'manual', acceptanceCriteria: ['parser exists'], promptContext: { rawText: 'add the parser' } };
+    const calls = [];
+    const runPlan = async (opts) => { calls.push(opts); return answers[Math.min(calls.length, answers.length) - 1]; };
+    const res = await draftAdhocViaLocalAgenticWrite(task, { runPlan });
+    return { calls, res, task };
+  });
+}
+
+test('ask-back: a how-to question naming another file is asked back once, and the second answer implemented is used', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.match(calls[1].prompt, /Choose one option and proceed/);
+  assert.ok(!JSON.stringify(res).includes('Should the parser go in'), 'the first question is not the parked outcome');
+});
+
+test('ask-back: a second needs-human-decision parks the task with the second question; the model is called exactly twice', async () => {
+  const { calls, res } = await askBackRun([askAns(ASK_NEEDS_FILE), askAns(ASK_NEEDS_SECOND)]);
+  assert.equal(calls.length, 2, 'the stand-in model is called exactly twice');
+  assert.ok(JSON.stringify(res).includes('Which naming scheme should the new config keys use'), 'parked with the second question');
+});
+
+test('ask-back: a question about deleting data makes one model call and parks with the first question', async () => {
+  const q = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nShould I delete the old data in `src/data.js` before the change?\n';
+  const { calls, res } = await askBackRun([askAns(q), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('delete the old data'), 'parked with the first question');
+});
+
+test('ask-back: a needs-human-decision tagged missing-prerequisite makes one model call and parks with the first question', async () => {
+  const mp = 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: missing-prerequisite\nNeeds `src/parse.js` from an earlier piece, which is not on this branch yet.\n';
+  const { calls, res } = await askBackRun([askAns(mp), askAns(ASK_IMPLEMENTED)]);
+  assert.equal(calls.length, 1, 'exactly one model call');
+  assert.ok(JSON.stringify(res).includes('from an earlier piece'), 'parked with the first question');
 });

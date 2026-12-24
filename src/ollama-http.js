@@ -79,6 +79,19 @@ function taggedError(message, code, extra) {
   return err;
 }
 
+// The model server died under the request (seen live 2026-12-17: the kernel OOM-killed llama-server while ollama loaded the 35b model, and
+// ollama answered HTTP 500 'llama-server process has terminated: signal: killed'). Kept as OLLAMA_HTTP_ERROR (every existing reader and the
+// INFRA_FAILURE_PATTERN copies keep working) with an additive `serverKilled: true` flag; src/model-resident.js reads it to record the kill.
+const SERVER_KILLED_PATTERN = /process has terminated: signal: killed/i;
+function httpError(statusCode, data) {
+  const body = String(data || '');
+  return taggedError(`Ollama HTTP ${statusCode}: ${body.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR,
+    SERVER_KILLED_PATTERN.test(body) ? { statusCode, serverKilled: true } : { statusCode });
+}
+function isServerKilled(e) {
+  return !!(e && (e.serverKilled || SERVER_KILLED_PATTERN.test(String(e.message || ''))));
+}
+
 // req.destroy(err) (the timeout handler below) closes the socket and, per Node's own
 // documented behavior, re-emits that SAME error object via req's 'error' event -- so
 // without this check, req.on('error') below would unconditionally re-wrap an
@@ -202,19 +215,33 @@ function guardHostPause(urlString, stop, env = process.env, deps = hostPauseDeps
 const MAX_429_ATTEMPTS = 5;
 const BASE_429_DELAY_MS = 1000;
 
-function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts) {
+// The class of a call that names none: 'interactive' inside a chat turn's own node child (python/dashboard/local_tool_client.py sets
+// AGENT_MANAGER_PRIORITY_HOLDER), so a caller that raised its own class never goes ahead of the owner's chat; 'direct' otherwise.
+function defaultLeaseClass(env = process.env) {
+  return env.AGENT_MANAGER_PRIORITY_HOLDER ? 'interactive' : 'direct';
+}
+
+// A Claude model runs on no local GPU, so its call takes no GPU lease. Until 2026-12-21 every such call did: the lease key comes from a ?model= URL
+// parameter no caller sets, so all cloud lanes queued one at a time in the same default ticket queue (12 waiting, 80-480 s per model call).
+function needsGpuLease(bodyObj) {
+  return !/^claude[-:]/i.test(String((bodyObj && bodyObj.model) || ''));
+}
+
+function postJson(urlString, bodyObj, timeoutMs, extraHeaders, opts, ticketId, cls) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
-  const cls = (opts && opts.cls) || 'direct';
+  // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
+  // headers are merged into the request AFTER extraHeaders so callers can override.
+  const leaseCls = (opts && opts.cls) || defaultLeaseClass();
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
   const baseCall = () => {
-    if (instancesDir) {
-      return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders));
+    if (instancesDir && needsGpuLease(bodyObj)) {
+      return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls));
     }
-    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders);
+    return postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls);
   };
   return retryOn429(baseCall, MAX_429_ATTEMPTS, BASE_429_DELAY_MS);
 }
@@ -247,24 +274,31 @@ async function retryOn429(call, maxAttempts, baseDelayMs) {
   throw lastError;
 }
 
-function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
+function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cls) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
   if (paused) return Promise.reject(paused);
+  const suspect = require('./model-check.js').refusal(urlString, bodyObj);
+  if (suspect) return Promise.reject(suspect);
   let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(bodyObj);
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    extraHeaders || {}
+  );
+  if (ticketId && cls) {
+    headers['X-Arbiter-Ticket'] = ticketId;
+    headers['X-Arbiter-Class'] = cls;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
       method: 'POST',
-      headers: Object.assign(
-        { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-        extraHeaders || {}
-      ),
+      headers,
       timeout: timeoutMs,
       // agent: false -- confirmed live 2026-08-22: Node's http.globalAgent defaults to
       // keepAlive:true (as of this Node version), pooling TCP connections across calls
@@ -289,7 +323,7 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
       res.on('data', (c) => { data += c; });
       res.on('end', () => {
         if (res.statusCode !== 200) {
-          reject(taggedError(`Ollama HTTP ${res.statusCode}: ${data.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode }));
+          reject(httpError(res.statusCode, data));
           return;
         }
         try { resolve(JSON.parse(data)); } catch (e) { reject(taggedError(`Ollama returned unparseable JSON: ${e.message}`, OLLAMA_ERROR_CODES.BAD_JSON)); }
@@ -327,45 +361,54 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders) {
  * failure the proxy already turned into an {error, done_reason:"error"} NDJSON frame is
  * left for the caller to notice via onLine, same as any other line.
  */
-function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts) {
+function postJsonStream(urlString, bodyObj, timeoutMs, extraHeaders, onLine, opts, ticketId, cls) {
   // opts.cls: GPU arbiter lease class (interactive/review/draft/audit/direct). Defaults to
   // 'direct' (lowest priority) if not passed -- every caller should pass its own class.
   // opts.model: serialization key for the lease (defaults to the URL's model if present).
-  const cls = (opts && opts.cls) || 'direct';
+  // ticketId / cls (trailing): when both are provided, X-Arbiter-Ticket and X-Arbiter-Class
+  // headers are merged into the request AFTER extraHeaders so callers can override.
+  const leaseCls = (opts && opts.cls) || defaultLeaseClass();
   const model = (opts && opts.model) || extractModelFromUrl(urlString);
   const instancesDir = process.env.AGENT_MANAGER_PIPELINE_DIR ? require('./instances-dir.js').sharedInstancesDir(process.env.AGENT_MANAGER_PIPELINE_DIR) : null;
   const withGpu = require('./gpu-arbiter.js').withGpu;
-  if (instancesDir) {
-    return withGpu(instancesDir, { cls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine));
+  if (instancesDir && needsGpuLease(bodyObj)) {
+    return withGpu(instancesDir, { cls: leaseCls, model, taskId: null, phase: null }, () => postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls));
   }
-  return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine);
+  return postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls);
 }
 
-function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine) {
+function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine, ticketId, cls) {
   const off = cloudLaneOffError(urlString);
   if (off) return Promise.reject(off);
   const paused = hostPausedError(urlString);
   if (paused) return Promise.reject(paused);
+  const suspect = require('./model-check.js').refusal(urlString, bodyObj);
+  if (suspect) return Promise.reject(suspect);
   let unguard = () => {};
   const url = new URL(urlString);
   const payload = JSON.stringify(Object.assign({}, bodyObj, { stream: true }));
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    extraHeaders || {}
+  );
+  if (ticketId && cls) {
+    headers['X-Arbiter-Ticket'] = ticketId;
+    headers['X-Arbiter-Class'] = cls;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request({
       hostname: url.hostname,
       port: url.port || 80,
       path: url.pathname,
       method: 'POST',
-      headers: Object.assign(
-        { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-        extraHeaders || {}
-      ),
+      headers,
       timeout: timeoutMs,
       agent: false, // same stale-pooled-socket reasoning as postJson above
     }, (res) => {
       if (res.statusCode !== 200) {
         let data = '';
         res.on('data', (c) => { data += c; });
-        res.on('end', () => reject(taggedError(`Ollama HTTP ${res.statusCode}: ${data.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode })));
+        res.on('end', () => reject(httpError(res.statusCode, data)));
         res.on('error', (e) => reject(taggedError(e.message, OLLAMA_ERROR_CODES.STREAM_ERROR, { nodeCode: e.code })));
         return;
       }
@@ -398,4 +441,4 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
+module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };

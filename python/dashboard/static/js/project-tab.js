@@ -1,4 +1,6 @@
 async function enterProjectTab() {
+  // A newer render (another tab chosen while the status below is still loading) supersedes this one: it then draws nothing (core-ui.js renderStaleCheck).
+  const isStale = typeof renderStaleCheck === 'function' ? renderStaleCheck() : () => false;
   // Sync the path input from the server's actual active project on every tab entry, before
   // rendering it. Without this, the input only ever reflected localStorage -- if the active
   // project changed via any OTHER route (hand-editing agent-manager.env, another browser tab,
@@ -34,12 +36,15 @@ async function enterProjectTab() {
     }
   } catch (e) { /* dashboard's own status check failed -- fall back to whatever's cached */ }
 
+  if (isStale()) return;
+  // The template below always draws the dropdown (the path input is hidden), so the Browse toggle starts closed on every render; keeping browserOpen from the last visit made the first Browse click close an already-'open' panel and drop the typed path.
+  browserOpen = false;
   const main = document.getElementById('main');
   main.innerHTML = `
     <div style="display:flex;flex-direction:column;height:calc(100vh - 93px);">
       <div class="path-row">
         <select id="project-select" style="flex:1;"><option value="">Loading projects...</option></select>
-        <input id="project-path-input" type="text" placeholder="C:\\path\\to\\your\\project" value="${escapeAttr(projectPath)}" list="project-history-list" autocomplete="off" style="display:none;">
+        <input id="project-path-input" type="text" placeholder="/home/you/projects/your-project" value="${escapeAttr(projectPath)}" list="project-history-list" autocomplete="off" style="display:none;">
         <datalist id="project-history-list"></datalist>
         <button class="secondary" id="history-toggle">History...</button>
         <button class="secondary" id="browse-toggle">Browse...</button>
@@ -114,8 +119,11 @@ async function enterProjectTab() {
   document.getElementById('sync-btn').onclick = triggerSync;
 
   await loadProjectHistory();
+  if (isStale()) return;
   await renderProjectOptions(document.getElementById('project-select'));
+  if (isStale()) return;
   await refreshPipelineStatus();
+  if (isStale()) return;
   await refreshProjectStatus();
 }
 
@@ -161,7 +169,7 @@ async function refreshPipelineStatus() {
     panel.innerHTML = `<div class="row"><span>Could not check pipeline status: ${e.message}</span></div>`;
     return;
   }
-
+  if (!panel.isConnected) return; // the person left the Project tab while the status was loading: its page is gone, there is nothing to draw on
   if (status.running) {
     const applyLabel = status.includeApply ? (status.skipPush ? 'Apply Runner on, pushing (stays on branch)' : 'Apply Runner on, pushing') : 'Apply Runner off';
     panel.innerHTML = `
@@ -182,6 +190,8 @@ async function refreshPipelineStatus() {
     `;
   } else {
     stopRequested = false; // confirmed not running -- next click on the toggle starts fresh, not a stray "force stop"
+    forceArmed = false;
+    { const fb = document.getElementById('force-stop-btn'); if (fb) fb.remove(); }
     if (status.activeRepoRoot) {
       panel.innerHTML = `
         <div class="row">
@@ -214,8 +224,26 @@ async function refreshPipelineStatus() {
     pipelineStarting = false; // daemons exist -- past the starting gap this flag exists to bridge
     startBtn.className = 'danger';
     startBtn.disabled = false;
-    startBtn.textContent = stopRequested ? 'Force Stop Pipeline' : 'Stop Pipeline';
-    startBtn.onclick = stopRequested ? forceStopPipeline : stopPipeline;
+    // One click on Stop can never force-stop: while stopping the main button is a disabled 'Stopping...' and Force Stop is a separate control that
+    // appears only after FORCE_STOP_DELAY_MS and needs a second click in the page.
+    const ctl = stopControls({ stopRequested, stopRequestedAt, now: Date.now(), drainCount: Array.isArray(status.drains) ? status.drains.length : 0, forceArmed });
+    startBtn.disabled = ctl.disabled;
+    startBtn.textContent = ctl.label;
+    startBtn.onclick = stopPipeline;
+    let forceBtn = document.getElementById('force-stop-btn');
+    if (ctl.showForce) {
+      if (!forceBtn) {
+        forceBtn = document.createElement('button');
+        forceBtn.id = 'force-stop-btn';
+        forceBtn.className = 'danger';
+        forceBtn.style.marginLeft = '16px';
+        startBtn.insertAdjacentElement('afterend', forceBtn);
+      }
+      forceBtn.textContent = ctl.forceLabel;
+      forceBtn.onclick = onForceStopClick;
+    } else if (forceBtn) {
+      forceBtn.remove();
+    }
   } else if (pipelineStarting) {
     if (Date.now() - pipelineStartedAt > PIPELINE_START_GRACE_MS) {
       // Grace period expired -- daemons never appeared; recover the button (AC-54)
@@ -326,8 +354,34 @@ async function startPipeline() {
   await refreshPipelineStatus();
 }
 
+// What the stop controls show (pure, tested in python/dashboard/tests/test_stop_controls.js). Before a stop is requested: the normal Stop button.
+// After: a disabled 'Stopping...' button (with how many drains are still running) and, once the delay has passed, a separate Force Stop control
+// whose first click only arms it ('click again').
+const FORCE_STOP_DELAY_MS = 10000;
+function stopControls({ stopRequested, stopRequestedAt, now, drainCount, forceArmed }) {
+  if (!stopRequested) return { label: 'Stop Pipeline', disabled: false, showForce: false, forceLabel: '' };
+  const n = Number(drainCount) || 0;
+  return {
+    label: n > 0 ? `Stopping... (${n} drain${n === 1 ? '' : 's'} still running)` : 'Stopping...',
+    disabled: true,
+    showForce: now - stopRequestedAt >= FORCE_STOP_DELAY_MS,
+    forceLabel: forceArmed ? 'Click again to force stop (ends drafts and reviews in flight)' : 'Force Stop...',
+  };
+}
+let stopRequestedAt = 0;
+let forceArmed = false;
+
+async function onForceStopClick() {
+  if (!forceArmed) { forceArmed = true; await refreshPipelineStatus(); return; }
+  forceArmed = false;
+  await forceStopPipeline();
+}
+
 async function stopPipeline() {
   stopRequested = true;
+  stopRequestedAt = Date.now();
+  forceArmed = false;
+  setTimeout(() => { refreshPipelineStatus(); }, FORCE_STOP_DELAY_MS + 100); // one shot: reveals the separate Force Stop control once the delay has passed
   const btn = document.getElementById('start-pipeline-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Stopping...'; }
   try {

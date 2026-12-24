@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the shared-generated-docs auto-resolve path in rebuildStaleStackedBranch.js.
 //

@@ -1,3 +1,4 @@
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // Test for worker child cleanup: killSurvivingDraftChild
 // Verifies that the function kills local-draft.js descendants of a dead worker
 

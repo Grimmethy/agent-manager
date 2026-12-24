@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // selectFeedbackBranch / buildFeedbackString and the cleanup that follows them in rejectRetryCheck (HUB0086 3/4). The feedback chain was `if / else if`: only the
 // FIRST matching branch supplies the text and only that branch clears its own fields. These tests pin that exclusivity, because a first extraction made every

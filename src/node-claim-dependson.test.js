@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the lent copy claimNext() hands to a node: dependsOn is removed from the COPY (a node's pipeline cannot see
 // the predecessor pieces, so it would skip the task for ever), dependsOnResolved carries the ids wok verified plus the

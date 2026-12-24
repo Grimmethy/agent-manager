@@ -17,7 +17,7 @@ const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 // human -- there is no Claude fallback.
 //
 // Known limits vs. the old Claude tier (accepted trade-offs): runPlanWithTools's per-turn
-// 240s ceiling and 30s-per-command run_bash timeout (so the prompt asks for TARGETED
+// 240s ceiling (a run_bash command is ended only when stuck; the prompt still asks for TARGETED
 // checks -- py_compile on changed files, one test module -- not a full suite), a smaller
 // turn budget, and the local model being materially less reliable at agentic tool use
 // (docs/pipeline-incident-2026-07-19.md). Mitigations: the isolated worktree (a bad edit
@@ -32,10 +32,11 @@ const { isForgePause } = require('./gpu-guard.js');
 const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
 const { recordCall: defaultRecordModelCall } = require('./model-stats-client.js');
 const { recordIfThrows } = require('./partial-usage.js');
-const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview } = require('./agentic-draft-common.js');
+const { runAgenticDraftInWorktree, priorRejectionBlock, groundedOnlyBlock, formatSubTaskProposalsForReview, askBackAllowed, buildChoiceNote } = require('./agentic-draft-common.js');
 const { priorVerdictBlock } = require('./lib/prompt-blocks.js');
 const { detectContradictoryLiteralAcceptance } = require('./acceptance-criteria.js');
 const { detectStaleDecomposePremise } = require('./decompose-premise-check.js');
+const { buildStalePremiseReport } = require('./stale-premise');
 const { externalStateScope, isGitRemoteAction } = require('./external-state-scope.js');
 const { runDecomposePassIfAvailable } = require('./decompose-pass-route.js');
 const { deterministicPlanSplit, repairEnabled } = require('./plan-step-split.js');
@@ -44,6 +45,7 @@ const { anchorFilesPromptBlock } = require('./task-anchor-files.js');
 const { buildHubStatusGrounding } = require('./hub-status-grounding.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { stampTaskShape, shapeBlocksDecompose, preliminaryDecomposeDecision } = require('./task-shape.js');
+const { findAcceptanceFailures, MISSING_ACCEPTANCE_MARKER } = require('./draft-stub-check.js');
 
 // Extract file paths declared in a piece's "Files:" scope lines. Used by the stale-premise
 // gate to determine which files a sub-task (or its siblings) are meant to create, so the
@@ -116,6 +118,25 @@ function implementTurnsOf(result, cap, env = process.env) {
   return { turnsUsed, model: String((env && env.LOCAL_MODEL) || '') || null, cap: Number.isFinite(cap) ? cap : null, stoppedBy: result && result.forcedSummary ? (result.forcedSummaryReason || 'summary') : null };
 }
 
+// Injected I/O for stale-premise.js's buildStalePremiseReport: exists = the cited path is in the repo; ground = where a file of that basename is (or undefined).
+function stalePremiseHelpers(repoRoot) {
+  return {
+    exists: (p) => fs.existsSync(path.join(repoRoot, p)),
+    ground: (p) => {
+      try {
+        const hits = require('./fact-checker.js').findByBasename(repoRoot, path.basename(p), 10) || [];
+        return hits.map((h) => path.relative(repoRoot, h).replace(/\\/g, '/')).find((r) => r === p || r.endsWith('/' + p));
+      } catch { return undefined; }
+    },
+  };
+}
+
+// Appends the re-grounding report to this pass's prompt (only when a line-overshoot finding was reported; '' = unchanged prompt).
+function withStalePremise(prompt, text) {
+  if (!text) return prompt;
+  return `${prompt}\n\nSTALE PREMISE (re-ground before you edit): a line number this task cites is past the end of its file. The code moved, or the number belongs to another file the task names; find the code by its name.\n${text}`;
+}
+
 function isCarryRun(task, env = process.env) {
   return CARRY_MODEL_RE.test(String((env && env.LOCAL_MODEL) || '').trim());
 }
@@ -145,7 +166,7 @@ function budgetBlockEnabled() {
 
 function buildTimeBudgetLine(timeoutMs = REQUEST_TIMEOUT_MS) {
   const seconds = Math.max(1, Math.round(Number(timeoutMs) / 1000));
-  return `TIME BUDGET: each of your turns is ONE model call that is cut off after about ${seconds} seconds on this machine; a turn that thinks or writes past that is lost entirely and counts as a failed attempt, however good the answer was going to be. Keep your thinking to a few sentences, prefer calling a tool over planning at length, and split a large change into several small edit_file calls. (The number of turns is limited separately, above; each run_bash command is cut off after ~30 s.)`;
+  return `TIME BUDGET: each of your turns is ONE model call that is cut off after about ${seconds} seconds on this machine; a turn that thinks or writes past that is lost entirely and counts as a failed attempt, however good the answer was going to be. Keep your thinking to a few sentences, prefer calling a tool over planning at length, and split a large change into several small edit_file calls. (The number of turns is limited separately, above; a run_bash command has no time limit: it is ended only when it is stuck, with no output and no disk activity, so a long command must show progress as it runs.)`;
 }
 
 // RETRY_ORIENT_TURN_LIMIT (2026-09-15, brain-dump bd-1789433484128, "pipeline hardening
@@ -216,11 +237,13 @@ function isEnabled() {
 // exactly the ambiguous case a Literal type would forbid, so it's now qualified the same
 // way "api[\s_-]?keys?" already was (never a bare "key").
 const EXTERNAL_DEP_MARKERS = [
-  { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(a\s+)?(new\s+)?(git\s+)?repo(sitory)?\b/i },
+  // 2026-12-13: all 5 records this gate had stopped were false positives. A repo ask needs an article or 'new' (bare 'Create repo' is a button name), and
+  // a git-remote ask needs a command ('the git remote cannot be reached' describes a condition).
+  { label: 'creating a new repo', severity: 'hard', re: /\b(create|init)\s+(?:(?:a|an|the)\s+(?:new\s+)?|new\s+)(git\s+)?repo(sitory)?\b/i },
   { label: 'hosting/deploying/publishing', severity: 'hard', re: /\b(host|deploy|publish)\s+(at|to)\s+\S/i },
   // HUB0959-02: a git-remote hit also needs an imperative action form in the scoped text (isGitRemoteAction), so a bare mention of the remote
   // ('the origin remote', 'git remote -v output') no longer blocks.
-  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(remote|push|clone)\b/i, confirm: isGitRemoteAction },
+  { label: 'a git remote operation', severity: 'hard', re: /\bgit\s+(push|clone|remote\s+(add|set-url))\b/i, confirm: isGitRemoteAction },
   { label: 'credentials/API keys/tokens/secrets', severity: 'soft', re: /\b(credentials?|api[\s_-]?keys?|secrets?|(?:api|auth(?:entication)?|access|bearer|session|oauth|personal[\s_-]access)[\s_-]?tokens?)\b/i },
   // 2026-09-11 (screaminggoatclubmt, from two real blocked hub-children -- adhoc-add-
   // node-test-coverage-for-scopecomplexitygate-1789097760618-2 and adhoc-exclude-turn-
@@ -311,8 +334,20 @@ function isResultHandlingMention(text, matchIndex, matchLength) {
   return RESULT_NOUN_RE.test(text.slice(matchIndex + matchLength, matchIndex + matchLength + 80));
 }
 
+// A hit inside double quotes on its own line is a phrase being talked about ('was read as "create a repo"'), not a request. Seen 2026-12-13: a task
+// to add filing checks was blocked by the very false positive it quoted. Only double quotes: apostrophes are ordinary prose.
+function isQuotedMention(text, matchIndex, matchLength) {
+  const lineStart = text.lastIndexOf('\n', matchIndex) + 1;
+  const lineEnd = text.indexOf('\n', matchIndex);
+  const before = text.slice(lineStart, matchIndex);
+  const after = text.slice(matchIndex + matchLength, lineEnd === -1 ? text.length : lineEnd);
+  const inStraight = (before.split('"').length - 1) % 2 === 1 && after.includes('"');
+  const inCurly = before.lastIndexOf('\u201c') > before.lastIndexOf('\u201d') && after.includes('\u201d');
+  return inStraight || inCurly;
+}
+
 function isIgnorableMention(text, m) {
-  return isDocContentMention(text, m.index) || isResultHandlingMention(text, m.index, m[0].length);
+  return isDocContentMention(text, m.index) || isResultHandlingMention(text, m.index, m[0].length) || isQuotedMention(text, m.index, m[0].length);
 }
 
 function firstGenuineMatch(marker, text) {
@@ -600,7 +635,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
         ? 'This is an escalation: smaller models already failed this task, and it came to you to be implemented, so implement all of it in this pass, across as many files as it needs. Answer RESOLUTION: decompose only if parts of it truly have to land as separate merges, and then cover every deliverable.'
         : 'If the task is simply TOO LARGE to implement confidently in one pass (many files/subsystems, or you can tell you would run out of turns partway through), do NOT attempt a partial implementation and do NOT make any code changes. Instead split it into 2-6 smaller, independently-implementable pieces that together cover the original task. Each piece should touch ONE file; strongly prefer a NEW self-contained file/module over pieces that need edits scattered through a large existing file.';
   return [
-    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and time out after ~30 seconds each, so run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
+    'You are implementing a real fix for a task submitted directly by a human, working inside a real git checkout of this repository on a fresh throwaway branch. You have real read/edit/write and shell (run_bash) tools against this checkout -- use them. run_bash commands are sandboxed and have no time limit: a command is ended only when it is stuck (no output and no disk activity; processor time does not count), so let a test run to completion and do not wrap it in `timeout`. A long command must show progress as it runs: do not pipe a long test run through `| tail` (it hides all output until the end), and use a reporter or option that prints each case as it finishes. Run TARGETED checks (e.g. `python3 -m py_compile <the .py files you changed>`, a single relevant test module) rather than a whole test suite.',
     GIT_OWNERSHIP_RULE,
     'Other registered repos on this machine (plugins and projects) are READ-ONLY and readable at their absolute paths: call list_roots to see them, then read_file / list_directory / grep_codebase (with root) or a read-only run_bash. You cannot write there, and you must never conclude a repo is absent from this machine without calling list_roots first. Do not cat .env, key, token or credential files in those repos.',
     'Use grep_codebase / read_file / list_directory for exploration -- they are faster and cheaper than shelling out' + (uncapped ? '' : ', and your turn budget is limited') + '. Prefer read_file with offset/limit to page a large file and grep_codebase to locate code; a quick `run_bash` `sed -n \'3600,3700p\' path` slice is fine for a fast look, just do not burn turns re-listing the tree. Reserve run_bash otherwise for the final targeted check on files you actually changed.',
@@ -634,7 +669,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     tooLargeClause,
     '',
-    'If implementing genuinely requires a PRODUCT/DESIGN DECISION only a human should make (which library/approach when none exists yet, what data to keep and for how long, which of several reasonable designs) -- NOT the same as too large, NOT the same as already resolved -- do not guess and do not falsely claim nothing needs to change. Stop and state the real open question(s).',
+    'If implementing genuinely requires a PRODUCT/DESIGN DECISION only a human should make (which library/approach when none exists yet, what data to keep and for how long, which of several reasonable designs) -- NOT the same as too large, NOT the same as already resolved -- do not guess and do not falsely claim nothing needs to change. Stop and state the real open question(s). The Files line of a piece is where to look first, not a limit.',
     '',
     'When you are completely done, end your FINAL message with exactly one of these four lines (nothing after it on that line):',
     'RESOLUTION: implemented',
@@ -644,7 +679,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     '',
     'If RESOLUTION: implemented -- follow with a short (2-4 sentence) plain-English summary of what you did.',
     ...(Array.isArray(task.acceptanceCriteria) && task.acceptanceCriteria.length ? [
-      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result; if you genuinely could not check one, write `-- could not check --` and say why on that line.',
+      'Then, because this task has ACCEPTANCE CRITERIA, add an "Acceptance:" block after the summary: one line per criterion, as `<criterion> -- <the check you ran> -- <PASS or FAIL + a short real output snippet>`. Every criterion needs a real check with a real result, and the check is run AFTER your last edit (a check run before a later edit proves nothing about the final change). You have a shell: run the tests and commands yourself. `-- could not check --` is ONLY for what this sandbox cannot do (no network, no root, a service or machine that is not here); say which limit on that line. A test or command you could have run is not a could-not-check. ' + failsBeforeInstruction(),
     ] : []),
     '',
     'If RESOLUTION: no-changes-needed -- follow with a short summary, then an "Already covered:" block: one line per concrete object the request names, as `<object> -- <path>:<symbol>`. If you cannot fill in a real file:symbol for every object, it is NOT no-changes-needed.',
@@ -658,6 +693,7 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     // least room left to write it in. decomposedFrom already links every sub-task back to
     // this parent task, so full self-containment was never actually required -- bounding
     // length here removes the exact tension that caused the truncation.
+    'If you split: copy each FAILURE STATES entry and the live-check line of the task word for word into the rawText of exactly one sub-task.',
     'If RESOLUTION: decompose -- follow it immediately with a JSON array of the sub-tasks, in exactly this shape. Each rawText should tell someone implementing just that piece what to do WITHOUT needing the original task open, but keep it to 2-4 sentences (a short paragraph, not an essay) -- a shorter sub-task that finishes beats a longer one that gets cut off:',
     '[{"title": "short imperative title", "rawText": "a 2-4 sentence description of just this piece"}, ...]',
     'You MAY add "after": N to a sub-task, where N is the 0-based index of an EARLIER sub-task in this same array, ONLY when the piece genuinely cannot start until that earlier one is merged -- e.g. it edits a file the earlier one creates. Omit "after" for pieces that can proceed independently (the common case).',
@@ -669,11 +705,12 @@ function buildWriteAgenticPromptBase(task, { orientTurnLimit = ORIENT_TURN_LIMIT
     'Every piece must be a real code change with its own diff. Do NOT create a separate piece whose only job is to run, confirm, verify, or check another piece\'s change -- that has no diff of its own and can never be completed by an implementation pass. Fold that check into the CODE-CHANGE piece\'s own rawText instead (e.g. "...then run `node --test X` and confirm it passes").',
     'Then a short (1-3 sentence) explanation of why you split it this way.',
     '',
-    'If RESOLUTION: needs-human-decision -- the VERY NEXT line MUST be exactly one of these three (2026-09-08, root-caused live: free-text blocker descriptions were unreliably auto-classified by phrase-matching after the fact, so a real budget-exhaustion case worded differently than expected kept getting misrouted to a human as a "design question" -- this line removes the guesswork):',
+    'If RESOLUTION: needs-human-decision -- the VERY NEXT line MUST be exactly one of these four (2026-09-08, root-caused live: free-text blocker descriptions were unreliably auto-classified by phrase-matching after the fact, so a real budget-exhaustion case worded differently than expected kept getting misrouted to a human as a "design question" -- this line removes the guesswork):',
     'BLOCKER-TYPE: design-question',
     'BLOCKER-TYPE: budget-exhausted',
     'BLOCKER-TYPE: infra-error',
-    '-- design-question: implementing genuinely requires a product/design decision only a human should make (which of several reasonable approaches, what data to keep, etc). budget-exhausted: you know exactly what to do and how to do it, but ran out of turns/tool-calls before finishing the writes -- NOT a design question, even if you are unsure how to phrase that. infra-error: a tool or environment failure (a command that should work did not, a file operation failed) unrelated to any decision.',
+    'BLOCKER-TYPE: missing-prerequisite',
+    '-- design-question: implementing genuinely requires a product/design decision only a human should make (which of several reasonable approaches, what data to keep, etc). budget-exhausted: you know exactly what to do and how to do it, but ran out of turns/tool-calls before finishing the writes -- NOT a design question, even if you are unsure how to phrase that. infra-error: a tool or environment failure (a command that should work did not, a file operation failed) unrelated to any decision. missing-prerequisite: code, a file or an earlier piece this task needs is not on this branch yet, so the task cannot be built until it lands -- NOT an infra-error and NOT a design question; name the missing piece after the line.',
     'After the BLOCKER-TYPE line, follow with the specific open question(s) or blocker, plainly stated, and enough real context for a human (or a fresh pass, for budget-exhausted) to act without re-investigating. Then, if BLOCKER-TYPE is design-question AND the answer space is a small number of genuinely distinct choices, ALSO give 2-4 options in exactly this format:',
     'OPTIONS:',
     '1. <short label, under 8 words> :: <one-sentence description of what choosing this means>',
@@ -871,14 +908,30 @@ async function draftAdhocViaLocalAgenticWrite(task, {
     siblingCreatedFiles: extractSiblingScopeFiles(decomposeCtx),
   };
   const staleDecompose = detectStaleDecomposePremise(task, { repoRoot: getConfig().repoRoot, context });
-  if (staleDecompose && staleDecompose.stale) {
+  // 2026-12-23 (operator): a cited line past the end of an existing file no longer stops the task. It is reported to the draft instead: stalePremiseReport
+  // on the task record, and the prompt of this pass. A missing file still blocks, with the stale-premise report added to the open question. Findings of both kinds: block.
+  let stalePremiseText = '';
+  delete task.stalePremiseReport;
+  const staleFindings = (staleDecompose && Array.isArray(staleDecompose.findings)) ? staleDecompose.findings : [];
+  const overshootOnly = staleFindings.length > 0 && staleFindings.every((f) => f.kind === 'line-overshoot');
+  if (staleDecompose && staleDecompose.stale && overshootOnly) {
+    stalePremiseText = staleFindings.map((f) => `${f.relPath}: line ${f.citedLine} is past the end (${f.realLineCount} lines); the line moved, look for the code by name`).join('\n');
+    task.stalePremiseReport = { at: new Date().toISOString(), text: stalePremiseText };
+  } else if (staleDecompose && staleDecompose.stale) {
+    const missingPaths = staleFindings.filter((f) => f.kind === 'missing-file').map((f) => f.relPath);
+    let reportText = '';
+    try {
+      reportText = buildStalePremiseReport({ citedPaths: missingPaths, ...stalePremiseHelpers(getConfig().repoRoot) }).text;
+    } catch (e) {
+      reportText = `stale-premise report unavailable: ${e.message}`;
+    }
     return {
       succeeded: true,
       blocked: true,
       blockedReason: `sub-task premise may be stale: ${staleDecompose.reason}`,
       needsClarification: {
         reason: 'stale-decompose-premise',
-        openQuestions: [`${staleDecompose.reason} Please confirm the real current location of what this sub-task is meant to change, or re-scope it.`],
+        openQuestions: [`${staleDecompose.reason} Please confirm the real current location of what this sub-task is meant to change, or re-scope it.${reportText ? `\n${reportText}` : ''}`],
       },
     };
   }
@@ -919,7 +972,7 @@ async function draftAdhocViaLocalAgenticWrite(task, {
   // RETRY_ORIENT_TURN_LIMIT's own header for why.
   const orientTurnLimit = priorAttemptAnalysisBlock(task) ? RETRY_ORIENT_TURN_LIMIT : ORIENT_TURN_LIMIT;
   const uncapped = carry || isUncappedRun();
-  const prompt = buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped });
+  const prompt = withStalePremise(buildWriteAgenticPrompt(task, { orientTurnLimit, carry, uncapped }), stalePremiseText);
   const started = Date.now();
 
   const doRun = runInWorktree || (async (worktreeDir, info) => {
@@ -1014,6 +1067,96 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         }),
       };
     }
+    // Ask-back (step 2 of 3): a build pass that parked on a how-to question is asked once more to choose, in this same worktree, before it goes to a human.
+    // Only a build choice askBackAllowed accepts, and only once per task (the history line is the record). Any other outcome keeps the first result.
+    const askBackLine = 'adhoc: the build pass asked how to build it -- asked once more to choose';
+    const askBackDone = Array.isArray(task.history) && task.history.some((e) => JSON.stringify(e).includes(askBackLine));
+    const firstText = String(result.response || result.text || '');
+    if (!askBackDone && /RESOLUTION:\s*needs-human-decision\b/i.test(firstText)) {
+      const blockerMatch = /BLOCKER-TYPE:\s*([a-z-]+)/i.exec(firstText);
+      const firstBlocker = blockerMatch ? blockerMatch[1].toLowerCase() : undefined;
+      const question = firstText.replace(/^[\s\S]*?RESOLUTION:\s*needs-human-decision[^\n]*\n?/i, '').trim().slice(0, 600);
+      if (!askBackAllowed(question, firstBlocker)) {
+        appendHistoryEvent(task, 'implement-started', `adhoc: ask-back skipped -- ${firstBlocker && firstBlocker !== 'design-question' ? `blocker ${firstBlocker}` : 'not a how-to question'}`);
+      } else {
+        appendHistoryEvent(task, 'implement-started', askBackLine);
+        const askSink = {};
+        let asked = null;
+        try {
+          asked = await recordIfThrows(runPlan({
+            prompt: `${runPrompt}\n\n${buildChoiceNote(question)}`,
+            ...runLimits(task, carry, uncapped),
+            source: task.source,
+            taskId: task.id,
+            stage: 'agentic-write',
+            allowWrite: true,
+            usageSink: askSink,
+            primaryRoot: worktreeDir,
+            readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
+            forceSummaryOnCap: true,
+            orientTurnLimit,
+          }), askSink, (partial) => modelStatsSafe(recordModelCall, {
+            taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+            startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+          }));
+        } catch (e) { if (isForgePause(e)) throw e; asked = null; }
+        const askedText = asked ? String(asked.response || asked.text || '') : '';
+        // implemented is used; a second needs-human-decision parks with the second question (it flows on to resolveNeedsHuman); anything else keeps the first result.
+        if (/RESOLUTION:\s*(implemented|needs-human-decision)\b/i.test(askedText)) {
+          result = {
+            ...asked,
+            turnsUsed: (Number(result.turnsUsed) || 0) + (Number(asked.turnsUsed) || 0),
+            toolCallLog: [...(result.toolCallLog || []), ...(asked.toolCallLog || [])],
+          };
+        }
+      }
+    }
+    // One more pass for a runnable could-not-check, or a last edit after the last run (checkFollowUpNote). Only with turns left in a capped run; a pass
+    // that fails or answers nothing usable keeps the result already made, so review stays the backstop.
+    const followNote = checkFollowUpNote(task, result);
+    // The first answer and its Acceptance block are kept on the task record (task.followUp, set only when a follow-up runs). result itself is unchanged here.
+    const firstAnswerText = String(result.response || result.text || result.summary || '');
+    const firstAcceptance = (/Acceptance:[\s\S]*/i.exec(firstAnswerText) || [''])[0];
+    // An uncapped run (claude-*) gets the same pass with no turn cap and the repeat stop: runLimits(task, carry, true). A capped run keeps its turns-left budget.
+    const followLeft = uncapped ? Infinity : LOCAL_AGENTIC_WRITE_MAX_TURNS - (Number(result.turnsUsed) || 0);
+    const followLimits = uncapped ? runLimits(task, carry, true) : { maxTurns: followLeft, leafMustEdit: leafDecomposeLocked(task) };
+    if (followNote && followLeft > 0) {
+      const followSink = {};
+      task.followUp = { firstAnswer: { acceptance: firstAcceptance, response: firstAnswerText }, triggerLines: followNote, outcome: null };
+      let followed = null;
+      try {
+        followed = await recordIfThrows(runPlan({
+          prompt: `${runPrompt}\n\n${followNote}`,
+          ...followLimits,
+          source: task.source,
+          taskId: task.id,
+          stage: 'agentic-write',
+          allowWrite: true,
+          usageSink: followSink,
+          primaryRoot: worktreeDir,
+          readOnlyRoots: resolveReadOnlySiblingRoots({ repoRoot: getConfig().repoRoot, worktreeDir, applyRepoRoot: getConfig().applyRepoRoot }),
+          forceSummaryOnCap: true,
+          orientTurnLimit,
+        }), followSink, (partial) => modelStatsSafe(recordModelCall, {
+          taskId: task.id, stage: 'implement', model: localDraftModelLabel(),
+          startedAt: new Date(started).toISOString(), latencyMs: Date.now() - started, source: task.source, result: partial,
+        }));
+      } catch (e) { if (isForgePause(e)) throw e; followed = null; task.followUp.error = String((e && e.message) || e).slice(0, 300); }
+      if (followed && /RESOLUTION:\s*implemented/i.test(String(followed.response || followed.text || ''))) {
+        task.followUp.outcome = 'replaced';
+        appendHistoryEvent(task, 'implement-started', `adhoc: one more pass before review for ${followNote.split('\n')[0].slice(0, 160)}`);
+        result = {
+          ...followed,
+          turnsUsed: (Number(result.turnsUsed) || 0) + (Number(followed.turnsUsed) || 0),
+          toolCallLog: [...(result.toolCallLog || []), ...(followed.toolCallLog || [])],
+        };
+      }
+    }
+    // Every follow-up outcome gets a history line, so a failed or discarded follow-up leaves a trace. 'replaced' is set above; the rest are decided here.
+    if (task.followUp) {
+      if (!task.followUp.outcome) task.followUp.outcome = task.followUp.error ? 'failed' : 'kept-first';
+      appendHistoryEvent(task, 'implement-started', `adhoc: follow-up pass ${task.followUp.outcome}`);
+    }
     task.implementTurns = implementTurnsOf(result, uncapped ? null : LOCAL_AGENTIC_WRITE_MAX_TURNS);
     return result;
   });
@@ -1063,6 +1206,61 @@ function isPrematureBudgetExhausted(result, maxTurns) {
   return turnsUsed < PREMATURE_BUDGET_EXHAUSTED_FRACTION * maxTurns;
 }
 
+// A finished draft whose Acceptance block says `-- could not check --` for something the sandbox could run, or whose last edit came after its last run,
+// gets one more pass before review (owner 2026-12-15, first-pass stage 1: 12 of 40 rejected code drafts had a could-not-check line against 18 of 395 approved;
+// in 4 cases the draft claimed passing tests that the review's own run showed failing). Pure: result -> the note for that pass, or ''.
+const SANDBOX_LIMIT_RE = /\b(network|internet|offline|online|root|sudo|another machine|other machine|remote|browser|gpu|credentials?|secrets?|api[ -]?keys?|tokens?|live|production|server|service|dashboard|owner|human|person|phone)\b/i;
+const NOT_RUN_RE = /--\s*could not check\s*--|could not check|not run|not checked|unverified/i;
+function couldNotCheckLines(text) {
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    if (!NOT_RUN_RE.test(line)) continue;
+    if (!/^\s*(?:[-*]|\d+[.)])\s+/.test(line)) continue;
+    if (SANDBOX_LIMIT_RE.test(line.replace(/--\s*could not check\s*--/i, ''))) continue;
+    out.push(line.trim());
+  }
+  return out;
+}
+function editedAfterLastRun(toolCallLog) {
+  let lastRun = -1; let lastEdit = -1;
+  (Array.isArray(toolCallLog) ? toolCallLog : []).forEach((c, i) => {
+    if (!c || !c.tool) return;
+    if (c.tool === 'run_bash') lastRun = i;
+    else if (c.tool === 'edit_file' || c.tool === 'write_file') lastEdit = i;
+  });
+  return lastEdit > -1 && lastEdit > lastRun;
+}
+// Shared by the follow-up note and the implement prompt: how to check a fails-before Acceptance line without any git write.
+function failsBeforeInstruction() {
+  return 'For an Acceptance line that says the test must fail before the change (fails-before): copy each old file with `git show HEAD:<path>` into a new, empty temp folder (for a new module, copy the tree without that module into it), and run the test there. Use a generated folder name, never an absolute path.';
+}
+function checkFollowUpNote(task, result) {
+  if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
+  const text = String((result && (result.response || result.text || result.summary)) || '');
+  if (!/RESOLUTION:\s*implemented/i.test(text)) return '';
+  const lines = couldNotCheckLines(text);
+  const stale = editedAfterLastRun(result && result.toolCallLog);
+  // Acceptance bullets the draft itself marked FAIL / PARTIAL / NOT MET / UNMET,
+  // or that say the asked thing was not written / added / done. Skips the
+  // missing-acceptance-block sentinel so a draft with no Acceptance header still
+  // returns '' (no follow-up).
+  const failures = findAcceptanceFailures(text).filter((h) => h.marker !== MISSING_ACCEPTANCE_MARKER);
+  if (!lines.length && !stale && !failures.length) return '';
+  const parts = [];
+  if (lines.length) {
+    parts.push(`Your Acceptance block says could not check for ${lines.length} line(s) that this sandbox can run:\n${lines.map((l) => `- ${l}`).join('\n')}\nRun those checks now with run_bash and report the real result.`);
+  }
+  if (failures.length) {
+    parts.push(`Your Acceptance block reports ${failures.length} line(s) as not met:\n${failures.map((h) => `- ${h.line}`).join('\n')}\nFor each line, either: (a) do the missing work and run the check again, reporting the real result; or (b) if the criterion cannot be true as written (e.g. a grep that matches the module's own test, an untracked file git diff does not list, a failure that is also on a clean copy of HEAD), keep the line as it is and add the command output that shows it. Do not rewrite a FAIL line as PASS.`);
+  }
+  if (stale) {
+    parts.push('Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.');
+  }
+  parts.push(failsBeforeInstruction());
+  parts.push('Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.');
+  return parts.filter(Boolean).join('\n');
+}
+
 // Build the prompt for a resume call: original prompt plus a short nudge telling the
 // model how many turns remain and asking it to continue. The turnsLeft count is the
 // integer number of turns the model gets to finish (maxTurns - turnsUsed from the prior
@@ -1083,6 +1281,7 @@ function buildResumePrompt(prompt, turnsLeft) {
 module.exports = {
   priorOrientationBlock,
   draftAdhocViaLocalAgenticWrite, isEnabled, buildWriteAgenticPrompt, LOCAL_AGENTIC_WRITE_MAX_TURNS, PREMATURE_BUDGET_EXHAUSTED_FRACTION, budgetBlockEnabled, buildTimeBudgetLine,
+  couldNotCheckLines, editedAfterLastRun, checkFollowUpNote,
   isLeafTask, leafDecomposeLocked, priorAttemptAnalysisBlock, acceptanceCriteriaBlock, runGiveUpSplit, MAX_AUTO_DECOMPOSE,
   detectExternalDependency, classifyExternalDependency, externalDependencyAdvisory, scopeComplexityGate, EXTERNAL_DEP_MARKERS, partialDiffFallbackPrompt,
   isDocContentMention, taskDeclaresFilesToCreate, isResultHandlingMention,

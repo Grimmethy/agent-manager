@@ -526,6 +526,22 @@ const N_TESTS_CLAIM_RE = /\b(\d+)\s+tests?\s+(?:pass(?:es|ed|ing)?|added)\b/i;
 // test defs would always fail spuriously.
 const WHOLE_SUITE_RUN_RE = /\b(?:test\/\*\.test\.js|npm test|full suite|whole suite|all tests|node --test|unittest discover|pytest)\b/i;
 
+// Test files a test command names in the task text or summary: `python3 -m unittest <module-or-path> ...` and `node --test <file> ...`.
+// A bare unittest module name ("test_x") is read as "test_x.py". Pure string parsing; returns [] when no test command is named.
+const NAMED_TEST_CMD_RE = /\b(?:python3?\s+-m\s+unittest|node\s+--test)\b([^\n`]*)/gi;
+const TEST_ARG_TOKEN_RE = /^[\w./-]+$/;
+function namedTestFiles(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(NAMED_TEST_CMD_RE)) {
+    for (const raw of m[1].trim().split(/\s+/)) {
+      const tok = raw.replace(/[.,;:]+$/, '');
+      if (!tok || !TEST_ARG_TOKEN_RE.test(tok) || !/test/i.test(tok)) break;
+      out.push(/[./]/.test(tok) ? tok : `${tok}.py`);
+    }
+  }
+  return out;
+}
+
 // `kind` separates a QUANTITY claim about the diff ("12 tests added") from a STATUS report
 // ("All 14 tests pass" -- the N tests in the file, which can far exceed what this diff adds
 // when it extends an existing test file; change_review AC-72 caught the 1054f01 regression
@@ -754,7 +770,12 @@ function adhocDiffSubstanceProblem(task, rawDiff, summary = '') {
   const statusIsWholeSuite = claimed && claimed.kind === 'status' && (
     WHOLE_SUITE_RUN_RE.test(summary) || WHOLE_SUITE_RUN_RE.test(rawText)
   );
-  const comparable = claimed !== null && !statusIsWholeSuite && (
+  // A status claim is also not comparable when the command it reports names a test file the diff does NOT create
+  // (e.g. `python3 -m unittest test_a test_b` with test_b already on master): its count covers that file too.
+  const namedTests = [...namedTestFiles(rawText), ...namedTestFiles(summary)];
+  const statusNamesUncreatedTest = claimed !== null && claimed.kind === 'status'
+    && namedTests.some((p) => !files.some((f) => f.kind === 'create' && pathsRefEqual(p, f.path)));
+  const comparable = claimed !== null && !statusIsWholeSuite && !statusNamesUncreatedTest && (
     claimed.kind === 'added' || files.every((f) => f.kind === 'create')
   );
   if (comparable) {

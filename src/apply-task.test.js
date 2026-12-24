@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for apply-task.js's git sequencing -- the single highest-consequence
 // untested path in this package (it's the one place that actually mutates the consumer's
@@ -122,6 +123,33 @@ test.after(() => {
   fs.rmSync(REPO_ROOT, { recursive: true, force: true });
 });
 
+// The batch/landed-fix tests below exercise the paths that run only when the apply repo has an
+// `origin` remote (checkRemoteExists). Give REPO_ROOT a real git repo with a bare origin for just
+// that test, then remove it so the other tests keep seeing a plain directory.
+function addOrigin() {
+  const { execFileSync } = require('child_process');
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'apply-task-origin-'));
+  execFileSync('git', ['init', '-q', '--bare', bare]);
+  execFileSync('git', ['init', '-q', REPO_ROOT]);
+  execFileSync('git', ['-C', REPO_ROOT, 'remote', 'add', 'origin', bare]);
+  return () => {
+    fs.rmSync(path.join(REPO_ROOT, '.git'), { recursive: true, force: true });
+    fs.rmSync(bare, { recursive: true, force: true });
+  };
+}
+function originTest(name, fn) {
+  test(name, async (t) => {
+    const undo = addOrigin();
+    try { return await fn(t); } finally { undo(); }
+  });
+}
+function ungatedOriginTest(name, fn) {
+  ungatedTest(name, async (t) => {
+    const undo = addOrigin();
+    try { return await fn(t); } finally { undo(); }
+  });
+}
+
 test('happy path: fetch/quarantine/assertCleanTree/reset/(delete stale branch)/branch/add/commit/push/checkout in order, succeeds', () => {
   const gitRunner = createFakeGitRunner();
   const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -149,6 +177,21 @@ test('a pre-existing stale branch with the same name is deleted before creating 
   const deleteCall = gitRunner.calls.find((c) => c.name === 'deleteBranch');
   assert.ok(deleteCall, 'deleteBranch must be called defensively before createBranch');
   assert.equal(deleteCall.args[0], 'agent/test-task-1');
+});
+
+// task.firstBuild (first-build.js): the pushed branch head is written when the pushed change is the record's first build, on both push paths.
+test('the pushed branch head is kept on the first build, for a fresh push and for a kept branch pushed again', () => {
+  const digest = (t) => require('crypto').createHash('sha256').update(t).digest('hex');
+  const runner = () => ({ ...createFakeGitRunner(), headSha: (name) => `head-of-${name}` });
+  const task = baseTask();
+  task.firstBuild = { built: true, from: 'edit-set', headSha: null, sourceSha256: digest(task.implementResponse) };
+  applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: runner() });
+  assert.equal(task.firstBuild.headSha, 'head-of-agent/test-task-1');
+
+  const kept = baseTask({ pushPending: { branch: 'agent/kept' } });
+  kept.firstBuild = { built: true, from: 'edit-set', headSha: null, sourceSha256: digest(kept.implementResponse) };
+  applyTask(kept, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: { ...runner(), branchExists: () => true } });
+  assert.equal(kept.firstBuild.headSha, 'head-of-agent/kept');
 });
 
 test('skipPush ("Implement" mode): still pushes the branch (durability), but stays checked out on it instead of returning to main', () => {
@@ -184,7 +227,28 @@ test('push failure after a successful commit keeps the branch instead of deletin
   // the failure: the branch and its real commit are deliberately left in place, not
   // discarded. The one deleteBranch call present is the defensive pre-cleanup BEFORE
   // createBranch, unconditional and unrelated to this test's own push failure.
-  assert.deepEqual(names, ['fetchMain', 'quarantineDirtyTree', 'assertCleanTree', 'resetToMain', 'deleteBranch', 'createBranch', 'add', 'commit', 'push']);
+  // retryPush is the second push of the kept branch (it fails here too: the fake's default), after which the failure is reported as before.
+  assert.deepEqual(names, ['fetchMain', 'quarantineDirtyTree', 'assertCleanTree', 'resetToMain', 'deleteBranch', 'createBranch', 'add', 'commit', 'push', 'retryPush']);
+});
+
+test('push failure after a successful commit retries the push of the kept branch: when the retry lands the task succeeds and is pushed', () => {
+  const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: fatal error in commit_refs_rules', retryPushSucceeds: true });
+  const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.branch, 'agent/test-task-1');
+  assert.equal(result.pushed, true);
+  const retry = gitRunner.calls.find((c) => c.name === 'retryPush');
+  assert.ok(retry, 'the kept branch was pushed again');
+  assert.equal(retry.args[0], 'agent/test-task-1');
+});
+
+test('push failure after a successful commit: when the retry fails too the task still fails with the original reason and the branch is kept', () => {
+  const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: permission denied', retryPushSucceeds: false });
+  const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, false);
+  assert.match(result.reason, /push failed after commit succeeded \(kept local, not rolled back\): remote: permission denied/);
+  assert.ok(gitRunner.calls.some((c) => c.name === 'retryPush'));
+  assert.ok(!gitRunner.calls.some((c) => c.name === 'checkoutMain'));
 });
 
 test('artifact write failure rolls back the branch before any add/commit/push', () => {
@@ -644,7 +708,7 @@ function batchTriageTask(id, extra) {
   });
 }
 
-ungatedTest('applyDirectToMainBatch: three triage tasks share ONE fetch/reset/commit/push', () => {
+ungatedOriginTest('applyDirectToMainBatch: three triage tasks share ONE fetch/reset/commit/push', () => {
   const gitRunner = createFakeGitRunner();
   const tasks = [batchTriageTask('b1'), batchTriageTask('b2'), batchTriageTask('b3')];
   const out = applyDirectToMainBatch(tasks, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -750,7 +814,7 @@ ungatedTest('applyDirectToMainBatch: refuses a non-directToMain source instead o
   assert.ok(!gitRunner.calls.some((c) => c.name === 'createBranch'));
 });
 
-ungatedTest('applyDirectToMainBatch: a push failure marks every batched task failed, commit kept local', () => {
+ungatedOriginTest('applyDirectToMainBatch: a push failure marks every batched task failed, commit kept local', () => {
   const gitRunner = createFakeGitRunner({ failOn: 'pushMain', failMessage: 'remote: connection reset' });
   const out = applyDirectToMainBatch([batchTriageTask('p1'), batchTriageTask('p2')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
 
@@ -1382,14 +1446,14 @@ test('a landed pipeline_self_audit fix auto-requeues blocked tasks sharing its s
   const blockedDir = path.join(PIPELINE_DIR, 'queue', 'blocked');
   fs.mkdirSync(blockedDir, { recursive: true });
   fs.writeFileSync(path.join(blockedDir, 'arch-import-victim-1.json'), JSON.stringify({
-    id: 'arch-import-victim-1', source: 'arch_import',
+    id: 'arch-import-victim-1', source: 'trouble_log',
     history: [{ stage: 'harness-search', detail: '3 quer(y/ies), 0 hit(s), 0 file(s)' }],
   }));
 
   const gitRunner = createFakeGitRunner();
   const task = baseTask({
     source: 'pipeline_self_audit',
-    promptContext: { signature: 'arch_import::harness-search-zero-results' },
+    promptContext: { signature: 'trouble_log::harness-search-zero-results' },
     pipelineSelfFixConfirmedAt: '2026-08-20T00:00:00.000Z', // past the awaiting-confirm gate
   });
   const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -1555,7 +1619,7 @@ test('gated default: a directToMain source (arch_discovery) takes the agent/<id>
   assert.notEqual(result.branch, gitRunner.mainBranch);
 });
 
-test('gated default: applyDirectToMainBatch appends onto the rolling agent/triage-queue branch and pushes THAT, not main', () => {
+originTest('gated default: applyDirectToMainBatch appends onto the rolling agent/triage-queue branch and pushes THAT, not main', () => {
   delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
   const gitRunner = createFakeGitRunner();
   const tasks = [batchTriageTask('g1'), batchTriageTask('g2')];
@@ -1579,7 +1643,7 @@ test('gated default: applyDirectToMainBatch appends onto the rolling agent/triag
   }
 });
 
-test('gated default: a triage-queue push failure marks every batched task failed and still never touches main', () => {
+originTest('gated default: a triage-queue push failure marks every batched task failed and still never touches main', () => {
   delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
   const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: connection reset' });
   const out = applyDirectToMainBatch([batchTriageTask('h1')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -1593,7 +1657,7 @@ test('gated default: a triage-queue push failure marks every batched task failed
 // 2026-09-24: the common case a bare push rejection actually represents -- origin moved
 // between this run's fetch and its own push (e.g. a different apply tick landed first).
 // retryPushAfterRebase's fetch+rebase+push recovers without ever surfacing a failure.
-test('gated default: a triage-queue push failure that recovers via retryPushAfterRebase succeeds like a normal push', () => {
+originTest('gated default: a triage-queue push failure that recovers via retryPushAfterRebase succeeds like a normal push', () => {
   delete process.env.AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH;
   const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: rejected (non-fast-forward)', retryPushSucceeds: true });
   const out = applyDirectToMainBatch([batchTriageTask('h2')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
@@ -1713,7 +1777,7 @@ test('recordApplyOutcome does NOT stamp noop for a real branch apply whose name 
 test('applyTask forwards a decompose parent\'s ownerGates in its coordinating result', () => {
   const gitRunner = createFakeGitRunner();
   const task = {
-    id: 'gates-parent-1', domain: 'adhoc', source: 'manual', title: 'Parent', adhocResolution: 'decompose', rawDiff: '', implementResponse: 'Split.',
+    id: 'gates-parent-1', domain: 'adhoc', source: 'manual', title: 'Parent', adhocResolution: 'decompose', decomposeHub: true, promptContext: {}, rawDiff: '', implementResponse: 'Split.',
     subTaskProposals: [
       { title: 'Plain', rawText: 'Do the plain thing.' },
       { title: 'Gated', rawText: 'Needs owner approval to proceed.' },
@@ -1724,4 +1788,93 @@ test('applyTask forwards a decompose parent\'s ownerGates in its coordinating re
   assert.equal(result.coordinating, true);
   assert.equal(result.ownerGates.length, 1);
   assert.equal(result.ownerGates[0].why, 'owner approval');
+});
+
+// An empty observability digest finishes as 'nothing to apply' (friction 1922); the same empty list on a non-digest still throws.
+function digestProbe(name, apply) {
+  if (!getRegisteredSource(name)) registerTaskSource(name, { priority: 80, next: () => null, apply });
+}
+test('empty digest: a digest record with no stageable files is done as nothing to apply, not blocked, and no branch is committed', () => {
+  digestProbe('digest_empty_probe', () => ({ files: [] }));
+  const gitRunner = createFakeGitRunner();
+  const task = baseTask({ source: 'digest_empty_probe', id: 'observability-digest-gpu-broker-20261123' });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true);
+  assert.match(result.doneMarker, /nothing to apply: the observability-digest for gpu-broker produced no files to stage/);
+  assert.ok(!gitRunner.calls.some((c) => c.name === 'add' || c.name === 'commit'));
+});
+test('empty digest: a digest whose history shows an earlier apply crash is blocked and the reason names the digest, its repo and the crash', () => {
+  digestProbe('digest_empty_probe', () => ({ files: [] }));
+  const task = baseTask({ source: 'digest_empty_probe', id: 'observability-digest-journalforge-20261120', history: [{ stage: 'blocked', detail: 'applyDirectToMainBatch crashed: apply clone is dirty' }] });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: createFakeGitRunner() });
+  assert.equal(result.succeeded, false);
+  assert.match(result.reason, /observability-digest-journalforge-20261120/);
+  assert.match(result.reason, /for journalforge/);
+  assert.match(result.reason, /apply clone is dirty/);
+});
+test('empty digest: a task that is not a digest with an empty file list still throws no target file path', () => {
+  digestProbe('digest_empty_probe', () => ({ files: [] }));
+  const task = baseTask({ source: 'digest_empty_probe', id: 'some-other-task-1' });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: createFakeGitRunner() });
+  assert.equal(result.succeeded, false);
+  assert.match(result.reason, /no target file path/);
+});
+test('empty digest: in the direct-to-main batch an empty digest is done as nothing to apply and its sibling still applies', () => {
+  const name = 'digest_empty_batch_probe';
+  if (!getRegisteredSource(name)) registerTaskSource(name, { priority: 80, next: () => null, directToMain: true, apply: () => ({ files: [] }) });
+  const out = applyDirectToMainBatch([baseTask({ source: name, id: 'observability-digest-gpu-broker-20261124' }), batchTriageTask('digest-batch-good-1')], { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: createFakeGitRunner() });
+  assert.equal(out.results['observability-digest-gpu-broker-20261124'].succeeded, true);
+  assert.match(out.results['observability-digest-gpu-broker-20261124'].doneMarker, /nothing to apply/);
+  assert.equal(out.results['digest-batch-good-1'].succeeded, true);
+});
+
+// 'Applied locally, push pending' (friction 2220 part 2): a good commit whose push fails twice keeps its branch, the record stays retryable, and the next pass pushes the branch.
+test('push pending: a commit whose push and retry both fail reports pushPending with the kept branch', () => {
+  const gitRunner = createFakeGitRunner({ failOn: 'push', failMessage: 'remote: fatal error in commit_refs_rules', retryPushSucceeds: false });
+  const result = applyTask(baseTask(), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, false);
+  assert.equal(result.pushPending, true);
+  assert.equal(result.branch, 'agent/test-task-1');
+});
+
+test('push pending: recordApplyOutcome keeps the record retryable, not blocked, and notes it once', () => {
+  const task = baseTask({ history: [], blockedStage: 'review', blockedReason: 'old' });
+  const failed = { succeeded: false, pushPending: true, branch: 'agent/test-task-1', reason: 'push failed after commit succeeded (kept local, not rolled back): x' };
+  assert.equal(recordApplyOutcome(task, failed), 'apply-push-pending');
+  assert.equal(task.status, 'retryable');
+  assert.equal(task.blockedStage, undefined);
+  assert.equal(task.blockedReason, undefined);
+  assert.equal(task.pushPending.branch, 'agent/test-task-1');
+  const since = task.pushPending.since;
+  recordApplyOutcome(task, failed);
+  assert.equal(task.pushPending.since, since);
+  assert.equal(task.history.filter((h) => h.stage === 'apply.push-pending').length, 1);
+});
+
+test('push pending: the next pass pushes the kept branch without redoing the apply, and clears the pending note', () => {
+  const gitRunner = createFakeGitRunner({ existingBranches: ['agent/test-task-1'] });
+  const task = baseTask({ status: 'retryable', history: [], pushPending: { branch: 'agent/test-task-1', since: '2026-12-15T00:00:00Z', lastError: 'x' } });
+  const result = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.branch, 'agent/test-task-1');
+  assert.equal(result.pushed, true);
+  const names = gitRunner.calls.map((c) => c.name);
+  assert.ok(names.includes('push'));
+  assert.ok(!names.includes('createBranch') && !names.includes('commit') && !names.includes('resetToMain'), names.join(','));
+  recordApplyOutcome(task, result);
+  assert.equal(task.pushPending, undefined);
+  assert.equal(task.status, 'done');
+});
+
+test('push pending: a push that still fails keeps it pending; a kept branch that is gone falls back to the normal apply', () => {
+  const failing = createFakeGitRunner({ existingBranches: ['agent/test-task-1'], failOn: 'push', failMessage: 'still down' });
+  const task = baseTask({ pushPending: { branch: 'agent/test-task-1', since: 's', lastError: 'x' } });
+  const r = applyTask(task, { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: failing });
+  assert.equal(r.succeeded, false);
+  assert.equal(r.pushPending, true);
+  assert.match(r.reason, /still down/);
+  const gone = createFakeGitRunner({});
+  const r2 = applyTask(baseTask({ pushPending: { branch: 'agent/test-task-1', since: 's', lastError: 'x' } }), { repoRoot: REPO_ROOT, pipelineDir: PIPELINE_DIR, gitRunner: gone });
+  assert.equal(r2.succeeded, true);
+  assert.ok(gone.calls.some((c) => c.name === 'createBranch'));
 });

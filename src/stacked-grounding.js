@@ -29,11 +29,22 @@ const { runGit } = require('./git-env.js');
 // second hand-rolled check -- fetchBranch() is a best-effort fetch (never throws), so a
 // network hiccup just falls back to null (matches today's behavior) instead of failing
 // whatever drafting/grounding pass is asking.
-function resolveGroundingRef(task, repoRoot) {
+// Per-tick cache key: one fetch per (repo, branch) within a tick. Shared contract with staleness-audit.js's stackedExistsAtRef.
+function tickCacheKey(repoRoot, branch) {
+  return `${repoRoot}\0${branch}`;
+}
+
+// Optional tickCache = { fetched: Set<string> } (created once per tick by the caller). A cache hit for this repo+branch skips
+// runner.fetchBranch; a real fetch marks the key in the cache, whether or not the best-effort fetch succeeded. No cache = unchanged behavior.
+function resolveGroundingRef(task, repoRoot, tickCache) {
   const branch = task && task.stacked && task.stacked.branch;
   if (!branch || !repoRoot) return null;
   const runner = createRealGitRunner(repoRoot);
-  runner.fetchBranch(branch);
+  const k = tickCacheKey(repoRoot, branch);
+  if (!(tickCache && tickCache.fetched.has(k))) {
+    runner.fetchBranch(branch);
+    if (tickCache) tickCache.fetched.add(k);
+  }
   return runner.remoteBranchExists(branch) ? branch : null;
 }
 
@@ -126,4 +137,21 @@ function resolveAtRef(repoRoot, ref, candidatePath, extraRoots = []) {
   return null;
 }
 
-module.exports = { resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };
+// A repair task edits a branch that must already exist. Once that branch is merged or removed the draft would silently run on the base branch and park
+// with a design question (9 of the 389 first-attempt failures, 2026-12-06..13). True only when origin positively says the branch is not there:
+// `git ls-remote --exit-code` exits 2 for "no such ref"; any other failure (network, no remote) is unknown and retires nothing.
+function repairTargetGone(task, repoRoot) {
+  const branch = task && task.stacked && task.stacked.branch;
+  if (!branch || !repoRoot) return null;
+  const rawText = String((task.promptContext && task.promptContext.rawText) || '');
+  if (!/^\s*REPAIR TASK for the existing branch\b/.test(rawText)) return null;
+  const name = String(branch).replace(/^origin\//, '');
+  try {
+    runGit(['ls-remote', '--exit-code', 'origin', `refs/heads/${name}`], repoRoot, { stdio: 'ignore' });
+    return null;
+  } catch (e) {
+    return e && e.status === 2 ? name : null;
+  }
+}
+
+module.exports = { repairTargetGone, resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };

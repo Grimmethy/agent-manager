@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -176,4 +177,114 @@ test('a settings file that cannot be read refuses the pin and leaves the lane of
   fs.writeFileSync(settings, JSON.stringify({ workerModelOverrides: { [LANE]: 'claude-sonnet-5-5' } }));
   assert.equal(pl.settlePins({ env })[0].settled, true);
   assert.deepEqual(readWorkerModelOverrides(settings), {});
+});
+
+// Row 2154 of the 2026-12-14 friction run: unpin said gatewayStopped:true for a gateway the pin never started and never stopped.
+test('unpin answers gatewayStopped false and does not stop a gateway that was already running before the pin', () => {
+  const w = world();
+  fs.writeFileSync(w.d('state', 'cloud-providers-gw99.service'), '');           // the owner left the gateway up
+  assert.equal(w.active(), true);
+  const p = w.task('t-up');
+  const pin = pl.pinTaskToLane('t-up', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(pin.gatewayStartedByPin, false);
+  const result = pl.unpinLane(LANE, { env: w.env });
+  assert.equal(result.settled, true);
+  assert.equal(result.gatewayStopped, false, 'a gateway the pin did not start is not reported as stopped');
+  assert.equal(result.laneOff, true);
+  assert.equal(w.active(), true, 'the gateway is still running');
+  assert.equal(w.calls().some((c) => /\bstop\b/.test(c)), false, 'no stop call was made');
+  assert.equal(readTask(p).pinnedWorker, undefined);
+});
+
+test('settle answers gatewayStopped true only for a gateway the pin started', () => {
+  const w = world();
+  const p = w.task('t-own');
+  pl.pinTaskToLane('t-own', LANE, { env: w.env, queueDir: w.queueDir });
+  fs.unlinkSync(p);
+  const [r] = pl.settlePins({ env: w.env });
+  assert.equal(r.gatewayStopped, true);
+  assert.equal(w.active(), false);
+});
+
+test('a failed model switch-back on a gateway the pin did not start still says gatewayStopped false', () => {
+  const w = world();
+  fs.writeFileSync(w.d('state', 'cloud-providers-gw99.service'), '');
+  const settings = w.d('dashboard-settings.json');
+  const env = { ...w.env, AGENT_MANAGER_SETTINGS_PATH: settings };
+  fs.writeFileSync(settings, '{}');
+  const p = w.task('t-up2');
+  pl.pinTaskToLane('t-up2', LANE, { env, queueDir: w.queueDir, model: 'claude-sonnet-5-5' });
+  fs.unlinkSync(p);
+  fs.writeFileSync(settings, '{broken');
+  const [r] = pl.settlePins({ env });
+  assert.equal(r.settled, false);
+  assert.match(r.error, /model switch-back failed/);
+  assert.equal(r.gatewayStopped, false);
+});
+
+// assignRunningLane (assign-task route): a RUNNING lane gets a pin record only; four refusals; same-task re-assign succeeds.
+test('assignRunningLane writes the pin record for a running lane and starts nothing', () => {
+  const w = world();
+  fs.rmSync(path.join(w.d('switch'), LANE));          // the lane is on
+  w.task('t-run');
+  const r = pl.assignRunningLane('t-run', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(r.ok, true);
+  const pin = pl.readPin(LANE, w.env);
+  assert.equal(pin.taskId, 't-run');
+  assert.equal(pin.wasOnBeforePin, true);
+  assert.equal(pin.gatewayStartedByPin, false);
+  assert.deepEqual(w.calls(), [], 'no systemctl call');
+  assert.equal(isSwitchedOff(LANE, w.env), false);
+});
+
+test('assignRunningLane refuses an unknown lane', () => {
+  const w = world();
+  fs.rmSync(path.join(w.d('switch'), LANE));
+  w.task('t-run');
+  const r = pl.assignRunningLane('t-run', 'worker-nosuch', { env: w.env, queueDir: w.queueDir });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /unknown lane/);
+  assert.equal(pl.readPin('worker-nosuch', w.env), null);
+});
+
+test('assignRunningLane refuses a switched-off lane', () => {
+  const w = world();                                    // the switch file is present: the lane is off
+  w.task('t-run');
+  const r = pl.assignRunningLane('t-run', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /switched off/);
+  assert.equal(pl.readPin(LANE, w.env), null);
+});
+
+test('assignRunningLane refuses a script lane', () => {
+  const w = world();
+  fs.rmSync(path.join(w.d('switch'), LANE));
+  fs.writeFileSync(w.d('lanes.json'), JSON.stringify([{ gpu: 'pintest', ollamaUrl: 'http://127.0.0.1:7999', model: 'x', provider: 'script' }]));
+  w.task('t-run');
+  const r = pl.assignRunningLane('t-run', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /script lane|unknown lane/);
+});
+
+test('assignRunningLane refuses a lane already pinned to another task, and a task not in pending', () => {
+  const w = world();
+  fs.rmSync(path.join(w.d('switch'), LANE));
+  w.task('t-a'); w.task('t-b');
+  assert.equal(pl.assignRunningLane('t-a', LANE, { env: w.env, queueDir: w.queueDir }).ok, true);
+  const second = pl.assignRunningLane('t-b', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(second.ok, false);
+  assert.match(second.reason, /already has a pin/);
+  fs.rmSync(path.join(w.d('pins'), LANE + '.json'));
+  const missing = pl.assignRunningLane('t-gone', LANE, { env: w.env, queueDir: w.queueDir });
+  assert.equal(missing.ok, false);
+  assert.match(missing.reason, /not in queue\/pending/);
+});
+
+test('assignRunningLane accepts a repeat assignment of the same task to the same lane', () => {
+  const w = world();
+  fs.rmSync(path.join(w.d('switch'), LANE));
+  w.task('t-run');
+  assert.equal(pl.assignRunningLane('t-run', LANE, { env: w.env, queueDir: w.queueDir }).ok, true);
+  assert.equal(pl.assignRunningLane('t-run', LANE, { env: w.env, queueDir: w.queueDir }).ok, true);
+  assert.equal(pl.readPin(LANE, w.env).taskId, 't-run');
 });

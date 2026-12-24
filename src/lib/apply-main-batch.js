@@ -10,7 +10,7 @@ const { createRealGitRunner } = require('../git-runner.js');
 const { writeTaskLogFile, taskLogRelPath, taskComputeForLog } = require('../task-log-store.js');
 require('../task-sources.js');
 const { TRIAGE_BRANCH, ungatedMainPushAllowed } = require('./main-push-policy.js');
-const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles } = require('./apply-core.js');
+const { coAuthorTrailer, usesGroupB, applyCandidateSplit, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles, emptyDigestSkip } = require('./apply-core.js');
 const { checkRemoteExists } = require('./git-remote-check.js');
 
 // Single source of truth for the direct-to-main eligibility check. Both the batch loop and
@@ -148,6 +148,8 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
     } catch (fetchErr) {
       const { TransientRemoteError, isNetworkSignature, hostFromGitError } = require('./transient-remote-error');
       const gitError = String(fetchErr && fetchErr.message);
+      // Network signatures include "Could not resolve host", ETIMEDOUT, and connection failures.
+      // These are classified as TransientRemoteError so the task can be retried.
       if (!isNetworkSignature(gitError)) throw fetchErr;
       const host = hostFromGitError(gitError);
       throw new TransientRemoteError('remote unreachable during batch apply' + (host ? ': ' + host : '') + ': ' + gitError, { host, gitError, taskIds: tasks.map((t) => t.id) });
@@ -193,7 +195,8 @@ function applyDirectToMainBatchOnBranch(tasks, { repoRoot, pipelineDir, secondBr
   const staged = [];
   for (const task of eligible) {
     try {
-      const artifact = writeArtifact(task, repoRoot, pipelineDir);
+      const written = writeArtifact(task, repoRoot, pipelineDir);
+      const artifact = emptyDigestSkip(task, written) || written;
       if (handleArtifactOutcome(task, artifact, results, brainDumpPath)) {
         continue;
       }

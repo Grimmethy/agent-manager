@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for local-tool-client.js's read-only file-exploration tools (read_file,
 // list_directory, added 2026-08-22 alongside the pre-existing grep_codebase). No real
@@ -30,6 +31,17 @@ function execSyncGitInit(dir) {
 after(() => {
   for (const dir of scratchDirs) fs.rmSync(dir, { recursive: true, force: true });
   scratchDirs.clear();
+});
+
+// Every runBashTool call takes the apply lock (these fixtures are plain temp folders, not lane worktrees). Point it at a temporary
+// folder so this file never holds the machine's real merge lock; restored and removed when the file finishes.
+const prevLockDir = process.env.AGENT_MANAGER_LOCK_DIR;
+const testLockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-tool-client-lock-'));
+process.env.AGENT_MANAGER_LOCK_DIR = testLockDir;
+after(() => {
+  if (prevLockDir === undefined) delete process.env.AGENT_MANAGER_LOCK_DIR;
+  else process.env.AGENT_MANAGER_LOCK_DIR = prevLockDir;
+  fs.rmSync(testLockDir, { recursive: true, force: true });
 });
 
 function withFixtureRepo(fn) {
@@ -908,10 +920,11 @@ test('runBashTool with readOnly:true still runs real read-only investigation com
 // legitimately wait minutes on the GPU lock alone), so a second, completely unrelated
 // Chat message got "the pipeline is mid-apply right now" while nothing was actually
 // applying. Moved the real protection down to withApplyLock, held only around the single
-// git-mutating command execution in runBashTool -- these tests prove withApplyLock itself
-// really uses the SAME fixed lockfile apply-task.sh/api_git_merge_branch already flock
-// (same file, same real interop already proven all session), not an isolated one, since
-// that's the entire point -- it has to coordinate with the real apply-task-loop.
+// git-mutating command execution in runBashTool. The first test pins the production default
+// path (the SAME fixed lockfile apply-task.sh/api_git_merge_branch flock) without taking the
+// lock; the second proves the flock really excludes a concurrent holder, on this file's
+// temporary lock folder (AGENT_MANAGER_LOCK_DIR, set at the top) so a test run never holds
+// the machine's real merge lock.
 test('withApplyLock uses the same fixed lockfile apply-task.sh itself flocks', () => {
   withFixtureRepo((mod) => {
     assert.equal(mod.APPLY_LOCK_PATH, path.join(os.homedir(), '.local', 'state', 'agent-manager', 'locks', 'apply-task.lock'));
@@ -919,17 +932,15 @@ test('withApplyLock uses the same fixed lockfile apply-task.sh itself flocks', (
 });
 
 test('withApplyLock genuinely blocks a concurrent real bash flock attempt on the same file while held', () => {
-  // Deliberately checks ONLY the "blocked while held" half, not "free immediately after" --
-  // this test touches the SAME real, shared, fixed lockfile the actual apply-task-loop
-  // daemon on this machine may legitimately hold at any moment (that's the entire point
-  // of this lock, see withApplyLock's own header), so asserting the file is free the
-  // instant this test releases it would be genuinely flaky if that daemon happens to grab
-  // it in the same window -- not a bug in this code, just real, expected contention this
-  // test has no business asserting away.
+  // Runs on the temporary lock file from AGENT_MANAGER_LOCK_DIR (set at the top of this
+  // file): applyLockPath() is the file withApplyLock actually holds by default.
+  const { applyLockPath } = require('./local-tool-fs-tools.js');
   withFixtureRepo((mod) => {
     let sawHeld = null;
+    const lockFile = applyLockPath();
+    assert.equal(path.dirname(lockFile), testLockDir, 'the test must lock the temporary file, not the real one');
     mod.withApplyLock(() => {
-      const result = require('child_process').spawnSync('bash', ['-c', `exec 200>"${mod.APPLY_LOCK_PATH}"; flock -n 200 && echo GOT_IT || echo BLOCKED`]);
+      const result = require('child_process').spawnSync('bash', ['-c', `exec 200>"${lockFile}"; flock -n 200 && echo GOT_IT || echo BLOCKED`]);
       sawHeld = result.stdout.toString();
     });
     assert.match(sawHeld, /BLOCKED/, 'a concurrent flock attempt must fail while withApplyLock holds it');
@@ -1126,12 +1137,12 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'I have looked around and I think the modal lives in ui.js.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file owns the header?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
-    // cap is 10 but the model quits after turn 2 -- the forced turn still fires
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+    // cap is 10 but the model quits after turn 2 and again after the one-time nudge -- the forced turn still fires
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true });
     assert.equal(result.forcedSummary, true);
     assert.equal(result.forcedSummaryReason, 'voluntary-stop', 'the model stopped on its own with turns to spare -- NOT a turns-cap hit');
-    assert.equal(result.turnsUsed, 3, 'the early stop (2) plus the forced summary turn');
+    assert.equal(result.turnsUsed, 4, 'the early stop (2), the stop after the nudge (3) plus the forced summary turn');
     assert.match(result.response, /RESOLUTION: needs-human-decision/);
     const last = sentBodies[sentBodies.length - 1];
     assert.deepEqual(last.tools, []);
@@ -1141,11 +1152,36 @@ test('runPlanWithTools with forceSummaryOnCap adds a turn when the model STOPS E
   });
 });
 
+test('a pass that stops with no edit and no RESOLUTION line is asked ONCE to keep working, with its tools, before any forced summary', async () => {
+  const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
+  const earlyStop = { role: 'assistant', content: 'I have looked around; this needs splitting.' };
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'done' } } }] };
+  await withMockedChat([toolTurn, earlyStop, edit, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-1' });
+    assert.equal(result.response, 'RESOLUTION: implemented');
+    assert.equal(result.forcedSummary, undefined, 'no forced summary: the nudge brought the work back');
+    assert.equal(fs.readFileSync(path.join(dir, 'out.txt'), 'utf8'), 'done');
+    const afterStop = sentBodies[2];
+    assert.ok(afterStop.tools && afterStop.tools.length > 0, 'the nudge turn still offers tools');
+    assert.ok(afterStop.messages.some((m) => m.role === 'user' && /still available/.test(String(m.content))), 'the nudge is in the conversation (the history array is shared, so look through it)');
+  });
+});
+
+test('a pass that already edited a file and then stops with no RESOLUTION line goes straight to the forced summary (no nudge)', async () => {
+  const edit = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'write_file', arguments: { path: 'out.txt', content: 'x' } } }] };
+  const stop = { role: 'assistant', content: 'I wrote the file.' };
+  await withMockedChat([edit, stop, { role: 'assistant', content: 'RESOLUTION: implemented' }], async (mod, _dir, { sentBodies }) => {
+    const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 10, forceSummaryOnCap: true, allowWrite: true, source: 'manual', stage: 'agentic-write', taskId: 'vs-2' });
+    assert.equal(result.forcedSummaryReason, 'voluntary-stop');
+    assert.ok(!sentBodies[sentBodies.length - 1].messages.some((m) => /still available/.test(String(m.content))), 'no nudge in the conversation');
+  });
+});
+
 test('runPlanWithTools forced summary says tools are withheld only for this summary turn, and keeps the early-stop message in the history', async () => {
   const toolTurn = { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_directory', arguments: { path: '.' } } }] };
   const earlyStop = { role: 'assistant', content: 'Next I will write the change.' };
   const summaryTurn = { role: 'assistant', content: 'Final answer.\n\nRESOLUTION: needs-human-decision\nwhich file?' };
-  await withMockedChat([toolTurn, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
+  await withMockedChat([toolTurn, earlyStop, earlyStop, summaryTurn], async (mod, _dir, { sentBodies }) => {
     const result = await mod.runPlanWithTools({ prompt: 'go', maxTurns: 35, forceSummaryOnCap: true });
     assert.equal(result.forcedSummaryReason, 'voluntary-stop');
     const last = sentBodies[sentBodies.length - 1];
@@ -2376,6 +2412,31 @@ test('read-only sibling: write_file and edit_file refuse it (file unchanged) whi
     assert.equal(fs.existsSync(path.join(sib, 'new.txt')), false);
     assert.equal(w.write_file({ path: 'made.txt', content: 'ok' }).written, true);
     assert.equal(w.edit_file({ path: 'mine.js', find: 'const a = 1;', replace: 'const a = 2;' }).edited, true);
+  });
+});
+
+test('read-only sibling: a root resolved from a NON-core task (registry sibling) is listed readOnly and every write tool refuses it', () => {
+  siblingFixture((mod, dir, sib) => {
+    const regPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ltc-reg-')), 'projects.json');
+    fs.writeFileSync(regPath, JSON.stringify([{ repoRoot: sib, label: 'sib' }, { repoRoot: dir, label: 'own' }]));
+    const prev = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH;
+    process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = regPath;
+    try {
+      const { resolveReadOnlySiblingRoots } = require('./accessible-roots.js');
+      const ro = resolveReadOnlySiblingRoots({ repoRoot: dir, worktreeDir: dir });
+      assert.deepEqual(ro, [sib]);
+      const h = mod.buildToolHandlers([dir, ...ro], dir, ro);
+      assert.equal(h.list_roots().roots.find((r) => r.path === sib).readOnly, true);
+      const w = mod.buildWriteToolHandlers([dir], dir, ro);
+      const target = path.join(sib, 'server', 'core', 'gpu.py');
+      const before = fs.readFileSync(target, 'utf8');
+      assert.match(w.write_file({ path: target, content: 'pwned' }).error, /read-only sibling repo/);
+      assert.match(w.edit_file({ path: target, find: 'acquire', replace: 'x' }).error, /read-only sibling repo/);
+      assert.equal(fs.readFileSync(target, 'utf8'), before);
+      assert.match(h.read_file({ path: path.join(sib, '.env') }).error, /credential-looking file/);
+    } finally {
+      if (prev === undefined) delete process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH; else process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = prev;
+    }
   });
 });
 

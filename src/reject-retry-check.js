@@ -39,6 +39,8 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const { recordAvoidedLane, describeTopTierFailure } = require('./premium-rotation.js');
 const { writeSideFindingInbox } = require('./side-finding.js');
 const { stampDeepDiveExhausted } = require('./lib/deep-dive-exhausted.js');
+const { reviewTextIsInfra } = require('./lib/infra-outage.js');
+const { strongerTierAvoid } = require('./lib/stronger-tier-retry.js');
 const { handleInconclusiveReview } = require('./lib/inconclusive-review-retry.js');
 const { escalateOversizedDraft } = require('./lib/escalate-oversized-draft.js');
 
@@ -92,9 +94,9 @@ const READMIT_CLEAN_SLATE_FIELDS = [
   // share one counter).
   'needsClarification', 'localRejectCount', 'ncTriageAttempts', 'ncTriageBucketAttempts', 'ncTriageDecision', 'ncTriageReviewedAt',
   'retryableDraftBlock', 'turnBudgetExhausted', 'turnBudgetExhaustedBefore',
-  'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals',
+  'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals', 'redoSplit',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage', 'claimedAt',
-  'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff',
+  'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff', 'prematureStopCount',
   'adhocDiffSubstanceFeedback', 'adhocNoChangesClaimFeedback', 'premiseReadmitCount',
   '_prevBlockSignature',
   // 2026-09-22, root-caused live via pipeline-forensics-fix-ac-133: reviewInconclusive is
@@ -794,7 +796,13 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         // fault-side classification. Carry the rejection reasons into priorRejectionFeedback
         // so the next plan pass knows what to avoid.
         const retryCount = Number(task.localRejectCount) || 0;
-        if (retryCount >= MAX_LOCAL_REJECT_RETRIES) {
+        // A review that failed on infrastructure (429, timeout, 5xx) judged nothing: it is not a rejection and uses no attempt.
+        const infraFailure = isInfraError(task) || reviewTextIsInfra(task.blockedReason);   // a reviewer's REJECT text is content, never an outage (infra-outage.js)
+        // At the cap, once: leave only the bigger lanes to claim one more redraft (reasons kept); a second rejection then escalates as before.
+        let lanesNow = []; try { lanesNow = lanesOverride || require('./lanes.js').getLanes(); } catch (_) { lanesNow = []; }
+        const stronger = !infraFailure && retryCount >= MAX_LOCAL_REJECT_RETRIES ? strongerTierAvoid(task, lanesNow, process.env) : null;
+        if (stronger) { task.avoidLanes = stronger; task.strongerTierTried = true; }
+        if (!infraFailure && !stronger && retryCount >= MAX_LOCAL_REJECT_RETRIES) {
           // Exhaustion policy: same as any other genuine review rejection that burns
           // its blind-redraft budget.
           if (needsClarificationDir) {
@@ -814,7 +822,8 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
           }
         }
         const rejectionReasons = [];
-        if (task.blockedReason) rejectionReasons.push(String(task.blockedReason));
+        if (task.blockedReason && !infraFailure) rejectionReasons.push(String(task.blockedReason));
+        if (infraFailure) task.reviewInfraFailure = String(task.blockedReason);
         if (Array.isArray(task.priorRejectionFeedback)) {
           for (const r of task.priorRejectionFeedback) {
             if (r && !rejectionReasons.includes(r)) rejectionReasons.push(r);
@@ -823,10 +832,11 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         if (rejectionReasons.length) {
           task.priorRejectionFeedback = rejectionReasons;
         }
-        task.localRejectCount = retryCount + 1;
+        if (!infraFailure) task.localRejectCount = retryCount + 1;
+        task.redoSplit = true; // the preliminary size check splits again with these reasons (lib/draft-context.js)
         task.blockedStage = 'queue';
         task.blockedReason = '';
-        appendHistoryEvent(task, 'requeued', `decompose plan rejected (attempt ${task.localRejectCount}/${MAX_LOCAL_REJECT_RETRIES}) -- requeued for redraft`);
+        appendHistoryEvent(task, 'requeued', infraFailure ? 'decompose plan review failed on infrastructure -- requeued, no attempt used' : stronger ? 'decompose plan rejected at the retry cap -- one last redraft, only the bigger lanes may claim it' : `decompose plan rejected (attempt ${task.localRejectCount}/${MAX_LOCAL_REJECT_RETRIES}) -- requeued for redraft`);
         const destDir = pendingDir;
         fs.mkdirSync(destDir, { recursive: true });
         const newPath = path.join(destDir, name);
@@ -878,6 +888,14 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         continue;
       }
       if (blockSig !== null) task._prevBlockSignature = blockSig;
+      // 2026-12-23 (premature-stop loop): a budget tag that ends a pass early is counted on the task by agentic-draft-common.js (prematureStopCount).
+      // At the limit (2) the task takes the same exhausted path as a build that used its two continuations, instead of being requeued every sweep.
+      if (retryableDraftBlock && Number(task.prematureStopCount) >= 2) {
+        appendHistoryEvent(task, 'exhausted', `premature budget stop reached ${task.prematureStopCount} -- no further automatic continuation`);
+        handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, ghostRoot, retryCount });
+        summary.exhausted++;
+        continue;
+      }
       if (retryCount >= MAX_LOCAL_REJECT_RETRIES && !isContinuation) {
         // Exhaustion policy (which sources escalate to a human vs stamp-and-stay, the
         // idempotency guards, ghost-debt filing, file move) extracted to the standalone
@@ -1127,7 +1145,7 @@ function main() {
   process.stdout.write(JSON.stringify(summary));
 }
 
-module.exports = { hasPriorCritiqueDegenerate, selectFeedbackBranch, buildFeedbackString, isCritiqueDegenerateBlock, rejectRetryCheck, stampBrainDumpSortExhausted, invalidPremiseBeforeCheckExisted, isReviewRejection, isPreCritiqueBlock, isPreImplementBlock, isDraftFailureBlock, isStructurallyOversizedDraftFailure, isPlanDegenerateBlock, isImplementDegenerateBlock, alreadyEscalatedSinceLastReadmission, computeBlockSignature, isReviewVerdictAdvisoryProseSource, buildExhaustedReviewVerdictQuestion };
+module.exports = { MAX_LOCAL_REJECT_RETRIES, hasPriorCritiqueDegenerate, selectFeedbackBranch, buildFeedbackString, isCritiqueDegenerateBlock, rejectRetryCheck, stampBrainDumpSortExhausted, invalidPremiseBeforeCheckExisted, isReviewRejection, isPreCritiqueBlock, isPreImplementBlock, isDraftFailureBlock, isStructurallyOversizedDraftFailure, isPlanDegenerateBlock, isImplementDegenerateBlock, alreadyEscalatedSinceLastReadmission, computeBlockSignature, isReviewVerdictAdvisoryProseSource, buildExhaustedReviewVerdictQuestion };
 
 if (require.main === module) {
   main();

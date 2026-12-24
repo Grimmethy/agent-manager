@@ -178,4 +178,24 @@ function assertStageableFiles(task, files) {
   }
 }
 
-module.exports = { coAuthorTrailer, usesGroupB, applyCandidateSplit, applyEntryName, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles };
+// A digest record (observability-digest-<repo>-<date>, source observability_review or performance_review) that produced NOTHING to stage has nothing to
+// apply: it finishes as a skipped no-op with the reason, instead of blocking as 'no target file path' (2026-11-25: four such records sat blocked for
+// days). Returns a skipped artifact for that case, null for anything else (a non-digest with no files still throws in assertStageableFiles). A digest whose
+// own history shows an earlier apply crash (the dirty-clone crash) may have lost its files, so it is NOT closed quietly: it throws an error that names
+// the digest, its repo and that crash.
+const DIGEST_ID_RE = /^((?:observability|performance)-digest)-(.+)-\d{8}$/;
+function emptyDigestSkip(task, artifact) {
+  const id = String((task && task.id) || '');
+  const m = DIGEST_ID_RE.exec(id);
+  const isDigest = !!m || (task && (task.source === 'observability_review' || task.source === 'performance_review') && /-digest-/.test(id));
+  if (!isDigest) return null;
+  const files = artifact && (artifact.files || (artifact.file === undefined ? undefined : [artifact.file]));
+  const stageable = Array.isArray(files) && files.length > 0 && files.every((f) => typeof f === 'string' && f.length > 0);
+  if (stageable) return null;
+  const repo = m ? m[2] : 'unknown repo';
+  const crash = ((task && task.history) || []).find((h) => /crashed/i.test(String(h && (h.detail || h.stage || ''))));
+  if (crash) throw new Error(`task ${id}: the ${m ? m[1] : 'digest'} for ${repo} has no target file path, and its history shows an earlier crash that may have lost them: ${String(crash.detail || crash.stage).slice(0, 160)}`);
+  return { skipped: true, reason: `nothing to apply: the ${m ? m[1] : 'digest'} for ${repo} produced no files to stage (${id})` };
+}
+
+module.exports = { emptyDigestSkip, coAuthorTrailer, usesGroupB, applyCandidateSplit, applyEntryName, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles };

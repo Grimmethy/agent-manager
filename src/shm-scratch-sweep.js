@@ -1,28 +1,24 @@
 'use strict';
 
-// Pure sweep planner for top-level /dev/shm scratch entries.
+// Sweep planner and remover for the top-level entries of a scratch folder (/dev/shm, /tmp, the test temp folder).
 //
-// shmSweep() lists the top-level entries of `root` and returns the candidates that may be removed.
-// It deletes nothing and has no timer: the caller decides when to run it and what to do with the result.
-//
-// Owner rule: only entries owned by `uid`, not symlinks, not on the keep list, and strictly older than one day.
+// shmSweep() lists the entries of `root` that may be removed; it deletes nothing and has no timer: the caller decides when to run it.
+// removeEntry() removes one of them. The age, name and keep rules are in scratch-rules.js, the "leave it alone" reads in scratch-guards.js.
 
 const fs = require('fs');
 const path = require('path');
+const { DAY_MS, KEEP_LIST, isProtectedName } = require('./scratch-rules');
+const { topNames, isLiveWorktree } = require('./scratch-guards');
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-// Names that must never be swept. Single source of truth for the sweep.
-const KEEP_LIST = Object.freeze([
-  'agent-manager-queue-cache',
-  'agent-manager-fetch-stamps',
-  // extension slot: append future keep-list names here
-]);
-
-// root: directory to scan (e.g. /dev/shm). now: ms timestamp. uid: owner to match. keepList: names to skip (replaces KEEP_LIST when given).
-function shmSweep({ root, now = Date.now(), uid = process.getuid(), keepList = KEEP_LIST } = {}) {
+// root: directory to scan. now: ms timestamp. uid: owner to match. keepList: names to skip (replaces the built-in keep and never rules when
+// given). match: which names may go in this root. inUse, worktrees, mounts: sets of absolute paths that protect the entry holding them.
+// kept says why old entries of this user were left.
+function shmSweep({ root, now = Date.now(), uid = process.getuid(), keepList, match = () => true, inUse = new Set(), worktrees = new Set(), mounts = new Set() } = {}) {
   const entries = [];
+  const kept = { unknown: 0, inUse: 0, worktree: 0, mount: 0, protected: 0 };
+  const isKept = keepList ? (name) => keepList.includes(name) : isProtectedName;
   const names = fs.readdirSync(root).sort();
+  const [busy, trees, mounted] = [inUse, worktrees, mounts].map((paths) => topNames(root, paths));
   for (const name of names) {
     const p = path.join(root, name);
     let st;
@@ -34,11 +30,39 @@ function shmSweep({ root, now = Date.now(), uid = process.getuid(), keepList = K
     }
     if (st.isSymbolicLink()) continue;
     if (st.uid !== uid) continue;
-    if (keepList.includes(name)) continue;
     if (st.mtimeMs >= now - DAY_MS) continue;
-    entries.push({ path: p, mtime: st.mtimeMs, size: st.size });
+    let why = null;
+    if (isKept(name)) why = 'protected';
+    else if (!match(name)) why = 'unknown';
+    else if (busy.has(name)) why = 'inUse';
+    else if (trees.has(name) || (st.isDirectory() && isLiveWorktree(p))) why = 'worktree';
+    else if (mounted.has(name)) why = 'mount';
+    if (why) kept[why] += 1;
+    else entries.push({ path: p, mtime: st.mtimeMs, size: st.size });
   }
-  return { entries, removed: [] };
+  return { entries, removed: [], kept };
 }
 
-module.exports = { shmSweep, KEEP_LIST, DAY_MS };
+// Gives the owner read, write and search back on every folder inside (never through a symlink), so that a tree with closed folders can go.
+function openFolders(p) {
+  const st = fs.lstatSync(p);
+  if (!st.isDirectory()) return;
+  fs.chmodSync(p, st.mode | 0o700);
+  for (const name of fs.readdirSync(p)) openFolders(path.join(p, name));
+}
+
+// Removes one top-level entry of `root`. A path that is not directly inside the root is refused. Symlinks are removed as links.
+function removeEntry(root, p) {
+  if (path.dirname(path.resolve(p)) !== path.resolve(root) || path.resolve(p) === path.resolve(root)) {
+    throw new Error(`refused: ${p} is not directly inside ${root}`);
+  }
+  try {
+    fs.rmSync(p, { recursive: true, force: true });
+  } catch (e) {
+    if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e;
+    openFolders(p);
+    fs.rmSync(p, { recursive: true, force: true });
+  }
+}
+
+module.exports = { shmSweep, removeEntry, KEEP_LIST, DAY_MS };

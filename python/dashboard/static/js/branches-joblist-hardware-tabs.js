@@ -1062,6 +1062,8 @@ async function renderHardwareTab() {
 }
 
 async function renderMain() {
+  // The old queue tab names open the Work queue page with their filter on (work-queue-page.js).
+  if (typeof workQueueRedirect === 'function' && workQueueRedirect(activeTab)) return;
   bumpRenderGeneration(); // supersedes any older in-flight render; renderers check renderStaleCheck() before writing
   // Wrap the tab render in first-fetch retry logic: on timeout with no cached data,
   // show a loading placeholder and retry once (HUB1140 4/4).
@@ -1088,7 +1090,9 @@ async function renderMain() {
     else if (activeTab === 'discovery') await renderDiscoveryTab();
     else if (activeTab === 'branches') await renderBranchesTab();
     else if (activeTab === 'reports') await renderReportsTab();
-    else if (activeTab === 'failures') renderFailuresTab();
+    else if (activeTab === 'concerns') renderConcernsTab(); else if (activeTab === 'questions') renderQuestionsTab();
+    else if (activeTab === 'failures') renderFailuresTab(); else if (activeTab === 'wikilinks') renderWikilinksTab();
+    else if (activeTab === 'schedule') renderScheduleTab();
     else if (activeTab === 'tokenfold') await renderTokenfoldTab(); else if (activeTab === 'triggers') await renderTriggersTab();
     else if (activeTab === 'promptforge') await renderPromptForgeTab();
     else if (activeTab === 'adforge') await renderAdForgeTab();
@@ -1100,7 +1104,7 @@ async function renderMain() {
     // Anything left (no plugin row, no hardcoded branch above) is a plain queue-state key
     // -- the plugin check for this same activeTab already ran once, at the top of this
     // function, before any hardcoded branch got a chance to run.
-    else await renderQueueTab(activeTab);
+    else if (activeTab === 'workqueue') await renderWorkQueueTab(); else await renderQueueTab(activeTab);
   });
 }
 
@@ -1220,6 +1224,24 @@ function startPageLiveUpdates() {
 
 function escapeAttr(s) { return String(s).replace(/"/g, '&quot;'); }
 
+
+// Concerns tab (CEO Concerns): the page is served by routes/concerns.py at /concerns and keeps its own state; it is never redrawn by a refresh.
+function renderConcernsTab() {
+  if (document.querySelector('#main .concerns-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="concerns-frame" src="/concerns" title="Concerns" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Waiting questions tab: the page is served by routes/concerns.py at /api/questions/page; like Concerns it keeps its own state (a half-typed answer).
+function renderQuestionsTab() {
+  if (document.querySelector('#main .questions-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="questions-frame" src="/api/questions/page" title="Waiting questions" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
+
+// Schedule tab: the page is served by routes/schedule.py at /schedule; it loads itself and is never redrawn by a refresh.
+function renderScheduleTab() {
+  if (document.querySelector('#main .schedule-frame')) return;
+  document.getElementById('main').innerHTML = '<iframe class="schedule-frame" src="/schedule" title="Schedule" style="width:100%;height:calc(100vh - 90px);border:0"></iframe>';
+}
 
 // Failures tab (Feature Forge 'A Failures tab on the dashboard' FF-2): the page is served by routes/failures.py at /failures
 // (one row per cause from src/lib/failure-reader.js, with the resolved marks); the tab shows it in place.

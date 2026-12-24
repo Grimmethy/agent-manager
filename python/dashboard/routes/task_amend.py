@@ -12,7 +12,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, make_response, request
+from werkzeug.exceptions import HTTPException
 
 task_amend_bp = Blueprint("task-amend-bp", __name__)
 
@@ -180,6 +181,51 @@ def api_task_correct_pending_criteria(task_id):
     return jsonify({"ok": True, "id": task_id, "corrected": True, "task": record}), 200
 
 
+def _find_task_folder(qdir: Path, task_id: str):
+    """Return the queue folder name holding <task_id>.json, pending/ first; None if it is in no folder."""
+    if (qdir / "pending" / f"{task_id}.json").is_file():
+        return "pending"
+    if not qdir.is_dir():
+        return None
+    for folder in sorted(p.name for p in qdir.iterdir() if p.is_dir()):
+        if (qdir / folder / f"{task_id}.json").is_file():
+            return folder
+    return None
+
+
+def _restore_record(record_file, amended, original):
+    """Undo an amendment whose requeue was refused. A record that moved or was changed since by someone else is left alone."""
+    try:
+        if record_file.read_bytes() != amended:
+            return
+    except FileNotFoundError:
+        return
+    tmp = record_file.with_suffix(".json.tmp")
+    tmp.write_bytes(original)
+    os.replace(tmp, record_file)
+
+
+def _check_blocks(value):
+    """Return (ids, error) for a blocks value: a list of task-id strings, trimmed, empties dropped, duplicates removed.
+
+    Same rules as src/queue-adhoc-task.js: an empty result or a malformed id is an error.
+    """
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None, "blocks must be a list of task id strings"
+    ids = []
+    for raw in value:
+        tid = raw.strip()
+        if not tid:
+            continue
+        if "/" in tid or "\\" in tid or ".." in tid or any(ch.isspace() for ch in tid):
+            return None, f"blocks id '{tid}' is not a valid task id (no '/', '\\', '..' or white space)"
+        if tid not in ids:
+            ids.append(tid)
+    if not ids:
+        return None, "blocks must name at least one task id"
+    return ids, None
+
+
 @task_amend_bp.route("/api/task/<state>/<task_id>/amend", methods=["POST"])
 def api_task_amend(state, task_id):
     if state not in AMEND_STATES and state not in UNCLAIMED_STATES:
@@ -190,10 +236,20 @@ def api_task_amend(state, task_id):
     files = body.get("files")
     if not reason:
         return jsonify({"ok": False, "error": "reason is required"}), 400
-    if not raw_text and not files:
+    if not raw_text and not files and "blocks" not in body:
         return jsonify({"ok": False, "error": "give at least one of rawText or files"}), 400
     if files is not None and not isinstance(files, list):
         return jsonify({"ok": False, "error": "files must be a list"}), 400
+    if "acceptanceCriteria" in body:
+        from acceptance_override import _check_lines as _check_criteria_lines
+        criteria_err = _check_criteria_lines(body.get("acceptanceCriteria"))
+        if criteria_err:
+            return jsonify({"ok": False, "error": criteria_err}), 400
+    blocks_ids = None
+    if "blocks" in body:
+        blocks_ids, blocks_err = _check_blocks(body.get("blocks"))
+        if blocks_err:
+            return jsonify({"ok": False, "error": blocks_err}), 400
 
     from routes.task import api_task_requeue, _qdir_for_request
     qdir, scope = _qdir_for_request(body)
@@ -205,16 +261,58 @@ def api_task_amend(state, task_id):
     record_file = qdir / state / f"{task_id}.json"
     if not record_file.exists():
         return jsonify({"ok": False, "error": f"no task '{task_id}' in {state}"}), 404
-    record = json.loads(record_file.read_text(encoding="utf-8"))
+    original = record_file.read_bytes()
+    record = json.loads(original.decode("utf-8"))
     if state in UNCLAIMED_STATES and record.get("claimedBy"):
         return jsonify({"ok": False, "error": f"task '{task_id}' is claimed by {record['claimedBy']}; amend only applies to unclaimed tasks"}), 400
+    # In blocked and needs-clarification the requeue view below applies the new list, once.
+    if state in UNCLAIMED_STATES and "acceptanceCriteria" in body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            record, body.get("acceptanceCriteria"),
+            by=str(body.get("operator") or body.get("operatorId") or "operator").strip(),
+            why=reason,
+            append_history=lambda t, stage, detail: t.setdefault("history", []).append(
+                {"stage": stage, "at": datetime.now(timezone.utc).isoformat(), "detail": detail}),
+        )
+        if status != 200:
+            return jsonify({"ok": False, "error": msg}), status
     _apply_amendment(record, str(raw_text).strip() if raw_text else None, files, reason, state)
+    if blocks_ids is not None:
+        old_blocks = record.get("blocks") or []
+        record["blocks"] = blocks_ids
+        record.setdefault("history", []).append({"stage": "blocks-amended", "at": datetime.now(timezone.utc).isoformat(), "detail": f"blocks: {', '.join(old_blocks) or 'none'} -> {', '.join(blocks_ids)} ({reason})"})
     tmp = record_file.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, record_file)
 
+    # The amend write is done. If the file is no longer in the folder it was written to, a promotion moved it
+    # after the write: the amendment may not be in the record, so say where the task is now instead of 200.
+    if state in UNCLAIMED_STATES and not record_file.exists():
+        now_in = _find_task_folder(qdir, task_id)
+        return jsonify({
+            "ok": False,
+            "id": task_id,
+            "error": f"task moved out of {state}/ after the amend write; the amendment may not be in the record",
+            "now_in": now_in,
+        }), 409
+
+    # An unclaimed pending/adhoc task is already where a requeue would put it (the requeue view refuses it with 409
+    # "already has a task in <state>/" after the text was written, so a caller read the 409 as a failed amend, friction 2503).
+    if state in UNCLAIMED_STATES:
+        return jsonify({"ok": True, "id": task_id, "amended": True, "state": state}), 200
+
     # Delegate the requeue to the existing view (same request context; it honors ?project= like this route).
-    return api_task_requeue(state, task_id)
+    # A requeue that is refused must leave the record as it was: put the original bytes back, then answer with the refusal.
+    amended = record_file.read_bytes()
+    try:
+        response = make_response(api_task_requeue(state, task_id))
+    except HTTPException:
+        _restore_record(record_file, amended, original)
+        raise
+    if response.status_code >= 400:
+        _restore_record(record_file, amended, original)
+    return response
 
 
 @task_amend_bp.route("/api/hub/<hub_id>/insert-piece", methods=["POST"])

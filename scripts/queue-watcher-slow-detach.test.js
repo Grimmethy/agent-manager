@@ -1,8 +1,10 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The watchdog tick (scripts/queue-watcher.sh) must not wait for its slow scripts. MEASURED inside the tick on 2026-12-02 (a 10 minute read-only sample): adhoc-staleness-flag.js 253 s,
 // needs-clarification-triage.js 70 s (and once a 15 minute hang, which froze every trigger and the dead-lane respawn), fix-signature-sweep.js 18.5 s; everything else 9 s or less.
 // The flag and the triage run as ONE detached chain (the triage needs the flag fresh), fix-signature-sweep detached on its own, both through start_singleton_bg with a lock.
+// Detached 2026-12-23 (measured: 1010 s and 783 s in one pass): the two readmit sweeps run as readmit-sweeps.sh, detached through start_singleton_bg with READMIT_SWEEPS_LOCK.
 // This test reads the REAL launch lines out of queue-watcher.sh and runs them with a fake slow `node` on PATH.
 // Run: node --test scripts/queue-watcher-slow-detach.test.js
 
@@ -42,7 +44,7 @@ function world(sleep) {
   return { root, bin, log, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
 }
 function run(w, lines) {
-  const script = `source "${LIB}"\nPID_DIR="${w.root}"\nHOME_LOGS="${w.root}"\nPACKAGE_SRC_DIR="${w.root}/src"\nSTALENESS_TRIAGE_LOCK="${w.root}/st.lock"\nFIX_SIGNATURE_LOCK="${w.root}/fs.lock"\n${lines.join('\n')}\n`;
+  const script = `source "${LIB}"\nPID_DIR="${w.root}"\nHOME_LOGS="${w.root}"\nPACKAGE_SRC_DIR="${w.root}/src"\nSCRIPT_DIR="${w.root}"\nSTALENESS_TRIAGE_LOCK="${w.root}/st.lock"\nFIX_SIGNATURE_LOCK="${w.root}/fs.lock"\nREADMIT_SWEEPS_LOCK="${w.root}/rs.lock"\n${lines.join('\n')}\n`;
   const t0 = Date.now();
   const r = spawnSync('bash', ['-c', script], { env: { ...process.env, PATH: `${w.bin}:${process.env.PATH}` }, encoding: 'utf8', timeout: 20000 });
   return { r, took: Date.now() - t0 };
@@ -73,4 +75,19 @@ test('a hung triage holds only its chain: the next tick returns at once and the 
   assert.equal(w.calls().filter((c) => c === 'adhoc-staleness-flag.js').length, 1, 'still one chain');
   assert.equal(w.calls().includes('fix-signature-sweep.js'), true, 'fix-signature started although the chain is busy');
   wait(13000);   // let the fake scripts end so nothing is left running
+});
+
+test('the readmit sweeps launch line is defined, and the real line run twice returns at once and starts one copy', () => {
+  assert.match(text, /^READMIT_SWEEPS_LOCK=/m);
+  const w = world(2);
+  // slow stub readmit-sweeps.sh in the same folder the launch line resolves SCRIPT_DIR to
+  fs.writeFileSync(path.join(w.root, 'readmit-sweeps.sh'), `echo readmit-sweeps.sh >> "${w.log}"\nsleep 2\n`);
+  const readmit = lineOf('READMIT_SWEEPS_LOCK');
+  assert.ok(readmit, 'readmit-sweeps launch line');
+  const { r, took } = run(w, [readmit, readmit]);   // two ticks
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(took < 2000, `two readmit launches returned in ${took} ms while the stub sleeps 2 s`);
+  wait(900);
+  assert.deepEqual(w.calls(), ['readmit-sweeps.sh'], 'one readmit-sweeps copy started, no second copy');
+  wait(1600);
 });

@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // A cloud worker reviews before it drafts (cloud_take_review in scripts/agent-manager-common.sh, called from the local-worker.sh tick): an item in queue/review/ with no live claim
 // is reviewed first, by ONE `review-runner.sh reviewer-<gpu> --once`; a review that is already claimed, no review at all, `reviews: false`, a non-cloud worker, a dial-off lane and a
@@ -245,4 +246,66 @@ test('lane review: when the runner finds nothing to review (exit 0) the lane car
   const pt = p.tick('worker-cloud3', { AGENT_MANAGER_PINNED_LANES_DIR: pins, AGENT_MANAGER_LANE_DOES_REVIEW: 'true', AGENT_MANAGER_LANE_REVIEW_RUNNER: p.env.AGENT_MANAGER_CLOUD_REVIEW_RUNNER });
   assert.equal(pt.status, 0, pt.stderr);
   assert.equal(p.calls().length, 0, 'a pinned cloud lane reviews nothing, with the switch on too');
+});
+
+// --- a free cloud lane reviews a waiting CRITICAL item of another registered project before it drafts (critical list: src/critical-state.js) ---
+function critSandbox() {
+  const s = sandbox();
+  const B = path.join(s.root, 'B');
+  for (const d of ['pending', 'adhoc', 'drafting', 'review', 'blocked', 'done']) fs.mkdirSync(path.join(B, 'queue', d), { recursive: true });
+  fs.mkdirSync(path.join(s.root, 'repoB'), { recursive: true });
+  fs.writeFileSync(path.join(B, 'task-domains.json'), '{}');
+  fs.writeFileSync(s.env.AGENT_MANAGER_PROJECTS_PATH, JSON.stringify([
+    { repoRoot: path.join(s.root, 'repoA'), pipelineDir: s.A, domainsPath: path.join(s.A, 'task-domains.json'), label: 'A' },
+    { repoRoot: path.join(s.root, 'repoB'), pipelineDir: B, domainsPath: path.join(B, 'task-domains.json'), label: 'B' },
+  ]));
+  fs.mkdirSync(path.join(s.A, 'instances'), { recursive: true });
+  const item = { type: 'feature', id: 'feat-crit', setAt: '2026-12-22T00:00:00Z', setBy: 'operator-ui' };
+  fs.writeFileSync(path.join(s.A, 'instances', 'critical-state.json'), JSON.stringify({ ...item, items: [item] }));
+  const log = path.join(s.root, 'crit-runner.log');
+  const runner = path.join(s.root, 'crit-runner.sh');
+  fs.writeFileSync(runner, `#!/bin/bash\necho "$* | PIPE=\${AGENT_MANAGER_PIPELINE_DIR:-}" >> "${log}"\nexit 10\n`, { mode: 0o755 });
+  const put = (id, body = {}) => fs.writeFileSync(path.join(B, 'queue', 'review', `${id}.json`), JSON.stringify({ id, ...body }));
+  const tick = (extra = {}) => s.tick('worker-cloud3', { AGENT_MANAGER_CLOUD_REVIEW_RUNNER: runner, ...extra });
+  const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []);
+  return { s, B, put, tick, calls };
+}
+
+test('critical cross-project: a free cloud lane reviews a critical item of another project, in that project', () => {
+  const c = critSandbox();
+  c.put('crit1', { featureSlug: 'feat-crit' });
+  const t = c.tick();
+  assert.equal(t.status, 10, t.stderr);
+  assert.equal(c.calls().length, 1);
+  assert.match(c.calls()[0], /^reviewer-cloud3 --once \| PIPE=.*\/B$/);
+});
+
+test('critical cross-project: a non-critical item of another project is left alone', () => {
+  const c = critSandbox();
+  c.put('other1');
+  const t = c.tick();
+  assert.equal(t.status, 0, t.stderr);
+  assert.equal(c.calls().length, 0);
+});
+
+test('critical cross-project: an item another reviewer has claimed is skipped', () => {
+  const c = critSandbox();
+  c.put('crit1', { featureSlug: 'feat-crit' });
+  const d = path.join(c.s.A, 'instances', 'review-claims', 'crit1.json.d');
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'owner'), `${process.pid} reviewer`);
+  const t = c.tick();
+  assert.equal(t.status, 0, t.stderr);
+  assert.equal(c.calls().length, 0);
+});
+
+test('critical cross-project: a lane pinned to a draft does only that draft', () => {
+  const c = critSandbox();
+  c.put('crit1', { featureSlug: 'feat-crit' });
+  const pins = path.join(c.s.root, 'pins');
+  fs.mkdirSync(pins);
+  fs.writeFileSync(path.join(pins, 'worker-cloud3.json'), '{"taskId":"t","laneId":"worker-cloud3"}');
+  const t = c.tick({ AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  assert.equal(t.status, 0, t.stderr);
+  assert.equal(c.calls().length, 0);
 });

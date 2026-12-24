@@ -26,10 +26,58 @@ const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
+const { assertOwnsPlan } = require('./adhoc-root-check.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
 const GIT_TIMEOUT_MS = gitTimeoutMs();   // AGENT_MANAGER_GIT_TIMEOUT_MS overrides the 60 s default
+
+// Same pattern as src/lib/draft-context.js:332
+const BUILD_CHOICE_RE = /`[^`]+`|\boption\s+[0-9]*[A-Z0-9]\b|\b[\w-]+\.(?:js|jsx|ts|py|sh|json|html|css|md)\b/i;
+
+// Returns true when the question is a build choice (matches BUILD_CHOICE_RE) and we
+// should ask the model to choose rather than escalating to a human. Only allowed when
+// blockerType is 'design-question' or absent, and no stop pattern matches.
+function askBackAllowed(question, blockerType) {
+  if (blockerType && blockerType !== 'design-question') {
+    return false;
+  }
+  if (!BUILD_CHOICE_RE.test(question)) {
+    return false;
+  }
+  const stopPatterns = [
+    /money|cost/i,
+    /delet.*data|remov.*data/i,
+    /outsid.*system|extern.*servic/i,
+    /product.*behaviou/i,
+    /weaken.*check/i,
+    /chang.*exist.*test/i,
+    /miss.*prerequisit/i,
+  ];
+  for (const pattern of stopPatterns) {
+    if (pattern.test(question)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Builds a note to send back to the model when a build choice is detected. Quotes the
+// question and gives instructions to choose, including the stop list.
+function buildChoiceNote(question) {
+  const quoted = `"${question}"`;
+  const instructions = 'You are building this task. Choose one option and proceed. Do not ask a human for a design decision.';
+  const stopList = [
+    'Do not ask about: money or cost',
+    'Do not ask about: deleting or removing data',
+    'Do not ask about: outside system or external service',
+    'Do not ask about: product behaviour',
+    'Do not ask about: weakening a check',
+    'Do not ask about: changing an existing test',
+    'Do not ask about: missing prerequisite',
+  ].join('\n');
+  return `${quoted}\n\n${instructions}\n\nStop patterns:\n${stopList}`;
+}
 
 const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
 function runGit(args, cwd) {
@@ -141,7 +189,7 @@ const RERUN_NOT_A_QUESTION_RE = /\bno (?:open |real |actual )?(?:design )?(?:que
 // -- a generic infra-error line -- and was retried twice for nothing, then escalated
 // with 'escalated to a human after exhausting redraft retries' (reject-retry-check.js)
 // with no sign of the real reason. The BLOCKER-TYPE line is written by the local model
-// (BLOCKER_TYPE_RE below: design-question | budget-exhausted | infra-error).
+// (BLOCKER_TYPE_RE below: design-question | budget-exhausted | infra-error | missing-prerequisite).
 //
 // A sentence that merely mentions 'needs-clarification' inside quoted task text is NOT
 // a stop -- strip quoted sections first to avoid false positives.
@@ -177,6 +225,13 @@ function detectPrerequisiteStop(text) {
   return null;
 }
 
+// The blocker a BLOCKER-TYPE: missing-prerequisite answer states: the text after the tag line, else the tag line itself (trimmed to 600 chars).
+function statedBlocker(text) {
+  const m = /BLOCKER-TYPE:\s*missing-prerequisite\b[^\n]*\n?([\s\S]*)/i.exec(text);
+  const after = m ? String(m[1]).trim() : '';
+  return (after || String(text).trim()).slice(0, 600);
+}
+
 // 2026-09-08, root-caused live (autodecomp-...-04-system-and-project-js): the model's own
 // summary said plainly "not a design question -- a pass-budget overrun," but it neither
 // matched RERUN_NOT_A_QUESTION_RE's wording (worded "not a design question," not "no
@@ -199,6 +254,23 @@ function detectPrerequisiteStop(text) {
 // Fields are trimmed to the limits requested by the task (300 args, 600 error/finalText,
 // 2000 history-detail). `finalText` is the model's last text response (or empty string
 // if none); `lane` is the worker/lane id; `sandbox` is the sandbox state line.
+// True when one toolCallLog entry is a failed call: an error on the entry, or a result object that carries a text `error` (a refused path, an unknown tool, a thrown handler).
+function toolCallFailed(entry) {
+  if (!entry) return false;
+  if (entry.error) return true;
+  const r = entry.result;
+  return !!(r && typeof r === 'object' && !Array.isArray(r) && typeof r.error === 'string' && r.error);
+}
+
+// The error text of the LAST tool call when that call failed, else ''. A refusal such as 'root is not an accessible repo' is evidence of a missing or misdirected target.
+function lastToolFailureText(toolCallLog) {
+  const log = Array.isArray(toolCallLog) ? toolCallLog : [];
+  const last = log[log.length - 1];
+  if (!toolCallFailed(last)) return '';
+  const raw = last.error || (last.result && last.result.error);
+  return typeof raw === 'string' ? raw : String((raw && raw.message) || '');
+}
+
 function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   const trim = (s, max) => {
     if (s == null) return '';
@@ -214,8 +286,11 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   const argsRaw = last && last.args != null ? last.args : '';
   const argsStr = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw);
   const resultRaw = last && (last.error || last.result || last.output);
+  // A failed tool call is { error: '...' } (src/local-tool-client.js); anything else is a result. Only a failure is stored as an error: a listing or a match list is a result,
+  // however the model then tagged the pass (2026-12-17: 6 of 9 first builds tagged infra-error had a successful last call, logged as 'a tool/environment failure').
+  const toolFailed = toolCallFailed(last);
   let errorTail = '';
-  if (resultRaw != null) {
+  if (resultRaw != null && toolFailed) {
     if (typeof resultRaw === 'string') {
       errorTail = resultRaw;
     } else if (resultRaw.message) {
@@ -231,13 +306,15 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
     tool: toolName,
     args: trim(argsStr, 300),
     error: trim(errorTail, 600),
+    toolFailed,
+    ...(toolFailed || resultRaw == null ? {} : { result: trim(typeof resultRaw === 'string' ? resultRaw : JSON.stringify(resultRaw), 300), note: 'the last tool call succeeded' }),
     finalText: finalTextTrimmed,
     lane: lane == null ? null : String(lane),
     sandbox: sandbox == null ? null : String(sandbox),
   };
 }
 
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
 // the agent's own report may in fact show the failure is NOT a tool/environment fault
@@ -267,6 +344,8 @@ const MISSING_TARGET_SIGNALS = [
   /not registered as an accessible root/i,
   /is not accessible from this session/i,
   /list_roots returned only the primary root/i,
+  /is not an accessible (repo|root)\b/i,
+  /not inside any accessible (repo|root)\b/i,
 ];
 
 function detectMissingTargetReport(summary) {
@@ -398,7 +477,8 @@ function formatSubTaskProposalsForReview(subTasks) {
     .map((t, i) => {
       const dep = Number.isInteger(t.after) ? ` (after piece ${t.after + 1})` : '';
       const files = Array.isArray(t.files) && t.files.length ? `\n   Files: ${t.files.join(', ')}` : '';
-      return `${i + 1}. ${t.title}${dep}\n   ${t.rawText}${files}`;
+      const covers = Array.isArray(t.covers) ? `\n   Covers parent acceptance lines: ${t.covers.length ? t.covers.join(', ') : 'none'}` : '';
+      return `${i + 1}. ${t.title}${dep}\n   ${t.rawText}${files}${covers}`;
     })
     .join('\n');
 }
@@ -443,7 +523,21 @@ function agenticWorktreePaths(taskId, projectLabel) {
 // fresh. Returns { ok: true } or { ok: false, reason }. See adhoc-agentic-draft.js's own
 // original comments (2026-08-25 incidents) for why the pre-cleanup is unconditional and
 // why `fs.rmSync` is needed on top of `git worktree remove`.
-function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName) {
+// Config key (new): `adhocAnchorPaths` on the top-level config, an array of repo-relative paths that must exist in a fresh adhoc worktree.
+// Optional: when absent or not an array, no anchor check runs.
+function configuredAdhocAnchorPaths() {
+  let cfg;
+  try { cfg = getConfig(); } catch (e) {
+    // No pipeline config (e.g. AGENT_MANAGER_REPO_ROOT unset): no anchor list, so the check is skipped rather than crashing the worktree setup.
+    console.warn('createAdhocWorktree: no config for adhocAnchorPaths, skipping anchor check:', e.message);
+    return undefined;
+  }
+  const v = cfg.adhocAnchorPaths;
+  return Array.isArray(v) ? v : undefined;
+}
+
+// `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
+function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
@@ -481,6 +575,13 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
     runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${mainBranch}`], resolvedRepoRoot);
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
+  }
+  // Anchor check: the fresh worktree must contain the plan's anchor files, or it is the wrong repo. Runs before any dependency copy. The worktree is
+  // left in place for inspection. nonRetryable: the claim path blocks without counting a retry.
+  const resolvedAnchors = anchorPaths !== undefined ? anchorPaths : configuredAdhocAnchorPaths();
+  if (Array.isArray(resolvedAnchors) && resolvedAnchors.length) {
+    const owns = assertOwnsPlan({ worktreeDir, anchorPaths: resolvedAnchors });
+    if (!owns.ok) return { ok: false, reason: `anchor check failed: worktree does not own plan paths: ${owns.missing.join(', ')}`, nonRetryable: true };
   }
   // A private copy of the repo's installed node_modules, so a JS/TS draft can really run tsc / build / tests (see lib/draft-sandbox.js). Never
   // fails the worktree: without it the draft simply has no toolchain, exactly as before.
@@ -572,6 +673,9 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   if (!prep.ok) return { succeeded: false, reason: prep.reason };
 
   try {
+    // The commit the draft starts from, for task.firstBuild (first-build.js).
+    try { task._draftBaseSha = runGit(['rev-parse', 'HEAD'], worktreeDir).trim(); } catch (e) { console.warn('[agentic-draft] could not read the draft base commit', e.message); }
+
     // Continuation / carried-work: put the earlier pass's landed edits on disk before the model starts (see applyPartialDiff).
     let partialDiff = null;
     if (typeof task.priorPartialDiff === 'string' && task.priorPartialDiff.trim()) {
@@ -670,18 +774,24 @@ function resolveNoResolutionForced(ctx) {
   // the pass spent its turns, the forced final turn produced NO text, and either edits landed that no diff captured or a partial diff exists. That is the same
   // budget exhaustion the explicit BLOCKER-TYPE: budget-exhausted path handles, not a question for a human. Same ladder: a partial diff continues (bounded by
   // MAX_AGENTIC_CONTINUATIONS), otherwise flag the exhaustion (sticky, which also unlocks RESOLUTION: decompose for a leaf) and requeue as a retryable block.
-  if (!String(summary || '').trim()) {
+  // 2026-12-13: a final turn that ignored the demand for a RESOLUTION: line but left a partial diff is the same cut-off, not a question (11 of the
+  // first-attempt failures 2026-12-06..13 were parked for a person this way).
+  const cutOffWithDiff = !!(result && result.forcedSummaryNonCompliant && capturedDiff);
+  // 2026-12-14 (work-queue HUB0001-09): a pass the model's CONTEXT stopped (13 of 35 turns used) is not out of turns, and running the same size again fills the context
+  // again, so it is never continued: it takes the exhaustion path below, which flags the piece for a split (sticky turnBudgetExhaustedBefore) and says why.
+  const byContext = !!(result && result.forcedSummaryReason === 'context');
+  if (!String(summary || '').trim() || cutOffWithDiff) {
     const continuations = Number(task.agenticContinuationCount) || 0;
-    if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
+    if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS && !byContext) {
       task.agenticContinuationCount = continuations + 1;
-      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn produced no text; finish from the partial diff';
+      task.agenticContinuationNote = 'the pass ran out of turns and its forced final turn gave no resolution; finish from the partial diff';
       task.priorPartialDiff = capturedDiff;
       task.retryableDraftBlock = true;
       task.isAgenticContinuation = true;
       return {
         succeeded: true,
         blocked: true,
-        blockedReason: `Agentic implement pass ran out of turns with partial work and no final text -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
+        blockedReason: `Agentic implement pass ran out of turns with partial work and no resolution -- requeued as continuation ${task.agenticContinuationCount}/${MAX_AGENTIC_CONTINUATIONS}`,
         ...meta,
         capturedDiff,
       };
@@ -692,7 +802,9 @@ function resolveNoResolutionForced(ctx) {
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass ran out of turns and its forced final turn produced no text -- budget exhaustion, not a design question; requeued for a smaller scope',
+      blockedReason: byContext
+        ? 'Agentic implement pass stopped because its context filled up (not because it ran out of turns) -- not a design question; requeued to be split into smaller pieces, not run again at the same size'
+        : 'Agentic implement pass ran out of turns and its forced final turn gave no resolution -- budget exhaustion, not a design question; requeued for a smaller scope',
       ...meta,
       capturedDiff: undefined,
     };
@@ -861,7 +973,12 @@ function resolveNeedsHuman(ctx) {
   // a prerequisite stop bypasses that entirely because retrying would just reproduce
   // the same stop (the prerequisite hasn't been satisfied).
   // BLOCKER_TYPE_RE is checked before the prerequisite check (it is authoritative).
-  const prereqStop = BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary);
+  // 2026-12-14 (work-queue HUB0001-06): a pass tagged BLOCKER-TYPE: missing-prerequisite (code, a file or an earlier piece the task needs is not on this branch yet) takes
+  // the same route, with the model's stated blocker as the reason; it is not an infra-error and carries no infraErrorDetail.
+  const taggedType = (BLOCKER_TYPE_RE.exec(summary) || [])[1];
+  const prereqStop = taggedType && taggedType.toLowerCase() === 'missing-prerequisite'
+    ? statedBlocker(summary)
+    : (BLOCKER_TYPE_RE.test(summary) ? null : detectPrerequisiteStop(summary));
   if (prereqStop) {
     task.blockedStage = 'needs-clarification';
     task.blockedReason = prereqStop;
@@ -893,6 +1010,24 @@ function resolveNeedsHuman(ctx) {
     const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
     const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
     if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    if (premature) {
+      task.prematureStopCount = (Number(task.prematureStopCount) || 0) + 1;
+      appendHistoryEvent(task, 'premature-budget-stop', { taskId: task.id, count: task.prematureStopCount, round: continuations });
+      if (task.prematureStopCount >= 2) {
+        const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- premature budget tags are capped at 2 and are not requeued again; needs a human`;
+        task.blockedStage = 'needs-clarification';
+        task.blockedReason = prematureLimitReason;
+        return {
+          succeeded: true,
+          blocked: true,
+          blockedStage: 'needs-clarification',
+          blockedReason: prematureLimitReason,
+          ...meta,
+          capturedDiff: undefined,
+          needsClarification: true,
+        };
+      }
+    }
     const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       if (!premature) task.agenticContinuationCount = continuations + 1;
@@ -946,7 +1081,7 @@ function resolveNeedsHuman(ctx) {
   // remove the infra-error retry path for genuine tool/environment faults -- those keep
   // flowing through unchanged.
   if (blockerType === 'infra-error') {
-    const missingTarget = detectMissingTargetReport(summary);
+    const missingTarget = detectMissingTargetReport(summary) || detectMissingTargetReport(lastToolFailureText((result && result.toolCallLog) || []));
     if (missingTarget) {
       task.blockedStage = 'needs-clarification';
       task.blockedReason = `Agentic implement pass tagged BLOCKER-TYPE: infra-error but the agent's own report shows the target is missing or misdirected: ${missingTarget}`;
@@ -988,11 +1123,16 @@ function resolveNeedsHuman(ctx) {
     task.infraErrorDetail = detail;
     const logLine = `[infra-error] ${task.id}: ${detail.tool || 'null'} -> ${detail.error || detail.note || 'no tool call'}`;
     console.error(logLine);
-    appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- a tool/environment failure, not a design question, requeued for a clean retry — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
+    // No tool call failed (the last one succeeded): say so, with the pass's own report, instead of calling it a tool/environment failure. The retry is unchanged.
+    const noFailure = !detail.toolFailed && detail.note === 'the last tool call succeeded';
+    const infraWhat = noFailure
+      ? `but no tool call failed (the last, ${detail.tool}, succeeded); its report: ${String(summary || '').replace(/\s+/g, ' ').trim().slice(0, 300)} -- not a design question, requeued for a clean retry`
+      : '-- a tool/environment failure, not a design question, requeued for a clean retry';
+    appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error ${infraWhat} — infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
     return {
       succeeded: true,
       blocked: true,
-      blockedReason: 'Agentic implement pass tagged BLOCKER-TYPE: infra-error -- a tool/environment failure, not a design question, requeued for a clean retry',
+      blockedReason: `Agentic implement pass tagged BLOCKER-TYPE: infra-error ${infraWhat}`,
       ...meta,
       capturedDiff: undefined,
     };
@@ -1369,6 +1509,9 @@ module.exports = {
   SELF_DECLARED_PARTIAL_SCOPE_RE, fileSelfDeclaredPartialScopeFollowUp,
   detectPrerequisiteStop,
   detectMissingTargetReport,
+  buildInfraErrorDetail,
+  lastToolFailureText,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
+  BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,
 };

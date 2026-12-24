@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The real machine-wide slot (AGENT_MANAGER_CRITICAL_STATE_DIR, set in agent-manager.env) must never be read or written by a test run.
 delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
@@ -1739,6 +1740,91 @@ test('critical: a critical feature puts every task of that feature first, in the
   assert.equal(cloud.includes('e-feature-capped.json'), false, 'critical does not override the cloud pass cap');
 });
 
+// --- FF-17: the whole critical list orders the claim, item by item, ahead of premium ---
+const { criticalRank, compareCriticalRank } = require('./critical-state.js');
+
+test('FF-17: criticalRank gives the index of the covering item; compareCriticalRank never yields NaN', () => {
+  const list = [{ type: 'task', id: 'task-a' }, { type: 'task', id: 'HUB0042' }, { type: 'feature', id: 'feature-x' }];
+  assert.equal(criticalRank({ id: 'task-a' }, list), 0);
+  assert.equal(criticalRank({ id: 'piece-1', hubPieceOf: 'HUB0042' }, list), 1, 'a hub piece takes its listed hub\'s rank');
+  assert.equal(criticalRank({ id: 'f-1', featureSlug: 'feature-x' }, list), 2);
+  assert.equal(criticalRank({ id: 'other' }, list), Infinity);
+  assert.equal(criticalRank({ id: 'task-a' }, []), Infinity);
+  assert.equal(criticalRank({ id: 'task-a' }, null), Infinity);
+  assert.equal(criticalRank({ id: 'task-a' }, { type: 'task', id: 'task-a' }), 0, 'a single item is a list of one');
+  assert.equal(compareCriticalRank(Infinity, Infinity), 0);
+  assert.equal(compareCriticalRank(1, 1), 0);
+  assert.equal(compareCriticalRank(0, 1), -1);
+  assert.equal(compareCriticalRank(2, Infinity), -1);
+  assert.equal(compareCriticalRank(Infinity, 0), 1);
+});
+
+test('FF-17: two listed items are claimed in list order, both ahead of premium', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-second', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'c-plain', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'd-first', { source: 'adhoc', humanQueued: true });
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const base = { lanes: [{ id: 'worker-3090' }], graceMs: 0, instancesDir };
+  const list = [{ type: 'task', id: 'd-first' }, { type: 'task', id: 'b-second' }];
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: list }), ['d-first.json', 'b-second.json', 'a-premium.json', 'c-plain.json']);
+  // list order, not queue order: swapping the list swaps the two
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: [list[1], list[0]] }), ['b-second.json', 'd-first.json', 'a-premium.json', 'c-plain.json']);
+  const audit = fs.readFileSync(path.join(instancesDir, 'critical-claim-audit.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(audit[0].critical, 'task d-first', 'the audit names the item covering the head row');
+});
+
+test('FF-17: a listed feature\'s tasks come out one after another, between the items listed around it', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-feat-1', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'b-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'c-feat-2', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'd-listed-last', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'e-feat-3', { source: 'adhoc', humanQueued: true, featureSlug: 'feature-a' });
+  writeTask(pendingDir, 'f-listed-first', { source: 'adhoc', humanQueued: true });
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const criticalState = [{ type: 'task', id: 'f-listed-first' }, { type: 'feature', id: 'feature-a' }, { type: 'task', id: 'd-listed-last' }];
+  const order = pickClaimableTasks(pendingDir, 'worker-3090', { lanes: [{ id: 'worker-3090' }], graceMs: 0, instancesDir, criticalState });
+  assert.deepEqual(order, ['f-listed-first.json', 'a-feat-1.json', 'c-feat-2.json', 'e-feat-3.json', 'd-listed-last.json', 'b-premium.json']);
+});
+
+test('FF-17: a hub piece of a listed task sorts with that item\'s rank', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-piece', { source: 'adhoc', humanQueued: true, hubPieceOf: 'parent-task' });
+  writeTask(pendingDir, 'c-first', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'd-plain', { source: 'adhoc', humanQueued: true });
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const criticalState = [{ type: 'task', id: 'c-first' }, { type: 'task', id: 'parent-task' }];
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { lanes: [{ id: 'worker-3090' }], graceMs: 0, instancesDir, criticalState }), ['c-first.json', 'b-piece.json', 'a-premium.json', 'd-plain.json']);
+});
+
+test('FF-17: an empty list or a missing file leaves the order unchanged; the list on disk is read whole', () => {
+  const pendingDir = setupPending();
+  writeTask(pendingDir, 'a-premium', { source: 'adhoc', humanQueued: true, premiumPriority: true });
+  writeTask(pendingDir, 'b-plain', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'c-two', { source: 'adhoc', humanQueued: true });
+  writeTask(pendingDir, 'd-one', { source: 'adhoc', humanQueued: true });
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-instances-'));
+  const base = { lanes: [{ id: 'worker-3090' }], graceMs: 0, instancesDir };
+  const before = pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: null });
+  assert.deepEqual(before, ['a-premium.json', 'b-plain.json', 'c-two.json', 'd-one.json']);
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', { ...base, criticalState: [] }), before, 'empty list');
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-state-dir-'));
+  const prev = process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+  process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = stateDir;
+  try {
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', base), before, 'missing file');
+    // project: null = already looked up, so the read does no project scan
+    const items = [{ type: 'task', id: 'd-one', setAt: null, setBy: 'operator-ui', project: null }, { type: 'task', id: 'c-two', setAt: null, setBy: 'operator-ui', project: null }];
+    fs.writeFileSync(path.join(stateDir, 'critical-state.json'), JSON.stringify({ ...items[0], items }));
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-3090', base), ['d-one.json', 'c-two.json', 'a-premium.json', 'b-plain.json'], 'every listed item on disk, in list order');
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR; else process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = prev;
+  }
+});
+
 // --- review queue claimability (merge reviewers into workers, HUB1090-01): AGENT_MANAGER_LANE_DOES_REVIEW === 'true' lets queue/review/ items join the claim candidates ---
 const writeRank = require('./feature-rank.js').writeRankMap;
 
@@ -1876,4 +1962,82 @@ test('LOCAL_WORKER_PIN_ONLY=1 with a waiting pin returns only that task', () => 
     else process.env.AGENT_MANAGER_PINNED_LANES_DIR = prevPinnedLanes;
     fs.rmSync(pinnedLanesDir, { recursive: true, force: true });
   }
+});
+
+// --- the cloud pass cap audit is cheap: written once per task, lane and pass count, never read back (2026-12-13: it was 41 MB and read per capped task) ---
+test('cloud pass cap audit: several capped tasks give one line each per lane however many ticks run, and the log is never read back', () => {
+  const pendingDir = setupPending();
+  const instancesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-instances-'));
+  for (const id of ['a-capped', 'b-capped', 'c-capped']) writeTask(pendingDir, id, { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(3) });
+  writeTask(pendingDir, 'd-fresh', { source: 'adhoc', humanQueued: true });
+  const lanes = [{ id: 'worker-3090' }, { id: 'worker-cloud2', cloud: true }, { id: 'worker-cloud3', cloud: true }];
+  const opts = { lanes, graceMs: 0, instancesDir };
+  const log = path.join(instancesDir, 'cloud-pass-cap-audit.log');
+  const lines = () => capAudit(instancesDir).map((e) => `${e.taskId} ${e.lane} ${e.passes}`);
+  const realRead = fs.readFileSync;
+  let logReads = 0;
+  fs.readFileSync = function (p, ...rest) { if (p === log) logReads += 1; return realRead.call(fs, p, ...rest); };
+  try {
+    for (let tick = 0; tick < 3; tick += 1) {
+      assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud2', opts), ['d-fresh.json']);
+      assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud3', opts), ['d-fresh.json']);
+    }
+    assert.equal(logReads, 0, 'the audit log is never read on a claim check');
+  } finally { fs.readFileSync = realRead; }
+  const once = ['worker-cloud2', 'worker-cloud3'].flatMap((lane) => ['a-capped', 'b-capped', 'c-capped'].map((id) => `${id} ${lane} 3`));
+  assert.deepEqual(lines().sort(), once.sort());
+
+  writeTask(pendingDir, 'b-capped', { source: 'adhoc', humanQueued: true, draftAttempts: capAttempts(4) });
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  assert.deepEqual(lines().slice(6), ['b-capped worker-cloud2 4'], 'another pass is a new decision, recorded once');
+
+  // Unreadable record of what was written: the decision is recorded again and the claim answer does not change.
+  fs.writeFileSync(path.join(instancesDir, 'cloud-cap-seen', 'worker-cloud2.json'), 'not json');
+  assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-cloud2', opts), ['d-fresh.json']);
+  pickClaimableTasks(pendingDir, 'worker-cloud2', opts);
+  assert.equal(lines().length, 7 + 3);
+  assert.equal(fs.readdirSync(path.join(instancesDir, 'cloud-cap-seen')).filter((n) => n.endsWith('.tmp')).length, 0);
+});
+
+// Critical-borrow tick (AGENT_MANAGER_CRITICAL_BORROW_TICK=true, set by local-worker.sh on the borrowed tick): only critical work is offered.
+describe('critical-borrow tick offers only critical work', () => {
+  let savedBorrow;
+  beforeEach(() => { savedBorrow = process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK; });
+  afterEach(() => {
+    if (savedBorrow === undefined) delete process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK;
+    else process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = savedBorrow;
+  });
+
+  test('variable set and only ordinary tasks waiting: nothing is returned', () => {
+    process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = 'true';
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'adhoc', humanQueued: true });
+    writeTask(pendingDir, 'ord-2', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [] }), []);
+  });
+
+  test('variable set, a critical piece and ordinary tasks waiting: the critical piece is returned', () => {
+    process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = 'true';
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'adhoc', humanQueued: true });
+    writeTask(pendingDir, 'crit-1', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [{ type: 'task', id: 'crit-1' }] }), ['crit-1.json']);
+  });
+
+  test('variable set: a task of a listed feature counts as critical and is returned', () => {
+    process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK = 'true';
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'trouble_log' });
+    writeTask(pendingDir, 'feat-1', { source: 'trouble_log', featureSlug: 'sign-in' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [{ type: 'feature', id: 'sign-in' }] }), ['feat-1.json']);
+  });
+
+  test('variable unset: the critical piece still sorts first and ordinary tasks are still offered', () => {
+    delete process.env.AGENT_MANAGER_CRITICAL_BORROW_TICK;
+    const pendingDir = setupPending();
+    writeTask(pendingDir, 'ord-1', { source: 'adhoc', humanQueued: true });
+    writeTask(pendingDir, 'crit-1', { source: 'trouble_log' });
+    assert.deepEqual(pickClaimableTasks(pendingDir, 'worker-1', { criticalState: [{ type: 'task', id: 'crit-1' }] }), ['crit-1.json', 'ord-1.json']);
+  });
 });

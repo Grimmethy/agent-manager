@@ -24,8 +24,10 @@ that the thing to remove.)
    { "gpu": "rx580", "ollamaUrl": "http://100.96.112.78:11434", "model": "qwen3-vl:8b-instruct",
      "taskClasses": ["brain_dump_sort", "change_review"] }
    ```
-3. **Restart the pipeline** (`launch.sh`) so the lane is started. The watchdog only restarts lanes that already have a heartbeat; a lane that has
-   never run is started by `launch.sh`. Lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
+3. **Wait one watchdog tick** (`ORC_TICK_SECS`, 60 s). `src/dead-process-check.js` starts every defined lane and `reviewer-<gpu>` that has no heartbeat
+   file, with the same env `launch.sh` would give it, and writes a `lane-reconcile` line to `pipeline-history.log`. It starts nothing while the
+   pipeline is stopped or `lanes.json` is malformed; `AGENT_MANAGER_LANE_HOTPLUG=off` turns this off (then restart with `launch.sh`). It does not
+   stop lanes, and lane env is frozen when a worker launches, so editing `lanes.json` never changes a running lane.
 4. Check the Workers tab shows the new `worker-<gpu>` lane with a recent heartbeat.
 
 ## Entry fields
@@ -40,6 +42,7 @@ that the thing to remove.)
 | `numCtx` | no | whole number 2048..131072: the one `num_ctx` this lane's calls use. **Set it for any card smaller than the 24 GB ones**: the pipeline pins `49152` (sized for the 3090/P40) and an 8 GB card cannot hold that next to an 8B model. Measured on an RX 580 8 GB, qwen3-vl:8b: `49152` -> 10.6 tok/s at 80% GPU; `16384` -> 26.2 tok/s at 100% GPU (with a q8 KV cache; f16 KV: 8.0 tok/s at `49152`). It is exported as `AGENT_MANAGER_LANE_NUM_CTX` to that lane's processes only |
 | `numBatch` | no | whole number 32..8192: the `num_batch` (prompt-processing batch) this lane's calls use, exported as `AGENT_MANAGER_LANE_NUM_BATCH` to that lane only. Absent = Ollama's default. Measured on the RX 580 (qwen3-vl:8b, Vulkan, q8 KV, 4.4k-token prompt): default 26 tok/s prompt processing (169 s before the first token); **1024 -> 178 tok/s (26 s)** with generation unchanged at 25 tok/s; 2048 -> 177 tok/s but generation halves to 13; 256 -> 34. Flash attention and the q8 KV cache are NOT the cause (f16 KV was slower on both) |
 | `taskClasses` | no for cloud lanes, yes for script lanes | allowlist of task **source** names (`brain_dump_sort`, `change_review`, `observability_review`, `staleness_audit`, ...). Ollama lanes: absent = claims any task. **Cloud lanes: allowlist optional**: absent or `null` = any task source; a non-empty array is an allowlist. **Script lanes still require** a non-empty array (absent or `null` skips the entry). If present as an array it must be non-empty |
+| `profession` | no | slug matching `^[a-z0-9-]+$`: the profession group this lane is shown under on the Workers tab. Absent = the lane gets no profession row; nothing else changes |
 | `reviews` | no | cloud lanes only, optional boolean, default `true`. Carried on the lane object (`reviews`); absent on script and Ollama lanes. A non-boolean value drops the entry with a warning. Nothing reads it yet |
 | `preempt` | no | `always` \| `age-gated` \| `never` (default `never`): whether an interactive chat turn may kill this lane's in-flight call. Only the host lane is `always`: the chat takes over the host GPU only |
 | `tier` | no | positive number, billions of parameters. Defaults to the size parsed from `model` (`qwen3-vl:8b-instruct` -> 8); set it when the tag carries no size. Capability routing only compares tiers; a lane with an unknown tier is never reserved around |
@@ -47,6 +50,18 @@ that the thing to remove.)
 | `reviewer` | no | `true` also runs a **review daemon** on this lane's GPU (`reviewer-<gpu>`, `scripts/review-runner.sh`), so its three CONFIRM/DENY votes go to this lane's Ollama instead of queueing behind the host GPU. Default `false`. The host lane always has the plain `reviewer`; the legacy P40 lane (not in the registry) opts in with `AGENT_MANAGER_P40_REVIEWER=true` in `agent-manager.env`. Needs a pipeline restart. See "Review daemons" below |
 | `provider` | no | `ollama` (default), `cloud` or `script`. A **cloud lane** points at the cloud-providers gateway instead of a GPU and takes an optional `taskClasses` allowlist (see the `taskClasses` row; absent = any task source); it also requires `preempt` `never`, cannot have `reviewer: true`, and ignores `numCtx` / `numBatch`. Billing is the subscription adapter only (`claude-subscription` provider, no API key); the dial (`src/cloud-dial.js`) controls how many cloud lanes run. See `docs/agents/cloud-lane.md` A **script lane** (`script`, 2026-11-02) runs a script handler instead of a model: it is bounded like a cloud lane (non-empty `taskClasses`, `preempt` `never`, no reviewer, `numCtx`/`numBatch` ignored), `model` is optional (default `script`), and `ollamaUrl` is the service the script talks to; it is never health-probed, Forge-leased or offered to chat. |
 | `slow` | no | `true` for a categorically slower endpoint (the P40 is the model case): longer per-call timeout ceiling and watchdog zombie threshold, so a slow-but-alive lane is not killed mid-call. Default `false` |
+
+## Preliminary size check and Haiku lanes
+
+The preliminary size check runs before a draft and may split a too-large task. It is decided per lane by the lane's `model`:
+
+- **Haiku-family lanes skip it.** A lane whose model starts with `AGENT_MANAGER_SIZE_CHECK_SKIP_MODEL_PREFIX` (default `claude-haiku`) drafts the task whole. The match is a prefix match on the model string, not a substring or lane-name match, so a local model whose name merely contains "haiku" is still checked.
+- **Local lanes keep the check.**
+- **`AGENT_MANAGER_PRELIMINARY_DECOMPOSE=false`** still turns the check off for every lane.
+- **The split after a failed or too-large attempt still applies** to Haiku lanes. The skip covers only the preliminary check, so a redo after a rejected split still runs.
+- **Every skip is recorded** in `pipeline-history.log` as a `size-check-skipped` event with fields `taskId`, `laneId`, `model` and `reason`.
+
+The decision lives in `src/lib/size-check-policy.js` (`decideSizeCheck`). Until the draft gate calls it, the preliminary check still follows only the global switch, so this describes the target behavior.
 
 ## Behaviours worth knowing
 

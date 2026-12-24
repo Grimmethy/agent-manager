@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // rx580 FF-3: a lane whose model runs on another machine sees that machine's site-in-use pause through wok's node registry (src/host-pause.js), the
 // registry remembers when the pause began (src/node-registry.js pausedSince), lanes.json can name the host (src/lanes.js "node"), and a lane whose host is
 // paused claims nothing from the dispatch queue (src/dispatch-claim.js).
@@ -134,4 +135,81 @@ test('dispatchClaimNext gives a lane whose model host is paused nothing, and lea
   } finally {
     if (prev === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = prev;
   }
+});
+
+// Owner 2026-12-23: a site-traffic node pause (a website visitor) holds only lanes whose model runs on the node; a cloud lane keeps claiming. Every other
+// pause holds every lane. The lane's tick asks src/worker-switch.js isDisabled (scripts/agent-manager-common.sh worker_switched_off), so that is the claim gate.
+function laneEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'host-pause-lanes-'));
+  const file = path.join(dir, 'lanes.json');
+  fs.writeFileSync(file, JSON.stringify([{ gpu: 'cloud', provider: 'cloud', ollamaUrl: 'http://127.0.0.1:7450', model: 'claude-haiku-5-5' }]));
+  return { HOME: '/nonexistent-home', AGENT_MANAGER_LANES_PATH: file, AGENT_MANAGER_LOCAL_GPU: '3090', AGENT_MANAGER_DISABLED_WORKERS_DIR: path.join(dir, 'switch') };
+}
+
+test('a site-traffic node pause: the cloud lane claims, the local lane does not', () => {
+  const { setPause, isDisabled } = require('./worker-switch.js');
+  const env = laneEnv();
+  setPause('node', { source: 'site-traffic', reason: 'site in use', ttlMin: 10 }, env, NOW);
+  assert.equal(isDisabled('worker-cloud', env, NOW + 1000), false, 'cloud lane keeps working');
+  assert.equal(isDisabled('worker-3090', env, NOW + 1000), true, 'local lane holds');
+  assert.equal(isDisabled('worker-unknown', env, NOW + 1000), true, 'a lane that cannot be looked up holds');
+});
+
+test('a manual, backstop or source-less node pause and a global pause hold every lane', () => {
+  const { setPause, clearPause, isDisabled } = require('./worker-switch.js');
+  for (const source of [undefined, 'operator', 'dashboard', 'site-backstop']) {
+    const env = laneEnv();
+    setPause('node', { source }, env, NOW);
+    assert.equal(isDisabled('worker-cloud', env, NOW + 1000), true, `cloud holds under ${source}`);
+    assert.equal(isDisabled('worker-3090', env, NOW + 1000), true, `local holds under ${source}`);
+  }
+  const env = laneEnv();
+  setPause('node', { source: 'site-traffic' }, env, NOW);
+  setPause('global', { source: 'operator' }, env, NOW);
+  assert.equal(isDisabled('worker-cloud', env, NOW + 1000), true, 'a global pause still holds the cloud lane');
+  clearPause('global', env);
+  assert.equal(isDisabled('worker-cloud', env, NOW + 1000), false);
+});
+
+test('pauseHoldsLane: false only for site-traffic with a cloud lane; a lookup that throws holds', () => {
+  const { pauseHoldsLane, nodePauseHolds, setPause } = require('./worker-switch.js');
+  const cloud = { id: 'worker-cloud', cloud: true };
+  const local = { id: 'worker-3090', local: true };
+  assert.equal(pauseHoldsLane({ source: 'site-traffic' }, cloud), false);
+  assert.equal(pauseHoldsLane({ source: 'site-traffic' }, local), true);
+  assert.equal(pauseHoldsLane({ source: 'site-traffic' }, null), true);
+  for (const m of [{ source: 'operator' }, { source: 'site-backstop' }, {}, 'junk']) assert.equal(pauseHoldsLane(m, cloud), true, JSON.stringify(m));
+  assert.equal(pauseHoldsLane(null, cloud), false, 'no pause holds nothing');
+  const env = laneEnv();
+  setPause('node', { source: 'site-traffic' }, env, NOW);
+  assert.equal(nodePauseHolds('worker-cloud', env, NOW + 1000, { laneById: () => { throw new Error('boom'); } }), true);
+});
+
+test('the lane message names the site-traffic pause only for a lane it holds', () => {
+  const { setPause } = require('./worker-switch.js');
+  const { switchMessage, OPERATOR_TEXT } = require('./worker-switch-message.js');
+  const env = laneEnv();
+  setPause('node', { source: 'site-traffic', reason: 'site in use' }, env, NOW);
+  assert.match(switchMessage('worker-3090', env, NOW + 1000), /^paused by the node pause \(site-traffic: site in use/);
+  assert.equal(switchMessage('worker-cloud', env, NOW + 1000), OPERATOR_TEXT);
+});
+
+test('the registry lends to a node paused only by site-traffic, not to one with any other or no pause source', () => {
+  const { pauseHoldsNodeWork } = registry;
+  assert.equal(pauseHoldsNodeWork({ paused: true, pauseSource: 'site-traffic' }), false);
+  assert.equal(pauseHoldsNodeWork({ paused: true, pauseSource: 'operator' }), true);
+  assert.equal(pauseHoldsNodeWork({ paused: true, pauseSource: 'site-backstop' }), true);
+  assert.equal(pauseHoldsNodeWork({ paused: true }), true, 'an older node without a source');
+  assert.equal(pauseHoldsNodeWork({ paused: false }), false);
+  assert.equal(pauseHoldsNodeWork(null), false);
+});
+
+test('a heartbeat stores pauseSource only while paused, and the rx580 host pause still sees a site-traffic pause', () => {
+  const env = nodesEnv(null);
+  registry.registerNode({ id: 'grimm', address: '', cores: 4 }, env);
+  registry.recordHeartbeat({ id: 'grimm', paused: true, pauseSource: 'site-traffic' }, env, NOW);
+  assert.equal(registry.loadNodes(env).grimm.pauseSource, 'site-traffic');
+  assert.equal(hostPause('grimm', env, NOW).node, 'grimm', 'the graphics card lane still yields');
+  registry.recordHeartbeat({ id: 'grimm', paused: false, pauseSource: 'site-traffic' }, env, NOW);
+  assert.equal(registry.loadNodes(env).grimm.pauseSource, undefined);
 });

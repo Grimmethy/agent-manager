@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Dispatch-queue mode of claimNext (FF-4/4a 5a, laneType 'node'). Uses node:test; no timers.
 const { test } = require('node:test');
@@ -111,15 +112,69 @@ test('unusable entries up to the per-call limit answer null and every one is giv
   } finally { w.restore(); }
 });
 
-test('only MAX_DISPATCH_TRIES entries are tried per call: a usable entry beyond them is left unclaimed', () => {
-  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
-  const ids = Array.from({ length: MAX_DISPATCH_TRIES }, (_, i) => `bad-${i}`).concat(['good']);
-  const w = world(ids, { good: {} });
+const PAST_CAP = () => ({ draftAttempts: [{ implement: {} }, { implement: {} }, { implement: {} }] });
+
+test('an unusable entry does not use up a try: 40 past-cap entries then a usable one lends the 41st', () => {
+  const ids = Array.from({ length: 40 }, (_, i) => `capped-${i}`).concat(['good']);
+  const recs = Object.fromEntries(ids.slice(0, 40).map((id) => [id, PAST_CAP()]));
+  recs.good = {};
+  const w = world(ids, recs);
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
   try {
-    assert.equal(claim(w), null);
-    const q = readQueue();
-    assert.equal(q.length, MAX_DISPATCH_TRIES + 1);
-    assert.deepEqual(q.map((e) => e.claimedBy), ids.map(() => undefined));
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 'good');
+    assert.equal(skipped.length, 40);
+    assert.ok(skipped.every((s) => s.reason === 'past-cloud-pass-cap'));
+    assert.equal(readQueue().find((e) => e.taskId === 'good').claimedBy, 'node-a');
+    assert.equal(readQueue().filter((e) => e.claimedBy !== undefined).length, 1);
+  } finally { w.restore(); }
+});
+
+test('a task pinned to the claimant past the cloud pass cap is lent after 40 capped entries', () => {
+  const ids = Array.from({ length: 40 }, (_, i) => `capped-${i}`).concat(['pinned']);
+  const recs = Object.fromEntries(ids.slice(0, 40).map((id) => [id, PAST_CAP()]));
+  recs.pinned = { ...PAST_CAP(), pinnedWorker: 'node-a' };
+  const w = world(ids, recs);
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 'pinned');
+    assert.equal(skipped.length, 40);
+  } finally { w.restore(); }
+});
+
+test('all entries unusable returns null, leaves the queue file unchanged and no entry leased to node-a', () => {
+  const w = world(['capped-a', 'capped-b', 'missing'], { 'capped-a': PAST_CAP(), 'capped-b': PAST_CAP() });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    const queueFile = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+    const before = fs.readFileSync(queueFile, 'utf8');
+    const skipped = [];
+    assert.equal(claim(w, { skipped }), null);
+    assert.equal(fs.readFileSync(queueFile, 'utf8'), before);
+    const counts = {};
+    for (const s of skipped) counts[s.reason] = (counts[s.reason] || 0) + 1;
+    assert.deepEqual(counts, { 'past-cloud-pass-cap': 2, 'record-missing': 1 });
+    assert.equal(w.rec('capped-a').leasedTo, undefined);
+    assert.equal(w.rec('capped-b').leasedTo, undefined);
+  } finally { w.restore(); }
+});
+
+test('a usable first entry: the record reader is called for the first entry only, not for the 3,000 entries behind it', () => {
+  const ids = Array.from({ length: 3001 }, (_, i) => `q-${i}`);
+  const w = world(ids, { 'q-0': {} });
+  const file0 = path.join(w.pipe, 'queue', 'pending', 'q-0.json');
+  const reads = [];
+  const lookup = (taskId) => {
+    reads.push(taskId);
+    return taskId === 'q-0' ? { pipelineDir: w.pipe, file: file0, record: JSON.parse(fs.readFileSync(file0, 'utf8')) } : null;
+  };
+  try {
+    const got = claim(w, { recordLookup: lookup });
+    assert.equal(got.task.id, 'q-0');
+    assert.deepEqual(reads, ['q-0']);
   } finally { w.restore(); }
 });
 
@@ -247,18 +302,37 @@ test('a task the node already holds is passed over without being claimed (no ski
 });
 
 test('a record that names its repo (generatedForRepoRoot) gets that repo\'s remote, so a project whose pipeline dir is not a git repo is claimable', () => {
-  const w = world(['t1'], { t1: { generatedForRepoRoot: '/repos/other-project' } });
+  const named = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-other-'));
+  const w = world(['t1'], { t1: { generatedForRepoRoot: named } });
   try {
     const asked = [];
-    const got = claim(w, { readRemote: (dir) => { asked.push(dir); return dir === '/repos/other-project' ? 'https://example.invalid/other.git' : null; } });
+    const got = claim(w, { readRemote: (dir) => { asked.push(dir); return dir === named ? 'https://example.invalid/other.git' : null; } });
     assert.equal(got.task.id, 't1');
-    assert.deepEqual(asked, ['/repos/other-project']);
-    assert.deepEqual(got.repo, { root: '/repos/other-project', remoteUrl: 'https://example.invalid/other.git' });
+    assert.deepEqual(asked, [named]);
+    assert.deepEqual(got.repo, { root: named, remoteUrl: 'https://example.invalid/other.git' });
+  } finally { w.restore(); }
+});
+
+test('a stored repo folder that does not exist here is ignored: the task is lent with the pipeline repo and its remote', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: path.join(os.tmpdir(), 'nc-missing-' + crypto.randomUUID()) } });
+  try {
+    const got = claim(w, { readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) });
+    assert.equal(got.task.id, 't1');
+    assert.deepEqual(got.repo, { root: w.pipe, remoteUrl: 'https://example.invalid/pipe.git' });
+  } finally { w.restore(); }
+});
+
+test('a stored repo folder that does not exist here and a pipeline repo with no remote: the task is skipped as no-remote', () => {
+  const w = world(['t1'], { t1: { generatedForRepoRoot: path.join(os.tmpdir(), 'nc-missing-' + crypto.randomUUID()) } });
+  try {
+    const skipped = [];
+    assert.equal(claim(w, { skipped, readRemote: () => null }), null);
+    assert.equal(skipped[0].reason, 'no-remote');
   } finally { w.restore(); }
 });
 
 test('without generatedForRepoRoot the pipeline dir is still the repo, and a named repo with no remote is still no-remote', () => {
-  const w = world(['t1'], { t1: { generatedForRepoRoot: '/repos/no-remote-here' } });
+  const w = world(['t1'], { t1: { generatedForRepoRoot: fs.mkdtempSync(path.join(os.tmpdir(), 'nc-named-')) } });
   try {
     const skipped = [];
     assert.equal(claim(w, { skipped, readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) }), null);
@@ -276,5 +350,69 @@ test('a blank generatedForRepoRoot counts as no name: the pipeline dir is the re
   try {
     const got = claim(w, { readRemote: (dir) => (dir === w.pipe ? 'https://example.invalid/pipe.git' : null) });
     assert.deepEqual(got.repo, { root: w.pipe, remoteUrl: 'https://example.invalid/pipe.git' });
+  } finally { w.restore(); }
+});
+
+test('a question is never offered to a node from the dispatch queue: given back, the next entry is taken', () => {
+  const w = world(['q1', 't2'], { q1: { source: 'role_question' }, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 't2');
+    assert.equal(skipped[0].reason, 'question-stays-on-primary');
+    assert.equal(readQueue().find((e) => e.taskId === 'q1').claimedBy, undefined);
+    assert.equal(w.rec('q1').leasedTo, undefined);
+  } finally { w.restore(); }
+});
+
+test('a question is never leased to a node, even when stamped for it: the next task is taken', () => {
+  const w = world([], { q1: { source: 'role_question', pinnedWorker: 'node-a' }, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { dispatchQueue: false, skipped });
+    assert.equal(got.task.id, 't2');
+    assert.ok(skipped.some((s) => s.taskId === 'q1' && s.reason === 'question-stays-on-primary'));
+    assert.equal(w.rec('q1').leasedTo, undefined);
+    assert.deepEqual(listLeases(w.env).map((l) => l.taskId), ['t2']);
+  } finally { w.restore(); }
+});
+
+// --- cloud pass cap on the dispatch branch: a node whose lanes are all cloud is not lent a task past the cap ---
+
+const AT_CAP = { draftAttempts: [{ implement: {} }, { implement: {} }, { implement: {} }] };
+
+test('cloud-only node: a task at the cloud pass cap is skipped with past-cloud-pass-cap and the next entry is lent', () => {
+  const w = world(['t1', 't2'], { t1: AT_CAP, t2: { draftAttempts: [{ implement: {} }] } });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 't2');
+    assert.deepEqual(skipped, [{ taskId: 't1', reason: 'past-cloud-pass-cap' }]);
+  } finally { w.restore(); }
+});
+
+test('cloud-only node: a task below the cloud pass cap is lent', () => {
+  const w = world(['t1'], { t1: { draftAttempts: [{ implement: {} }, { implement: {} }] } });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    assert.equal(claim(w).task.id, 't1');
+  } finally { w.restore(); }
+});
+
+test('cloud-only node with the cap switched off: a task at the cap is lent as today', () => {
+  const w = world(['t1'], { t1: AT_CAP });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  w.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = 'off';
+  try {
+    assert.equal(claim(w).task.id, 't1');
+  } finally { w.restore(); }
+});
+
+test('cloud-only node: a task stamped for it (carry) is lent even at the cloud pass cap', () => {
+  const w = world(['t1'], { t1: { ...AT_CAP, pinnedWorker: 'node-a' } });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    assert.equal(claim(w).task.id, 't1');
   } finally { w.restore(); }
 });

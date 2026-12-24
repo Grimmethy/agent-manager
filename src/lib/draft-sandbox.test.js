@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The draft sandbox's toolchain (2026-09-20, PF HUB0005-01): a private copy of node_modules in the worktree, and a deterministic strip of
 // plan-derived criteria that need a toolchain the sandbox does not have. Real git + real cp.

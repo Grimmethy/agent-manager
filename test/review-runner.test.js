@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 // FF-4/4a: review-runner.sh routes every queue-folder move and record write through
 // src/queue-owner.js. These tests exercise that owner against temp pipeline folders and
 // statically pin that the script no longer makes direct queue writes.

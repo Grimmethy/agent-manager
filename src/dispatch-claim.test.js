@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -493,4 +494,112 @@ test('skipTaskIds: a skipped entry is passed over unclaimed and the next one is 
   const got = dispatchClaimNext('worker-3090', 'ornith', Object.assign(opts(), { laneLookup: lookup, skipTaskIds: ['t-stuck'] }));
   assert.strictEqual(got.taskId, 't-next');
   assert.strictEqual(readQueue()[0].claimedBy, undefined);
+});
+
+// --- FF-40: task_stalled for urgent work a claim pass left behind (temp folders and an injected append only) ---
+const stallRecordFile = path.join(tmp, 'task-stalled-announced.json');
+const stallPipe = fs.mkdtempSync(path.join(tmp, 'stall-pipe-'));
+const stallProjects = [{ label: 'p', repoRoot: path.join(stallPipe, 'repo'), pipelineDir: stallPipe }];
+const stallHistory = () => fs.readFileSync(path.join(tmp, 'dispatch-queue-history.log'), 'utf8');
+const BELOW = 'passed over: below a task that is not critical or pinned';
+const SKIPPED = "passed over: on this lane's skip list";
+function stallOpts(sent, extra = {}) {
+  return Object.assign(opts(), {
+    projects: stallProjects,
+    criticalList: [],
+    pins: [],
+    append: (dir, ev) => { sent.push(ev); },
+  }, extra);
+}
+function resetStall() { fs.rmSync(stallRecordFile, { force: true }); }
+
+test('task_stalled: a critical task left behind while the lane takes other work is announced once', () => {
+  resetStall();
+  writeHeartbeat('worker-1', fresh);
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-plain' }), entry(['node'], { taskId: 'st-crit' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-crit' }] }));
+  assert.strictEqual(got.taskId, 'st-plain');
+  assert.deepStrictEqual(sent, [{ type: 'task_stalled', taskId: 'st-crit', stage: 'unclaimed', reason: BELOW }]);
+});
+
+test('task_stalled: a second pass with the same (taskId, reason) announces nothing', () => {
+  resetStall();
+  const sent = [];
+  const crit = [{ type: 'task', id: 'st-crit' }];
+  writeQueue([entry(['node'], { taskId: 'st-plain' }), entry(['node'], { taskId: 'st-crit' })]);
+  dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit }));
+  writeQueue([entry(['node'], { taskId: 'st-plain2' }), entry(['node'], { taskId: 'st-crit' })]);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit })).taskId, 'st-plain2');
+  assert.strictEqual(sent.length, 1);
+});
+
+test('task_stalled: a critical task an idle lane skips is announced with the skip-list reason', () => {
+  resetStall();
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-idle' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-idle' }], skipTaskIds: ['st-idle'] }));
+  assert.strictEqual(got, null);
+  assert.deepStrictEqual(sent, [{ type: 'task_stalled', taskId: 'st-idle', stage: 'unclaimed', reason: SKIPPED }]);
+});
+
+test('task_stalled: a changed reason or a moved task is announced again', () => {
+  resetStall();
+  writeHeartbeat('worker-9', fresh);
+  const sent = [];
+  const crit = [{ type: 'task', id: 'st-crit' }];
+  writeQueue([entry(['node'], { taskId: 'st-m1' }), entry(['node'], { taskId: 'st-crit' })]);
+  dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit }));
+  assert.strictEqual(sent.length, 1);
+  writeQueue([entry(['node'], { taskId: 'st-m2' }), entry(['node'], { taskId: 'st-crit' })]);
+  dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit, skipTaskIds: ['st-crit'] }));
+  assert.strictEqual(sent.length, 2);
+  assert.strictEqual(sent[1].reason, SKIPPED);
+  writeQueue([entry(['node'], { taskId: 'st-m3' }), entry(['node'], { taskId: 'st-crit', claimedBy: 'worker-9', claimedAt: fresh, takenAt: fresh })]);
+  dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit }));
+  assert.strictEqual(sent.length, 2, 'a claimed task is not left behind');
+  writeQueue([entry(['node'], { taskId: 'st-m4' }), entry(['node'], { taskId: 'st-crit' })]);
+  dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit }));
+  assert.strictEqual(sent.length, 3, 'the same task, moved and free again, is announced again');
+  assert.strictEqual(sent[2].reason, BELOW);
+});
+
+test('task_stalled: a throwing append leaves the claim unchanged, logs the failure and records nothing', () => {
+  resetStall();
+  const sent = [];
+  const crit = [{ type: 'task', id: 'st-f-crit' }];
+  writeQueue([entry(['node'], { taskId: 'st-f-plain' }), entry(['node'], { taskId: 'st-f-crit' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit, append: () => { throw new Error('disk full'); } }));
+  assert.strictEqual(got.taskId, 'st-f-plain');
+  assert.strictEqual(readQueue().find((e) => e.taskId === 'st-f-plain').claimedBy, 'worker-1');
+  assert.match(stallHistory(), /task_stalled not written \(st-f-crit\): disk full/);
+  writeQueue([entry(['node'], { taskId: 'st-f-next' }), entry(['node'], { taskId: 'st-f-crit' })]);
+  dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: crit }));
+  assert.strictEqual(sent.length, 1, 'the failed announcement was not recorded, so the next pass announces it');
+});
+
+test('task_stalled: an urgent entry taken while another urgent one waits announces nothing', () => {
+  resetStall();
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-u1' }), entry(['node'], { taskId: 'st-u2' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: [{ type: 'task', id: 'st-u1' }, { type: 'task', id: 'st-u2' }] }));
+  assert.strictEqual(got.taskId, 'st-u1');
+  assert.deepStrictEqual(sent, []);
+});
+
+test('task_stalled: premium priority alone announces nothing', () => {
+  resetStall();
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-p-plain' }), entry(['node'], { taskId: 'st-p', reason: 'premium priority' })]);
+  assert.strictEqual(dispatchClaimNext('worker-1', 'node', stallOpts(sent)).taskId, 'st-p-plain');
+  assert.deepStrictEqual(sent, []);
+});
+
+test('task_stalled: an unreadable critical list leaves the claim unchanged and announces nothing', () => {
+  resetStall();
+  const sent = [];
+  writeQueue([entry(['node'], { taskId: 'st-x-plain' }), entry(['node'], { taskId: 'st-x-crit' })]);
+  const got = dispatchClaimNext('worker-1', 'node', stallOpts(sent, { criticalList: () => { throw new Error('unreadable'); } }));
+  assert.strictEqual(got.taskId, 'st-x-plain');
+  assert.deepStrictEqual(sent, []);
 });

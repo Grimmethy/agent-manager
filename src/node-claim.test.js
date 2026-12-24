@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-claim.js claimNext(): global ranking across pending and adhoc, same-directory order,
 // no double claim, class filter, dependsOn gate, hub stickiness, stamped leasedTo with one ledger row,
@@ -362,17 +363,19 @@ test('requireRemote: a task whose project has no origin URL is skipped before an
 });
 
 test('requireRemote: a task that names its repo (generatedForRepoRoot) uses that repo\'s remote, not the pipeline dir\'s', () => {
-  const { pipe, pending, env } = setup();
-  writeTask(pending, 'named-repo-task', { generatedForRepoRoot: '/repos/separate-project' }, 100);
+  const { root, pipe, pending, env } = setup();
+  const separate = path.join(root, 'separate');
+  fs.mkdirSync(separate);
+  writeTask(pending, 'named-repo-task', { generatedForRepoRoot: separate }, 100);
   const asked = [];
   const r = claimNext({
     claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), skipped: [], requireRemote: true,
-    readRemote: (dir) => { asked.push(dir); return dir === '/repos/separate-project' ? 'git@github.com:org/separate.git' : ''; },
+    readRemote: (dir) => { asked.push(dir); return dir === separate ? 'git@github.com:org/separate.git' : ''; },
   });
   assert.ok(r, 'claimed although the pipeline dir itself has no remote');
   assert.strictEqual(r.task.id, 'named-repo-task');
-  assert.deepStrictEqual(r.repo, { root: '/repos/separate-project', remoteUrl: 'git@github.com:org/separate.git' });
-  assert.deepStrictEqual(asked, ['/repos/separate-project']);
+  assert.deepStrictEqual(r.repo, { root: separate, remoteUrl: 'git@github.com:org/separate.git' });
+  assert.deepStrictEqual(asked, [separate]);
 });
 
 test('requireRemote off (the default) still lends a task whose project has no origin URL', () => {
@@ -445,6 +448,7 @@ test('a task without generatedForRepoRoot in a split pipeline dir is claimed for
 test('generatedForRepoRoot still wins over the registered project', () => {
   const { root, pipe, pending, env } = setup();
   const named = path.join(root, 'named-repo');
+  fs.mkdirSync(named);
   env.AGENT_MANAGER_PROJECTS_PATH = projectsFile(root, [{ label: 'x', repoRoot: path.join(root, 'other'), pipelineDir: pipe }]);
   writeTask(pending, 'named-task', { generatedForRepoRoot: named }, 100);
   const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === named ? 'https://example.invalid/named.git' : '') });
@@ -499,4 +503,52 @@ test('a project registered under a symlinked pipeline path still matches (projec
   const r = claimNext({ claimant: 'node-a', pipelineDirs: [pipe], env, now: Date.now(), requireRemote: true, readRemote: (dir) => (dir === repo ? 'https://example.invalid/linked.git' : '') });
   assert.ok(r, 'the symlinked registration must match');
   assert.strictEqual(r.repo.root, repo);
+});
+
+// Cap check (HUB0617 / HUB0801): claimNext refuses to lend once a node holds its concurrency cap of outstanding leases.
+// Each test uses its own temp nodes dir (AGENT_MANAGER_NODES_DIR), so the real ledger is never touched.
+test('at cap: claimNext returns the cap reason and takes no new lease', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '2' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    const before = listLeases(capEnv).length;
+    const res = claimNext({ nodeId: 'grimm', env: capEnv, now, pipelineDirs: [] });
+    assert.equal(res.task, null);
+    assert.equal(res.reason, 'at cap: 2 of 2 leases held');
+    assert.equal(listLeases(capEnv).length, before);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('below cap: the guard does not fire (no cap reason returned)', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '3' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    assert.equal(claimNext({ nodeId: 'grimm', env: capEnv, now, pipelineDirs: [] }), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('no nodeId: the guard is skipped even when the ledger is over the cap', () => {
+  const { lendLease } = require('./lease-ledger.js');
+  const { root, env } = setup();
+  const now = 1000000;
+  const capEnv = { ...env, AGENT_MANAGER_NODE_MAX_OUTSTANDING: '2' };
+  try {
+    lendLease('task-a', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    lendLease('task-b', 'grimm', { ttlMs: 600000, now, env: capEnv });
+    assert.equal(claimNext({ nodeId: null, claimant: 'grimm', env: capEnv, now, pipelineDirs: [] }), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

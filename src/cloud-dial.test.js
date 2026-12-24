@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Run: node --test src/cloud-dial.test.js
 // Every test uses a private temp state file through AGENT_MANAGER_CLOUD_DIAL_PATH; nothing touches the real dial.

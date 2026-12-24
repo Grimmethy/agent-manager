@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for src/brain-dump-reconcile.js: the five reconciliation scenarios
 // (merged task actioned, non-merged unchanged, superseded handled, symbol-gone
