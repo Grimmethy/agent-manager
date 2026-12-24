@@ -8,7 +8,9 @@
     "merger": "dev-manager",
     "overseer": "dev-manager",
     "dev-manager": "ceo",
-    "ceo": "owner"
+    "ceo": "owner",
+    "cletus": "cletus-handler",
+    "cletus-handler": "ceo"
   },
   "noManager": "ceo",
   "top": "owner",

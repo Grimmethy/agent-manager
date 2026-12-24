@@ -56,6 +56,18 @@ test('a developer question is held by the dev manager, in pending/ with a dispat
   assert.strictEqual(saved.question.answer, null);
 });
 
+test('a role with no manager line is routed to the ceo and its gap is recorded; cletus is routed to its handler with no gap', () => {
+  const box = sandbox();
+  const gap = ask(box, { fromRole: 'unlisted-role' });
+  const savedGap = box.read('pending', gap.id);
+  assert.strictEqual(savedGap.question.holder, 'ceo');
+  assert.strictEqual(JSON.stringify(savedGap.history).split('chain-gap').length - 1, 1);
+  const cletus = ask(box, { fromRole: 'cletus' });
+  const savedCletus = box.read('pending', cletus.id);
+  assert.strictEqual(savedCletus.question.holder, 'cletus-handler');
+  assert.strictEqual(JSON.stringify(savedCletus.history).includes('chain-gap'), false);
+});
+
 test('with no worker registered nothing reaches pending/ or the dispatch queue', () => {
   const box = sandbox({ worker: false });
   const r = ask(box);
