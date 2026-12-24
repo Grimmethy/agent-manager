@@ -31,7 +31,7 @@ async function start(opts = {}) {
     req.on('error', reject);
     req.end(method === 'GET' ? undefined : data);
   });
-  return { env, token, sweeps, port, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
+  return { env, server, token, sweeps, port, post, auth: { Authorization: `Bearer ${token}` }, close: () => new Promise((r) => server.close(r)) };
 }
 
 test('a valid heartbeat is recorded and answered with ok, globalPause false and the server time', async () => {
@@ -553,26 +553,62 @@ test('an unreadable record is logged with its path and the other records are sti
   } finally { console.error = err; fs.rmSync(pipe, { recursive: true, force: true }); }
 });
 
-test('a claim whose connection closed while the settle pass ran lends nothing', async () => {
-  let release;
-  const gate = new Promise((r) => { release = r; });
-  const claims = [];
-  const s = await start({ server: { settleExpired: async () => { await gate; return { merged: [], renewed: [], released: [], blocked: [], failed: [] }; }, claimNext: (args) => { claims.push(args); return null; } } });
+// A node on the dispatch queue: the settle pass is held open by the gate; passes counts how many were started.
+async function startHeldPass() {
+  const held = { release: null, passes: 0, claims: 0 };
+  const gate = new Promise((r) => { held.release = r; });
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      settleExpired: async () => { held.passes += 1; await gate; return { merged: [], renewed: [], released: [], blocked: [], failed: [] }; },
+      claimNext: () => { held.claims += 1; return null; },
+    },
+  });
+  return { s, held };
+}
+
+test('a dispatch-queue claim is answered while the settle pass is still running', async () => {
+  const { s, held } = await startHeldPass();
   try {
-    const sock = await new Promise((resolve, reject) => {
-      const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers: { 'Content-Type': 'application/json', ...s.auth } });
-      req.on('error', () => {});
-      req.on('socket', (sk) => sk.once('connect', () => resolve(req)));
-      req.end(JSON.stringify({ id: 'grimm' }));
-    });
-    await new Promise((r) => setTimeout(r, 100));   // the request reached the server and waits on the settle pass
-    sock.destroy();
-    await new Promise((r) => setTimeout(r, 100));   // the server saw the close
-    release();
-    await new Promise((r) => setTimeout(r, 100));
+    const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(r.status, 200);
+    assert.equal(held.claims, 1);
+    assert.equal(held.passes, 1, 'the pass was started by the claim');
+    const state = await Promise.race([s.server.settleIdle().then(() => 'idle'), new Promise((res) => setTimeout(() => res('running'), 50))]);
+    assert.equal(state, 'running', 'the answer did not wait for the pass');
+  } finally { held.release(); await s.server.settleIdle(); await s.close(); }
+});
+
+test('two dispatch-queue claims during a running settle pass start exactly one more pass', async () => {
+  const { s, held } = await startHeldPass();
+  try {
+    for (let i = 0; i < 3; i += 1) await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.equal(held.claims, 3, 'every claim was answered');
+    assert.equal(held.passes, 1, 'no second pass while the first runs');
+    held.release();
+    await s.server.settleIdle();
+    assert.equal(held.passes, 2, 'both later claims share one more pass');
+  } finally { held.release(); await s.server.settleIdle(); await s.close(); }
+});
+
+test('a claim whose connection is already closed lends nothing', async () => {
+  const claims = [];
+  let refreshes = 0;
+  let serverSide = null;
+  const s = await start({ server: {
+    // pipelineDirs is called at the start of every claim: on the first claim the server's side of its connection is already closed
+    pipelineDirs: () => { refreshes += 1; if (refreshes === 2 && serverSide) serverSide.destroy(); return []; },
+    claimNext: (args) => { claims.push(args); return null; },
+  } });
+  s.server.on('connection', (sk) => { serverSide = sk; });
+  try {
+    const req = http.request({ host: '127.0.0.1', port: s.port, path: '/claim', method: 'POST', headers: { 'Content-Type': 'application/json', ...s.auth } });
+    req.on('error', () => {});
+    req.end(JSON.stringify({ id: 'grimm' }));
+    await new Promise((r) => setTimeout(r, 200));   // the request reached the server and its connection is closed by then
     assert.equal(claims.length, 0, 'claim was not called for a client that is gone');
     const again = await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.equal(again.status, 200);
     assert.equal(claims.length, 1, 'a later claim from the same node is served');
-  } finally { release(); await s.close(); }
+  } finally { await s.close(); }
 });

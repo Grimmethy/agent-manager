@@ -384,6 +384,17 @@ function createServer({
   const dispatchNodes = () => String(env.AGENT_MANAGER_NODE_DISPATCH || '').split(',').map((id) => id.trim()).filter(Boolean);
 
   const handleClaim = async (res, payload, registered) => {
+    try {
+      return await answerClaim(res, payload, registered);
+    } finally {
+      // after the answer, never awaited; a node whose pause idles its claim starts no pass
+      if (dispatchNodes().includes(payload.id) && !(registered && pauseHoldsNodeWork(registered))) {
+        requestSettlePass('claim').catch((e) => console.error('settle: claim pass failed', e));
+      }
+    }
+  };
+
+  const answerClaim = async (res, payload, registered) => {
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
@@ -394,7 +405,9 @@ function createServer({
     };
     // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
     if (registered && pauseHoldsNodeWork(registered)) return idle();
-    await requestSettlePass('claim');
+    // A lease-mode claim waits for the pass: claimNext expires an overdue lease itself, so the node must have been asked first. A node on the dispatch queue has no lease
+    // rows (src/node-claim.js claimFromDispatchQueue): its claim is answered from the current state and the pass runs after the answer (handleClaim).
+    if (!dispatchNodes().includes(payload.id)) await requestSettlePass('claim');
     // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
     if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {
       const cleanIds = (list, limit) => (Array.isArray(list) ? list.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, limit) : []);
@@ -407,7 +420,7 @@ function createServer({
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
-    // The node's connection can close while the settle pass above runs (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
+    // The node's connection can close while a lease-mode claim waits for the settle pass above (grimm gives a claim up after 30 s, 2026-12-10: three tasks were lent to a node that never got them
     // and sat on a one-hour lease). Nothing is lent to a client that is no longer there; the next claim asks again.
     if (res.destroyed || !res.socket || res.socket.destroyed) {
       console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
@@ -511,6 +524,8 @@ function createServer({
     }
   });
   server.armExistingLeases = armExistingLeases;
+  // Test seam: resolves when no settle pass is running.
+  server.settleIdle = () => inFlight || Promise.resolve();
   return server;
 }
 
