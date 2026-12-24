@@ -35,7 +35,7 @@ function link(text, name) {
   return `[${cell(text)}](${name})`;
 }
 
-function renderFolder(f, folders) {
+function renderFolder(f, folders, descriptions) {
   const out = [
     `# ${cell(f.path)}`, '',
     `Last written: ${stamp(f.last)}`, '',
@@ -62,6 +62,11 @@ function renderFolder(f, folders) {
       out.push(`| ${cell(path.basename(x.path))} | ${x.size} bytes | ${stamp(x.mtimeMs)} |`);
     }
   }
+  const described = f.files.filter((x) => descriptions && descriptions[x.path] && descriptions[x.path].line);
+  if (!f.repo && !f.bulk && described.length) {
+    out.push('', '## Descriptions', '');
+    for (const x of described) out.push(`- ${cell(path.basename(x.path))}: ${cell(descriptions[x.path].line)}`);
+  }
   void folders;
   return out.join('\n') + '\n';
 }
@@ -70,6 +75,9 @@ function renderFolder(f, folders) {
 // -> { machineName, pages: [{ folder, name, content }], unreachable: [folder paths], renderMachine(kept?) }
 // kept: [{ folder, keptFrom }] for pages a run could not write (see writeMachinePages).
 function buildMachinePages(entries, options = {}) {
+  // options.descriptions: { path: { line } } from machine-describe.js; options.counts: { described, waiting }. Both optional.
+  const descriptions = options.descriptions || null;
+  const counts = options.counts || null;
   const bulkExts = new Set((options.bulkExts || DEFAULT_BULK_EXTS).map((e) => e.toLowerCase()));
   const folders = new Map();
   const others = [];
@@ -131,7 +139,7 @@ function buildMachinePages(entries, options = {}) {
   const pages = [...folders.values()].map((f) => ({
     folder: f.path,
     name: pageName(f.path),
-    content: renderFolder(f, folders),
+    content: renderFolder(f, folders, descriptions),
   }));
 
   const renderMachine = (kept = []) => {
@@ -140,7 +148,8 @@ function buildMachinePages(entries, options = {}) {
     const out = [
       '# Machine', '',
       `Folders: ${folders.size}. Files: ${fileCount}. Last written: ${stamp(last)}.`,
-      `Unreachable folders: ${unreachable.length}.`, '',
+      `Unreachable folders: ${unreachable.length}.`,
+      ...(counts ? [`Described: ${counts.described}. Waiting: ${counts.waiting}.`] : []), '',
       '## Top-level folders', '',
       '| Folder | Folders | Files | Last written |', '| --- | --- | --- | --- |',
     ];
