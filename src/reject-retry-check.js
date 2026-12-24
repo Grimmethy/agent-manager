@@ -96,7 +96,7 @@ const READMIT_CLEAN_SLATE_FIELDS = [
   'retryableDraftBlock', 'turnBudgetExhausted', 'turnBudgetExhaustedBefore',
   'infraErrorRetry', 'infraErrorNote', 'prematureStopNote', 'adhocResolution', 'subTaskProposals', 'redoSplit',
   'priorRejectionFeedback', 'rawDiff', 'implementResponse', 'blockedReason', 'blockedStage', 'claimedAt',
-  'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff',
+  'isAgenticContinuation', 'agenticContinuationCount', 'agenticContinuationNote', 'priorPartialDiff', 'prematureStopCount',
   'adhocDiffSubstanceFeedback', 'adhocNoChangesClaimFeedback', 'premiseReadmitCount',
   '_prevBlockSignature',
   // 2026-09-22, root-caused live via pipeline-forensics-fix-ac-133: reviewInconclusive is
@@ -888,6 +888,14 @@ function rejectRetryCheck({ blockedDir, pendingDir, adhocDir, derivedDir, needsC
         continue;
       }
       if (blockSig !== null) task._prevBlockSignature = blockSig;
+      // 2026-12-23 (premature-stop loop): a budget tag that ends a pass early is counted on the task by agentic-draft-common.js (prematureStopCount).
+      // At the limit (2) the task takes the same exhausted path as a build that used its two continuations, instead of being requeued every sweep.
+      if (retryableDraftBlock && Number(task.prematureStopCount) >= 2) {
+        appendHistoryEvent(task, 'exhausted', `premature budget stop reached ${task.prematureStopCount} -- no further automatic continuation`);
+        handleExhaustion({ task, name, sourceDir, needsClarificationDir, deepDiveCoveragePath, brainDumpPath, ghostRoot, retryCount });
+        summary.exhausted++;
+        continue;
+      }
       if (retryCount >= MAX_LOCAL_REJECT_RETRIES && !isContinuation) {
         // Exhaustion policy (which sources escalate to a human vs stamp-and-stay, the
         // idempotency guards, ghost-debt filing, file move) extracted to the standalone
