@@ -138,3 +138,28 @@ test('the projects list gives each repo the folder its task records go into', (t
   const { registeredRepos } = require('./state.js');
   assert.deepStrictEqual(registeredRepos({ AGENT_MANAGER_PROJECTS_PATH: list }).map((r) => r.pipelineDir), ['/a-pipeline', undefined]);
 });
+
+test('a codebase map that is only in the checkout, not on origin, is still pending-map', async (t) => {
+  const w = world(t);
+  const origin = path.join(w.dir, 'origin-checkout-map.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  git(w.own, 'config', 'user.name', 't');
+  git(w.own, 'config', 'user.email', 't@example.invalid');
+  git(w.own, 'remote', 'add', 'origin', origin);
+  git(w.own, 'push', '-q', 'origin', 'main');
+  put(w.own, { [MAP_REL]: '# Codebase Map\n' });
+  const env = { ...w.env, WIKI_INDEX: 'on', WIKI_INDEX_ROLLOUT: 'on' };
+  const repos = [{ name: 'own', repoRoot: w.own, pipelineDir: path.join(w.dir, 'pipeline') }];
+  const out = await rollout({ env, repos, call: w.call });
+  assert.strictEqual(out.rows[0].reach.state, 'pending-map', JSON.stringify(out));
+});
+
+test('a repo with no origin counts its codebase map from its own folder, not pending-map', async (t) => {
+  const w = world(t);
+  put(w.own, { [MAP_REL]: '# Codebase Map\n' });
+  const env = { ...w.env, WIKI_INDEX: 'on', WIKI_INDEX_ROLLOUT: 'on' };
+  const repos = [{ name: 'own', repoRoot: w.own, pipelineDir: path.join(w.dir, 'pipeline') }];
+  const out = await rollout({ env, repos, call: w.call });
+  assert.ok(out.rows[0].reach, JSON.stringify(out));
+  assert.notStrictEqual(out.rows[0].reach.state, 'pending-map', JSON.stringify(out));
+});
