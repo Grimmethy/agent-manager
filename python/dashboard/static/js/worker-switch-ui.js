@@ -245,6 +245,12 @@ function wireWorkerRestartButtons(root) {
 // workerStopUi[lane] = { confirm: bool, taskId, busy, msg, ok } is kept here because renderWorkers replaces the card HTML.
 const workerStopUi = {};
 
+// The one inline confirm row shared by Stop and the reviewer restart (same span class, same go/cancel wiring in wireWorkerStopButtons). question is already escaped.
+function workerConfirmRowHtml(id, question, goButtonsHtml, cancelDis, wrap) {
+  return '<span class="worker-stop-confirm" ' + wrap + '><span class="meta" style="white-space:normal">' + question + '</span>' + goButtonsHtml
+    + '<button type="button" class="secondary worker-stop-cancel" data-instance-id="' + id + '"' + cancelDis + '>Cancel</button></span>';
+}
+
 function buildWorkerStopHtml(inst, ui) {
   const st = ui === undefined ? workerStopUi : ui;
   if (!inst) return '';
@@ -254,19 +260,24 @@ function buildWorkerStopHtml(inst, ui) {
   const cur = st && st[lane] ? st[lane] : {};
   const running = !!inst.currentTaskId && (inst.status === 'working' || inst.status === 'queued');
   const note = cur.msg ? '<span class="badge ' + (cur.ok ? 'ok' : 'warn') + ' worker-stop-note" style="white-space:normal">' + workerSwitchEsc(cur.msg) + '</span>' : '';
-  if (!running && !note) return '';
+  const isReviewer = lane === 'reviewer';
+  const restartOpen = isReviewer && cur.confirm && cur.mode === 'restart';
+  if (!running && !note && !isReviewer) return '';
   let body = '';
   const wrap = 'style="display:inline-flex; flex-wrap:wrap; gap:4px; max-width:100%; margin-top:4px"';
-  if (running && cur.confirm) {
+  if (restartOpen) {
+    body = workerConfirmRowHtml(id, 'Restart the reviewer? It restarts after its current review.',
+      '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-mode="restart">Restart reviewer</button>', '', wrap);
+  } else if (running && cur.confirm) {
     const dis = cur.busy ? ' disabled' : '';
-    body = '<span class="worker-stop-confirm" ' + wrap + '><span class="meta" style="white-space:normal">Stop ' + workerSwitchEsc(cur.taskId || inst.currentTaskId) + '? It goes back in the queue, no retry counted.</span>'
-      + '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="false"' + dis + '>Stop task</button>'
-      + (lane === 'reviewer' ? '' : '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="true"' + dis + '>Stop and archive</button>')
-      + '<button type="button" class="secondary worker-stop-cancel" data-instance-id="' + id + '"' + dis + '>Cancel</button></span>';
+    const goStop = '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="false"' + dis + '>Stop task</button>'
+      + (lane === 'reviewer' ? '' : '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="true"' + dis + '>Stop and archive</button>');
+    body = workerConfirmRowHtml(id, 'Stop ' + workerSwitchEsc(cur.taskId || inst.currentTaskId) + '? It goes back in the queue, no retry counted.', goStop, dis, wrap);
   } else if (running) {
     body = '<button type="button" class="secondary worker-stop-btn" data-instance-id="' + id + '" data-task-id="' + workerSwitchEsc(inst.currentTaskId)
       + '" title="Kills the call in flight now and puts the task back in the queue (no retry counted)." style="margin-top:4px">■ Stop</button>';
   }
+  if (isReviewer && !restartOpen) body += '<button type="button" class="secondary worker-restart-reviewer-btn" data-instance-id="' + id + '" title="Restarts the reviewer after its current review; the dead-process loop starts it again." style="margin-top:4px">↻ Restart reviewer</button>';
   return '<span class="worker-stop-box" data-instance-id="' + id + '" ' + wrap + '>' + body + note + '</span>';
 }
 
@@ -293,10 +304,34 @@ async function stopWorkerLane(instanceId, archive) {
   return ok;
 }
 
+async function restartReviewer(instanceId) {
+  let res;
+  let body = {};
+  try {
+    res = await fetch('/api/instances/reviewer/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    body = await res.json().catch(() => ({}));
+  } catch (e) {
+    workerStopUi[instanceId] = { confirm: false, busy: false, msg: 'Not restarted: the request did not reach the dashboard (' + e.message + ')', ok: false };
+    await renderWorkers();
+    return false;
+  }
+  const ok = res.ok && body.ok === true;
+  const text = ok
+    ? 'Restart sent (pid ' + body.pid + '): ' + (body.note || 'the reviewer restarts after its current review')
+    : (body.error || body.description || ('HTTP ' + res.status));
+  workerStopUi[instanceId] = { confirm: false, busy: false, msg: ok ? text : 'Not restarted: ' + text, ok };
+  showToast(ok ? text : 'Not restarted: ' + text, ok ? 'success' : undefined);
+  await renderWorkers();
+  return ok;
+}
+
 function wireWorkerStopButtons(root) {
   const setUi = (id, patch) => { workerStopUi[id] = { ...(workerStopUi[id] || {}), ...patch }; return renderWorkers(); };
   root.querySelectorAll('.worker-stop-btn').forEach((btn) => {
-    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: true, taskId: btn.dataset.taskId, msg: '' }); };
+    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: true, mode: 'stop', taskId: btn.dataset.taskId, msg: '' }); };
+  });
+  root.querySelectorAll('.worker-restart-reviewer-btn').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: true, mode: 'restart', msg: '' }); };
   });
   root.querySelectorAll('.worker-stop-cancel').forEach((btn) => {
     btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: false }); };
@@ -305,7 +340,8 @@ function wireWorkerStopButtons(root) {
     btn.onclick = (e) => {
       e.stopPropagation();
       btn.disabled = true;
-      stopWorkerLane(btn.dataset.instanceId, btn.dataset.archive === 'true');
+      if (btn.dataset.mode === 'restart') restartReviewer(btn.dataset.instanceId);
+      else stopWorkerLane(btn.dataset.instanceId, btn.dataset.archive === 'true');
     };
   });
 }

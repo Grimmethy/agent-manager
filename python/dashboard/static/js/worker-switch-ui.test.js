@@ -349,7 +349,7 @@ test('wireWorkerStopButtons: Stop opens the confirm row without a request, Cance
   stop.onclick({ stopPropagation() {} });
   await new Promise((r) => setImmediate(r));
   assert.equal(seen.length, 0);
-  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(workerStopUi["worker-3090"])', ctx)), { confirm: true, taskId: 't-1', msg: '' });
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(workerStopUi["worker-3090"])', ctx)), { confirm: true, mode: 'stop', taskId: 't-1', msg: '' });
   cancel.onclick({ stopPropagation() {} });
   await new Promise((r) => setImmediate(r));
   assert.equal(vm.runInContext('workerStopUi["worker-3090"].confirm', ctx), false);
