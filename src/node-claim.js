@@ -230,7 +230,34 @@ function stampFreshRecord(file, claimant) {
   return { ok: true, record: stamped };
 }
 
-function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord, releaseClaims = releaseOrphanedClaims }) {
+// The lanes folder: where the lanes of this core checkout write their instance files (<core checkout>/instances, the same folder sharedInstancesDir gives for this
+// checkout). The hand-out service runs without AGENT_MANAGER_PIPELINE_DIR, so dispatch-claim's own fallback (<queue dir>/instances) holds no lane files and every
+// lane claim looked dead (2026-12-24). Order: the caller's instancesDir, then AGENT_MANAGER_INSTANCES_DIR (env, then process.env), then <AGENT_MANAGER_PIPELINE_DIR>/instances
+// when a pipeline dir is configured, then the core checkout's folder.
+const CORE_INSTANCES_DIR = path.join(__dirname, '..', 'instances');
+function laneFolderFor(instancesDir, env) {
+  if (typeof instancesDir === 'string' && instancesDir.trim()) return instancesDir;
+  const set = String((env && env.AGENT_MANAGER_INSTANCES_DIR) || process.env.AGENT_MANAGER_INSTANCES_DIR || '').trim();
+  if (set) return set;
+  // A configured pipeline dir keeps the folder dispatch-claim used before (sharedInstancesDir of that dir).
+  const pipe = String((env && env.AGENT_MANAGER_PIPELINE_DIR) || process.env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
+  if (pipe) return path.join(pipe, 'instances');
+  return CORE_INSTANCES_DIR;
+}
+
+// Null when the lanes folder can be read, else the error code. A folder that does not exist holds no lane files and is judged as an empty one (as before);
+// any other error (EACCES, ENOTDIR, ...) means the lanes cannot be judged.
+function laneFolderError(dir) {
+  try {
+    fs.readdirSync(dir);
+    return null;
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    return (e && e.code) || String(e);
+  }
+}
+
+function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord, releaseClaims = releaseOrphanedClaims, instancesDir }) {
   // The same node rules as the lease path (premium knob, filtered pipeline dirs, classes, blocked twice, hub branches): the dispatch queue orders the work, it does not widen what a node may take.
   const filtered = new Set(filteredDirs(env));
   const allowedDomains = filterDomains(env);
@@ -250,11 +277,23 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   };
   // Release dead claims before the queue is read (the same rule and history line as the lane path), so a claim a lane left behind is visible to this node.
   // A failed release is logged and the claim goes on.
-  try {
-    releaseClaims({ now, env });
-  } catch (err) {
-    process.stderr.write(`node-claim: dead-claim release failed: ${err.message}\n`);
+  // Every call that judges a lane gets the lanes folder. When it cannot be read, no lane is judged in this request: the release is skipped and every claimed entry is
+  // passed to dispatchClaimNext as skipped, so no lane loses its claim; unclaimed entries are handed out as before. One line goes to the service log.
+  const laneDir = laneFolderFor(instancesDir, env);
+  const laneError = laneFolderError(laneDir);
+  if (laneError) {
+    process.stderr.write(`node-claim: lanes folder unreadable: ${laneDir} ${laneError}\n`);
+  } else {
+    try {
+      releaseClaims({ now, env, instancesDir: laneDir });
+    } catch (err) {
+      process.stderr.write(`node-claim: dead-claim release failed: ${err.message}\n`);
+    }
   }
+  const claimedIds = () => {
+    if (!laneError) return [];
+    try { return readQueue().filter((e) => e && e.claimedBy !== undefined).map((e) => e.taskId); } catch (e) { return []; }
+  };
   const heldSet = new Set(Array.isArray(held) ? held : []);
   // Ids judged this call (unusable, or passed over after a failed claim): never judged twice, and never offered to dispatchClaimNext again.
   const judged = new Set();
@@ -289,7 +328,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     // A claim that lands on another entry (a stale-claimed one the walk skipped) is given back and judged, and the claim is tried again for this same walked entry,
     // still counting against MAX_DISPATCH_TRIES. When the tries run out, the entry claimed last has been given back and null is returned.
     for (;;) {
-      const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged] });
+      const claimed = dispatchClaimNext(claimant, 'node', { now, env, instancesDir: laneDir, skipTaskIds: [...heldSet, ...judged, ...claimedIds()] });
       if (!claimed) return null;
       if (claimed.taskId === entry.taskId) break;
       dispatchRelease(claimed.taskId, claimant, { now, env });
@@ -319,12 +358,12 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   return null;
 }
 
-function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], dispatchQueue = false, recordLookup, releaseClaims } = {}) {
+function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), settle, readRemote = readRemoteUrl, requireRemote = false, skipped = [], held = [], dispatchQueue = false, recordLookup, releaseClaims, instancesDir } = {}) {
   if (!claimant) return null;
   // Dispatch-queue mode (laneType 'node'): claim the first usable 'node' entry from the dispatch queue and hand the node the REAL record, its repo and a leasedTo stamp.
   // Opt-in only (the registry passes it for the nodes it is told to serve from the queue). No lease row, no expireLeases, no lendLease: the claim lives on the queue entry and the node's heartbeat
   // (src/dispatch-claim.js), and src/dispatch-hold.js keeps the stamp from being healed while that claim is live.
-  if (dispatchQueue === true) return claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup, releaseClaims });
+  if (dispatchQueue === true) return claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup, releaseClaims, instancesDir });
   // Same owner id claimableOnNode uses: AGENT_MANAGER_NODE_ID, or 'wok' when unset.
   const ownerId = workerNode(env.AGENT_MANAGER_NODE_ID);
   // AGENT_MANAGER_NODE_STAMPED_ONLY (comma separated node ids, read from the registry's env): a claimant listed there is offered only the tasks stamped for it (pinnedWorker equals the
