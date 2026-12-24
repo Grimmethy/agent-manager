@@ -1175,6 +1175,10 @@ async function draftAdhocViaLocalAgenticWrite(task, {
         toolClientInitialized: true,
       });
     }
+    // Worker-infra-fault (HUB1288 3/3): a tool pass with no results is the worker's fault, not the task's -- tag it and keep it off the retry budget.
+    const { classifySession } = require('./infra-fault-detector.js');
+    const { tagWorkerInfraFault } = require('./tool-loop-audit.js');
+    tagWorkerInfraFault(verdict, classifySession);
     const giveUp = await runGiveUpSplit(task, verdict);
     if (giveUp) return giveUp;
     return verdict;

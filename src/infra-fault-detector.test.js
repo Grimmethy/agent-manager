@@ -59,6 +59,39 @@ test('TypeError: toolClientInitialized missing', () => {
   assert.throws(() => classifySession(r), /toolClientInitialized/);
 });
 
+test('tagWorkerInfraFault: worker-infra-fault tags the record and keeps it off the retry budget', () => {
+  const { tagWorkerInfraFault } = require('./tool-loop-audit.js');
+  const r = rec({ toolCallCount: 0, toolResultCount: 0, toolFailureReason: 'no-tool-results' });
+  assert.equal(tagWorkerInfraFault(r, classifySession), 'worker-infra-fault');
+  assert.equal(r.blockerType, 'worker-infra-fault');
+  assert.equal(r.blockerTag, 'BLOCKER-TYPE=worker-infra-fault');
+  assert.equal(r.countsAgainstRetryBudget, false);
+  assert.equal(r.workerHealthAlert.kind, 'worker-infra-fault');
+});
+
+test('tagWorkerInfraFault: normal and tools-disabled records are left untagged', () => {
+  const { tagWorkerInfraFault } = require('./tool-loop-audit.js');
+  const normal = rec();
+  assert.equal(tagWorkerInfraFault(normal, classifySession), 'normal');
+  assert.equal(normal.blockerType, undefined);
+  const off = rec({ toolsEnabled: false, toolClientInitialized: false, toolCallCount: 0, toolResultCount: 0 });
+  assert.equal(tagWorkerInfraFault(off, classifySession), 'tools-disabled-intentional');
+  assert.equal(off.blockerType, undefined);
+});
+
+test('continuation/retry: a pass that expected tools and got no results does not spend the retry budget', () => {
+  const { tagWorkerInfraFault } = require('./tool-loop-audit.js');
+  let budgetSpent = 0;
+  const charge = (r) => {
+    if (tagWorkerInfraFault(r, classifySession) === 'worker-infra-fault') return;
+    budgetSpent += 1;
+  };
+  charge(rec({ toolCallCount: 0, toolResultCount: 0, toolFailureReason: 'no-tool-results' }));
+  assert.equal(budgetSpent, 0);
+  charge(rec());
+  assert.equal(budgetSpent, 1);
+});
+
 test('TypeError: toolCallCount is a string', () => {
   assert.throws(() => classifySession(rec({ toolCallCount: '3' })), /toolCallCount/);
 });
