@@ -1064,6 +1064,28 @@ def _git_busy_response(step, exc, changed):
                     "reason": f"Git did not answer in time while {step} (`{cmd}` took longer than {exc.timeout:g} s; the machine is busy). {after}"}), 503
 
 
+# Files a reviewer daemon loads at startup. A merge that changes any of these leaves a running reviewer on the old code, so its lane is named in
+# restartNeeded. scripts/lib/*.sh: none of the reviewer scripts source a scripts/lib shell file (checked by grep), so none is listed.
+REVIEWER_LOADED_PATHS = frozenset({
+    "scripts/review-runner.sh",
+    "scripts/agent-manager-common.sh",
+    "scripts/orc-common.sh",
+    "scripts/wake-common.sh",
+})
+
+
+def _read_branch_changed_paths(repo_root, main_branch, branch):
+    """The paths this branch changes relative to main, read BEFORE the merge runs. Best-effort: a failure is logged and yields an empty set, so the
+    merge answer is still returned and no reviewer entry is added."""
+    from app import _run_git, logger
+    try:
+        out = _run_git(["diff", "--name-only", f"origin/{main_branch}...origin/{branch}"], repo_root)
+    except Exception as exc:  # noqa: BLE001 -- the merge itself must not depend on this read
+        logger.warning("Non-fatal: could not read the changed paths of %r before merging it: %s", branch, exc)
+        return set()
+    return {line.strip() for line in (out or "").splitlines() if line.strip()}
+
+
 @pipeline_1_more_bp.route("/api/git/branches/<path:branch>/merge", methods=["POST"])
 def api_git_merge_branch(branch):
     from app import get_active_repo_root, logger
@@ -1094,6 +1116,7 @@ def api_git_merge_branch(branch):
     except subprocess.TimeoutExpired as e:
         return _git_busy_response("checking the branch", e, changed=False)
 
+    changed_paths = _read_branch_changed_paths(repo_root, context["main_branch"], branch)
     try:
         _t_merge = time.monotonic()
         _execute_git_merge(context)
@@ -1157,6 +1180,9 @@ def api_git_merge_branch(branch):
 
     # Plugins the merge left behind; the UI offers the same Restart button for these.
     restart_available = list(restart_needed)
+    # A reviewer lane is named in restartNeeded only (not the Restart button list): its running process keeps the old code until restarted.
+    if changed_paths & REVIEWER_LOADED_PATHS:
+        restart_needed.append("reviewer")
 
     totalS = round(time.monotonic() - _t_start, 1)
 

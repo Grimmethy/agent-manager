@@ -100,5 +100,72 @@ class LaneRestartRouteTest(unittest.TestCase):
         self.assertFalse((self.inst / "worker-3090.restart").exists())
 
 
+class ReviewerRestartAfterMergeTest(unittest.TestCase):
+    """A merge that changes a file the reviewer loads names 'reviewer' in restartNeeded; an unrelated merge does not."""
+    BRANCH = "agent/zz-reviewer-restart-test"
+
+    def setUp(self):
+        import routes.pipeline_1_more as pm
+        self.pm = pm
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.changed = ""
+        self.git_error = None
+        self._patches = [
+            mock.patch.object(app, "get_active_repo_root", return_value=str(self.root)),
+            mock.patch("branch_projects.resolve_scope", return_value=None),
+            mock.patch.object(app, "_read_plugins_manifest", return_value=[]),
+            mock.patch.object(app, "_run_git", side_effect=self._fake_git),
+            mock.patch.object(pm, "_validate_and_authorize_merge", side_effect=self._fake_context),
+            mock.patch.object(pm, "_execute_git_merge", return_value=None),
+            mock.patch.object(pm, "_apply_post_merge_side_effects", return_value={"synced": True}),
+            mock.patch.object(pm, "_record_merge_in_task_file", return_value=None),
+            mock.patch.object(pm, "_record_merge_in_task_log", return_value=None),
+            # The main-push gate (main_push_rules.py) is covered by test_main_push_gate.py; this test is about restart naming, so it takes the
+            # documented, explicit bypass rather than fabricating a READY verdict record.
+            mock.patch.dict(os.environ, {"AGENT_MANAGER_ALLOW_UNGATED_MAIN_PUSH": "true"}),
+        ]
+        for p in self._patches:
+            p.start()
+        self.client = app.app.test_client()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _fake_git(self, args, cwd, timeout=30):
+        if self.git_error is not None:
+            raise self.git_error
+        return self.changed
+
+    def _fake_context(self, *args, **kwargs):
+        return {"match": {"branch": self.BRANCH, "title": "t"}, "main_branch": "main", "repo_root": self.root,
+                "scope": None, "fetchedAt": time.time(), "skippedWaivedPieces": []}
+
+    def _merge(self, changed):
+        self.changed = changed
+        resp = self.client.post(f"/api/git/branches/{self.BRANCH}/merge", json={})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        return resp.get_json()
+
+    def test_changed_shared_reviewer_script_names_the_reviewer(self):
+        body = self._merge("scripts/agent-manager-common.sh\n")
+        self.assertTrue(body["succeeded"])
+        self.assertIn("reviewer", body["restartNeeded"])
+        self.assertNotIn("reviewer", body["restartAvailable"])
+
+    def test_unrelated_change_does_not_name_the_reviewer(self):
+        body = self._merge("README.md\nscripts/local-worker.sh\n")
+        self.assertTrue(body["succeeded"])
+        self.assertNotIn("reviewer", body["restartNeeded"])
+
+    def test_unreadable_changed_paths_still_answers_the_merge(self):
+        self.git_error = RuntimeError("diff failed")
+        body = self._merge("")
+        self.assertTrue(body["succeeded"])
+        self.assertNotIn("reviewer", body["restartNeeded"])
+
+
 if __name__ == "__main__":
     unittest.main()
