@@ -234,14 +234,14 @@ function setCritical({ type, id, setBy, project }, pipelineDir, now = new Date()
 }
 
 // Remove the item with this id, or every item when no id is given. -> { ok: true, cleared: the first item removed, or null }.
-function clearCritical(pipelineDir, id) {
+function clearCritical(pipelineDir, id, by) {
   assertExplicitSlotDir(pipelineDir);
   const list = readCriticalList(pipelineDir);
   const keep = id ? list.filter((item) => item.id !== id) : [];
   const cleared = list.find((item) => !keep.includes(item)) || null;
   if (cleared || !id) writeList(keep, pipelineDir);
   // A clear that removed nothing changes nothing and is not logged. The slot is already changed when this line runs; a failed log throws to the caller.
-  if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: null });
+  if (cleared) logSlotChange(pipelineDir, { pid: process.pid, prevId: cleared.id, newId: keep[0] ? keep[0].id : null, setBy: by || null });
   return { ok: true, cleared };
 }
 
@@ -373,7 +373,7 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   }
   if (cmd === 'clear') {
     // cleared = the item removed (or null), remaining = every item still listed after the clear.
-    const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined);
+    const r = clearCritical(pipelineDir, arg && !arg.startsWith('--') ? arg : undefined, setBy);
     print({ ok: r.ok, cleared: r.cleared, remaining: readCriticalList(pipelineDir) });
     return 0;
   }

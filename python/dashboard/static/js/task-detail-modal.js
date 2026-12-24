@@ -534,7 +534,7 @@ async function wireTaskCriticalControl(task) {
       showError('');
       try {
         const res = state.action === 'clear'
-          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: task.id }) })
+          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: task.id, by: 'operator-ui' }) })
           : await fetch('/api/critical', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'task', id: task.id, by: 'operator-ui' }) });
         const data = await res.json().catch(() => ({}));
         if (res.status === 409) { showError(data.error || 'Refused: another task or feature is critical.'); draw(data.current || critical); return; }
