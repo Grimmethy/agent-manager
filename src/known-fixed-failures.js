@@ -479,6 +479,21 @@ const KNOWN_FIXED = [
     applies: (task) => !!task
       && /Ungrounded draft: the draft cites `[^`\n]+`, but (?:that name does not appear anywhere|neither that path nor its final segment)/.test(failureText(task)),
   },
+  {
+    // 2026-12-22: script lanes (worker-tuner / worker-uiconf, provider 'script') ran reviews against an OLLAMA_URL that is not a model server (GPU broker,
+    // dashboard): every vote failed 'Ollama HTTP 404' and the task was blocked as 'review call failed N times in a row' although the work was fine. Script
+    // lanes no longer review (lane_take_review / pickClaimableTasks) and such a 404 is held, not counted (src/review-call-failure.js). Re-admits only that
+    // block; a 404 that is Ollama saying the model is not pulled is a real failure and stays parked.
+    id: 'review-404-from-non-model-url',
+    fixedIn: 'agent-manager (script lanes never review; a review 404 from a non-model URL is held in review, 2026-12-22)',
+    description: 'a task blocked after its review calls failed with "Ollama HTTP 404" because the reviewer inherited a script lane OLLAMA_URL that is not a model server',
+    dirs: ['blocked', 'needs-clarification'],
+    applies: (task) => {
+      const t = failureText(task);
+      if (!/review call failed \d+ times in a row/.test(t)) return false;
+      try { return require('./review-call-failure.js').classifyReviewFailure(t, '').counts === false; } catch { return false; }
+    },
+  },
 ];
 
 // Pure helper: does this entry apply to the given scope? Defaults to 'parked' when the entry has no appliesScope.

@@ -86,3 +86,12 @@ test('review text: a failed call that names an outage still counts as one', () =
   assert.equal(reviewTextIsInfra('Reviewer rejected piece 2: it edits line 429 of src/foo.js'), false);
   assert.equal(reviewTextIsInfra(''), false);
 });
+
+test('host-unreachable transport codes classify as infra', () => {
+  assert.equal(classifyError({ code: 'EHOSTUNREACH' }), 'infra');
+  assert.equal(classifyError({ code: 'ENETUNREACH' }), 'infra');
+});
+
+test('a non-transport error with an unrelated code still classifies as content', () => {
+  assert.equal(classifyError({ code: 'EACCES' }), 'content');
+});

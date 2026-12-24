@@ -26,10 +26,58 @@ const { writeSideFindingInbox } = require('./side-finding.js');
 const { validPrerequisiteHubs } = require('./hub-prerequisites.js');
 const { validProposalFiles } = require('./proposal-files.js');
 const { listProjects } = require('./chat-projects.js');
+const { assertOwnsPlan } = require('./adhoc-root-check.js');
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const { gitTimeoutMs } = require('./lib/git-timeout.js');
 const GIT_TIMEOUT_MS = gitTimeoutMs();   // AGENT_MANAGER_GIT_TIMEOUT_MS overrides the 60 s default
+
+// Same pattern as src/lib/draft-context.js:332
+const BUILD_CHOICE_RE = /`[^`]+`|\boption\s+[0-9]*[A-Z0-9]\b|\b[\w-]+\.(?:js|jsx|ts|py|sh|json|html|css|md)\b/i;
+
+// Returns true when the question is a build choice (matches BUILD_CHOICE_RE) and we
+// should ask the model to choose rather than escalating to a human. Only allowed when
+// blockerType is 'design-question' or absent, and no stop pattern matches.
+function askBackAllowed(question, blockerType) {
+  if (blockerType && blockerType !== 'design-question') {
+    return false;
+  }
+  if (!BUILD_CHOICE_RE.test(question)) {
+    return false;
+  }
+  const stopPatterns = [
+    /money|cost/i,
+    /delet.*data|remov.*data/i,
+    /outsid.*system|extern.*servic/i,
+    /product.*behaviou/i,
+    /weaken.*check/i,
+    /chang.*exist.*test/i,
+    /miss.*prerequisit/i,
+  ];
+  for (const pattern of stopPatterns) {
+    if (pattern.test(question)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Builds a note to send back to the model when a build choice is detected. Quotes the
+// question and gives instructions to choose, including the stop list.
+function buildChoiceNote(question) {
+  const quoted = `"${question}"`;
+  const instructions = 'You are building this task. Choose one option and proceed. Do not ask a human for a design decision.';
+  const stopList = [
+    'Do not ask about: money or cost',
+    'Do not ask about: deleting or removing data',
+    'Do not ask about: outside system or external service',
+    'Do not ask about: product behaviour',
+    'Do not ask about: weakening a check',
+    'Do not ask about: changing an existing test',
+    'Do not ask about: missing prerequisite',
+  ].join('\n');
+  return `${quoted}\n\n${instructions}\n\nStop patterns:\n${stopList}`;
+}
 
 const { healAfterGitError, describeHeal } = require('./lib/git-empty-files.js');
 function runGit(args, cwd) {
@@ -475,7 +523,21 @@ function agenticWorktreePaths(taskId, projectLabel) {
 // fresh. Returns { ok: true } or { ok: false, reason }. See adhoc-agentic-draft.js's own
 // original comments (2026-08-25 incidents) for why the pre-cleanup is unconditional and
 // why `fs.rmSync` is needed on top of `git worktree remove`.
-function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName) {
+// Config key (new): `adhocAnchorPaths` on the top-level config, an array of repo-relative paths that must exist in a fresh adhoc worktree.
+// Optional: when absent or not an array, no anchor check runs.
+function configuredAdhocAnchorPaths() {
+  let cfg;
+  try { cfg = getConfig(); } catch (e) {
+    // No pipeline config (e.g. AGENT_MANAGER_REPO_ROOT unset): no anchor list, so the check is skipped rather than crashing the worktree setup.
+    console.warn('createAdhocWorktree: no config for adhocAnchorPaths, skipping anchor check:', e.message);
+    return undefined;
+  }
+  const v = cfg.adhocAnchorPaths;
+  return Array.isArray(v) ? v : undefined;
+}
+
+// `anchorPaths` (optional 5th argument) overrides the config key; undefined reads the config key.
+function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchName, anchorPaths) {
   try {
     runGit(['fetch', 'origin', mainBranch], resolvedRepoRoot);
   } catch (e) {
@@ -513,6 +575,13 @@ function prepareAdhocWorktree(resolvedRepoRoot, mainBranch, worktreeDir, branchN
     runGit(['worktree', 'add', worktreeDir, '-b', branchName, `origin/${mainBranch}`], resolvedRepoRoot);
   } catch (e) {
     return { ok: false, reason: `could not create adhoc scratch worktree: ${e.message}` };
+  }
+  // Anchor check: the fresh worktree must contain the plan's anchor files, or it is the wrong repo. Runs before any dependency copy. The worktree is
+  // left in place for inspection. nonRetryable: the claim path blocks without counting a retry.
+  const resolvedAnchors = anchorPaths !== undefined ? anchorPaths : configuredAdhocAnchorPaths();
+  if (Array.isArray(resolvedAnchors) && resolvedAnchors.length) {
+    const owns = assertOwnsPlan({ worktreeDir, anchorPaths: resolvedAnchors });
+    if (!owns.ok) return { ok: false, reason: `anchor check failed: worktree does not own plan paths: ${owns.missing.join(', ')}`, nonRetryable: true };
   }
   // A private copy of the repo's installed node_modules, so a JS/TS draft can really run tsc / build / tests (see lib/draft-sandbox.js). Never
   // fails the worktree: without it the draft simply has no toolchain, exactly as before.
@@ -941,6 +1010,24 @@ function resolveNeedsHuman(ctx) {
     const maxTurnsNum = Number(ctx.maxTurns) || Number(process.env.AGENT_MANAGER_LOCAL_AGENTIC_WRITE_MAX_TURNS) || 35;
     const premature = typeof turnsUsedNum === 'number' && turnsUsedNum < 0.8 * maxTurnsNum;
     if (premature) task.prematureBudgetTag = { turnsUsed: turnsUsedNum, maxTurns: maxTurnsNum };
+    if (premature) {
+      task.prematureStopCount = (Number(task.prematureStopCount) || 0) + 1;
+      appendHistoryEvent(task, 'premature-budget-stop', { taskId: task.id, count: task.prematureStopCount, round: continuations });
+      if (task.prematureStopCount >= 2) {
+        const prematureLimitReason = `Agentic implement pass stopped early a second time (premature-budget-stop: ${turnsUsedNum} of ${maxTurnsNum} turns) -- premature budget tags are capped at 2 and are not requeued again; needs a human`;
+        task.blockedStage = 'needs-clarification';
+        task.blockedReason = prematureLimitReason;
+        return {
+          succeeded: true,
+          blocked: true,
+          blockedStage: 'needs-clarification',
+          blockedReason: prematureLimitReason,
+          ...meta,
+          capturedDiff: undefined,
+          needsClarification: true,
+        };
+      }
+    }
     const prematureNote = premature ? ` (premature budget tag: ${turnsUsedNum} of ${maxTurnsNum} turns; not counted as a continuation)` : '';
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       if (!premature) task.agenticContinuationCount = continuations + 1;
@@ -1426,4 +1513,5 @@ module.exports = {
   lastToolFailureText,
   MISSING_TARGET_SIGNALS,
   detectPrematureStop, NO_TOOLS_CLAIM_RE,
+  BUILD_CHOICE_RE, askBackAllowed, buildChoiceNote,
 };

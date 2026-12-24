@@ -15,3 +15,5 @@ owner_notes_frozen: false
 ---
 
 <!-- TODO: document this module -->
+
+See [dashboard-nav.md](dashboard-nav.md) for the sidebar / phone navigation (section order, Quick select).

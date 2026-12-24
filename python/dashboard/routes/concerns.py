@@ -16,21 +16,23 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Blueprint, abort, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
 
 concerns_bp = Blueprint("concerns-bp", __name__)
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[3]
 _CLI = _PACKAGE_ROOT / "src" / "concern.js"
 _QUESTION_CLI = _PACKAGE_ROOT / "src" / "question.js"
+_RESPONSE_QUEUE_CLI = _PACKAGE_ROOT / "src" / "response-queue-cli.js"
 _TIMEOUT_S = 25
 _OWNER = "owner"
 # A question in one of these states cannot be changed now; the page shows why.
-_CONFLICTS = ("question: not open to change", "question: already answered")
+_CONFLICTS = ("question: not open to change", "question: already answered", "question: already closed")
 
 
-def _run(*args, cli=None, what="concern"):
+def _run(*args, cli=None, what="concern", pipeline_dir=None):
     env = dict(os.environ)
-    env["AGENT_MANAGER_PIPELINE_DIR"] = os.environ.get("AGENT_MANAGER_CONCERNS_DIR") or str(_PACKAGE_ROOT)
+    env["AGENT_MANAGER_PIPELINE_DIR"] = str(pipeline_dir or os.environ.get("AGENT_MANAGER_CONCERNS_DIR") or _PACKAGE_ROOT)
     try:
         done = subprocess.run(
             ["node", str(cli or _CLI), *args], capture_output=True, text=True,
@@ -57,6 +59,7 @@ def _body():
 @concerns_bp.errorhandler(400)
 @concerns_bp.errorhandler(403)
 @concerns_bp.errorhandler(409)
+@concerns_bp.errorhandler(502)
 @concerns_bp.errorhandler(500)
 def _json_error(error):
     return jsonify({"error": error.description}), error.code
@@ -91,8 +94,8 @@ def concerns_act(concern_id):
     return jsonify({"id": record["id"], "state": record["concern"]["state"], "role": record["concern"]["role"]})
 
 
-def _question(*args):
-    return _run(*args, cli=_QUESTION_CLI, what="question")
+def _question(*args, pipeline_dir=None):
+    return _run(*args, cli=_QUESTION_CLI, what="question", pipeline_dir=pipeline_dir)
 
 
 def _require_dashboard_page():
@@ -111,6 +114,21 @@ def questions_list():
     return jsonify({"questions": _question("list")})
 
 
+def _response_queue():
+    """The waiting questions in handling order, from src/response-queue-cli.js. Any failure is a 502 with the reason."""
+    try:
+        return _run(cli=_RESPONSE_QUEUE_CLI, what="response queue")
+    except HTTPException as error:
+        abort(502, description=error.description)
+    except ValueError:
+        abort(502, description="response queue output was not JSON")
+
+
+@concerns_bp.route("/api/response-queue", methods=["GET"])
+def response_queue_list():
+    return jsonify({"queue": _response_queue()})
+
+
 @concerns_bp.route("/api/questions", methods=["POST"])
 def questions_file():
     data = _body()
@@ -123,9 +141,9 @@ def questions_file():
     return jsonify({"id": record["id"], "holder": record["question"]["holder"]}), 201
 
 
-def _change(command, question_id, fields):
+def _change(command, question_id, fields, pipeline_dir=None):
     """One owner action. 'by' is set here and never read from the request."""
-    record = _question(command, json.dumps({**fields, "id": question_id, "by": _OWNER}))
+    record = _question(command, json.dumps({**fields, "id": question_id, "by": _OWNER}), pipeline_dir=pipeline_dir)
     return jsonify({"id": record["id"], "state": record["question"]["state"], "holder": record["question"]["holder"]})
 
 
@@ -140,3 +158,18 @@ def questions_up(question_id):
     _require_dashboard_page()
     data = _body()
     return _change("up", question_id, {"reason": data.get("reason"), "recommendation": data.get("recommendation")})
+
+
+@concerns_bp.route("/api/questions/<question_id>/close", methods=["POST"])
+def questions_close(question_id):
+    _require_dashboard_page()
+    return _change("close", question_id, {"reason": _body().get("reason")})
+
+
+def close_held_question(question_id, reason, pipeline_dir):
+    """The task archive route on a question in queue/questions/: the same close as the button, with the same page check."""
+    try:
+        _require_dashboard_page()
+        return _change("close", question_id, {"reason": reason}, pipeline_dir)
+    except HTTPException as error:
+        return _json_error(error)

@@ -1,6 +1,6 @@
 'use strict';
 
-// review-vote-discount.js -- two kinds of REJECT vote that must not count (agent-manager friction adhoc-review-votes-reject-a-correct-diff-...-1796781503395).
+// review-vote-discount.js -- four kinds of REJECT vote (withdrawn, undeclared-claim, missing-file-claim, split-no-code; see 3 and 4 below) that must not count (agent-manager friction adhoc-review-votes-reject-a-correct-diff-...-1796781503395).
 //
 // Seen 2026-12-09 on four review rounds of one correct hand carry (pipeline-ops missing-trigger sweep FF-1): 2 of 3 votes rejected every round on a false
 // "<name> is undefined / never declared / used before it is declared" claim about a test file that declares the name on the line before its use, and one
@@ -93,6 +93,45 @@ function createdFiles(diffText) {
   return out;
 }
 
+// 4. split-no-code: the draft under review is a split (opts.isSplit, set by review-vote-decision.js when task.adhocResolution === 'decompose') and the
+//    vote's ONLY objection is that the draft has no code, no diff, no file content or does not implement its sub-tasks. A split has no code by design
+//    (ADHOC_DECOMPOSE_GUIDANCE in src/task-sources.js), but the local reviewer often rejects it for exactly that. KEEP-FIRST: a vote that also names
+//    something a split can really get wrong (a deliverable no sub-task covers, something uncovered / left out / missing / dropped / stale /
+//    contradicted, a piece too vague or too large, pieces in the wrong order) always counts. The bare words 'decomposition' / 'decompose' are NOT
+//    a no-code signal: a vote must say no code / no diff / does not implement explicitly. When unsure, the vote counts.
+const SPLIT_NO_CODE = [
+  /\bno\s+(?:actual\s+)?(?:implementation\s+)?(?:code|diffs?|file\s+content|files\s+written)\b/i,
+  /\brather\s+than\s+(?:a\s+)?diff\b/i,
+  /\b(?:does|do)\s+not\s+(?:actually\s+)?implement\b/i,
+  /\bwith(?:out)?\s+no\s+(?:actual\s+)?code\b/i,
+];
+const SPLIT_REAL_OBJECTION = [
+  /\bno\s+(?:sub[-\s]?tasks?|pieces?)\b/i,
+  /\buncovered\b/i,
+  /\bnot\s+covered\b/i,
+  /\b(?:do|does|did)\s+not\s+cover\b/i,
+  /\bfail(?:s|ed)?\s+to\s+cover\b/i,
+  /\bleaves?\b/i,
+  /\bleft\s+out\b/i,
+  /\bnever\b/i,
+  /\bmissing\b/i,
+  /\bomit(?:s|ted)?\b/i,
+  /\bstale\b/i,
+  /\binconsistent\b/i,
+  /\bunbuilt\b/i,
+  /\bconditional\b/i,
+  /\bcontradict(?:s|ion|ed)?\b/i,
+  /\bdrop(?:s|ped)?\b/i,
+  /\btoo\s+(?:vague|large|big|broad)\b/i,
+  /\b(?:wrong|out\s+of)\s+order\b/i,
+];
+
+function splitNoCodeOnly(text) {
+  const t = String(text || '');
+  if (SPLIT_REAL_OBJECTION.some((re) => re.test(t))) return false;
+  return SPLIT_NO_CODE.some((re) => re.test(t));
+}
+
 function discountReason(text, diffText, opts = {}) {
   if (withdrawn(text)) return 'withdrawn: the vote retracts its own objection';
   const names = claimedNames(text);
@@ -105,7 +144,8 @@ function discountReason(text, diffText, opts = {}) {
     const exists = typeof opts.fileExists === 'function' ? opts.fileExists : () => false;
     if (files.every((f) => created.has(f) || exists(f))) return `missing-file-claim: ${files.join(', ')} created by the diff or present in the repo`;
   }
+  if (opts && opts.isSplit === true && splitNoCodeOnly(text)) return 'split-no-code: the only objection is that a split draft has no code or diff';
   return null;
 }
 
-module.exports = { discountReason, withdrawn, claimedNames, declaredBeforeUse, claimedMissingFiles, createdFiles };
+module.exports = { discountReason, withdrawn, claimedNames, declaredBeforeUse, claimedMissingFiles, createdFiles, splitNoCodeOnly, SPLIT_NO_CODE, SPLIT_REAL_OBJECTION };

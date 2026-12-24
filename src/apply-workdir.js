@@ -1,8 +1,8 @@
 'use strict';
 
-// Per-project apply working copy (see docs/apply-workdir.md). Default mode 'in-place' returns
-// repoRoot unchanged and creates nothing. 'dedicated' keeps a separate clone under the pipeline
-// state dir so apply never touches the checkout a human edits. An explicit
+// Per-project apply working copy (see docs/apply-workdir.md). Default mode 'dedicated' keeps a
+// separate clone under the pipeline state dir so apply never touches the checkout a human edits.
+// 'in-place' (opt-in via AGENT_MANAGER_APPLY_MODE=in-place) returns repoRoot unchanged and creates nothing. An explicit
 // AGENT_MANAGER_APPLY_REPO_ROOT always wins, in either mode.
 
 const fs = require('fs');
@@ -16,9 +16,9 @@ function isInside(child, parent) {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
-function resolveApplyMode(mode, env) {
-  const raw = String(mode ?? env.AGENT_MANAGER_APPLY_MODE ?? '').trim();
-  if (raw === '') return 'in-place';
+function resolveApplyMode(mode, env = process.env) {
+  const raw = String(mode ?? (env || {}).AGENT_MANAGER_APPLY_MODE ?? '').trim();
+  if (raw === '') return 'dedicated';
   if (!MODES.includes(raw)) throw new Error(`apply mode ${raw} is not one of ${MODES.join(', ')}`);
   return raw;
 }

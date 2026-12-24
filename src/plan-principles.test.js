@@ -11,6 +11,7 @@ const {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
   parsePrinciplesSection, stripPrinciplesSection,
 } = require('./plan-principles.js');
+const { NOT_A_PLAN_NOTE, ONE_REPLY_RULE } = require('./plan-reply.js');
 
 const SKILL = `---
 name: principles
@@ -110,6 +111,7 @@ test('draft: the plan prompt carries the principles and an accepted plan stores 
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /P-1 Triggers, not polls -- What event wakes this\?/);
   assert.match(prompts[0], /DRAFT: these principles are not final/);
+  assert.ok(prompts[0].includes(ONE_REPLY_RULE), 'the first call already says there are no tools');
   assert.deepEqual(task.plan, { principles: [{ id: 'P-1', answer: 'the file change wakes it' }] });
 });
 
@@ -154,6 +156,29 @@ test('draft: a stub or a plan without CRITERIA: is still asked for the whole pla
     assert.ok(prompts.every((p) => !p.includes('Do not write the plan again')), first.slice(0, 40));
     assert.ok(prompts[prompts.length - 1].includes('Write the whole plan again'), first.slice(0, 40));
   }
+});
+
+test('draft: a reply that only announces reading is told it has no tools, on the re-roll and on the send-back', async () => {
+  const stub = "I'll start by reading the existing files.";
+  const { task, prompts } = await draft([stub, stub, GOOD]);
+  assert.equal(prompts.length, 3);
+  assert.ok(!prompts[0].includes(NOT_A_PLAN_NOTE), 'the first call is the plain prompt');
+  assert.ok(prompts[1].includes(NOT_A_PLAN_NOTE), 'the thin re-roll says why it is asked again');
+  assert.ok(prompts[2].includes(`sent back: ${MISSING_REASON}`));
+  assert.ok(prompts[2].includes(NOT_A_PLAN_NOTE), 'the send-back says the reply was not a plan');
+  assert.equal(task.needsClarification, undefined);
+});
+
+test('draft: a long reply that never reached its CRITERIA: block is told the same', async () => {
+  const roleplay = `${STEPS}\n\`\`\`bash\ncat src/cache.js\n\`\`\``;
+  const { prompts } = await draft([roleplay, GOOD]);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(NOT_A_PLAN_NOTE));
+});
+
+test('draft: a finished plan and a P-5 miss are not told they wrote no plan', async () => {
+  const { prompts } = await draft([FINISHED, SECTION_ONLY]);
+  assert.ok(prompts.every((p) => !p.includes(NOT_A_PLAN_NOTE)));
 });
 
 test('draft: a section-only send-back that brings no section still parks', async () => {
@@ -272,6 +297,26 @@ test('P-2: an absolute path counts as its path under the repo, and a path outsid
   assert.deepEqual(plannedNewNonRustModules(created, dir), ['src/fresh.js']);
   const outside = '1. Read /srv/other-repo/src/helper.js for the pattern.';
   assert.deepEqual(plannedNewNonRustModules(outside, dir), []);
+});
+
+test('withP2Line returns the same text ensureP2Line does for a plan that needs the line', () => {
+  const { withP2Line, ensureP2Line } = require('./plan-principles.js');
+  const ids = ['P-1', 'P-2', 'P-5'];
+  const out = withP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ids });
+  assert.equal(out, ensureP2Line(NEW_JS_PLAN, { repoRoot: dir, knownIds: ids }).text);
+  assert.notEqual(out, NEW_JS_PLAN);
+  assert.match(out, /^P-2: /m);
+});
+
+test('withP2Line returns the plan unchanged when no new non-Rust module is planned', () => {
+  const { withP2Line } = require('./plan-principles.js');
+  const testOnly = NEW_JS_PLAN.replace('Create src/widget-cache.js', 'Edit the cache').replace(/src\/widget-cache\.js/g, 'the cache');
+  assert.equal(withP2Line(testOnly, { repoRoot: dir, knownIds: ['P-1', 'P-2'] }), testOnly);
+});
+
+test('withP2Line throws a TypeError when knownIds is omitted, rather than swallowing it', () => {
+  const { withP2Line } = require('./plan-principles.js');
+  assert.throws(() => withP2Line(NEW_JS_PLAN, { repoRoot: dir }), TypeError);
 });
 
 test('P-2: a section-only answer after a send-back gets the P-2 line on the appended plan', async () => {

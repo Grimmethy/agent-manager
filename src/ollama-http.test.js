@@ -217,6 +217,88 @@ test('postJson works with no extraHeaders (backward compatible)', async () => {
   );
 });
 
+// X-Arbiter-Ticket / X-Arbiter-Class: sent only when BOTH ticketId and cls are given, merged AFTER extraHeaders.
+test('postJson sends X-Arbiter-Ticket and X-Arbiter-Class when both ticketId and cls are given', async () => {
+  let receivedHeaders = null;
+  await withServer(
+    (req, res) => {
+      receivedHeaders = req.headers;
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      await postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, undefined, 'ticket-123', 'review');
+      assert.equal(receivedHeaders['x-arbiter-ticket'], 'ticket-123');
+      assert.equal(receivedHeaders['x-arbiter-class'], 'review');
+    }
+  );
+});
+
+test('postJson sends neither arbiter header when only one of ticketId / cls is given', async () => {
+  const seen = [];
+  await withServer(
+    (req, res) => {
+      seen.push(req.headers);
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      await postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, undefined, 'ticket-only');
+      await postJson(`${base}/api/generate`, { a: 2 }, 5000, undefined, undefined, undefined, 'review');
+      assert.equal(seen.length, 2);
+      for (const h of seen) {
+        assert.equal(h['x-arbiter-ticket'], undefined);
+        assert.equal(h['x-arbiter-class'], undefined);
+      }
+    }
+  );
+});
+
+test('postJsonStream sends X-Arbiter-Ticket and X-Arbiter-Class when both ticketId and cls are given', async () => {
+  const { postJsonStream: streamPost } = require('./ollama-http.js');
+  let receivedHeaders = null;
+  await withServer(
+    (req, res) => {
+      receivedHeaders = req.headers;
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.end('{"done":true}\n');
+      });
+    },
+    async (base) => {
+      await streamPost(`${base}/api/generate`, { a: 1 }, 5000, undefined, () => {}, undefined, 'ticket-s', 'draft');
+      assert.equal(receivedHeaders['x-arbiter-ticket'], 'ticket-s');
+      assert.equal(receivedHeaders['x-arbiter-class'], 'draft');
+    }
+  );
+});
+
+test('a ticket header overrides a same-named key in extraHeaders (added after extraHeaders)', async () => {
+  let receivedHeaders = null;
+  await withServer(
+    (req, res) => {
+      receivedHeaders = req.headers;
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      await postJson(`${base}/api/generate`, { a: 1 }, 5000, { 'X-Arbiter-Class': 'from-extra' }, undefined, 'ticket-o', 'review');
+      assert.equal(receivedHeaders['x-arbiter-class'], 'review');
+      assert.equal(receivedHeaders['x-arbiter-ticket'], 'ticket-o');
+    }
+  );
+});
+
 // --- a switched-off CLOUD lane makes no further cloud call (2026-12-01) ---
 const { postJsonStream, cloudLaneOffError, guardDeps } = require('./ollama-http.js');
 const GATEWAY = 'http://127.0.0.1:7480';

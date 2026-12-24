@@ -79,6 +79,19 @@ function taggedError(message, code, extra) {
   return err;
 }
 
+// The model server died under the request (seen live 2026-12-17: the kernel OOM-killed llama-server while ollama loaded the 35b model, and
+// ollama answered HTTP 500 'llama-server process has terminated: signal: killed'). Kept as OLLAMA_HTTP_ERROR (every existing reader and the
+// INFRA_FAILURE_PATTERN copies keep working) with an additive `serverKilled: true` flag; src/model-resident.js reads it to record the kill.
+const SERVER_KILLED_PATTERN = /process has terminated: signal: killed/i;
+function httpError(statusCode, data) {
+  const body = String(data || '');
+  return taggedError(`Ollama HTTP ${statusCode}: ${body.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR,
+    SERVER_KILLED_PATTERN.test(body) ? { statusCode, serverKilled: true } : { statusCode });
+}
+function isServerKilled(e) {
+  return !!(e && (e.serverKilled || SERVER_KILLED_PATTERN.test(String(e.message || ''))));
+}
+
 // req.destroy(err) (the timeout handler below) closes the socket and, per Node's own
 // documented behavior, re-emits that SAME error object via req's 'error' event -- so
 // without this check, req.on('error') below would unconditionally re-wrap an
@@ -310,7 +323,7 @@ function postJsonInner(urlString, bodyObj, timeoutMs, extraHeaders, ticketId, cl
       res.on('data', (c) => { data += c; });
       res.on('end', () => {
         if (res.statusCode !== 200) {
-          reject(taggedError(`Ollama HTTP ${res.statusCode}: ${data.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode }));
+          reject(httpError(res.statusCode, data));
           return;
         }
         try { resolve(JSON.parse(data)); } catch (e) { reject(taggedError(`Ollama returned unparseable JSON: ${e.message}`, OLLAMA_ERROR_CODES.BAD_JSON)); }
@@ -395,7 +408,7 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
       if (res.statusCode !== 200) {
         let data = '';
         res.on('data', (c) => { data += c; });
-        res.on('end', () => reject(taggedError(`Ollama HTTP ${res.statusCode}: ${data.slice(0, 500)}`, OLLAMA_ERROR_CODES.HTTP_ERROR, { statusCode: res.statusCode })));
+        res.on('end', () => reject(httpError(res.statusCode, data)));
         res.on('error', (e) => reject(taggedError(e.message, OLLAMA_ERROR_CODES.STREAM_ERROR, { nodeCode: e.code })));
         return;
       }
@@ -428,4 +441,4 @@ function postJsonStreamInner(urlString, bodyObj, timeoutMs, extraHeaders, onLine
   }).finally(() => unguard());
 }
 
-module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };
+module.exports = { postJson, postJsonStream, OLLAMA_ERROR_CODES, taggedError, isServerKilled, cloudLaneOffError, guardDeps, hostPausedError, guardHostPause, hostPauseMessage, hostPauseDeps };

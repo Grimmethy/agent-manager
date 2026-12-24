@@ -246,6 +246,29 @@ printf 'wrote   %s\n' "$PIPELINE_DIR/node.env"
 
 [[ -d "$REPO_DIR" ]] || printf 'note: %s does not exist yet (the node repo is cloned separately)\n' "$REPO_DIR"
 
+setup_mirror() {
+  local mirror="${AGENT_MANAGER_MIRROR_DIR:-$PIPELINE_DIR/origin.git}"
+  command -v git >/dev/null 2>&1 || { printf 'provision-node: git is not on PATH (mirror setup)\n' >&2; exit 1; }
+  if [[ -d "$mirror" ]]; then
+    printf 'kept    %s\n' "$mirror"
+  else
+    git init --bare -q "$mirror" || { printf 'provision-node: git init --bare failed (mirror setup) at %s\n' "$mirror" >&2; exit 1; }
+    printf 'created %s (bare origin)\n' "$mirror"
+  fi
+  MIRROR_DIR="$mirror"
+  printf 'after each bundle import run: git -C <clone-dir> push origin master\n'
+}
+
+print_sudo_commands() {
+  local user="${AGENT_MANAGER_NODE_USER:-<node-user>}"
+  printf 'sudo commands for the restricted node user (printed only, run them yourself):\n'
+  printf '  sudo chown -R %s %s\n' "$user" "$MIRROR_DIR"
+  printf '  sudo chmod -R u+rwX,go-rwx %s\n' "$MIRROR_DIR"
+}
+
+setup_mirror
+print_sudo_commands
+
 # Low-trust node (FF-8): the node user must hold no secret beyond its own node token. The check walks $HOME and judges this environment; it fails loudly.
 TRUST_ARGS=(--home "$HOME" --own "$PIPELINE_DIR/node.env")
 [[ -z "${AGENT_MANAGER_NODE_TOKEN_FILE:-}" ]] || TRUST_ARGS+=(--own "$AGENT_MANAGER_NODE_TOKEN_FILE")

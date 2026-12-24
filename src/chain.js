@@ -21,8 +21,16 @@ function nextHolder(role, chain = readChain()) {
   return Object.prototype.hasOwnProperty.call(chain.managers, id) ? chain.managers[id] : chain.noManager;
 }
 
+// Who holds a question from `fromRole` when it belongs to a Feature Forge entry: a role whose manager is the developer goes to that
+// entry's developer ('developer:<slug>'), or to the general 'developer' when no slug is given. Every other role goes to its own manager.
+function holderFor(fromRole, entrySlug, chain = readChain()) {
+  const manager = nextHolder(fromRole, chain);
+  const slug = typeof entrySlug === 'string' ? entrySlug.trim() : '';
+  return manager === 'developer' && slug ? `developer:${slug}` : manager;
+}
+
 function isOwnerOnly(kind, chain = readChain()) {
   return chain.ownerOnlyKinds.includes(kind);
 }
 
-module.exports = { CHAIN_FILE, readChain, nextHolder, isOwnerOnly };
+module.exports = { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly };

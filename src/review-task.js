@@ -405,6 +405,8 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     lines.push('These come from a literal-text check, not proof of a defect: a name may live in a different real file, or be one this draft proposes to create. Verify each against the real grounding source; reject only if a claim about EXISTING code is actually false.');
     lines.push('');
   }
+  for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
+  lines.push('');
   if (groundingText) {
     lines.push('--- Real grounding source (the material the drafter was actually given -- use this to verify SPECIFIC claims, not just the fact-check above) ---');
     lines.push(groundingText.length > 40000 ? `${groundingText.slice(0, 40000)}\n...[truncated]` : groundingText);
@@ -647,6 +649,27 @@ async function reviewTask(task, opts = {}) {
   return result;
 }
 
+// Drops a model-vote block's symbol-absence claims when the base ref defines the symbol, and
+// approves the task if no claim survives. A block made by code (reviewProvider 'deterministic-*')
+// carries its own reason, which can be raw test output, so it is never rewritten here. Mutates
+// task and result in place. verify defaults to verifySymbolClaims from src/lib/symbol-claim-verifier.js.
+function checkBlockSymbols(task, result, repoRoot, verify = require('./lib/symbol-claim-verifier.js').verifySymbolClaims) {
+  const isDeterministicBlock = String(task.reviewProvider || result.reviewProvider || '').startsWith('deterministic-');
+  const verified = isDeterministicBlock
+    ? { droppedClaims: [], verifiedReasons: [String(result.blockedReason || '')] }
+    : verify([String(result.blockedReason || '')], repoRoot);
+  const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
+  if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
+  if (claimCheck.blockedReason === undefined) {
+    result.verdict = 'approved';
+    delete task.blockedReason;
+    delete task.blockedStage;
+  } else {
+    task.blockedReason = claimCheck.blockedReason;
+    if (result.blockedStage) task.blockedStage = result.blockedStage;
+  }
+}
+
 async function main() {
   const taskPath = process.argv[2];
   if (!taskPath) {
@@ -683,18 +706,7 @@ async function main() {
 
   if (result.succeeded) {
     if (result.verdict === 'blocked') {
-      // Drop block claims that a named symbol does not exist when the base ref defines it.
-      const verified = require('./lib/symbol-claim-verifier.js').verifySymbolClaims([String(result.blockedReason || '')], repoRoot);
-      const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
-      if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
-      if (claimCheck.blockedReason === undefined) {
-        result.verdict = 'approved';
-        delete task.blockedReason;
-        delete task.blockedStage;
-      } else {
-        task.blockedReason = claimCheck.blockedReason;
-        if (result.blockedStage) task.blockedStage = result.blockedStage;
-      }
+      checkBlockSymbols(task, result, repoRoot);
       const contradiction = detectTextContradiction(task, result.blockedReason);   // a label only, never a different verdict
       if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
@@ -749,7 +761,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();

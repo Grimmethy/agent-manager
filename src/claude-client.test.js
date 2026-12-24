@@ -93,6 +93,356 @@ test('assertSubscriptionAuthAvailable does not throw when CLAUDE_CODE_OAUTH_TOKE
   });
 });
 
+const NON_LOGIN_VARS = ['ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+const unsetNonLogin = Object.fromEntries(NON_LOGIN_VARS.map((k) => [k, undefined]));
+
+test('callOnce with subscriptionLogin: true runs the status in the cwd of the call', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-login-cwd-'));
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+    let authCwd = null;
+    await withMockedClient(
+      (bin, args, opts) => {
+        if (args[0] === 'auth') {
+          authCwd = opts.cwd;
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => { await callOnce({ prompt: 'hi', subscriptionLogin: true, cwd: dir }); },
+    );
+    assert.equal(authCwd, dir);
+  });
+});
+
+for (const name of NON_LOGIN_VARS) {
+  test(`callOnce with subscriptionLogin: true refuses when ${name} is set, by name and not value, and starts nothing`, async () => {
+    await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin, [name]: 'SECRET-VALUE-XYZ' }, async () => {
+      const calls = [];
+      await withMockedClient(
+        (bin, args) => { calls.push(args); return JSON.stringify({ result: 'ok' }); },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), (e) => e.message.includes(`no subscription login: ${name} is set`) && !e.message.includes('SECRET-VALUE-XYZ'));
+        },
+      );
+      assert.equal(calls.length, 0, 'nothing started');
+    });
+  });
+}
+
+for (const badType of ['free', 'none', ' ']) {
+  test(`callOnce with subscriptionLogin: true refuses subscriptionType ${JSON.stringify(badType)}`, async () => {
+    await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+      await withMockedClient(
+        (bin, args) => {
+          if (args[0] === 'auth') return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: badType });
+          return JSON.stringify({ result: 'ok' });
+        },
+        async ({ callOnce }) => {
+          await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: subscriptionType is not one of/);
+        },
+      );
+    });
+  });
+}
+
+test('callOnce with subscriptionLogin: true refuses status text null with status is not JSON', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+    await withMockedClient(
+      (bin, args) => (args[0] === 'auth' ? 'null' : JSON.stringify({ result: 'ok' })),
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: status is not JSON/);
+      },
+    );
+  });
+});
+
+// Subscription login guard: when CLAUDE_CODE_OAUTH_TOKEN is missing and subscriptionLogin
+// is true, assertSubscriptionLogin() runs `claude auth status` and only proceeds on a
+// firstParty subscription login. Every failure mode throws with the 'no subscription login'
+// prefix and the call list holds only the 'auth' call (or is empty for the no-option case).
+test('callOnce with subscriptionLogin: true runs auth status and proceeds on a good subscription login', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ANTHROPIC_API_KEY: 'sk-parent', ANTHROPIC_AUTH_TOKEN: 'bearer-parent' }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args, opts) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args], envKeys: Object.keys(opts.env || {}) });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro', email: 'dev@example.com', organisation: 'acme' });
+        }
+        return JSON.stringify({ result: 'ok', session_id: 's1' });
+      },
+      async ({ callOnce }) => {
+        const result = await callOnce({ prompt: 'hi', subscriptionLogin: true });
+        assert.equal(result.response, 'ok');
+      },
+    );
+    assert.equal(calls.length, 2, 'one auth call, one other call');
+    assert.equal(calls[0].args[0], 'auth', 'first call is auth status');
+    assert.notEqual(calls[1].args[0], 'auth', 'second call is the real claude -p call');
+    assert.ok(!calls[0].envKeys.includes('ANTHROPIC_API_KEY'), 'ANTHROPIC_API_KEY stripped from auth status env');
+    assert.ok(!calls[0].envKeys.includes('ANTHROPIC_AUTH_TOKEN'), 'ANTHROPIC_AUTH_TOKEN stripped from auth status env');
+    assert.ok(!calls[1].envKeys.includes('ANTHROPIC_API_KEY'), 'ANTHROPIC_API_KEY stripped from child env');
+    assert.ok(!calls[1].envKeys.includes('ANTHROPIC_AUTH_TOKEN'), 'ANTHROPIC_AUTH_TOKEN stripped from child env');
+    assert.ok(!JSON.stringify(calls).includes('dev@example.com'), 'email not in call records');
+  });
+});
+
+test('callOnce with subscriptionLogin: true asks again on every call, nothing is remembered', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await callOnce({ prompt: 'first', subscriptionLogin: true });
+        await callOnce({ prompt: 'second', subscriptionLogin: true });
+      },
+    );
+    const authCalls = calls.filter((c) => c.args[0] === 'auth');
+    assert.equal(authCalls.length, 2, 'one auth call per callOnce invocation, none remembered');
+  });
+});
+
+test('callOnce with subscriptionLogin: true passes --setting-sources user to claude -p when the token is unset', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined, ...unsetNonLogin }, async () => {
+    let runArgs = null;
+    await withMockedClient(
+      (bin, args) => {
+        if (args[0] === 'auth') return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        runArgs = [...args];
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => { await callOnce({ prompt: 'hi', subscriptionLogin: true }); },
+    );
+    const i = runArgs.indexOf('--setting-sources');
+    assert.notEqual(i, -1, 'the login-path -p call must carry --setting-sources');
+    assert.equal(runArgs[i + 1], 'user');
+  });
+});
+
+test('callOnce with subscriptionLogin: true and CLAUDE_CODE_OAUTH_TOKEN set passes no --setting-sources and runs no status call', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => { calls.push([...args]); return JSON.stringify({ result: 'ok' }); },
+      async ({ callOnce }) => { await callOnce({ prompt: 'hi', subscriptionLogin: true }); },
+    );
+    assert.equal(calls.length, 1, 'only the claude -p call, no auth status');
+    assert.notEqual(calls[0][0], 'auth');
+    assert.ok(!calls[0].includes('--setting-sources'));
+  });
+});
+
+test('callOnce without subscriptionLogin passes no --setting-sources and, with no token, throws the old token error before starting anything', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => { calls.push([...args]); return JSON.stringify({ result: 'ok' }); },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      },
+    );
+    assert.equal(calls.length, 0, 'nothing started');
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when loggedIn is false', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: false, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: loggedIn=false/);
+      },
+    );
+    const authCalls = calls.filter((c) => c.args[0] === 'auth');
+    assert.equal(authCalls.length, 1);
+    const nonAuthCalls = calls.filter((c) => c.args[0] !== 'auth');
+    assert.equal(nonAuthCalls.length, 0, 'no other claude call made on failure');
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when authMethod is api_key', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'api_key', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: authMethod=api_key/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when apiProvider is bedrock', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'bedrock', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: apiProvider=bedrock/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when subscriptionType is null', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: null });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: subscriptionType is not one of/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when status text is not JSON', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return 'not json at all';
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: status is not JSON/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true rejects when auth status command throws', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          const e = new Error('claude: command not found');
+          throw e;
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi', subscriptionLogin: true }), /no subscription login: status command failed/);
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 1);
+    assert.equal(calls.filter((c) => c.args[0] !== 'auth').length, 0);
+  });
+});
+
+test('callOnce with subscriptionLogin: true does not leak email into error messages', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    await withMockedClient(
+      (bin, args) => {
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: false, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro', email: 'secret-person@example.com' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        let caught = null;
+        try {
+          await callOnce({ prompt: 'hi', subscriptionLogin: true });
+        } catch (e) {
+          caught = e;
+        }
+        assert.ok(caught);
+        assert.ok(!caught.message.includes('secret-person@example.com'), `email should not appear in error, got: ${caught.message}`);
+        assert.ok(!caught.message.includes('secret-person'), 'partial email should not appear');
+      },
+    );
+  });
+});
+
+test('callOnce without subscriptionLogin option throws the old token error when CLAUDE_CODE_OAUTH_TOKEN is unset', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await assert.rejects(() => callOnce({ prompt: 'hi' }), /CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      },
+    );
+    assert.equal(calls.length, 0, 'no execFileSync call made when option absent and token unset');
+  });
+});
+
+test('callOnce with subscriptionLogin: true does not run auth status when CLAUDE_CODE_OAUTH_TOKEN is set', async () => {
+  await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token' }, async () => {
+    const calls = [];
+    await withMockedClient(
+      (bin, args) => {
+        if (bin === 'nvidia-smi') throw new Error('nvidia-smi: not found');
+        calls.push({ bin, args: [...args] });
+        if (args[0] === 'auth') {
+          return JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'pro' });
+        }
+        return JSON.stringify({ result: 'ok' });
+      },
+      async ({ callOnce }) => {
+        await callOnce({ prompt: 'hi', subscriptionLogin: true });
+      },
+    );
+    assert.equal(calls.filter((c) => c.args[0] === 'auth').length, 0, 'no auth status call when token is set');
+    assert.equal(calls.length, 1, 'only the real claude -p call');
+  });
+});
+
 test('callOnce refuses to spawn the CLI at all when CLAUDE_CODE_OAUTH_TOKEN is unset -- fails before touching child_process', async () => {
   await withEnv({ CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
     let execCalled = false;

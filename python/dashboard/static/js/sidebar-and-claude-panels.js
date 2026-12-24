@@ -31,6 +31,17 @@ function setPluginSidebarCollapsed(aside, toggle, collapsed) {
   localStorage.setItem(`agentManagerPluginSidebar:${aside.dataset.plugin}`, collapsed ? 'collapsed' : 'expanded');
 }
 
+// Build the sheet's iframe and controls bar once. Idempotent: a second call finds the iframe and does nothing. Called at mount for an expanded
+// sheet (so it is not an empty panel after a reload), by the toggle before it expands a collapsed sheet, and by sendTextToChat.
+function ensurePluginSidebarBuilt(aside, plugin, proxyBase) {
+  if (aside.querySelector('iframe')) return;
+  addChatLayoutControls(aside, plugin, proxyBase);
+  const iframe = document.createElement('iframe');
+  iframe.src = `${proxyBase}/${plugin.homePath || 'chat'}`;
+  iframe.title = plugin.description || plugin.name;
+  aside.appendChild(iframe);
+}
+
 async function mountPersistentSidebarPlugins() {
   const layout = document.getElementById('layout');
   if (!layout) return;
@@ -76,18 +87,13 @@ async function mountPersistentSidebarPlugins() {
     toggle.title = `Show/hide ${plugin.description || plugin.name}`;
     toggle.textContent = plugin.sidebarLabel || 'Chat';
     toggle.onclick = () => {
-      // Lazy-create the iframe on first show so the sidebar plugin does not
-      // open a network connection until the user actually opens the sheet.
-      if (!aside.querySelector('iframe')) {
-        addChatLayoutControls(aside, plugin, proxyBase);
-        const iframe = document.createElement('iframe');
-        iframe.src = `${proxyBase}/${pagePath}`;
-        iframe.title = plugin.description || plugin.name;
-        aside.appendChild(iframe);
-      }
+      // A collapsed sheet builds its iframe here on first show; an expanded one was built at mount, so this is a no-op.
+      ensurePluginSidebarBuilt(aside, plugin, proxyBase);
       setPluginSidebarCollapsed(aside, toggle, !aside.classList.contains('sidebar-collapsed'));
     };
     toggle.classList.toggle('sidebar-open', !collapsed);
+    // An expanded sheet is shown at load, so it gets its iframe and bar now; a collapsed one stays lazy until the first tap.
+    if (!collapsed) ensurePluginSidebarBuilt(aside, plugin, proxyBase);
     document.body.appendChild(toggle);
   }
 }
@@ -117,14 +123,7 @@ async function sendTextToChat(text) {
   const aside = document.querySelector(`.plugin-sidebar[data-plugin="${plugin.name}"]`);
   if (aside) {
     // Ensure the iframe exists before posting (sidebar may not have been shown yet).
-    if (!aside.querySelector('iframe')) {
-      const pagePath = plugin.homePath || 'chat';
-      addChatLayoutControls(aside, plugin, proxyBase);
-      const iframe = document.createElement('iframe');
-      iframe.src = `${proxyBase}/${pagePath}`;
-      iframe.title = plugin.description || plugin.name;
-      aside.appendChild(iframe);
-    }
+    ensurePluginSidebarBuilt(aside, plugin, proxyBase);
     setPluginSidebarCollapsed(aside, document.querySelector(`.plugin-sidebar-toggle[data-plugin="${plugin.name}"]`), false);
     const iframe = aside.querySelector('iframe');
     if (iframe && iframe.contentWindow) iframe.contentWindow.postMessage({ type: 'agent-manager-chat-refresh' }, '*');

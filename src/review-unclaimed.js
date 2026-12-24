@@ -55,6 +55,11 @@ function unclaimedReviews(pipelineDir, instancesDir, opts = {}) {
     try { st = fs.statSync(path.join(reviewDir, name)); } catch (e) { continue; }
     if (!st.isFile() || st.size === 0) continue;
     if (isClaimed(claimDir, name, now, alive)) continue;
+    if (typeof opts.filter === 'function') {
+      let keep = false;
+      try { keep = !!opts.filter(name, path.join(reviewDir, name)); } catch (e) { keep = false; }
+      if (!keep) continue;
+    }
     rows.push({ name, mtimeMs: st.mtimeMs });
   }
   return rows.sort((a, b) => a.mtimeMs - b.mtimeMs).map((r) => r.name);

@@ -930,27 +930,39 @@ borrow_critical_from_project() {
     const fs = require("fs");
     const cs = require(process.argv[1] + "/src/critical-state.js");
     const pp = require(process.argv[1] + "/src/pool-projects.js");
-    const slot = cs.readCritical(process.argv[2]);
-    if (!slot || !slot.project) process.exit(0);
+    const list = cs.readCriticalList(process.argv[2]);
     const home = fs.realpathSync(process.argv[2]);
-    const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
-    if (!hit || fs.realpathSync(hit.pipelineDir) === home) process.exit(0);
-    process.stdout.write(hit.pipelineDir);
+    const seen = new Set();
+    const out = [];
+    for (const slot of list) {
+      if (!slot || !slot.project || seen.has(slot.project)) continue;
+      seen.add(slot.project);
+      const hit = pp.registeredProjects().find((p) => p.repoRoot === slot.project);
+      if (!hit || fs.realpathSync(hit.pipelineDir) === home) continue;
+      out.push(hit.pipelineDir);
+    }
+    process.stdout.write(out.join("\n"));
   ' "${SCRIPT_DIR}/.." "$PIPELINE_DIR" 2>>"$LOG_FILE")" || return 1
-  [[ -n "$target" ]] || return 1
-  mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$target" "$INSTANCES_DIR" 2>>"$LOG_FILE")
-  (( ${#env_args[@]} > 0 )) || return 1
-  printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$target"
-  CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
-  CRITICAL_BORROW_LAST_AT="$(date +%s)"
-  env "${env_args[@]}" AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
-  CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
-  if (( rc == 10 || rc == 11 )); then
-    did_work=true
-    if (( rc == 11 )); then TICK_HAD_INFRA_FAILURE=true; fi
-    return 0
-  fi
-  if (( rc != 0 )); then printf '[worker-%s] critical borrowed tick from %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc" >&2; fi
+  local -a targets=()
+  local t
+  mapfile -t targets <<<"$target"
+  for t in "${targets[@]}"; do
+    [[ -n "$t" ]] || continue
+    env_args=()
+    mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$t" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+    (( ${#env_args[@]} > 0 )) || continue
+    printf '[worker-%s] the critical task lives in another project -- borrowing a tick from %s\n' "$INSTANCE_ID" "$t"
+    CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS + 1))
+    CRITICAL_BORROW_LAST_AT="$(date +%s)"
+    rc=0
+    env "${env_args[@]}" AGENT_MANAGER_CRITICAL_BORROW_TICK=true bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once </dev/null || rc=$?
+    CRITICAL_BORROW_TICKS=$((CRITICAL_BORROW_TICKS - 1))
+    if (( rc == 10 )); then
+      did_work=true
+      return 0
+    fi
+    if (( rc != 0 )); then printf '[worker-%s] critical borrowed tick from %s exited %s (trying the next critical project)\n' "$INSTANCE_ID" "$t" "$rc" >&2; fi
+  done
   return 1
 }
 
