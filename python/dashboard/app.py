@@ -1334,6 +1334,34 @@ def _work_log_for(task_id: str) -> dict | None:
         return None
 
 
+def _record_archive_refusal(src, state, why, refusal, data=None, extra=None):
+    """Appends one stage:'refused' history entry for a manual archive that _stamp_manual_archive dismissed,
+    so no dismissal is silent. Takes the already-read record when the caller has it, otherwise reads it.
+    Best-effort: when the record can't be read or written, the logged line is the trace."""
+    if data is None:
+        data = read_json_safe(src)
+    if not isinstance(data, dict):
+        logger.error("Manual archive refused (%s) for %s from %s: record unreadable; reason=%r", refusal, src, state, why)
+        return
+    hist = data.get("history")
+    if not isinstance(hist, list):
+        hist = data["history"] = []
+    entry = {
+        "stage": "refused",
+        "at": datetime.now(timezone.utc).isoformat(),
+        "from": state,
+        "reason": why,
+        "refusal": refusal,
+    }
+    if extra:
+        entry.update(extra)
+    hist.append(entry)
+    try:
+        src.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError as exc:
+        logger.error("Could not record the refused manual archive (%s) on %s: %s", refusal, src, exc)
+
+
 def _stamp_manual_archive(src, state, reason=None, reason_code=None):
     """Records WHAT a manual archive of an unfinished task means, on the record, before it is moved.
 
@@ -1348,13 +1376,20 @@ def _stamp_manual_archive(src, state, reason=None, reason_code=None):
     event. Only for the give-up states (a Done-tab archive is housekeeping for finished work and keeps its own disposition), and
     never over an existing disposition. Best-effort: an unreadable record is archived unchanged, as before.
     """
+    why = (reason or "").strip() or None
     if state not in _GIVE_UP_ARCHIVE_STATES:
+        _record_archive_refusal(src, state, why, "not-give-up-state")
         return False
     data = read_json_safe(src)
-    if not isinstance(data, dict) or data.get("terminalDisposition"):
+    if not isinstance(data, dict):
+        _record_archive_refusal(src, state, why, "unreadable-record")
+        return False
+    if data.get("terminalDisposition"):
+        existing = data.get("terminalDisposition")
+        refusal = "already-abandoned" if existing == "abandoned" else "already-terminal"
+        _record_archive_refusal(src, state, why, refusal, data=data, extra={"existingDisposition": existing})
         return False
     now_iso = datetime.now(timezone.utc).isoformat()
-    why = (reason or "").strip() or None
     hist = data.get("history")
     if not isinstance(hist, list):
         hist = data["history"] = []
