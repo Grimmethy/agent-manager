@@ -1269,6 +1269,11 @@ function checkCitationsAgainstHarnessFiles(draftText, harnessFiles) {
   return { valid: failures.length === 0, failures };
 }
 
+// A fileCheck is a create target when its path is a create-mode target, or when it is missing and a split piece says it creates it.
+function isCreateTarget(f, createModeTargets, splitCreateTargets) {
+  return createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)));
+}
+
 // Returns a flat list of flags Claude's review pass should look at first. An empty
 // list means "nothing suspicious found by this cheap pass" -- it does NOT mean the
 // draft is correct. `sourceText` (optional) is the material the local model was actually given for
@@ -1304,7 +1309,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
   // unaware that suppression already happened one layer up. The field name doubles as the
   // reviewer-prompt's own explanation for why this particular exists:false isn't suspicious.
   const fileChecks = rawFileChecks.map((f) => (
-    (createModeTargets.has(f.claimedPath) || (!f.exists && splitCreateTargets.has(normalizeSplitPath(f.claimedPath)))) ? { ...f, isCreateTarget: true } : f
+    isCreateTarget(f, createModeTargets, splitCreateTargets) ? { ...f, isCreateTarget: true } : f
   ));
 
   const flags = [];
@@ -1486,6 +1491,7 @@ function checkCompletionClaimsInNote(noteText, repoRoot) {
 }
 
 module.exports = {
+  isCreateTarget,
   stripVendoredDiffSections,
   urlsOnlyInAddedTestFiles,
   extractEnvReadIdentifiers,
