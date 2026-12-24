@@ -3,7 +3,8 @@
 // The claim-contradicts-output check against the finished diff (agent-manager, 2026-12-22).
 // A reviewer can reject a draft because a claim about a test does not match output that was made while the lane was still working. When executed
 // verification ran the covering test files on the finished diff and they PASSED, a REJECT in the claim-contradicts-output category that names one of
-// those tests does not count. Every other finding of the same vote still counts.
+// those tests does not count, but only when the whole reason is that one claim: a covering test named at its start, then a fails-phrase, and nothing else.
+// A vote with any other finding, or a reason that cannot be read as that single claim, is kept whole.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,25 +35,34 @@ function titlesOf(testText) {
   return found.sort((a, b) => a.at - b.at).map((f) => f.title).filter(Boolean);
 }
 
-// True when the phrase appears in the text as a whole, not inside a longer word.
-function wholeIn(text, phrase) {
-  if (!phrase) return false;
-  let at = text.indexOf(phrase);
-  while (at !== -1) {
-    const before = text.charAt(at - 1);
-    const after = text.charAt(at + phrase.length);
-    if (!/\w/.test(before) && !/\w/.test(after)) return true;
-    at = text.indexOf(phrase, at + 1);
-  }
-  return false;
+// The rest of the reason after a subject, when the reason starts with that subject as a whole word; null otherwise.
+function restAfter(reason, subject) {
+  if (!subject || !reason.startsWith(subject)) return null;
+  const rest = reason.slice(subject.length);
+  return rest === '' || /^\s/.test(rest) ? rest.trim() : null;
 }
 
-// The covering test a reason names: its file path, or one of its test titles. 'test N' names the Nth title when there is one covering file.
+// The only wording that makes a reason one claim that a test fails. Anything after it is another finding, so the vote is kept.
+const FAILS_CLAIM = /^(?:fails?|failed|is failing|does not pass|doesn't pass)$/i;
+
+// The covering test a reason claims fails, or null. The whole reason must be that one claim: it starts with a covering file path, a test title
+// (bare, or quoted with or without 'test '), or 'test N' (only with one covering file; 'acceptance test N' and 'criterion N' never match), then a
+// fails-phrase, and nothing more. Any other reason returns null, so its vote is kept.
 function namedTest(reason, covering) {
-  for (const c of covering) if (reason.includes(c.file)) return c.file;
-  for (const c of covering) for (const t of c.titles) if (wholeIn(reason, t)) return t;
+  const r = reason.replace(/\.+$/, '').trim();
+  const fails = (subject) => {
+    const rest = restAfter(r, subject);
+    return rest !== null && FAILS_CLAIM.test(rest);
+  };
+  for (const c of covering) if (fails(c.file)) return c.file;
+  const quoted = r.match(/^(?:test\s+)?(['"`])(.+?)\1/);
+  if (quoted && fails(quoted[0])) {
+    for (const c of covering) for (const t of c.titles) if (t === quoted[2]) return t;
+  }
+  for (const c of covering) for (const t of c.titles) if (fails(t)) return t;
   if (covering.length === 1) {
-    for (const m of reason.matchAll(/\btest\s+(\d+)\b/gi)) {
+    const m = r.match(/^test\s+(\d+)/i);
+    if (m && fails(m[0])) {
       const n = Number(m[1]);
       if (n >= 1 && n <= covering[0].titles.length) return covering[0].titles[n - 1];
     }
