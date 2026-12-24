@@ -52,9 +52,10 @@ filter_node_draft_names() {
 # than rely on that margin staying small.
 "$ONCE" || write_heartbeat_file "$INSTANCE_ID" "starting" "${LOCAL_MODEL:-}" "" "" "$(date -u '+%FT%T.%NZ' 2>/dev/null)"
 
+STOP_REQUESTED=0   # set by the TERM/INT trap below; read at the top of each tick and before each item
 # Graceful stop: same reasoning as local-worker.sh's trap -- deferred until the current
 # foreground review call returns, so this exits between items rather than mid-vote.
-trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; exit 0' TERM INT
+trap 'printf "[review-%s] SIGTERM/SIGINT received -- exiting after current tick.\n" "$INSTANCE_ID" >&2; STOP_REQUESTED=1' TERM INT
 
 HOME_LOGS="${HOME_LOGS:-$LOG_DIR}"                                                  # HOME_LOGS where we drop per-instance log files (so each daemon writes to its own file in a common folder rather than clobbering one another). Same idea as PowerShell's $env:LocalStatePath/log/$env:InstanceID pattern.
 LOG_FILE="${HOME_LOGS}/review-runner-${INSTANCE_ID}.log"          # per-instance log file — keeps reviewer status separate from worker (so operator can grep one without seeing other loops' output mixed in). Same pattern as PowerShell's `Start-Transcript -Path $jobLog` which each daemon script opens for its own status tracking.
@@ -187,6 +188,7 @@ borrow_premium_review_from_projects() {
 }
 
 while :; do
+  [[ "$STOP_REQUESTED" == 1 ]] && break                                       # a TERM/INT arrived: finish the previous tick (its approve/block move is done) and leave
   LAST_TICK_START="$(date +%s)"; LAST_TICK_START_MS="$(date +%s%3N)"                 # the idle wait measures its minimum gap from here and reports any review item that arrived after it (catch-up)
   # infinite iteration until script exits (or is SIGTERM'd by system). Bash doesn't have Python-style 'while True:' so uses ':' no-op as condition which always returns 0=success so loop body executes forever; same semantic effect of PowerShell's `$true` boolean we use above.
   refresh_active_model                                                          # pick up a dashboard model-override change (or its removal) before this tick does any real work.
@@ -294,7 +296,8 @@ while :; do
     fi
   fi
   for name in "${items[@]}"; do
-    release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
+    release_current_claim
+    [[ "$STOP_REQUESTED" == 1 ]] && break                                     # TERM/INT during the previous item: its move is done, so stop before claiming another
     file="${review_dir}/${name}"
     [[ -f "$file" && -s "$file" ]]                                             || continue        # skip non-file / empty (likely mid-write by another process) — same safety check local-worker.sh's claim loop uses.
 
@@ -356,7 +359,7 @@ while :; do
     # a genuinely transient Ollama timeout already gets, not a silent permanent hang.
     if acquire_single_flight_lock "$(review_lock_key)"; then
       write_heartbeat_file "$INSTANCE_ID" "working" "${LOCAL_MODEL:-}" "$task_id" "review" "$STARTED_AT"
-      review_result="$(node "${PACKAGE_SRC_DIR}/review-task.js" "$file" 2>>"$LOG_FILE")"
+      review_result="$(node "${REVIEW_TASK_JS:-${PACKAGE_SRC_DIR}/review-task.js}" "$file" 2>>"$LOG_FILE")"
       release_single_flight_lock
     else
       printf '[review-%s] single-flight lock timed out for %s -- treating as an infra failure instead of hanging further.\n' "$INSTANCE_ID" "$task_id" >&2
