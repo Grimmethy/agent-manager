@@ -372,6 +372,8 @@ async function redoUncoveredSplit(task, ctx, split) {
   return current;
 }
 
+const { noSplitReason } = require('./no-split-correction.js');
+
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
   // Stamp the shape HERE (2026-12-03): shapeBlocksDecompose below reads task.shape, which used to be written only later inside the agentic pass
@@ -395,7 +397,8 @@ async function runPreliminaryDecomposeGate(task, ctx) {
     && !task.atomic // a file-decompose child IS the output of a decomposition -- re-splitting it loops
     && !isLeafTask(task) // a coordinator piece (promptContext.decomposedFrom) is a confirmed-atomic leaf -- never split it again here
     && !isFeatureForgePiece(task) // a piece of a Feature Forge item is already a decomposition leaf -- never split it again here
-    && !shapeBlocksDecompose(task); // a one-file-fix (task-shape.js) is off the table for the preliminary split
+    && !shapeBlocksDecompose(task) // a one-file-fix (task-shape.js) is off the table for the preliminary split
+    && !noSplitReason(task); // a person's newest correction says to build it whole or apply a named commit
   // A task that was rejected before (and is not being redone with review reasons) skips the size check. Record that skip once, so a human can see why no split happened.
   if (!isFreshAdhoc && !neverRejected && (task.localRejectCount || (Array.isArray(task.priorRejectionFeedback) && task.priorRejectionFeedback.length))) {
     appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check was skipped because the task was rejected before (${task.id})`);

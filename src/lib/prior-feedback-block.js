@@ -71,4 +71,4 @@ function priorFeedbackBlock(task, mode) {
   return mode === 'plan' ? planBlock(feedback, correction) : implementBlock(feedback, correction);
 }
 
-module.exports = { priorFeedbackBlock };
+module.exports = { priorFeedbackBlock, newestCorrection };
