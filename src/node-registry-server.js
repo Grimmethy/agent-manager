@@ -35,7 +35,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { verifyToken, recordHeartbeat, loadNodes, sweepStale, publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha } = require('./node-registry.js');
+const { verifyToken, recordHeartbeat, loadNodes, pauseHoldsNodeWork, sweepStale, publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha } = require('./node-registry.js');
 const { notify } = require('./notify.js');
 const { readPause } = require('./worker-switch.js');
 const { claimNext } = require('./node-claim.js');
@@ -327,7 +327,8 @@ function createServer({
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
-    if (registered && registered.paused) return idle();
+    // a node paused by site-traffic only keeps its cloud lanes working, so it is still lent work (src/node-registry.js pauseHoldsNodeWork); any other pause idles it
+    if (registered && pauseHoldsNodeWork(registered)) return idle();
     await runSettlePass('claim');
     // A node on the dispatch queue says what it has in flight and what it ended as blocked: its claims for any other task are given back (a blocked one also leaves a 'node-blocked <node>' entry on wok's record).
     if (dispatchNodes().includes(payload.id) && Array.isArray(payload.inflight)) {

@@ -147,6 +147,23 @@ test('/claim never calls claimNext for a paused node and answers idle', async ()
   } finally { await s.close(); }
 });
 
+test('/claim lends to a node paused only by site-traffic (its cloud lanes keep working), and idles a node with a manual or source-less pause', async () => {
+  let calls = 0;
+  const s = await start({ server: { claimNext: () => { calls += 1; return { task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' }; } } });
+  try {
+    await s.post({ id: 'grimm', state: 'up', paused: true, pauseSource: 'site-traffic' }, s.auth);
+    const lent = await s.post({ id: 'grimm' }, s.auth, '/claim');
+    assert.deepEqual(lent.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' });
+    assert.equal(calls, 1);
+    for (const hb of [{ paused: true, pauseSource: 'operator' }, { paused: true, pauseSource: 'site-backstop' }, { paused: true }]) {
+      await s.post({ id: 'grimm', state: 'up', ...hb }, s.auth);
+      const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
+      assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 }, JSON.stringify(hb));
+    }
+    assert.equal(calls, 1, 'nothing lent under any other pause');
+  } finally { await s.close(); }
+});
+
 test('/claim with a claimable task answers the task, lease and repo and passes the node id and classes', async () => {
   const seen = [];
   const s = await start({ server: { claimNext: (args) => { seen.push(args); return { task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' }; } } });
