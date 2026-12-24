@@ -1405,7 +1405,7 @@ test('fails-before route: the follow-up note and the implement prompt name git s
   const note = checkFollowUpNote({ acceptanceCriteria: ['a'] }, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
   assert.match(note, /git show HEAD:/);
   assert.match(note, /new, empty temp folder/);
-  assert.doesNotMatch(note, /revert|checkout|stash|commit|branch/i);
+  assert.doesNotMatch(note, /revert|checkout|stash|\bcommit\b|branch/i);
   const text = buildWriteAgenticPrompt({ id: 't', source: 'manual', acceptanceCriteria: ['a'], promptContext: { rawText: 'x' } });
   assert.match(text, /git show HEAD:/);
   assert.match(text, /new, empty temp folder/);
@@ -1438,6 +1438,19 @@ test('checkFollowUpNote: a finished draft with a FAIL acceptance line gets a not
   assert.ok(note.includes('FAIL as literally worded'), 'note should quote the FAIL line');
   assert.ok(note.includes('not met'), 'note should say "not met"');
   assert.doesNotMatch(note, /change a FAIL to a PASS/);
+});
+
+test('checkFollowUpNote: every follow-up note says the uncommitted diff is this task\'s own first-pass work', () => {
+  const { checkFollowUpNote } = freshModule();
+  const acc = { acceptanceCriteria: ['a'] };
+  const notMet = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the stub -- ran x -- FAIL as literally worded\n', toolCallLog: [] });
+  const couldNot = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- node --test x.test.js -- not run\n', toolCallLog: [] });
+  const stale = checkFollowUpNote(acc, { response: 'RESOLUTION: implemented\n\nAcceptance:\n1. the list -- ran x -- PASS\n', toolCallLog: [{ tool: 'run_bash' }, { tool: 'edit_file' }] });
+  for (const note of [notMet, couldNot, stale]) {
+    assert.ok(note.length > 0, 'expected a follow-up note');
+    assert.ok(note.includes('whole `git diff HEAD` plus new files'), 'note should cover the whole diff');
+    assert.ok(note.includes("this task's own work from the first pass"), 'note should say the uncommitted changes are the first pass\'s own work');
+  }
 });
 
 test('checkFollowUpNote: a finished draft whose only FAIL is expected gets no note', () => {

@@ -1178,6 +1178,9 @@ function editedAfterLastRun(toolCallLog) {
 function failsBeforeInstruction() {
   return 'For an Acceptance line that says the test must fail before the change (fails-before): copy each old file with `git show HEAD:<path>` into a new, empty temp folder (for a new module, copy the tree without that module into it), and run the test there. Use a generated folder name, never an absolute path.';
 }
+// The follow-up is a fresh run in the same worktree, so the uncommitted changes it sees were made by this task's own first pass. Say so, or the
+// summary is written as if those edits were already there and omits them.
+const WHOLE_DIFF_NOTE = 'The uncommitted changes in this worktree are this task\'s own work from the first pass; keep them. The final RESOLUTION and summary must describe the whole `git diff HEAD` plus new files, not only this pass.';
 function checkFollowUpNote(task, result) {
   if (!task || !Array.isArray(task.acceptanceCriteria) || !task.acceptanceCriteria.length) return '';
   const text = String((result && (result.response || result.text || result.summary)) || '');
@@ -1200,6 +1203,7 @@ function checkFollowUpNote(task, result) {
   if (stale) {
     parts.push('Your last edit came after your last command: run the checks again now, on the final files, and report the real result of that run.');
   }
+  parts.push(WHOLE_DIFF_NOTE);
   parts.push(failsBeforeInstruction());
   parts.push('Then finish with the same RESOLUTION line, the summary and the corrected Acceptance block.');
   return parts.filter(Boolean).join('\n');
