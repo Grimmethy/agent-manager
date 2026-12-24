@@ -533,8 +533,39 @@ function borrowFromProject(project, opts = {}) {
   } catch { return []; }
 }
 
+// Pure ordering for the housekeeping pass and --next: groups pipes into critical, premium, changed, rest (first group that applies wins) and sorts
+// each group by facts[key].lastPass ascending, then by original index. facts is a Map or plain object keyed by pipe.pipe || pipe.pipelineDir || pipe.
+// A pipe with no facts entry lands in rest. A missing or non-numeric lastPass sorts after every present one (ties keep index order).
+// Does not mutate pipes or facts; returns a new array.
+function orderPoolPipes(pipes, facts) {
+  if (!Array.isArray(pipes)) throw new TypeError('orderPoolPipes: pipes must be an array');
+  const lookup = (key) => {
+    if (facts instanceof Map) return facts.get(key);
+    return facts && typeof facts === 'object' ? facts[key] : undefined;
+  };
+  const groups = { critical: [], premium: [], changed: [], rest: [] };
+  pipes.forEach((pipe, index) => {
+    const key = pipe && typeof pipe === 'object' ? (pipe.pipe || pipe.pipelineDir || pipe.id) : pipe;
+    const fact = lookup(key) || {};   // no facts entry: rest
+    let group = 'rest';
+    if (fact.critical) group = 'critical';
+    else if (fact.premium) group = 'premium';
+    else if (fact.changed) group = 'changed';
+    const raw = fact.lastPass;
+    const last = Number.isFinite(raw) ? raw : (typeof raw === 'string' && Number.isFinite(Date.parse(raw)) ? Date.parse(raw) : Infinity);
+    groups[group].push({ pipe, index, last });
+  });
+  const byLastPass = (a, b) => (a.last === b.last ? a.index - b.index : (a.last < b.last ? -1 : 1));
+  return [
+    ...groups.critical.sort(byLastPass),
+    ...groups.premium.sort(byLastPass),
+    ...groups.changed.sort(byLastPass),
+    ...groups.rest.sort(byLastPass),
+  ].map((x) => x.pipe);
+}
+
 module.exports = {
-  enabled, poolProjects, poolEnvFor, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
+  enabled, poolProjects, poolEnvFor, orderPoolPipes, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
   stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };

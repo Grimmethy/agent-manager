@@ -17,8 +17,39 @@ const CACHE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-projects-cache-')
 process.env.AGENT_MANAGER_QUEUE_CACHE_DIR = CACHE_ROOT;
 process.on('exit', () => { try { fs.rmSync(CACHE_ROOT, { recursive: true, force: true }); } catch (_) { /* best-effort */ } });
 
-const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled } = require('./pool-projects.js');
+const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled, orderPoolPipes } = require('./pool-projects.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
+
+test('orderPoolPipes groups critical, premium, changed, rest and sorts each group by lastPass', () => {
+  const pipes = ['a', 'b', 'c', 'd', 'e'];
+  const facts = {
+    a: { lastPass: 5 },
+    b: { critical: true, lastPass: 9 },
+    c: { premium: true, lastPass: 1 },
+    d: { changed: true },
+    e: { critical: true, lastPass: 2 },
+  };
+  assert.deepEqual(orderPoolPipes(pipes, facts), ['e', 'b', 'c', 'd', 'a']);
+});
+
+test('orderPoolPipes breaks ties by original index and puts a missing facts entry in rest', () => {
+  assert.deepEqual(orderPoolPipes(['p2', 'p1'], { p2: { critical: true, lastPass: 1 }, p1: { critical: true, lastPass: 1 } }), ['p2', 'p1']);
+  assert.deepEqual(orderPoolPipes(['x', 'y', 'z'], {}), ['x', 'y', 'z']);
+  assert.deepEqual(orderPoolPipes(['n', 'c'], { c: { critical: true } }), ['c', 'n']);
+});
+
+test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => {
+  const pipes = ['b', 'a'];
+  const facts = { a: { critical: true, lastPass: 3 }, b: { critical: true, lastPass: 1 } };
+  const pipesBefore = JSON.stringify(pipes);
+  const factsBefore = JSON.stringify(facts);
+  const out = orderPoolPipes(pipes, facts);
+  assert.deepEqual(out, ['b', 'a']);
+  assert.notEqual(out, pipes);
+  assert.equal(JSON.stringify(pipes), pipesBefore);
+  assert.equal(JSON.stringify(facts), factsBefore);
+  assert.throws(() => orderPoolPipes('not-an-array', {}), TypeError);
+});
 
 // The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
 // copy the whole folder instead of a hand list that goes stale each time a module gains a require.

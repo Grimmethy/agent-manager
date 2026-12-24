@@ -2,6 +2,7 @@
 require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
+const { afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
@@ -17,8 +18,18 @@ function tmpInst() {
 
 // Run a snippet in a fresh node process (arb.acquire blocks synchronously, so in-process
 // contention tests need real children -- same shape as single-flight-lock.test.js).
+// Every child of this file goes through spawnChild. A test that fails before it stops its child leaves one that holds its lease for ever, and
+// the child's open pipes then keep this file running until the caller gives up (found 2026-12-24). So each test's children end with the test.
+const children = new Set();
+function spawnChild(args, opts) {
+  const cp = spawn(process.execPath, args, opts);
+  children.add(cp);
+  cp.on('exit', () => children.delete(cp));
+  return cp;
+}
+afterEach(() => { for (const cp of children) cp.kill('SIGKILL'); });   // only processes this file started itself
 function child(js) {
-  return spawn(process.execPath, ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  return spawnChild( ['-e', `const arb = require(${JSON.stringify(MOD)}); ${js}`], { stdio: ['ignore', 'pipe', 'pipe'] });
 }
 function waitExit(cp) {
   return new Promise((res) => {
@@ -82,10 +93,11 @@ test('cancelBelow: marks a lower-class holder cancelRequested and SIGKILLs it', 
   const draft = child(`
     let cancelled = false;
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'draft', model: 'm', taskId: 'w1', onCancel: () => { cancelled = true; } });
+    process.stdout.write('ready');
     // hold "forever" -- the parent will cancelBelow + kill us
     setInterval(() => {}, 1000);
   `);
-  await sleep(600); // acquire + become holder
+  await ready(draft);
   let live = arb.liveTickets(inst, 'm');
   assert.equal(live.length, 1);
   assert.equal(live[0].holding, true);
@@ -153,7 +165,7 @@ test('status: reports the holder and the waiting queue', async () => {
   const inst = tmpInst();
   // The holder keeps the lock until its stdin closes, so how long the children take to start cannot
   // change what status sees (a fixed sleep(400) before status() was a race under load).
-  const holder = spawn(process.execPath, ['-e', `
+  const holder = spawnChild(['-e', `
     const arb = require(${JSON.stringify(MOD)});
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv' });
     process.stdout.write('ready');
@@ -178,7 +190,7 @@ test('status: reports the holder and the waiting queue', async () => {
 
 test('acquire: the flock holder record names the class, phase and model of the ticket that holds it', async () => {
   const inst = tmpInst();
-  const holder = spawn(process.execPath, ['-e', `
+  const holder = spawnChild(['-e', `
     const arb = require(${JSON.stringify(MOD)});
     const h = arb.acquire(${JSON.stringify(inst)}, { cls: 'review', model: 'm', taskId: 'rv', phase: 'verdict' });
     process.stdout.write('ready');
@@ -473,9 +485,8 @@ test('acquire() passes its class rank to the flock queue, so the lock honours th
   const sflMod = require('./single-flight-lock.js');
   const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'arbiter-rank-test-'));
   const holder = sflMod.acquire(dir, undefined, { skipPriorityBackoff: true });   // the flock is taken: the arbiter call below waits in the queue
-  const { spawn } = require('child_process');
   const code = `require(${JSON.stringify(path2.join(__dirname, 'gpu-arbiter.js'))}).acquire(${JSON.stringify(dir)}, { cls: 'review' }).release();`;
-  const child = spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
+  const child = spawnChild(['-e', code], { stdio: 'ignore' });
   const qdir = sflMod.queueDirPath(dir, undefined);
   const until = Date.now() + 10000;
   let seen = null;

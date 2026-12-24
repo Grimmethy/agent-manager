@@ -693,3 +693,29 @@ test('an old verdict that names a failing test, or comes from a person, is reque
     assert.equal(s.recheck.length, 0, source); assert.equal(calls.length, 1, `${source} ${reasons.length}`);
   }
 });
+
+// The journal consumer: a verdict_recorded event names the task to examine; a refused one (the writer's decideVerdictWrite refused it, nothing was written) must not.
+test('a verdict_recorded event naming a branch makes the run examine that task (protected case)', async () => {
+  const w = defectWorld();
+  const t0 = Date.now();
+  await run(w, t0, { env: {} });                                   // first run: full scan, writes the scan stamp
+  queueEvents.append(w.pipelineDir, { type: 'verdict_recorded', branch: 'agent/t1', sha: w.head('agent/t1'), verdict: 'needs-work', source: 'chat' });
+  const s = await run(w, t0 + 1000, { env: {} });
+  assert.equal(s.journal.fullScan, false);
+  assert.equal(s.journal.eventRun, true);
+  assert.equal(s.checked, 1);
+});
+
+test('a refused verdict_recorded event is ignored: the task is not examined and the run is not an event run', async () => {
+  // no verdict on the task, so the first run leaves no pending sighting that would be examined anyway
+  const w = makeWorld();
+  w.commitOnBranch('agent/t1', 'a.txt', 'one\nTWO\nthree\n');
+  putTask(w.pipelineDir, 't1', 'agent/t1', null);
+  const t0 = Date.now();
+  await run(w, t0, { env: {} });
+  queueEvents.append(w.pipelineDir, { type: 'verdict_recorded', branch: 'agent/t1', sha: w.head('agent/t1'), verdict: 'needs-work', source: 'chat', refused: true, reason: 'hold', taskId: null });
+  const s = await run(w, t0 + 1000, { env: {} });
+  assert.equal(s.journal.fullScan, false);
+  assert.equal(s.journal.eventRun, false);
+  assert.equal(s.checked, 0);
+});
