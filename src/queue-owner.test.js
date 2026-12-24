@@ -174,3 +174,32 @@ test('same id and identical content is still removed as a duplicate source', () 
   assert.equal(fs.existsSync(fileAt(p, 'review', 'T10')), false);
   assert.equal(countCopies(p, 'T10'), 1);
 });
+
+test('clash history line does not recreate a record moved away during the history write', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'X', { taskId: 'X', m: 1 });
+  put(p, 'approved', 'X', { taskId: 'X', m: 2 });
+  fs.mkdirSync(path.join(p, 'queue', 'done'), { recursive: true });
+  const r = move('X', 'approved', {
+    pipelineDir: p,
+    beforeHistoryWrite: () => fs.renameSync(fileAt(p, 'approved', 'X'), fileAt(p, 'done', 'X')),
+  });
+  assert.equal(r.reason, 'clash');
+  assert.equal(r.historyWritten, false);
+  assert.equal(fs.existsSync(fileAt(p, 'approved', 'X')), false);
+  assert.equal(fs.existsSync(fileAt(p, 'done', 'X')), true);
+  assert.equal(fs.existsSync(r.quarantine), true);
+  assert.equal(path.basename(r.quarantine), 'X.clash');
+});
+
+test('a normal clash history entry has stage clash and a detail naming the set-aside file', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'Y', { taskId: 'Y', title: 'incoming' });
+  put(p, 'approved', 'Y', { taskId: 'OTHER', title: 'existing' });
+  const r = move('Y', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'clash');
+  const entry = readJson(fileAt(p, 'approved', 'Y')).history[0];
+  assert.equal(entry.stage, 'clash');
+  assert.equal(typeof entry.detail, 'string');
+  assert.ok(entry.detail.includes('Y.clash'));
+});
