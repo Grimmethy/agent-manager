@@ -230,7 +230,29 @@ function stampFreshRecord(file, claimant) {
   return { ok: true, record: stamped };
 }
 
-function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord, releaseClaims = releaseOrphanedClaims }) {
+// The response of a claim: the task, its lease (null for a dispatch-queue claim, which has no lease row) and its repo. Every claim path answers through it.
+function buildClaimResponse({ task, lease, repo }) {
+  return { task, lease, repo };
+}
+
+// The dispatch-queue entry this claimant still holds from an earlier claim that never reached it, or null. An entry qualifies when it is claimed by the claimant in
+// dispatch mode (claimMode 'dispatch'), claimed within graceSec, not in the node's in-flight or held lists, and its record's leasedTo is the claimant.
+function findOrphanClaim({ claimant, inFlight = [], held = [], now, graceSec, entries, recordLookup = findDispatchRecord, pipelineDirs = [] }) {
+  const busy = new Set([...(Array.isArray(inFlight) ? inFlight : []), ...(Array.isArray(held) ? held : [])]);
+  const cutoff = now - graceSec * 1000;
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || entry.claimedBy !== claimant || entry.claimMode !== 'dispatch') continue;
+    if (busy.has(entry.taskId)) continue;
+    const at = Date.parse(entry.claimedAt);
+    if (!Number.isFinite(at) || at < cutoff) continue;
+    const found = recordLookup(entry.taskId, { project: entry.project, pipelineDirs });
+    if (!found || !found.record || found.record.leasedTo !== claimant) continue;
+    return entry;
+  }
+  return null;
+}
+
+function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemote, requireRemote, skipped, held, env, recordLookup = findDispatchRecord, releaseClaims = releaseOrphanedClaims, entries }) {
   // The same node rules as the lease path (premium knob, filtered pipeline dirs, classes, blocked twice, hub branches): the dispatch queue orders the work, it does not widen what a node may take.
   const filtered = new Set(filteredDirs(env));
   const allowedDomains = filterDomains(env);
@@ -261,7 +283,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   const isNodeEntry = (e) => Array.isArray(e.laneTypes) && (e.laneTypes.includes('node') || e.laneTypes.includes('all'));
   let failedClaims = 0;
   // One read of the queue, walked in order. A candidate is judged from its record; an unusable one is recorded in skipped and passed over (no write).
-  for (const entry of readQueue()) {
+  for (const entry of (Array.isArray(entries) ? entries : readQueue())) {
     if (failedClaims >= MAX_DISPATCH_TRIES) break;
     if (!isNodeEntry(entry) || entry.claimedBy !== undefined || heldSet.has(entry.taskId) || judged.has(entry.taskId)) continue;
     const giveBack = (reason) => {
@@ -289,7 +311,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     // A claim that lands on another entry (a stale-claimed one the walk skipped) is given back and judged, and the claim is tried again for this same walked entry,
     // still counting against MAX_DISPATCH_TRIES. When the tries run out, the entry claimed last has been given back and null is returned.
     for (;;) {
-      const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged] });
+      const claimed = dispatchClaimNext(claimant, 'node', { now, env, skipTaskIds: [...heldSet, ...judged], claimMode: 'dispatch' });
       if (!claimed) return null;
       if (claimed.taskId === entry.taskId) break;
       dispatchRelease(claimed.taskId, claimant, { now, env });
@@ -314,7 +336,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const { dependsOn, ...rest } = fresh;
     const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
     const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
-    return { task: lent, lease: null, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0, dispatch: true };
+    return { ...buildClaimResponse({ task: lent, lease: null, repo: { root: repoRoot, remoteUrl } }), skipped, heldSkips: 0, dispatch: true };
   }
   return null;
 }
@@ -483,4 +505,4 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   return null;
 }
 
-module.exports = { claimNext, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
+module.exports = { claimNext, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom, findOrphanClaim, buildClaimResponse };

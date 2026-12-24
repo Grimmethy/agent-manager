@@ -327,6 +327,7 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
         claimedBy: instanceId,
         claimedAt: nowIso,
         takenAt: nowIso,
+        ...(opts.claimMode ? { claimMode: opts.claimMode } : {}),
       });
       const next = entries.slice();
       next[idx] = claimed;

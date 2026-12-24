@@ -12,7 +12,7 @@ const { writeJsonAtomicSync } = require('./atomic-write');
 
 const LANE_TYPES = ['ornith', 'haiku', 'node', 'all'];
 const SIZES = ['tiny', 'normal'];
-const ENTRY_KEYS = ['id', 'taskId', 'project', 'laneTypes', 'size', 'reason', 'claimedBy', 'claimedAt', 'takenAt'];
+const ENTRY_KEYS = ['id', 'taskId', 'project', 'laneTypes', 'size', 'reason', 'claimedBy', 'claimedAt', 'takenAt', 'claimMode'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Resolved at call time so tests can point AGENT_MANAGER_DISPATCH_QUEUE at a temp file.
@@ -49,6 +49,7 @@ function validateEntry(entry) {
   if (entry.claimedBy !== undefined && !isNonEmptyString(entry.claimedBy)) {
     problems.push('claimedBy must be a non-empty string when present');
   }
+  if (entry.claimMode !== undefined && entry.claimMode !== 'dispatch') problems.push("claimMode must be 'dispatch' when present");
   for (const key of ['claimedAt', 'takenAt']) {
     if (entry[key] !== undefined && !isIsoString(entry[key])) {
       problems.push(`${key} must be an ISO-8601 string when present`);
