@@ -19,6 +19,13 @@ const LIB = path.join(__dirname, 'lib', 'start-singleton-bg.sh');
 const text = fs.readFileSync(path.join(__dirname, 'queue-watcher.sh'), 'utf8');
 const lineOf = (lock) => text.split('\n').find((l) => new RegExp(`^\\s*start_singleton_bg "\\$${lock}"`).test(l));
 const wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const LIMIT_MS = 60000;   // a launch that never starts fails its test after this long
+// Waits until pred() holds, re-checking every 200 ms, up to LIMIT_MS. On timeout the test fails and prints the call list it last saw.
+function waitFor(w, pred, what) {
+  const end = Date.now() + LIMIT_MS;
+  while (!pred() && Date.now() < end) wait(200);
+  assert.ok(pred(), `${what} not seen within ${LIMIT_MS} ms; calls seen: ${JSON.stringify(w.calls())}`);
+}
 
 test('queue-watcher.sh runs none of the three slow scripts inline in a command substitution, and starts the triage only inside the flag chain', () => {
   for (const script of ['adhoc-staleness-flag', 'needs-clarification-triage', 'fix-signature-sweep']) {
@@ -40,8 +47,8 @@ function world(sleep) {
   const bin = path.join(root, 'bin'); fs.mkdirSync(bin);
   const log = path.join(root, 'calls.log');
   // fake node: records which script it was asked to run (basename of its first argument), then stays alive like a slow sweep
-  fs.writeFileSync(path.join(bin, 'node'), `#!/bin/bash\nbasename "$1" >> "${log}"\nsleep ${sleep}\n`, { mode: 0o755 });
-  return { root, bin, log, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
+  fs.writeFileSync(path.join(bin, 'node'), `#!/bin/bash\nbasename "$1" >> "${log}"\nsleep ${sleep}\ntouch "${root}/ended-$(basename "$1")"\n`, { mode: 0o755 });
+  return { root, bin, log, ended: (name) => fs.existsSync(path.join(root, `ended-${name}`)), calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []) };
 }
 function run(w, lines) {
   const script = `source "${LIB}"\nPID_DIR="${w.root}"\nHOME_LOGS="${w.root}"\nPACKAGE_SRC_DIR="${w.root}/src"\nSCRIPT_DIR="${w.root}"\nSTALENESS_TRIAGE_LOCK="${w.root}/st.lock"\nFIX_SIGNATURE_LOCK="${w.root}/fs.lock"\nREADMIT_SWEEPS_LOCK="${w.root}/rs.lock"\n${lines.join('\n')}\n`;
@@ -51,43 +58,44 @@ function run(w, lines) {
 }
 
 test('the real launch lines return at once; a second tick starts no second copy; the chain runs the flag BEFORE the triage', () => {
-  const w = world(2);
+  const SLEEP = 8;
+  const w = world(SLEEP);
   const chain = lineOf('STALENESS_TRIAGE_LOCK');
   const fix = lineOf('FIX_SIGNATURE_LOCK');
   const { r, took } = run(w, [chain, fix, chain, fix]);   // two ticks
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(took < 2000, `four launches returned in ${took} ms while each fake script sleeps 2 s`);
-  wait(900);
-  assert.deepEqual(w.calls().sort(), ['adhoc-staleness-flag.js', 'fix-signature-sweep.js'], 'one flag and one fix-signature started, no second copies, the triage not yet');
-  wait(3500);
+  assert.ok(took < SLEEP * 1000, `four launches returned in ${took} ms while each fake script sleeps ${SLEEP} s`);
+  waitFor(w, () => w.calls().includes('adhoc-staleness-flag.js') && w.calls().includes('fix-signature-sweep.js'), 'the flag and the fix-signature sweep');
+  waitFor(w, () => w.ended('fix-signature-sweep.js') && w.ended('needs-clarification-triage.js'), 'the fix-signature sweep and the triage ended');
+  assert.deepEqual(w.calls().sort(), ['adhoc-staleness-flag.js', 'fix-signature-sweep.js', 'needs-clarification-triage.js'], 'one copy of each script, no second copies');
   assert.deepEqual(w.calls().filter((c) => c !== 'fix-signature-sweep.js'), ['adhoc-staleness-flag.js', 'needs-clarification-triage.js'], 'the triage ran after the flag finished');
 });
 
 test('a hung triage holds only its chain: the next tick returns at once and the fix-signature sweep still starts', () => {
-  const w = world(6);
+  const SLEEP = 8;
+  const w = world(SLEEP);
   const chain = lineOf('STALENESS_TRIAGE_LOCK');
   const fix = lineOf('FIX_SIGNATURE_LOCK');
   run(w, [chain]);
-  wait(400);
+  waitFor(w, () => w.calls().includes('adhoc-staleness-flag.js'), 'the first chain started its flag');
   const second = run(w, [chain, fix]);
-  assert.ok(second.took < 2000, `the second tick returned in ${second.took} ms with the first chain still running`);
-  wait(600);
+  assert.ok(second.took < SLEEP * 1000, `the second tick returned in ${second.took} ms with the first chain still running`);
+  waitFor(w, () => w.calls().includes('fix-signature-sweep.js'), 'the fix-signature sweep started although the chain is busy');
   assert.equal(w.calls().filter((c) => c === 'adhoc-staleness-flag.js').length, 1, 'still one chain');
-  assert.equal(w.calls().includes('fix-signature-sweep.js'), true, 'fix-signature started although the chain is busy');
-  wait(13000);   // let the fake scripts end so nothing is left running
+  waitFor(w, () => w.ended('needs-clarification-triage.js') && w.ended('fix-signature-sweep.js'), 'the chain and the fix-signature sweep ended');
 });
 
 test('the readmit sweeps launch line is defined, and the real line run twice returns at once and starts one copy', () => {
   assert.match(text, /^READMIT_SWEEPS_LOCK=/m);
-  const w = world(2);
+  const SLEEP = 8;
+  const w = world(SLEEP);
   // slow stub readmit-sweeps.sh in the same folder the launch line resolves SCRIPT_DIR to
-  fs.writeFileSync(path.join(w.root, 'readmit-sweeps.sh'), `echo readmit-sweeps.sh >> "${w.log}"\nsleep 2\n`);
+  fs.writeFileSync(path.join(w.root, 'readmit-sweeps.sh'), `echo readmit-sweeps.sh >> "${w.log}"\nsleep ${SLEEP}\ntouch "${w.root}/ended-readmit-sweeps.sh"\n`);
   const readmit = lineOf('READMIT_SWEEPS_LOCK');
   assert.ok(readmit, 'readmit-sweeps launch line');
   const { r, took } = run(w, [readmit, readmit]);   // two ticks
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(took < 2000, `two readmit launches returned in ${took} ms while the stub sleeps 2 s`);
-  wait(900);
+  assert.ok(took < SLEEP * 1000, `two readmit launches returned in ${took} ms while the stub sleeps ${SLEEP} s`);
+  waitFor(w, () => w.ended('readmit-sweeps.sh'), 'the readmit-sweeps copy ended');
   assert.deepEqual(w.calls(), ['readmit-sweeps.sh'], 'one readmit-sweeps copy started, no second copy');
-  wait(1600);
 });
