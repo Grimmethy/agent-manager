@@ -255,6 +255,8 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     load: numberOrNull(payload.load),
     freeRamGb: numberOrNull(payload.freeRamGb),
     paused: payload.paused === true,
+    // pauseSource (owner 2026-12-23): what set the node's pause, as the node reported it. Kept only while paused; a heartbeat without it counts as a full pause.
+    pauseSource: payload.paused === true && typeof payload.pauseSource === 'string' && payload.pauseSource ? payload.pauseSource.slice(0, 32) : undefined,
     capabilities,
     // pausedSince (rx580 FF-3): when this pause episode began, so a lane held by it can say since when (src/host-pause.js). Kept while paused, removed on resume.
     pausedSince: payload.paused === true ? (record.paused === true && record.pausedSince ? record.pausedSince : new Date(now).toISOString()) : undefined,
@@ -276,6 +278,7 @@ function recordHeartbeat(payload = {}, env = process.env, now = Date.now()) {
     else if (!updated.skillsBehindSince) updated.skillsBehindSince = updated.lastSeen;
   }
   if (updated.pausedSince === undefined) delete updated.pausedSince;
+  if (updated.pauseSource === undefined) delete updated.pauseSource;
   if (updated.escalation === undefined) { delete updated.escalation; delete updated.escalationFree; }
   // FF-2: in-flight and blocked task ids (report-only arrays of strings, dropped when invalid).
   if (Array.isArray(payload.inFlight) && payload.inFlight.every((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH)) {
@@ -319,6 +322,18 @@ function statusOf(record, env = process.env, now = Date.now()) {
   if (record.state === 'off') return 'off';
   if (record.paused === true) return 'paused';
   return 'up';
+}
+
+// Does this node's reported pause hold the work wok would lend it? A node paused by site-traffic only (a website visitor) still runs its cloud lanes, so wok
+// keeps lending; those tasks are claimed there only by lanes the pause does not hold (src/worker-switch.js pauseHoldsLane). Every other pause, a pause
+// without a source (an older node) or an unreadable record holds everything, as before. Not paused = holds nothing. Never throws.
+function pauseHoldsNodeWork(record) {
+  try {
+    if (!record || record.paused !== true) return false;
+    return record.pauseSource !== 'site-traffic';
+  } catch (e) {
+    return true;
+  }
 }
 
 function listNodes(env = process.env, now = Date.now()) {
@@ -394,4 +409,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, parseCapabilitiesFlag, main };
