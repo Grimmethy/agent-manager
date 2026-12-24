@@ -452,7 +452,7 @@ def api_task_archive(state, task_id):
             from routes.concerns import close_held_question   # queue/questions/ holds what waits on the owner: it is closed, not archived
             return close_held_question(task_id, body.get("reason"), qdir.parent)
         from app import QUEUE_STATES
-        return jsonify({"error": f"task '{task_id}' not found", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES) + ["questions"], "holdingLane": None}), 404
+        return jsonify({"error": f"task '{task_id}' not found in queue '{state}'", "taskId": task_id, "searchedFolders": ["drafting"] + list(QUEUE_STATES) + ["questions"], "holdingLane": None}), 404
     
     # Refuse terminal folders: done/ and _archived_/* are not movable.
     if resolved_state in ("done", "archived", "superseded"):
