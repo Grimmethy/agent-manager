@@ -596,3 +596,54 @@ test('dispatch path: an amend made inside the remote lookup is stamped and is th
   assert.strictEqual(record.title, 'amended text');
   assert.strictEqual(record.leasedTo, 'node-a');
 });
+
+// Runs fn with a temp dispatch queue holding one node entry for taskId, claimed by lane worker-x 2000 seconds ago. worker-x's instance file says it is working on workingOn.
+function withLaneClaim(pipe, { taskId, now, workingOn }, fn) {
+  const prevQueue = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  const prevInstances = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  const instances = path.join(pipe, 'instances');
+  fs.mkdirSync(instances, { recursive: true });
+  fs.writeFileSync(path.join(instances, 'worker-x.json'), JSON.stringify({ instanceId: 'worker-x', status: 'working', currentTaskId: workingOn, lastHeartbeat: new Date(now).toISOString() }));
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(pipe, 'dispatch-queue.json');
+  process.env.AGENT_MANAGER_INSTANCES_DIR = instances;
+  try {
+    writeQueue([{ id: randomUUID(), taskId, project: pipe, laneTypes: ['node'], size: 'normal', reason: 'node-claim test', claimedBy: 'worker-x', claimedAt: new Date(now - 2000 * 1000).toISOString() }]);
+    return fn();
+  } finally {
+    if (prevQueue === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = prevQueue;
+    if (prevInstances === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prevInstances;
+  }
+}
+
+test('dispatch path: a stale claim held by a lane working another task is handed to the node in the same request', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  writeTask(pending, 'stale-task', {}, 100);
+  const r = withLaneClaim(pipe, { taskId: 'stale-task', now, workingOn: 'other-task' }, () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, readRemote: () => '',
+  }));
+  assert.ok(r);
+  assert.strictEqual(r.task.id, 'stale-task');
+});
+
+test('dispatch path: a claim whose lane is working that task is not handed to the node', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  writeTask(pending, 'held-task', {}, 100);
+  const r = withLaneClaim(pipe, { taskId: 'held-task', now, workingOn: 'held-task' }, () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, readRemote: () => '',
+  }));
+  assert.strictEqual(r, null);
+});
+
+test('dispatch path: a throwing release does not stop the claim', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  writeTask(pending, 'free-task', {}, 100);
+  const r = withDispatchQueue(pipe, 'free-task', () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, readRemote: () => '',
+    releaseClaims: () => { throw new Error('release boom'); },
+  }));
+  assert.ok(r);
+  assert.strictEqual(r.task.id, 'free-task');
+});
