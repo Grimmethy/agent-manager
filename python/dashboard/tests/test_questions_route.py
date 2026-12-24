@@ -97,6 +97,24 @@ class QuestionsRouteTest(unittest.TestCase):
                 self.assertIn("only the dashboard page", refused.get_json()["error"])
         self.assertEqual(self.record(question_id), before)
 
+    def test_the_owner_closes_a_question_and_the_list_no_longer_has_it(self):
+        question_id = self.file(fromRole="ceo").get_json()["id"]
+        url = f"/api/questions/{question_id}/close"
+        for headers in ({}, {"Origin": "http://elsewhere.example"}):
+            refused = self.client.post(url, headers=headers, json={"reason": "r"})
+            self.assertEqual(refused.status_code, 403, headers)
+        empty = self.client.post(url, headers=PAGE, json={})
+        self.assertEqual(empty.status_code, 400)
+        self.assertIn("reason is required", empty.get_json()["error"])
+        done = self.client.post(url, headers=PAGE, json={"reason": "a test question", "by": "ceo"})
+        self.assertEqual(done.get_json(), {"id": question_id, "state": "closed", "holder": "owner"})
+        self.assertEqual(self.record(question_id)["closed"]["by"], "owner")
+        self.assertEqual(self.record(question_id)["closed"]["reason"], "a test question")
+        self.assertEqual(self.listed(), [])
+        again = self.client.post(url, headers=PAGE, json={"reason": "again"})
+        self.assertEqual(again.status_code, 409)
+        self.assertIn("already closed", again.get_json()["error"])
+
     def test_a_form_post_is_refused(self):
         question_id = self.file().get_json()["id"]
         refused = self.client.post(f"/api/questions/{question_id}/answer", headers=PAGE, data={"answer": "yes"})

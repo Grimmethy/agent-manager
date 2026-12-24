@@ -15,8 +15,8 @@ const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
 const BACKOFF_CAP_MS = 60000;
-// Give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger.
-const MAX_CONSECUTIVE_FAILURES = 20;
+// Default give-up bound: after this many consecutive failures the daemon stops arming retries until restart or a manual trigger. Overridden by pull.giveUpAfterFailures in the nodes config (giveUpAfterFailuresFrom).
+const DEFAULT_GIVE_UP_AFTER_FAILURES = 20;
 // FF-2/2f: consecutive thrown claim-fetch failures before the wok recovery step runs (each failure from this count on runs it).
 const RECOVERY_FAILURE_THRESHOLD = 3;
 // Ceiling on a server-supplied retryAfterSec, so one response cannot park the node for an unbounded time.
@@ -66,11 +66,56 @@ function resolveDeps(deps = {}) {
     masterSha: deps.masterSha || null,
     countBehind: deps.countBehind || (() => null),
     wokRecover: deps.wokRecover || null,
+    giveUpAfter: DEFAULT_GIVE_UP_AFTER_FAILURES,
   };
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+  return { backoffMs: 0, nextAllowedAt: 0, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+}
+
+// Give-up bound from the nodes config: the top-level "pull" key, {"pull": {"giveUpAfterFailures": N}}, in the file named by AGENT_MANAGER_NODES_CONFIG.
+// An unset env var, a missing or unparseable file, an absent key, or a value that is not a positive integer gives DEFAULT_GIVE_UP_AFTER_FAILURES.
+// Never throws: it is read on the failure path, which must not throw.
+function giveUpAfterFailuresFrom(env = process.env) {
+  try {
+    const configPath = String((env && env.AGENT_MANAGER_NODES_CONFIG) || '').trim();
+    if (!configPath) return DEFAULT_GIVE_UP_AFTER_FAILURES;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const pull = parsed && typeof parsed === 'object' ? parsed.pull : null;
+    if (!pull || typeof pull !== 'object') return DEFAULT_GIVE_UP_AFTER_FAILURES;
+    const value = pull.giveUpAfterFailures;
+    return Number.isInteger(value) && value > 0 ? value : DEFAULT_GIVE_UP_AFTER_FAILURES;
+  } catch (e) {
+    return DEFAULT_GIVE_UP_AFTER_FAILURES;
+  }
+}
+
+// The marker file named by heartbeat.okMarker in the nodes config (same file and never-throws rules as giveUpAfterFailuresFrom). null when unset or unreadable.
+// A gave-up daemon watches this file and resumes on a change (resumeFromGaveUp in startDaemon).
+function okMarkerFrom(env = process.env) {
+  try {
+    const configPath = String((env && env.AGENT_MANAGER_NODES_CONFIG) || '').trim();
+    if (!configPath) return null;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const heartbeat = parsed && typeof parsed === 'object' ? parsed.heartbeat : null;
+    const marker = heartbeat && typeof heartbeat === 'object' ? heartbeat.okMarker : null;
+    return typeof marker === 'string' && marker.trim() ? marker.trim() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Strips the query string, fragment and user:pass@ credentials from every http(s) URL in a log line, so a token or password in a URL never reaches the log.
+function redactForLog(text) {
+  return String(text).replace(/(https?:\/\/)([^\s\/?#@]*@)?([^\s?#]*)(\?[^\s#]*)?(#\S*)?/gi, (m, scheme, userinfo, rest) => scheme + rest);
+}
+
+// The reason a thrown error is recorded with: its code (when it has one) and its message.
+function failureReasonOf(e) {
+  const msg = errorMessage(e);
+  const code = e && e.code ? String(e.code) : '';
+  return code ? `${code}: ${msg}` : msg;
 }
 
 // Clean-shutdown gate (FF-2/2e). wok's crash-recover unit posts {event: 'shutting-down'} to the registry when it stops (src/announce-shutdown.js), and the
@@ -118,16 +163,20 @@ function applyRegistryReply(state, body, now = Date.now(), targetId = null) {
 
 // Records an error: 30 s on the first one, doubling on each consecutive one, capped at 60 seconds.
 function failure(d, state, error) {
+  const reason = redactForLog(error);
+  state.lastFailureReason = reason;
   state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
-  if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+  const bound = d.giveUpAfter || DEFAULT_GIVE_UP_AFTER_FAILURES;
+  if (state.consecutiveFailures >= bound) {
     state.gaveUp = true;
-    d.log(`node-pull: ${error}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
-    return { error, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
+    state.gaveUpSince = new Date(d.now()).toISOString();
+    d.log(`node-pull: ${reason}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
+    return { error: reason, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
   }
   state.backoffMs = state.backoffMs ? Math.min(BACKOFF_CAP_MS, state.backoffMs * 2) : BACKOFF_FIRST_MS;
   state.nextAllowedAt = d.now() + state.backoffMs;
-  d.log(`node-pull: ${error}; next attempt in ${state.backoffMs} ms`);
-  return { error, nextAllowedAt: state.nextAllowedAt };
+  d.log(`node-pull: ${reason}; next attempt in ${state.backoffMs} ms`);
+  return { error: reason, nextAllowedAt: state.nextAllowedAt };
 }
 
 function readToken(file) {
@@ -192,9 +241,11 @@ async function maybeRecover(d, env, state) {
   }
 }
 
-async function pullOnce({ env = process.env, deps = {}, state = makeState() } = {}) {
+// resume: true lets exactly this one call run while state.gaveUp is set (used only by resumeFromGaveUp); the default is unchanged.
+async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false } = {}) {
   const d = resolveDeps(deps);
-  if (state.gaveUp) return { error: 'gave up after consecutive failures', gaveUp: true };
+  d.giveUpAfter = giveUpAfterFailuresFrom(env);
+  if (state.gaveUp && !resume) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
     if (!claimUrl) return failure(d, state, 'AGENT_MANAGER_CLAIM_URL is not set');
@@ -284,7 +335,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState() } = 
     d.log(`node-pull: idle; wok asked to retry in ${Number.isFinite(sec) ? sec : 'unknown'} s`);
     return { task: null, retryAfterSec: body.retryAfterSec };
   } catch (e) {
-    const f = failure(d, state, errorMessage(e));
+    const f = failure(d, state, failureReasonOf(e));
     await maybeRecover(d, env, state);
     return f;
   }
@@ -368,6 +419,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   const queueWatchers = [];
   const draftWatchers = new Map();
   let safetyTimer = null;
+  let markerWatcher = null;
 
   const clear = (t) => {
     if (t) d.clearTimeout(t);
@@ -393,6 +445,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         // Gave up: no retry and no safety timer until restart or a manual trigger.
         safetyTimer = clear(safetyTimer);
         retryTimer = clear(retryTimer);
+        watchMarker();
       } else if (state.nextAllowedAt > d.now()) {
         // Error or retryAfterSec: retry only. Never a safety timer alongside it.
         safetyTimer = clear(safetyTimer);
@@ -405,6 +458,45 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         trigger();
       }
     });
+  };
+
+  // Resume from a gave-up state on a marker-file event: one fetch through pullOnce, under the in-flight guard. No timers.
+  // Success clears gaveUp and the failure count; failure leaves the daemon gave-up.
+  const resumeFromGaveUp = (source) => {
+    if (!state.gaveUp) return;
+    if (stopped || inFlight) return;
+    inFlight = true;
+    const since = state.gaveUpSince;
+    pullOnce({ env, deps: d, state, resume: true }).then((res) => {
+      inFlight = false;
+      if (stopped) return;
+      if (res && !res.error) {
+        state.gaveUp = false;
+        state.gaveUpSince = null;
+        state.consecutiveFailures = 0;
+        state.backoffMs = 0;
+        d.log(`node-pull: resumed from gave-up on ${source || 'marker event'}`);
+        // Re-enter the normal path: the same follow-up the trigger() handler does after a pull.
+        if (state.nextAllowedAt > d.now()) armRetry();
+        else armSafety();
+        if (pending) {
+          pending = false;
+          trigger();
+        }
+      } else {
+        state.gaveUp = true;
+        state.gaveUpSince = since;
+        d.log(`node-pull: resume on ${source || 'marker event'} failed; still gave up`);
+      }
+    });
+  };
+
+  // Watches the heartbeat.okMarker file once the daemon has given up; each change calls resumeFromGaveUp.
+  const watchMarker = () => {
+    if (markerWatcher || stopped) return;
+    const markerPath = okMarkerFrom(env);
+    if (!markerPath) return;
+    markerWatcher = watchDir(markerPath, 'heartbeat.okMarker', () => resumeFromGaveUp('ok-marker'));
   };
 
   const armRetry = () => {
@@ -486,6 +578,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   return {
     trigger,
     onWatch,
+    resumeFromGaveUp,
     stop() {
       stopped = true;
       debounceTimer = clear(debounceTimer);
@@ -495,6 +588,8 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         if (w && typeof w.close === 'function') w.close();
       }
       queueWatchers.length = 0;
+      if (markerWatcher && typeof markerWatcher.close === 'function') markerWatcher.close();
+      markerWatcher = null;
       for (const w of draftWatchers.values()) {
         if (w && typeof w.close === 'function') w.close();
       }

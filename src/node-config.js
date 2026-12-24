@@ -63,6 +63,11 @@ function getNodeSettings(id, env = process.env) {
     dispatch: entry.dispatch,
     pipelineDirs: entry.pipelineDirs,
     tokenFile: entry.tokenFile,
+    nodeHost: entry.nodeHost,
+    nodeTokenPath: entry.nodeTokenPath,
+    lanes: entry.lanes,
+    heartbeatTimeoutSec: entry.heartbeatTimeoutSec,
+    heartbeatIntervalSec: entry.heartbeatIntervalSec,
   };
 }
 

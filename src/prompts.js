@@ -1,5 +1,6 @@
 'use strict';
 
+const { ONE_REPLY_RULE } = require('./plan-reply.js');
 const { PLAN_UNITS_LINES } = require('./plan-units.js');
 const { GIT_OWNERSHIP_RULE } = require('./lib/git-ownership.js');
 const { isRustRepo } = require('./lib/rust-detect.js');
@@ -338,8 +339,9 @@ function adhocPlanPrompt(task) {
     ...brainDumpDirective,
     ...decomposeMoveDirective,
     ...skipPathDirective(task, 'plan'),
+    ONE_REPLY_RULE,
     'Write a numbered, actionable PLAN.',
-    'PATH RULES: For every NEW file the plan will create, label it as a create target in the exact form ``create `<path>` `` (for example ``create `src/new-module.js` ``). Before citing any EXISTING path in the plan, confirm that the path exists in the repository; if it does not exist, label it as a create target instead of citing it as existing.',
+    'PATH RULES: For every NEW file the plan will create, label it as a create target in the exact form ``create `<path>` `` (for example ``create `src/new-module.js` ``). Before citing any EXISTING path in the plan, check it against the repository content in this prompt; if nothing here shows it exists, say \'assuming it exists - verify\', or label it as a create target if the task creates it.',
     GIT_OWNERSHIP_RULE,
     POLL_PLAN_LINES,
     IO_PLAN_LINES,
@@ -347,7 +349,8 @@ function adhocPlanPrompt(task) {
     ...statedAcceptanceBlock(task),
     '',
     ...planUnitsBlock(task),
-    'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task (a command that would pass, a file that would contain X, an endpoint that would return Y). These are what the implementation and the review will be held to.',
+    'The draft sandbox has no browser, no running dashboard or other live service, and no network, so a check that needs any of them cannot be run during the draft. A CRITERION is something a repo command can show: a unit test of rendered HTML or CSS, a route test through the test client, or a grep. A live check (a browser, a running server, a deployed URL) goes on its own line starting with the literal "AFTER MERGE:" and is NOT a criterion; put those lines after the last CRITERIA bullet, never between bullets.',
+    'End your PLAN with a line "CRITERIA:" followed by 2-5 bullets, each a concrete, checkable definition of done for this task that a repo command can show (a unit test, a route test through the test client, a grep that would pass, or a file that would contain X). Every bullet must meet that rule. These are what the implementation and the review will be held to.',
     ...seedPlanBlock(task),
     ...planCritiqueFeedbackBlock(task),
     ...adhocPlanSizeBlock(task),

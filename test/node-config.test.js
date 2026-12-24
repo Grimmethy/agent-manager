@@ -71,6 +71,54 @@ test('unknown node id throws with the id in the message', (t) => {
   );
 });
 
+test('exposes the contract fields and leaves absent heartbeat keys undefined', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node-config-'));
+  const configPath = writeNodesConfig(root, {
+    nodes: {
+      'node-c': {
+        stampedOnly: false,
+        dispatch: 'http://dispatch-c:3000',
+        pipelineDirs: ['/pipeline/c'],
+        tokenFile: '/tokens/node-c.token',
+        nodeHost: 'node-c.local',
+        nodeTokenPath: '/tokens/node-c.node-token',
+        lanes: ['review', 'drafting'],
+        heartbeatTimeoutSec: 90,
+        heartbeatIntervalSec: 5,
+      },
+      'node-d': {
+        stampedOnly: false,
+        dispatch: 'http://dispatch-d:3000',
+        pipelineDirs: ['/pipeline/d'],
+        tokenFile: '/tokens/node-d.token',
+        nodeHost: 'node-d.local',
+        nodeTokenPath: '/tokens/node-d.node-token',
+        lanes: ['review'],
+      },
+    },
+  });
+
+  const env = { ...process.env, AGENT_MANAGER_NODES_CONFIG: configPath };
+
+  const c = getNodeSettings('node-c', env);
+  assert.equal(c.nodeHost, 'node-c.local');
+  assert.equal(c.nodeTokenPath, '/tokens/node-c.node-token');
+  assert.deepEqual(c.lanes, ['review', 'drafting']);
+  assert.equal(c.tokenFile, '/tokens/node-c.token');
+  assert.equal(c.heartbeatTimeoutSec, 90);
+  assert.equal(c.heartbeatIntervalSec, 5);
+  assert.equal(c.stampedOnly, false);
+  assert.equal(c.dispatch, 'http://dispatch-c:3000');
+  assert.deepEqual(c.pipelineDirs, ['/pipeline/c']);
+
+  const d = getNodeSettings('node-d', env);
+  assert.equal(d.nodeHost, 'node-d.local');
+  for (const key of ['heartbeatTimeoutSec', 'heartbeatIntervalSec']) {
+    assert.ok(Object.prototype.hasOwnProperty.call(d, key), `${key} should be present as a key`);
+    assert.equal(d[key], undefined);
+  }
+});
+
 test('missing config path throws with the path in the message', (t) => {
   const never = '/tmp/agent-manager-does-not-exist-' + Date.now() + '/nodes-config.json';
   const env = { ...process.env, AGENT_MANAGER_NODES_CONFIG: never };

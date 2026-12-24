@@ -283,6 +283,16 @@ while :; do
     fi
   fi
   # Review path is single-lane: the reviewer is always Ornith (see header, line 96), so no lane gate applies to this loop.
+  # Model-server pre-flight (step 2 of 3): if the Ollama endpoint is unreachable, claim nothing this pass. The probe is one bounded node call
+  # (checkOllamaReachable's own 5000 ms socket timeout is the bound). Emptying items leaves the rest of the tick (idle wait, --once exit) unchanged.
+  if (( ${#items[@]} > 0 )); then
+    ollama_probe_url="${OLLAMA_URL:-http://localhost:11434}"
+    if ! node -e 'const {checkOllamaReachable}=require(process.argv[1]);checkOllamaReachable(process.argv[2]).then(()=>process.exit(0),()=>process.exit(1))' "${PACKAGE_SRC_DIR}/ollama-health.js" "$ollama_probe_url" >>"$LOG_FILE" 2>&1; then
+      printf '[review-%s] model server unreachable: %s -- claiming nothing this pass.\n' "$INSTANCE_ID" "$ollama_probe_url" >>"$LOG_FILE"
+      write_heartbeat_file "$INSTANCE_ID" "model server unreachable: ${ollama_probe_url}" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+      items=()
+    fi
+  fi
   for name in "${items[@]}"; do
     release_current_claim                                                      # the previous item's approve/block move is done by now -- see claim_review_item
     file="${review_dir}/${name}"
@@ -360,8 +370,8 @@ while :; do
       node -e "require(process.argv[1]).move(process.argv[2], process.argv[3], {pipelineDir: process.argv[4]})" "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "approved" "$QUEUE_DIR/.." >/dev/null
       printf '[review-%s] approved %s -- queued for apply-task.sh\n' "$INSTANCE_ID" "$task_id"
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "needs-work" ]]; then
-      # 2026-12-06 (operator option 2): review-task.js returns needs-work for an adhoc implement draft that holds no code and no diff (emptyAdhocDraftReason), before any vote. Move it to blocked/ with reasons[0] as blockedReason so the existing blocked-retry path redrafts it with that reason as feedback.
-      review_reason="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((o.reasons&&o.reasons[0])||"the draft is empty: no code and no diff")}catch(e){console.log("the draft is empty: no code and no diff")}')"
+      # 2026-12-06 (operator option 2): review-task.js returns needs-work for an adhoc implement draft that holds no code and no diff (emptyAdhocDraftReason), before any vote. Move it to blocked/ with the review's own reason as blockedReason (reasons[0], else blockedReason, else a 'the review gave no reason' note -- never claiming an empty draft unless the review said so) so the existing blocked-retry path redrafts it with that reason as feedback.
+      review_reason="$(echo "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log((o.reasons&&o.reasons[0])||o.blockedReason||"the review gave no reason")}catch(e){console.log("the review gave no reason")}')"
       node -e 'const qo=require(process.argv[1]);const id=process.argv[2];const pd=process.argv[3];const reason=process.argv[4];qo.update(id,{blockedReason:reason,blockedStage:"review",blockedAt:new Date().toISOString()},{pipelineDir:pd});qo.move(id,"blocked",{pipelineDir:pd});' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.." "$review_reason" >/dev/null
       printf '[review-%s] needs-work %s: %s -- moved to blocked/ for redraft\n' "$INSTANCE_ID" "$task_id" "$review_reason" >&2
     elif [[ "$review_succeeded" == "true" && "$review_verdict" == "blocked" ]]; then
@@ -398,6 +408,22 @@ while :; do
           qo.update(taskId, { history: rec.history }, { pipelineDir });
         }
       ' "${PACKAGE_SRC_DIR}/queue-owner.js" "$task_id" "$QUEUE_DIR/.."
+    elif hold_note="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/review-call-failure.js" classify --url "${OLLAMA_URL:-}" 2>>"$LOG_FILE")"; [[ -n "$hold_note" ]]; then
+      # Wrong model URL (2026-12-19): an 'Ollama HTTP 404' that is not Ollama's own "model ... not found" means OLLAMA_URL is not a model server (script lanes
+      # worker-tuner / worker-uiconf pointed at the GPU broker and the dashboard; every vote 404'd and the task was blocked after 5). The URL is wrong, not
+      # the task: NO reviewFailureCount increment, NO infra-requeue round, NO block; the item stays in review/ and the note names the URL
+      # (src/review-call-failure.js; a node failure prints nothing and the failure is counted as before). Pinned by scripts/review-404.test.js.
+      printf '[review-%s] %s; %s stays in review/\n' "$INSTANCE_ID" "$hold_note" "$task_id" >&2
+    elif printf '%s' "$review_result" | node -e 'try{const o=JSON.parse(require("fs").readFileSync(0,"utf8"));process.exit(o.succeeded===false && /^connect (EHOSTUNREACH|ECONNREFUSED|ENETUNREACH)/.test(String(o.reason||""))?0:1)}catch(e){process.exit(1)}'; then
+      # Model server unreachable mid-review (2026-12-22): the host is off or the network path is gone (reviewer-p40 against a switched-off P40 failed every
+      # vote with 'connect EHOSTUNREACH' and blocked critical tasks). The task is fine and a retry cannot help, so: release the claim at once so another
+      # reviewer can take the item, write the unreachable heartbeat, and count NOTHING -- NO reviewFailureCount increment, NO reviewInfraRequeueCount round, NO block.
+      # Stop claiming for this pass (break); the pre-claim probe keeps the next pass from claiming while the server is down. Pinned by src/review-reachability.test.js.
+      unreachable_url="${OLLAMA_URL:-http://localhost:11434}"
+      printf '[review-%s] model server unreachable: %s -- releasing %s unreviewed, not counted as a failure; it stays in review/\n' "$INSTANCE_ID" "$unreachable_url" "$task_id" >&2
+      release_current_claim
+      write_heartbeat_file "$INSTANCE_ID" "model server unreachable: ${unreachable_url}" "${LOCAL_MODEL:-}" "" "" "$STARTED_AT"
+      break
     elif quota_resume="$(printf '%s' "$review_result" | node "${PACKAGE_SRC_DIR}/draft-quota.js" classify-and-defer "$file" 2>>"$LOG_FILE")"; [[ -n "$quota_resume" ]]; then
       # Rate-limit / quota (HTTP 429: hourly token budget, five-hour plan limit) -- a TEMPORARY capacity condition, not a review failure
       # (src/draft-quota.js). classify-and-defer already wrote task.deferUntil; the item stays in review/ and the existing per-tick

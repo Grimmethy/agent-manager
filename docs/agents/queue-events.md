@@ -39,6 +39,20 @@ Follow the three converted sweeps (`src/redo-supersede-sweep.js`, `src/branch-de
 5. Call `commit()` and save the scan time only after a run with no errors. Unfinished work must be read again.
 6. Honour `AGENT_MANAGER_QUEUE_EVENTS=off` by doing the old full scan on every run and writing no journal files.
 
+### stalled-task-question
+
+A listener for every registered project's pipeline (`src/stalled-task-question.js`, `start({ projects, homeDir, fs, watch, events, critical, questions, log })`). It turns a `task_stalled` event into one question for the dev manager, when the stalled task is critical or a listed critical task waits on it. It is triggered by `fs.watch` on `<pipelineDir>/queue-events/` and one pass at start; nothing runs on a clock.
+
+- **Name:** `stalled-task-question`.
+- **Event filter:** `task_stalled` only. Other event types are skipped. The event carries `taskId`, `project`, `stage`, `reason`, `since` (`src/queue-events.js`, `enterStall` and `append`). Emitted by `enterStall` in `src/queue-events.js` and by `src/dispatch-claim.js`.
+- **Criticality rule:** `isCritical(record, list, ctx)` from `src/critical-state.js` covers a listed task, a task that is a hub piece of one, and a task of a listed feature. The listed items are read from `critical-state.json`. The consumer also counts a listed task's dependency chain (`dependsOn`, followed transitively) and checklist-linked ids of listed features. A stall that is not critical is logged to `stalled-task-question.log.jsonl` with code `not-critical` and no question is filed.
+- **Idempotency rule:** one question per `(taskId, stage, reason)` triple while the first is open. The key is the line `Stall key: <taskId> | <stage> | <reason>` in the question body (`stallKey` in `src/stalled-task-question.js`), checked against `questions.listOpen`. A repeat is logged as `already-asked`. The helper is `stallKey`, not `hasOpenQuestion`; `src/question.js` does not export `hasOpenQuestion`.
+- **Filing:** `questions.fileQuestion({ fromRole: 'overseer', title, body, stalledTask }, { pipelineDir })` from `src/question.js`.
+- **Failure handling:**
+  - The journal unreadable, or a task record that exists but cannot be read: the error is logged and the pass is not committed, so the same events are read again on the next pass. No timer retries it.
+  - The fileQuestion fails: the error is logged by the pass, the event is not counted as handled, and the journal position is not committed, so the event is tried again on the next pass. This differs from a plain "log and continue": the event is not skipped.
+- **Cross-references:** `src/stalled-task-question.js`, `src/stalled-task-question.test.js` (the test file is in `src/`, not `tests/`).
+
 ## Other consumers
 
 | Consumer name | Module | Reacts to | What it does |

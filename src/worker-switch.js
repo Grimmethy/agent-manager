@@ -170,10 +170,40 @@ function isSwitchedOff(id, env = process.env, now = Date.now()) {
   return !!(limit && Date.parse(limit.until) <= toMs(now));
 }
 
-function isDisabled(id, env = process.env, now = Date.now()) {
+// Does this node pause marker hold this lane? (owner 2026-12-23, design-rx580-site-yield R1-R4 are about lanes whose model runs on this machine's graphics card.)
+// A pause whose source is exactly 'site-traffic' (a website visitor, src/site-traffic-monitor.js) holds only lanes whose model runs on the node: a cloud lane
+// (src/lanes.js provider 'cloud', lane.cloud === true) keeps working. Every other pause (operator, dashboard, global, site-backstop for load or low RAM, a
+// missing or unknown source) holds every lane, and so does a lane that is unknown or whose kind cannot be read. No marker = holds nothing.
+const LOCAL_ONLY_PAUSE_SOURCES = ['site-traffic'];
+function pauseHoldsLane(marker, lane) {
+  if (!marker) return false;
+  try {
+    if (typeof marker !== 'object' || !LOCAL_ONLY_PAUSE_SOURCES.includes(marker.source)) return true;
+    return !(lane && typeof lane === 'object' && lane.cloud === true);
+  } catch (e) {
+    return true;
+  }
+}
+
+// Does the node pause hold the lane with this id? The lane is looked up (lazily: src/lanes.js requires a module that requires this one) only for a site-traffic
+// pause, so every other pause costs what it did before. A lookup that fails holds the lane.
+function nodePauseHolds(id, env = process.env, now = Date.now(), deps = {}) {
+  const marker = readPause('node', env, now);
+  if (!marker) return false;
+  if (!LOCAL_ONLY_PAUSE_SOURCES.includes(marker.source)) return true;
+  let lane = null;
+  try {
+    lane = (deps.laneById || ((laneId) => require('./lanes.js').laneById(laneId, env)))(id);
+  } catch (e) {
+    return true;
+  }
+  return pauseHoldsLane(marker, lane);
+}
+
+function isDisabled(id, env = process.env, now = Date.now(), deps = {}) {
   if (!isValidWorkerId(id)) return false;
   if (isSwitchedOff(id, env, now)) return true;
-  return readPause('node', env, now) !== null || readPause('global', env, now) !== null;
+  return nodePauseHolds(id, env, now, deps) || readPause('global', env, now) !== null;
 }
 
 // disabled true writes the marker, false removes it (a no-op when there is none). Returns the new disabled state. An invalid id throws.
@@ -208,7 +238,7 @@ function pauseStatus(env = process.env, now = Date.now()) {
   return { node: readPause('node', env, now), global: readPause('global', env, now), workers: listDisabled(env) };
 }
 
-module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isSwitchedOff, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, readPause, setPause, clearPause, pauseStatus };
+module.exports = { readEnabledUntil, setEnabledUntil, clearEnabledUntil, expireIfDue, switchDir, isValidWorkerId, isSwitchedOff, isDisabled, setDisabled, listDisabled, PAUSE_SCOPES, LOCAL_ONLY_PAUSE_SOURCES, readPause, setPause, clearPause, pauseStatus, pauseHoldsLane, nodePauseHolds };
 
 function flagValue(args, name) {
   const i = args.indexOf(name);

@@ -123,6 +123,42 @@ function parseGitApplyError({ stderr, patch }) {
 const CODE_TASK_RE = /\b(?:add|create|edit|fix|implement|write|change|modify|update|replace|remove|delete|introduce|insert|extract|rename)\b[^.]{0,80}?\b([\w./-]+\.(?:js|ts|py|ps1|sh|rs|go|java|c|cpp|h|hpp|css|json|yaml|yml|toml))\b/i;
 const FILES_LINE_RE = /^\s*(?:files?|targets?|scope)\s*[:=]\s*(.+)/im;
 
+// 2026-12-19 (adhoc-split-prerequisite-name): discovers the first named export in a source file's text.
+// Returns the export name (string) or null if no export is found. This is a matcher, not a cap -- it
+// does not validate that the export is actually used or that the file is well-formed.
+function discoverExportName(source) {
+  if (!source || typeof source !== 'string') return null;
+  // Match: export function NAME, export const NAME, export class NAME, export async function NAME
+  const exportRe = /export\s+(?:function|const|class|async\s+function)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/;
+  const match = exportRe.exec(source);
+  if (match && match[1]) return match[1];
+  // Match: module.exports = { NAME, ... } or module.exports.NAME
+  const moduleExportRe = /module\.exports\s*=\s*\{([^}]+)\}/;
+  const moduleMatch = moduleExportRe.exec(source);
+  if (moduleMatch) {
+    const keys = moduleMatch[1].split(',').map((k) => k.trim()).filter(Boolean);
+    if (keys.length) return keys[0];
+  }
+  return null;
+}
+
+// 2026-12-19 (adhoc-split-prerequisite-name): builds the prerequisite line for a dependent piece.
+// The line names the prerequisite's file and (if found) its exported symbol, so the lane can locate
+// the merged code without guessing from a description.
+// Returns one of three forms:
+//   - "Prerequisite: <file> exports <exportName>" (file exists, export found)
+//   - "Prerequisite: <file>; export not found in the file, read it to find the function" (file exists, no export)
+//   - "Prerequisite: no declared file on the earlier piece; find it from the task text" (no file declared)
+function prerequisiteLine({ file, exportName }) {
+  if (!file) {
+    return 'Prerequisite: no declared file on the earlier piece; find it from the task text';
+  }
+  if (exportName) {
+    return `Prerequisite: ${file} exports ${exportName}`;
+  }
+  return `Prerequisite: ${file}; export not found in the file, read it to find the function`;
+}
+
 function taskExpectsCodeChanges(task) {
   if (!task) return false;
   const rawText = (task.rawText || task.title || task.implementResponse || '').toString();
@@ -471,6 +507,35 @@ function queueSubTasks(rawSubTasks, pipelineDir, parentTaskId, parentTask, { pla
     // The piece's declared scope as the gate-readable `Files:` line (proposal-files.js); never added when the text already has one.
     const declared = validProposalFiles(filesWithFolded(sub, testsFoldedInto.get(i)));
     if (declared && !/^Files:/im.test(record.promptContext.rawText)) record.promptContext.rawText += `\nFiles: ${declared.join(', ')}`;
+    // 2026-12-19 (adhoc-split-prerequisite-name): name the prerequisite's file and export in the dependent piece's text, so the lane can locate the merged code.
+    const depIndices = depsOf.get(i) || [];
+    if (depIndices.length) {
+      const prereqLines = [];
+      depIndices.forEach((j) => {
+        // Get the file from the earlier piece's declared files
+        const earlierFiles = validProposalFiles(filesWithFolded(subTasks[j], testsFoldedInto.get(j))) || [];
+        const file = earlierFiles[0]; // Use the first declared file
+        if (!file) {
+          prereqLines.push(prerequisiteLine({ file: null }));
+          return;
+        }
+        // Try to read the file from the checkout
+        const filePath = path.join(pipelineDir, 'queue', 'adhoc', '..', file);
+        let exportName = null;
+        try {
+          if (fs.existsSync(filePath)) {
+            const source = fs.readFileSync(filePath, 'utf8');
+            exportName = discoverExportName(source);
+          }
+        } catch (e) {
+          // File read failed, leave exportName as null
+        }
+        prereqLines.push(prerequisiteLine({ file, exportName }));
+      });
+      if (prereqLines.length) {
+        record.promptContext.rawText += `\n\nPrerequisites:\n${prereqLines.join('\n')}`;
+      }
+    }
     if (chained && linkPiece(record, { nested, branch: chainBranch, seq: seqOf.get(i), total: chainTotal, step: survivingIndices.indexOf(i) + 1, steps: survivingIndices.length, prevId: prevOf.has(i) ? ids[prevOf.get(i)] : null })) markSeparate(parentTask);
     if (independent) {
       // Every prerequisite, plus a tests-child's sibling; none when the piece is independent.
@@ -845,4 +910,4 @@ function applyAdhocDiff({ task, repoRoot, pipelineDir, exec }) {
 }
 
 module.exports = {
-  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply };
+  afterIndices, applyAdhocDiff, queueSubTasks, inferMissingAfterLinks, isVerificationOnlySubTask, slugify, BRAIN_DUMP_DISPOSITION_RE, renameSources, unquoteGitPath, restoreFilesAfterFailedApply, discoverExportName, prerequisiteLine };

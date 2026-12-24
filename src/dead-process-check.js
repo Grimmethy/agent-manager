@@ -82,6 +82,10 @@ function restartTargetFor(instanceId, env = process.env) {
     const hasEnv = Object.keys(found.lane.env).length > 0;
     return { script: 'review-runner.sh', args: [instanceId], pidfileName: `review-runner-${instanceId.slice('reviewer-'.length)}.pid`, ...(hasEnv ? { env: found.lane.env } : {}) };
   }
+  if (instanceId === 'ollama-proxy') {
+    // The local Ollama pass-through proxy (src/ollama-proxy.js, started by scripts/ollama-proxy.sh, pid file ollama-proxy.pid). Restarts exactly as launch.sh starts it.
+    return { script: 'ollama-proxy.sh', args: [instanceId], pidfileName: 'ollama-proxy.pid' };
+  }
   return null; // no rule -- e.g. 'watchdog' (never restarts itself) or an unrecognized instanceId.
 }
 
@@ -364,7 +368,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
         instanceId: hb.instanceId,
         pid: hb.pid,
         action: isZombie ? 'restart-after-kill' : 'restart',
-        reason: isZombie ? `zombie: pid lingered but heartbeat stale ${Math.round(ageSeconds)}s` : `process confirmed gone, heartbeat stale ${Math.round(ageSeconds)}s`,
+        reason: (hb.instanceId === 'ollama-proxy' ? 'ollama-proxy down: ' : '') + (isZombie ? `zombie: pid lingered but heartbeat stale ${Math.round(ageSeconds)}s` : `process confirmed gone, heartbeat stale ${Math.round(ageSeconds)}s`),
         script: target.script,
         args: target.args,
         pidfileName: target.pidfileName,

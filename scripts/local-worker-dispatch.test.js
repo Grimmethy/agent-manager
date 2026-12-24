@@ -332,3 +332,21 @@ test('a task that was claimable but not claimed by the dispatched tick (the tick
     assert.match(lane.log(), /resuming leftover drafting item: leftover\.json/);
   } finally { stop(lane.child); }
 });
+
+test('an assigned task (live pin record for this lane) is claimed before an older premium dispatch entry', async () => {
+  const sb = sandbox();
+  task(sb.A, 'assigned-task');
+  fs.writeFileSync(path.join(sb.A, 'queue', 'pending', 'older-premium.json'), JSON.stringify({ id: 'older-premium', domain: 'default', source: 'trouble_log', title: 'older-premium', premiumPriority: true, promptContext: {} }));
+  const pins = path.join(sb.root, 'pins');
+  fs.mkdirSync(pins);
+  fs.writeFileSync(path.join(pins, 'worker-x.json'), JSON.stringify({ taskId: 'assigned-task', project: sb.repoA, stampedAt: '2026-12-22T01:44:00Z', wasOnBeforePin: true, gatewayStartedByPin: false }));
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('older-premium', sb.repoA)]));
+  const lane = startLane(sb, { AGENT_MANAGER_PINNED_LANES_DIR: pins });
+  try {
+    assert.ok(await waitFor(() => /claiming assigned-task\.json/.test(lane.log())), `the assigned task was claimed; log:\n${lane.log()}`);
+    const assigned = lane.log().indexOf('claiming assigned-task.json');
+    const premium = lane.log().indexOf('claiming older-premium.json');
+    assert.ok(premium === -1 || premium > assigned, 'the assigned task went before the premium entry');
+    assert.doesNotMatch(lane.log(), /dispatch queue: working older-premium/);
+  } finally { stop(lane.child); }
+});

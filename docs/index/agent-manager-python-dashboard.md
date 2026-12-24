@@ -5,8 +5,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## app
 
-- `python/dashboard/app.py` -- A Flask-based, read-only web dashboard that monitors the agent-manager pipeline by reading queue and instance JSON files from disk.
-- `python/dashboard/app_branch_helpers.py` -- Helper module holding the unmerged-branch utilities for the dashboard (merge and conflict checks, change descriptions, hub summaries, apply lock, commit-log separators), moved out of app.py and re-exported there.
+- `python/dashboard/app.py` -- A Flask-based read-only monitoring dashboard for the agent-manager pipeline that reads queue and instance JSON files directly from disk, with configurable host, port, and optional TLS settings.
+- `python/dashboard/app_branch_helpers.py` -- This Python module contains helper functions for unmerged-branch merge and conflict checks, worktree cleanup, and main-branch detection, and was moved out of app.py.
 - `python/dashboard/app_catalog_helpers.py` -- Helper module that holds dashboard catalog utilities (task-source topology fallbacks, task-family grouping, architecture-candidate parsing, and related constants), split out of app.py and re-exported from it.
 - `python/dashboard/app_proactive_sweep.py` -- Helpers that start the proactive file-decompose sweep once, using a shared flock lock so the watchdog and dashboard never run duplicate copies.
 - `python/dashboard/app_settings_helpers.py` -- Shared helpers for the dashboard's settings, project history, Claude/discuss provider options, project cache paths, and chat-reservation watchdog, re-exported through app.py.
@@ -20,20 +20,20 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/branch_discard.py` -- Shared logic for discarding unmerged branches, covering the single Discard button and the batch Discard-all, with safety gating and cleanup.
 - `python/dashboard/branch_git_memo.py` -- Caches git facts for unmerged branches, keyed by commit ids, so unchanged branches skip repeated git processes.
 - `python/dashboard/branch_kick.py` -- Throttles the dashboard's Unmerged Branches "kick" requests so at most one per window runs immediately, with one trailing run scheduled for the rest.
-- `python/dashboard/branch_projects.py` -- Background-refreshed list of unmerged branches for every registered project except the active one, read-only, with results cached and returned without blocking requests.
+- `python/dashboard/branch_projects.py` -- This Python module caches unmerged branches for every registered project, refreshes them with one background thread, and lists them read-only.
 - `python/dashboard/branch_redundancy.py` -- Decides which unmerged branches are not worth merging by flagging duplicate refactor candidates already on master and superseded alternative branches.
 - `python/dashboard/branch_removals.py` -- Appends a JSON line to a ledger for each agent/* branch removal from origin, recording why it was deleted, on a best-effort basis.
 - `python/dashboard/branch_reverify.py` -- Python helper module that flags "merge" verdicts on unmerged branches that can't be trusted now (conflicts, too far behind, or unfinished hub work) and demotes newly conflicting ones to needs-work.
 - `python/dashboard/branch_staleness.py` -- Classifies stale git branches as cleanup candidates or exclusions by behind-count threshold, with no I/O, for the agent-manager dashboard.
 - `python/dashboard/branch_verdict_log.py` -- Logs branch verdicts onto owning task and hub history, and stamps a redraft-guiding priorVerdict onto task promptContext.
-- `python/dashboard/branch_verdicts.py` -- Python module that records and reads per-branch, per-commit verdicts (merge, needs-work, hold, discard) for the Unmerged Branches dashboard tab.
-- `python/dashboard/branch_verdicts_pending.py` -- Stores, reads, lists, and applies pending user verdicts for hub branches not yet in the listing, applying them once the branch's head SHA matches.
+- `python/dashboard/branch_verdicts.py` -- Python module that records and checks verdicts (merge, needs-work, hold, discard) for unmerged git branches per commit SHA, for the dashboard's Unmerged Branches tab.
+- `python/dashboard/branch_verdicts_pending.py` -- Python module that stores, reads, removes, and applies pending verdicts for held branches, keeping files on SHA mismatch.
 
 ## chat
 
 - `python/dashboard/chat_card.py` -- Chooses which GPU card runs the next chat turn by shelling out to src/chat-card.js, falling back to the inherited environment if that fails.
 - `python/dashboard/chat_command_runner.py` -- It is a restricted host-side runner that executes owner-approved Chat write commands from a central allowlist, under strict argv matching, timeouts, output caps, a kill switch, and audit logging.
-- `python/dashboard/chat_preempt.py` -- Chat-panel preemption helper that kills in-flight local GPU worker and reviewer tasks so an interactive chat turn can take the shared model without waiting.
+- `python/dashboard/chat_preempt.py` -- This Python module holds the chat "make GPU space" preemption logic, extracted from app.py so it can be vendored into a standalone plugin, and it kills in-flight local GPU worker drafts and age-gated reviewer tasks when a chat turn arrives.
 - `python/dashboard/chat_sessions.py` -- Provides the backend session logic for the dashboard's global chat panel, which talks to Claude or a local model with file read, edit, and shell access across the agent-manager, plugin, and project repos.
 
 ## cloud
@@ -87,6 +87,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## test
 
+- `python/dashboard/test_acceptance_override.py` -- A Python unittest file that tests the acceptance-criteria override on the answer and blocked-requeue routes by calling the Flask test client and checking the resulting task JSON files.
 - `python/dashboard/test_active_project_resolution.py` -- Tests that verify the dashboard resolves its active project from agent-manager.env first, falling back to stale process environment variables.
 - `python/dashboard/test_agents_md_in_chat.py` -- Unit tests verify that the Chat panel's 'chat_sessions.py' reads AGENTS.md from the primary repo root and folds it into the local system prompt and first Claude turn.
 - `python/dashboard/test_answer_files_line.py` -- Unit tests for the dashboard route and helper that make a 'Files:' line in a clarification answer replace the task's stale 'Files:' line.
@@ -94,6 +95,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_api_summary_stray_json.py` -- Regression test confirming the dashboard's /api/summary endpoint still returns 200 with correct counts when non-record JSON files (lists, strings, nulls, broken JSON) sit in queue state directories.
 - `python/dashboard/test_app.py` -- Unit tests for the dashboard app's '_find_task_record_anywhere' helper, covering hub-label resolution, the HUB label regex, and no-regression checks for exact task-id lookups.
 - `python/dashboard/test_assign_task.py` -- Tests for the Workers tab operator override that pins a chosen pending task to a worker lane, preempting and requeuing whatever the lane is currently running.
+- `python/dashboard/test_assign_task_refused.py` -- Unittest that mocks a refused assign-task and checks for a 409 response, no pinnedWorker stamp, and an assign-refused history event.
 - `python/dashboard/test_assignable_cache.py` -- Unit tests for the assignable-task cache, checking that per-lane scans and hub lookups are reused until the queue's signature changes.
 - `python/dashboard/test_atomizer_route.py` -- Tests for the Atomizer dashboard route, checking that attempts come from the real Node fold, the stage argument is passed safely, CLI failures return 502, and the page is served.
 - `python/dashboard/test_brain_dump_delete_reenable.py` -- Tests that the brain-dump JavaScript delete handler re-enables its button when a request fails, and that its delete block adds no timers, by reading the JS file as text.
@@ -141,11 +143,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_concepts_routes.py` -- Tests for the Flask /api/concepts routes, covering listing, creating, slug-based idempotency, and the chronological concept timeline.
 - `python/dashboard/test_connection_budget.py` -- Unit test that checks the dashboard's JavaScript stays within the browser's per-host limit of persistent connections, such as EventSource, WebSocket, and chat iframe connections.
 - `python/dashboard/test_context_worker.py` -- A unit test module that checks the Workers tab's payload for the three context workers, using only faked data and temp directories.
-- `python/dashboard/test_critical_state_routes.py` -- Tests for the dashboard's critical-state routes (GET/POST /api/critical and POST /api/critical/clear), covering pure logic with an injected runner and end-to-end runs against the real node command in a temporary instances folder.
+- `python/dashboard/test_critical_state_routes.py` -- Python unittest file testing the critical-state API routes (GET/POST /api/critical and POST /api/critical/clear), using an injected fake runner for pure tests and end-to-end tests against a temporary instances folder.
 - `python/dashboard/test_deep_dive_manual_lead.py` -- Unit tests for the dashboard's "+ Add repo" endpoint, verifying that manually entered GitHub repos are written to INDEX.md in the same format as auto-discovered Strong leads.
 - `python/dashboard/test_deep_dive_project_tie.py` -- Tests that the deep-dive projects API links each scouted repo to the project it was scouted for, showing only the active project's leads unless 'scope=all' is requested.
 - `python/dashboard/test_dependency_move.py` -- Unit tests for the dashboard's dependency-move logic, checking that when a task is re-filed or replaced, its open dependents are repointed to the new task ID.
 - `python/dashboard/test_describe_hub_split.py` -- Unit tests checking that a hub-routed candidate split is described as a coordinator hub needing a multi-pass decomposition, while the document-split wording stays unchanged.
+- `python/dashboard/test_detect_main_branch_origin_head.py` -- Unit tests showing _detect_main_branch prefers origin/HEAD over a stray main, falls back to main, and honors an environment override.
 - `python/dashboard/test_discard_batch.py` -- Unit tests for the dashboard's batch "Discard all" route for unmerged branches, checking deletion, ledger writes, and verdict refusals against real git repositories.
 - `python/dashboard/test_dispatch_enqueue.py` -- Tests for the dashboard's dispatch-enqueue helper and its three route call sites, checking that enqueues fire with the right arguments and never fail a request.
 - `python/dashboard/test_drafting_rglob.py` -- Tests that confirm the adhoc-tasks dashboard endpoint skips non-task JSON files, such as metadata, arrays, and malformed files, during its recursive drafting scan.
@@ -154,7 +157,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_env_backfill.py` -- Tests that the dashboard's backfill_env_from_file function loads missing variables from agent-manager.env into os.environ without overriding existing ones.
 - `python/dashboard/test_event_stream.py` -- This file is a unittest suite that checks the dashboard's event stream, which detects changes in pipeline queue counts, worker heartbeats, and other sources so the UI can refresh on events rather than polling.
 - `python/dashboard/test_expected_instances.py` -- Tests that check the dashboard's worker lane and reviewer instance lists match the Node lane definition in src/lanes.js, including the P40 and registry-lane cases.
-- `python/dashboard/test_failures_routes.py` -- Unit tests for the '/failures' dashboard routes, covering cache-first reads, background CLI refresh, lock handling, and HTML rendering.
+- `python/dashboard/test_failures_routes.py` -- Python unittest tests for failures Flask routes, covering cache hits, background refresh spawns, lock handling, and HTML page rendering.
 - `python/dashboard/test_feature_rank_routes.py` -- Unit and end-to-end tests for the feature-rank GET and POST API routes, which wrap the 'node src/feature-rank.js' command and run against a temporary instances folder.
 - `python/dashboard/test_filed_notes_hidden.py` -- Unit tests verifying that machine findings already filed as SecondBrain notes are hidden from the Filed Findings view and badge count in the agent-manager dashboard.
 - `python/dashboard/test_find_task_record.py` -- Unit tests verifying that the dashboard's task-record lookup prefers active copies over archived ones, raises conflicts on duplicate active copies, and logs archive fallbacks.
@@ -184,6 +187,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_hub_tasks_search.py` -- This is a unittest file for the Hub Tasks search in the dashboard app, checking that '/api/queue/coordinating' finds hubs across all projects by label, record ID, or title before paging, and reports unreadable records.
 - `python/dashboard/test_hub_waive_abandoned.py` -- Adds a dashboard route that lets a hub owner waive abandoned pieces with a required reason, with tests covering the flag, summary readiness, idempotency, and error cases.
 - `python/dashboard/test_hygiene_inventory_route.py` -- Unit tests for the Hygiene tab's '/api/hygiene/inventory' backend route, covering the estimate calculation, its fallback when data is thin or missing, and response caching.
+- `python/dashboard/test_instances_heartbeat_guard.py` -- Unit tests verifying the /api/instances route skips non-heartbeat JSON files like lists, damaged files, and dicts lacking instanceId.
 - `python/dashboard/test_instances_lane_fields.py` -- Unit tests for the lane metadata (provider, taskClasses, tierB) that the /api/instances dashboard route returns for each instance.
 - `python/dashboard/test_instances_process_alive.py` -- Unit test for the /api/instances endpoint, checking that stale heartbeat entries report whether their daemon process is still running (processAlive) while fresh entries report None.
 - `python/dashboard/test_internal_chat_api.py` -- Unit tests for the internal chat API routes (routes/internal_chat.py), covering token auth, roots, preempt, and reservation locking for the Chat-plugin extraction.
@@ -222,6 +226,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_pipeline_ops_workers_deadend.py` -- This is a unittest file that checks the dead-end register card on the dashboard's Workers tab, covering how its data is read, validated, and kept out of API responses.
 - `python/dashboard/test_pipeline_ops_workers_hubsplit.py` -- Tests that the Workers tab's hubsplit card reports its configuration from its ledger and toggles its own off-switch marker, using a temp HOME.
 - `python/dashboard/test_pipeline_ops_workers_overseer.py` -- Tests for the Workers tab's overseer card, checking that it counts each parked task once, only for actions really performed, and handles missing ledgers or project lists.
+- `python/dashboard/test_pipeline_ops_workers_ownerbatch.py` -- A Python unittest file testing the owner batch card and pipeline ops workers routes, reading from a temp HOME.
 - `python/dashboard/test_pipeline_ops_workers_yield.py` -- This is a unittest file that checks the Workers tab's yield card, which shows the first-pass pipeline report built from worker data in a temporary HOME.
 - `python/dashboard/test_pipeline_running.py` -- Unit tests for the dashboard's pipeline liveness checks in app.py, covering whether a running pipeline is detected from heartbeats and live PIDs so the Stop button works.
 - `python/dashboard/test_plugin_behind_cwd.py` -- This test file checks that the plugin behind-checkout detection uses the plugin's own working directory from its process block, not the dashboard's directory, so unchanged plugins aren't falsely flagged as needing a restart.
@@ -247,10 +252,12 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_queue_overlap.py` -- Unit tests for the find_overlaps function in the queue_overlap module, checking that open dashboard pieces matching task file and route pairs are found while ignoring done or retired ones.
 - `python/dashboard/test_queue_states.py` -- Unit tests checking that the dashboard's QUEUE_STATES includes the "adhoc" queue state and that the existing states keep their order.
 - `python/dashboard/test_read_job_type_counters.py` -- Tests that the dashboard's job-type counters reader returns an empty dict when the counters file holds non-object JSON (a list or string), so the /api/job-types routes don't crash.
+- `python/dashboard/test_reload_hold.py` -- Unit tests for a reload-hold mechanism that defers reload triggers while a hold is active and runs the pending trigger once on release.
 - `python/dashboard/test_repeated_blocker_guard.py` -- Unit tests for the dashboard's "requeue a blocked task" guard, checking that repeated blocker reasons are detected and genuinely different ones are not.
 - `python/dashboard/test_reports_routes.py` -- Unit tests for the paginated GET /api/reports endpoint, checking limit/offset paging, out-of-range offsets, invalid parameter handling, and the period filter.
 - `python/dashboard/test_requeue_abandons_branch.py` -- Tests that the dashboard's requeue endpoint marks a previously applied but unmerged task as abandoned and deletes its superseded remote agent branch.
 - `python/dashboard/test_requeue_adhoc.py` -- Tests the Python helper logic for resolving adhoc task requeue dependencies, mirroring the JavaScript isDependencySatisfied check, without needing Flask.
+- `python/dashboard/test_requeue_apply_only.py` -- A Python unittest that checks POST /api/task/blocked/<id>/requeue returns 200 for an apply-stage blocked task, moves the record to approved/, and adds a timestamped 'requeued_with_diff' history event.
 - `python/dashboard/test_requeue_circuit_breaker.py` -- Tests that a blocked task with circuitBreaker set to True is refused with HTTP 409 and stays in queue/blocked, while non-True values don't trigger the guard.
 - `python/dashboard/test_requeue_dependency_rule.py` -- Unit tests confirming the dashboard's adhoc requeue and task list apply the same dependency-release rule as the lanes.
 - `python/dashboard/test_requeue_feedback.py` -- Tests that verify the dashboard's requeue route stores operator feedback in the task's history and pending priorRejectionFeedback, and rejects invalid input.
@@ -267,8 +274,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_stale_branch_route.py` -- Tests that verify the /api/git/stale-branch-candidates route returns correctly shaped, read-only stale-branch classification results using stubbed branch data.
 - `python/dashboard/test_stall_stages_mirror.py` -- Guards that the Python STALL_STAGES list in queue_events.py matches the JavaScript STALL_STAGES array in src/queue-events.js, in the same order.
 - `python/dashboard/test_stalled_worker.py` -- Unit tests for the Workers tab's stalled-task worker panel payload (routes/stalled_worker.py), run against faked ledger, systemd, gateway, and temp-dir state.
-- `python/dashboard/test_start_pipeline_apply_root.py` -- Unit tests checking that the dashboard's '_start_pipeline' sets or clears the per-project 'AGENT_MANAGER_APPLY_REPO_ROOT' (and related env vars) so one repo's apply path never leaks into another.
+- `python/dashboard/test_start_pipeline_apply_root.py` -- A Python unittest file that checks how '_start_pipeline' sets or clears the AGENT_MANAGER_APPLY_REPO_ROOT, AGENT_MANAGER_GREP_DIRS, and AGENT_MANAGER_APPLY_MODE environment values per project.
 - `python/dashboard/test_stop_pipeline_keeps_plugins.py` -- Tests that the dashboard's pipeline stop command passes --keep-plugins and --keep-dashboard to stop.sh (graceful and force paths) so plugin servers aren't killed, after a 2026 incident.
+- `python/dashboard/test_stop_task.py` -- Contains tests for the POST stop-task endpoint, which kills a worker's task via a stubbed signal and requeues it.
 - `python/dashboard/test_stranded_sources_route.py` -- Unit tests for the stranded-sources Flask route, checking that it returns CLI rows, caches results, and returns 502 on CLI failure or bad JSON.
 - `python/dashboard/test_summary_badge_suppressed.py` -- Unit test checking that the dashboard's /api/summary endpoint excludes suppressed entries from the brain-dump and filed navigation badge counts, fixing a live mismatch with the list view.
 - `python/dashboard/test_swr_cache.py` -- Tests for the dashboard's stale-while-revalidate caching of lane data, covering refresh timing, failure handling, and background threading.
@@ -292,6 +300,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/test_task_project_scope.py` -- Unit tests verifying that the task archive and requeue endpoints act on the project named by '?project=' (or body 'project'), returning 404 for unregistered projects and falling back to the active project only when none is given.
 - `python/dashboard/test_task_requeue_premium.py` -- Tests that the dashboard's Requeue button keeps premium-priority and human-queue fields intact when moving a task from blocked, done, or archived back to pending.
 - `python/dashboard/test_task_routes_project_param.py` -- Unit tests verifying that the single-task dashboard routes (detail, needs-clarification answer, and resolve) correctly use the optional 'project' parameter to target the right project's queue, using temp pipelines and a stubbed registry.
+- `python/dashboard/test_task_stop_route.py` -- A Python unittest file that tests the POST /api/task/drafting/<task_id>/stop route, covering lane resolution, repeated stops, a 404 for unknown IDs, and a 409 when a record leaves its lane mid-request.
 - `python/dashboard/test_token_efficiency_routes.py` -- Unit tests for the /api/token-efficiency dashboard route, using an injected fake runner so the real Node command and model-stats.db are never touched.
 - `python/dashboard/test_trajectories.py` -- Unit tests for the read-only trajectory viewer routes, checking run listing, page rendering, HTML escaping, and 404 handling for bad run names.
 - `python/dashboard/test_triage_branch_title.py` -- Tests that verify the dashboard shows the candidate-doc count, not the tip commit's "1", as the title for the rolling triage-queue branch in the Unmerged Branches list.
@@ -309,6 +318,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## other
 
+- `python/dashboard/acceptance_override.py` -- Python helper that validates operator-supplied acceptance criteria lines, replaces a task's promptContext.acceptanceCriteria while preserving the previous list in acceptanceCriteriaReplaced, and appends a history entry.
 - `python/dashboard/apply_lock_test_mixin.py` -- Test mixin that gives each test its own temporary apply-lock directory via an environment variable, so tests never touch the real home-directory lock.
 - `python/dashboard/assignable_cache.py` -- Caches assignable-task scan and hub lookup results for the Workers-tab endpoint, invalidating them by queue file-change signature rather than a timer to cut repeated slow queue scans.
 - `python/dashboard/candidate_file_key.py` -- Builds the duplicate key for whole-file "Remove unused file <path>" candidates in Docs/*_CANDIDATES.md, keyed by full path rather than an identifier.
@@ -330,6 +340,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/plugin_process_manager.py` -- Starts and stops a dashboard plugin's standalone HTTP server, tracking its pid and log under the shared launch.sh state directories and never raising on failure.
 - `python/dashboard/preflight.py` -- Before a pipeline starts, this module reports uncommitted tracked git changes and saves them as a patch snapshot, without ever blocking the start or modifying the repo.
 - `python/dashboard/project_checkout_sync.py` -- Safely fast-forwards another project's own checkout to its merged origin main branch, but only when no uncommitted, local-ahead, or colliding changes would be lost.
+- `python/dashboard/reload_hold.py` -- Python module that defers a reloader trigger until all in-flight holds are released, running the pending trigger once the count reaches zero.
 - `python/dashboard/requeue_attribution_client.py` -- A Python wrapper that lets the Flask dashboard record manual requeues by shelling out to the Node requeue-attribution classifier, failing silently on any error.
 - `python/dashboard/response_compression.py` -- Gzips the dashboard's text responses (HTML, JS, CSS, JSON) via an after_request hook, skipping streams, non-200 responses, already-encoded bodies, and small payloads.
 - `python/dashboard/single_flight_lock.py` -- Python-side counterpart to the Node and bash single-flight lock, a real flock(2) mutex that serializes Ollama model use and gives Discuss priority.

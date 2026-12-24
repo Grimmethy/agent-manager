@@ -43,6 +43,7 @@ const { removeTaskFromQueue } = require('../scripts/dispatch-cleanup.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
+const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -122,7 +123,7 @@ function storePackage(pipelineDir, pkg) {
 }
 
 // The leased original on wok (queue/pending or queue/adhoc, the file named after the task id), or null when it is missing or is not that task's record.
-// extraDirs are the other pipelines the registry hands tasks out of (AGENT_MANAGER_NODE_PIPELINE_DIRS): the original may sit in any of them, the draft always lands in pipelineDir's queue/review.
+// extraDirs are the other pipelines the registry hands tasks out of (nodePipelineDirs, the shared resolver): the original may sit in any of them, the draft always lands in pipelineDir's queue/review.
 function findOriginal(pipelineDir, taskId, extraDirs = []) {
   for (const dir of [pipelineDir, ...extraDirs]) {
     const file = findRecordFile(dir, taskId);
@@ -141,9 +142,10 @@ function pipelineOfOriginal(originalFile, fallback) {
   return path.basename(queueDir) === 'queue' ? path.dirname(queueDir) : fallback;
 }
 
-// AGENT_MANAGER_NODE_PIPELINE_DIRS: a comma separated list of pipeline directories (blanks and empty entries dropped).
+// The pipelines the original record may sit in: the same resolver the claim side lends from (src/node-pipeline-dirs.js), so an unset list means every
+// registered project, the word all means every registered project, and a receive can never refuse a task the claim could lend.
 function nodePipelineDirs(env) {
-  return String(env.AGENT_MANAGER_NODE_PIPELINE_DIRS || '').split(',').map((d) => d.trim()).filter((d) => d.length > 0);
+  return resolveNodePipelineDirs({ env, registryPath: String(env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || '').trim() || undefined });
 }
 
 // Files the node's drafted record in wok's queue/review/ under the original's file name, then removes the original (write first, so a crash never loses the task).
@@ -212,8 +214,9 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       const holdsLease = Boolean(lease) && lease.nodeId === nodeId;
       if (!holdsLease && !hasLiveDispatchClaim(pkg.taskId, nodeId, { env, now: now() })) return send(res, 409, { ok: false, error: 'no lease for this task on this node' });
 
-      const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, nodePipelineDirs(env)) : null;
-      if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task' });
+      const extraDirs = nodePipelineDirs(env);
+      const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, extraDirs) : null;
+      if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task', searched: [pipelineDir, ...extraDirs] });
       storePackage(pipelineDir, pkg);
       if (original) {
         replaceWithDraft(pipelineOfOriginal(original, pipelineDir), original, pkg, now());

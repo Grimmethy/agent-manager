@@ -30,7 +30,7 @@ def _pending_path(qdir, branch):
     return Path(qdir) / PENDING_DIR / f"{safe_name}.json"
 
 
-def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source):
+def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
     """Atomically write a pending verdict for a branch.
 
     Creates {qdir}/pending_verdicts/{branch}.json with the verdict data.
@@ -45,6 +45,8 @@ def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source):
         "reasons": list(reasons),
         "source": source,
     }
+    # Kept only when sent: a merge that replaces a standing needs-work or hold must still name it when it is applied.
+    data.update({k: v for k, v in (("replaces_time", replaces_time), ("supersede_reason", supersede_reason)) if v is not None})
     fd, tmp = tempfile.mkstemp(dir=str(pending_path.parent), prefix="pending.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -110,6 +112,8 @@ def apply_pending_verdicts(qdir, repo_root, list_unmerged_branches, _run_git, bv
     - If the listed headSha is missing, keep the pending file (outcome kept_no_listed_sha)
     - If the listed headSha differs from the parked headSha, keep the pending file and
       log sha_mismatch_kept; the verdict is not applied
+    - If a person's later needs-work or hold refuses the parked merge, the pending file is
+      removed and refused_by_standing_verdict is logged: the later verdict stands
     - If the SHAs match, apply the verdict; the pending file is removed only after
       record_verdict succeeds. If it raises, the file is kept (record_failed_kept)
     """
@@ -156,9 +160,18 @@ def apply_pending_verdicts(qdir, repo_root, list_unmerged_branches, _run_git, bv
         try:
             bv.record_verdict(
                 qdir, branch, listed_sha,
-                pending["verdict"], pending["reasons"], pending["source"]
+                pending["verdict"], pending["reasons"], pending["source"],
+                **{k: pending[k] for k in ("replaces_time", "supersede_reason") if pending.get(k) is not None}
             )
         except Exception as exc:
+            if getattr(exc, "code", None) == "verdict_supersede_refused":
+                # A needs-work or hold came after the merge was parked: the later verdict stands, and trying again can never succeed.
+                remove_pending_verdict(qdir, branch)
+                logger.warning(
+                    f"Pending verdict for {branch} dropped: parked_sha={parked_sha} "
+                    f"outcome=refused_by_standing_verdict: {exc}"
+                )
+                continue
             logger.warning(
                 f"Pending verdict for {branch} kept: parked_sha={parked_sha} "
                 f"listed_sha={listed_sha} outcome=record_failed_kept: {exc}"
