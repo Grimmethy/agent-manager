@@ -457,6 +457,38 @@ test('a refusal goes up with the action and the refusal, and the wanted action a
   assert.match(task.question.passes[0].recommendation, /action: pin; text: fix it; reason: why/);
 }));
 
+test('a route that finds the task moved on closes the question as overtaken, never to the CEO', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const writes = [];
+  const routes = { appendHistory: (...args) => { writes.push(args); return true; } };
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    provider,
+    claude: fakeClaude(doReply()),
+    projects: OPS,
+    takeAction: async () => ({ ok: false, movedOn: true, folder: 'pending', reason: 'the task is now in pending', text: 'fix it' }),
+    actionRoutes: () => routes,
+  });
+  assert.strictEqual(res.outcome, 'overtaken');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.strictEqual(task.question.passes.length, 0);
+  assert.strictEqual(JSON.parse(task.question.answer.text).overtaken, true);
+  assert.strictEqual(writes.length, 1);
+  assert.strictEqual(writes[0][0], STALL.id);
+  assert.strictEqual(writes[0][1], 'manager-action-overtaken');
+  assert.match(writes[0][2].refusal, /pending/);
+  assert.match(writes[0][2].refusal, /fix it/);
+}));
+
+test('a refusal that is not a move still goes up to the CEO with its reason', () => withModel(undefined, async () => {
+  const task = stalledClaim();
+  const res = await runActing(task, doReply(), async () => ({ ok: false, reason: 'HTTP 409' }));
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /pin refused: HTTP 409/);
+}));
+
 test('a throw goes up with the reason and does not throw out of handleQuestion', () => withModel(undefined, async () => {
   const task = stalledClaim();
   const res = await runActing(task, doReply(), async () => { throw new Error('boom'); });

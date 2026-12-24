@@ -228,12 +228,26 @@ function refusedUp(task, by, wanted, why) {
 async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   const takeIt = ctx.takeAction || takeAction;
   let result;
+  let routes;
   try {
     const makeRoutes = ctx.actionRoutes || require('./manager-action-routes.js').actionRoutes;
-    const routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
+    routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
     result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind } }, action: wanted.action, reason: wanted.reason, by }, routes);
   } catch (e) {
     return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
+  }
+  if (result && result.movedOn === true) {
+    // The task moved on while the dev manager decided: the unsent text goes on the stalled task's record, and the question closes as overtaken (never to the CEO).
+    let wrote = false;
+    try {
+      wrote = (await routes.appendHistory(stalled.id, 'manager-action-overtaken', { action: wanted.action, by, reason: wanted.reason, result: 'overtaken', refusal: `${result.reason}; unsent text: ${result.text || ''}` })) === true;
+    } catch {
+      wrote = false;
+    }
+    const note = wrote ? '' : '; the history line was not written';
+    const answer = JSON.stringify({ action: wanted.action, overtaken: true, text: text(wanted.text), reason: `${result.reason}${note}`, evidence: found(reply.evidence) });
+    questions.decide(task, { action: 'answer', answer }, { by });
+    return outcomeOf(task, task.question.holder, 'overtaken');
   }
   if (!result || result.ok !== true) return refusedUp(task, by, wanted, (result && result.reason) || 'refused');
   // questions.decide takes a string answer, so the action, text, reason and evidence go in one JSON string.
