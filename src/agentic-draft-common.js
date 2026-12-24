@@ -1277,7 +1277,7 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   }
 
   const resolutionMatch = summary.match(RESOLUTION_RE);
-  const resolution = resolutionMatch ? resolutionMatch[1].toLowerCase() : null;
+  let resolution = resolutionMatch ? resolutionMatch[1].toLowerCase() : null;
   if (modelLabel) task.draftModel = modelLabel;
   meta.resolution = resolution || undefined;
 
@@ -1337,6 +1337,15 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   // that applies cleanly" is not the same as "the implementation". See adhoc-diff-sanity.js
   // -- root-caused via three needs-clarification tasks that each burned their retry budget
   // getting a doc / stub / off-limits diff rejected in review.
+  // A build that captured a real change but closed with no-changes-needed is judged by its
+  // change, not thrown away: the closing word contradicts the work folder. Reclassify it to
+  // implemented so it goes through the same checks as any implemented change, and record it.
+  if (resolution === 'no-changes-needed' && trimmedDiff) {
+    appendHistoryEvent(task, 'advisory', 'closing text said RESOLUTION: no-changes-needed but a non-empty change was captured; treated as implemented and judged by that change');
+    resolution = 'implemented';
+    meta.resolution = resolution;
+  }
+
   if (resolution === 'implemented' && trimmedDiff) {
     // Did the diff remove / rename a name the tree still uses? Runs before the substance gate: it is the cheaper, more specific
     // finding (it names the file and line of the missed use). A second block on the SAME names downgrades to an advisory so a

@@ -204,6 +204,54 @@ function withRealRepo(fn) {
   try { return fn(wt); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+// 2026-12-23: a build whose change is captured but whose closing text says no-changes-needed
+// is judged by its change (reclassified to implemented), not thrown away.
+test('resolveAgenticDraft(no-changes-needed + non-empty change): reclassified to implemented, change kept, history recorded', () => {
+  withRealRepo((wt) => {
+    const g = (args) => execFileSync('git', args, { cwd: wt, encoding: 'utf8' });
+    fs.mkdirSync(path.join(wt, 'src'));
+    fs.writeFileSync(path.join(wt, 'src', 'app.js'), 'let a = 1;\n');
+    g(['add', '-A']); g(['commit', '-qm', 'files']);
+    fs.writeFileSync(path.join(wt, 'src', 'app.js'), 'let a = 2;\n');
+    const task = { id: 'tnochg', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'Changed a from 1 to 2 in src/app.js.\n\nRESOLUTION: no-changes-needed\n\ndone' }, worktreeDir: wt,
+    });
+    assert.notEqual(out.blocked, true, JSON.stringify(out).slice(0, 300));
+    assert.equal(task.adhocResolution, 'implemented');
+    assert.match(task.rawDiff, /diff --git a\/src\/app\.js/);
+    assert.ok(task.history.some((e) => e.stage === 'advisory' && /treated as implemented/.test(e.detail || '')), 'reclassification recorded in history');
+  });
+});
+
+test('resolveAgenticDraft(no-changes-needed + non-empty change failing substance): blocked for that substance reason', () => {
+  withRealRepo((wt) => {
+    fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'docs', 'adr', '0022-thing.md'), '# ADR\n\nsome design prose\n');
+    const task = { id: 'tnochgdoc', source: 'manual', domain: 'adhoc',
+      promptContext: { rawText: 'Combine job types into expandable rows in python/dashboard/templates/index.html -- renderJobListTab().' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'wrote an ADR\n\nRESOLUTION: no-changes-needed\n\ndone' }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /not a real implementation -- diff only touches documentation/);
+    assert.equal(task.retryableDraftBlock, true);
+  });
+});
+
+test('resolveAgenticDraft(no-changes-needed + empty change + no Already covered block): blocked as today', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'tnochgempty', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: "I'm not making code changes here.\n\nRESOLUTION: no-changes-needed\n\ndone" }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /^Agentic implement pass resolved no-changes-needed but /);
+    assert.ok(task.adhocNoChangesClaimFeedback);
+    assert.notEqual(task.adhocResolution, 'implemented');
+  });
+});
+
 test('resolveAgenticDraft(implemented): a docs-only diff for a code task -> retryable block with pointed feedback', () => {
   withRealRepo((wt) => {
     fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });
