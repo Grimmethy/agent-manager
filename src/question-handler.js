@@ -243,6 +243,13 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   return outcomeOf(task, task.question.holder, 'acted');
 }
 
+// FF-46: one entry per model read of a stalled critical question, saved on the record. usage is left out when the CLI gave none.
+function recordUsage(task, model, usage) {
+  const entry = { at: new Date().toISOString(), by: task.question.holder, model };
+  if (usage && typeof usage === 'object') entry.usage = usage;
+  (task.question.usageLog = task.question.usageLog || []).push(entry);
+}
+
 async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
   const model = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
@@ -256,8 +263,10 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     const claude = ctx.claude || require('./claude-client.js');
     const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
     response = result && result.response;
+    recordUsage(task, model, result && result.usage);
   } catch (e) {
     const msg = (e && e.message) || String(e);
+    recordUsage(task, model, undefined);
     return stalledUp(task, by, `claude call failed: ${msg}`, msg);
   }
   let reply;
