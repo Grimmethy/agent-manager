@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks, heldTaskIds } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
 
 test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
   const { pipelineDir } = setup(t);
@@ -52,6 +52,23 @@ test('held list: a finished entry whose stat fails stays in the list, after the 
   fs.utimesSync(path.join(dir, 'ok2.json'), 2000, 2000);
   fs.symlinkSync(path.join(dir, 'missing-target'), path.join(dir, 'x.json'));
   assert.deepEqual(heldTaskIds(pipelineDir), ['ok2', 'ok1', 'x']);
+});
+
+test('heldIds(log, limit) keeps the newest ids, logs the cut line once, and an undefined limit uses the default', (t) => {
+  const { env, pipelineDir } = setup(t);
+  for (let i = 1; i <= 4; i += 1) {
+    put(pipelineDir, 'blocked', 'h' + i, {});
+    fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 'h' + i + '.json'), 1000 + i, 1000 + i);
+  }
+  const deps = buildDaemonDeps(env);
+  const lines = [];
+  assert.deepEqual(deps.heldIds((line) => lines.push(line), 2), ['h4', 'h3']);
+  assert.deepEqual(lines, ['held list cut: 4 held ids, sent 2']);
+  assert.equal(deps.heldIds(() => {}).length, 4, 'undefined limit is the default, so 4 ids are not cut');
+});
+
+test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
+  assert.equal(REGISTRY_MAX_HELD_IDS, 5000);
 });
 
 const NODE = 'grimm';
