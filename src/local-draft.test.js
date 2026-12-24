@@ -84,6 +84,85 @@ const FAKE_DECOMPOSE_PASS = {
 test.before(() => setDecomposePassRunner(FAKE_DECOMPOSE_PASS));
 test.after(() => setDecomposePassRunner(null));
 
+// Plan-path stage, short-name resolution. runPlanPathStage is exported from local-draft.js and
+// runs against a real git repo, so these cases exercise the real git ls-files path.
+function planPathRepo(files) {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-draft-planpath-test-'));
+  leakedDirs.add(dir);
+  const git = (args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  git(['init', '-b', 'master']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test']);
+  for (const f of files) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), '// placeholder\n');
+  }
+  git(['add', '-A']);
+  git(['commit', '-m', 'init']);
+  return dir;
+}
+
+function runPlanPathCase(files, rawText, planText) {
+  // The short name arrives in the plan heading (copied from the task title), as in the reported case.
+  const heading = String(planText || '').match(/^#\s*PLAN:\s*(\S+)/m);
+  const title = heading ? heading[1] : 'short name';
+  const repo = planPathRepo(files);
+  return withFixtureRepo(() => {
+    const { runPlanPathStage } = require('./local-draft.js');
+    const task = { id: 'plan-path-short-name-test', title, promptContext: { rawText } };
+    const out = runPlanPathStage(task, planText, repo);
+    return { out, task };
+  });
+}
+
+const NW_FILES = ['bin/nw-tick.js', 'src/nw-tick.js', 'src/nw-tick.test.js'];
+
+test('a short name with two tracked matches resolves to the one full path the plan names when the file list agrees', () => {
+  const plan = ['# PLAN: nw-tick.js', '', 'Scope: `src/nw-tick.js`', '', '1. Edit `src/nw-tick.js`.', '2. Update `src/nw-tick.test.js`.'].join('\n');
+  const { out, task } = runPlanPathCase(NW_FILES, 'Files: src/nw-tick.js, src/nw-tick.test.js', plan);
+  assert.equal(out, null);
+  assert.ok(task.planPathResolutions.some((r) => r.path === 'nw-tick.js' && r.action === 'corrected' && r.to === 'src/nw-tick.js'), JSON.stringify(task.planPathResolutions));
+});
+
+test('both short-name matches named in full with no file list still block', () => {
+  const plan = ['# PLAN: nw-tick.js', '', '1. Edit `bin/nw-tick.js`.', '2. Edit `src/nw-tick.js`.'].join('\n');
+  const { out } = runPlanPathCase(NW_FILES, '', plan);
+  assert.equal(out && out.blocked, true);
+  assert.match(out.reason, /more than one tracked match/);
+});
+
+test('a short name with two tracked matches and no full path anywhere in the plan still blocks', () => {
+  const plan = ['# PLAN: nw-tick.js', '', '1. Edit nw-tick.js so the tick is fixed.'].join('\n');
+  const { out } = runPlanPathCase(NW_FILES, '', plan);
+  assert.equal(out && out.blocked, true);
+  assert.match(out.reason, /more than one tracked match/);
+});
+
+test('a short name with two tracked matches and one full path in the plan resolves to it with no file list', () => {
+  const plan = ['# PLAN: nw-tick.js', '', '1. Edit `src/nw-tick.js`.'].join('\n');
+  const { out, task } = runPlanPathCase(NW_FILES, '', plan);
+  assert.equal(out, null);
+  assert.ok(task.planPathResolutions.some((r) => r.path === 'nw-tick.js' && r.to === 'src/nw-tick.js'), JSON.stringify(task.planPathResolutions));
+});
+
+test('a full path the plan names only as not touched counts as a second match, so the file list decides', () => {
+  const plan = ['# PLAN: x.js', '', '1. Edit `src/x.js`.', '2. `bin/x.js` is not touched.'].join('\n');
+  const files = ['bin/x.js', 'src/x.js'];
+  const blockedRun = runPlanPathCase(files, '', plan);
+  assert.equal(blockedRun.out && blockedRun.out.blocked, true);
+  const { out, task } = runPlanPathCase(files, 'Files: src/x.js', plan);
+  assert.equal(out, null);
+  assert.ok(task.planPathResolutions.some((r) => r.path === 'x.js' && r.to === 'src/x.js'), JSON.stringify(task.planPathResolutions));
+});
+
+test('both full paths named as changed still block when the file list names only one of them', () => {
+  const plan = ['# PLAN: nw-tick.js', '', '1. Edit `bin/nw-tick.js`.', '2. Edit `src/nw-tick.js`.'].join('\n');
+  const { out } = runPlanPathCase(NW_FILES, 'Files: src/nw-tick.js', plan);
+  assert.equal(out && out.blocked, true);
+  assert.match(out.reason, /more than one tracked match/);
+});
+
 // The hygiene sources -- observability/performance/function-length _review + _fix
 // (2026-08-27) and arch_review/arch_import/arch_discovery/unused_export (2026-08-27,
 // Phase 2) -- moved to the out-of-tree agent-manager-hygiene plugin, so requiring

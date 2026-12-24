@@ -114,6 +114,47 @@ const { runCritiqueAndRevision, computeImplementBudget, callImplementModel } = r
 // failure is recorded on task.planPathResolutions and the stage continues with an empty
 // tracked list. Only an ambiguous resolution (two or more basename candidates) blocks.
 // Returns { blocked: true, reason } or null. The old planTargetGuard still runs after this.
+function planPathFileList(task) {
+  const pc = task.promptContext || {};
+  const list = Array.isArray(pc.files) ? pc.files.slice() : [];
+  const m = String(pc.rawText || '').match(/^\s*Files:\s*(.+)$/mi);
+  if (m) list.push(...m[1].split(','));
+  return new Set(list.map((s) => String(s).replace(/[`*]/g, '').trim()).filter(Boolean));
+}
+
+function planPathEscape(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const PLAN_NOT_TOUCHED_RE = /\bnot\s+(?:touched|modified|changed)\b|\buntouched\b|\bunchanged\b|\bdo\s+not\s+(?:touch|modify|change)\b/i;
+
+// A short name with several tracked matches resolves only when the plan (a full path written
+// out in it) or the task's file list names exactly one of them. A match the plan names only
+// as not touched counts as a second match, so the file list must decide. Returns the chosen
+// full path, or null to leave the entry ambiguous.
+function resolveShortNameByPlan(r, task, planText) {
+  const candidates = r.candidates || [];
+  const lines = String(planText || '').split('\n');
+  const changed = new Set();
+  const untouched = new Set();
+  for (const c of candidates) {
+    const re = new RegExp('(?<![\\w./@-])' + planPathEscape(c) + '(?![\\w/@-])');
+    for (const line of lines) {
+      if (re.test(line)) (PLAN_NOT_TOUCHED_RE.test(line) ? untouched : changed).add(c);
+    }
+  }
+  for (const c of changed) untouched.delete(c);
+  const listed = planPathFileList(task);
+  const fromList = candidates.filter((c) => listed.has(c));
+  if (untouched.size) {
+    if (fromList.length !== 1) return null;
+    if ([...changed].some((c) => c !== fromList[0])) return null;
+    return fromList[0];
+  }
+  const named = new Set([...changed, ...fromList]);
+  return named.size === 1 ? [...named][0] : null;
+}
+
 function runPlanPathStage(task, planText, repoRoot) {
   const { execFileSync } = require('child_process');
   if (!Array.isArray(task.planPathResolutions)) task.planPathResolutions = [];
@@ -138,6 +179,13 @@ function runPlanPathStage(task, planText, repoRoot) {
   }
   const createMarkers = all.filter((p) => !editSet.has(p));
   const resolutions = resolvePlanPaths({ citedPaths: all, createMarkers, trackedFiles: tracked });
+  // A short name with several matches is resolved when the plan or file list names exactly one.
+  for (let i = 0; i < resolutions.length; i++) {
+    const r = resolutions[i];
+    if (r.action !== 'ambiguous') continue;
+    const to = resolveShortNameByPlan(r, task, planText);
+    if (to) resolutions[i] = { path: r.path, action: 'corrected', from: r.path, to };
+  }
   for (const r of resolutions) task.planPathResolutions.push(r);
   task.planPathLines = formatPlanPathLines(resolutions);
   const ambiguous = resolutions.filter((r) => r.action === 'ambiguous');
