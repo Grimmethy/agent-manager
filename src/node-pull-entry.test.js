@@ -10,7 +10,49 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds } = require('./node-pull-entry.js');
+
+test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
+  const { pipelineDir } = setup(t);
+  for (let i = 1; i <= 5; i += 1) {
+    put(pipelineDir, 'blocked', 't' + i, {});
+    fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 't' + i + '.json'), 1000 + i, 1000 + i);
+  }
+  assert.deepEqual(heldTaskIds(pipelineDir, 3), ['t5', 't4', 't3']);
+});
+
+test('held list: working claims come before finished ids, even when the finished id is newer', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'w1', {});
+  fs.utimesSync(path.join(pipelineDir, 'queue', 'adhoc', 'w1.json'), 1000, 1000);
+  put(pipelineDir, 'blocked', 'f1', {});
+  fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 'f1.json'), 9000, 9000);
+  assert.deepEqual(heldTaskIds(pipelineDir), ['w1', 'f1']);
+});
+
+test('held list logs one line only when the list is cut', (t) => {
+  const { pipelineDir } = setup(t);
+  for (let i = 1; i <= 4; i += 1) put(pipelineDir, 'adhoc', 'a' + i, {});
+  const lines = [];
+  const log = (line) => lines.push(line);
+  assert.equal(heldTaskIds(pipelineDir, 2, log).length, 2);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /4/);
+  assert.match(lines[0], /2/);
+  assert.equal(heldTaskIds(pipelineDir, 10, log).length, 4);
+  assert.equal(lines.length, 1);
+});
+
+test('held list: a finished entry whose stat fails stays in the list, after the readable ones', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'ok1', {});
+  put(pipelineDir, 'blocked', 'ok2', {});
+  const dir = path.join(pipelineDir, 'queue', 'blocked');
+  fs.utimesSync(path.join(dir, 'ok1.json'), 1000, 1000);
+  fs.utimesSync(path.join(dir, 'ok2.json'), 2000, 2000);
+  fs.symlinkSync(path.join(dir, 'missing-target'), path.join(dir, 'x.json'));
+  assert.deepEqual(heldTaskIds(pipelineDir), ['ok2', 'ok1', 'x']);
+});
 
 const NODE = 'grimm';
 
