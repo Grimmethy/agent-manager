@@ -342,6 +342,7 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
   const missing = checked.filter((entry) => {
     if (entry.exists !== false) return false;
     if (existsOnBranch(existsAtRef, entry.claimedPath)) return false;
+    if (isNotARepoFileName(entry)) return false;
     // Explicit type 'create' exempts the target
     if (explicitTypes.get(entry.claimedPath) === 'create') return false;
     // Explicit "create / mark-as-create" syntax exempts the target
@@ -404,6 +405,16 @@ function planTargetGuard(task, planText, repoRoot, extraRoots = [], existsAtRef 
 // Appended AFTER the comma-joined path list so consumers that match only the prefix (src/lib/gate-readmit.js PLAN_TARGET_REASON_RE) are unaffected.
 const HUMAN_DECISION_HINT = ' -- a human decision exists on this task: answer it again with a "Files:" line naming the real paths to correct the target';
 const hasHumanDecision = (task) => /HUMAN DESIGN DECISION/.test((task && task.promptContext && task.promptContext.rawText) || '');
+
+// 2026-12-23: two kinds of bare name that are no repo file. A product name spelled with its capital (Node.js), and a .json name that no tracked file carries: the pipeline's data files
+// (branch-verdicts.json, dispatch-queue.json) live outside the repo. Replayed over 122 past blocks: every path with a folder and every bare code file name is still a missing target.
+const PRODUCT_NAME_RE = /^(Node|Next|Nuxt|Vue|React|Express|Three|Chart|Backbone|Ember)\.js$/;
+const REPO_JSON_RE = /^(package|package-lock|tsconfig|jsconfig|composer|deno|manifest)\.json$/;
+function isNotARepoFileName(entry) {
+  const name = String((entry && entry.claimedPath) || '');
+  if (name.includes('/') || entry.resolvedPath || (Array.isArray(entry.candidates) && entry.candidates.length > 0)) return false;
+  return PRODUCT_NAME_RE.test(name) || (/^[\w-]+(\.[\w-]+)*\.json$/.test(name) && !REPO_JSON_RE.test(name));
+}
 
 const taskTextOf = (task) => `${(task && task.title) || ''}\n${(task && task.promptContext && task.promptContext.rawText) || ''}`;
 

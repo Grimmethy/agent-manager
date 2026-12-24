@@ -70,6 +70,71 @@ test('borrowFromProject with onlyCritical filters by criticalTaskId', () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+// Seeds a critical list (critical-state.js file format) in a temp dir via AGENT_MANAGER_CRITICAL_STATE_DIR; project: null so no project lookup runs.
+function withCriticalList(items, fn) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-list-'));
+  const full = items.map((it) => ({ setAt: null, setBy: 'operator-ui', project: null, ...it }));
+  fs.writeFileSync(path.join(stateDir, 'critical-state.json'), JSON.stringify({ ...full[0], items: full }));
+  const prev = process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+  process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = stateDir;
+  try { return fn(); } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR; else process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = prev;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+}
+
+function projectWithTasks(ids) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-test-'));
+  const pipelineDir = path.join(tmpDir, 'project');
+  const pendingDir = path.join(pipelineDir, 'queue', 'pending');
+  fs.mkdirSync(pendingDir, { recursive: true });
+  ids.forEach((id, i) => {
+    const file = path.join(pendingDir, `${id}.json`);
+    fs.writeFileSync(file, JSON.stringify({ id, title: id }));
+    const t = new Date(Date.UTC(2026, 0, 1, 0, 0, i));   // the file order is mtime order: ids[0] oldest
+    fs.utimesSync(file, t, t);
+  });
+  return { tmpDir, project: { label: 'test-project', repoRoot: path.join(tmpDir, 'repo'), pipelineDir } };
+}
+
+test('borrowFromProject with onlyCritical honours every listed critical item, in list order', () => {
+  // Files oldest-first: second-critical, other, first-critical. The list puts first-critical ahead, so it must come back first despite being newest.
+  const { tmpDir, project } = projectWithTasks(['second-critical', 'other-task', 'first-critical']);
+  try {
+    withCriticalList([{ type: 'task', id: 'first-critical' }, { type: 'task', id: 'second-critical' }], () => {
+      const { borrowFromProject } = require('./pool-projects.js');
+      const tasks = borrowFromProject(project, { onlyCritical: true });
+      assert.deepEqual(tasks.map((t) => t.id), ['first-critical', 'second-critical']);
+    });
+  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+});
+
+test('borrowFromProject with onlyCritical adds criticalTaskId to the listed items', () => {
+  const { tmpDir, project } = projectWithTasks(['extra-task', 'listed-task', 'other-task']);
+  try {
+    withCriticalList([{ type: 'task', id: 'listed-task' }], () => {
+      const { borrowFromProject } = require('./pool-projects.js');
+      const tasks = borrowFromProject(project, { onlyCritical: true, criticalTaskId: 'extra-task' });
+      assert.deepEqual(tasks.map((t) => t.id), ['listed-task', 'extra-task']);
+    });
+  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+});
+
+test('borrowFromProject with onlyCritical and an empty list returns nothing', () => {
+  const { tmpDir, project } = projectWithTasks(['some-task']);
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-empty-'));
+  const prev = process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+  process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = stateDir;
+  try {
+    const { borrowFromProject } = require('./pool-projects.js');
+    assert.deepEqual(borrowFromProject(project, { onlyCritical: true }), []);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR; else process.env.AGENT_MANAGER_CRITICAL_STATE_DIR = prev;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('borrowFromProject logs critical-borrow-failed when no matching task found', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-test-'));
   const homePipelineDir = path.join(tmpDir, 'home');

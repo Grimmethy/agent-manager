@@ -153,6 +153,105 @@ function lookupLane(instanceId, opts) {
   }
 }
 
+// FF-40: a claim pass announces the urgent work it left behind as task_stalled (src/queue-events.js). Urgent = pinned by the owner, critical, or carrying the
+// overseer's 'critical slot' reason. Premium priority does not count. Nothing here may change the claim result or throw out of dispatchClaimNext.
+const STALL_RECORD_FILE = 'task-stalled-announced.json';
+const STALL_STAGE = 'unclaimed';
+const REASON_SKIP_LIST = "passed over: on this lane's skip list";
+const REASON_BELOW_NON_URGENT = 'passed over: below a task that is not critical or pinned';
+
+// The critical list and the pins. An unreadable file (or a throwing injected source) counts as empty. opts.criticalList and opts.pins replace the reads in tests.
+function readUrgentInputs(opts, pipelineDir) {
+  const asList = (v) => (Array.isArray(v) ? v : []);
+  let list = [];
+  try {
+    const src = opts.criticalList;
+    if (typeof src === 'function') list = asList(src());
+    else if (src !== undefined) list = asList(src);
+    else if (pipelineDir) list = asList(require('./critical-state.js').readCriticalList(pipelineDir));
+  } catch (_) { list = []; }
+  let pins = [];
+  try {
+    pins = opts.pins !== undefined ? asList(opts.pins) : asList(require('./work-queue-pins.js').readPins(opts.env || process.env));
+  } catch (_) { pins = []; }
+  return { list, pins };
+}
+
+function isUrgentEntry(entry, urgent) {
+  try {
+    if (!entry || typeof entry.taskId !== 'string') return false;
+    if (urgent.pins.some((p) => p && p.id === entry.taskId)) return true;
+    if (urgent.list.length && require('./critical-state.js').isCritical({ id: entry.taskId }, urgent.list)) return true;
+    return typeof entry.reason === 'string' && entry.reason.includes('critical slot');
+  } catch (_) { return false; }
+}
+
+// The same lane checks the claim applies (laneTypes and scope). The skip list is not checked here: a skipped task is reported, not hidden.
+function laneCouldRun(entry, laneType, lane, instanceId, opts) {
+  if (!Array.isArray(entry.laneTypes)) return false;
+  if (!(entry.laneTypes.includes(laneType) || entry.laneTypes.includes('all'))) return false;
+  return taskMatchesScope({ scopeLane: lane, task: entry, instanceId, raisedFromPrefix: opts.raisedFromPrefix, project: entry.project });
+}
+
+// Unclaimed urgent entries this lane could have run, in a pass that took a non-urgent entry or nothing. -> [{ taskId, project, stage, reason }]. Never throws.
+function leftBehindUrgent(entries, couldRun, urgent, skip) {
+  try {
+    const out = [];
+    for (const entry of entries) {
+      if (entry.claimedBy !== undefined) continue;
+      if (!isUrgentEntry(entry, urgent)) continue;
+      if (!couldRun(entry)) continue;
+      out.push({ taskId: entry.taskId, project: entry.project, stage: STALL_STAGE, reason: skip.has(entry.taskId) ? REASON_SKIP_LIST : REASON_BELOW_NON_URGENT });
+    }
+    return out;
+  } catch (_) { return []; }
+}
+
+// The dedupe record: { taskId: { stage, reason } } of the last announced task_stalled per task. Under stateDirFor(opts), next to the queue.
+function readStallRecord(stateDir) {
+  try {
+    const rec = JSON.parse(fs.readFileSync(path.join(stateDir, STALL_RECORD_FILE), 'utf8'));
+    return rec && typeof rec === 'object' && !Array.isArray(rec) ? rec : {};
+  } catch (_) { return {}; }
+}
+
+function writeStallRecord(stateDir, record) {
+  try {
+    const file = path.join(stateDir, STALL_RECORD_FILE);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`);
+    fs.renameSync(tmp, file);
+  } catch (_) { /* best-effort: the worst case is one repeated announcement */ }
+}
+
+// Runs after the lock is released. A left-behind task whose (stage, reason) is not the last announced one gets one task_stalled through opts.append (default
+// src/queue-events.js append) into its project's pipeline. A throw is logged as 'task_stalled not written' and that task is not recorded. Never throws.
+function announceLeftBehind(stall, opts, stateDir, historyPath) {
+  if (!stall || !stall.unclaimed) return;
+  try {
+    const { leftBehind, record, unclaimed } = stall;
+    const next = {};
+    for (const id of Object.keys(record)) if (unclaimed.has(id)) next[id] = record[id];
+    for (const row of leftBehind) {
+      const prior = record[row.taskId];
+      if (prior && prior.stage === row.stage && prior.reason === row.reason) continue;
+      try {
+        const registered = require('./dispatch-enqueue.js').resolveRegisteredProject(row.project, opts);
+        if (!registered) {
+          appendHistory(historyPath, `task_stalled not written (${row.taskId}): unregistered project`);
+          continue;
+        }
+        const append = typeof opts.append === 'function' ? opts.append : require('./queue-events.js').append;
+        append(registered.pipelineDir, { type: 'task_stalled', taskId: row.taskId, stage: row.stage, reason: row.reason });
+        next[row.taskId] = { stage: row.stage, reason: row.reason };
+      } catch (err) {
+        try { appendHistory(historyPath, `task_stalled not written (${row.taskId}): ${err.message}`); } catch (_) { /* the log is best-effort */ }
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(record)) writeStallRecord(stateDir, next);
+  } catch (_) { /* never affects the claim */ }
+}
+
 // Returns the claimed entry, or null when no entry is eligible. Throws if the lock is busy.
 // A claimant lane that cannot work dispatch entries (cannotWorkDispatch) gets null at once: no lock taken, the queue untouched.
 // opts.laneLookup(id) replaces the lanes-registry lookup in tests.
@@ -178,6 +277,7 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
   let reclaimedFrom = null;
   let claimed = null;
   let orphans = [];
+  let stall = null;
   try {
     const reconciled = releaseOrphans(readQueue(), instancesDir, nowMs);
     const entries = reconciled.entries;
@@ -197,18 +297,30 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
       }
       return false;
     });
-    if (idx === -1) return null;
-
-    const current = entries[idx];
-    if (current.claimedBy !== undefined) reclaimedFrom = current.claimedBy;
-    claimed = Object.assign({}, current, {
-      claimedBy: instanceId,
-      claimedAt: nowIso,
-      takenAt: nowIso,
-    });
-    const next = entries.slice();
-    next[idx] = claimed;
-    writeQueue(next);
+    // FF-40: the urgent entries this lane could have run and this pass did not take. Read under the lock; announced after it (announceLeftBehind).
+    const pipelineDir = opts.pipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR;
+    const urgent = readUrgentInputs(opts, pipelineDir);
+    const tookUrgent = idx !== -1 && isUrgentEntry(entries[idx], urgent);
+    stall = {
+      leftBehind: tookUrgent ? [] : leftBehindUrgent(entries, (entry) => laneCouldRun(entry, laneType, lane, instanceId, opts), urgent, skip),
+      record: readStallRecord(stateDir),
+      unclaimed: null,
+    };
+    if (idx === -1) {
+      stall.unclaimed = new Set(entries.filter((e) => e.claimedBy === undefined).map((e) => e.taskId));
+    } else {
+      const current = entries[idx];
+      if (current.claimedBy !== undefined) reclaimedFrom = current.claimedBy;
+      claimed = Object.assign({}, current, {
+        claimedBy: instanceId,
+        claimedAt: nowIso,
+        takenAt: nowIso,
+      });
+      const next = entries.slice();
+      next[idx] = claimed;
+      writeQueue(next);
+      stall.unclaimed = new Set(next.filter((e) => e.claimedBy === undefined).map((e) => e.taskId));
+    }
   } finally {
     releaseLock(fd, lockPath);
   }
@@ -217,6 +329,7 @@ function dispatchClaimNext(instanceId, laneType, opts = {}) {
   if (reclaimedFrom !== null) {
     appendHistory(historyPath, `reclaimed from ${reclaimedFrom} (heartbeat stale)`);
   }
+  announceLeftBehind(stall, opts, stateDir, historyPath);
   return claimed;
 }
 

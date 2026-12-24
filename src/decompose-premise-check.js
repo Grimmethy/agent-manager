@@ -33,6 +33,7 @@
 const fs = require('fs');
 const path = require('path');
 const { citedFileOnHub } = require('./cited-file-on-hub.js');
+const { findInNamedProject } = require('./premise-cross-repo.js');
 
 // A file path mentioned in prose, optionally backtick-quoted, optionally followed by a
 // line reference (":N", "line N", "~line N"). No backtick requirement -- adhoc task text
@@ -223,7 +224,7 @@ function sentenceAround(text, index) {
   return text.slice(a, b);
 }
 
-function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {} } = {}) {
+function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCount, resolveFn = resolveCitedFile, context = {}, projects } = {}) {
   if (!isEnabled()) return null;
   const pc = (task && task.promptContext) || {};
   if (!pc.decomposedFrom) return null; // only ever a decompose product -- see header
@@ -311,6 +312,9 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
 
   const findings = [];
   const suppressions = [];
+  // Paths found in another named project (see premise-cross-repo.js). Only reported when a
+  // projects list is passed, so the no-projects result shape stays unchanged.
+  const dismissed = [];
   const checkedFiles = new Map(); // relPath -> lineCount | null | 'ambiguous', avoid re-reading the same file per ref
   for (const ref of lineRefs) {
     const owners = ownersFor(ref.index);
@@ -508,6 +512,19 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
         checkedFiles.set(relPath, { lines: null, resolvedPath: null, hubOnly: true });
         continue;
       }
+      // Cross-repo guard: the task names another registered project and the cited path exists
+      // under that project's root. Not a missing file -- record it as dismissed, with the repo it
+      // was found in. Checked only after the create-target, sibling and hub checks above.
+      if (projects) {
+        const sentence = sentenceAround(rawText, p.index);
+        const xrepo = findInNamedProject(relPath, sentence, projects);
+        if (xrepo) {
+          if (!dismissed.some((d) => d.path === relPath && d.repo === xrepo.repo)) {
+            dismissed.push({ kind: 'cross-repo-path', path: relPath, repo: xrepo.repo, sentence });
+          }
+          continue;
+        }
+      }
       findings.push({ kind: 'missing-file', relPath, detail: `cites \`${relPath}\`, but that file does not exist in the repo` });
       continue;
     }
@@ -540,11 +557,11 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   }
 
   if (!dedupedFindings.length) {
-    if (!dedupedSuppressions.length) return null;
+    if (!dedupedSuppressions.length && !dismissed.length) return null;
     // Dismissals only, no blocking finding: consumers that gate on the verdict must
     // check .stale, not just truthiness (local-agentic-write-draft.js, lib/reject-
     // retry-check.js both do).
-    return { stale: false, findings: [], suppressions: dedupedSuppressions, reason: null };
+    return { stale: false, findings: [], suppressions: dedupedSuppressions, reason: null, ...(projects ? { dismissed } : {}) };
   }
   // Classify findings by kind for the error message: missing-file findings are split
   // into "expected to be created" (no, those were suppressed above) and "expected to
@@ -560,6 +577,7 @@ function detectStaleDecomposePremise(task, { repoRoot, lineCountFn = realLineCou
   }
   return {
     stale: true,
+    ...(projects ? { dismissed } : {}),
     findings: dedupedFindings,
     suppressions: dedupedSuppressions,
     reason: `This sub-task's premise may be stale (filed by an internal decompose, then the codebase moved on): ${reasons.join('; ')}.`,

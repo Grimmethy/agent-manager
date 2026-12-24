@@ -274,6 +274,10 @@ function laneFromEntry(raw, index) {
       ...(contextTokens ? { AGENT_MANAGER_LANE_NUM_CTX: String(contextTokens) } : {}),
       ...(numBatch ? { AGENT_MANAGER_LANE_NUM_BATCH: String(numBatch) } : {}),
       ...(node ? { AGENT_MANAGER_LANE_NODE: node } : {}),
+      // A script lane's OLLAMA_URL is the service its script talks to (GPU broker, dashboard), NOT a model server: lane_take_review
+      // (scripts/agent-manager-common.sh) and pickClaimableTasks (src/next-claimable-task.js) read this to never start a model review from it
+      // (2026-12-19: worker-tuner / worker-uiconf reviews all failed 'Ollama HTTP 404' and blocked their tasks).
+      ...(script ? { AGENT_MANAGER_LANE_PROVIDER: 'script' } : {}),
     },
     local: false,
     slow: raw.slow === true,

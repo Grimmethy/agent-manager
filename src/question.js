@@ -9,24 +9,25 @@
 //   question: {
 //     fromRole, chatId ('' for a background task), filedAt,
 //     holder  who has it now,  since  when that holder got it,
-//     state   'waiting' | 'answered',
-//     passes  [{ at, by, from, to, reason, recommendation }],
+//     state   'waiting' | 'answered' | 'closed',
+//     passes  [{ at, by, from, to, reason, recommendation, kind? }],  kind only on a suggested answer (its question-kinds kind); older entries have none
 //     answer  null | { text, by, at }
+//     closed  only when the owner closed it without an answer (a test or a duplicate): { reason, by, at }
 //     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
 //   }
 //
 // Where a record lives:
 //   waiting, held by a role, and a worker is registered for 'role_question'   queue/pending/    (a lane can claim it, one question per claim)
 //   waiting, held by the owner, or no worker registered yet                   queue/questions/  (no lane claims it)
-//   answered                                                                  queue/done/       (stays on disk)
+//   answered or closed                                                        queue/done/       (stays on disk)
 // A node is never lent a question (node-claim.js, node-stamp-task.js): its answer would stay on the node.
 // The second condition matters: a record in pending/ whose source has no script worker would be drafted by a lane as a code change.
 // `release` moves the held records to pending/ once the worker exists.
 //
 // The manager worker is question-handler.js; local-worker.sh runs `release` once when a lane starts.
 //
-// CLI (JSON on stdout): node question.js file '<json>' | list | answer '<json>' | up '<json>' | release | settle <record file>
-//   file {fromRole, chatId, title, body}   answer {id, by, answer}   up {id, by, reason, recommendation}
+// CLI (JSON on stdout): node question.js file '<json>' | list | answer '<json>' | up '<json>' | close '<json>' | release | settle <record file>
+//   file {fromRole, chatId, title, body}   answer {id, by, answer}   up {id, by, reason, recommendation}   close {id, by, reason}
 // The pipeline dir is AGENT_MANAGER_PIPELINE_DIR, else this checkout.
 
 const crypto = require('crypto');
@@ -76,16 +77,17 @@ function laneMayClaim(question, opts = {}) {
 }
 
 function dirFor(question, opts = {}) {
-  if (question.state === 'answered') return 'done';
+  if (question.state === 'answered' || question.state === 'closed') return 'done';
   return laneMayClaim(question, opts) ? 'pending' : 'questions';
 }
 
 // Applies one decision to the record in memory. Throws, and changes nothing, on a decision that is not valid.
-// decision: { action: 'answer', answer } | { action: 'up', reason, recommendation? }
+// decision: { action: 'answer', answer } | { action: 'up', reason, recommendation? } | { action: 'close', reason } (the owner only)
 function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
   if (!isQuestion(record)) throw new Error('question: not a question record');
   const q = record.question;
   if (q.state === 'answered') throw new Error('question: already answered');
+  if (q.state === 'closed') throw new Error('question: already closed');
   const who = need(by, 'by');
   const action = text(decision && decision.action);
   if (action === 'answer') {
@@ -99,12 +101,21 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
     const reason = need(decision.reason, 'reason');
     const to = nextHolder(q.holder);
     if (!to) throw new Error('question: the owner holds it, there is nobody above');
-    q.passes.push({ at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) });
+    const pass = { at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) };
+    if (text(decision.kind)) pass.kind = text(decision.kind);
+    q.passes.push(pass);
     q.holder = to;
     q.since = now;
     appendHistoryEvent(record, 'question-passed-up', `${who} to ${to}: ${reason}`.slice(0, 200));
+  } else if (action === 'close') {
+    if (who !== OWNER) throw new Error('question: only the owner closes a question');
+    const reason = need(decision.reason, 'reason');
+    q.closed = { reason, by: who, at: now };
+    q.state = 'closed';
+    record.status = 'closed';
+    appendHistoryEvent(record, 'question-closed', `${who}: ${reason}`.slice(0, 200));
   } else {
-    throw new Error(`question: unknown action "${action}" (one of answer, up)`);
+    throw new Error(`question: unknown action "${action}" (one of answer, up, close)`);
   }
   return record;
 }
@@ -142,7 +153,7 @@ function place(pipelineDir, record, fromFile, opts = {}) {
   return target;
 }
 
-function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
+function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
@@ -160,6 +171,10 @@ function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
     status: 'waiting',
     question: { fromRole: from, chatId: text(chatId), holder, state: 'waiting', filedAt: now, since: now, passes: [], answer: null },
   };
+  if (stalledTask && typeof stalledTask === 'object') {
+    const { id, project, stage, reason, critical } = stalledTask;
+    record.question.stalledTask = { id, project, stage, reason, critical };
+  }
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   place(pipelineDir, record, null, opts);
   return record;
@@ -192,6 +207,11 @@ function passUp(id, { by, reason, recommendation } = {}, opts = {}) {
   return change(id, { action: 'up', reason, recommendation }, by, opts);
 }
 
+// Closes a question without an answer. The record moves to done/ with the reason; nothing is deleted and the chat is sent no answer.
+function closeQuestion(id, { by, reason } = {}, opts = {}) {
+  return change(id, { action: 'close', reason }, by, opts);
+}
+
 // Run by local-worker.sh after the question worker's tick moved the record to done/: put it where its new state says.
 function settle(recordFile, opts = {}) {
   const { record } = readRecord(recordFile);
@@ -214,7 +234,9 @@ function questionFiles(dir) {
 
 function view(record, where) {
   const q = record.question;
+  const stalled = q.stalledTask ? { stalledTask: q.stalledTask } : {};
   return {
+    ...stalled,
     id: record.id,
     title: record.title,
     body: (record.promptContext && record.promptContext.rawText) || '',
@@ -263,7 +285,7 @@ async function deliverPending(opts = {}) {
   return sent;
 }
 
-// Every question not yet answered, and every answered one whose chat could not be given the answer (it carries `undelivered`), oldest first. One that cannot be read is listed as { id, where, unreadable: true, reason }, first.
+// Every question still waiting, and every answered one whose chat could not be given the answer (it carries `undelivered`), oldest first. One that cannot be read is listed as { id, where, unreadable: true, reason }, first.
 function listOpen(opts = {}) {
   const queue = path.join(opts.pipelineDir || defaultPipelineDir(), 'queue');
   const seen = new Set();
@@ -274,8 +296,8 @@ function listOpen(opts = {}) {
     if (seen.has(id) || (!record && !error)) return;
     seen.add(id);
     if (error) out.push({ id, where, unreadable: true, reason: error });
-    else if (record.question.state !== 'answered') out.push(view(record, where));
-    else {
+    else if (record.question.state === 'waiting') out.push(view(record, where));
+    else if (record.question.state === 'answered') {
       const d = record.question.delivery;
       if (d && (d.state === 'failed' || d.state === 'closed')) out.push({ ...view(record, where), undelivered: d.reason });
     }
@@ -309,7 +331,7 @@ function release(opts = {}) {
   return moved;
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, decide, place, settle, release, deliverPending, isQuestion, dirFor };
+module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
@@ -323,9 +345,12 @@ if (require.main === module) {
     } else if (command === 'up') {
       const a = JSON.parse(argument);
       result = passUp(a.id, a);
+    } else if (command === 'close') {
+      const a = JSON.parse(argument);
+      result = closeQuestion(a.id, a);
     } else if (command === 'release') result = { released: release() };
     else if (command === 'settle') result = { placed: settle(argument) };
-    else throw new Error('usage: question.js file <json> | list | answer <json> | up <json> | release | settle <record file>');
+    else throw new Error('usage: question.js file <json> | list | answer <json> | up <json> | close <json> | release | settle <record file>');
     process.stdout.write(JSON.stringify(result));
     // The decision is saved and printed. A delivery problem is recorded on the question, never reported as this command failing.
     if (command !== 'list') {

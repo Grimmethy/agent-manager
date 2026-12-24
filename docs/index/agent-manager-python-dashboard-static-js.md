@@ -25,7 +25,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## branches
 
 - `python/dashboard/static/js/branches-grid.test.js` -- Node test file that checks the inline styles in the Unmerged Branches card, detail modal, and verdict/filter helpers follow a 4px spacing grid with 12px minimum text.
-- `python/dashboard/static/js/branches-joblist-hardware-tabs.js` -- Front-end script that renders the dashboard's branch list cards, showing merge-conflict, hub, and behind-master badges with Merge and Discard actions, and fetches held hub branches.
+- `python/dashboard/static/js/branches-joblist-hardware-tabs.js` -- This file is a JavaScript fragment that defines functions for fetching held hub branches and rendering branch cards with merge-conflict, behind, and hub status badges, and it ends with an incomplete line ("// Wir").
 - `python/dashboard/static/js/branches-joblist-hardware-tabs.test.js` -- This test file statically checks that the branch merge confirmation strings use the branch's main-branch value (not a hardcoded 'master') by inspecting the source code of the dashboard's branch-confirm and joblist scripts.
 
 ## chat
@@ -59,13 +59,15 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## core
 
-- `python/dashboard/static/js/core-ui.js` -- Browser dashboard JavaScript that handles project navigation, history, and cached, deduplicated, retry-aware data fetching for the agent manager UI.
+- `python/dashboard/static/js/core-ui.js` -- This JavaScript file defines dashboard helpers for project path and history management, a fetch layer with failure memory and in-flight deduplication, and a first-fetch retry wrapper for slow loads.
 - `python/dashboard/static/js/core-ui.test.js` -- Node test file that checks the dashboard's core-ui.js helpers, covering the safeSourceNames fallback and the refresh and stale-render guards.
 
 ## critical
 
 - `python/dashboard/static/js/critical-control.js` -- Provides the helper functions that compute the Critical button's label, action, and status note for a task's modal, based on which task or feature currently holds the single critical slot.
 - `python/dashboard/static/js/critical-control.test.js` -- This test file checks that the Critical button in the task detail modal shows the right state and label, and that the modal and its script load in the correct order.
+- `python/dashboard/static/js/critical-lines.js` -- The file defines functions that turn critical items and audit claims into text lines and render them into a container.
+- `python/dashboard/static/js/critical-lines.test.js` -- This file is a Node test script that checks criticalLines and renderCriticalLines output, using stubbed inputs and a stub document, and verifies the rendered lines use textContent and avoid innerHTML.
 
 ## filed
 
@@ -100,7 +102,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## live
 
 - `python/dashboard/static/js/live-updates-glue.test.js` -- It's a Node test file that runs the page glue code from branches-joblist-hardware-tabs.js in a VM with stubbed dependencies to verify the live-update refresh logic.
-- `python/dashboard/static/js/live-updates.js` -- Browser-side JavaScript that drives live page updates, subscribing to the server's /api/stream event feed and redrawing or refreshing dashboard tabs when named change events arrive instead of polling every 5 seconds.
+- `python/dashboard/static/js/live-updates.js` -- This file is the browser-side logic for a dashboard's live updates, mapping server-announced events (such as counts-changed, workers-changed, and branches-changed) to page refreshes and redraws, with a 5-second polling fallback.
 - `python/dashboard/static/js/live-updates.test.js` -- This test file checks which dashboard tabs and panels redraw in response to each live-update server event, using a fake EventSource and harness for the live-updates.js module.
 
 ## machine
@@ -123,8 +125,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/nav-icons.test.js` -- Node test file that checks the dashboard's navigation icons: every live tab and section has a valid icon, the SVG markup is safe, and the Lucide license notice and page wiring are present.
 - `python/dashboard/static/js/nav-notch.js` -- Adds an animated floating-notch ball indicator to the sidebar nav, hopping between the active tab positions with reduced-motion support.
 - `python/dashboard/static/js/nav-notch.test.js` -- Unit tests for the nav-notch.js module, covering the sliding active-tab indicator's positioning, animation keyframes, and DOM update behavior.
-- `python/dashboard/static/js/nav-sections.js` -- Defines the pure data and logic for grouping the dashboard's ~45 sidebar nav tabs into collapsible sections, with open-state and closed-summary rules, for core-ui.js to render.
-- `python/dashboard/static/js/nav-sections.test.js` -- Tests for the navigation section builder in the dashboard, checking that tabs are grouped into the agreed sections, Forges subgroups, and a catch-all "More" section.
+- `python/dashboard/static/js/nav-sections.js` -- The file defines sidebar navigation sections that group dashboard tabs (Work, Queue, Ideas, System, Forges, Knowledge, Business) and provides pure helper functions for building, filtering, and open-state logic.
+- `python/dashboard/static/js/nav-sections.test.js` -- This file is a Node test suite that checks the grouping and ordering of dashboard navigation tabs into sections, and the text ends mid-sentence at "section members".
+- `python/dashboard/static/js/nav-usage.js` -- The file is a browser and Node module that counts tab opens and visible time per dashboard tab and sends the batched counts to /api/nav/usage.
+- `python/dashboard/static/js/nav-usage.test.js` -- This test file checks that a navigation usage counter records tab opens and visible time, sends them in batches with retry on failure, avoids timers, and that core-ui.js dispatches the tab-open event.
 
 ## nc
 
@@ -146,9 +150,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## pipeline
 
+- `python/dashboard/static/js/pipeline-ops-owner-batch.js` -- JavaScript code that builds HTML for an owner batch of dead-end cases grouped by cause, fetching paginated case pages from an API and escaping all displayed text.
+- `python/dashboard/static/js/pipeline-ops-owner-batch.test.js` -- A Node.js test file that runs with node --test and checks the rendering of the owner batch card, paging, escaping, and cause-tap behavior in a pipeline dashboard.
 - `python/dashboard/static/js/pipeline-ops-workers-deadend.test.js` -- Node test file that checks the dead-end register card rendering in the pipeline ops workers panel dashboard.
 - `python/dashboard/static/js/pipeline-ops-workers-overseer.test.js` -- Tests that the pipeline-ops overseer card renders four parked-item counts without a button, and that it renders nothing when no counts are configured.
-- `python/dashboard/static/js/pipeline-ops-workers-panel.js` -- Cards on the Workers tab that show status for the pipeline-ops workers (poll scout, merge-ready checker, merger, idle-cost steward, and others), built on src/worker-kit.js.
+- `python/dashboard/static/js/pipeline-ops-workers-panel.js` -- The file is a JavaScript panel of pure string-builder functions that renders status cards for pipeline-ops workers on the Workers tab.
 - `python/dashboard/static/js/pipeline-ops-workers-panel.test.js` -- This is a Node test file that checks the HTML builders for the pipeline-ops worker status panel in the dashboard's pipeline-ops-workers-panel.js script.
 - `python/dashboard/static/js/pipeline-ops-workers-yield.test.js` -- A Node.js test file that checks how the first-pass report card (the worker "yield" section) renders in pipeline-ops-workers-panel.js.
 
@@ -159,6 +165,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## plugin
 
+- `python/dashboard/static/js/plugin-sidebar-mount.test.js` -- A Node test file that uses fake DOM, localStorage, and fetch to check plugin sidebar mounting, lazy iframe creation, toggling, and sendTextToChat behavior.
 - `python/dashboard/static/js/plugin-tab-state.js` -- Decides whether a plugin tab should load its page or show a "not running" view, based on its autostart and running flags, with no DOM or network access.
 - `python/dashboard/static/js/plugin-tab-state.test.js` -- Unit tests for the 'decidePluginTabState' function, checking that a plugin tab loads unless it is autostart-off and not running, in which case it shows not-running.
 
@@ -189,8 +196,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/queue-filter.test.js` -- Node.js test file verifying that the queue filter helper builds the correct URL query string for task type and project selections.
 - `python/dashboard/static/js/queue-slow-fetch.js` -- Provides a helper that fetches a JSON list and fires an optional callback once when the request runs slow, without aborting it.
 - `python/dashboard/static/js/queue-tab-archive-dependents.test.js` -- Test file verifying that archiving a task in the queue tab shows toasts naming the dependent tasks that stay waiting or get released, and that other actions and malformed responses produce no extra toast.
+- `python/dashboard/static/js/queue-tab-plan-path.test.js` -- A Node.js test file that extracts the pure function planPathResolutionLines from queue-tab.js and checks that it renders plan path resolution lines, including empty input and error entries.
 - `python/dashboard/static/js/queue-tab-reject-box.test.js` -- It is a Node test file checking that the queue tab's reject action shows an optional reason box with Send and Cancel buttons instead of using confirm() or prompt().
-- `python/dashboard/static/js/queue-tab.js` -- Browser-side JavaScript module for the dashboard's Queue tab, handling task actions (archive, requeue, reject with reason), hub sort and priority, source and project filters, and rendering the tab.
+- `python/dashboard/static/js/queue-tab.js` -- The file is browser JavaScript for a queue tab that holds task actions, hub sort and priority, source filter wiring, and a renderQueueTab function, and it is cut off partway through.
 - `python/dashboard/static/js/queue-view.js` -- Client-side script for the queue page that fetches '/api/queue', filters and renders task rows with dependency chips, and summarizes needs-clarification entries.
 - `python/dashboard/static/js/queue-view.test.js` -- Tests that verify the queue view's cross-project filtering, dependency handling, and deduplication logic for the dashboard's task rows.
 
@@ -206,7 +214,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## sidebar
 
-- `python/dashboard/static/js/sidebar-and-claude-panels.js` -- Mounts the persistent sidebar plugins, Send-to-chat bridge, Claude settings and usage panels, case-info modal, and brain-dump modal for the dashboard.
+- `python/dashboard/static/js/sidebar-and-claude-panels.js` -- JavaScript for a dashboard that mounts persistent-sidebar plugins, including a chat plugin iframe with show/hide controls, a Send-to-chat bridge, and related UI panels and modals.
 - `python/dashboard/static/js/sidebar-and-claude-panels.test.js` -- Tests that verify the error-message text shown in the new-task dialog for 400 responses (JSON body, HTML body, empty body) by loading the real sidebar script into a sandboxed VM.
 - `python/dashboard/static/js/sidebar-toggle-mobile.test.js` -- Test file that checks the phone layout of the Chat sidebar plugin, verifying the toggle pill sits above the bottom sheet and first visits start collapsed on narrow screens.
 
@@ -234,18 +242,24 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `python/dashboard/static/js/task-detail-deps.js` -- Enhances the task detail modal by resolving each dependency's state from the full task store and rendering a compact status summary.
 - `python/dashboard/static/js/task-detail-deps.test.js` -- Tests for the task-detail-deps.js dashboard module, checking that dependency states resolve against the full task store, missing dependencies show as unknown, only the last three history entries render, and malformed dependencies are counted.
+- `python/dashboard/static/js/task-detail-modal-load-note.test.js` -- Contains three Node tests checking that openTaskAnywhere shows failed loads as an inline modal note, not native alerts.
 - `python/dashboard/static/js/task-detail-modal-watch.test.js` -- Node test file checking that the dashboard's task-detail modal watches a live task, re-fetching and re-rendering only when its state or history changes, and stops when closed.
-- `python/dashboard/static/js/task-detail-modal.js` -- The file is a dashboard JavaScript module that builds the task detail modal's HTML, including trajectory links, draft-attempt and work-log rendering, and design-decision reason aliasing.
+- `python/dashboard/static/js/task-detail-modal.js` -- This JavaScript file defines helper functions that render task detail modal content, including a trajectory link, draft attempts, and work log.
 
 ## touchpoints
 
-- `python/dashboard/static/js/touchpoints-card.js` -- Shows an owner-touchpoints header chip that fetches per-day operator requeue counts on page load and when touchpoints change.
+- `python/dashboard/static/js/touchpoints-card.js` -- The file is JavaScript that renders a header chip showing owner requeues per day from a touchpoints API and an open-findings count from a failures endpoint, refreshing only on page load or a touchpoints-changed event.
 - `python/dashboard/static/js/touchpoints-card.test.js` -- Tests for the dashboard's touchpoints chip, checking its model output, the live-update event plan, and that applying a plan refreshes the chip only when requested.
 
 ## triggers
 
 - `python/dashboard/static/js/triggers-tab.js` -- Renders the Triggers tab in the dashboard, turning the gpu-broker's memory-pressure journal into episode, offender, daily, and reason views for optimisation.
 - `python/dashboard/static/js/triggers-tab.test.js` -- Its test file checks that the Triggers dashboard tab renders memory-pressure episodes, durations, empty states, escaping and wiring in the page.
+
+## unlaunched
+
+- `python/dashboard/static/js/unlaunched-workers-panel.js` -- The file is a JavaScript script that builds and repaints a "Built, not running" card for the Workers tab, fetching data from /api/workers/unlaunched.
+- `python/dashboard/static/js/unlaunched-workers-panel.test.js` -- This file is a Node.js test suite that loads unlaunched-workers-panel.js in a sandboxed VM with a stubbed fetch and checks its HTML rendering, error handling, and wiring in index.html and workers-tab.js.
 
 ## verifier
 
@@ -275,8 +289,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/worker-status-helpers.js` -- Shared global helper script that holds worker status functions (age formatting, badge classes, status labels, stale and stranded-claim labels, site-pause info) so the Workers Graph and worker cards use identical rules.
 - `python/dashboard/static/js/worker-status-helpers.test.js` -- Tests for the Workers card status labels, checking stale-worker, stranded-claim, and existing status text helpers in worker-status-helpers.js.
 - `python/dashboard/static/js/worker-switch-host.test.js` -- Tests that the worker-switch UI shows the host name in switch tooltips and the Workers header, and falls back to "this machine" when no host is given.
-- `python/dashboard/static/js/worker-switch-ui.js` -- The file builds the on/off switch UI for the Workers tab, including the Turn on/off buttons, the shutdown notes, and the POST request that enables or disables a worker lane.
-- `python/dashboard/static/js/worker-switch-ui.test.js` -- Tests for the Workers tab Turn on/Turn off button's state logic, HTML rendering, and enable/disable API call behavior in worker-switch-ui.js.
+- `python/dashboard/static/js/worker-switch-ui.js` -- Defines the Workers tab on/off switch for each worker card, its status notes, and the POST request that flips it.
+- `python/dashboard/static/js/worker-switch-ui.test.js` -- Tests for the Workers tab Turn on/Turn off button helpers, covering switch state, generated HTML, and 'setWorkerEnabled' requests.
 - `python/dashboard/static/js/worker-task-picker.js` -- Shared browser script that builds the HTML for a worker's task picker (type and task dropdowns), used by the Workers tab and Graph node panel.
 - `python/dashboard/static/js/worker-task-picker.test.js` -- Unit tests for the worker task picker's HTML builder, checking that a failed task fetch shows an error marker while a successful empty fetch shows the normal empty prompt.
 
@@ -288,8 +302,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/workers-render-signature.js` -- Defines a browser script that skips redrawing the Workers tab when the displayed data is unchanged, ignoring age-only fields.
 - `python/dashboard/static/js/workers-render-signature.test.js` -- Test file for the Workers tab render-signature logic, checking that poll or event redraws are skipped only when the displayed page is unchanged (ADR-0024).
 - `python/dashboard/static/js/workers-tab-assignable.test.js` -- Tests that the Workers-tab assign-task UI is hidden for worker cards with assignable:false while still shown for other workers and hidden for non-workers, via the canAssignTask function in workers-tab.js.
+- `python/dashboard/static/js/workers-tab-critical.test.js` -- A JavaScript test file that uses Node's built-in test runner to check the FF-28 critical-lines rendering in renderWorkers, covering a success case, an unreachable route fallback, and a missing renderer fallback.
 - `python/dashboard/static/js/workers-tab-site-pause.test.js` -- Tests for the dashboard's site-pause lane card, checking that the paused status shows the last-visit time, the resume-at time, and no resume button.
-- `python/dashboard/static/js/workers-tab.js` -- Browser-side JavaScript for the dashboard's Workers tab, rendering per-instance worker cards, recent-task and run-log lists, the completed-tasks section, and stale-heartbeat timers, plus operator task-assignment controls.
+- `python/dashboard/static/js/workers-tab.js` -- This file is a browser JavaScript module that defines functions for a Workers tab, including setting worker models and tasks, rendering task and run-log lists, and toggling worker card expansion.
 
 ## workflow
 
@@ -318,6 +333,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/static/js/memory-chip.test.js` -- Tests for the dashboard's header memory chip, its pause-length formatter, tooltip and unload-button logic, the branch-list refreshing note, and the wiring between the HTML template and JS files.
 - `python/dashboard/static/js/models-tab.js` -- Defines the Models tab in the dashboard, showing model and stage configuration plus the benchmark runner with its panel, radar chart, and results tables.
 - `python/dashboard/static/js/no-timer-redraws.test.js` -- It guards the dashboard against ADR-0024 violations by checking that every setInterval and setTimeout in the page code appears on an allow list with a stated reason.
+- `python/dashboard/static/js/profession-panel.js` -- JavaScript that renders profession rows with switch and count buttons, re-rendering on user actions or fs.watch events without timers.
 - `python/dashboard/static/js/rank-badge.js` -- Builds a display badge for a feature's rank, showing the rank number, "unranked" with a reason tooltip, or "rank not synced" as a fallback.
 - `python/dashboard/static/js/scrollbar-style.test.js` -- Node test file that checks the dashboard's index.html styles so the slim, rounded blue scrollbars stay in place and remain visible against the theme colours.
 - `python/dashboard/static/js/shared-grid.test.js` -- Automated tests that check the dashboard's shared stylesheet rules and the Unmerged Branches project banner stay on a 4px spacing grid and use the Agent Manager's 12px and 14px type sizes.

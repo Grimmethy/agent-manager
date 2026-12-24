@@ -487,3 +487,34 @@ test('acquire() passes its class rank to the flock queue, so the lock honours th
   child.kill('SIGTERM');   // the child this test started itself
   assert.equal(seen, '1');  // 'review' is rank 1
 });
+
+// ---- load gate + OOM-kill hold (2026-12-21) ----
+const memMb = (mb) => () => ({ availableMb: mb, swapFreeMb: null, swapTotalMb: null });
+
+test('checkLoadFits refuses a load when fake MemAvailable is below the model size, and names both numbers', () => {
+  const inst = tmpInst();
+  const r = arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: memMb(12 * 1024) });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /m:35b needs ~17\.0 GB to load, 12\.0 GB available/);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: memMb(20 * 1024) }).ok, true);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', requiredMb: 17 * 1024, readMem: () => null }).ok, true, 'unreadable meminfo fails open');
+});
+
+test('after recordLoadKill the gate refuses at equal memory, allows at more, and status shows the kill count', () => {
+  const inst = tmpInst();
+  const rec = arb.recordLoadKill({ instancesDir: inst, model: 'm:35b', memAvailableMb: 18 * 1024, at: '2026-12-17T19:04:31Z', detail: 'signal: killed' });
+  assert.equal(rec.killCount, 1);
+  const held = arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', readMem: memMb(18 * 1024) });
+  assert.equal(held.ok, false);
+  assert.match(held.reason, /killed at 2026-12-17T19:04:31Z with 18\.0 GB available \(kills: 1\)/);
+  assert.equal(arb.checkLoadFits({ instancesDir: inst, model: 'm:35b', readMem: memMb(19 * 1024) }).ok, true);
+  const st = arb.status(inst, 'm:35b').loadGuard;
+  assert.equal(st.held, true);
+  assert.equal(st.killCount, 1);
+  assert.equal(st.lastKillAt, '2026-12-17T19:04:31Z');
+  assert.match(st.line, /^load held since 2026-12-17T19:04:31Z: .*\(kills 1\)$/);
+  arb.recordLoadSuccess({ instancesDir: inst, model: 'm:35b' });
+  const after = arb.status(inst, 'm:35b').loadGuard;
+  assert.equal(after.held, false);
+  assert.equal(after.killCount, 1, 'kill count kept as history');
+});

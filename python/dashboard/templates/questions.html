@@ -183,6 +183,15 @@
       more.appendChild(up);
       box.appendChild(more);
     }
+    var drop = el('details');
+    drop.appendChild(el('summary', 'Close without an answer'));
+    drop.appendChild(textField(q, 'closeReason', 'Why it is closed', 'input'));
+    var close = button('Close question', function () {
+      act(q, 'close', { reason: (drafts[q.id] && drafts[q.id].closeReason) || '' }, box, 'Closed');
+    });
+    close.disabled = busy;
+    drop.appendChild(close);
+    box.appendChild(drop);
     var problem = el('div', undefined, 'error problem');
     problem.setAttribute('role', 'alert');
     problem.hidden = true;

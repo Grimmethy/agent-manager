@@ -23,6 +23,13 @@ function main(argv = process.argv.slice(2), env = process.env) {
     if (!dir) throw new Error('--pipeline-dir (or AGENT_MANAGER_PIPELINE_DIR) is required');
     return pl.pinTaskToLane(a, b, { env, queueDir: path.join(dir, 'queue') });
   }
+  if (cmd === 'assign') {
+    const dir = flag(argv, '--pipeline-dir') || env.AGENT_MANAGER_PIPELINE_DIR;
+    if (!dir) throw new Error('--pipeline-dir (or AGENT_MANAGER_PIPELINE_DIR) is required');
+    const r = pl.assignRunningLane(a, b, { env, queueDir: path.join(dir, 'queue') });
+    if (!r.ok) throw new Error(r.reason);
+    return { ok: true, taskId: a, laneId: b };
+  }
   if (cmd === 'unpin') return pl.unpinLane(a, { env });
   if (cmd === 'settle') return { settled: pl.settlePins({ env, onSettled: hook.onTaskLeftLane }) };
   if (cmd === 'status') return { pins: pl.listPins(env).map((p) => ({ ...p, position: pl.taskPosition(p) })) };

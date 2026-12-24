@@ -10,6 +10,7 @@ const path = require('path');
 const { loadPrinciples } = require('./principles.js');
 const { detectInPlan, checkP5 } = require('./visible-state-detector.js');
 const { parseCriteriaBlock } = require('./acceptance-criteria.js');
+const { NOT_A_PLAN_NOTE } = require('./plan-reply.js');
 
 const MISSING_REASON = 'missing Principles section';
 const P5_REASON = 'missing P-5 visibility answer';
@@ -196,11 +197,20 @@ function ensureP2Line(planText, { repoRoot, knownIds }) {
   return { text: lines.join('\n'), added: true };
 }
 
+// The plan text with the P-2 line added when a new non-Rust module is created. Errors propagate to the caller.
+function withP2Line(planText, { repoRoot, knownIds }) {
+  return ensureP2Line(planText, { repoRoot, knownIds }).text;
+}
+
+// problem.unfinished: the first reply was not a plan (a stub, or no CRITERIA: block), so say so and why instead of only naming the missing section.
 // problem.planText: the first plan was finished and only lacks the section, so ask for the section alone. Rewriting the whole plan is what
 // came back as a stub with no section; enforcePrinciples appends a section-only answer to the plan.
 function sendBackPrompt(planPrompt, problem) {
   if (problem && problem.reason === MISSING_REASON && problem.planText) {
     return `${planPrompt}\n\nThis is your plan for this task:\n\n${problem.planText}\n\nIt was sent back: ${MISSING_REASON}. Do not write the plan again. Answer with ONLY the '## Principles' section described above, starting with the line '## Principles'.`;
+  }
+  if (problem && problem.reason === MISSING_REASON && problem.unfinished) {
+    return `${planPrompt}\n\nYour previous plan was sent back: ${MISSING_REASON}. ${NOT_A_PLAN_NOTE} Write the whole plan again, with the '## Principles' section described above before the CRITERIA: block.`;
   }
   if (problem && problem.reason !== MISSING_REASON) {
     return `${planPrompt}\n\nYour previous plan was sent back: ${problem.reason}. ${problem.detail} Write the whole plan again, including the '## Principles' section described above.`;
@@ -249,7 +259,7 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
     task.principlesSendBack = true;
     appendHistoryEvent(task, 'plan-rejected', problem.reason);
     const finished = problem.reason === MISSING_REASON && !isThin(planText) && parseCriteriaBlock(planText).length > 0;
-    const second = await replan(finished ? { ...problem, planText } : problem);
+    const second = await replan(finished ? { ...problem, planText } : { ...problem, unfinished: true });
     if (second && !second.degenerate) {
       const text = second.response;
       const secondParsed = parsePrinciplesSection(text, ids);
@@ -292,5 +302,5 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
+  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate,
 };

@@ -237,7 +237,8 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const toggle = '<div class="meta" style="margin-top:4px">' + (open ? '▾ Hide history' : '▸ Show history') + (p.decisions !== undefined ? ' (' + poWorkerInt(p.decisions) + ' decisions)' : '') + '</div>';
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
-  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation) + poWorkerRegisterHtml(p.register);
+  const batch = typeof poOwnerBatchHtml === 'function' ? poOwnerBatchHtml(p.ownerBatch) : '';
+  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation) + poWorkerRegisterHtml(p.register) + batch;
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
     + head + report + meta + holds + toggle + detail
     // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
@@ -318,6 +319,7 @@ function wirePipelineOpsWorkerSwitch(root) {
 
 // Click anywhere on a card (but its Turn on/off button, which stops propagation) opens or closes that card's history.
 function wirePipelineOpsWorkerExpand(root, redraw) {
+  if (typeof wirePoOwnerBatch === 'function') wirePoOwnerBatch(root);
   root.querySelectorAll('[data-po-worker-expand]').forEach((card) => {
     card.onclick = () => { const n = card.dataset.poWorkerExpand; poWorkerExpanded[n] = !poWorkerExpanded[n]; if (typeof redraw === 'function') redraw(); };
   });

@@ -25,7 +25,7 @@ const { findExistingWorkForEntry, linkEntryToExistingWork } = require('./brain-d
 const { logPipelineEvent } = require('./pipeline-history.js');
 const { writeJsonAtomicSync: writeBrainDumpAtomic } = require('./atomic-write.js');
 const { rotationDemoted } = require('./premium-rotation.js');
-const { readCritical, isCritical, compareCritical } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
+const { readCritical, readCriticalList, isCritical, compareCritical, criticalRank, compareCriticalRank } = require('./critical-state.js'); // the one critical task or feature: before premium, as in next-claimable-task.js
 const { rankForTask, compareFeatureBand } = require('./feature-rank.js'); // the claim order's band rule, shared with next-claimable-task.js (FF-1/1d)
 const { dependencyState, defaultReleaseSignals, isEmptyImplementedNoop, findMergedReplacement } = require('./dependency-release.js'); // the one read-only "is this dependency finished" rule
 const { QUEUE_STATES, taskIdExistsInQueue, taskIdHeldOnlyByFinishedTask } = require('./queue-presence.js'); // the queue-presence cluster lives in its own leaf (roadmap P2); taskIdExistsInQueue is re-exported below
@@ -325,7 +325,7 @@ function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
   // across the whole scan.
   const hubKeyCache = new Map();
   const featureSlugCache = new Map(); // hub id -> featureSlug or null (FF-1/1e)
-  const criticalState = readCritical(pipelineDir);   // the critical slot, read once per pick (src/critical-state.js)
+  const criticalList = readCriticalList(pipelineDir);   // every critical item in list order, read once per pick (src/critical-state.js)
   const files = entries
     .filter((e) => e.isFile() && e.name.endsWith('.json') && (!onlyId || e.name === `${onlyId}.json`))
     .map((e) => {
@@ -342,11 +342,15 @@ function nextAdhocLikeTask({ dir, sourceOverride, onlyId }) {
       const isPremium = !!(parsed && parsed.premiumPriority);
       // A premium task that keeps getting blocked rotates behind fresh premium work (premium-rotation.js).
       // Feature rank (FF-1/1d): looked up live, null when the task has no featureSlug or there is no usable map.
-      return { full, mtime, parsed, isPremium, critical: isCritical(parsed, criticalState, { pipelineDir, cache: featureSlugCache }), demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
+      return { full, mtime, parsed, isPremium, critical: isCritical(parsed, criticalList, { pipelineDir, cache: featureSlugCache }), criticalItemRank: criticalRank(parsed, criticalList, { pipelineDir, cache: featureSlugCache }), demoted: isPremium && rotationDemoted(parsed), isHubWork, hubKey, featureRank: rankForTask(parsed, undefined, { pipelineDir, cache: featureSlugCache }) };
     })
     .sort((a, b) => {
-      const byCritical = compareCritical(a.critical, b.critical);   // critical before premium, the same rule as pickClaimableTasks
+      // Critical before premium, then by list position (item 1's tasks, then item 2's): the list-position ranking shared with
+      // src/next-claimable-task.js (FF-17), via critical-state.js criticalRank / compareCriticalRank.
+      const byCritical = compareCritical(a.critical, b.critical);
       if (byCritical !== 0) return byCritical;
+      const byCriticalItem = compareCriticalRank(a.criticalItemRank, b.criticalItemRank);
+      if (byCriticalItem !== 0) return byCriticalItem;
       // The same band rule as pickClaimableTasks (src/feature-rank.js compareFeatureBand): premium, then ranked by rank, then unranked. A ranked
       // task therefore goes before an unranked hub child. Inside a band the order below is the one of before.
       const byBand = compareFeatureBand({ premium: a.isPremium, rank: a.featureRank }, { premium: b.isPremium, rank: b.featureRank });

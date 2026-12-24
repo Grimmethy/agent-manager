@@ -18,7 +18,7 @@ const RECORD = { id: 'HUB1-05-x', title: 'T', rawDiff: 'diff', localVotes: [1], 
 
 function setup({ address = '' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'package-intake-'));
-  const env = { HOME: dir, AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), AGENT_MANAGER_PIPELINE_DIR: path.join(dir, 'pipeline') };
+  const env = { HOME: dir, AGENT_MANAGER_NODES_DIR: path.join(dir, 'nodes'), AGENT_MANAGER_PIPELINE_DIR: path.join(dir, 'pipeline'), AGENT_MANAGER_PROJECTS_REGISTRY_PATH: path.join(dir, 'projects.json') };
   const { token } = registerNode({ id: 'grimm', address, cores: 4, ramGb: 15, concurrencyCap: 2 }, env);
   registerNode({ id: 'other', address: '', cores: 4, ramGb: 15, concurrencyCap: 2 }, env);
   const pkg = buildPackage({ record: RECORD, nodeId: 'grimm', branch: 'agent/x', sha: SHA, now: Date.UTC(2026, 10, 11) });
@@ -615,4 +615,83 @@ test('an unreadable dispatch queue file never fails the intake: the draft is sti
       assert.equal(fs.existsSync(reviewFile(s)), true);
     } finally { await srv.close(); }
   });
+});
+
+// --- the receive side reads the same resolver as the claim side (src/node-pipeline-dirs.js): a registered pipeline the list does not name is still searched ---
+
+function registryWith(s, projects) {
+  const file = path.join(s.dir, 'projects-registry.json');
+  fs.writeFileSync(file, JSON.stringify(projects));
+  s.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH = file;
+}
+
+function wikiforgePipeline(s) {
+  const pipe = path.join(s.dir, 'wikiforge-pipeline');
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  const file = path.join(pipe, 'queue', 'pending', 'HUB1-05-x.json');
+  fs.writeFileSync(file, JSON.stringify({ id: 'HUB1-05-x', title: 'T', leasedTo: 'grimm' }));
+  return { pipe, file };
+}
+
+const DRAFT_RECORD = { ...RECORD, implementResponse: 'did it', leasedTo: 'grimm', status: 'drafting', history: [{ stage: 'draft-done' }] };
+
+test('a version 2 package whose original sits in a registered pipeline the explicit list does not name is a 409 (the claim could not lend from it either), and the reason names the searched pipelines', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  const { pipe, file } = wikiforgePipeline(s);
+  registryWith(s, [{ label: 'wikiforge', repoRoot: path.join(s.dir, 'wikiforge'), pipelineDir: pipe }]);
+  s.env.AGENT_MANAGER_NODE_PIPELINE_DIRS = path.join(s.dir, 'elsewhere');
+  const srv = await start(s);
+  try {
+    // wikiforge is not in the explicit list, so the claim side could not lend from it either (human decision 2026-12-23: the receive side accepts exactly what the claim can lend).
+    const r = await call(srv.port, { token: s.token, body: buildRecordPackage({ record: DRAFT_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) }) });
+    assert.equal(r.status, 409);
+    assert.deepEqual(r.json.searched, [s.env.AGENT_MANAGER_PIPELINE_DIR, path.join(s.dir, 'elsewhere')]);
+  } finally { await srv.close(); }
+});
+
+test('an unset list behaves as all: a version 2 package whose original sits in a registered pipeline is received and replaces the original', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  const { pipe, file } = wikiforgePipeline(s);
+  registryWith(s, [{ label: 'wikiforge', repoRoot: path.join(s.dir, 'wikiforge'), pipelineDir: pipe }]);
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: buildRecordPackage({ record: DRAFT_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) }) });
+    assert.equal(r.status, 200);
+    assert.equal(fs.existsSync(file), false, 'the original is replaced');
+    const landed = JSON.parse(fs.readFileSync(path.join(pipe, 'queue', 'review', 'HUB1-05-x.json'), 'utf8'));
+    assert.equal(landed.status, 'needs-review');
+    assert.equal(leaseFor('HUB1-05-x', s.env).state, 'returned');
+  } finally { await srv.close(); }
+});
+
+test('the word all in the list is received the same way as an unset list', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  const { pipe, file } = wikiforgePipeline(s);
+  registryWith(s, [{ label: 'wikiforge', repoRoot: path.join(s.dir, 'wikiforge'), pipelineDir: pipe }]);
+  s.env.AGENT_MANAGER_NODE_PIPELINE_DIRS = 'all';
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: buildRecordPackage({ record: DRAFT_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) }) });
+    assert.equal(r.status, 200);
+    assert.equal(fs.existsSync(file), false);
+  } finally { await srv.close(); }
+});
+
+test('a task in a truly unknown pipeline is still a 409, and the reason names the pipelines searched', async () => {
+  const s = setup();
+  lendLease('HUB1-05-x', 'grimm', { env: s.env });
+  const pipe = path.join(s.dir, 'wikiforge-pipeline');
+  fs.mkdirSync(path.join(pipe, 'queue', 'pending'), { recursive: true });
+  registryWith(s, [{ label: 'wikiforge', repoRoot: path.join(s.dir, 'wikiforge'), pipelineDir: pipe }]);
+  const srv = await start(s);
+  try {
+    const r = await call(srv.port, { token: s.token, body: buildRecordPackage({ record: DRAFT_RECORD, nodeId: 'grimm', now: Date.UTC(2026, 10, 11) }) });
+    assert.equal(r.status, 409);
+    assert.equal(r.json.error, 'no original record for this task');
+    assert.deepEqual(r.json.searched, [s.env.AGENT_MANAGER_PIPELINE_DIR, pipe]);
+    assert.equal(leaseFor('HUB1-05-x', s.env).state, 'lent');
+  } finally { await srv.close(); }
 });

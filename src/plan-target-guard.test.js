@@ -614,3 +614,11 @@ test('planTargetGuard: plan that both reads and edits same target still blocked'
   );
   assert.equal(r.blocked, true);
 });
+
+test('a product name and a bare data file name are no missing target; a path with a folder, a code file and a repo .json still are (2026-12-23)', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-target-names-'));
+  fs.mkdirSync(path.join(repo, 'src')); fs.writeFileSync(path.join(repo, 'src', 'real.js'), '//\n');
+  const guard = (name) => planTargetGuard({ title: 't', revisionCount: 1, promptContext: { rawText: '' } }, `Edit \`src/real.js\`. Edit \`${name}\` to change it.`, repo);
+  for (const name of ['Node.js', 'branch-verdicts.json', 'dispatch-queue.json']) assert.equal(guard(name).blocked, false, name);
+  for (const name of ['src/Missing.js', 'missing.js', 'node.js', 'src/branch-verdicts.json', 'package.json', 'build_graph.py']) assert.equal(guard(name).blocked, true, name);
+});

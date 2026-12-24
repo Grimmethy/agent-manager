@@ -425,6 +425,7 @@ function getConfig() {
   });
 
   return {
+    privateTopics: require('./private-topics.js').loadPrivateTopics(process.env.AGENT_MANAGER_PRIVATE_TOPICS),
     repoRoot, applyRepoRoot, pipelineDir, secondBrainDir, grepAllowedDirs, unusedScanDirs, unusedSearchDirs, registerPath,
     troubleLogPath, archReviewCandidatesPath, archImportCandidatesPath, communityCoveragePath, communityDirtySignalsPath, graphPath, domainsPath,
     projectSearchIndexPath,

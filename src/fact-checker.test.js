@@ -21,6 +21,48 @@ const fs = require('fs');
 const { execFileSync } = require('child_process');
 // Matching assertions compare only the matching key (type, detail); record-shape fields are checked separately.
 const brief = (list) => list.map(({ type, detail }) => ({ type, detail }));
+
+// --- printed-and-read marker exemption (2026-12-22): a capital-letter marker that the draft's
+// own added lines print (echo/printf) AND read back (a regex literal, or a line calling
+// grep/match/matchAll) is a script artifact, not a claimed value. Print and read must sit on
+// different added lines; a name only read, or only printed, stays flagged.
+const MARKER_DIFF_HEADER = [
+  'diff --git a/src/sweep-tool.js b/src/sweep-tool.js',
+  '--- a/src/sweep-tool.js',
+  '+++ b/src/sweep-tool.js',
+  '@@ -1,1 +1,4 @@',
+];
+const MARKER_GROUNDING = 'unrelated grounding text about widgets';
+function markerFieldFlags(draftText) {
+  return checkGroundedValues(draftText, MARKER_GROUNDING, null, null, new Set())
+    .filter((f) => f.type === 'ungrounded-field')
+    .map((f) => f.detail);
+}
+
+test('printed-and-read marker: SWEEP_END printed with printf and read back by a regex literal is not flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER,
+    `+const script = 'printf "SWEEP_END %s\n" 3';`,
+    '+const m = /SWEEP_END (\\d+)/.exec(out);',
+  ].join('\n');
+  assert.deepEqual(markerFieldFlags(draft), []);
+});
+
+test('printed-and-read marker: a name printed with printf but never read back stays flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+printf "FAKE_X %s\\n" 3 > out.txt'].join('\n');
+  assert.ok(markerFieldFlags(draft).includes('FAKE_X'));
+});
+
+test('printed-and-read marker: a made-up field that appears only in prose stays flagged', () => {
+  assert.ok(markerFieldFlags('The config key FAKE_PROSE_KEY sets the retry limit.').includes('FAKE_PROSE_KEY'));
+});
+
+test('printed-and-read marker: a name read back but never printed stays flagged', () => {
+  const draft = [...MARKER_DIFF_HEADER, '+const m = /FAKE_READ_KEY (\\d+)/.exec(text);'].join('\n');
+  const flags = checkGroundedValues(draft, MARKER_GROUNDING, null, null, new Set());
+  const hit = flags.find((f) => f.detail === 'FAKE_READ_KEY');
+  assert.ok(hit);
+  assert.equal(hit.type, 'ungrounded-field');
+});
 const { extractDiffCreateTargets, checkFilePaths, extractFilePaths, checkDraft, resolveAgainstRepo, findByBasename, extractCreateModeTargets, checkCommitClaims, extractClaimedCommits, checkGroundedValues, checkFileLineCitations, checkRevertsAPriorFix, checkCompletionClaimsInNote, getCompletionClaimDismissals, stripVendoredDiffSections } = require('./fact-checker.js');
 
 // Real git repo fixture with exactly one real commit -- needed to test checkCommitClaims
@@ -575,6 +617,159 @@ test('checkGroundedValues still flags a real comparison (NAME == value) rather t
 
   const flags = checkGroundedValues(draftText, sourceText);
   assert.deepEqual(brief(flags), [{ type: 'ungrounded-field', detail: 'FCV_CUR' }]);
+});
+
+// checkGroundedValues: destructuring and import alias exemption ------------------------
+// 2026-12-23, root-caused live (SAW: `+const { MARKER: GOAL_TAG_MARKER } = require('./goal-tag-backfill.js')`
+// was hard-blocked 'ungrounded-field' even though the diff declares the name on that very line).
+// A name bound under a NEW identifier in a destructuring pattern or import alias is being
+// DEFINED by the diff, so no pre-change grounding can contain it -- same category as the
+// const/let/var exemption above. But a name taken over UNCHANGED (`const { A_B } = x`,
+// `import { A_B } from`) is a claim the source module has it, so a made-up one must still
+// be flagged. The property name (left of `:` or `as`) is never returned either.
+
+const flagsFor = (line) => checkGroundedValues(['=== DIFF ===', 'diff --git a/index.js b/index.js', '@@ -10,0 +11,1 @@', line].join('\n'), 'grounding material that never mentions it').map((f) => f.detail);
+
+test('a made-up name USED on a declaration line stays flagged: only the binding pattern declares names', () => {
+  for (const line of [
+    '+const x = { a: MADE_UP };',
+    '+export const x = { a: 1, b: MADE_UP };',
+    '+const r = run({ mode: MADE_UP });',
+    '+let y = cond ? { k: MADE_UP } : z;',
+    '+const f = () => ({ a: MADE_UP });',
+    '+const list = [{ k: MADE_UP }];',
+    '+const { a } = { a: MADE_UP };',
+    '+const { K: GOOD_NAME } = f({ m: MADE_UP });',
+    '+const x: { a: MADE_UP } = y;',
+    '+const { MADE_UP: MADE_UP } = x;',
+    '+foo({ a: MADE_UP });',
+  ]) assert.deepEqual(flagsFor(line), ['MADE_UP'], line);
+});
+
+test('a name in a trailing comment, a string or a line that is not added declares nothing', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  for (const line of [
+    '+const x = 1; // { a: MADE_UP }',
+    "+const s = '{ a: MADE_UP }';",
+    "+import x from 'y'; // import * as MADE_UP from 'z'",
+    ' const { K: MADE_UP } = x;',
+    '-const { K: MADE_UP } = x;',
+  ]) assert.deepEqual([...extractNewlyDeclaredIdentifiers(line)], [], line);
+});
+
+test('the renamed forms are declarations', () => {
+  for (const line of ['+const { KEY: NEW_NAME } = x;', '+  let { a, KEY: NEW_NAME, b } = x;', "+import { x as NEW_NAME } from './m.js';", "+import * as NEW_NAME from './m.js';"]) assert.deepEqual(flagsFor(line), [], line);
+});
+
+test('a name bound under a new name on an indented line is a declaration too', () => {
+  const draftText = ['=== DIFF ===', 'diff --git a/index.js b/index.js', '@@ -10,0 +11,1 @@', '+    const { KEY: NEW_NAME } = require("./m.js");'].join('\n');
+  assert.deepEqual(checkGroundedValues(draftText, 'grounding material that never mentions it'), []);
+});
+
+test('checkGroundedValues still flags a name taken over UNCHANGED in destructuring (const { A_B } = x)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    '+const { A_B } = require("./m.js");',
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), [{ type: 'ungrounded-field', detail: 'A_B' }]);
+});
+
+test('checkGroundedValues still flags a name taken over UNCHANGED in import (import { A_B } from)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+import { A_B } from './m.js';",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), [{ type: 'ungrounded-field', detail: 'A_B' }]);
+});
+
+test('checkGroundedValues does not flag a name bound under a new name in destructuring (const { KEY: A_B } = x)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+const { MARKER: GOAL_TAG_MARKER } = require('./goal-tag-backfill.js');",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that marker at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('checkGroundedValues does not flag several names bound under new names in one pattern', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+const { A: X_A, B: Y_B } = require('./m.js');",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions those names at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('checkGroundedValues does not flag a name imported under a new name (import { x as A_B })', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+import { UTIL as UTIL_HELPER } from './util.js';",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('checkGroundedValues does not flag a namespace import bound under a new name (import * as A_B)', () => {
+  const draftText = [
+    '=== DIFF ===',
+    'diff --git a/index.js b/index.js',
+    '@@ -10,0 +11,1 @@',
+    "+import * as GOAL_UTILS from './goal.js';",
+  ].join('\n');
+  const sourceText = 'grounding material that never mentions that name at all';
+
+  const flags = checkGroundedValues(draftText, sourceText);
+  assert.deepEqual(brief(flags), []);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a property name (PROP_NAME in const { PROP_NAME: local } = x)', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = '+const { PROP_NAME: local } = require("./m.js");';
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('PROP_NAME'), false);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a name that appears only in a comment', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = '+// A_B is defined elsewhere';
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('A_B'), false);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a name that appears only in a string', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = "+console.log('A_B');";
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('A_B'), false);
+});
+
+test('extractNewlyDeclaredIdentifiers does not return a plain use (not a declaration)', () => {
+  const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
+  const text = '+const x = A_B;';
+  const result = extractNewlyDeclaredIdentifiers(text);
+  assert.equal(result.has('A_B'), false);
 });
 
 // checkGroundedValues: self-invented shell echo-marker exemption ------------------------
@@ -1495,4 +1690,216 @@ test('checkGroundedValues still flags a shell variable that is only read, never 
 });
 test('checkGroundedValues does not read a comparison after if as a declaration', () => {
   assert.deepEqual(brief(checkGroundedValues(shellDiff('if NAME_Q == "a"; then'), NO_GROUNDING)), [{ type: 'ungrounded-field', detail: 'NAME_Q' }]);
+});
+
+// --- a split's sub-tasks CREATE files: take create targets from the structured pieces ---
+
+const { extractSplitCreateTargets } = require('./fact-checker.js');
+
+test('split: a piece that says Create src/new-thing.js makes it an isCreateTarget with no missing-file flag', () => {
+  const dir = makeRepo();
+  const task = { adhocResolution: 'decompose', subTaskProposals: [
+    { title: 'Add helper', rawText: 'Create src/new-thing.js exporting the helper.' },
+    { title: 'Wire', rawText: 'Call the helper from the caller.' },
+  ] };
+  const draft = '1. Add helper: Create src/new-thing.js exporting the helper.\n2. Wire: Call the helper.';
+  const result = checkDraft(draft, dir, undefined, ['src'], undefined, task);
+  const check = result.fileChecks.find((c) => c.claimedPath === 'src/new-thing.js');
+  assert.equal(check.exists, false);
+  assert.equal(check.isCreateTarget, true);
+  assert.deepEqual(result.flags.filter((f) => f.type === 'missing-file'), []);
+});
+
+test('split: a piece that edits a missing file keeps the missing-file flag', () => {
+  const dir = makeRepo();
+  const task = { adhocResolution: 'decompose', subTaskProposals: [
+    { title: 'Fix loop', rawText: 'In src/not-there.js change the loop.' },
+    { title: 'Other', rawText: 'Do something else.' },
+  ] };
+  const draft = '1. Fix loop: In src/not-there.js change the loop.';
+  const result = checkDraft(draft, dir, undefined, ['src'], undefined, task);
+  const check = result.fileChecks.find((c) => c.claimedPath === 'src/not-there.js');
+  assert.equal(check.exists, false);
+  assert.ok(!check.isCreateTarget);
+  assert.deepEqual(result.flags.filter((f) => f.type === 'missing-file').map((f) => f.detail), ['src/not-there.js']);
+});
+
+test('split: text with no verb keeps the flag; files-list path is a create target only when the text calls it new', () => {
+  const t = (pieces) => [...extractSplitCreateTargets({ adhocResolution: 'decompose', subTaskProposals: pieces })];
+  assert.deepEqual(t([{ title: 'a', rawText: 'Something about src/x.js.' }, { title: 'b', rawText: 'y' }]), []);
+  assert.deepEqual(t([{ title: 'a', rawText: 'Make the new src/x.js handler.', files: ['src/x.js'] }, { title: 'b', rawText: 'y' }]), []);
+  assert.deepEqual(t([{ title: 'a', rawText: 'Create src/x.js and then edit src/x.js.' }, { title: 'b', rawText: 'y' }]), []);
+});
+
+// --- a create verb binds only to the path it governs (direct object, or called new) ---
+
+function splitPieceCheck(rawText, claimed) {
+  const dir = makeRepo();
+  const task = { adhocResolution: 'decompose', subTaskProposals: [
+    { title: 'Piece', rawText },
+    { title: 'Other', rawText: 'Do something else.' },
+  ] };
+  const result = checkDraft(`1. Piece: ${rawText}`, dir, undefined, ['src'], undefined, task);
+  const check = result.fileChecks.find((c) => c.claimedPath === claimed);
+  return {
+    isCreateTarget: Boolean(check && check.isCreateTarget),
+    missing: result.flags.some((f) => f.type === 'missing-file' && f.detail === claimed),
+  };
+}
+
+test('split: a create verb does not make an import, model, neighbour, guard or test subject a create target', () => {
+  const cases = [
+    'Add a guard so src/not-made.js handles null.',
+    'Add tests for src/not-made.js.',
+    'Create a helper that imports src/not-made.js.',
+    'Create a wrapper around src/not-made.js.',
+    'Create src/new-thing.js, which requires src/not-made.js.',
+    'Create src/new-thing.js using src/not-made.js as the model.',
+    'Do not create src/not-made.js.',
+    'create a test beside src/not-made.js that calls atomizerAsk',
+  ];
+  for (const rawText of cases) {
+    const r = splitPieceCheck(rawText, 'src/not-made.js');
+    assert.equal(r.isCreateTarget, false, rawText);
+    assert.equal(r.missing, true, rawText);
+  }
+});
+
+test('split: Create X, Create the file X, Create a new file X and X (new) still make X a create target', () => {
+  const cases = [
+    'Create src/made-now.js for the helper.',
+    'Create the file src/made-now.js for the helper.',
+    'Create a new file src/made-now.js for the helper.',
+    'src/made-now.js (new).',
+  ];
+  for (const rawText of cases) {
+    const r = splitPieceCheck(rawText, 'src/made-now.js');
+    assert.equal(r.isCreateTarget, true, rawText);
+    assert.equal(r.missing, false, rawText);
+  }
+});
+
+test('split: candidateSplitProposals is the fallback source', () => {
+  const targets = extractSplitCreateTargets({ candidateSplitProposals: [{ title: 'a', problem: 'Add a new file src/cand-new.js for it.', files: 'src/cand-new.js' }] });
+  assert.deepEqual([...targets], ['src/cand-new.js']);
+});
+
+test('non-split task carrying subTaskProposals is ignored; a diff draft is unchanged by the task argument', () => {
+  const dir = makeRepo();
+  const proposals = [{ title: 'a', rawText: 'Create src/new-thing.js.' }, { title: 'b', rawText: 'y' }];
+  assert.equal(extractSplitCreateTargets({ subTaskProposals: proposals }).size, 0);
+  const diff = 'diff --git a/src/made.js b/src/made.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/made.js\n@@ -0,0 +1 @@\n+x\n';
+  const before = checkDraft(diff, dir, undefined, ['src']);
+  const after = checkDraft(diff, dir, undefined, ['src'], undefined, { subTaskProposals: proposals });
+  assert.deepEqual(after, before);
+});
+
+// --- accepted wordings only (owner decision 2026-12-23): a flag wording keeps the missing-file flag; a create wording makes X a create target ---
+
+const FLAG_WORDINGS = {
+  'Do not create a new file X': 'Do not create a new file src/ghost.js.',
+  'Avoid creating X': 'Avoid creating src/ghost.js.',
+  'Instead of creating X, reuse Y': 'Instead of creating src/ghost.js, reuse src/reuse.js.',
+  'We cannot create X': 'We cannot create src/ghost.js.',
+  'There is no new file X': 'There is no new file src/ghost.js.',
+  'Add X to the import list': 'Add src/ghost.js to the import list.',
+  'Add X as an import in Y': 'Add src/ghost.js as an import in src/reuse.js.',
+  'Add X, exporting f': 'Add src/ghost.js, exporting f.',
+  'Add X tests': 'Add src/ghost.js tests.',
+  "Add X's missing guard": "Add src/ghost.js's missing guard.",
+  'Import the new X': 'Import the new src/ghost.js.',
+  'Edit the new X handler': 'Edit the new src/ghost.js handler.',
+  'Create a test for the new X': 'Create a test for the new src/ghost.js.',
+  'Imports X (new)': 'Imports src/ghost.js (new).',
+  'Once piece 1 has created X, call it': 'Once piece 1 has created src/ghost.js, call it.',
+  'The code that creates X is broken': 'The code that creates src/ghost.js is broken.',
+  'add X only if Y reads it': 'add src/ghost.js only if src/reuse.js reads it.',
+  'Create src/ghost.jsx beside src/ghost.js (X is src/ghost.js)': 'Create src/ghost.jsx beside src/ghost.js.',
+};
+
+const CREATE_WORDINGS = {
+  'Create X': 'Create src/ghost.js.',
+  'Create the file X': 'Create the file src/ghost.js.',
+  'Create a new test file X': 'Create a new test file src/ghost.js.',
+  'Create the helper module X with tests': 'Create the helper module src/ghost.js with tests.',
+  'Add a new file X, exporting f': 'Add a new file src/ghost.js, exporting f.',
+  'X (new)': 'src/ghost.js (new).',
+};
+
+for (const [name, rawText] of Object.entries(FLAG_WORDINGS)) {
+  test(`split flag wording "${name}" keeps the missing-file flag`, () => {
+    const r = splitPieceCheck(rawText, 'src/ghost.js');
+    assert.equal(r.isCreateTarget, false, rawText);
+    assert.equal(r.missing, true, rawText);
+  });
+}
+
+for (const [name, rawText] of Object.entries(CREATE_WORDINGS)) {
+  test(`split create wording "${name}" makes X a create target`, () => {
+    const r = splitPieceCheck(rawText, 'src/ghost.js');
+    assert.equal(r.isCreateTarget, true, rawText);
+    assert.equal(r.missing, false, rawText);
+  });
+}
+
+test('split: an implemented record with candidateSplitProposals gives no create targets', () => {
+  const task = { adhocResolution: 'implemented', candidateSplitProposals: [
+    { title: 'a', rawText: 'Create src/ghost.js for it.', files: ['src/ghost.js'] },
+    { title: 'b', rawText: 'y' },
+  ] };
+  assert.equal(extractSplitCreateTargets(task).size, 0);
+  const dir = makeRepo();
+  const result = checkDraft('1. a: Create src/ghost.js for it.', dir, undefined, ['src'], undefined, task);
+  assert.ok(result.flags.some((f) => f.type === 'missing-file' && f.detail === 'src/ghost.js'));
+});
+
+// --- correction items 1-6 (owner correction 2026-12-23): one test per quoted sentence ---
+const splitTargets = (pieces) => extractSplitCreateTargets({ adhocResolution: 'decompose', subTaskProposals: pieces });
+
+test('split correction 1: an earlier piece that reads X keeps X flagged for the whole split', () => {
+  assert.equal(splitTargets(['Read src/ghost.js to verify whether it is needed.', 'Create src/ghost.js with test cases.']).has('src/ghost.js'), false);
+});
+
+test('split correction 1: a later piece that mentions X does not block an earlier create', () => {
+  assert.equal(splitTargets(['Create src/ghost.js with test cases.', 'Read src/ghost.js to verify.']).has('src/ghost.js'), true);
+});
+
+test('split correction 2: an absolute path (/tmp/x.js) is never a create target', () => {
+  assert.equal(splitTargets(['Create /tmp/x.js with a guard.']).has('/tmp/x.js'), false);
+});
+
+test('split correction 2: a windows absolute path (C:\\x.js) is never a create target', () => {
+  assert.equal(splitTargets(['Create C:\\x.js with a guard.']).has('/x.js'), false);
+});
+
+test('split correction 2: a path with a .. part is never a create target', () => {
+  assert.equal(splitTargets(['Create ../x.js with a guard.']).has('../x.js'), false);
+});
+
+for (const s of ['Add src/ghost.js with a null guard.', 'Add src/ghost.js, which already exists, to the list.', 'Add src/ghost.js: fix.']) {
+  test(`split correction 3: "${s}" stays flagged`, () => {
+    assert.equal(splitTargets([s]).has('src/ghost.js'), false);
+  });
+}
+
+test('split correction 4: "Create src/ghost.js?" stays flagged', () => {
+  assert.equal(splitTargets(['Create src/ghost.js?']).has('src/ghost.js'), false);
+});
+
+test('split correction 4: after "Create X" the clause must not hold already, exists or done', () => {
+  assert.equal(splitTargets(['Create src/ghost.js, already done.']).has('src/ghost.js'), false);
+});
+
+for (const w of ['out of scope', 'not', 'never', "don't"]) {
+  test(`split correction 4: a bullet under a heading holding "${w}" stays flagged`, () => {
+    assert.equal(splitTargets([`Scope (${w}):\n- Create src/ghost.js with tests.`]).has('src/ghost.js'), false);
+  });
+}
+
+test('split correction 5: a files list alone never lifts a path to a create target', () => {
+  assert.equal(splitTargets([{ title: 'a', rawText: 'Refactor src/ghost.js.', files: ['src/ghost.js'] }]).has('src/ghost.js'), false);
+});
+
+test('split correction 6: a create wording plus another mention of X in the same piece keeps X flagged (the v.other === 0 rule)', () => {
+  assert.equal(splitTargets(['Create src/ghost.js with tests. Then read src/ghost.js.']).has('src/ghost.js'), false);
 });

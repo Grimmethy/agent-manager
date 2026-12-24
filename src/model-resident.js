@@ -5,10 +5,31 @@
 // to a model that is not resident. ensureResident() asks GET /api/ps; if the model is not there at the wanted context it takes ONE cross-process
 // warm-up lock (single-flight-lock.js, key 'model-warmup'), sends a one-token warm-up whose client timeout is the load timeout (30 min, the same
 // as the server's OLLAMA_LOAD_TIMEOUT), and releases. Every other process waits on the lock, then finds the model resident and skips. The caller's
-// own request timeout therefore only ever covers real work, never a load. It never unloads anything and never throws: any trouble degrades to the
-// old behaviour (send the request anyway).
+// own request timeout therefore only ever covers real work, never a load. It never unloads anything. Any trouble degrades to the old behaviour
+// (send the request anyway), except a load the arbiter refuses or the kernel killed: that throws ModelUnavailableError (see below).
 const sfl = require('./single-flight-lock.js');
-const { postJson } = require('./ollama-http.js');
+const { postJson, isServerKilled } = require('./ollama-http.js');
+const gpuArbiter = require('./gpu-arbiter.js');
+
+// Load gate + kill hold (2026-12-21, after the 2026-12-17 OOM-kill restart loop on wok). Before a load starts, the GPU arbiter
+// (src/gpu-arbiter.js checkLoadFits) is asked whether the model fits in free memory and whether an earlier load of it was OOM-killed
+// at this much free memory. A refusal, or a warm-up the kernel killed, throws ModelUnavailableError (code 'model-unavailable', a plain
+// reason) instead of "sending the request anyway": that request would only start the same doomed load again. The kill is recorded in
+// the arbiter (recordLoadKill), so every later caller is refused by the gate: one load per kill, not one per caller. Optional load
+// size: AGENT_MANAGER_MODEL_LOAD_MB (the measured peak of the load, from config; unset = only the kill hold gates).
+class ModelUnavailableError extends Error {
+  constructor(reason) {
+    super(`model unavailable: ${reason}`);
+    this.name = 'ModelUnavailableError';
+    this.code = 'model-unavailable';
+    this.reason = reason;
+  }
+}
+function configuredLoadMb() {
+  const n = Number(process.env.AGENT_MANAGER_MODEL_LOAD_MB);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+const { usageHeaders } = require('./usage-headers.js');
 const { NEVER_EXPIRE } = require('./keep-alive.js');
 
 const WARM_LOCK_KEY = 'model-warmup';
@@ -34,7 +55,8 @@ function isResident(models, model, numCtx) {
   return models.some((m) => (m.name === model || m.model === model) && (!numCtx || !m.context_length || m.context_length === numCtx));
 }
 
-async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post = postJson, withLock = sfl.withLock, now = Date.now, log = console.error }) {
+async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post = postJson, withLock = sfl.withLock, now = Date.now, log = console.error,
+  readMem = undefined, requiredMb = configuredLoadMb(), arbiter = gpuArbiter }) {
   if (!instancesDir || !model || !url) return { skipped: 'not-configured' };
   if (/^claude[-:]/i.test(model)) return { skipped: 'cloud-model' };   // nothing to load: a warm-up would only spend a request and queue every lane on one lock
   const key = `${url}|${model}|${numCtx || ''}`;
@@ -47,11 +69,27 @@ async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post 
     await withLock(instancesDir, async () => {
       const again = await readPs(url, fetchFn); // another process may have finished the load while this one waited for the lock
       if (again && isResident(again, model, numCtx)) return;
-      await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
-        model, prompt: 'hi', stream: false, keep_alive: NEVER_EXPIRE, options: { num_ctx: numCtx, num_predict: 1 },
-      }, WARM_REQUEST_TIMEOUT_MS);
+      const gate = arbiter.checkLoadFits({ instancesDir, model, requiredMb, ...(readMem ? { readMem } : {}) });
+      if (!gate.ok) throw new ModelUnavailableError(gate.reason);
+      try {
+        await post(`${String(url).replace(/\/$/, '')}/api/generate`, {
+          model, prompt: 'hi', stream: false, keep_alive: NEVER_EXPIRE, options: { num_ctx: numCtx, num_predict: 1 },
+        }, WARM_REQUEST_TIMEOUT_MS, usageHeaders({ consumer: 'loop:model-resident' }));
+      } catch (e) {
+        // Killed under the load: ollama said so (HTTP 500 '... signal: killed'), or the connection hung up and the server no longer answers.
+        let killed = isServerKilled(e);
+        if (!killed && /socket hang up|ECONNRESET/i.test(String(e.message || ''))) killed = (await readPs(url, fetchFn)) === null;
+        if (!killed) throw e;
+        const rec = arbiter.recordLoadKill({ instancesDir, model, memAvailableMb: gate.availableMb, at: new Date(now()).toISOString(), detail: e.message });
+        throw new ModelUnavailableError(`${rec.reason}; further loads are held until more memory is free (kills: ${rec.killCount})`);
+      }
+      arbiter.recordLoadSuccess({ instancesDir, model, at: new Date(now()).toISOString() });
     }, WARM_LOCK_KEY, { skipPriorityBackoff: true });
   } catch (e) {
+    if (e && e.code === 'model-unavailable') {
+      log(`[model-resident] ${e.message}; the request is not sent`);
+      throw e;
+    }
     log(`[model-resident] warm-up of ${model} did not complete (${e.message}); sending the request anyway`);
     return { resident: false, waitedMs: now() - t0, error: e.message };
   }
@@ -63,4 +101,4 @@ async function ensureResident({ url, model, numCtx, instancesDir, fetchFn, post 
 
 function clearCache() { cache.clear(); }
 
-module.exports = { ensureResident, isResident, readPs, clearCache, WARM_LOCK_KEY, WARM_REQUEST_TIMEOUT_MS };
+module.exports = { ensureResident, isResident, readPs, clearCache, ModelUnavailableError, WARM_LOCK_KEY, WARM_REQUEST_TIMEOUT_MS };
