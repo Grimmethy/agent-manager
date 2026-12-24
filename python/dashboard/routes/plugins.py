@@ -18,6 +18,23 @@ from plugin_turn_status import plugin_turn_status
 
 plugins_bp = Blueprint("plugins-bp", __name__)
 
+def _redact_plugin_env(entry):
+    """Returns a shallow copy of a manifest entry with process.env values removed.
+    Only the sorted variable names survive, as process.envNames, so a dashboard
+    response never carries a secret value. The original entry is not mutated."""
+    if not isinstance(entry, dict):
+        return entry
+    out = dict(entry)
+    proc = entry.get("process")
+    if not isinstance(proc, dict):
+        return out
+    proc_copy = {k: v for k, v in proc.items() if k != "env"}
+    env = proc.get("env")
+    proc_copy["envNames"] = sorted(env.keys()) if isinstance(env, dict) else []
+    out["process"] = proc_copy
+    return out
+
+
 @plugins_bp.route("/api/plugins")
 def api_plugins():
     from app import PLUGINS_MANIFEST_PATH, _manifest_tabs_enabled, _read_plugins_manifest
@@ -44,7 +61,7 @@ def api_plugins():
         if behind_info.get("behind"):
             behind_plugins.append(p.get("name") or p.get("slot") or str(p))
     return jsonify({
-        "plugins": manifest,
+        "plugins": [_redact_plugin_env(p) for p in manifest],
         "manifestPath": str(PLUGINS_MANIFEST_PATH),
         "manifestTabsEnabled": _manifest_tabs_enabled(),
         "behindPlugins": behind_plugins,
@@ -120,7 +137,7 @@ def api_plugins_add():
     if _pipeline_running():
         _restart_pipeline()
         restarted = True
-    return jsonify({"plugin": entry, "restarted": restarted})
+    return jsonify({"plugin": _redact_plugin_env(entry), "restarted": restarted})
 
 
 @plugins_bp.route("/api/plugins/install", methods=["POST"])
