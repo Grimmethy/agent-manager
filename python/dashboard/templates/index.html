@@ -525,6 +525,7 @@
 <script src="/static/js/pipeline-ops-workers-panel.js"></script>
 <script src="/static/js/pipeline-ops-owner-batch.js"></script>
 <script src="/static/js/chat-layout-controls.js"></script>
+<script src="/static/js/viz-frame-resize.js"></script>
 <script src="/static/js/sidebar-and-claude-panels.js"></script>
 <script src="{{ url_for('static', filename='js/reports-paging.js') }}"></script>
 <script src="{{ url_for('static', filename='js/lib/deep-dive.js') }}"></script>
@@ -1360,14 +1361,9 @@ mountPersistentSidebarPlugins();
 // autoResize -- inside the iframe's own window (confirmed: neither fired in testing).
 // The top-level window always gets a real resize event, so push the new size into the
 // iframe's network directly from here instead of relying on the iframe to notice on its
-// own.
+// own. A cross-origin viz frame cannot be read, so resizeVizFrame() skips it instead of throwing.
 window.addEventListener('resize', () => {
-  const iframe = document.querySelector('iframe.viz');
-  const net = iframe && iframe.contentWindow && iframe.contentWindow.network;
-  if (!net) return;
-  const rect = iframe.getBoundingClientRect();
-  net.setSize(rect.width + 'px', rect.height + 'px');
-  net.redraw();
+  resizeVizFrame(document.querySelector('iframe.viz'));
 });
 </script>
 </body>
