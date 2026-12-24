@@ -17,6 +17,7 @@ modelProvider.providerFor = () => ({
 
 const questions = require('./question.js');
 const { handleQuestion, parseReply, rolePageOf, referencePages } = require('./question-handler.js');
+const { isValidConsumer } = require('./usage-headers.js');
 const { getScriptHandler } = require('./script-handler-registry.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
 
@@ -536,8 +537,34 @@ test('the read run gets read-only tools, the repo as cwd, the queue folder and n
   assert.strictEqual(o.model, 'sonnet');
   assert.strictEqual(o.maxTurns, Infinity);
   assert.strictEqual(o.subscriptionLogin, true);
-  assert.strictEqual(o.consumer, 'question-handler:stalled-critical');
+  assert.ok(isValidConsumer(o.consumer), `consumer ${o.consumer} is refused by usage-headers`);
   assert.strictEqual(o.subscriptionLogin, true);
+}));
+
+test('a stalled critical question passes through the real claude client to the claude program', () => withModel(undefined, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qh-real-client-'));
+  const bin = path.join(dir, 'claude');
+  const status = JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' });
+  const answer = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(GOOD) });
+  fs.writeFileSync(bin, `#!/bin/sh\nif [ "$1" = auth ]; then echo '${status}'; exit 0; fi\ncat > /dev/null\necho '${answer}'\n`, { mode: 0o755 });
+  const names = ['CLAUDE_CLI_BIN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+  const before = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+  const file = require.resolve('./claude-client.js');
+  const cached = require.cache[file];
+  try {
+    for (const k of names) delete process.env[k];
+    process.env.CLAUDE_CLI_BIN = bin;
+    delete require.cache[file];
+    const task = stalledClaim();
+    const res = await runStalled(task, require('./claude-client.js'), [{ label: 'ops', repoRoot: dir, pipelineDir: OPS[0].pipelineDir }]);
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.ok(JSON.stringify(task).includes(GOOD.reason), 'the program\'s own reason is on the record');
+    assert.ok(!JSON.stringify(task).includes('claude call failed'));
+  } finally {
+    for (const k of names) { if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k]; }
+    if (cached) require.cache[file] = cached; else delete require.cache[file];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }));
 
 test('STALLED_CRITICAL_MODEL sets the model, and the record names it', () => withModel('opus-test', async () => {
