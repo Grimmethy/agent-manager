@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { nextHolder, readChain } = require('./chain.js');
-const { fileFriction, readStore } = require('./friction-report.js');
+const { defaultStoreFile, fileFriction, readStore } = require('./friction-report.js');
 
 function tempStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'friction-'));
@@ -55,6 +55,29 @@ test('the store records the missing line when the next report arrives', () => {
     assert.deepStrictEqual(store.missingLines.map((m) => m.role), ['marketing']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the default store is in the queue folder of the checkout', () => {
+  const queueDir = path.join(path.resolve(__dirname, '..'), 'queue', 'friction-reports');
+  const file = defaultStoreFile({});
+  assert.strictEqual(path.dirname(file), queueDir);
+  assert.strictEqual(path.basename(file), 'friction-reports.json');
+});
+
+test('with AGENT_MANAGER_PIPELINE_DIR set, the first report makes the queue folder and the file', () => {
+  const pipeline = fs.mkdtempSync(path.join(os.tmpdir(), 'friction-pipe-'));
+  const saved = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = pipeline;
+  try {
+    const file = path.join(pipeline, 'queue', 'friction-reports', 'friction-reports.json');
+    assert.strictEqual(defaultStoreFile(), file);
+    fileFriction({ role: 'reviewer', text: 'first' });
+    assert.strictEqual(readStore(file).reports.length, 1);
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_PIPELINE_DIR;
+    else process.env.AGENT_MANAGER_PIPELINE_DIR = saved;
+    fs.rmSync(pipeline, { recursive: true, force: true });
   }
 });
 
