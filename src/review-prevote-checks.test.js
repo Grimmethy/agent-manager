@@ -155,6 +155,15 @@ test('principleReviewGate: a broken principle in a live principles file is a nee
   assert.ok(ctx.task.history.some((h) => h.stage === 'needs-work' && /P-1/.test(h.detail)));
 });
 
+test('principleReviewGate: the refusal carries reasons[0] equal to blockedReason, naming the P-number and its words', () => {
+  const { file, ctx } = principleCtx(PRINCIPLES_FILE(false));
+  const r = Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', file, () => prevote.principleReviewGate(ctx));
+  assert.equal(r.verdict, 'needs-work');
+  assert.equal(r.reasons[0], r.blockedReason);
+  assert.match(r.reasons[0], /P-1/);
+  assert.match(r.reasons[0], /no timers/);
+});
+
 test('principleReviewGate: a DRAFT principles file only records an advisory note, and a clean diff, an uncited principle or a disabled check pass', () => {
   const draft = principleCtx(PRINCIPLES_FILE(true));
   assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', draft.file, () => prevote.principleReviewGate(draft.ctx)), null);
@@ -188,6 +197,17 @@ test('principleReviewGate: an unreadable principles file lets the review go on a
   const gone = principleCtx(null);
   assert.equal(Fx.withEnv('AGENT_MANAGER_PRINCIPLES_PATH', gone.file, () => prevote.principleReviewGate(gone.ctx)), null);
   assert.ok(gone.ctx.task.history.some((h) => h.stage === 'advisory' && /^principles not checked: no principles skill file/.test(h.detail)));
+});
+
+test('truncation refusal carries reasons[0] equal to blockedReason', () => {
+  clearRegistry();
+  // The gate matches a structured hunk line, so the line is assembled at runtime; the source never holds the literal the gate matches.
+  const unknownLine = ['hunk', ' 1', ': UNKNOWN'].join('');
+  const ctx = Fx.ctx({ task: Fx.task({ implementResponse: `NO CORRECTNESS ISSUES\n- ${unknownLine}` }) });
+  const r = prevote.runPreVoteChecks(ctx);
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.blockedReason, /^unverified hunk\(s\)/);
+  assert.equal(r.reasons[0], r.blockedReason);
 });
 
 test('runPreVoteChecks runs the principle gate after the advisory stages and before the hit-count gate', () => {
@@ -249,6 +269,7 @@ test('unnamedDeletionGate blocks the real 15e79f1 patch before the vote and name
   assert.equal(r.blockedStage, 'review');
   assert.equal(r.factCheckVerdict, 'flagged');
   assert.match(r.blockedReason, /^Deterministic gate: unnamed-deletion -- the diff deletes 4 file\(s\)/);
+  assert.deepEqual(r.reasons, [r.blockedReason]);
   for (const f of ['bin/dedupe-gate.js', 'bin/dedupe-gate.test.js', 'src/dedupe-gate.js', 'src/dedupe-gate.test.js']) assert.ok(r.blockedReason.includes(f), f);
   assert.ok(!r.blockedReason.includes('overseer-grill-review'), 'a created file is never listed');
   assert.equal(ctx.task.reviewProvider, 'deterministic-unnamed-deletion');
