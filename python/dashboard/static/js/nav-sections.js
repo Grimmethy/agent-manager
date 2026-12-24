@@ -80,7 +80,7 @@ function navFlattenTabs(tabs) {
 // unlisted tab in a final 'More' section, so a newly added tab is never lost.
 // FF-2: quickKeys (pickQuickSelect's frozen ranking) adds the Quick select section first: the first 5 of those keys that are tabs with a button, in that
 // order. They are extra references, never claimed, so each still appears in its home section too; no usable key means no Quick select section.
-function buildNavSections(tabs, { quickKeys = [] } = {}) {
+function buildNavSections(tabs, { quickKeys = [], order = null } = {}) {
   const flat = navFlattenTabs(tabs);
   const byKey = new Map();
   for (const f of flat) if (!byKey.has(f.tab.key)) byKey.set(f.tab.key, f);
@@ -120,7 +120,34 @@ function buildNavSections(tabs, { quickKeys = [] } = {}) {
   }
   const rest = flat.filter((f) => !claimed.has(f.tab.key) && byKey.get(f.tab.key) === f).map((f) => f.tab);
   if (rest.length) sections.push({ key: NAV_MORE_SECTION.key, label: NAV_MORE_SECTION.label, defaultOpen: false, items: rest, subgroups: null });
-  return sections;
+  return applyNavOrder(sections, order);
+}
+
+// FF-3: the owner's saved order, {sections: [sectionKey], tabs: {sectionKey | 'section.subKey': [tabKey]}}. Pure. Saved keys come first in saved order; a section or tab
+// the order does not know (new) keeps its default place after them; a saved key that no longer exists is skipped; a tab saved under another section is ignored there
+// (a tab only reorders inside its own section). Quick select is computed and always stays first. Bad or missing order returns the sections unchanged.
+function navSortByKeys(list, keys, keyOf) {
+  if (!Array.isArray(keys) || !keys.length) return list;
+  const rank = new Map();
+  keys.forEach((k) => { if (typeof k === 'string' && !rank.has(k)) rank.set(k, rank.size); });
+  const known = list.filter((x) => rank.has(keyOf(x))).sort((a, b) => rank.get(keyOf(a)) - rank.get(keyOf(b)));
+  return known.concat(list.filter((x) => !rank.has(keyOf(x))));
+}
+
+function applyNavOrder(sections, order) {
+  if (!Array.isArray(sections) || !order || typeof order !== 'object' || Array.isArray(order)) return sections;
+  const tabsOrder = order.tabs && typeof order.tabs === 'object' && !Array.isArray(order.tabs) ? order.tabs : {};
+  const tabKey = (t) => t.key;
+  const sorted = sections.map((section) => {
+    if (section.key === NAV_QUICK_SECTION_KEY) return section;
+    if (section.subgroups) {
+      return { ...section, subgroups: section.subgroups.map((sg) => ({ ...sg, items: navSortByKeys(sg.items, tabsOrder[`${section.key}.${sg.key}`], tabKey) })) };
+    }
+    return { ...section, items: navSortByKeys(section.items, tabsOrder[section.key], tabKey) };
+  });
+  const quick = sorted.filter((s) => s.key === NAV_QUICK_SECTION_KEY);
+  const rest = navSortByKeys(sorted.filter((s) => s.key !== NAV_QUICK_SECTION_KEY), order.sections, (s) => s.key);
+  return quick.concat(rest);
 }
 
 function navSectionTabs(section) {
@@ -194,4 +221,4 @@ function navRailEntries(sections, openOf) {
   return out;
 }
 
-if (typeof module !== 'undefined') module.exports = { NAV_QUICK_SECTION_KEY, NAV_QUICK_SELECT_SIZE, pickQuickSelect, NAV_RAIL_KEY, navTabGlyph, navTabPlainLabel, navRailEntries, NAV_SECTIONS, NAV_MORE_SECTION, navFlattenTabs, buildNavSections, navSectionTabs, navSectionContains, navSectionOpen, navSectionSummary };
+if (typeof module !== 'undefined') module.exports = { NAV_QUICK_SECTION_KEY, NAV_QUICK_SELECT_SIZE, pickQuickSelect, NAV_RAIL_KEY, navTabGlyph, navTabPlainLabel, navRailEntries, NAV_SECTIONS, NAV_MORE_SECTION, navFlattenTabs, buildNavSections, applyNavOrder, navSectionTabs, navSectionContains, navSectionOpen, navSectionSummary };
