@@ -676,6 +676,36 @@ test('a third stall makes no model call and the CEO holds it with both attempts'
   assert.match(recommendation, /dev-manager \(opus\): correction: wrong path/);
 }));
 
+test('stalled again after two manager actions: two leave entries go to the CEO and the tried text lists both reasons', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'stalled once more' });
+  const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(
+    { stage: 'manager-action-left-alone', at: '', detail: 'dev-manager (sonnet): leave: judged fine' },
+    { stage: 'manager-action-left-alone', at: '', detail: 'dev-manager (opus): leave: judged fine again' },
+  ));
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /stalled again after two manager actions/);
+  assert.match(task.question.passes[0].recommendation, /dev-manager \(sonnet\): leave: judged fine/);
+  assert.match(task.question.passes[0].recommendation, /dev-manager \(opus\): leave: judged fine again/);
+}));
+
+test('stalled again after two manager actions: one leave entry and one manager-action go to the CEO', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'stalled once more' });
+  const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(
+    { stage: 'manager-action-left-alone', at: '', detail: 'dev-manager (sonnet): leave: judged fine' },
+    MANAGER_ACTION('dev-manager (opus): pin: lane was busy'),
+  ));
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /stalled again after two manager actions/);
+  assert.match(task.question.passes[0].recommendation, /judged fine/);
+  assert.match(task.question.passes[0].recommendation, /lane was busy/);
+}));
+
 test('after a merge the count starts again: two attempts, then merged, then a stall is read on sonnet', () => withModel(undefined, async () => {
   const calls = [];
   const history = historyOf(
