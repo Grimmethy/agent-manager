@@ -3,9 +3,13 @@
 Route tests through app.test_client(). The queue dir is a temporary directory, never the real queue file.
 """
 import os
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import app as dash_app
 import branch_verdicts as bv
@@ -30,7 +34,7 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         hub.hub_for_branch = lambda *a, **k: None
         self._start(mock.patch("app.get_active_repo_root", return_value=self.repo))
         self._start(mock.patch("app.queue_dir", return_value=self.qdir))
-        self._start(mock.patch("app.list_unmerged_branches", side_effect=lambda force=False: self.listing))
+        self._start(mock.patch("app.list_unmerged_branches", side_effect=lambda force=False, stale_ok=False: self.listing))
         self._start(mock.patch("app._run_git", return_value=""))
         self._start(mock.patch("app._invalidate_branch_cache"))
         self._start(mock.patch("app.get_hub_data_provider", return_value=hub))
@@ -194,6 +198,47 @@ class VerdictSupersedeRouteTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.get_json()["written"])
         self.assertEqual(self._stored(SHA2)["verdict"], "merge")
+
+
+    def test_listed_branch_with_invalidated_cache_is_recorded_without_a_rebuild(self):
+        with mock.patch("app._list_unmerged_branches_uncached") as uncached, mock.patch("app._run_git", return_value=SHA1 + "\n"):
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["written"])
+        self.assertFalse(uncached.called)
+
+    def test_a_moved_head_is_parked_with_the_new_head_and_a_sha_that_is_neither_is_409(self):
+        with mock.patch("app._run_git", return_value=SHA2 + "\n"):
+            wrong = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": "c" * 40})
+            new = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA2})
+        self.assertEqual(wrong.status_code, 409)
+        self.assertEqual(wrong.get_json()["headSha"], SHA2)
+        self.assertEqual(new.status_code, 200)
+        self.assertTrue(new.get_json()["pending"])
+        self.assertEqual(new.get_json()["headSha"], SHA2)
+        self.assertIsNotNone(bvp.get_pending_verdict(self.qdir, BRANCH))
+
+    def test_the_listed_head_is_recorded_without_a_rev_parse(self):
+        with mock.patch("app._run_git", return_value="") as git:
+            resp = self._post({"verdict": "merge", "reasons": ["ok"], "source": "chat", "sha": SHA1})
+        self.assertTrue(resp.get_json()["written"])
+        self.assertFalse([c for c in git.call_args_list if c.args and c.args[0][:1] == ["rev-parse"]])
+
+    def test_a_branch_on_origin_but_not_listed_is_parked_without_a_rebuild(self):
+        with mock.patch("app._list_unmerged_branches_uncached") as uncached:
+            resp = self._park({})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["pending"])
+        self.assertFalse(uncached.called)
+        self.assertIsNotNone(bvp.get_pending_verdict(self.qdir, BRANCH))
+
+    def test_a_branch_on_neither_the_list_nor_origin_answers_404(self):
+        self.listing = []
+        with mock.patch("app._run_git", side_effect=RuntimeError("no such ref")):
+            resp = self.client.post("/api/git/branches/agent/nowhere/verdict",
+                                    json={"verdict": "merge", "reasons": ["ok"], "source": "chat"})
+        self.assertEqual(resp.status_code, 404)
+        self.assertIsNone(bvp.get_pending_verdict(self.qdir, "agent/nowhere"))
 
 
 if __name__ == "__main__":
