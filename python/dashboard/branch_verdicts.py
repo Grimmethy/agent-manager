@@ -145,7 +145,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
             out['record'], out['written'] = existing, False
             return False
-        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso()}
+        # owner_decision: a person's hold, needs-work or discard. Derived from source only, never from reasons.
+        owner_decision = verdict in ('hold', 'needs-work', 'discard') and source in HUMAN_SOURCES
+        record = {'verdict': verdict, 'reasons': list(reasons), 'source': source, 'verifiedAt': _now_iso(), 'owner_decision': owner_decision}
         per_branch[sha] = record
         if len(per_branch) > _KEEP_SHAS:
             for old in sorted(per_branch, key=lambda s: per_branch[s].get('verifiedAt', ''))[:-_KEEP_SHAS]:
@@ -194,6 +196,29 @@ def clear_verdict(queue_dir, branch, sha):
         return True
 
     return _apply_verdicts_change(queue_dir, _apply)
+
+
+def mark_owner_hold(pipeline_dir, branch, head_sha):
+    # Flag the existing hold at (branch, head_sha) as an owner decision. Never creates an entry.
+    # Returns True when it flagged something; False when there is no entry, the entry is not a hold, the sha is stale, or it is already flagged.
+    # Raises VerdictReadbackError if the flag is not in the store after the write.
+    changed = {}
+
+    def _apply(verdicts):
+        rec = (verdicts.get(branch) or {}).get(head_sha)
+        if not rec or rec.get('verdict') != 'hold' or rec.get('owner_decision') is True:
+            return False
+        rec['owner_decision'] = True
+        changed['yes'] = True
+        return True
+
+    def _check_readback(verdicts):
+        if not changed.get('yes'):
+            return
+        if ((verdicts.get(branch) or {}).get(head_sha) or {}).get('owner_decision') is not True:
+            raise VerdictReadbackError(f'owner hold flag for {branch} @ {head_sha} is not in {STORE_NAME} after the write')
+
+    return _apply_verdicts_change(pipeline_dir, _apply, after_write=_check_readback)
 
 
 def get_verdict(queue_dir, branch, head_sha, verdicts=None):
