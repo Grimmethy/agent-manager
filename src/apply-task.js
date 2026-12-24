@@ -28,7 +28,7 @@ const { recordFirstBuildHead } = require('./first-build.js');
 const { isNoopApplyDetail } = require('./task-disposition.js');
 const { newestReviewVerdict, CODE_DOMAINS } = require('./silent-noop.js');
 const { writeTaskLogFile, taskComputeForLog } = require('./task-log-store.js');
-const { requeueBlockedTasksForSignature } = require('./blocked-drain.js');
+const { requeueBlockedTasksForSignature, requeueNetworkBlockedTasks } = require('./blocked-drain.js');
 const { setRepoApplyHold, getRepoApplyHold } = require('./lib/repo-apply-hold.js');
 const { isNonFastForward, pushFailureResult } = require('./apply-push-rejected.js');
 
@@ -653,6 +653,17 @@ function applyTask(task, { repoRoot, pipelineDir, secondBrainDir, projectSearchI
           stack: e?.stack,
         });
       }
+    }
+
+    // Network-blocked tasks (blockedReason 'network_unavailable') are requeued on this same
+    // apply-outcome trigger, after the signature drain above. Best-effort: never fails the apply.
+    try {
+      const { requeuedIds: networkRequeuedIds } = requeueNetworkBlockedTasks(pipelineDir);
+      if (networkRequeuedIds.length > 0) {
+        console.error(`[apply-task] auto-requeued ${networkRequeuedIds.length} network_unavailable task(s): ${networkRequeuedIds.join(', ')}`);
+      }
+    } catch (e) {
+      console.error('[apply-task] network requeue failed (non-fatal)', { message: e?.message ?? String(e), stack: e?.stack });
     }
 
     return { succeeded: true, branch: branchName, pushed: true };

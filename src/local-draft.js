@@ -75,6 +75,7 @@ const { resolveGroundingRef, readFileAtRef, resolveAtRef, repairTargetGone } = r
 const { checkDraft, checkCitationsAgainstHarnessFiles } = require('./fact-checker.js');
 const { draftAdhocViaLocalAgenticWrite } = require('./local-agentic-write-draft.js');
 const { checkConflict } = require('./conflict-check.js');
+const { requeueNetworkBlockedTasks } = require('./blocked-drain.js');
 const { draftResearchImplement } = require('./research-agentic-draft.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
 const { getScriptHandler } = require('./script-handler-registry.js');
@@ -2607,6 +2608,15 @@ async function main() {
   // the check ran after work was already done.
   const pipelineDir = path.dirname(path.dirname(taskPath)); // taskPath is <pipelineDir>/queue/<state>/<id>.json
   const repoRoot = path.dirname(pipelineDir);
+  // Network-blocked tasks are requeued at the start of each draft run (an existing event, no timer). Best-effort.
+  try {
+    const { requeuedIds: networkRequeuedIds } = requeueNetworkBlockedTasks(pipelineDir);
+    if (networkRequeuedIds.length > 0) {
+      console.error(`[local-draft] auto-requeued ${networkRequeuedIds.length} network_unavailable task(s): ${networkRequeuedIds.join(', ')}`);
+    }
+  } catch (e) {
+    console.error(`[local-draft] network requeue failed (non-fatal): ${e.message}`);
+  }
   try {
     const proposedFiles = task.promptContext?.proposeFiles || task.promptContext?.files || [];
     if (proposedFiles.length) {
