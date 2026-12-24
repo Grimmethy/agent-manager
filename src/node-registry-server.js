@@ -189,6 +189,8 @@ function createServer({
   now = () => Date.now(),
   sweep = sweepStale,
   claimNext: claim = claimNext,
+  // claimNamed (src/node-claim.js) lends one named task or null; read at call time so a build without it answers named pulls "not lendable".
+  claimNamed: claimNamedOpt,
   recordEvent,
   recordNodeEvent,
   returnLease: release = returnLease,
@@ -395,8 +397,14 @@ function createServer({
   };
 
   const answerClaim = async (res, payload, registered) => {
+    // payload.task names the one task the node wants. Malformed: 400 before any claim function runs.
+    const named = payload.task !== undefined && payload.task !== null;
+    if (named && (typeof payload.task !== 'string' || payload.task.length === 0 || payload.task.length > MAX_HELD_ID_LENGTH)) {
+      return send(res, 400, { ok: false, error: `task must be a non-empty string of at most ${MAX_HELD_ID_LENGTH} characters` });
+    }
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
+    const notLendable = () => send(res, 200, { ok: true, task: null, reason: 'named-task-not-lendable', retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
     const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
     // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
     const skipped = [];
@@ -430,10 +438,15 @@ function createServer({
     // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
     // Any other error reaches the catch-all (500, one log line).
     let result = null;
+    const claimNamedFn = claimNamedOpt !== undefined ? claimNamedOpt : require('./node-claim.js').claimNamed;
+    if (named && typeof claimNamedFn !== 'function') {
+      console.error(`node-registry: ${payload.id} pulled task ${payload.task} but claimNamed is not available; nothing was lent`);
+      return notLendable();
+    }
     for (let attempt = 1; ; attempt += 1) {
       skipped.length = 0;
       try {
-        result = claim({ nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
+        result = (named ? claimNamedFn : claim)({ ...(named ? { taskId: payload.task } : {}), nodeId: payload.id, claimant: payload.id, classes: payload.classes, pipelineDirs, env, now: now(), requireRemote: true, held, skipped, ...(dispatchNodes().includes(payload.id) ? { dispatchQueue: true } : {}) });
         break;
       } catch (e) {
         if (!isBusyLock(e)) throw e;
@@ -442,6 +455,7 @@ function createServer({
       }
     }
     if (!result || !result.task) {
+      if (named) return notLendable();
       if (skipped.length > 0) logIdleSkips(skipped);
       return idle();
     }
