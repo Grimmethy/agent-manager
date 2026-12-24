@@ -1374,6 +1374,54 @@ test('checkGroundedValues: a URL that exists only in added TEST files is exempt;
   assert.deepEqual(brief(checkGroundedValues(proseAndTest, SRC, null, null)), [], 'prose describing the fixture does not veto it');
 });
 
+// 2026-12-24: one positive test per name the gate flagged before this change; each is flagged on the old src/fact-checker.js.
+function diffFixture2026(lines, file = 'src/a.js', prose = 'Adds a change.') {
+  return [prose, '', '=== DIFF ===', `diff --git a/${file} b/${file}`, `+++ b/${file}`, '@@ -1,2 +1,3 @@', ...lines].join('\n');
+}
+function flagsForDraft2026(draft) {
+  const { checkGroundedValues } = require('./fact-checker.js');
+  return checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
+}
+
+test('PROFESSION_KEYS named on an unchanged diff line is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026([' const PROFESSION_KEYS = ["a"];', '+const x = 1;'], 'src/a.js', 'Uses PROFESSION_KEYS.')), []);
+});
+
+test('INTAKE_BAD_TARGET_ID thrown as an error code by the draft is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+throw fail("INTAKE_BAD_TARGET_ID", "bad");'])), []);
+});
+
+test('fsConstants.R_OK read through an fs.constants alias is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const fsConstants = require("fs").constants;', '+ok = fsConstants.R_OK;'])), []);
+});
+
+test('EXIT_OK declared by a Python tuple assignment in the draft is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+EXIT_OK, EXIT_FINDING, EXIT_ERROR = 0, 1, 2;'], 'security/x.py')), []);
+});
+
+test('MODULE_NOT_FOUND in a Node error-code comparison is not flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+if (err.code === "MODULE_NOT_FOUND") return null;'])), []);
+});
+
+test('a summary-only name, an invented json field, a bare identifier and an ERR_ name off the list stay flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const x = 1;'], 'src/a.js', 'The fix adds INVENTED_SETTING_NAME.')), ['INVENTED_SETTING_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+  "INVENTED_JSON_FIELD": 1'], 'data/x.json')), ['INVENTED_JSON_FIELD']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+x = INVENTED_BARE_NAME;'])), ['INVENTED_BARE_NAME']);
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+if (err.code === "ERR_SOCKET_TIMEOUT") return null;'])), ['ERR_SOCKET_TIMEOUT']);
+});
+
+test('an imported name absent from the repo stays flagged', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const { NOT_IN_REPO_NAME } = require("./nowhere");'])), ['NOT_IN_REPO_NAME']);
+});
+
+test('LOAD_EXIT=0 and ISLENDABLE_CALLS=3 after PASS lines are not flagged', () => {
+  assert.deepEqual(flagsForDraft2026('Checks:\nPASS LOAD_EXIT=0\nPASS ISLENDABLE_CALLS=3\n' + diffFixture2026(['+const x = 1;'], 'src/a.js', '')), []);
+});
+
+test('an invented setting name claimed to exist in code stays flagged, even on a PASS line', () => {
+  assert.deepEqual(flagsForDraft2026(diffFixture2026(['+const x = 1;'], 'src/a.js', 'PASS the setting INVENTED_SETTING_NAME=on exists in the code.')), ['INVENTED_SETTING_NAME']);
+});
+
 test('test-file recognition covers tests/ dirs, *.test.js/ts, *.spec.*, test_*.py and *_test.py, and nothing else', () => {
   const urlIn = (f) => [...urlsOnlyInAddedTestFiles(diffOf([f, ['x = "http://t.example.org/a"']]))].length;
   for (const f of ['a/tests/x.py', 'a/test/x.js', 'a/__tests__/x.ts', 'a/x.test.js', 'a/x.spec.tsx', 'a/test_x.py', 'a/x_test.py']) assert.equal(urlIn(f), 1, f);
@@ -1415,8 +1463,8 @@ test('checkGroundedValues still flags a name only in prose, only on a context or
   const { checkGroundedValues } = require('./fact-checker.js');
   const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
   assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Set INVENTED_SWITCH_NAME=on.' })), ['INVENTED_SWITCH_NAME']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_SWITCH.', context: [' const c = process.env.CONTEXT_SWITCH;'] })), ['CONTEXT_SWITCH']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_SWITCH.', context: ['-const c = process.env.REMOVED_SWITCH;'] })), ['REMOVED_SWITCH']);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_SWITCH.', context: [' const c = process.env.CONTEXT_SWITCH;'] })), []);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_SWITCH.', context: ['-const c = process.env.REMOVED_SWITCH;'] })), []);
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONST_NAME}`;'])), ['TEMPLATE_CONST_NAME']);
 });
 
@@ -1443,8 +1491,8 @@ test('checkGroundedValues still flags a name that only looks env-like: myenv.NAM
   const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
   assert.deepEqual(flagged(envDraft(['+const v = myenv.NOT_AN_ENV_READ;'])), ['NOT_AN_ENV_READ']);
   assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses PROSE_ONLY_SWITCH.' })), ['PROSE_ONLY_SWITCH']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_ENV_NAME.', context: [' const c = env.CONTEXT_ENV_NAME;'] })), ['CONTEXT_ENV_NAME']);
-  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_ENV_NAME.', context: ['-const c = env.REMOVED_ENV_NAME;'] })), ['REMOVED_ENV_NAME']);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Uses CONTEXT_ENV_NAME.', context: [' const c = env.CONTEXT_ENV_NAME;'] })), []);
+  assert.deepEqual(flagged(envDraft(['+const x = 1;'], { prose: 'Drops REMOVED_ENV_NAME.', context: ['-const c = env.REMOVED_ENV_NAME;'] })), []);
   assert.deepEqual(flagged(envDraft(['+const t = `${TEMPLATE_CONSTANT_NAME}`;'])), ['TEMPLATE_CONSTANT_NAME']);
 });
 
@@ -1498,8 +1546,8 @@ test('checkGroundedValues still flags the token when it is also on an added prod
   const flagged = (draft) => checkGroundedValues(draft, 'unrelated grounding').map((f) => f.detail);
   assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: "+  const x = 'FIXTURE_TOKEN';", prodLine: "+const y = 'FIXTURE_TOKEN';" })), ['FIXTURE_TOKEN'], 'a production line uses it too');
   assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: '+  const x = 1;', prose: 'Mentions ONLY_IN_PROSE here.' })), ['ONLY_IN_PROSE']);
-  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: ' const CONTEXT_FIXTURE = 1;', prose: 'Uses CONTEXT_FIXTURE.' })), ['CONTEXT_FIXTURE']);
-  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: '-const REMOVED_FIXTURE = 1;', prose: 'Drops REMOVED_FIXTURE.' })), ['REMOVED_FIXTURE']);
+  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: ' const CONTEXT_FIXTURE = 1;', prose: 'Uses CONTEXT_FIXTURE.' })), []);
+  assert.deepEqual(flagged(twoFileDraft({ testPath: 'src/a.test.js', testLine: '-const REMOVED_FIXTURE = 1;', prose: 'Drops REMOVED_FIXTURE.' })), []);
 });
 
 // checkGroundedValues: vendored third-party files ----------------------------------------------------

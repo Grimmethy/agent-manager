@@ -995,7 +995,39 @@ function stripVendoredDiffSections(text) {
   }).join('\n');
 }
 
-const { isCodeAddressUrl, extractStdlibConstants } = require('./fact-check-exemptions.js');
+const { isCodeAddressUrl, extractStdlibConstants, namesOnUnchangedOrRemovedLines, errorCodeNames, tupleDeclaredNames, fsConstantsAliasNames, NODE_ERROR_CODES } = require('./fact-check-exemptions.js');
+
+function diffSectionOf(draftText) {
+  const s = String(draftText || '');
+  const i = s.indexOf('=== DIFF ===');
+  return i === -1 ? '' : s.slice(i + '=== DIFF ==='.length);
+}
+
+function addedLinesByFile(diffText) {
+  const out = [];
+  let cur = null;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('+++ ')) { cur = { file: line.slice(4).replace(/^b\//, ''), lines: [] }; out.push(cur); continue; }
+    if (cur && line.startsWith('+') && !line.startsWith('+++')) cur.lines.push(line);
+  }
+  return out;
+}
+
+const DRAFT_TEST_PATH_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/|(?:^|\/)tests?\/|(?:^|\/)test_[^/]*\.py$|_test\.py$/;
+
+// An evidence label: a PASS/FAIL line made only of NAME=value pairs (LOAD_EXIT=0, ISLENDABLE_CALLS=3). Any line with prose around the pairs is not one.
+function isEvidenceLabelOnly(name, draftText) {
+  const occ = new RegExp('(?<![A-Za-z0-9_])' + name + '(?![A-Za-z0-9_])', 'g');
+  const evidenceLine = /^ *(?:PASS|FAIL)(?![A-Za-z])[ :]*(?:[A-Z0-9_]+=[^ ]+ *)+$/;
+  if ((diffSectionOf(draftText).match(occ) || []).length) return false;
+  let seen = false;
+  for (const line of String(draftText).split('\n')) {
+    if (!(line.match(occ) || []).length) continue;
+    seen = true;
+    if (!evidenceLine.test(line)) return false;
+  }
+  return seen;
+}
 
 function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared) {
   if (!sourceText) return [];
@@ -1011,6 +1043,26 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
   const printedAndRead = extractPrintedAndReadMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
   const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
+  // 2026-12-24: names the draft's own diff or the language defines (src/fact-check-exemptions.js); isEvidenceLabelOnly above is the evidence-label rule.
+  const diffPart = diffSectionOf(draftText);
+  const addedFiles = addedLinesByFile(diffPart);
+  const allAddedLines = addedFiles.flatMap((f) => f.lines);
+  const codeDefined = new Set(namesOnUnchangedOrRemovedLines(diffPart));
+  for (const f of addedFiles) {
+    for (const n of errorCodeNames(f.lines, f.file)) codeDefined.add(n);
+    for (const l of f.lines) for (const n of tupleDeclaredNames(l)) codeDefined.add(n);
+    if (!DRAFT_TEST_PATH_RE.test(f.file)) {
+      for (const l of f.lines) { const t = /\b(?:throw|raise)\b.*?\(\s*['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/.exec(l); if (t) codeDefined.add(t[1]); }
+    }
+  }
+  const quotedInProductionCode = new Set();
+  for (const f of addedFiles) {
+    if (DRAFT_TEST_PATH_RE.test(f.file)) continue;
+    for (const l of f.lines) for (const m of l.matchAll(/['"]([A-Z][A-Z0-9]*_[A-Z0-9_]+)['"]/g)) quotedInProductionCode.add(m[1]);
+  }
+  const fsAliases = [...fsConstantsAliasNames(allAddedLines, '')];
+  const fsReadCode = allAddedLines.join('\n');
+  const readsFsConstant = (field) => fsAliases.some((a) => new RegExp('(?<![A-Za-z0-9_$.])' + a + '[.]' + field + '(?![A-Za-z0-9_])').test(fsReadCode));
 
   const urls = [...new Set(scannableText.match(URL_RE) || [])];
   for (const raw of urls) {
@@ -1035,6 +1087,10 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
     if (templatePlaceholders.has(field)) continue;
     if (isPlatformConstant(field)) continue;
     if (stdlibConstants.has(field)) continue;
+    if (codeDefined.has(field)) continue;
+    if (NODE_ERROR_CODES.has(field) && quotedInProductionCode.has(field)) continue;
+    if (readsFsConstant(field)) continue;
+    if (isEvidenceLabelOnly(field, draftText)) continue;
     if (sourceText.toLowerCase().includes(field.toLowerCase())) continue;
     if (existsLiterallyInRepo(field, repoRoot, ref)) continue;
     flags.push({ type: 'ungrounded-field', detail: field, citedValue: field, groundingSource: sourceText, groundingExcerpt: sourceText.slice(0, 200) });
