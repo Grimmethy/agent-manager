@@ -848,6 +848,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: budget-exhausted,
         // complete") -- the tag alone must be enough.
         response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nOpen blocker (not a design question -- a pass-budget overrun): I oriented fully but have no tool budget left to write the file. A fresh pass starting from the computed line map should complete it.',
         forcedSummary: false,
+        turnsUsed: 35,
         toolCallLog: [{ tool: 'grep_codebase' }, { tool: 'read_file' }],
       },
       worktreeDir: wt,
@@ -866,7 +867,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: budget-exhausted 
     fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
     const task = { id: 'blocker-type-2' };
     const out = resolveAgenticDraft(task, {
-      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nGot partway through; ran low on tool calls before finishing the remaining edits.' },
+      result: { turnsUsed: 35, response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nGot partway through; ran low on tool calls before finishing the remaining edits.' },
       worktreeDir: wt,
     });
     assert.equal(out.blocked, true);
@@ -1725,10 +1726,11 @@ test('resolveAgenticDraft: premature budget-exhausted tag (9 of 35) with partial
       maxTurns: 35,
     });
     assert.equal(out.blocked, true);
-    assert.equal(task.agenticContinuationCount, 0);
+    assert.equal(task.agenticContinuationCount, 1);
     assert.match(task.priorPartialDiff, /a\.txt/);
-    assert.deepEqual(task.prematureBudgetTag, { turnsUsed: 9, maxTurns: 35 });
-    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+    assert.deepEqual(task.earlyStop, { turnsUsed: 9, maxTurns: 35, reason: 'stop' });
+    assert.match(out.blockedReason, /stopped early: stop, 9 of 35 turns/);
+    assert.doesNotMatch(out.blockedReason, /budget-exhausted/);
   });
 });
 
@@ -1761,10 +1763,10 @@ test('resolveAgenticDraft: premature budget-exhausted tag with unset agenticCont
       maxTurns: 35,
     });
     assert.equal(out.blocked, true);
-    assert.equal(task.agenticContinuationCount, undefined, 'the premature path must not write the counter');
+    assert.equal(task.agenticContinuationCount, 1, 'an early stop advances the counter');
     assert.doesNotMatch(out.blockedReason, /undefined/);
-    assert.match(out.blockedReason, /continuation 0\/2/);
-    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+    assert.match(out.blockedReason, /continuation 1\/2/);
+    assert.match(out.blockedReason, /stopped early: stop, 9 of 35 turns/);
   });
 });
 
