@@ -552,3 +552,47 @@ test('no nodeId: the guard is skipped even when the ledger is over the cap', () 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+const { writeQueue } = require('./dispatch-queue-store.js');
+const { randomUUID } = require('crypto');
+
+// Runs fn with AGENT_MANAGER_DISPATCH_QUEUE pointing at a temp queue holding one node entry for taskId.
+function withDispatchQueue(pipe, taskId, fn) {
+  const prev = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+  process.env.AGENT_MANAGER_DISPATCH_QUEUE = path.join(pipe, 'dispatch-queue.json');
+  try {
+    writeQueue([{ id: randomUUID(), taskId, project: pipe, laneTypes: ['node'], size: 'normal', reason: 'node-claim test' }]);
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = prev;
+  }
+}
+
+test('dispatch path: a record moved out of pending inside the remote lookup is not created again', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  const file = writeTask(pending, 'moved-task', {}, 100);
+  const skipped = [];
+  const r = withDispatchQueue(pipe, 'moved-task', () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now, skipped,
+    readRemote: () => { fs.renameSync(file, path.join(pipe, 'moved-away.json')); return ''; },
+  }));
+  assert.strictEqual(r, null);
+  assert.strictEqual(fs.existsSync(file), false, 'the moved record must not be created again');
+  assert.ok(skipped.some((s) => s.taskId === 'moved-task' && s.reason === 'moved-before-stamp'));
+});
+
+test('dispatch path: an amend made inside the remote lookup is stamped and is the text the node builds', () => {
+  const { pipe, pending, env } = setup();
+  const now = Date.now();
+  const file = writeTask(pending, 'amend-task', { title: 'original text' }, 100);
+  const r = withDispatchQueue(pipe, 'amend-task', () => claimNext({
+    claimant: 'node-a', dispatchQueue: true, pipelineDirs: [pipe], env, now,
+    readRemote: () => { fs.writeFileSync(file, JSON.stringify({ id: 'amend-task', title: 'amended text' })); return ''; },
+  }));
+  assert.ok(r);
+  assert.strictEqual(r.task.title, 'amended text');
+  const record = readJson(file);
+  assert.strictEqual(record.title, 'amended text');
+  assert.strictEqual(record.leasedTo, 'node-a');
+});
