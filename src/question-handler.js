@@ -179,7 +179,7 @@ function record(task, reply, label) {
 // FF-43: a critical stalled task is read by the claude client, with read-only tools, before the holder decides. Each failure moves the question up; none throws.
 const NOTHING_READ = 'nothing was read';
 const READ_TOOLS = 'Read,Grep,Glob';
-const READ_CONSUMER = 'question-handler:stalled-critical';
+const READ_CONSUMER = 'other:question-handler-stalled-critical'; // a form src/usage-headers.js accepts; any other form makes callOnce throw before the model is asked
 const FOUND_CHARS = 1500;
 
 function stalledCritical(q) {
