@@ -120,6 +120,19 @@ test('ensureRepo throws with the reason on ok:false, on no result, and when no n
   assert.equal(called, 0);
 });
 
+test('isWorkerFree(n) counts n arrivals against the max; isWorkerFree() with no argument is unchanged', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '3' });
+  put(pipelineDir, 'adhoc', 't1', { leasedTo: NODE });
+  const deps = buildDaemonDeps(env);
+  assert.equal(deps.isWorkerFree(), true, '1 held of 3, no arrivals');
+  assert.equal(deps.isWorkerFree(0), true, 'explicit 0 is the same');
+  assert.equal(deps.isWorkerFree(1), true, '1 held + 1 arriving = 2, below 3');
+  assert.equal(deps.isWorkerFree(2), false, '1 held + 2 arriving = 3, reaches 3');
+  put(pipelineDir, 'adhoc', 't2', { leasedTo: NODE });
+  assert.equal(deps.isWorkerFree(), true, '2 held of 3, no arrivals');
+  assert.equal(deps.isWorkerFree(1), false, '2 held + 1 arriving = 3, reaches 3');
+});
+
 test('the worker is free on empty or missing queues', (t) => {
   const { env, pipelineDir } = setup(t);
   assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'no directories at all');
