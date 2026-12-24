@@ -631,8 +631,23 @@ async function draftResearchBranch(task, { recordModelCall, draftResearchImpleme
   return { succeeded: true, blocked: false };
 }
 
+// Gate lane resolver (step 1 of 3, additive -- nothing calls this yet). Returns the model
+// and lane id for the lane drafting `task`. `model` is null when no model can be resolved,
+// which tells the gate to fall back to running the check (the old behavior).
+function resolveGateLane(task, ctx) {
+  const c = ctx || {};
+  let model = null;
+  if (typeof c.resolvedLabel === 'string' && c.resolvedLabel) model = c.resolvedLabel;
+  else if (typeof c.model === 'string' && c.model) model = c.model;
+  let laneId;
+  if (typeof c.laneId === 'string' && c.laneId) laneId = c.laneId;
+  else laneId = task && task.lane; // fallback: ctx.laneId absent, use the task's lane label
+  return { model, laneId };
+}
+
 module.exports = {
   resolveDraftContext,
+  resolveGateLane,
   PER_CALL_LOCKED_PASSES,
   runStalenessFastpath,
   runPreliminaryDecomposeGate,
