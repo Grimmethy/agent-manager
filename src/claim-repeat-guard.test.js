@@ -333,3 +333,23 @@ test('an unreadable task record counts every claim, as before', (t) => {
   noteClaim(id, { pipelineDir, env: {}, now: T0 + MIN });
   assert.equal(noteClaim(id, { pipelineDir, env: {}, now: T0 + 2 * MIN }).trip, true);
 });
+
+const { endedInReviewedDraft } = require('./claim-repeat-guard');
+
+test('endedInReviewedDraft: a finished verdict at or after the claim counts, split draft included', () => {
+  const stamp = Date.parse('2026-12-05T08:00:00Z');
+  for (const stage of ['approved', 'needs-work', 'blocked']) {
+    const rec = { history: [{ stage: 'review-started', at: '2026-12-05T08:00:01Z' }, { stage, at: '2026-12-05T08:00:02Z' }] };
+    assert.equal(endedInReviewedDraft(rec, stamp), true);
+    assert.equal(endedInReviewedDraft({ ...rec, implementResponse: '' }, stamp), true);
+  }
+});
+
+test('endedInReviewedDraft: guard entries, earlier claims, empty history and non-verdicts do not count', () => {
+  const stamp = Date.parse('2026-12-05T08:10:00Z');
+  assert.equal(endedInReviewedDraft({ history: [{ stage: 'blocked', at: '2026-12-05T08:11:00Z', detail: 'x (claim-repeat-guard)' }] }, stamp), false);
+  assert.equal(endedInReviewedDraft({ history: [{ stage: 'approved', at: '2026-12-05T08:05:00Z' }] }, stamp), false);
+  assert.equal(endedInReviewedDraft({ history: [] }, stamp), false);
+  assert.equal(endedInReviewedDraft({}, stamp), false);
+  assert.equal(endedInReviewedDraft({ history: [{ stage: 'draft-done', at: '2026-12-05T08:11:00Z' }] }, stamp), false);
+});
