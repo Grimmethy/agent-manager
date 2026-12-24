@@ -15,6 +15,7 @@ import logging
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ def _pending_path(qdir, branch):
     return Path(qdir) / PENDING_DIR / f"{safe_name}.json"
 
 
-def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, replaces_time=None, supersede_reason=None):
+def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, replaces_time=None, supersede_reason=None, _scan_status=None, _project=None):
     """Atomically write a pending verdict for a branch.
 
     Creates {qdir}/pending_verdicts/{branch}.json with the verdict data.
@@ -45,6 +46,8 @@ def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, repl
         "verdict": verdict,
         "reasons": list(reasons),
         "source": source,
+        "parkedAt": _now_iso(),
+        "waitingFor": _waiting_for(_project, _scan_status),
     }
     # Kept only when sent: a merge that replaces a standing needs-work or hold must still name it when it is applied.
     data.update({k: v for k, v in (("replaces_time", replaces_time), ("supersede_reason", supersede_reason)) if v is not None})
@@ -61,6 +64,41 @@ def store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, repl
         raise
 
 
+_WAITING_KEYS = ("project", "scanState", "scanSince", "done", "total")
+
+
+def _now_iso():
+    """Current UTC time as an ISO 8601 string."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _waiting_for(project, scan_status):
+    """Snapshot what a parked verdict waits for, from branch_projects.scan_status().
+
+    Uses only the scan entry whose label is `project` (the branch's project). scan_status() has no
+    done/total progress, so those are always None. Anything missing stays None; nothing is invented.
+    """
+    out = dict.fromkeys(_WAITING_KEYS)
+    if project is None or not isinstance(scan_status, dict):
+        return out
+    for entry in scan_status.get("pending") or []:
+        if isinstance(entry, dict) and entry.get("label") == project:
+            out.update(project=project, scanState=entry.get("state"), scanSince=entry.get("startedAt"))
+            return out
+    for entry in scan_status.get("errors") or []:
+        if isinstance(entry, dict) and entry.get("label") == project:
+            out.update(project=project, scanState="error")
+            return out
+    return out
+
+
+def _with_defaults(data):
+    """Records written before parkedAt/waitingFor existed load with both set to None."""
+    data.setdefault("parkedAt", None)
+    data.setdefault("waitingFor", None)
+    return data
+
+
 def get_pending_verdict(qdir, branch):
     """Read and parse a pending verdict file, or None if not found."""
     pending_path = _pending_path(qdir, branch)
@@ -70,7 +108,7 @@ def get_pending_verdict(qdir, branch):
         data = json.loads(pending_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return None
-        return data
+        return _with_defaults(data)
     except (OSError, ValueError):
         return None
 
@@ -114,7 +152,7 @@ def list_pending_verdicts(qdir):
         try:
             data = json.loads(json_file.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                result.append(data)
+                result.append(_with_defaults(data))
         except (OSError, ValueError):
             continue
     return result
