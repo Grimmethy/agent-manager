@@ -150,10 +150,28 @@ function quarantine(loc, dst, toState, pipelineDir, taskId) {
   return { quarantine: qpath, historyWritten };
 }
 
+// Path form of move(fromPath, toPath): renames one record file to another path without
+// overwriting an existing destination. Returns false when the source is gone, true when placed.
+// Unlike the task-id branch it does no raced/clash comparison and never quarantines.
+function renameRecordAtPath(fromPath, toPath) {
+  if (!fs.existsSync(fromPath)) return false;
+  try {
+    placeNoClobber(fromPath, toPath);
+    return true;
+  } catch (e) {
+    if (e.code === 'ENOENT' && !fs.existsSync(fromPath)) return false;
+    throw e;
+  }
+}
+
 // Move a record to queue/<toState>/<taskId>.json. Returns { moved, reason, ... }.
 // reason: gone | not-in-from | already-there | moved-elsewhere | raced | clash
 // opts.from (optional state name): only the record in that state is looked up and moved.
 function move(taskId, toState, opts) {
+  // Two absolute path strings select the path form: move(fromPath, toPath).
+  if (typeof taskId === 'string' && typeof toState === 'string' && path.isAbsolute(taskId) && path.isAbsolute(toState)) {
+    return renameRecordAtPath(taskId, toState);
+  }
   checkId(taskId);
   const pipelineDir = requirePipelineDir(opts);
   if (!QUEUE_STATES.includes(toState)) throw new Error(`queue-owner: unknown target state ${toState}`);
