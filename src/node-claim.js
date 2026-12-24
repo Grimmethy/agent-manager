@@ -111,7 +111,13 @@ function mtimeOf(file) {
 // repo root of the registered project whose pipelineDir is this dir (projects.json, AGENT_MANAGER_PROJECTS_PATH for tests); only then the pipeline dir itself.
 function repoRootOf(task, pipelineDir, env = process.env) {
   const named = task && typeof task.generatedForRepoRoot === 'string' ? task.generatedForRepoRoot.trim() : '';
-  if (named) return path.resolve(named);
+  // A folder stored on the record that does not exist on this machine (a task handed back by a node keeps the node's own path) is ignored: fall back to the registered or pipeline repo.
+  if (named) {
+    const resolved = path.resolve(named);
+    let isDir = false;
+    try { isDir = fs.statSync(resolved).isDirectory(); } catch (e) { isDir = false; }
+    if (isDir) return resolved;
+  }
   const registered = registeredRepoRootFor(pipelineDir, env);
   return registered || pipelineDir;
 }
