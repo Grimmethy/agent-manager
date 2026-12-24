@@ -96,28 +96,44 @@ class Demotion:
     @staticmethod
     def demote(queue_dir, branch, sha, existing, b):
         """A 'merge' verdict (any source) on a branch that now conflicts becomes a deterministic needs-work; the replaced record is kept under 'supersedes'.
-        The verdict_recorded journal event is what the Needs-Work worker reacts to. Returns the new record."""
+        The verdict_recorded journal event is what the Needs-Work worker reacts to. Returns the new record.
+        Runs under the same flock as record_verdict so a concurrent write cannot lose this demotion."""
         import branch_verdicts as bv
         main, files = b.get("mainBranch") or "master", [f for f in (b.get("conflictFiles") or []) if f]
         reasons = ["conflicts with " + main + (" on: " + ", ".join(files) if files else ""),
                    f"the earlier {existing.get('source') or 'unknown'} merge verdict ({existing.get('verifiedAt') or 'unknown time'}) no longer applies: {main} moved"]
-        verdicts = bv.load_verdicts(queue_dir)
         record = {"verdict": "needs-work", "reasons": reasons, "source": "deterministic", "verifiedAt": bv._now_iso(), "supersedes": dict(existing)}
-        verdicts.setdefault(branch, {})[sha] = record
-        bv.save_verdicts(queue_dir, verdicts)
+
+        def _apply(verdicts):
+            # Under the lock: demote only the record that was read as existing; a hold or other write that landed since stands.
+            if (verdicts.get(branch) or {}).get(sha) != existing:
+                return False
+            verdicts.setdefault(branch, {})[sha] = record
+            return True
+
+        if not bv._apply_verdicts_change(queue_dir, _apply):
+            return None
         bv._emit_verdict_event(queue_dir, branch, sha, "needs-work", "deterministic")
         return record
 
     @staticmethod
     def restore(queue_dir, branch, sha, existing):
-        """The conflict is gone: put the superseded 'merge' record back. Returns it, or None when there is nothing to restore."""
+        """The conflict is gone: put the superseded 'merge' record back. Returns it, or None when there is nothing to restore.
+        Runs under the same flock as record_verdict so a concurrent write cannot lose this restore."""
         import branch_verdicts as bv
         old = existing.get("supersedes")
         if not isinstance(old, dict) or old.get("verdict") != "merge":
             return None
-        verdicts = bv.load_verdicts(queue_dir)
-        verdicts.setdefault(branch, {})[sha] = dict(old)
-        bv.save_verdicts(queue_dir, verdicts)
+
+        def _apply(verdicts):
+            # Under the lock: restore only when the demoted record read as existing is still the one stored.
+            if (verdicts.get(branch) or {}).get(sha) != existing:
+                return False
+            verdicts.setdefault(branch, {})[sha] = dict(old)
+            return True
+
+        if not bv._apply_verdicts_change(queue_dir, _apply):
+            return None
         bv._emit_verdict_event(queue_dir, branch, sha, "merge", old.get("source") or "unknown")
         return old
 
@@ -129,6 +145,8 @@ def demote_or_restore(queue_dir, repo_root, branch, sha, existing, b, run_git, h
         return False
     if existing.get("verdict") == "merge" and b.get("willConflict") is True:
         record = Demotion.demote(queue_dir, branch, sha, existing, b)
+        if record is None:
+            return True
         task_ids, hub_id = bv.resolve_owner(repo_root, b.get("mainBranch") or "master", branch, run_git, queue_dir, hub_lookup, b.get("taskId"))
         bv.write_task_log(queue_dir, task_ids, hub_id or (b.get("hub") or {}).get("id"), branch, "needs-work", record["reasons"], "deterministic", sha)
         return True
