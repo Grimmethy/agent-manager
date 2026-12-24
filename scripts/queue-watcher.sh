@@ -46,6 +46,8 @@ PROACTIVE_LOCK="${PID_DIR}/proactive-file-decompose.lock"
 BRAIN_DUMP_RECONCILE_LOCK="${PID_DIR}/brain-dump-reconcile.lock"
 STALENESS_TRIAGE_LOCK="${PID_DIR}/staleness-triage.lock"
 FIX_SIGNATURE_LOCK="${PID_DIR}/fix-signature-sweep.lock"
+SYSTEM_REPORT_LOCK="${PID_DIR}/system-report.lock"
+DERIVED_PREMISE_LOCK="${PID_DIR}/derived-premise-sweep.lock"
 READMIT_SWEEPS_LOCK="${PID_DIR}/readmit-sweeps.lock"
 REPO_UPKEEP_LOCK="${PID_DIR}/repo-upkeep.lock"
 
@@ -164,8 +166,8 @@ while :; do
     # stale before they are worked). Deterministic, no model: retires a derived_task whose raising task was abandoned, or whose cited files are ALL
     # gone from the working tree / origin/main, before a lane drafts it; also reports the ones held behind an overlapping open task. See
     # derived-gate.js. Kill switches AGENT_MANAGER_DERIVED_PREMISE_SWEEP=false, AGENT_MANAGER_DERIVED_HOLD=false.
-    derived_premise_result="$(node "${PACKAGE_SRC_DIR}/derived-premise-sweep.js" 2>>"${HOME_LOGS}/derived-premise-sweep.log")"
-    printf '[watchdog] derived-premise-sweep: %s\n' "$derived_premise_result" >&2
+    # Detached and single-instance 2026-12-23 (measured: 42 s median, up to 118 s in its last 20 runs): start_singleton_bg, its output goes to its log; no later step reads it.
+    start_singleton_bg "$DERIVED_PREMISE_LOCK" "${HOME_LOGS}/derived-premise-sweep.log" node "${PACKAGE_SRC_DIR}/derived-premise-sweep.js"
 
     # Fabricated-path recheck (2026-09-21, PF arch-discovery-community-5): the candidate grounding gate judged paths against a working tree that had been
     # left on a stale branch and blocked a valid task NON-retryably. Requeues a task blocked for "fabricated file path(s)" when every one of those paths
@@ -488,10 +490,8 @@ while :; do
     # probabilistically inside uptime-log.js's own --sample handler, not every tick --
     # pruneOldSamples rewrites the whole file, which is wasteful to do on every ~60s tick.
     node "${PACKAGE_SRC_DIR}/uptime-log.js" --sample 2>>"${HOME_LOGS}/uptime-log.log"
-    system_report_output="$(node "${PACKAGE_SRC_DIR}/system-report.js" --check-due 2>>"${HOME_LOGS}/system-report.log")"
-    if [[ -n "$system_report_output" ]]; then
-      printf '[watchdog] %s\n' "$system_report_output" >&2
-    fi
+    # Detached and single-instance 2026-12-23 (measured: 1 s when nothing is due, 1066 s when the hourly report was): start_singleton_bg with --check-due; output goes to its log.
+    start_singleton_bg "$SYSTEM_REPORT_LOCK" "${HOME_LOGS}/system-report.log" node "${PACKAGE_SRC_DIR}/system-report.js" --check-due
 
     # Daily queue/done/ archive pass (2026-08-22 production incident: done/ grew to ~3900
     # files with no rotation -- see done-archive.js's own header). Same --check-due shape
