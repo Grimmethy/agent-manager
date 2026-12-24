@@ -12,6 +12,10 @@ const path = require('path');
 const { getSecondBrainDir } = require('./config.js');
 const { writeAtomicSync } = require('./atomic-write.js');
 const { MACHINE_SUBDIR } = require('./transcript-index-sweep.js');
+const { CHAT_CONTEXT_LOG_SUBDIR } = require('./transcript-index-facts.js');
+
+// FF-5: every machine dir whose notes are source notes (Claude Code sessions and chat-plugin chats).
+const SOURCE_SUBDIRS = [MACHINE_SUBDIR, CHAT_CONTEXT_LOG_SUBDIR];
 
 const START = '<!-- discussed-in:start -->';
 const END = '<!-- discussed-in:end -->';
@@ -32,7 +36,7 @@ function walkMd(root, rel = '', out = []) {
   for (const e of entries) {
     const r = path.join(rel, e.name);
     if (e.isDirectory()) {
-      if (r === MACHINE_SUBDIR) continue;
+      if (SOURCE_SUBDIRS.includes(r)) continue;
       walkMd(root, r, out);
     } else if (e.isFile() && e.name.endsWith('.md')) {
       out.push(r);
@@ -43,12 +47,14 @@ function walkMd(root, rel = '', out = []) {
 
 // Session notes live in the machine dir.
 function sessionNotePaths(root) {
-  const dir = path.join(root, MACHINE_SUBDIR);
-  try {
-    return fs.readdirSync(dir).filter((n) => n.endsWith('.md')).map((n) => path.join(dir, n));
-  } catch {
-    return [];
+  const out = [];
+  for (const sub of SOURCE_SUBDIRS) {
+    const dir = path.join(root, sub);
+    try {
+      out.push(...fs.readdirSync(dir).filter((n) => n.endsWith('.md')).map((n) => path.join(dir, n)));
+    } catch { /* dir not created yet */ }
   }
+  return out;
 }
 
 function linkNames(text) {
@@ -124,4 +130,4 @@ function rebuildDiscussedIn(sessionNote, opts = {}) {
   return { status: 'rebuilt', updated };
 }
 
-module.exports = { rebuildDiscussedIn, rebuildSection, walkMd, START, END, MACHINE_SUBDIR };
+module.exports = { rebuildDiscussedIn, rebuildSection, walkMd, START, END, MACHINE_SUBDIR, SOURCE_SUBDIRS };
