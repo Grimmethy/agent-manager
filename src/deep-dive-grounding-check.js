@@ -27,6 +27,10 @@
 // same convention as premiseCheck; an 'ungrounded' verdict routes into the exact same
 // blockedStage:'review' path a real review rejection takes.
 //
+// Missing-path rule: a cited path absent from the repository (listed in
+// promptContext.missingCitedPaths) is accepted when its final segment appears in fetched content;
+// otherwise it is flagged by name as a draft citing a path that does not exist in the repository.
+//
 // Kill switch: AGENT_MANAGER_DEEP_DIVE_GROUNDING_CHECK=false.
 
 const { call: localCall } = require('./local-client.js');
@@ -89,6 +93,25 @@ function isKnownExternalPath(symbol, task) {
   // A file name that merely starts like a builtin (`util.py`, `events.js`) is a project file, not the API.
   if (FILE_EXT_SEGMENT_RE.test(symbol.split(/[./]/).pop())) return false;
   return builtinModules.includes(symbol.split(/[./]/)[0]) && symbol.includes('.');
+}
+
+// Every path-shaped citation in a draft that is not a known external path (a project slug or a
+// Node builtin API), in order of first appearance and without duplicates. Pure string scan: no I/O.
+function extractCitedPaths(draftText, task = {}) {
+  const text = String(draftText || '');
+  const out = [];
+  const seen = new Set();
+  PATH_SHAPED_SYMBOL_RE.lastIndex = 0;
+  let m;
+  while ((m = PATH_SHAPED_SYMBOL_RE.exec(text))) {
+    const symbol = m[1];
+    if (isKnownExternalPath(symbol, task)) continue;
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+    out.push(symbol);
+  }
+  PATH_SHAPED_SYMBOL_RE.lastIndex = 0;
+  return out;
 }
 
 // The part of a path-shaped citation that identifies the cited thing. A file name's extension
@@ -180,10 +203,16 @@ function checkFabricatedSymbols(task, implementResponse, { grep = grepImpl, repo
     }
   }
 
-  PATH_SHAPED_SYMBOL_RE.lastIndex = 0;
-  while ((m = PATH_SHAPED_SYMBOL_RE.exec(implementResponse))) {
-    const symbol = m[1];
-    if (isKnownExternalPath(symbol, task)) continue;
+  const pc = (task && task.promptContext) || {};
+  const missingCited = new Set(Array.isArray(pc.missingCitedPaths) ? pc.missingCitedPaths : []);
+  for (const symbol of extractCitedPaths(implementResponse, task)) {
+    if (missingCited.has(symbol)) {
+      // Absent from the repository: accepted only when its final segment appears in fetched content.
+      if (!containsToken(combined, citedIdentifier(symbol))) {
+        flag('import', symbol, `draft cites ${symbol}, which does not exist in the repository`);
+      }
+      continue;
+    }
     if (/(^|\/)__init__\.py$/.test(symbol)) {
       // Never the substring test: any `def __init__` in any file would vouch for every package.
       if (!packageInitEstablished(symbol, files, combined)) {
@@ -415,6 +444,7 @@ async function runGroundingCheck(task, implementResponse = (task && (task.implem
 module.exports = {
   runGroundingCheck,
   checkFabricatedSymbols,
+  extractCitedPaths,
   setGrepForTesting,
   checkTypeFidelity,
   detectActualKind,
