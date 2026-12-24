@@ -99,6 +99,19 @@ test('a null root makes no writes', () => {
   });
 });
 
+test('FF-5: a chat note under Chat Context Logs appears in the target\'s Discussed in list', () => {
+  withBrain((root) => {
+    const chatDir = path.join(root, 'Agent Manager Reports', 'Chat Context Logs');
+    fs.mkdirSync(chatDir, { recursive: true });
+    fs.writeFileSync(path.join(chatDir, 'chat-1-abc.md'), '# chat-1-abc\n\n- [[Entry X]]\n');
+    rebuildDiscussedIn(path.join(chatDir, 'chat-1-abc.md'));
+    const text = fs.readFileSync(entryPath(root), 'utf8');
+    assert.ok(text.includes('- [[chat-1-abc]]'));
+    assert.ok(text.includes('- [[session-a]]'));
+    assert.ok(!walkMd(root).some((r) => r.startsWith(path.join('Agent Manager Reports', 'Chat Context Logs'))));
+  });
+});
+
 test('the machine directory is excluded from the brain-dump walk', () => {
   withBrain((root) => {
     const rels = walkMd(root);
