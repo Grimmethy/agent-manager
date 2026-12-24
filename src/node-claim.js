@@ -16,7 +16,7 @@
 // eligibleForNode holds (source 'manual', not stacked, domain in AGENT_MANAGER_NODE_FILTER_DOMAINS (default ['adhoc', 'default']),
 // and filed for this repo or unscoped). Other tasks there are recorded in skipped as 'not-eligible-for-node'.
 // Pipeline dirs not listed in AGENT_MANAGER_NODE_FILTERED_DIRS are unfiltered, exactly as before.
-// A question (source 'role_question') is never offered to a node, in any dir: its answer is recorded in the record itself, which would stay on the node,
+// A question (source 'role_question') and a CEO concern (source 'ceo_concern') are never offered to a node, in any dir (NEVER_OFFERED): its answer is recorded in the record itself, which would stay on the node,
 // and a node with an older checkout has no worker for it and would draft it as a code change.
 // AGENT_MANAGER_NODE_SKIP_PREMIUM (true, 1 or on, trimmed and case-insensitive; default off) refuses tasks with premiumPriority true in every pipeline dir, filtered or not.
 // `held` (array of task ids, default []) is a client-provided set of task ids this node already holds elsewhere. Tasks whose id is in `held` are skipped before
@@ -42,6 +42,14 @@ const { readQueue } = require('./dispatch-queue-store.js');
 const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
 const { overCap } = require('./cloud-pass-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
+const { SOURCE: CONCERN_SOURCE } = require('./concern.js');
+
+// Script-handled sources that write the primary queue. A node is never offered one of these, in any dir, and the reason is recorded in skipped.
+// A node with an older checkout has no worker for them and would draft them as code changes, and their results stay on the node.
+const NEVER_OFFERED = new Map([
+  [QUESTION_SOURCE, 'question-stays-on-primary'],
+  [CONCERN_SOURCE, 'concern-stays-on-primary'],
+]);
 
 // Node eligibility (filtered pipeline dirs only): work this node may take. By default plain manual work: not stacked hub pieces, not
 // non-manual sources, not tasks filed for another repo. Premium tasks (premiumPriority true) are refused when skipPremium is on (AGENT_MANAGER_NODE_SKIP_PREMIUM, default off). Two settings widen it (owner decision 2026-11-16, to
@@ -258,7 +266,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const { pipelineDir, file, record } = found;
     if (record.leasedTo && record.leasedTo !== claimant) { giveBack('leased-to-another-node'); continue; }
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
-    if (record.source === QUESTION_SOURCE) { giveBack('question-stays-on-primary'); continue; }
+    if (NEVER_OFFERED.has(record.source)) { giveBack(NEVER_OFFERED.get(record.source)); continue; }
     if (skipPremium && record.premiumPriority === true) { giveBack('premium-skipped'); continue; }
     if (cloudOnly && record.pinnedWorker !== claimant && pastCloudCap(record)) { giveBack('past-cloud-pass-cap'); continue; }
     if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(record, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) { giveBack('not-eligible-for-node'); continue; }
@@ -375,8 +383,8 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
         if (!task || typeof task !== 'object') continue;
         const taskId = name.replace(/\.json$/, '');
         if (seen.has(taskId)) continue;
-        if (task.source === QUESTION_SOURCE) {
-          skipped.push({ taskId, reason: 'question-stays-on-primary' });
+        if (NEVER_OFFERED.has(task.source)) {
+          skipped.push({ taskId, reason: NEVER_OFFERED.get(task.source) });
           continue;
         }
         // Deliberately before seen.add (not after the classes check): an ineligible copy in a filtered dir must not
