@@ -5,7 +5,62 @@
 // Nothing here calls /api/instances/<lane>/assign-task: that stops whatever the lane is running.
 
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
 const { find: ownerFind, update: ownerUpdate } = require('./queue-owner');
+
+// FF-47: the dedupe gate is a sibling repo's CLI. `check <json>` answers sighted (match, sighting already written) or file (no match); `filed <json>` records a filing.
+const DEDUPE_TIMEOUT_MS = 20000;
+function dedupeBin(env = process.env) {
+  return env.DEDUPE_GATE_BIN || path.resolve(__dirname, '..', '..', 'agent-manager-pipeline-ops', 'bin', 'dedupe-gate.js');
+}
+
+// One `node <bin> <cmd> <json>` call; returns the parsed last stdout line. Throws on timeout, non-zero exit or unreadable output.
+function defaultGate(bin, cmd, json) {
+  if (process.env.NODE_TEST_CONTEXT) throw new Error('no dedupe-gate calls in a test run: pass gate');
+  const out = execFileSync(process.execPath, [bin, cmd, json], { encoding: 'utf8', timeout: DEDUPE_TIMEOUT_MS });
+  return JSON.parse(String(out).trim().split('\n').pop());
+}
+
+function defaultFileTask(input, opts) {
+  return require('./queue-adhoc-task.js').queueAdhocTask(input, opts);
+}
+
+// The draft must carry every field the filing text needs. Returns a refusal reason, or null.
+const FIX_TEXT_FIELDS = ['seen', 'cost', 'wanted', 'check', 'repo', 'title'];
+function fixProblem(fix) {
+  if (!fix || typeof fix !== 'object') return 'no fix draft (do.fix) given';
+  const missing = FIX_TEXT_FIELDS.find((k) => typeof fix[k] !== 'string' || !fix[k].trim());
+  if (missing) return `fix.${missing} is required`;
+  if (!Array.isArray(fix.keys) || fix.keys.length < 2 || !fix.keys.every((k) => typeof k === 'string' && k.trim())) return 'fix.keys needs two or more phrases';
+  return null;
+}
+
+// True when the draft's repo is the registered project's repo (same full path or same folder name).
+function sameRepo(repo, projectRoot) {
+  if (!projectRoot) return false;
+  return path.resolve(repo) === path.resolve(projectRoot) || path.basename(repo) === path.basename(projectRoot);
+}
+
+function fixRawText(fix, blockedId) {
+  const where = fix.where ? `WHERE: ${fix.where}\n` : '';
+  return `Repo: ${fix.repo}.\nSEEN: ${fix.seen}\nCOST: ${fix.cost}\nWANTED: ${fix.wanted}\nCHECK: ${fix.check}\n${where}`
+    + `BLOCKS: ${blockedId}, a critical task stalled behind this fault.`;
+}
+
+function defaultProjects() {
+  return require('./pool-projects.js').registeredProjects();
+}
+
+// FF-47: the queue that owns fix.repo. The stalled task's own repo uses its own pipeline; any other repo uses the registered project whose label, repoRoot or folder name is fix.repo. Null when nobody owns it. Looked up before any search.
+function ownerQueueFor(repo, { project, pipelineDir, projects }) {
+  if (pipelineDir && sameRepo(repo, project)) return { pipelineDir, domainsPath: path.join(pipelineDir, 'task-domains.json') };
+  let list;
+  try { list = projects() || []; } catch { return null; }
+  const hit = list.find((e) => e && e.pipelineDir && e.domainsPath && (e.label === repo || e.repoRoot === repo || (e.repoRoot && path.basename(e.repoRoot) === repo)));
+  return hit ? { pipelineDir: hit.pipelineDir, domainsPath: hit.domainsPath } : null;
+}
 
 const DASHBOARD_HOST = 'localhost';
 const REQUEST_TIMEOUT_MS = 60000;
@@ -62,11 +117,57 @@ async function call(request, method, pathAndQuery, payload) {
   return { ok: false, reason: String(reason) };
 }
 
-function actionRoutes({ text, project, pipelineDir, request = defaultRequest, find: findRecord = ownerFind, update: updateRecord = ownerUpdate } = {}) {
+function actionRoutes({ text, project, pipelineDir, request = defaultRequest, find: findRecord = ownerFind, update: updateRecord = ownerUpdate, fix, gate = defaultGate, fileTask = defaultFileTask, ownerQueue, projects = defaultProjects } = {}) {
   const enc = encodeURIComponent;
   const hasText = typeof text === 'string' && text.trim() !== '';
   const noText = { ok: false, reason: 'no text to send' };
   const pin = (task, { reason } = {}) => call(request, 'POST', '/api/work-queue/pin', { id: task.id, number: 1, note: reason });
+
+  // FF-47: files one premium, red friction task for a fault behind the stalled task. The gate searches first: a match gets a sighting and no second filing.
+  // A search that does not answer (or no owning queue) files nothing and returns the draft, so the question goes up with it. Never throws.
+  const fileFix = async (task, { by } = {}) => {
+    const problem = fixProblem(fix);
+    if (problem) return { ok: false, reason: problem, draft: fix || null };
+    // The owner is looked up BEFORE the search, so a repo nobody owns leaves no sighting.
+    const queue = ownerQueue || ownerQueueFor(fix.repo, { project, pipelineDir, projects });
+    if (!queue || !queue.domainsPath || !fs.existsSync(queue.domainsPath)) {
+      return { ok: false, reason: `no registered queue owns repo ${fix.repo}; nothing filed`, draft: fix };
+    }
+    const bin = dedupeBin();
+    const payload = { kind: 'workaround', where: fix.where || '', repo: fix.repo, keys: fix.keys, title: fix.title, whatSeen: fix.seen, by, blocksWork: true };
+    const noAnswer = (why) => ({ ok: false, reason: `dedupe search did not answer (${why}); nothing filed`, draft: fix });
+    let answer;
+    try {
+      answer = gate(bin, 'check', JSON.stringify(payload));
+    } catch (err) {
+      return noAnswer(err.message);
+    }
+    if (!answer || typeof answer !== 'object' || answer.error) return noAnswer((answer && answer.error) || 'unreadable output');
+    if (answer.action === 'sighted' && answer.taskId) return { ok: true, sighted: answer.taskId };
+    if (answer.action !== 'file' || typeof answer.fingerprint !== 'string') return noAnswer(`unexpected answer ${JSON.stringify(answer.action)}`);
+
+    let record;
+    try {
+      ({ record } = fileTask({
+        title: fix.title,
+        promptContext: { rawText: fixRawText(fix, task.id) },
+        domain: 'adhoc',
+        kind: 'friction',
+        blocks: [task.id],
+        severity: 'red',
+        premiumPriority: true,
+        premiumSetBy: 'source',
+      }, queue));
+    } catch (err) {
+      return { ok: false, reason: `not filed: ${err.message}`, draft: fix };
+    }
+    try {
+      gate(bin, 'filed', JSON.stringify({ ...payload, fingerprint: answer.fingerprint, taskId: record.id }));
+    } catch (err) {
+      return { ok: true, taskId: record.id, recordNote: `dedupe-gate did not record the filing: ${err.message}` };
+    }
+    return { ok: true, taskId: record.id };
+  };
 
   return {
     answer: async (task) => (hasText
@@ -77,6 +178,7 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
       : noText),
     pin,
     'give-to-idle-lane': pin,
+    'file-fix': fileFix,
     premium: async (task) => call(request, 'POST', `/api/task-anywhere/${enc(task.id)}/premium-priority`, { project, premium: true }),
     // Adds one entry to the record's history and keeps the old ones. false when the record is gone or cannot be written. Never throws.
     appendHistory(taskId, event, fields = {}) {

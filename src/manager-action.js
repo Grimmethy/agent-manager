@@ -1,12 +1,12 @@
 'use strict';
 
-// FF-39: the dev manager's five critical-stall actions. Each is carried out through a route that is injected by the caller and recorded
+// FF-39: the dev manager's critical-stall actions. FF-47 adds file-fix: file one premium, red fix task in the repo that owns the fault, naming the stalled task it blocks, after a dedupe-gate search (see src/manager-action-routes.js). Each is carried out through a route that is injected by the caller and recorded
 // on the task's history with who did it and why. This module never edits a queue file: routes do the work, appendHistory records it.
 // The closed list below is the only limit. Anything else is refused by name, and so is every ownerOnlyKinds entry in src/chain.json.
 
 const { readChain, isOwnerOnly } = require('./chain');
 
-const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium'];
+const ACTIONS = ['answer', 'correction', 'pin', 'give-to-idle-lane', 'premium', 'file-fix'];
 const REFUSED_NAMES = ['merge', 'discard', 'archive', 'add-critical', 'clear-critical', 'switch-lane-on'];
 
 // Refusal counts keyed on task id plus action, so one refused case does not hide another task's case.
