@@ -39,6 +39,7 @@ const { workerNode } = require('./node-affinity.js');
 const { rankPriorityResolved } = require('./rank-priority.js');
 const { dispatchClaimNext, dispatchRelease } = require('./dispatch-claim.js');
 const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
+const { overCap } = require('./cloud-pass-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
 
 // Node eligibility (filtered pipeline dirs only): work this node may take. By default plain manual work: not stacked hub pieces, not
@@ -179,6 +180,10 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   const allowedSources = filterSources(env);
   const stackedAllowed = allowStackedFrom(env);
   const skipPremium = skipPremiumFrom(env);
+  // AGENT_MANAGER_NODE_CLOUD_ONLY (comma separated node ids, read from the registry's env): a claimant listed there has only cloud lanes, so it is not lent a task past the
+  // cloud pass cap (src/cloud-pass-cap.js overCap). A task stamped for the claimant (pinnedWorker) is still lent. Unreadable pass count -> not over, lent as today.
+  const cloudOnly = splitList(env.AGENT_MANAGER_NODE_CLOUD_ONLY).includes(claimant);
+  const pastCloudCap = (record) => { try { return overCap({ task: record, lane: { cloud: true }, env }).over; } catch (e) { return false; } };
   const readRecord = (taskId) => {
     for (const dir of pipelineDirs) {
       const f = findRecordFile(dir, taskId);
@@ -206,6 +211,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     if (record.pinnedWorker && record.pinnedWorker !== claimant) { giveBack('pinned-to-another-worker'); continue; }
     if (record.source === QUESTION_SOURCE) { giveBack('question-stays-on-primary'); continue; }
     if (skipPremium && record.premiumPriority === true) { giveBack('premium-skipped'); continue; }
+    if (cloudOnly && record.pinnedWorker !== claimant && pastCloudCap(record)) { giveBack('past-cloud-pass-cap'); continue; }
     if (filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(record, { pipelineDir, domains: allowedDomains, sources: allowedSources, allowStacked: stackedAllowed, skipPremium })) { giveBack('not-eligible-for-node'); continue; }
     if (nodeBlockedCount(record, claimant) >= MAX_NODE_BLOCKS) { giveBack('node-blocked-twice'); continue; }
     if (Array.isArray(classes) && !classes.includes(taskClassOf(record))) { giveBack('class-not-offered'); continue; }

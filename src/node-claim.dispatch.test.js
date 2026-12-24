@@ -303,3 +303,43 @@ test('a question is never leased to a node, even when stamped for it: the next t
     assert.deepEqual(listLeases(w.env).map((l) => l.taskId), ['t2']);
   } finally { w.restore(); }
 });
+
+// --- cloud pass cap on the dispatch branch: a node whose lanes are all cloud is not lent a task past the cap ---
+
+const AT_CAP = { draftAttempts: [{ implement: {} }, { implement: {} }, { implement: {} }] };
+
+test('cloud-only node: a task at the cloud pass cap is skipped with past-cloud-pass-cap and the next entry is lent', () => {
+  const w = world(['t1', 't2'], { t1: AT_CAP, t2: { draftAttempts: [{ implement: {} }] } });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 't2');
+    assert.deepEqual(skipped, [{ taskId: 't1', reason: 'past-cloud-pass-cap' }]);
+  } finally { w.restore(); }
+});
+
+test('cloud-only node: a task below the cloud pass cap is lent', () => {
+  const w = world(['t1'], { t1: { draftAttempts: [{ implement: {} }, { implement: {} }] } });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    assert.equal(claim(w).task.id, 't1');
+  } finally { w.restore(); }
+});
+
+test('cloud-only node with the cap switched off: a task at the cap is lent as today', () => {
+  const w = world(['t1'], { t1: AT_CAP });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  w.env.AGENT_MANAGER_CLOUD_MAX_IMPLEMENT_PASSES = 'off';
+  try {
+    assert.equal(claim(w).task.id, 't1');
+  } finally { w.restore(); }
+});
+
+test('cloud-only node: a task stamped for it (carry) is lent even at the cloud pass cap', () => {
+  const w = world(['t1'], { t1: { ...AT_CAP, pinnedWorker: 'node-a' } });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    assert.equal(claim(w).task.id, 't1');
+  } finally { w.restore(); }
+});
