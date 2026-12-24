@@ -35,7 +35,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { verifyToken, loadNodes } = require('./node-registry.js');
-const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord } = require('./review-package.js');
+const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord, isRecordedResult } = require('./review-package.js');
 const { findRecordFile } = require('./lend-task.js');
 const { leaseFor, returnLease, recordEvent } = require('./lease-ledger.js');
 const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
@@ -152,6 +152,18 @@ function nodePipelineDirs(env) {
 // A STOP record (isStopRecord: the node stopped on an open question, no diff) is filed in queue/needs-clarification/ instead, keeps its needsClarification and
 // adhocResolution, gets no needs-review status and a node-stop-received history entry naming the node and the reason.
 function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
+  if (isRecordedResult(pkg.record)) {
+    // A recorded result (terminalDisposition 'recorded', no diff): nothing to review, so it closes in queue/done/ with the handler's detail as its history line.
+    const closed = { ...pkg.record, fromNode: pkg.nodeId };
+    delete closed.leasedTo;
+    const detail = typeof pkg.handlerDetail === 'string' ? pkg.handlerDetail : `recorded on ${pkg.nodeId}`;
+    closed.history = [...(Array.isArray(closed.history) ? closed.history : []), { stage: 'node-result-recorded', at: new Date(atMs).toISOString(), detail }];
+    const doneDir = path.join(pipelineDir, 'queue', 'done');
+    fs.mkdirSync(doneDir, { recursive: true });
+    writeJsonAtomicSync(path.join(doneDir, path.basename(originalFile)), closed);
+    fs.unlinkSync(originalFile);
+    return;
+  }
   const stop = isStopRecord(pkg.record);
   const draft = stop ? { ...pkg.record, fromNode: pkg.nodeId } : { ...pkg.record, fromNode: pkg.nodeId, status: 'needs-review' };
   delete draft.leasedTo;
