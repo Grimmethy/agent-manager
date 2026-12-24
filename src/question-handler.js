@@ -35,7 +35,7 @@ const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 // The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
 const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
 // FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
-const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits.';
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -220,7 +220,7 @@ function usableDo(reply) {
 // A refused or failed action moves the question up one step, with the action and the refusal, and the action wanted as the recommendation.
 function refusedUp(task, by, wanted, why) {
   const holder = task.question.holder;
-  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}` }, { by });
+  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}${wanted.fix ? `; draft: ${JSON.stringify(wanted.fix)}` : ''}` }, { by });
   return outcomeOf(task, holder, 'passed-up');
 }
 
@@ -230,7 +230,7 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   let result;
   try {
     const makeRoutes = ctx.actionRoutes || require('./manager-action-routes.js').actionRoutes;
-    const routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir });
+    const routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
     result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind } }, action: wanted.action, reason: wanted.reason, by }, routes);
   } catch (e) {
     return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
