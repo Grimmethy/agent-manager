@@ -31,8 +31,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## task
 
-- `python/dashboard/routes/task.py` -- A Flask blueprint module for task routes that defines requeue feedback cleaning, apply-only failure checks, project registry lookups, and request-scoped queue directory resolution.
-- `python/dashboard/routes/task_amend.py` -- Flask routes for amending blocked or clarification-needed tasks, correcting pending acceptance criteria, and inserting pieces into a hub.
+- `python/dashboard/routes/task.py` -- Defines a Flask blueprint with helpers to clean requeue feedback, check apply-stage failures, and resolve registered project entries.
+- `python/dashboard/routes/task_amend.py` -- This Flask blueprint file defines routes for amending blocked or needs-clarification tasks, correcting acceptance criteria on pending tasks, and inserting pieces into a hub, with helper functions for formatting and saving those changes.
 - `python/dashboard/routes/task_anywhere_1_more.py` -- Flask blueprint with routes that find a task by ID across project queue directories and loads design-decision reasons from JSON.
 - `python/dashboard/routes/task_anywhere_other_pipelines.py` -- Flask endpoint that lists queued tasks (pending and adhoc states) from every registered pipeline except the active one, read-only.
 
@@ -43,8 +43,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/test_critical_state_clear.py` -- Unit tests for the critical-state Flask routes, checking that GET /api/critical passes through items and suggestions, and that POST /api/critical/clear returns 400 without calling the CLI when the id is missing or flag-like.
 - `python/dashboard/routes/test_instances.py` -- Unit tests for the pin-lane and unpin-lane '/api/instances' Flask routes, covering success, duplicate-pin, missing-ID, and unknown-instance cases.
 - `python/dashboard/routes/test_nav_usage.py` -- Tests for the tab usage store in routes/nav_usage.py, covering seven-day roll-off, atomic writes, corrupt-file recovery, concurrent posts, and restart persistence.
+- `python/dashboard/routes/test_requeue_continuation.py` -- Unit tests for a plan_blocked_requeue function, checking how agentic continuation fields, partial diffs, operator feedback, and fresh-restart history are carried or discarded when requeuing a blocked task.
 - `python/dashboard/routes/test_task.py` -- Unit tests for the dashboard's needs-clarification answer flow, checking that answered tasks move to adhoc/ with the answer recorded and that invalid requests return errors.
 - `python/dashboard/routes/test_unlaunched_workers.py` -- Contains unittest tests for the GET /api/workers/unlaunched route, mocking subprocess.run for success, nonzero exit, and unparseable output cases.
+- `python/dashboard/routes/test_verdict_supersede.py` -- Tests state that a merge verdict may not silently replace a standing needs-work or hold on the same commit.
 
 ## worker
 
@@ -57,24 +59,24 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/adhoc_project_merge.py` -- Pure helper that merges adhoc task rows across registered projects, tags each with its project and repo, deduplicates them, and applies a project filter.
 - `python/dashboard/routes/benchmark.py` -- Flask blueprint of benchmark API routes for the dashboard: listing test cases with per-case best/worst model stats, listing Ollama models, and starting benchmark runs.
 - `python/dashboard/routes/brain_dump.py` -- Flask blueprint of JSON API routes for the Brain Dump tab, filtering human-captured notes and machine-raised findings by status.
-- `python/dashboard/routes/branch_verdicts.py` -- Flask endpoint that records a verdict (merge/discard recommendation) for an unmerged agent branch, validating the request, checking the branch exists, and writing the verdict without merging or discarding anything.
-- `python/dashboard/routes/capability.py` -- Flask blueprint that serves read-only capability-scorecard and atomizer-attempt APIs by shelling out to Node scripts, plus the atomizer page route.
+- `python/dashboard/routes/branch_verdicts.py` -- A Flask blueprint module that defines a POST endpoint at /api/git/branches/<branch>/verdict, which records a verdict for an unmerged branch by validating the request body, checking the branch against the listed or origin branches, and storing it through a verdict store, while noting it never merges or discards.
+- `python/dashboard/routes/capability.py` -- Flask routes module that serves a per-(source, model) capability scorecard and task-atomizer attempts by running Node scripts via subprocess, plus an atomizer HTML page.
 - `python/dashboard/routes/chat.py` -- Flask blueprint of chat API routes for the dashboard: loads, starts, injects messages into, and sends turns for a human-only system-wide chat session.
 - `python/dashboard/routes/claude_settings.py` -- Flask blueprint that exposes dashboard API endpoints for reading and writing Claude settings, the write-only OAuth token, and usage info.
 - `python/dashboard/routes/concepts.py` -- Flask blueprint of JSON API routes for the dashboard's concept registry, including ghost-telemetry audit, create, shelve, and reopen endpoints.
 - `python/dashboard/routes/concerns.py` -- The file is a Flask Python module that serves a concerns tab and a waiting-questions page, delegating concern and question state changes to Node CLI scripts via subprocess.
 - `python/dashboard/routes/context_worker.py` -- Its Flask blueprint serves the Workers-tab payload for the three context workers (map, memory, impact), reading their ledgers and on/off markers and writing only the Turn-off switch.
-- `python/dashboard/routes/critical_state.py` -- A Flask blueprint that serves GET and POST routes for a critical items list of up to five tasks or features, delegating the rules to src/critical-state.js via node.
+- `python/dashboard/routes/critical_state.py` -- The file is a Flask blueprint that exposes GET and POST routes for a critical items list of up to five tasks or features, with owner-only adds and clear routes that call src/critical-state.js through node.
 - `python/dashboard/routes/deep_dive.py` -- Backend Flask blueprint that serves the dashboard's deep-dive API, listing scouted project-search leads and their clone and review progress for the active project.
 - `python/dashboard/routes/discovery.py` -- Serves the Discovery tab's '/api/discovery' endpoint, returning arch_discovery community coverage, queued discovery tasks, and produced AC-N candidates in one response.
 - `python/dashboard/routes/embedded_tools.py` -- Proxies the TokenFold stats endpoint and supplies embed URLs for the PromptForge, AdForge, and ScriptForge dashboard tools.
 - `python/dashboard/routes/event_stream.py` -- The file is the dashboard's server-sent-event route, /api/stream, which pushes change notifications to the browser through a set of sampled and file-watched sources.
-- `python/dashboard/routes/failures.py` -- Flask blueprint that serves the Failures dashboard tab by reading failure causes through a Node CLI and caching the results.
+- `python/dashboard/routes/failures.py` -- Flask blueprint serving a cached JSON failures list, refreshed in the background by a Node CLI.
 - `python/dashboard/routes/feature_rank.py` -- Flask blueprint exposing GET and POST /api/feature-rank endpoints that read and replace the owner's Feature Forge ranking by delegating the rules to a Node script.
 - `python/dashboard/routes/hardware.py` -- Flask blueprint that proxies hardware-stats and watch-config requests to whichever plugin is active in the "hardware-tab" slot of plugins.json.
 - `python/dashboard/routes/held_hub_actions.py` -- Flask blueprint with routes to retire a held hub piece, merge built pieces, or discard a held hub's branch, recording history for each action.
 - `python/dashboard/routes/hygiene.py` -- Serves the Hygiene tab's read-only view of the active project's hygiene backlog, joining scanner findings, candidates, tasks, and a rough model-time estimate.
-- `python/dashboard/routes/instances.py` -- Defines a Flask blueprint whose /api/instances route lists worker heartbeat status, with a lane-metadata helper.
+- `python/dashboard/routes/instances.py` -- The file is a Flask blueprint module with a 'lane_fields_for' helper and an '/api/instances' route that lists worker heartbeat files and adds offline placeholders for expected instances.
 - `python/dashboard/routes/internal_chat.py` -- Loopback-only internal API routes that let the standalone Chat plugin call this dashboard for roots, preempt, reserve, and local-turn operations instead of touching the repo's filesystem directly.
 - `python/dashboard/routes/job_types.py` -- It defines the Flask routes for the dashboard's job-types pages, including the Pipeline Map API that builds a live topology of task sources from 'task-sources.js'.
 - `python/dashboard/routes/lane_idle.py` -- Flask route that serves lane idle meter rows by running the Node script scripts/lane-idle-meter.js per request and returning its JSON.
@@ -86,9 +88,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/routes/owner_holds.py` -- Builds one dashboard list of everything waiting on the owner, aggregated from workers' ledgers, awaiting-confirm tasks, hub gates, and dry-run switches.
 - `python/dashboard/routes/pause.py` -- Flask blueprint of routes that read, set, and clear machine- or system-wide pause markers via the worker-switch module.
 - `python/dashboard/routes/plugin_proxy.py` -- Generic Flask reverse proxy that forwards a slotted plugin's HTTP API under '/api/plugins/<name>/proxy/', streaming SSE responses and buffering ordinary JSON requests.
-- `python/dashboard/routes/plugins.py` -- Flask blueprint of API routes for the dashboard's plugins tab, handling listing, enabling/disabling, adding, and installing plugins via a manifest.
+- `python/dashboard/routes/plugins.py` -- This Flask blueprint file defines routes for listing, toggling, and adding plugins, and its install route's docstring is cut off mid-sentence.
 - `python/dashboard/routes/project.py` -- This Flask blueprint exposes the dashboard's project endpoints for checking status, starting graph builds, and syncing the checked-out git branch with its origin.
 - `python/dashboard/routes/reports.py` -- Flask blueprint module that serves the dashboard's read-only API for listing and fetching scheduled Markdown reports stored under SECOND_BRAIN_DIR.
+- `python/dashboard/routes/requeue_continuation.py` -- Python module with a helper that plans a manual requeue of a blocked task, deciding which continuation fields and history entries to keep based on whether the requeue is fresh and whether a partial diff exists.
 - `python/dashboard/routes/required_plugins.py` -- Dashboard API endpoint that runs the Node required-plugins check and returns its result as JSON, degrading to an error response on failure.
 - `python/dashboard/routes/schedule.py` -- Flask blueprint that serves the Schedule tab, shelling out to src/schedule-view.js to read schedule.json and its run ledger, read-only.
 - `python/dashboard/routes/second_brain.py` -- Flask blueprint with API routes that look up task status for second-brain vault notes and start or check discussion sessions.

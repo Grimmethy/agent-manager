@@ -34,7 +34,7 @@ function fake(readings) {
 }
 
 test('supervise: a command with no output and no I/O across one window is ended as stuck', async () => {
-  const f = fake(['100']);
+  const f = fake([{ pids: [7], wrote: 100 }]);
   f.tick();
   assert.deepEqual(f.child.kills, []);
   f.tick();
@@ -45,18 +45,51 @@ test('supervise: a command with no output and no I/O across one window is ended 
 });
 
 test('supervise: output or I/O each keep a command going', async () => {
-  const moving = fake(['1', '2', '3', '4']);
+  const moving = fake([{ pids: [1], wrote: 0 }, { pids: [1, 2], wrote: 0 }, { pids: [1, 2, 3], wrote: 0 }, { pids: [1], wrote: 0 }]);
   for (let i = 0; i < 4; i += 1) moving.tick();
   assert.deepEqual(moving.child.kills, []);
   moving.child.emit('close', 0);
   assert.equal(await moving.done, 0);
-  const f = fake(['100']);
+  const f = fake([{ pids: [7], wrote: 100 }]);
   for (let i = 0; i < 4; i += 1) { f.child.stdout.emit('data', 'a'); f.tick(); }
   assert.deepEqual(f.child.kills, []);
   f.child.emit('close', 3);
   assert.equal(await f.done, 3);
   assert.equal(f.out(), 'aaaa');
   assert.equal(f.err(), '');
+});
+
+test('supervise: a tree whose only change per window is the same small timer read and write is ended as stuck', async () => {
+  const f = fake([{ pids: [1, 2], wrote: 16 }, { pids: [1, 2], wrote: 32 }, { pids: [1, 2], wrote: 48 }]);
+  f.tick();
+  f.tick();
+  assert.deepEqual(f.child.kills, ['SIGKILL']);
+  f.child.emit('close', null);
+  assert.equal(await f.done, 124);
+});
+
+test('supervise: a window with a new pid does not end the run', async () => {
+  const f = fake([{ pids: [1], wrote: 0 }, { pids: [1, 2], wrote: 0 }, { pids: [1, 3], wrote: 0 }]);
+  for (let i = 0; i < 3; i += 1) f.tick();
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
+});
+
+test('supervise: a window with an 8192-byte write does not end the run', async () => {
+  const f = fake([{ pids: [1], wrote: 0 }, { pids: [1], wrote: 8192 }, { pids: [1], wrote: 16384 }]);
+  for (let i = 0; i < 3; i += 1) f.tick();
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
+});
+
+test('supervise: a window with printed output does not end the run', async () => {
+  const f = fake([{ pids: [1], wrote: 5 }]);
+  for (let i = 0; i < 3; i += 1) { f.child.stdout.emit('data', 'x'); f.tick(); }
+  assert.deepEqual(f.child.kills, []);
+  f.child.emit('close', 0);
+  assert.notEqual(await f.done, 124);
 });
 
 test('readProgress: reads a process and its children, and refuses pid 1 and unreadable pids', () => {
@@ -135,7 +168,7 @@ test('a silent drafting command that only uses the processor is stuck; one that 
     const printing = draft('for i in 1 2 3 4 5; do end=$((SECONDS+1)); while [ $SECONDS -lt $end ]; do :; done; echo case-$i; done | tail -n 2');
     assert.equal(printing.exitCode, 0, JSON.stringify(printing));
     assert.match(printing.stdout, /case-5/);
-    const writing = draft('for i in $(seq 10); do echo x >> f; sleep 0.5; done; echo done');
+    const writing = draft('for i in $(seq 10); do head -c 8192 /dev/zero >> f; sleep 0.5; done; echo done');
     assert.equal(writing.exitCode, 0, JSON.stringify(writing));
   });
 });

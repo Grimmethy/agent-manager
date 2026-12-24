@@ -1,6 +1,9 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { dropGitWriteCriteria } = require('./lib/git-ownership.js');
+const { frameworkAvailability } = require('./lib/test-framework.js');
 
 // Per-task acceptance criteria for adhoc tasks (2026-09-04) -- component 2 of the "plan
 // mode" port. A task can carry an explicit "definition of done"; when it doesn't, the plan
@@ -25,9 +28,108 @@ function normalizeList(value) {
   return items.filter(Boolean).map((s) => s.slice(0, MAX_CRITERION_CHARS)).slice(0, MAX_CRITERIA);
 }
 
+// Plan-time invented-identifier guard (HUB0749). A backticked identifier in a plan's
+// CRITERIA: bullet must be named in the request, in the plan's own steps, or exist in the
+// repo. If it is in none of them, the plan invented it: the bullet is tagged 'invented
+// identifier' (that name's backticks removed). A bullet is never dropped here, and its
+// original text comes back in `invented` for the caller's advisory. Lookups are read-only
+// git (grep / ls-files) through execFileSync with no shell and a time limit.
+const { execFileSync } = require('child_process');
+const INVENTED_TAG = 'invented identifier';
+const INVENTED_HINT = 'not in the request, the plan steps or the repo; meet the intent with the real name';
+const INVENTED_LOOKUP_TIMEOUT_MS = 5000;
+const CHECKABLE_TOKEN_RE = /^[A-Za-z0-9_$./@-]+$/;
+const BARE_LITERAL_RE = /^(?:true|false|null|undefined|NaN|-?[0-9]+(?:[.][0-9]+)?)$/;
+
+function isWordChar(ch) { return /[A-Za-z0-9_$]/.test(ch); }
+
+// True when token occurs in text as a whole identifier (no word character touching either side).
+function mentionedIn(text, token) {
+  if (!text || !token) return false;
+  if (token.includes('/')) return text.includes(token);
+  let from = 0;
+  for (;;) {
+    const i = text.indexOf(token, from);
+    if (i < 0) return false;
+    if (!isWordChar(text.charAt(i - 1)) && !isWordChar(text.charAt(i + token.length))) return true;
+    from = i + 1;
+  }
+}
+
+// Default lookup for a repo root: the token must occur in the tracked files (git grep -F:
+// literal, no regex), or, when it holds a slash, be a tracked path (git ls-files). A slash
+// does not make it a path: `application/json` and `origin/master` are found by the grep.
+// git grep exits 1 for no match; any other failure throws to the caller.
+function defaultIsInRepo(repoRoot) {
+  const execOpts = { encoding: 'utf8', timeout: INVENTED_LOOKUP_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] };
+  return (token) => {
+    try {
+      execFileSync('git', ['-C', repoRoot, 'grep', '-q', '-F', '-e', token], execOpts);
+      return true;
+    } catch (e) {
+      if (!e || e.status !== 1) throw e;
+    }
+    // ls-files refuses a path outside the repo (exit 128), so such a token is not looked up.
+    if (!token.includes('/') || token.split('/').includes('..')) return false;
+    return execFileSync('git', ['-C', repoRoot, 'ls-files', '--', token], execOpts).trim().length > 0;
+  };
+}
+
+function inventedLookup(o) {
+  if (typeof o.isInRepo === 'function') return o.isInRepo;
+  if (typeof o.repoRoot === 'string' && o.repoRoot) return defaultIsInRepo(o.repoRoot);
+  return null;
+}
+
+// A token is known when the request names it or the lookup finds it. A dotted name
+// (obj.fn) is also known when its last segment is.
+function isKnownToken(token, requestText, lookup) {
+  if (mentionedIn(requestText, token) || lookup(token)) return true;
+  if (token.includes('/') || !token.includes('.')) return false;
+  const last = token.split('.').pop();
+  return Boolean(last) && (mentionedIn(requestText, last) || lookup(last));
+}
+
+// criteria: string[] (plan bullets). opts: { requestText, isInRepo, repoRoot }.
+// Returns { criteria, invented }: as many criteria as came in, and in invented the ORIGINAL
+// text of every one that was tagged. With no lookup (no isInRepo, no repoRoot) the list comes back
+// untouched. A throwing lookup also leaves it untouched and sets `skipped` to the message.
+function tagInventedIdentifiers(criteria, opts) {
+  const o = opts || {};
+  const list = Array.isArray(criteria) ? criteria : [];
+  const lookup = inventedLookup(o);
+  if (!lookup) return { criteria: list, invented: [] };
+  const requestText = typeof o.requestText === 'string' ? o.requestText : '';
+  const cache = new Map();
+  const cached = (t) => {
+    if (!cache.has(t)) cache.set(t, lookup(t) === true);
+    return cache.get(t);
+  };
+  try {
+    const out = [];
+    const invented = [];
+    for (const c of list) {
+      const unknown = [];
+      for (const m of String(c).matchAll(/`([^`]+)`/g)) {
+        const t = m[1].trim();
+        if (!CHECKABLE_TOKEN_RE.test(t) || t.startsWith('-') || t.startsWith('/') || BARE_LITERAL_RE.test(t)) continue;
+        if (!unknown.includes(t) && !isKnownToken(t, requestText, cached)) unknown.push(t);
+      }
+      if (!unknown.length) { out.push(c); continue; }
+      invented.push(c);
+      let plain = String(c);
+      for (const t of unknown) plain = plain.split('`' + t + '`').join(t);
+      out.push('[' + INVENTED_TAG + ': ' + unknown.join(', ') + ' (' + INVENTED_HINT + ')] ' + plain);
+    }
+    return { criteria: out, invented };
+  } catch (e) {
+    return { criteria: list, invented: [], skipped: String((e && e.message) || e) };
+  }
+}
+
 // Trailing "CRITERIA:" block in the plan text -> the bullets under it (until a blank line
 // or EOF). Tolerates `- `, `* `, `1. `, `1) ` bullets.
-function parseCriteriaBlock(planText) {
+function parseCriteriaBullets(planText) {
   const text = String(planText || '');
   const m = text.match(/^\s*CRITERIA:\s*$/im);
   if (!m) return [];
@@ -35,11 +137,42 @@ function parseCriteriaBlock(planText) {
   const out = [];
   for (const line of rest) {
     if (!line.trim()) { if (out.length) break; else continue; }
+    // AFTER MERGE: lines are kept in the plan text for the human reviewer but are
+    // NOT criteria -- the draft sandbox cannot run them (no browser, no live service,
+    // no network). Mirrors the same contract as GIT_OWNERSHIP_RULE in lib/git-ownership.js.
+    // Handles both bare "AFTER MERGE: ..." and bullet-formatted "- AFTER MERGE: ..." / "1. AFTER MERGE: ...".
+    if (/^(?:[-*]|\d+[.)])?\s*AFTER MERGE:/.test(line.trim())) continue;
     const b = line.match(/^\s*(?:[-*]|\d+[.)])\s+(.+?)\s*$/);
     if (!b) { if (out.length) break; else continue; }
     out.push(b[1].trim());
   }
   return normalizeList(out);
+}
+
+// Plan CRITERIA: bullets -> strings. Without opts this is the plain parse; with opts the
+// invented-identifier guard (tagInventedIdentifiers) runs on the result.
+function parseCriteriaBlock(planText, opts) {
+  const bullets = parseCriteriaBullets(planText);
+  return opts ? tagInventedIdentifiers(bullets, opts).criteria : bullets;
+}
+
+// The plan text without the bullets of its CRITERIA: block. The block ends where parseCriteriaBullets ends it: at the first blank or non-bullet line after a bullet.
+function planTextOutsideCriteria(planText) {
+  const m = planText.match(/^\s*CRITERIA:\s*$/im);
+  if (!m) return planText;
+  const rest = planText.slice(m.index + m[0].length).split('\n');
+  let seen = false;
+  let end = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    if (/^\s*(?:[-*]|\d+[.)])\s+\S/.test(rest[i])) { seen = true; continue; }
+    if (seen) { end = i; break; }
+  }
+  return planText.slice(0, m.index) + '\n' + rest.slice(end).join('\n');
+}
+
+// True when that text holds more than a Principles section ('## Principles' and its 'P-n: answer' lines).
+function hasPlanSteps(text) {
+  return text.split('\n').some((l) => l.trim() && !/^\s*(?:#+\s*Principles\b|[-*]?\s*P-\d+\s*:)/i.test(l));
 }
 
 // File-path-shaped tokens found anywhere in a task's own edit-instruction prose (not
@@ -81,16 +214,66 @@ function dropSingleFileScopeContradictions(task, criteria) {
   return criteria.filter((c) => !SINGLE_FILE_SCOPE_RE.test(c));
 }
 
-// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null }
-function resolveAcceptanceCriteria(task) {
+// rewritePythonTestCriteria -- the plan model writes `python -m pytest <file>` by habit, but most repos here have no pytest (frameworkAvailability's
+// rule: declared or used). Such a criterion can never be met, so a backticked pytest command on a single .py file is rewritten to the same file under
+// unittest, run with the repo's .venv python when it has one, else python3. A plain `python(3) -m unittest` becomes `.venv/bin/python -m unittest` when
+// the repo has a .venv. Only text inside backticks is touched. Any doubt (no/unreadable repo root, flags, selectors, read failure) keeps the criterion.
+const PYTEST_CMD_RE = /^(?:python3?\s+-m\s+pytest|pytest)\s+([^\s:=-][^\s:=]*\.py)$/;
+const UNITTEST_CMD_RE = /^python3?\s+-m\s+unittest(\s.*)?$/;
+
+function rewritePythonTestCriteria(criteria, repoRoot) {
+  const list = Array.isArray(criteria) ? criteria : [];
+  try {
+    if (!repoRoot || typeof repoRoot !== 'string' || !fs.statSync(repoRoot).isDirectory()) return list;
+    const hasVenv = fs.existsSync(path.join(repoRoot, '.venv', 'bin', 'python'));
+    const interp = hasVenv ? '.venv/bin/python' : 'python3';
+    return list.map((c) => {
+      try {
+        return String(c).replace(/`([^`]+)`/g, (whole, cmd) => {
+          const t = cmd.trim();
+          const pm = PYTEST_CMD_RE.exec(t);
+          if (pm) {
+            const a = frameworkAvailability(repoRoot, pm[1], 'pytest');
+            return a && a.ok === false ? `\`${interp} -m unittest ${pm[1]}\`` : whole;
+          }
+          const um = UNITTEST_CMD_RE.exec(t);
+          if (um && hasVenv) return `\`.venv/bin/python -m unittest${um[1] || ''}\``;
+          return whole;
+        });
+      } catch { return c; }
+    });
+  } catch { return list; }
+}
+
+// task -> { criteria: string[], source: 'promptContext' | 'plan-derived' | null, invented?: string[], inventedSkipped?: string }.
+// opts.repoRoot (optional) enables the Python test-command rewrite and the invented-identifier
+// check (read-only git); opts.isInRepo (optional) replaces that git lookup. invented lists the
+// original text of each plan criterion that was tagged. The older filters (fix) run on the
+// original text, before the tag: a name moved into the tag must not make them drop a criterion.
+function resolveAcceptanceCriteria(task, opts = {}) {
+  const repoRoot = opts && opts.repoRoot;
+  const fix = (criteria) => rewritePythonTestCriteria(dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), repoRoot);
   const pc = (task && task.promptContext) || {};
   if (pc.acceptanceCriteria != null) {
     const criteria = normalizeList(pc.acceptanceCriteria);
-    if (criteria.length) return { criteria: dropGitWriteCriteria(dropSingleFileScopeContradictions(task, criteria)), source: 'promptContext' };
+    if (criteria.length) return { criteria: fix(criteria), source: 'promptContext' };
   }
-  const fromPlan = parseCriteriaBlock(task && (task.planResponse || task.lastGoodPlan));
-  if (fromPlan.length) return { criteria: dropGitWriteCriteria(dropSingleFileScopeContradictions(task, fromPlan)), source: 'plan-derived' };
-  return { criteria: [], source: null };
+  const planText = String((task && (task.planResponse || task.lastGoodPlan)) || '');
+  const fromPlan = parseCriteriaBullets(planText);
+  if (!fromPlan.length) return { criteria: [], source: null };
+  // opts.filterPlanCriteria (the draft step's sandbox filter) reads the criterion as the plan wrote it, before a tag changes the text.
+  const fixed = fix(fromPlan);
+  const criteria = opts && opts.filterPlanCriteria ? opts.filterPlanCriteria(fixed) : fixed;
+  const planOther = planTextOutsideCriteria(planText);
+  // A plan without steps (the named-change plan skip writes its CRITERIA block alone, with the
+  // principles) has nothing to check a name against: a name an earlier plan introduced would look invented.
+  if (!hasPlanSteps(planOther)) return { criteria, source: 'plan-derived' };
+  const requestText = [(task && task.title) || '', pc.rawText || '', planOther].map(String).join('\n');
+  const guard = tagInventedIdentifiers(criteria, { requestText, isInRepo: opts && opts.isInRepo, repoRoot });
+  const out = { criteria: guard.criteria, source: 'plan-derived' };
+  if (guard.invented.length) out.invented = guard.invented;
+  if (guard.skipped) out.inventedSkipped = guard.skipped;
+  return out;
 }
 
 // Parse tier 3's "Acceptance:" block out of its final summary.
@@ -199,4 +382,4 @@ function detectContradictoryLiteralAcceptance(task) {
   };
 }
 
-module.exports = { resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions };
+module.exports = { tagInventedIdentifiers, resolveAcceptanceCriteria, parseAcceptanceBlock, parseCriteriaBlock, normalizeList, MAX_CRITERIA, detectContradictoryLiteralAcceptance, declaredEditFiles, dropSingleFileScopeContradictions, rewritePythonTestCriteria };

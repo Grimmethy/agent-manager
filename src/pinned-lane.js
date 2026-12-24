@@ -376,6 +376,17 @@ function waitingOrWorkingPin(laneId, env = process.env) {
   return position === 'waiting' || position === 'working' ? pin : null;
 }
 
+// The task record of taskId in some lane's queue/drafting/<lane>/ (used by checkOnly only). null when none.
+function findDraftingTask(queueDir, taskId) {
+  let lanes = [];
+  try { lanes = fs.readdirSync(path.join(queueDir, 'drafting')); } catch { return null; }
+  for (const lane of lanes) {
+    const t = readJson(path.join(queueDir, 'drafting', lane, `${taskId}.json`));
+    if (t) return t;
+  }
+  return null;
+}
+
 // Operator assignment to a RUNNING lane (assign-task route): writes the lane's pin record only. The lane is already on, so it starts no gateway and flips no
 // switch; wasOnBeforePin keeps settlePin from switching it off when the task leaves. Refusals come back as { ok:false, reason } and nothing is written.
 // A repeat assignment of the SAME task to the same lane is accepted (it rewrites the record).
@@ -391,9 +402,11 @@ function assignRunningLane(taskId, laneId, opts = {}) {
   const existing = readPin(laneId, env);
   if (existing && existing.taskId !== taskId) return refuse(`${laneId} already has a pin for ${existing.taskId}`);
   if (!opts.queueDir) return refuse('queueDir is required');
-  const task = readJson(path.join(opts.queueDir, 'pending', `${taskId}.json`));
+  // checkOnly (the assign route's check, run before it relocates or kills anything): a task a lane has claimed is checked where it sits in that lane's drafting/.
+  const task = readJson(path.join(opts.queueDir, 'pending', `${taskId}.json`)) || (opts.checkOnly ? findDraftingTask(opts.queueDir, taskId) : null);
   if (!task) return refuse(`'${taskId}' is not in queue/pending/`);
   if (!claimableOnNode(task, env.AGENT_MANAGER_NODE_ID)) return refuse(`'${taskId}' is not claimable on this node`);
+  if (opts.checkOnly) return { ok: true, checked: true };
   const pin = { taskId, laneId, unit: null, queueDir: opts.queueDir, pipelineDir: path.dirname(opts.queueDir), gatewayStartedByPin: false, wasOnBeforePin: true, project: opts.project || null, pinnedAt: new Date((opts.now || Date.now)()).toISOString() };
   writeJsonAtomic(pinFile(laneId, env), pin);
   return { ok: true, pin };

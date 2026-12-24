@@ -6,7 +6,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## agent
 
 - `scripts/agent-manager-common-skip.test.js` -- Tests that verify the skip argument to the bash single-flight lock bypasses the Discuss-priority backoff, while non-skip calls still block.
-- `scripts/agent-manager-common.sh` -- This bash file defines shared helper functions for agent managers, including a best-effort task database mirror, per-model-call stats logging, dashboard-based model override lookup, GPU broker URL resolution, and an Ollama endpoint reachability check.
+- `scripts/agent-manager-common.sh` -- This bash file defines shared helper functions for agent managers, such as Ollama endpoint checks, model override lookups, and GPU broker URL resolution, which are sourced by several daemon scripts.
 
 ## apply
 
@@ -106,13 +106,15 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 - `scripts/lane-gpu-session.test.js` -- Tests that verify a lane records its heartbeat as paused during a GPU session and reloads its Ollama model afterward, using a stubbed curl.
 - `scripts/lane-idle-meter.js` -- Prints the lane idle meter's results as JSON, with daily rows per lane and a 7-day total per lane by default.
+- `scripts/lane-take-review-script.test.js` -- This Node test file checks that a script lane with AGENT_MANAGER_LANE_PROVIDER=script does not start a reviewer, using a fake runner and a node shim, and compares against a control lane that does start one.
 
 ## launch
 
 - `scripts/launch-loaded-sha.test.js` -- Tests that check the launch script records each lane's loaded sha exactly once, in the right place in the lane loop, without ever letting a failed write stop the launch.
+- `scripts/launch-ollama-proxy.test.js` -- This file is a Node.js test script that checks, as text without starting any process, that the ollama-proxy entry in scripts/launch.sh appears once between the queue-watchdog and plugin trigger pass entries and uses the pid-file start_bg guard instead of pgrep.
 - `scripts/launch-plugin-trigger-pass.test.js` -- Test file that checks the plugin trigger pass in scripts/launch.sh, which runs the watchdog helper once at startup, detached.
 - `scripts/launch-required-plugins.test.js` -- Tests that verify launch.sh refuses to start the pipeline daemons when a required plugin is missing or out of range, by running its real check block against fixture plugins.
-- `scripts/launch.sh` -- Starts the agent-manager dashboard and pipeline daemons as background processes, with GPU lease clearing, ComfyUI yield, and plugin checks.
+- `scripts/launch.sh` -- A bash launcher that starts the agent-manager dashboard and pipeline daemons as background processes, clears stale GPU and stopped-state markers, and yields the Forge GPU before starting.
 
 ## local
 
@@ -120,7 +122,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/local-worker-cloud-dial.test.js` -- This Node test file checks that the local worker script turns cloud lanes off via a cloud-agent dial count, using sandboxed real ticks and a bash harness.
 - `scripts/local-worker-cloud-plan-limit.test.js` -- Tests that a cloud worker lane holds itself (claims no tasks, heartbeats disabled with pass "planlimit") when its gateway reports a plan limit, and otherwise ticks normally.
 - `scripts/local-worker-cloud-review.test.js` -- This file is a Node.js test suite that runs a cloud worker's review-first tick in a temp sandbox with a fake review runner, checking when the runner is called and when the worker proceeds to draft.
-- `scripts/local-worker-dispatch.test.js` -- It's a Node test file that runs the local worker script in a sandbox to verify that a lane claims dispatch-queue entries in their own project rather than its home project.
+- `scripts/local-worker-dispatch.test.js` -- A Node.js test file that sets up sandboxed projects, a temp dispatch queue, and a lane process, then checks that a lane claims dispatched tasks in their own project rather than at home.
 - `scripts/local-worker-host-pause.test.js` -- It is a Node test file that checks a local worker pauses and returns drafts to pending/ uncounted when its model host is paused.
 - `scripts/local-worker-lane-off-release.test.js` -- Test file that checks a worker script returns a draft to pending/ without a failure count when its cloud lane was switched off mid-task, while other failures still count.
 - `scripts/local-worker-lane-rules.test.js` -- The file is a Node test suite that checks local-worker.sh reloads lanes.json lane rules each tick, without a restart, and skips re-reading when the file is unchanged.
@@ -132,7 +134,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/local-worker-recorded.test.js` -- Tests that verify how the local worker script files a draft result into the done, review, or blocked queue folders based on its recorded, blocked, and succeeded flags, plus deferUntil handling in the resume pass.
 - `scripts/local-worker-review.test.js` -- This Node test file checks that the cloud review-first gate runs a pending review before the local worker claims a new draft task, by running the worker tick against a fake review runner in a temporary sandbox.
 - `scripts/local-worker-task-sources-dedupe.test.js` -- It is a Node test file that checks how local-worker.sh dedupes task-sources.js runs per pipeline directory using a time-window stamp and lock.
-- `scripts/local-worker.sh` -- A bash script for an Ornith-worker daemon that claims drafts from pending/, invokes ornith-client to plan or implement them, and moves them to drafting/.
+- `scripts/local-worker.sh` -- A bash daemon script that claims draft tasks from a pending folder, runs an ornith-client node tool to plan or implement them, and handles single-tick and heartbeat modes.
 
 ## manifest
 
@@ -193,11 +195,18 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## queue
 
+- `scripts/queue-duplicates.test.js` -- Tests for a duplicate-task reconciler that run in temp directories, check that the newer copy is kept while the older is marked stale, and verify idempotency, sentinel preservation, single-copy no-ops, invalid-id errors, and missing-pipelineDir errors.
 - `scripts/queue-watcher-reconcile-detach.test.js` -- Test file that checks the queue watcher launches the brain-dump reconcile sweep detached and single-instance, not inline, by running the real launch line against a fake slow 'node'.
 - `scripts/queue-watcher-required-plugins.test.js` -- Tests that the queue-watcher script's required-plugins check runs correctly on each tick, reports unmet plugins as errors, and sits before the hub-tasks sweeps.
-- `scripts/queue-watcher-slow-detach.test.js` -- Tests that verify the queue-watcher's slow scripts (staleness flag, triage, fix-signature sweep) launch detached in the background so the watchdog tick never blocks on them.
+- `scripts/queue-watcher-slow-detach.test.js` -- A Node test file that runs queue-watcher.sh's real launch lines with a fake slow node and checks slow scripts start detached.
 - `scripts/queue-watcher-stale-report.test.js` -- Tests that the queue watcher's stale-task scan writes one small, non-duplicating report per stale task into a fixed log folder instead of copying whole records into new temp folders.
-- `scripts/queue-watcher.sh` -- A bash daemon that periodically checks whether draft queue items are progressing and are not stuck in a pending state after pickup.
+- `scripts/queue-watcher-stall-start.test.js` -- Test file that checks a stall-announcer listener is started once, first in dead_process_pass, using stand-in commands in temporary directories.
+- `scripts/queue-watcher.sh` -- A bash daemon script that periodically checks whether queued draft items are progressing, starts plugin watchdogs, heartbeat, and dead-process loops, and runs lane health probes.
+
+## readmit
+
+- `scripts/readmit-sweeps.sh` -- The script runs the branch-conflict and branch-defect re-admission sweeps for the active pipeline directory and, when enabled, for each pool project, skipping projects the gate reports as unchanged.
+- `scripts/readmit-sweeps.test.js` -- This file is a Node.js test suite that runs the readmit-sweeps.sh script against stub scripts in a temporary directory and checks the order and environment of the conflict and defect sweeps for the active project and pool projects.
 
 ## record
 
@@ -225,12 +234,13 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## review
 
+- `scripts/review-404.test.js` -- A Node.js test file that checks how the review runner handles HTTP 404 responses from the model URL, verifying that such failures leave the task in the review queue uncounted while other failures count.
 - `scripts/review-quality-report.js` -- Read-only Node.js script that prints a per-task-family review-quality table from the agent-manager pipeline's done, blocked, and approved queues over a configurable day window.
 - `scripts/review-quality-report.test.js` -- Tests for the review-quality report script, using node:test fixtures in temp directories to check vote, redraft, reversal, and empty-family counts.
 - `scripts/review-runner-claim.test.js` -- Tests that verify the per-item claim logic in scripts/review-runner.sh, so two review daemons can't process the same queue item at once, by running the shipped bash code directly.
 - `scripts/review-runner-lock-key.test.js` -- Regression tests confirming the review daemon takes the same Ollama endpoint lock as worker drafts, so a review and a draft on one GPU can't overlap.
 - `scripts/review-runner-order.test.js` -- This test file checks that the review runner's 'order_blocking_first' function lists automatic change-review items after all other review items, while keeping each group's original order.
-- `scripts/review-runner.sh` -- Daemon that continuously scans queued review tasks and uses an Ornith majority-vote gate to approve or block each one.
+- `scripts/review-runner.sh` -- A bash daemon script that scans queue/review JSON tasks, runs a review-task.js majority-vote gate on each to approve or block them, and supports a --once mode.
 
 ## run
 
@@ -253,9 +263,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## sweep
 
 - `scripts/sweep-dirty-clone-blocks.js` -- Manually run, one-time script that releases blocked dirty-clone apply records into the approved queue for repos whose apply hold has cleared.
-- `scripts/sweep-gate-wiring.test.js` -- This test file checks that the watchdog's pool sweep logic, which consults the sweep gate and runs the defect and conflict sweeps but never the redo sweep, behaves correctly by running the real bash scripts against stub Node scripts.
+- `scripts/sweep-gate-wiring.test.js` -- This file is a Node.js test suite that checks the sweep gate's bash helper 'sweep_gate_skips' against stub scripts and verifies in text that the redo and readmit sweeps are wired into 'scripts/queue-watcher.sh'.
 - `scripts/sweep-idle-cost.js` -- Measures how much idle queue-scanning each watchdog sweep costs on a fixture of finished tasks, with the queue-events journal on versus off.
 - `scripts/sweep-idle-cost.test.js` -- Test file checking that the sweep-idle-cost benchmark reports the expected six rows, shows the journal mode skips done/ listings on idle passes, and cleans up its temp fixtures.
+- `scripts/sweep-overwritten-holds.js` -- Node.js script that sweeps the verdict store and queue-events journal to list branch heads where a person's hold was overwritten by a later automatic merge, writing a report file and exiting non-zero if the journal is unreadable.
+- `scripts/sweep-overwritten-holds.test.js` -- This test file checks a script that sweeps a queue journal for chat or manual holds later overwritten by merges on the same commit, using temp-directory fixtures and asserting findings, malformed-line handling, CLI usage errors, and argument parsing.
 - `scripts/sweep-task-domains.sh` -- Sweeps every registered project to add missing standard task domains to its task-domains.json and requeue tasks blocked only by 'Unknown task domain'.
 
 ## tailnet

@@ -67,7 +67,13 @@ def api_git_record_branch_verdict(branch):
             claimed = body.get("sha")
             if claimed and claimed != head_sha:
                 return jsonify({"succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha}), 409
-            bvp.store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source)
+            replaces = {"replaces_time": body.get("replaces_time"), "supersede_reason": body.get("supersede_reason")}
+            try:
+                bv.check_supersede(qdir, branch, head_sha, verdict, source, **replaces)
+            except bv.VerdictSupersedeRefused as e:
+                return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
+            bvp.store_pending_verdict(qdir, branch, head_sha, verdict, reasons, source, **replaces,
+                                      _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
             return jsonify({"succeeded": True, "recorded": False, "pending": True, "headSha": head_sha,
                             "reason": "branch is on origin but not yet listed after refresh; verdict parked until it appears"}), 200
         except (RuntimeError, OSError):
@@ -81,11 +87,21 @@ def api_git_record_branch_verdict(branch):
     if claimed and claimed != head_sha:
         return jsonify({"succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha}), 409
 
-    record, written = bv.record_verdict(qdir, branch, head_sha, verdict, reasons, source)
+    prior = (bv.load_verdicts(qdir).get(branch) or {}).get(head_sha)
+    try:
+        record, written = bv.record_verdict(qdir, branch, head_sha, verdict, reasons, source,
+                                            replaces_time=body.get("replaces_time"), supersede_reason=body.get("supersede_reason"))
+    except bv.VerdictStoreCorruptError as e:
+        # Store cannot be parsed -> leave it byte-identical, answer 500 with the reason.
+        return jsonify({"succeeded": False, "reason": str(e)}), 500
+    except bv.VerdictSupersedeRefused as e:
+        return jsonify({"succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()}), 409
+    except ValueError as e:
+        return jsonify({"succeeded": False, "reason": str(e)}), 400
     if written:
         task_ids, hub_id = bv.resolve_owner(repo_root, match.get("mainBranch") or "master", branch, _run_git, qdir,
                                             get_hub_data_provider().hub_for_branch, match.get("taskId"))
-        bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, reasons, source, head_sha)
+        bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, body.get("supersede_reason")), source, head_sha)
     if scope:
         # Verdicts don't change branch existence, so patch the cached row in place and mark it stale
         # for the next background refresh. Merge/discard still call after_action() to recompute.
@@ -180,7 +196,14 @@ def api_git_record_branch_verdicts_batch():
                 if claimed_sha and claimed_sha != head_sha:
                     results.append({"branch": branch, "succeeded": False, "reason": "verdict is for an older commit; the branch head has moved", "headSha": head_sha})
                     continue
-                bvp.store_pending_verdict(item_qdir, branch, head_sha, verdict, reasons, source)
+                replaces = {"replaces_time": item.get("replaces_time"), "supersede_reason": item.get("supersede_reason")}
+                try:
+                    bv.check_supersede(item_qdir, branch, head_sha, verdict, source, **replaces)
+                except bv.VerdictSupersedeRefused as e:
+                    results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
+                    continue
+                bvp.store_pending_verdict(item_qdir, branch, head_sha, verdict, reasons, source, **replaces,
+                                          _scan_status=branch_projects.scan_status(), _project=scope.get("label") if scope else None)
                 touched_active = touched_active or not scope
                 results.append({"branch": branch, "succeeded": True, "pending": True, "headSha": head_sha})
                 continue
@@ -195,11 +218,23 @@ def api_git_record_branch_verdicts_batch():
             continue
 
         # Record the verdict
-        record, written = bv.record_verdict(item_qdir, branch, head_sha, verdict, reasons, source)
+        prior = (bv.load_verdicts(item_qdir).get(branch) or {}).get(head_sha)
+        try:
+            record, written = bv.record_verdict(item_qdir, branch, head_sha, verdict, reasons, source,
+                                                replaces_time=item.get("replaces_time"), supersede_reason=item.get("supersede_reason"))
+        except bv.VerdictStoreCorruptError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": str(e), "status": 500})
+            continue
+        except bv.VerdictSupersedeRefused as e:
+            results.append({"branch": branch, "succeeded": False, "reason": str(e), "headSha": head_sha, "current": e.current_view()})
+            continue
+        except ValueError as e:
+            results.append({"branch": branch, "succeeded": False, "reason": str(e)})
+            continue
         if written:
             task_ids, hub_id = bv.resolve_owner(item_repo_root, match.get("mainBranch") or "master", branch, _run_git, item_qdir,
                                                 get_hub_data_provider().hub_for_branch, match.get("taskId"))
-            bv.write_task_log(item_qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, reasons, source, head_sha)
+            bv.write_task_log(item_qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, item.get("supersede_reason")), source, head_sha)
 
         # Patch the cache for non-active projects
         if scope:

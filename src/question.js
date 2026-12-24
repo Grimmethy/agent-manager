@@ -10,7 +10,7 @@
 //     fromRole, chatId ('' for a background task), filedAt,
 //     holder  who has it now,  since  when that holder got it,
 //     state   'waiting' | 'answered' | 'closed',
-//     passes  [{ at, by, from, to, reason, recommendation }],
+//     passes  [{ at, by, from, to, reason, recommendation, kind? }],  kind only on a suggested answer (its question-kinds kind); older entries have none
 //     answer  null | { text, by, at }
 //     closed  only when the owner closed it without an answer (a test or a duplicate): { reason, by, at }
 //     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
@@ -44,6 +44,15 @@ const PREFIX = 'question-';
 const OWNER = 'owner';
 const OPEN_DIRS = ['pending', 'questions', 'blocked', 'done'];
 const PERSON_MOVABLE = ['pending', 'questions', 'blocked', 'done'];
+// FF-46: the folders a task record can sit in. worklogs/ and node-packages/ hold same-named files that are not task records, so they are not listed.
+const TASK_DIRS = ['adhoc', 'pending', 'review', 'approved', 'blocked', 'needs-clarification', 'coordinating', 'done'];
+function laneFolders(queue) {
+  try {
+    return fs.readdirSync(path.join(queue, 'drafting'));
+  } catch (e) {
+    return [];
+  }
+}
 
 const text = (value) => (typeof value === 'string' ? value.trim() : '');
 
@@ -101,7 +110,9 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
     const reason = need(decision.reason, 'reason');
     const to = nextHolder(q.holder);
     if (!to) throw new Error('question: the owner holds it, there is nobody above');
-    q.passes.push({ at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) });
+    const pass = { at: now, by: who, from: q.holder, to, reason, recommendation: text(decision.recommendation) };
+    if (text(decision.kind)) pass.kind = text(decision.kind);
+    q.passes.push(pass);
     q.holder = to;
     q.since = now;
     appendHistoryEvent(record, 'question-passed-up', `${who} to ${to}: ${reason}`.slice(0, 200));
@@ -151,7 +162,7 @@ function place(pipelineDir, record, fromFile, opts = {}) {
   return target;
 }
 
-function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
+function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts = {}) {
   const pipelineDir = opts.pipelineDir || defaultPipelineDir();
   const now = new Date().toISOString();
   const from = need(fromRole, 'fromRole');
@@ -169,6 +180,10 @@ function fileQuestion({ fromRole, chatId, title, body } = {}, opts = {}) {
     status: 'waiting',
     question: { fromRole: from, chatId: text(chatId), holder, state: 'waiting', filedAt: now, since: now, passes: [], answer: null },
   };
+  if (stalledTask && typeof stalledTask === 'object') {
+    const { id, project, stage, reason, critical } = stalledTask;
+    record.question.stalledTask = { id, project, stage, reason, critical };
+  }
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   place(pipelineDir, record, null, opts);
   return record;
@@ -228,7 +243,9 @@ function questionFiles(dir) {
 
 function view(record, where) {
   const q = record.question;
+  const stalled = q.stalledTask ? { stalledTask: q.stalledTask } : {};
   return {
+    ...stalled,
     id: record.id,
     title: record.title,
     body: (record.promptContext && record.promptContext.rawText) || '',
@@ -306,6 +323,88 @@ function listOpen(opts = {}) {
   return out.sort((a, b) => String(a.filedAt || '').localeCompare(String(b.filedAt || '')));
 }
 
+// FF-46: the task record for a stalled task, found in one of the queue folders of its project, or null.
+function findTaskFile(pipelineDir, id) {
+  if (!pipelineDir || !id || /[\/\\]/.test(String(id))) return null;
+  const queue = path.join(pipelineDir, 'queue');
+  for (const d of TASK_DIRS) {
+    const file = path.join(queue, d, `${id}.json`);
+    if (fs.existsSync(file)) return { file, where: d };
+  }
+  for (const lane of laneFolders(queue)) {
+    const file = path.join(queue, 'drafting', lane, `${id}.json`);
+    if (fs.existsSync(file)) return { file, where: 'drafting' };
+  }
+  return null;
+}
+
+// FF-46: the outcome of a stalled case, worked out when it is read from the task's own record. Nothing is stored.
+function outcomeFor(stalled, answered) {
+  if (!stalled || !stalled.id) return 'task record not found';
+  const found = findTaskFile(stalled.project, stalled.id);
+  if (!found) return 'task record not found';
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(found.file, 'utf8'));
+  } catch (e) {
+    return 'task record unreadable';
+  }
+  if (rec.mergedAt) return 'merged';
+  if (found.where === 'drafting') return 'moved';
+  if (found.where === 'blocked' || found.where === 'needs-clarification') return answered ? 'stalled again' : 'no outcome yet';
+  if (found.where !== stalled.stage) return 'moved';
+  return 'no outcome yet';
+}
+
+// FF-46: the answer text is JSON from actOnStalled; anything else is shown as it is, marked unparsed.
+function parsedAnswer(answer) {
+  if (!answer || typeof answer.text !== 'string') return null;
+  try {
+    const v = JSON.parse(answer.text);
+    return v && typeof v === 'object' ? { ...v, unparsed: false } : { raw: answer.text, unparsed: true };
+  } catch (e) {
+    return { raw: answer.text, unparsed: true };
+  }
+}
+
+// FF-46: every question that carries a stalledTask, waiting or answered, in any queue folder. listOpen is unchanged.
+function listCases(opts = {}) {
+  const queue = path.join(opts.pipelineDir || defaultPipelineDir(), 'queue');
+  const files = [];
+  const drafting = path.join(queue, 'drafting');
+  let lanes = [];
+  try {
+    lanes = fs.readdirSync(drafting);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  for (const lane of lanes) questionFiles(path.join(drafting, lane)).forEach((f) => files.push([f, 'working']));
+  for (const dir of OPEN_DIRS) questionFiles(path.join(queue, dir)).forEach((f) => files.push([f, dir]));
+  const out = [];
+  for (const [file, where] of files) {
+    const { record } = readRecord(file);
+    if (!record || !record.question.stalledTask) continue;
+    const q = record.question;
+    const st = q.stalledTask;
+    out.push({
+      id: record.id,
+      title: record.title,
+      where,
+      state: q.state,
+      fromRole: q.fromRole,
+      holder: q.holder,
+      stalledTask: st,
+      stage: st.stage,
+      reason: st.reason,
+      action: parsedAnswer(q.answer),
+      passes: q.passes,
+      usageLog: q.usageLog || [],
+      outcome: outcomeFor(st, Boolean(q.answer)),
+    });
+  }
+  return out.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+}
+
 // Offers the questions no lane can see: every one in questions/ or done/ that belongs somewhere else moves there (an answered one belongs in done/). questions/ holds
 // those filed before the worker existed; done/ those a lane finished without settling them. Returns the ids moved.
 function release(opts = {}) {
@@ -323,7 +422,7 @@ function release(opts = {}) {
   return moved;
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor };
+module.exports = { SOURCE, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);
@@ -331,6 +430,7 @@ if (require.main === module) {
     let result;
     if (command === 'file') result = fileQuestion(JSON.parse(argument));
     else if (command === 'list') result = listOpen();
+  else if (command === 'cases') result = listCases();
     else if (command === 'answer') {
       const a = JSON.parse(argument);
       result = answerQuestion(a.id, a);

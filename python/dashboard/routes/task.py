@@ -21,6 +21,8 @@ task_bp = Blueprint("task-bp", __name__)
 # Valid reasonCode values for a manual archive (api_task_archive's optional body key). Omitted -> stamped 'MANUAL'.
 VALID_ARCHIVE_REASONS = ['STALLED', 'MODEL_FAILURE', 'INFRA_ERROR', 'BUDGET_EXHAUSTED', 'MANUAL']
 REQUEUE_FEEDBACK_MAX_CHARS = 2000
+# Requester identity recorded on a priorCorrections mark (same literal the acceptance override uses).
+REQUEUE_CORRECTION_BY = "operator terminal"
 _REQUEUE_FEEDBACK_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -1028,6 +1030,16 @@ def api_task_requeue(state, task_id):
     if not data:
         abort(404)
 
+    # Optional acceptance-criteria override from the operator (blocked requeue route)
+    if "acceptanceCriteria" in _requeue_body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            data, _requeue_body["acceptanceCriteria"], by="operator terminal",
+            why=_requeue_body.get("acceptanceReason") or _requeue_body.get("reason"), append_history=lambda t, s, d: t.setdefault("history", []).append({"stage": s, "detail": d, "at": datetime.now(timezone.utc).isoformat()}),
+        )
+        if status != 200:
+            abort(400, description=msg)
+
     # A needs-clarification task can be sent straight back for a fresh draft -- but only a NON-adhoc one. An adhoc-shaped task lives in
     # queue/adhoc/ (nextAdhocTask only scans there), and this route writes to pending/, which would silently orphan it; those have their
     # own /resolve and /answer routes below. (2026-09-20: a candidate-fulfillment task exhausted its retries on failures that were then
@@ -1069,7 +1081,7 @@ def api_task_requeue(state, task_id):
     # Rule: if blockedStage == 'apply' AND the record has rawDiff AND isApprovedRecord, keep rawDiff
     # and go back to approved/ so apply is tried again (not pending/drafting).
     if _is_apply_only_failure(data):
-        _now = now_iso()
+        _now = datetime.now(timezone.utc).isoformat()
         _history = list(data.get("history") or [])
         _history.append({
             "stage": "requeued_with_diff",
@@ -1241,6 +1253,12 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Acceptance-criteria replacement record (acceptance_override.py): top-level, never in promptContext,
+    # so the old list is kept on the record without reaching the reviewer or the planner.
+    if "acceptanceCriteriaReplaced" in data:
+        fresh["acceptanceCriteriaReplaced"] = data["acceptanceCriteriaReplaced"]
+    if "setAside" in data:
+        fresh["setAside"] = data["setAside"]
     # Fresh read of the source file to ensure premium fields are preserved even if
     # something between the initial read and this write modified the in-memory copy.
     # This is the defensive pattern: re-read the file to get the canonical current
@@ -1253,15 +1271,25 @@ def api_task_requeue(state, task_id):
     if "premiumSetAt" in current_src:
         fresh["premiumSetAt"] = current_src["premiumSetAt"]
     if requeue_feedback is not None:
-        # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
-        prior = data.get("priorRejectionFeedback")
-        if isinstance(prior, list):
-            prior_list = list(prior)
-        elif isinstance(prior, str) and prior:
-            prior_list = [prior]
+        if state == "blocked":
+            # A person's correction on a blocked requeue is a mark, not a rejection reason the lane must not repeat.
+            # `by`: the route has no per-request identity (no session user, no body field); the only identity it
+            # uses is the literal "operator terminal" passed to the acceptance override, so reuse that.
+            # The lane reader of priorCorrections arrives in a later step; the text also stays in the requeued history event.
+            corrections = data.get("priorCorrections")
+            corrections = list(corrections) if isinstance(corrections, list) else []
+            corrections.append({"text": requeue_feedback, "by": REQUEUE_CORRECTION_BY, "at": now_iso})
+            fresh["priorCorrections"] = corrections
         else:
-            prior_list = []
-        fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
+            # Array of strings: absent -> [feedback]; list -> appended; legacy non-empty string -> wrapped first. Readers are unchanged.
+            prior = data.get("priorRejectionFeedback")
+            if isinstance(prior, list):
+                prior_list = list(prior)
+            elif isinstance(prior, str) and prior:
+                prior_list = [prior]
+            else:
+                prior_list = []
+            fresh["priorRejectionFeedback"] = prior_list + [requeue_feedback]
         for ev in reversed(fresh.get("history") or []):
             if isinstance(ev, dict) and ev.get("stage") == "requeued":
                 ev["requeueFeedback"] = requeue_feedback
@@ -1376,6 +1404,16 @@ def api_task_answer_clarification(task_id):
     answer = (body.get("answer") or "").strip()
     if not answer:
         abort(400, description="answer is required")
+
+    # Optional acceptance-criteria override from the operator (answer route)
+    if "acceptanceCriteria" in body:
+        from acceptance_override import apply_acceptance_override
+        status, msg = apply_acceptance_override(
+            data, body["acceptanceCriteria"], by="operator terminal",
+            why=body.get("acceptanceReason"), append_history=lambda t, s, d: t.setdefault("history", []).append({"stage": s, "detail": d, "at": datetime.now(timezone.utc).isoformat()}),
+        )
+        if status != 200:
+            abort(400, description=msg)
 
     # Persist the answer on the task record (needsClarification.answer field)
     if "needsClarification" not in data:

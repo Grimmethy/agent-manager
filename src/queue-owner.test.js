@@ -105,3 +105,72 @@ test('racing moves end with exactly one record', () => {
   assert.equal(b2.reason, 'already-there');
   assert.equal(countCopies(p, 'T5'), 1);
 });
+
+test('move with opts.from moves only the copy in that state', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T6', { taskId: 'T6', title: 'stale' });
+  put(p, 'review', 'T6', { taskId: 'T6', title: 'reviewed' });
+  const r = move('T6', 'approved', { pipelineDir: p, from: 'review' });
+  assert.equal(r.moved, true);
+  assert.equal(r.from, 'review');
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'T6')), false);
+  assert.equal(readJson(fileAt(p, 'pending', 'T6')).title, 'stale');
+  assert.equal(readJson(fileAt(p, 'approved', 'T6')).title, 'reviewed');
+});
+
+test('move with opts.from and no copy in that state answers not-in-from and touches nothing', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T7', { taskId: 'T7', title: 'stale' });
+  const r = move('T7', 'approved', { pipelineDir: p, from: 'review' });
+  assert.equal(r.moved, false);
+  assert.equal(r.reason, 'not-in-from');
+  assert.equal(readJson(fileAt(p, 'pending', 'T7')).title, 'stale');
+  assert.equal(fs.existsSync(fileAt(p, 'approved', 'T7')), false);
+});
+
+test('update with opts.from patches only the copy in that state', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T8', { taskId: 'T8', title: 'stale' });
+  put(p, 'review', 'T8', { taskId: 'T8', title: 'reviewed' });
+  const r = update('T8', { title: 'patched' }, { pipelineDir: p, from: 'review' });
+  assert.equal(r.updated, true);
+  assert.equal(readJson(fileAt(p, 'review', 'T8')).title, 'patched');
+  assert.equal(readJson(fileAt(p, 'pending', 'T8')).title, 'stale');
+});
+
+test('update with opts.from and no copy in that state answers not-in-from and changes no file', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T9', { taskId: 'T9', title: 'stale' });
+  const before = fs.readFileSync(fileAt(p, 'pending', 'T9'), 'utf8');
+  const r = update('T9', { title: 'patched' }, { pipelineDir: p, from: 'review' });
+  assert.equal(r.updated, false);
+  assert.equal(r.reason, 'not-in-from');
+  assert.equal(fs.readFileSync(fileAt(p, 'pending', 'T9'), 'utf8'), before);
+  assert.equal(countCopies(p, 'T9'), 1);
+});
+
+test('same id, records differing only in history is a clash, not a duplicate: source is kept aside', () => {
+  const p = mkPipeline();
+  const incoming = { taskId: 'T5', title: 'a', history: [{ type: 'x' }] };
+  put(p, 'review', 'T5', incoming);
+  put(p, 'approved', 'T5', { taskId: 'T5', title: 'a', history: [] });
+  const r = move('T5', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'clash');
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'T5')), false);
+  assert.deepEqual(readJson(r.quarantine), incoming);
+  const kept = readJson(fileAt(p, 'approved', 'T5'));
+  assert.equal(kept.title, 'a');
+  assert.equal(kept.history.length, 1);
+  assert.equal(kept.history[0].type, 'clash');
+  assert.equal(kept.history[0].quarantine, r.quarantine);
+});
+
+test('same id and identical content is still removed as a duplicate source', () => {
+  const p = mkPipeline();
+  put(p, 'review', 'T10', { taskId: 'T10', title: 'a' });
+  put(p, 'approved', 'T10', { taskId: 'T10', title: 'a' });
+  const r = move('T10', 'approved', { pipelineDir: p });
+  assert.equal(r.reason, 'raced');
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'T10')), false);
+  assert.equal(countCopies(p, 'T10'), 1);
+});

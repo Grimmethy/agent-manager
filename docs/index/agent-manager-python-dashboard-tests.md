@@ -5,15 +5,17 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## test
 
-- `python/dashboard/tests/test_branch_projects_scan_one_now.py` -- Regression tests for 'branch_projects.scan_one_now', checking that a second call returns fresh rather than cached branch rows and that a timed-out scan returns within its limit with an error.
+- `python/dashboard/tests/test_branch_projects_scan_one_now.py` -- This Python unittest file checks that the scan_one_now function returns fresh branch rows, respects a bounded timeout, and handles late or failed scans against shared cache state.
 - `python/dashboard/tests/test_branch_promptcontext.py` -- Unittest coverage for unmerged-branch listing with promptContext as string or dict, labelling fallback, and reporting of failed project refreshes.
 - `python/dashboard/tests/test_branch_reverify.py` -- Unit tests verifying that the hub-reason logic in 'branch_reverify.Reasons.of' omits the "unfinished hub" reason when every hub piece is built and reports readyToMerge.
+- `python/dashboard/tests/test_branch_verdict_concurrency.py` -- Tests that concurrent verdict-store writers keep each other's entries and that refused or empty changes leave the file untouched.
 - `python/dashboard/tests/test_branch_verdicts.py` -- Tests that verify per-piece verdicts for hub branches, covering distinct verdicts per piece, hub card verdict listings, and single-branch behavior.
 - `python/dashboard/tests/test_branch_verdicts_pending.py` -- Unit tests for pending branch verdicts, covering storing, listing, and applying verdicts to held hub branches after SHA checks against origin.
 - `python/dashboard/tests/test_browse_toggle_state.js` -- A Node regression test confirming that the Project tab's Browse toggle starts closed on each render and that the path placeholder shows a Linux example rather than a Windows path.
 - `python/dashboard/tests/test_browser_workflow_graph_helpers.js` -- Node test file checking that the dashboard's browser workflow graph helpers correctly decide which loop instances are shown and validate loop card titles.
 - `python/dashboard/tests/test_claude_settings_token.py` -- Unit tests for the dashboard's POST /api/settings/claude-token endpoint, checking that malformed or empty Claude tokens are rejected and never saved or leaked in responses.
 - `python/dashboard/tests/test_concerns_route.py` -- Tests for the dashboard's concerns page and its API, checking that concerns can be filed, handed off to a role, and that invalid requests are refused with a reason.
+- `python/dashboard/tests/test_critical_state_route.py` -- Unittest file checking the POST /api/critical/clear route: clearing one id, clearing all items, and returning 400 for other requests.
 - `python/dashboard/tests/test_hub_pieces.py` -- Tests for the pieceBranches field on hub records, checking that branch mappings survive write/load and that old records without the field default to an empty dict.
 - `python/dashboard/tests/test_internal_chat_register_repo.py` -- Tests that the dashboard's register-repo endpoint rejects pipeline directories and nested or prefix-sharing repo paths that overlap with already-registered repositories.
 - `python/dashboard/tests/test_live_checkout_sync.py` -- Unit tests for '_sync_live_checkout', checking that untracked files don't block a fast-forward but tracked changes and colliding incoming adds do.
@@ -37,10 +39,11 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/tests/test_row_project.py` -- Unit tests checking that dashboard row actions in the task queue route each row's own project label to its registered repo root, and that unknown labels still fail.
 - `python/dashboard/tests/test_stop_controls.js` -- Node test that verifies the Project tab's stop controls never force-stop on a single click, by extracting and checking the real 'stopControls' logic from project-tab.js.
 - `python/dashboard/tests/test_summarize_hub_gate.py` -- Unit tests checking that a dashboard hub is marked merge-ready only when its integration gate is explicitly passed or skipped, or when no gate object exists.
-- `python/dashboard/tests/test_task_amend.py` -- Tests for the task amend route, covering editing blocked or unclaimed tasks, rejecting done/archived tasks, and input validation.
+- `python/dashboard/tests/test_task_amend.py` -- Python unit tests for an amend route and insert-piece feature, covering task amendments in blocked, done, archived, adhoc, and pending queue states.
 - `python/dashboard/tests/test_task_anywhere_cross_pipeline_premium.py` -- Tests that a task queued in another registered pipeline can be flagged for premium priority, and that bad requests (unknown ids, unknown fields, non-boolean values) are rejected.
 - `python/dashboard/tests/test_task_anywhere_get_cross_project.py` -- This test file checks that GET /api/task-anywhere/<id> finds tasks in any registered project's queue and names that project.
 - `python/dashboard/tests/test_task_hold.py` -- Unit tests for the hold and release routes of a task dashboard, covering state gating, validation, success cases, and 409/404/400 responses.
+- `python/dashboard/tests/test_touchpoints_card.js` -- This Node test file checks that the touchpoints-chip and open-findings elements remain in the template, and that refreshOpenFindingsChip shows the open findings count or "open findings: not loaded" on failure.
 - `python/dashboard/tests/test_touchpoints_card.py` -- Unit tests verifying the dashboard's touchpoints card is wired into the index page, exposed through the event stream providers, and watches the requeue-attribution database and its WAL file.
 - `python/dashboard/tests/test_touchpoints_per_day.py` -- Unit tests for the touchpoints_per_day dashboard function, checking that it counts only operator-manual rows into zero-filled daily buckets and handles out-of-window or malformed dates and missing gaps.
 - `python/dashboard/tests/test_touchpoints_route.py` -- Tests the Flask '/api/stats/touchpoints-per-day' route, which counts operator-manual requeues per day from a SQLite database, including missing-database and missing-table cases.
@@ -48,6 +51,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/tests/test_worker_model_select.js` -- Node test file that checks the shared worker model dropdown (HUB0325 W-B2): model-kind routing, the generated select markup against the pre-move Workers tab output, escaping, and the refactor's script layout.
 - `python/dashboard/tests/test_worker_status_helpers.js` -- Node test file that checks the shared worker status helpers (fmtAge, statusBadgeClass, statusLabel) loaded from a browser script, plus related file-structure constraints.
 - `python/dashboard/tests/test_worker_task_picker.js` -- Node test file that checks the shared worker task picker's HTML output (buildTaskPickerHtml) against hand-written expected strings, covering grouping, selection, title truncation, and labels.
+- `python/dashboard/tests/test_workers_tab_optimistic.js` -- This Node.js test file uses a vm sandbox to run workers-tab.js and checks setWorkerTask's optimistic updates, rollback on failed or thrown fetches, and cancelled-confirm behavior.
 - `python/dashboard/tests/test_workflow_drag.js` -- Node test file for the pure drag helpers (position saving, loading, clearing, and threshold/scale math) of the Workers workflow graph dashboard.
 - `python/dashboard/tests/test_workflow_graph_view.js` -- Node test file that checks the dashboard's Workers Graph view builders (HUB0323 W-A4b) by loading the real browser scripts into a sandbox and asserting on the generated HTML and SVG.
 - `python/dashboard/tests/test_workflow_groups.js` -- Tests for the Workers graph group helpers (collapsing, status aggregation, and collapsed state) in the dashboard's workflow-groups.js, run with Node's test runner.

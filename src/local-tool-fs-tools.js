@@ -39,6 +39,13 @@ const LIST_DIR_MAX_ENTRIES = 200;
 
 const APPLY_LOCK_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'locks', 'apply-task.lock');
 
+// The apply lock file to take now. AGENT_MANAGER_LOCK_DIR overrides the folder (tests use it so they never hold the machine's real merge
+// lock), read on every call; an empty value counts as unset. Same rule as _acquire_apply_lock in python/dashboard/app_source_plugin_helpers.py.
+function applyLockPath(env = process.env) {
+  const dir = env.AGENT_MANAGER_LOCK_DIR;
+  return typeof dir === 'string' && dir !== '' ? path.join(dir, 'apply-task.lock') : APPLY_LOCK_PATH;
+}
+
 const APPLY_LOCK_CHILD_FD = 3;
 
 const RISKY_GIT_COMMAND_RE = /\bgit\s+(merge\b|push\b)/;
@@ -459,7 +466,7 @@ function editFileTool(a, b) {
   return { path: relPath, edited: true };
 }
 
-function withApplyLock(fn, lockPath = APPLY_LOCK_PATH) {
+function withApplyLock(fn, lockPath = applyLockPath()) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const fd = fs.openSync(lockPath, 'w');
   try {
@@ -554,6 +561,16 @@ function runBashTool(a, b) {
         + 'for conflicts first). Investigate and recommend; do not queue a task to merge, push or commit.',
     };
   }
+  // A builder's whole-suite run is refused here, before anything starts: the answer names the covering test files instead (costs no sandbox run).
+  // A task whose own text asks for the whole suite passes allowWholeSuite and runs as before. Chat (readOnly) is not a builder and is never refused.
+  if (!readOnly && args.allowWholeSuite !== true) {
+    const { isWholeSuiteCommand, wholeSuiteAnswer } = require('./scoped-test-runner.js');
+    if (isWholeSuiteCommand(command)) {
+      let repoForSelection = allowedRoots[0];
+      try { repoForSelection = fs.realpathSync(allowedRoots[0]); } catch { /* keep the raw root */ }
+      return { error: wholeSuiteAnswer(repoForSelection, args.changedFiles, command) };
+    }
+  }
   const realRoots = allowedRoots.map((r) => fs.realpathSync(r));
   // args.sandboxWrap / args.lockPath / args.registeredRoots are test seams (the tool handlers never set them).
   const wrap = typeof args.sandboxWrap === 'function' ? args.sandboxWrap : wrapWithSandbox;
@@ -612,4 +629,4 @@ function runBashTool(a, b) {
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, writeRootIsWorktree, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };

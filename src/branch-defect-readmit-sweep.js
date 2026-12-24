@@ -179,6 +179,7 @@ async function sweepBranchDefects({
     reconcile = fullScan && !!scan;
     for (const e of drained.events) {
       if (e.type !== 'verdict_recorded' || !e.branch) continue;
+      if (e.refused === true) continue;                    // a verdict the writer refused (decideVerdictWrite): nothing was written, so nothing to re-admit
       const id = taskIdOfBranch(e.branch);
       announced.add(id);
       eventAt.set(id, e.at);

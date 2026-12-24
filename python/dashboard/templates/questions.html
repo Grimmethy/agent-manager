@@ -29,6 +29,7 @@
 <h1>Waiting questions</h1>
 <p class="done" id="done" role="status" hidden></p>
 <p class="error" id="error" role="alert" hidden></p>
+<div id="cases"></div>
 <div id="list">Loading...</div>
 <button type="button" id="refresh">Refresh</button>
 <script>
@@ -77,7 +78,7 @@
   }
   function load() {
     return fetch('/api/questions').then(answerOf)
-      .then(function (json) { questions = json.questions; say('error', ''); draw(); })
+      .then(function (json) { questions = json.questions; cases = json.cases || []; say('error', ''); draw(); drawCases(); })
       .catch(function (e) {
         say('error', 'Could not load the questions: ' + e.message);
         if (!questions.length) document.getElementById('list').textContent = '';
@@ -197,6 +198,59 @@
     problem.hidden = true;
     box.appendChild(problem);
     return box;
+  }
+
+  // FF-46: one case per stalled critical question. A missing usage is shown as 'not recorded', never as 0.
+  var cases = [];
+  function tokensOf(usage) {
+    if (!usage || typeof usage !== 'object') return null;
+    var keys = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+    var known = keys.filter(function (k) { return typeof usage[k] === 'number'; });
+    if (!known.length) return null;
+    return known.reduce(function (sum, k) { return sum + usage[k]; }, 0);
+  }
+  function isToday(iso) {
+    var d = new Date(iso);
+    return !isNaN(d.getTime()) && d.toDateString() === new Date().toDateString();
+  }
+  function caseCard(c) {
+    var box = el('div', undefined, 'card');
+    box.appendChild(el('strong', c.title || c.id));
+    box.appendChild(el('div', 'Task ' + ((c.stalledTask && c.stalledTask.id) || 'unknown') + ' · stage ' + (c.stage || 'unknown'), 'meta'));
+    box.appendChild(el('div', 'Stopped because: ' + (c.reason || 'not given'), 'body'));
+    if (c.action && c.action.unparsed) {
+      box.appendChild(el('div', 'Action (not readable as JSON): ' + c.action.raw, 'pass'));
+    } else if (c.action) {
+      box.appendChild(el('div', 'Action: ' + (c.action.action || '') + '\nText: ' + (c.action.text || '') + '\nReason: ' + (c.action.reason || '') + '\nEvidence: ' + (c.action.evidence || ''), 'pass'));
+    } else {
+      box.appendChild(el('div', 'No action taken yet.', 'meta'));
+    }
+    c.passes.forEach(function (p) {
+      box.appendChild(el('div', 'Passed up by ' + name(p.from) + ' to ' + name(p.to) + ': ' + p.reason, 'pass'));
+    });
+    c.usageLog.forEach(function (e) {
+      var t = tokensOf(e.usage);
+      box.appendChild(el('div', 'Model ' + (e.model || 'unknown') + ' · tokens ' + (t === null ? 'not recorded' : t), 'meta'));
+    });
+    if (!c.usageLog.length) box.appendChild(el('div', 'Tokens: not recorded', 'meta'));
+    box.appendChild(el('div', 'Outcome: ' + c.outcome, 'meta'));
+    return box;
+  }
+  function drawCases() {
+    var box = document.getElementById('cases');
+    box.textContent = '';
+    if (!cases.length) return;
+    var today = cases.filter(function (c) { return c.usageLog.some(function (e) { return isToday(e.at); }); });
+    var tokens = 0;
+    today.forEach(function (c) {
+      c.usageLog.forEach(function (e) {
+        var t = tokensOf(e.usage);
+        if (isToday(e.at) && t !== null) tokens += t;
+      });
+    });
+    box.appendChild(el('h2', 'Stalled critical cases (' + cases.length + ')'));
+    box.appendChild(el('p', 'Today: ' + today.length + ' case(s), ' + tokens + ' tokens recorded', 'meta'));
+    cases.forEach(function (c) { box.appendChild(caseCard(c)); });
   }
 
   function group(list, title, items) {

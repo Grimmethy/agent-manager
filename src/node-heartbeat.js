@@ -135,6 +135,9 @@ function buildPayload(cfg, env = process.env, now = Date.now(), deps = {}) {
     escalation,
     skillsSha,
   };
+  // the pause's source (src/worker-switch.js marker.source), only while paused, so wok keeps lending cloud work under a site-traffic pause (src/node-registry.js pauseHoldsNodeWork)
+  const nodePause = readPause('node', env, now);
+  if (nodePause && typeof nodePause.source === 'string' && nodePause.source) payload.pauseSource = nodePause.source;
   if (inFlight !== null) payload.inFlight = inFlight;
   if (blocked !== null) payload.blocked = blocked;
   if (cfg.address) payload.address = cfg.address;

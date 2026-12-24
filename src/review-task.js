@@ -277,6 +277,7 @@ function formatExecutedVerificationSection(ev) {
     out.push(`- Changed code NOT pinned by any test (${unpinned.hunks.length} of ${unpinned.checked} hunk(s) checked): ${evList(where, EV_MAX_ITEMS)}. The harness reverted each of these hunks on its own and every covering test still passed, so no test demonstrates that this code does what the draft claims. It may be a pure refactor, so this alone is not a reason to reject; but do not accept the draft's claims about the behavior of these lines as demonstrated, and check that its Acceptance block does not rest on them.`);
   }
   if (ev.status === 'inconclusive' && Array.isArray(ev.reasons) && ev.reasons.length) out.push(`- Why it is inconclusive: ${evList(ev.reasons.map((r) => String(r).slice(0, 200)), 2)}.`);
+  if (ev.status === 'passed') out.push('NAMING-MISMATCH RULE: the executed verification of this draft ran and PASSED. In that case, a difference in the NAME of an identifier that a criterion marks "invented identifier" (the plan made the name up; the request did not give it) must not by itself justify REJECT: the real name is acceptable if the behaviour is met. When you let such a mismatch pass, name the identifier and the criterion in your reason. This rule is narrow: missing or wrong behaviour, a missing test, a failed check, and a name that is not marked "invented identifier" are still reasons to REJECT.');
   out.push('How to use this: PASSED means ONLY that the listed tests passed and the listed commands exited 0 against the diff applied to its base. It says nothing about whether the diff does what the TASK asked, stays in scope, or meets every requirement -- keep judging those yourself. INCONCLUSIVE is neither a pass nor a failure: the harness could not decide, so judge the draft on the rest of the evidence and do not count it either way. Do not re-litigate a confirmed check or call its reported result fabricated, and do not reject a draft because a file IT CREATES is missing from the live repo -- that file is added by the diff.');
   return out.join('\n');
 }
@@ -649,6 +650,27 @@ async function reviewTask(task, opts = {}) {
   return result;
 }
 
+// Drops a model-vote block's symbol-absence claims when the base ref defines the symbol, and
+// approves the task if no claim survives. A block made by code (reviewProvider 'deterministic-*')
+// carries its own reason, which can be raw test output, so it is never rewritten here. Mutates
+// task and result in place. verify defaults to verifySymbolClaims from src/lib/symbol-claim-verifier.js.
+function checkBlockSymbols(task, result, repoRoot, verify = require('./lib/symbol-claim-verifier.js').verifySymbolClaims) {
+  const isDeterministicBlock = String(task.reviewProvider || result.reviewProvider || '').startsWith('deterministic-');
+  const verified = isDeterministicBlock
+    ? { droppedClaims: [], verifiedReasons: [String(result.blockedReason || '')] }
+    : verify([String(result.blockedReason || '')], repoRoot);
+  const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
+  if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
+  if (claimCheck.blockedReason === undefined) {
+    result.verdict = 'approved';
+    delete task.blockedReason;
+    delete task.blockedStage;
+  } else {
+    task.blockedReason = claimCheck.blockedReason;
+    if (result.blockedStage) task.blockedStage = result.blockedStage;
+  }
+}
+
 async function main() {
   const taskPath = process.argv[2];
   if (!taskPath) {
@@ -685,18 +707,7 @@ async function main() {
 
   if (result.succeeded) {
     if (result.verdict === 'blocked') {
-      // Drop block claims that a named symbol does not exist when the base ref defines it.
-      const verified = require('./lib/symbol-claim-verifier.js').verifySymbolClaims([String(result.blockedReason || '')], repoRoot);
-      const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
-      if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
-      if (claimCheck.blockedReason === undefined) {
-        result.verdict = 'approved';
-        delete task.blockedReason;
-        delete task.blockedStage;
-      } else {
-        task.blockedReason = claimCheck.blockedReason;
-        if (result.blockedStage) task.blockedStage = result.blockedStage;
-      }
+      checkBlockSymbols(task, result, repoRoot);
       const contradiction = detectTextContradiction(task, result.blockedReason);   // a label only, never a different verdict
       if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
@@ -751,7 +762,7 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();

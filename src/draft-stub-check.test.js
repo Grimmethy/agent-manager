@@ -44,3 +44,14 @@ test('a missing Acceptance block yields a missing-block hit', () => {
   assert.strictEqual(hits.length, 1);
   assert.strictEqual(hits[0].marker, 'missing-acceptance-block');
 });
+
+test('expected-FAIL lines are not reported; the four must-report lines are', () => {
+  const mustReport = ['FAIL as literally worded', 'not done ... FAIL (incomplete)', 'that check was not added -- PARTIAL', 'FAIL -- the file was not written'];
+  const mustNot = ['-- FAIL before: `# pass 0` / `# fail 5`. After, in the repo: `# pass 5` / `# fail 0` -- PASS.', 'FAIL as intended: `not ok 3`', 'before: module temporarily moved away -- FAIL as expected'];
+  const block = ['Acceptance:', ...mustReport, ...mustNot].map((s, i) => (i === 0 ? s : `${i}. ${s}`)).join('\n');
+  const hits = findAcceptanceFailures(block);
+  const reported = hits.map((h) => h.line);
+  for (const s of mustReport) assert.ok(reported.some((l) => l.includes(s)), s);
+  for (const s of mustNot) assert.ok(!reported.some((l) => l.includes(s)), s);
+  assert.strictEqual(hits.length, mustReport.length);
+});

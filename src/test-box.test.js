@@ -202,7 +202,7 @@ test('the review\'s run of failing tests on the base is boxed; without isolation
   }
 });
 
-test('a base check that could not be boxed is written on the task and excuses nothing', async () => {
+test('a failed status always blocks and never mentions base differential', async () => {
   const pipelineDir = scratch();
   const w = repoWith({ 'src/a.js': 'module.exports = 2;\n' });
   try {
@@ -210,7 +210,7 @@ test('a base check that could not be boxed is written on the task and excuses no
     const failed = { status: 'failed', reasons: ['covering tests failed'], tests: { ran: ['src/a.test.js'], passed: false, failures: [{ file: 'src/a.test.js', name: 'ns' }] }, commands: [] };
     const result = await noUnshare(() => runExecutedVerificationStage({ task, repoRoot: w.root, pipelineDir, verifyDiffFn: () => failed, recordModelOutcome: () => {}, factCheckVerdict: 'pass' }));
     assert.strictEqual(result.verdict, 'blocked');
-    assert.ok(task.history.some((h) => h.stage === 'advisory' && h.detail.startsWith('Base differential check not done: ') && WHY.test(h.detail)), JSON.stringify(task.history));
+    assert.ok(!task.history.some((h) => h.detail.includes('Base differential')), JSON.stringify(task.history));
   } finally { for (const d of [pipelineDir, w.root]) fs.rmSync(d, { recursive: true, force: true }); }
 });
 

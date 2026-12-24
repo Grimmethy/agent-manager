@@ -6,6 +6,9 @@ import urllib.request
 from pathlib import Path
 import subprocess
 
+from git_checkout_ref import _checkout_git_ref
+from plugin_turn_status import plugin_turn_status
+
 # The app.py helpers these views call (PLUGINS_MANIFEST_PATH, _installed_plugin_version, _pipeline_running, _plugin_name_from_path, _plugins_install_dir, _read_plugin_catalog, _read_plugins_manifest, _restart_pipeline, _run_plugin_subprocess, _version_tuple, _wait_for_plugin_health, _write_plugins_manifest) are
 # imported lazily inside each view: app.py imports THIS module to register the
 # blueprint, so a top-level `from app import ...` is a circular import that only
@@ -307,33 +310,12 @@ def api_plugins_update():
 
     try:
         if source["type"] == "git":
-            _run_plugin_subprocess(["git", "fetch", "--tags", "--prune"], plugin_dir)
-            candidates = [c for c in (source.get("ref"), new_version) if c]
-            checked_out = False
-            for ref in candidates:
-                try:
-                    _run_plugin_subprocess(["git", "checkout", ref], plugin_dir)
-                    checked_out = True
-                    break
-                except subprocess.CalledProcessError:
-                    continue
-            if not checked_out:
-                # No usable ref/tag -- fall back to origin's default branch.
-                out, _ = _run_plugin_subprocess(
-                    ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], plugin_dir
-                )
-                default_ref = out.strip()
-                if not default_ref:
-                    raise subprocess.CalledProcessError(
-                        1, "git checkout",
-                        stderr="no source.ref, no version tag, and no origin/HEAD default",
-                    )
-                _run_plugin_subprocess(["git", "checkout", default_ref], plugin_dir)
+            _checkout_git_ref(plugin_dir, [c for c in (source.get('ref'), new_version) if c])
         else:  # npm
             pkg = (source.get("url") or "").strip() or plugin_id
             _run_plugin_subprocess(["npm", "update", pkg], plugin_dir)
         _run_plugin_subprocess(["npm", "install"], plugin_dir)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, RuntimeError) as e:
         detail = (getattr(e, "stderr", None) or getattr(e, "stdout", None) or str(e)).strip()
         return jsonify({
             "id": plugin_id,
@@ -416,7 +398,12 @@ def api_plugin_restart(name):
     names, 400 when the entry has no process block (nothing this dashboard knows how to start).
 
     2026-12-08: this used to refuse every entry without a slot or processName (featureforge, grillbot, books and 30
-    more), so a merged plugin change could only go live by someone running `kill <pid>` in a shell."""
+    more), so a merged plugin change could only go live by someone running `kill <pid>` in a shell.
+
+    Optional manifest key `turnStatusPath` (GET target at url + turnStatusPath): when present, the route asks the plugin
+    whether a chat turn is running. A running turn returns 409 {"error": "turn-running", "turnRunning": true, "reason"}
+    and an unknown status returns 409 {"error": "turn-status-unknown", "turnRunning": null, "reason"}; neither stops the
+    process. Query string `?force=true` overrides both, and the success body then carries "forced": true."""
     from app import _read_plugins_manifest, _wait_for_plugin_health
     manifest = _read_plugins_manifest()
     entry = next((p for p in manifest if p.get("name") == name), None)
@@ -424,6 +411,18 @@ def api_plugin_restart(name):
         abort(404, description=f"no plugin named '{name}'")
     if not entry.get("process"):
         abort(400, description=f"plugin '{name}' has no process block -- the dashboard cannot start it, so it cannot restart it")
+
+    # Turn guard: a plugin that declares turnStatusPath may be in the middle of a chat turn; refuse the restart unless
+    # the caller passes ?force=true (query string only). Plugins without turnStatusPath skip the probe entirely.
+    forced = request.args.get("force") == "true"
+    overridden = False
+    if entry.get("turnStatusPath"):
+        state, reason = plugin_turn_status(entry)
+        if state == "running" and not forced:
+            return jsonify({"error": "turn-running", "turnRunning": True, "reason": reason}), 409
+        if state == "unknown" and not forced:
+            return jsonify({"error": "turn-status-unknown", "turnRunning": None, "reason": reason}), 409
+        overridden = forced and state in ("running", "unknown")
 
     stopped = plugin_process_manager.stop_entry(entry)
     if not stopped.get("stopped"):
@@ -436,14 +435,17 @@ def api_plugin_restart(name):
     behind_info = pm.behind_checkout(entry)
     restart_needed = bool(behind_info.get("behind"))
 
-    return jsonify({
+    response = {
         "name": name,
         "restarted": bool(started),
         "health": healthy,
         "pid": plugin_process_manager.current_pid(entry),
         "previousPids": stopped.get("pids") or [],
         "restartNeeded": restart_needed,
-    }), (200 if started else 500)
+    }
+    if overridden:
+        response["forced"] = True
+    return jsonify(response), (200 if started else 500)
 
 
 _PLUGIN_PROBE_TIMEOUT_SECONDS = 1.0

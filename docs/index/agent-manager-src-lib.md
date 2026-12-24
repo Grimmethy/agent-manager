@@ -54,8 +54,9 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## draft
 
 - `src/lib/draft-context-images.test.js` -- This test checks that the draft context sends task images to the local Ollama model and that a missing image file makes resolution throw an error.
-- `src/lib/draft-context.js` -- This JavaScript module, which is marked as extracted from src/local-draft.js, imports helpers and defines a turnsNote function and a resolveDraftContext function that sets up local model calls for a task.
-- `src/lib/draft-context.test.js` -- A Node.js test file that checks the runPreliminaryDecomposeGate and draftAdhocBranch functions from draft-context.js across feature-forge, adhoc, size-check, and clarification-question cases using mocked contexts.
+- `src/lib/draft-context-skip.test.js` -- This file contains three Node.js tests asserting that 'runPreliminaryDecomposeGate' writes a single "rejected before" skip line for tasks with prior rejections and none for tasks marked with a decompose resolution.
+- `src/lib/draft-context.js` -- This JavaScript module imports several helpers and defines a 'turnsNote' function that formats implement-turn counts, plus a 'resolveDraftContext' function that picks the model call, images, and side-finding settings for a task.
+- `src/lib/draft-context.test.js` -- The file is a Node.js test suite that checks how 'runPreliminaryDecomposeGate' and 'draftAdhocBranch' handle feature-forge items, size-check failures, owner questions, and how-to-build questions using mocked contexts.
 - `src/lib/draft-lifecycle.js` -- Shared helpers for the local draft workflow: writing task JSON atomically while keeping premium flags, checking whether Claude research drafting is enabled, and marking drafts as needing review.
 - `src/lib/draft-lifecycle.test.js` -- Tests that verify the Claude pause mechanism is removed and that research_task drafting requires both AGENT_MANAGER_CLAUDE_SOURCES and CLAUDE_CODE_OAUTH_TOKEN.
 - `src/lib/draft-sandbox.js` -- Helper module that gives agentic draft sandboxes a private copy of the repo's node_modules, or strips criteria requiring a toolchain the sandbox lacks.
@@ -154,7 +155,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## infra
 
 - `src/lib/infra-outage.js` -- Helpers that classify errors as infrastructure outages or content errors, compute deterministic exponential backoff delays, and format give-up messages, with no I/O.
-- `src/lib/infra-outage.test.js` -- This test file checks backoff delay growth, error classification as content or infrastructure, give-up text formatting, and review-text outage detection for the src/lib/infra-outage.js module.
+- `src/lib/infra-outage.test.js` -- A JavaScript test file containing node:test cases that check the backoff delays, give-up text, error classification, and review-text outage detection for src/lib/infra-outage.js.
 - `src/lib/infra-recovery.js` -- Registers a handler that requeues tasks held for an infra outage (excluding content and design-question blocks) when the local model becomes ready.
 - `src/lib/infra-recovery.test.js` -- It's a Node.js test suite checking that infrastructure-held tasks are requeued only when the local-model-ready event fires, and only for infra-blocked tasks.
 
@@ -244,7 +245,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## symbol
 
-- `src/lib/symbol-claim-verifier.js` -- Verifies review block reasons that claim a symbol is missing by running a read-only 'git grep' against the base branch and dropping any claim the symbol disproves.
+- `src/lib/symbol-claim-verifier.js` -- A JavaScript module that checks whether block reasons claiming a named symbol is absent actually hold, by running read-only 'git grep' against a base branch and dropping claims where the symbol is found.
 - `src/lib/symbol-claim-verifier.test.js` -- Tests for the symbol-claim verifier, checking that claims about nonexistent symbols are dropped when the symbol exists in the base branch and kept when it doesn't.
 
 ## syntax
@@ -274,8 +275,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 
 ## tests
 
-- `src/lib/tests-only-fold.js` -- Helper module that folds tests-only planned pieces into the code pieces they test when a hub's sub-tasks are created.
-- `src/lib/tests-only-fold.test.js` -- Test file for tests-only fold logic, checking which pipeline proposals count as test-only and how their tests get folded into code pieces.
+- `src/lib/tests-only-fold.js` -- A JavaScript module that folds tests-only planned pieces into the code pieces they test when a hub's pieces are created, with exported functions for test-file detection and fold planning.
+- `src/lib/tests-only-fold.test.js` -- This file is a Node.js test suite that checks helper functions for identifying test files and folding tests-only pieces into code pieces, using the 'node:test' runner and 'assert' module.
 
 ## verification
 
@@ -317,6 +318,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/lib/require-scan.js` -- Scans JavaScript source text to list module specifiers from require, import, and from statements while ignoring comments and literal contents.
 - `src/lib/runtime-data-paths.js` -- Maps per-repo runtime data files that pipeline runs write, so they stay exempt from blocking an apply.
 - `src/lib/rust-detect.js` -- Checks whether a repository is a Rust project by testing for a Cargo.toml file at its root.
+- `src/lib/size-check-policy.js` -- This JavaScript module exports a pure function, decideSizeCheck, that decides whether the preliminary size check runs, based on an env flag and a model-ID prefix.
 - `src/lib/stalled-task-worker.js` -- A JavaScript class, StalledTaskWorker, that resolves bare filenames in plan text to full repo paths and handles retry logic and dismissal recording for truncated plans.
 - `src/lib/stronger-tier-retry.js` -- Picks the biggest-tier lanes to redraft a rejected decompose task at the retry cap by returning an avoidLanes list that excludes smaller lanes, or null when no stronger attempt remains.
 - `src/lib/transient-remote-error.js` -- Defines a error class and helpers that classify unreachable git remote failures (DNS, connection, or network errors) as transient, retryable issues while leaving auth, missing-ref, and merge-conflict errors as blocking.

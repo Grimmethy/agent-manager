@@ -29,16 +29,52 @@ function isTestsOnlyProposal(sub) {
   return TITLE_RE.test(String(sub.title || ''));
 }
 
-// Each tests-only piece goes to: the piece its `after` names, when that is a real code piece; else the nearest code piece BEFORE it; else (a tests piece planned first) the
+// A test file pairs with the source it tests by name: src/lib/x.test.js -> src/lib/x.js, test_x.py -> x.py, x_test.py -> x.py.
+function pairedSource(p) {
+  const s = String(p).trim();
+  const dir = s.includes('/') ? s.slice(0, s.lastIndexOf('/') + 1) : '';
+  const base = s.slice(dir.length);
+  const src = base.replace(/^test_/i, '').replace(/_test(\.py)$/i, '$1').replace(/\.(?:test|spec)(\.[a-z]+)$/i, '$1');
+  return dir + src;
+}
+const baseOf = (p) => p.slice(p.lastIndexOf('/') + 1);
+const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+// Two paths name the same file when the basenames match and, when both carry a directory, the directories match too.
+function sameSourceFile(a, b) {
+  if (baseOf(a) !== baseOf(b)) return false;
+  const da = dirOf(a);
+  const db = dirOf(b);
+  return !da || !db || da === db;
+}
+// Source-like paths in a title or text: file.js, x.py, run.sh and so on.
+const SOURCE_TOKEN_RE = /[\w./-]*[\w-]\.(?:[cm]?[jt]sx?|py|sh)(?![\w-])/gi;
+// The source files a piece names: its declared files and the source-like paths in its title and text. A test file named counts as the source it pairs with.
+function namedSources(sub) {
+  if (!sub || typeof sub !== 'object') return [];
+  const paths = Array.isArray(sub.files) ? sub.files.filter((x) => typeof x === 'string') : [];
+  const text = `${sub.title || ''}\n${sub.rawText || ''}`;
+  paths.push(...(text.match(SOURCE_TOKEN_RE) || []));
+  return paths.map((p) => p.trim().replace(/^\.\//, '')).filter(Boolean).map((p) => (isTestFile(p) ? pairedSource(p) : p));
+}
+
+// Each tests-only piece goes to: the piece its `after` names, when that is a real code piece; else the one code piece that names the source file it tests (see namedSources; zero or several matches fall through); else the nearest code piece BEFORE it; else (a tests piece planned first) the
 // nearest code piece AFTER it. `skip(sub)` names pieces that are not code pieces for another reason (verification-only ones). A hub with no code piece at all folds nothing.
 function planTestsOnlyFolds(subs, skip = () => false) {
   const list = Array.isArray(subs) ? subs : [];
   const testsOnly = list.map((s) => isTestsOnlyProposal(s));
   const isTarget = (j) => j >= 0 && j < list.length && !testsOnly[j] && !skip(list[j]);
+  const named = list.map((s) => namedSources(s));
+  // The single code piece that names a source file this tests-only piece names or pairs with; none or several match: null, and the position decides.
+  const nameMatch = (i) => {
+    const hits = [];
+    for (let j = 0; j < list.length; j++) if (isTarget(j) && named[j].some((y) => named[i].some((x) => sameSourceFile(x, y)))) hits.push(j);
+    return hits.length === 1 ? hits[0] : null;
+  };
   const folds = new Map();
   list.forEach((sub, i) => {
     if (!testsOnly[i]) return;
     let target = Number.isInteger(sub.after) && sub.after !== i && isTarget(sub.after) ? sub.after : null;
+    if (target === null) target = nameMatch(i);
     for (let j = i - 1; target === null && j >= 0; j--) if (isTarget(j)) target = j;
     for (let j = i + 1; target === null && j < list.length; j++) if (isTarget(j)) target = j;
     if (target !== null) folds.set(i, target);
@@ -76,4 +112,4 @@ function filesWithFolded(sub, folded) {
   return extra.length && sub && Array.isArray(sub.files) ? [...sub.files, ...extra] : (sub && sub.files);
 }
 
-module.exports = { isTestFile, isTestsOnlyProposal, planTestsOnlyFolds, foldedText, mergeTestsOnlyFolds, filesWithFolded };
+module.exports = { isTestFile, isTestsOnlyProposal, pairedSource, namedSources, planTestsOnlyFolds, foldedText, mergeTestsOnlyFolds, filesWithFolded };

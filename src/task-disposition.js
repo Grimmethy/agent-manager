@@ -145,6 +145,15 @@ function taskCommitOnMain(git, repoRoot, mainBranch, taskId) {
   return '';
 }
 
+// Does origin have this branch right now? Asks the remote itself (ls-remote --heads), not the
+// local refs/remotes/origin copy, which only knows what the last fetch saw. Each output line is
+// '<sha>' tab 'refs/heads/<name>', so an exact match on the second column is the test. A git
+// call that throws propagates to the caller.
+function remoteHasBranch(git, repoRoot, branch) {
+  const out = git(repoRoot, ['ls-remote', '--heads', 'origin', branch]);
+  return String(out || '').split('\n').some((line) => line.trim().split(/\s+/)[1] === `refs/heads/${branch}`);
+}
+
 function branchAheadCount(git, repoRoot, mainBranch, branch) {
   for (const ref of [`origin/${branch}`, branch]) {
     const exists = git(repoRoot, ['rev-parse', '--verify', '--quiet', ref]);
@@ -387,6 +396,23 @@ function resolveDisposition(record, { repoRoot, git = realGit, mainBranch: mainO
     const why = removal
       ? `removed ${String(removal.at || '').slice(0, 10)} by ${removal.actor || 'unknown'} (${removal.cause}${removal.detail ? `: ${removal.detail}` : ''})`
       : 'no removal recorded -- deleted outside the pipeline';
+    // 6b. Not in the local view is not proof of loss: refs/remotes/origin only moves on fetch, so a
+    //     branch pushed moments ago looks gone here (2026-12-24: six records were stamped abandoned
+    //     14-26s after applied while their branch was on origin). Ask the remote once, right before
+    //     the verdict. Needs a repoRoot to ask; a ctx-only call has no repo, so it asks nothing.
+    if (repoRoot) {
+      const branchName = detail.split(/\s/)[0];
+      let onOrigin;
+      try {
+        onOrigin = remoteHasBranch(git, repoRoot, branchName);
+      } catch (e) {
+        console.error(`[task-disposition] ls-remote origin ${branchName} failed for ${taskId} -- no terminal stage this pass, will retry on the next sweep: ${e && e.message ? e.message : e}`);
+        return null;
+      }
+      if (onOrigin) {
+        return { stage: 'pending-merge', detail: `applied to ${detail} -- not in the local view, but ls-remote shows it on origin (pushed after the last fetch)`.slice(0, 240) };
+      }
+    }
     return { stage: 'abandoned', detail: `applied to ${detail} -- branch gone, not on ${mainBranch}: work lost; ${why}`.slice(0, 320) };
   }
 

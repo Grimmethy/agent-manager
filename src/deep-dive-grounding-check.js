@@ -27,6 +27,10 @@
 // same convention as premiseCheck; an 'ungrounded' verdict routes into the exact same
 // blockedStage:'review' path a real review rejection takes.
 //
+// Missing-path rule: a cited path absent from the repository (listed in
+// promptContext.missingCitedPaths) is accepted when its final segment appears in fetched content;
+// otherwise it is flagged by name as a draft citing a path that does not exist in the repository.
+//
 // Kill switch: AGENT_MANAGER_DEEP_DIVE_GROUNDING_CHECK=false.
 
 const { call: localCall } = require('./local-client.js');
@@ -91,6 +95,25 @@ function isKnownExternalPath(symbol, task) {
   return builtinModules.includes(symbol.split(/[./]/)[0]) && symbol.includes('.');
 }
 
+// Every path-shaped citation in a draft that is not a known external path (a project slug or a
+// Node builtin API), in order of first appearance and without duplicates. Pure string scan: no I/O.
+function extractCitedPaths(draftText, task = {}) {
+  const text = String(draftText || '');
+  const out = [];
+  const seen = new Set();
+  PATH_SHAPED_SYMBOL_RE.lastIndex = 0;
+  let m;
+  while ((m = PATH_SHAPED_SYMBOL_RE.exec(text))) {
+    const symbol = m[1];
+    if (isKnownExternalPath(symbol, task)) continue;
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+    out.push(symbol);
+  }
+  PATH_SHAPED_SYMBOL_RE.lastIndex = 0;
+  return out;
+}
+
 // The part of a path-shaped citation that identifies the cited thing. A file name's extension
 // is not the identifier (`SystemMessage.tsx` cites `SystemMessage`, never `tsx`).
 const FILE_EXT_SEGMENT_RE = /^(?:tsx?|jsx?|mjs|cjs|py|json|md|css|html?|ya?ml|toml|rs|go|java|rb|sh)$/i;
@@ -151,17 +174,24 @@ function isPlausibleProjectPath(symbol, files) {
   });
 }
 
-function checkFabricatedSymbols(task, implementResponse) {
+// Repo grep used by the regroundable check. Lazy require avoids a load-order cycle.
+function defaultRepoGrep({ query, repoRoot }) {
+  return require('./grep-codebase-tool.js').grepCodebase({ query, root: repoRoot });
+}
+let grepImpl = defaultRepoGrep;
+function setGrepForTesting(fn) { grepImpl = fn || defaultRepoGrep; }
+
+function checkFabricatedSymbols(task, implementResponse, { grep = grepImpl, repoRoot } = {}) {
   const files = realFilesOf(task);
   if (!files.length) return [];
   const combined = files.map((f) => f.content).join('\n');
   const seen = new Set();
   const contradictions = [];
-  const flag = (kind, symbol, detail) => {
+  const flag = (kind, symbol, detail, extra = {}) => {
     const key = `${kind}:${symbol}`;
     if (seen.has(key)) return;
     seen.add(key);
-    contradictions.push({ kind, detail });
+    contradictions.push({ kind, detail, verdict: 'ungrounded', ...extra });
   };
 
   let m;
@@ -173,10 +203,16 @@ function checkFabricatedSymbols(task, implementResponse) {
     }
   }
 
-  PATH_SHAPED_SYMBOL_RE.lastIndex = 0;
-  while ((m = PATH_SHAPED_SYMBOL_RE.exec(implementResponse))) {
-    const symbol = m[1];
-    if (isKnownExternalPath(symbol, task)) continue;
+  const pc = (task && task.promptContext) || {};
+  const missingCited = new Set(Array.isArray(pc.missingCitedPaths) ? pc.missingCitedPaths : []);
+  for (const symbol of extractCitedPaths(implementResponse, task)) {
+    if (missingCited.has(symbol)) {
+      // Absent from the repository: accepted only when its final segment appears in fetched content.
+      if (!containsToken(combined, citedIdentifier(symbol))) {
+        flag('import', symbol, `draft cites ${symbol}, which does not exist in the repository`);
+      }
+      continue;
+    }
     if (/(^|\/)__init__\.py$/.test(symbol)) {
       // Never the substring test: any `def __init__` in any file would vouch for every package.
       if (!packageInitEstablished(symbol, files, combined)) {
@@ -197,7 +233,17 @@ function checkFabricatedSymbols(task, implementResponse) {
       if (isPlausibleProjectPath(symbol, files)) {
         continue;
       }
-      flag('import', symbol, `the draft cites \`${symbol}\`, but neither that path nor its final segment (\`${finalSegment}\`) appears anywhere in the real fetched content of any file in this community`);
+      const fallback = `the draft cites \`${symbol}\`, but neither that path nor its final segment (\`${finalSegment}\`) appears anywhere in the real fetched content of any file in this community`;
+      let hits = null;
+      let grepError = null;
+      try { hits = grep({ query: finalSegment, repoRoot }); } catch (e) { grepError = e && e.message ? e.message : String(e); }
+      if (grepError) {
+        flag('import', symbol, `${fallback}; repo grep unavailable: ${grepError}`);
+      } else if (Array.isArray(hits) && hits.length) {
+        flag('import', symbol, `the draft cites \`${symbol}\`, but its final segment \`${finalSegment}\` appears in the repo (${hits.length} hit(s)); regrounding is possible`, { verdict: 'regroundable', finalSegment, matches: hits });
+      } else {
+        flag('import', symbol, fallback);
+      }
     }
   }
 
@@ -365,7 +411,9 @@ async function runGroundingCheck(task, implementResponse = (task && (task.implem
   const text = String(implementResponse || '');
   if (!text.trim()) return { verdict: 'ok' }; // a legitimate "found nothing" empty draft -- nothing to check
 
-  const fabricated = checkFabricatedSymbols(task, text);
+  const fabricatedAll = checkFabricatedSymbols(task, text);
+  const fabricated = fabricatedAll.filter((f) => f.verdict !== 'regroundable');
+  const regroundable = fabricatedAll.filter((f) => f.verdict === 'regroundable');
   if (fabricated.length) return { verdict: 'ungrounded', reason: fabricated[0].detail, ungrounded: fabricated };
 
   // Check 1.5 (deterministic, free): a REAL symbol cited with the wrong declared kind.
@@ -389,12 +437,15 @@ async function runGroundingCheck(task, implementResponse = (task && (task.implem
   }
   if (result && result.degenerate) return { verdict: 'ok' };
   const verdict = parseGroundingVerdict(result && result.response);
-  return verdict.verdict === 'ungrounded' ? { ...verdict, ungrounded: [] } : verdict;
+  const out = verdict.verdict === 'ungrounded' ? { ...verdict, ungrounded: [] } : verdict;
+  return regroundable.length ? { ...out, regroundable } : out;
 }
 
 module.exports = {
   runGroundingCheck,
   checkFabricatedSymbols,
+  extractCitedPaths,
+  setGrepForTesting,
   checkTypeFidelity,
   detectActualKind,
   detectClaimedKind,

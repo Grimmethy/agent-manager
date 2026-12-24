@@ -132,6 +132,48 @@ test('isCritical: a critical task covers itself and the pieces of its hub; a cri
   assert.equal(cs.isCritical(null, feature), false);
 });
 
+test('a slot write with no explicit directory throws and leaves the slot file unchanged', () => withInstances((dir) => {
+  cs.setCritical(owner('task', 'adhoc-keep-1'), dir, NOW);
+  const file = path.join(dir, cs.FILE_NAME);
+  const before = fs.readFileSync(file);
+  assert.throws(() => cs.setCritical(owner('task', 'adhoc-new-2'), undefined, NOW), /explicit slot dir/);
+  assert.throws(() => cs.clearCritical(undefined, 'adhoc-keep-1'), /explicit slot dir/);
+  assert.throws(() => cs.clearIfTaskFinished(cs.readCritical(dir), dir, undefined), /explicit slot dir/);
+  assert.deepEqual(fs.readFileSync(file), before);
+}));
+
+test('setCritical, clearCritical and clearIfTaskFinished each add exactly one log line with pid, prevId, newId and setBy', () => withInstances((dir) => {
+  const log = path.join(dir, 'instances', 'critical-slot-changes.log');
+  const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []);
+  const newLines = (before) => lines().slice(before).map((l) => JSON.parse(l));
+  const check = (entry, expected) => assert.deepEqual([entry.pid, entry.prevId, entry.newId, entry.setBy], [process.pid, ...expected]);
+  let n = lines().length;
+  cs.setCritical(owner('task', 'adhoc-log-1'), dir, NOW);
+  let got = newLines(n);
+  assert.equal(got.length, 1);
+  check(got[0], [null, 'adhoc-log-1', 'operator-ui']);
+
+  n = lines().length;
+  assert.equal(cs.clearCritical(dir, 'adhoc-log-1').cleared.id, 'adhoc-log-1');
+  got = newLines(n);
+  assert.equal(got.length, 1);
+  check(got[0], ['adhoc-log-1', null, null]);
+
+  n = lines().length;
+  assert.equal(cs.clearCritical(dir, 'adhoc-log-1').cleared, null);
+  assert.equal(lines().length, n, 'a clear that removes nothing is not logged');
+
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-log-pipe-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  cs.setCritical(owner('task', 'adhoc-log-2'), dir, NOW);
+  fs.writeFileSync(path.join(pipe, 'queue', 'done', 'adhoc-log-2.json'), JSON.stringify({ mergedAt: '2026-12-19T00:00:00Z' }));
+  n = lines().length;
+  assert.equal(cs.clearIfTaskFinished(cs.readCritical(dir), pipe, dir), true);
+  got = newLines(n);
+  assert.equal(got.length, 1);
+  check(got[0], ['adhoc-log-2', null, null]);
+}));
+
 test('compareCritical: critical first, no difference otherwise', () => {
   assert.deepEqual([cs.compareCritical(true, false), cs.compareCritical(false, true), cs.compareCritical(true, true), cs.compareCritical(false, false)], [-1, 1, 0, 0]);
 });

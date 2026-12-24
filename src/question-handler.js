@@ -8,7 +8,7 @@
 // draft-failure accounting applies and a stuck question ends in blocked/, where the question list shows the reason.
 //
 // Who may deliver an answer:
-//   a manager below the CEO   no one has counted its clean answers yet, so every answer goes up to the CEO as a suggestion to confirm or correct
+//   a manager below the CEO   delivered only for a trusted kind on a question no fixed kind sends to the owner (FF-8); every other answer goes up to the CEO as a suggestion
 //   the CEO                   delivered
 //   an owner-only kind        goes one step up, whatever the reply says to do (the kinds are src/chain.json): a manager's reaches the CEO, the CEO's reaches the owner
 //
@@ -23,12 +23,19 @@ const { registerScriptHandler } = require('./script-handler-registry.js');
 const { appendHistoryEvent } = require('./task-history.js');
 const { readChain, nextHolder, isOwnerOnly } = require('./chain.js');
 const questions = require('./question.js');
+const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
+const { isTrusted, recordCheck } = require('./question-trust.js');
+const { ACTIONS, takeAction } = require('./manager-action.js');
 
 const OWNER = 'owner';
 const OTHER_KIND = 'other';
 const PRINCIPLES_ROLE = 'principles';
 const DEVELOPER_ROLE = 'developer';
 const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
+// The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
+const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
+// FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -54,7 +61,12 @@ function referencePages(q, env = process.env) {
   return pages;
 }
 
-function buildPrompt(task, page, references = []) {
+// FF-43: the read run's instruction, in place of the "use only facts above" line. It names the STALLED task's record, not the question's own id.
+function readRunLine(stalled) {
+  return `Read the STALLED task's record: id ${stalled.id}, in the queue folder ${stalled.queueDir}. That is the stalled task, not the question's own id. Read its history, its diff and the code it touches, then name the CAUSE of the stall. Do not trust the refusal text above: check it against the code. Give "evidence": the file and line, or the record's history entry, that shows the cause.`;
+}
+
+function buildPrompt(task, page, references = [], checkAsked = false, stalled = null) {
   const q = task.question;
   const trail = q.passes.map((p) => `- ${p.from} passed it to ${p.to}: ${p.reason}${p.recommendation ? `\n  Suggested answer: ${p.recommendation}` : ''}`);
   return [
@@ -71,18 +83,20 @@ function buildPrompt(task, page, references = []) {
     `Title: ${task.title}`,
     task.promptContext.rawText,
     '',
+    ...(stalled && stalled.tried ? ['=== WHAT WAS TRIED ON THE STALLED TASK ===', stalled.tried, ''] : []),
     '=== WHAT HAS HAPPENED TO IT ===',
     trail.length ? trail.join('\n') : '(nothing yet)',
     '',
     '=== REPLY ===',
-    `First give "kind": one of ${readChain().ownerOnlyKinds.join(', ')}, or ${OTHER_KIND}. Every kind except ${OTHER_KIND} is for the owner to decide.`,
+    `First give "kind": one of ${readChain().ownerOnlyKinds.join(', ')}, one of ${TRUSTABLE.join(', ')}, or ${OTHER_KIND}. Kinds from the first list are for the owner to decide. A kind from the second list is settled by a manager only once the CEO has trusted it. ${OTHER_KIND} is never settled by a manager.`,
     'Then choose exactly one "action":',
     '- "answer": give "answer" (what the asker should do) and "basis" (the rule, past answer or fact in the text above that settles it; when a principle settles it, start the basis with its number, for example P-2).',
     '- "up": nothing in the pages above settles it. Give "reason" and "recommendation" (the answer you would give).',
     'When a principle or an earlier decision above settles the question, ANSWER it and cite it. Pass it up only when nothing above settles it.',
     'If a suggested answer is above, confirm it by answering with it, or correct it by answering differently.',
-    'Use only facts written above. Do not invent numbers, dates, names or rules.',
-    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."}',
+    ...(stalled ? [readRunLine(stalled), DO_LINE] : ['Use only facts written above. Do not invent numbers, dates, names or rules.']),
+    ...(checkAsked ? ['The suggested answer above has a trusted kind. Also give "check": "confirmed" when it was right as it stands, or "corrected" when your answer differs in what the asker should do.'] : []),
+    'Reply with ONE JSON object and nothing else: {"kind": "...", "action": "...", "answer": "...", "basis": "...", "reason": "...", "recommendation": "..."' + (stalled ? ', "evidence": "...", "do": {"action": "...", "text": "...", "reason": "..."}' : '') + (checkAsked ? ', "check": "..."' : '') + '}',
   ].join('\n');
 }
 
@@ -93,19 +107,41 @@ function need(decision, field) {
   return text(decision[field]);
 }
 
-// The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }. Throws on anything else.
-function parseReply(response) {
+// Does the CEO's reply have to say whether the manager's suggestion was right? Yes when the last pass is a suggestion of a trusted kind.
+function asksCheck(q) {
+  const last = q.passes[q.passes.length - 1];
+  return q.holder === 'ceo' && Boolean(last) && TRUSTABLE.includes(last.kind);
+}
+
+function checkOf(reply) {
+  const check = text(reply.check);
+  if (check !== 'confirmed' && check !== 'corrected') throw new Error('question worker: the reply has no "check" of confirmed or corrected');
+  return check;
+}
+
+// The checked reply: { kind, action, answer, basis } or { kind, action, reason, recommendation }, each with "check" when asked. Throws on anything else.
+function parseReply(response, checkAsked = false, needEvidence = false) {
   const s = String(response || '');
   const start = s.indexOf('{');
   const end = s.lastIndexOf('}');
   if (start === -1 || end <= start) throw new Error('question worker: the reply held no JSON object');
   const reply = JSON.parse(s.slice(start, end + 1));
   const kind = need(reply, 'kind');
-  if (kind !== OTHER_KIND && !isOwnerOnly(kind)) throw new Error(`question worker: unknown kind "${kind}"`);
+  if (kind !== OTHER_KIND && !isOwnerOnly(kind) && !TRUSTABLE.includes(kind)) throw new Error(`question worker: unknown kind "${kind}"`);
   const action = need(reply, 'action');
-  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis') };
-  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation') };
+  const check = checkAsked ? checkOf(reply) : undefined;
+  const evidence = needEvidence ? need(reply, 'evidence') : undefined;
+  if (action === 'answer') return { kind, action, answer: need(reply, 'answer'), basis: need(reply, 'basis'), check, evidence, do: reply.do && typeof reply.do === 'object' ? reply.do : null };
+  if (action === 'up') return { kind, action, reason: need(reply, 'reason'), recommendation: need(reply, 'recommendation'), check, evidence };
   throw new Error(`question worker: unknown action "${action}" (one of answer, up)`);
+}
+
+// A manager's answer is delivered only when its kind is trusted (FF-7 count) and the question itself is of a kind that never needs the owner.
+// A basis alone never delivers: any reply can claim one.
+function settlesByTrust(task, reply) {
+  if (!TRUSTABLE.includes(reply.kind)) return false;
+  if (NEVER_AUTO.has(classifyQuestion(`${task.title} ${task.promptContext.rawText}`))) return false;
+  return isTrusted(reply.kind);
 }
 
 // Records a checked reply on the claimed record. Returns 'answered', 'suggested' or 'passed-up'.
@@ -113,7 +149,7 @@ function record(task, reply, label) {
   const holder = task.question.holder;
   const by = `${holder} (${label})`;
   const suggestion = reply.action === 'answer' ? reply.answer : reply.recommendation;
-  const up = (reason) => questions.decide(task, { action: 'up', reason, recommendation: suggestion }, { by });
+  const up = (reason, kind) => questions.decide(task, { action: 'up', reason, recommendation: suggestion, kind }, { by });
   if (isOwnerOnly(reply.kind)) {
     // One step up, recorded: a dev-manager's reply reaches the CEO, a CEO's reply reaches the owner.
     up(`only the owner decides this kind: ${reply.kind}`);
@@ -124,13 +160,222 @@ function record(task, reply, label) {
     return 'passed-up';
   }
   if (nextHolder(holder) !== OWNER) {
-    up(`suggested answer for checking (basis: ${reply.basis})`);
+    if (settlesByTrust(task, reply)) {
+      questions.decide(task, { action: 'answer', answer: reply.answer }, { by });
+      appendHistoryEvent(task, 'question-basis', reply.basis.slice(0, 200));
+      return 'answered';
+    }
+    up(`suggested answer for checking (basis: ${reply.basis})`, reply.kind);
     return 'suggested';
   }
   questions.decide(task, { action: 'answer', answer: reply.answer }, { by });
   appendHistoryEvent(task, 'question-basis', reply.basis.slice(0, 200));
+  if (asksCheck(task.question)) {
+    // The CEO confirmed or corrected a manager's suggestion of a trusted kind: one clean check, or a reset, for that kind.
+    recordCheck(task.question.passes[task.question.passes.length - 1].kind, reply.check === 'confirmed');
+  }
   return 'answered';
 }
+
+// FF-43: a critical stalled task is read by the claude client, with read-only tools, before the holder decides. Each failure moves the question up; none throws.
+const NOTHING_READ = 'nothing was read';
+const READ_TOOLS = 'Read,Grep,Glob';
+const READ_CONSUMER = 'other:question-handler-stalled-critical'; // a form src/usage-headers.js accepts; any other form makes callOnce throw before the model is asked
+const FOUND_CHARS = 1500;
+
+function stalledCritical(q) {
+  const s = q.stalledTask;
+  return s && s.critical === true ? s : null;
+}
+
+function found(value) {
+  return String(value || '').trim().slice(0, FOUND_CHARS) || NOTHING_READ;
+}
+
+// The registered project whose pipeline folder (or repo) is stalledTask.project: real records carry the pipeline folder.
+function registeredFor(stalled, ctx) {
+  const want = String(stalled.project || '').trim();
+  if (!want) return null;
+  const same = (p) => Boolean(p) && path.resolve(p) === path.resolve(want);
+  const projects = ctx.projects || require('./pool-projects.js').registeredProjects({ active: {} });
+  return projects.find((p) => p && (same(p.pipelineDir) || same(p.repoRoot))) || null;
+}
+
+function outcomeOf(task, holder, outcome) {
+  return { outcome, summary: `${holder} ${outcome}: ${task.title}`.slice(0, 300), detail: { state: task.question.state, holder: task.question.holder } };
+}
+
+// One of the failure states: the question moves up one step, with the reason and what was found.
+function stalledUp(task, by, reason, what) {
+  const holder = task.question.holder;
+  questions.decide(task, { action: 'up', reason, recommendation: found(what) }, { by });
+  return outcomeOf(task, holder, 'passed-up');
+}
+
+// FF-44: the "do" the dev manager gave, when its action is one of ACTIONS; otherwise null.
+function usableDo(reply) {
+  const d = reply.do;
+  return d && typeof d === 'object' && ACTIONS.includes(d.action) ? d : null;
+}
+
+// A refused or failed action moves the question up one step, with the action and the refusal, and the action wanted as the recommendation.
+function refusedUp(task, by, wanted, why) {
+  const holder = task.question.holder;
+  questions.decide(task, { action: 'up', reason: `${wanted.action} refused: ${why}`, recommendation: `action: ${wanted.action}; text: ${text(wanted.text)}; reason: ${text(wanted.reason)}${wanted.fix ? `; draft: ${JSON.stringify(wanted.fix)}` : ''}` }, { by });
+  return outcomeOf(task, holder, 'passed-up');
+}
+
+// The stalled task's record as it is now: { premiumPriority } or { error }. Read at the moment of the action, never from an earlier read.
+async function recordNow(stalled, ctx, project) {
+  const find = ctx.find || require('./queue-owner.js').find;
+  let loc;
+  try {
+    loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+  if (!loc || !loc.data || typeof loc.data !== 'object') return { error: 'the stalled task record was not found' };
+  return { premiumPriority: loc.data.premiumPriority === true };
+}
+
+// FF-44: carries out the dev manager's action through takeAction, once, and answers the question with the action, its text, reason and evidence.
+async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
+  const takeIt = ctx.takeAction || takeAction;
+  let result;
+  let routes;
+  try {
+    const makeRoutes = ctx.actionRoutes || require('./manager-action-routes.js').actionRoutes;
+    routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
+    // The stalled task's record, read now (the moment of the action), so the gate sees its real premium mark. Unreadable: refused, and the gate is not called.
+    const now = await recordNow(stalled, ctx, project);
+    if (now.error) {
+      try {
+        await routes.appendHistory(stalled.id, 'manager-action-refused', { action: wanted.action, by, reason: wanted.reason, result: 'refused', refusedBy: 'record', refusal: `record unreadable: ${now.error}` });
+      } catch {
+        // the question still goes up below, with the reason
+      }
+      return refusedUp(task, by, wanted, `record unreadable: ${now.error}`);
+    }
+    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind }, premiumPriority: now.premiumPriority }, action: wanted.action, reason: wanted.reason, by }, routes);
+  } catch (e) {
+    return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
+  }
+  if (result && result.movedOn === true) {
+    // The task moved on while the dev manager decided: the unsent text goes on the stalled task's record, and the question closes as overtaken (never to the CEO).
+    let wrote = false;
+    try {
+      wrote = (await routes.appendHistory(stalled.id, 'manager-action-overtaken', { action: wanted.action, by, reason: wanted.reason, result: 'overtaken', refusal: `${result.reason}; unsent text: ${result.text || ''}` })) === true;
+    } catch {
+      wrote = false;
+    }
+    const note = wrote ? '' : '; the history line was not written';
+    const answer = JSON.stringify({ action: wanted.action, overtaken: true, text: text(wanted.text), reason: `${result.reason}${note}`, evidence: found(reply.evidence) });
+    questions.decide(task, { action: 'answer', answer }, { by });
+    return outcomeOf(task, task.question.holder, 'overtaken');
+  }
+  if (!result || result.ok !== true) return refusedUp(task, by, wanted, (result && result.reason) || 'refused');
+  // questions.decide takes a string answer, so the action, text, reason and evidence go in one JSON string.
+  const answer = JSON.stringify({ action: wanted.action, text: text(wanted.text), reason: text(wanted.reason), evidence: found(reply.evidence) });
+  questions.decide(task, { action: 'answer', answer }, { by });
+  appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
+  return outcomeOf(task, task.question.holder, 'acted');
+}
+
+// FF-45: a 'leave' is an attempt too: the dev manager judged the task fine and it stalled again, so it counts toward the two-attempt limit.
+const ATTEMPT_STAGES = ['manager-action', 'manager-action-left-alone'];
+
+// FF-45: the attempts the dev manager made on this stalled task since its last merge, read from the record's history (FF-39). Returns { attempts } or { error }.
+async function attemptsSinceMerge(stalled, ctx, project) {
+  const find = ctx.find || require('./queue-owner.js').find;
+  let loc;
+  try {
+    loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+  if (!loc || !loc.data) return { error: 'the stalled task record was not found' };
+  const history = loc.data.history;
+  if (!Array.isArray(history)) return { error: 'the record has no history list' };
+  let start = 0;
+  history.forEach((e, i) => { if (e && e.stage === 'merged') start = i + 1; });
+  return { attempts: history.slice(start).filter((e) => e && ATTEMPT_STAGES.includes(e.stage)) };
+}
+
+// FF-45: the earlier attempts and how the stall went on, for the prompt of a second read or the CEO's question.
+function triedText(attempts, stalled) {
+  const lines = attempts.map((a, i) => `attempt ${i + 1}: ${a.detail}`);
+  lines.push(`it stalled again: stage ${stalled.stage}, reason: ${stalled.reason}`);
+  return lines.join('\n');
+}
+
+// FF-46: one entry per model read of a stalled critical question, saved on the record. usage is left out when the CLI gave none.
+function recordUsage(task, model, usage) {
+  const entry = { at: new Date().toISOString(), by: task.question.holder, model };
+  if (usage && typeof usage === 'object') entry.usage = usage;
+  (task.question.usageLog = task.question.usageLog || []).push(entry);
+}
+
+async function readStalledQuestion(task, stalled, ctx, page, references) {
+  const q = task.question;
+  const defaultModel = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
+  const project = registeredFor(stalled, ctx);
+  if (!project) return stalledUp(task, `${q.holder} (${defaultModel})`, `project not registered: ${stalled.project}`, NOTHING_READ);
+  // FF-45: a dev manager's stall is read on the default model first, on Opus after one manager action, and goes to the CEO after two.
+  let attempts = [];
+  if (q.holder === 'dev-manager') {
+    const read = await attemptsSinceMerge(stalled, ctx, project);
+    if (read.error) return stalledUp(task, `${q.holder} (${defaultModel})`, `history unreadable: ${read.error}`, NOTHING_READ);
+    attempts = read.attempts;
+  }
+  if (attempts.length >= 2) return stalledUp(task, `${q.holder} (${defaultModel})`, 'stalled again after two manager actions', triedText(attempts, stalled));
+  const model = attempts.length === 1 ? (process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus') : defaultModel;
+  const by = `${q.holder} (${model})`;
+  const queueDir = path.join(project.pipelineDir, 'queue');
+  const tried = attempts.length === 1 ? triedText(attempts, stalled) : null;
+  const prompt = buildPrompt(task, page, references, asksCheck(q), { id: stalled.id, queueDir, tried });
+  let response;
+  try {
+    const claude = ctx.claude || require('./claude-client.js');
+    const result = await claude.callOnce({ prompt, model, allowedTools: READ_TOOLS, cwd: project.repoRoot, addDirs: [queueDir], maxTurns: Infinity, allowSideFindings: false, taskId: task.id, consumer: READ_CONSUMER, subscriptionLogin: true });
+    response = result && result.response;
+    recordUsage(task, model, result && result.usage);
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    recordUsage(task, model, undefined);
+    return stalledUp(task, by, `claude call failed: ${msg}`, msg);
+  }
+  let reply;
+  try {
+    reply = parseReply(response, asksCheck(q), true);
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    const reason = /"evidence"/.test(msg) ? `evidence missing: ${msg}` : `reply not one valid JSON object: ${msg}`;
+    return stalledUp(task, by, reason, response);
+  }
+  // FF-44: a dev manager's answer with a usable "do" is carried out at once; owner-only kinds, "up" and a missing or unknown "do" keep the path below.
+  if (q.holder === 'dev-manager' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
+    const wanted = usableDo(reply);
+    if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by);
+  }
+  // FF-47: the CEO's answer on a critical stalled task is carried out through the same path. 'none' closes it with its reason; a missing or unusable "do" goes up; owner-only kinds keep the path below (to the owner, never carried out).
+  if (q.holder === 'ceo' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
+    if (reply.do && reply.do.action === 'none') {
+      if (typeof reply.do.reason === 'string' && reply.do.reason.trim()) {
+        questions.decide(task, { action: 'answer', answer: JSON.stringify({ action: 'none', reason: text(reply.do.reason), evidence: found(reply.evidence) }) }, { by });
+        appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
+        return outcomeOf(task, task.question.holder, 'answered');
+      }
+      return stalledUp(task, by, 'none given with no reason', response);
+    }
+    const ceoWanted = usableDo(reply);
+    if (!ceoWanted) return stalledUp(task, by, 'no usable "do" from the ceo', response);
+    return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by);
+  }
+  if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
+  else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;
+  return outcomeOf(task, q.holder, record(task, reply, model));
+}
+
 
 async function handleQuestion(task, ctx = {}) {
   if (!questions.isQuestion(task)) throw new Error('question worker: not a question record');
@@ -142,11 +387,13 @@ async function handleQuestion(task, ctx = {}) {
   const env = ctx.env || process.env;
   const page = readRolePage(q.holder, env);
   const references = referencePages(q, env);
+  const stalled = stalledCritical(q);
+  if (stalled) return readStalledQuestion(task, stalled, ctx, page, references);
   const provider = ctx.provider || require('./model-provider.js').providerFor(task);
   const label = ctx.label || require('./model-provider.js').labelFor(task);
-  const response = await provider.call({ prompt: buildPrompt(task, page, references), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
+  const response = await provider.call({ prompt: buildPrompt(task, page, references, asksCheck(q)), think: true, temperature: 0.2, source: questions.SOURCE }, 1);
   const holder = q.holder;
-  const outcome = record(task, parseReply(response && response.response), label);
+  const outcome = record(task, parseReply(response && response.response, asksCheck(q)), label);
   return {
     outcome,
     summary: `${holder} ${outcome}: ${task.title}`.slice(0, 300),

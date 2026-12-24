@@ -3,7 +3,8 @@
 // Draft stub check (step 1 of 6): pure detection helpers for the review step. Nothing imports this module yet; later steps wire it in.
 //
 // findStubMarkers(addedLines): added lines that read like a stub or placeholder. Comment lines are NOT skipped (TODO lives in comments).
-// findAcceptanceFailures(draftText): Acceptance-block lines that report FAIL, or one hit when the block cannot be found.
+// findAcceptanceFailures(draftText): Acceptance-block bullets that report FAIL, PARTIAL, NOT MET or UNMET, or say the asked thing was not written, not added or not done.
+// An expected FAIL in a fails-before or mutant line (before/after/as intended/as expected/mutant) is not reported. One hit when the block cannot be found.
 //
 // Input shape: the added-line shape from review-inert.js parseDiffFiles, [{ line, text }]. Plain strings are also accepted
 // (the 1-based index becomes lineNo) so callers holding only text can use it.
@@ -37,6 +38,17 @@ function findStubMarkers(addedLines) {
   return hits;
 }
 
+const RESULT_FAIL_RE = /\bFAIL\b/i;
+const RESULT_OTHER_RE = /\b(?:PARTIAL|NOT MET|UNMET)\b/i;
+const NOT_DONE_RE = /\bnot (?:written|added|done)\b/i;
+const EXPECTED_FAIL_RE = /\b(?:before|after|as intended|as expected|mutant)\b/i;
+
+// Per-bullet rule: report a bullet with a PARTIAL/NOT MET/UNMET token or a not-written/added/done phrase. A FAIL alone is reported unless it is the expected half of a fails-before or mutant check.
+function isAcceptanceFailureBullet(text) {
+  if (NOT_DONE_RE.test(text) || RESULT_OTHER_RE.test(text)) return true;
+  return RESULT_FAIL_RE.test(text) && !EXPECTED_FAIL_RE.test(text);
+}
+
 function findAcceptanceFailures(draftText) {
   const lines = String(draftText == null ? '' : draftText).split('\n');
   const headerIdx = lines.findIndex((l) => ACCEPTANCE_HEADER_RE.test(l));
@@ -47,7 +59,7 @@ function findAcceptanceFailures(draftText) {
     const text = lines[i];
     if (!text.trim() || !BULLET_RE.test(text)) { if (seen) break; else continue; }
     seen += 1;
-    if (text.includes('FAIL')) hits.push({ lineNo: i + 1, line: text, marker: 'FAIL' });
+    if (isAcceptanceFailureBullet(text)) hits.push({ lineNo: i + 1, line: text, marker: 'FAIL' });
   }
   return hits;
 }

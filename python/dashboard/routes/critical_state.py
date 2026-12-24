@@ -29,21 +29,20 @@ logger = logging.getLogger(__name__)
 NO_TARGET = 'clear needs "id" in the body, or "all": true to clear every item'
 
 CRITICAL_JS = Path(__file__).resolve().parent.parent.parent.parent / "src" / "critical-state.js"
-NODE_TIMEOUT_S = 15
 TYPES = {"task": "set-task", "feature": "set-feature"}
 # The same shape the JS side accepts (src/critical-state.js ID_RE). A leading dash is refused: the CLI would read it as a flag and clear every item.
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,299}")
 
 
 def _run_node(*args):
-    return subprocess.run(["node", str(CRITICAL_JS), *args], capture_output=True, text=True, timeout=NODE_TIMEOUT_S, env=os.environ.copy())
+    return subprocess.run(["node", str(CRITICAL_JS), *args], capture_output=True, text=True, env=os.environ.copy())
 
 
 def _answer(run, *args):
     """(the command's JSON object or None, its exit code or None, error text). Never raises."""
     try:
         done = (run or _run_node)(*args)
-    except Exception as exc:  # noqa: BLE001 - node missing or timed out
+    except Exception as exc:  # noqa: BLE001 - node missing or failed
         return None, None, str(exc)[:200]
     for line in reversed((done.stdout or "").strip().splitlines()):
         try:

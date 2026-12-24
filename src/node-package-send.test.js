@@ -385,7 +385,7 @@ for (const text of ['no original record for this task', 'no lease for this task 
     const post = async () => ({ status: 409, body: JSON.stringify({ ok: false, error: text }) });
     for (let i = 1; i <= 5; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
     assert.deepEqual(fs.readdirSync(s.outbox), [], 'the record left the outbox');
-    assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-refused')).sort(), ['a.json', 'a.json.reason.txt']);
+    assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-undeliverable')).sort(), ['a.json', 'a.json.reason.txt', 'history.jsonl']);
     const sixth = await run(s, { post, now });
     assert.equal(sixth.code, 0, 'the unit would not end failed');
   });
@@ -402,22 +402,26 @@ test('a 409 JSON answer with another error is still an ordinary failure, not par
 });
 
 for (const text of ['no original record for this task', 'no lease for this task on this node']) {
-  test(`five permanent 409 answers saying ${text} park the record in node-refused and a sixth run does not send it`, async () => {
+  test(`five permanent 409 answers saying ${text} park the record in node-undeliverable and a sixth run does not send it`, async () => {
     const s = setup();
     put(s, 'a.json', REC('a'));
-    const refusedDir = path.join(s.dir, 'queue', 'node-refused');
+    const undeliverableDir = path.join(s.dir, 'queue', 'node-undeliverable');
     let t = Date.UTC(2026, 10, 18, 12, 0, 0);
     const now = () => t;
     let posts = 0;
-    const post = async () => { posts += 1; return { status: 409, body: text }; };
+    const post = async (url) => { if (url.endsWith('/undeliverable')) return { status: 200 }; posts += 1; return { status: 409, body: text }; };
     for (let i = 1; i <= 5; i++) {
       await run(s, { post, now });
       assert.equal(posts, i, `answer ${i} was posted`);
       t += 11 * 60 * 1000;
     }
     assert.deepEqual(fs.readdirSync(s.outbox), [], 'the record left the outbox after the fifth answer');
-    assert.deepEqual(fs.readdirSync(refusedDir).sort(), ['a.json', 'a.json.reason.txt'], 'the record and its reason file are in node-refused');
-    assert.match(fs.readFileSync(path.join(refusedDir, 'a.json.reason.txt'), 'utf8'), /HTTP 409 /, 'the reason file records the 409');
+    assert.deepEqual(fs.readdirSync(undeliverableDir).sort(), ['a.json', 'a.json.reason.txt', 'history.jsonl'], 'the record, its reason file and the history line are in node-undeliverable');
+    assert.match(fs.readFileSync(path.join(undeliverableDir, 'a.json.reason.txt'), 'utf8'), /HTTP 409 /, 'the reason file records the 409');
+    const history = fs.readFileSync(path.join(undeliverableDir, 'history.jsonl'), 'utf8').trim().split('\n');
+    assert.equal(history.length, 1);
+    assert.equal(JSON.parse(history[0]).task, 'a');
+    assert.equal(JSON.parse(history[0]).noticeSent, true);
     const sixth = await run(s, { post, now });
     assert.equal(sixth.code, 0, 'a sixth run exits 0');
     assert.equal(posts, 5, 'a sixth run does not call sendPackage');
@@ -463,12 +467,12 @@ test('a record already at the permanent threshold is moved to node-refused witho
   put(s, 'a.json', REC('a'));
   fs.writeFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), JSON.stringify({ 'a.json': { fails: 5, permFails: 5, reason: 'no original record for this task', nextTryAt: 0 } }));
   let posts = 0;
-  const post = async () => { posts += 1; throw new Error('must not post'); };
+  const post = async (url) => { if (url.endsWith('/undeliverable')) return { status: 200 }; posts += 1; throw new Error('must not post'); };
   const r = await run(s, { post, now: () => Date.UTC(2026, 10, 18, 12, 0, 0) });
   assert.equal(posts, 0, 'no send happens for a record at the threshold');
   assert.equal(r.code, 0, 'the run exits 0');
-  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 1, remaining: 0 }, 'the record is counted as refused');
-  assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-refused')).sort(), ['a.json', 'a.json.reason.txt'], 'the record and its reason file are in node-refused');
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 0, undeliverable: 1 }, 'the record is counted as undeliverable');
+  assert.deepEqual(fs.readdirSync(path.join(s.dir, 'queue', 'node-undeliverable')).sort(), ['a.json', 'a.json.reason.txt', 'history.jsonl'], 'the record and its reason file are in node-undeliverable');
 });
 
 test('a refused (400) or sent record leaves no failure entry behind, and the entry of a record that left the outbox is dropped', async () => {
@@ -480,4 +484,134 @@ test('a refused (400) or sent record leaves no failure entry behind, and the ent
   await run(s, { post: async () => ({ status: 400, body: 'bad' }) });
   const state = JSON.parse(fs.readFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), 'utf8'));
   assert.deepEqual(state, {});
+});
+
+test('four permanent 409 answers in a row leave the record in node-outbox and create no node-undeliverable folder', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  for (let i = 0; i < 4; i++) { await run(s, { post: async () => ({ status: 409, body: 'no original record for this task' }), now }); t += 11 * 60 * 1000; }
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json']);
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-undeliverable')), false);
+});
+
+test('a 2xx after four permanent 409 answers sends the record and clears its backoff entry', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  for (let i = 0; i < 4; i++) { await run(s, { post: async () => ({ status: 409, body: 'no original record for this task' }), now }); t += 11 * 60 * 1000; }
+  const r = await run(s, { post: ok, now });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.result, { sent: 1, failed: 0, refused: 0, remaining: 0 });
+  assert.deepEqual(fs.readdirSync(s.sent), ['a.json']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(s.outbox), 'node-send-backoff.json'), 'utf8')), {});
+});
+
+test('HTTP 500 is never moved to node-undeliverable, however many times it answers', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  for (let i = 0; i < 6; i++) { await run(s, { post: async () => ({ status: 500, body: 'no original record for this task' }), now }); t += 11 * 60 * 1000; }
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json']);
+  assert.equal(fs.existsSync(path.join(s.dir, 'queue', 'node-undeliverable')), false);
+});
+
+test('the notice for a moved record carries the task id, draft sha, reason and diff, is posted once, and covers the done/ case where the primary answers no original record', async () => {
+  const s = setup();
+  put(s, 'a.json', { ...REC('a'), rawDiff: 'diff --git a b' });
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  const notices = [];
+  const post = async (url, headers, body) => {
+    if (url.endsWith('/undeliverable')) { notices.push(JSON.parse(body)); return { status: 200 }; }
+    return { status: 409, body: 'no original record for this task' };
+  };
+  for (let i = 0; i < 5; i++) { await run(s, { post, now }); t += 11 * 60 * 1000; }
+  assert.equal(notices.length, 1, 'one notice for the moved record');
+  assert.equal(notices[0].taskId, 'a');
+  assert.match(notices[0].draftSha, /^[0-9a-f]{12}$/);
+  assert.match(notices[0].reason, /^HTTP 409 at /);
+  assert.equal(notices[0].diff, 'diff --git a b');
+  await run(s, { post, now });
+  assert.equal(notices.length, 1, 'a later run posts no second notice');
+});
+
+test('a notice the primary cannot take keeps the move, is recorded as noticeSent false, and is posted again on the next run without moving the record again', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 10, 18, 12, 0, 0);
+  const now = () => t;
+  let noticeOk = false;
+  let noticePosts = 0;
+  const post = async (url) => {
+    if (url.endsWith('/undeliverable')) { noticePosts += 1; return noticeOk ? { status: 200 } : { status: 404 }; }
+    return { status: 409, body: 'no original record for this task' };
+  };
+  const errs = [];
+  for (let i = 0; i < 5; i++) { const r = await run(s, { post, now }); errs.push(...r.errs); t += 11 * 60 * 1000; }
+  const undeliverableDir = path.join(s.dir, 'queue', 'node-undeliverable');
+  assert.equal(noticePosts, 1);
+  assert.ok(errs.some((e) => e.startsWith('notice for a not delivered')), errs.join('|'));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(undeliverableDir, 'history.jsonl'), 'utf8').trim()).noticeSent, false);
+  noticeOk = true;
+  const before = noticePosts;
+  const next = await run(s, { post, now });
+  assert.equal(next.code, 0);
+  assert.equal(noticePosts - before, 1, 'the notice is posted again');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(undeliverableDir, 'history.jsonl'), 'utf8').trim()).noticeSent, true);
+  assert.deepEqual(fs.readdirSync(undeliverableDir).sort(), ['a.json', 'a.json.reason.txt', 'history.jsonl'], 'the record was not moved a second time');
+  assert.deepEqual(fs.readdirSync(s.outbox), []);
+});
+
+test('a run in which the only record is undrafted exits 0 and sends nothing', async () => {
+  const s = setup();
+  put(s, 'nodraft.json', { id: 'nodraft', title: 'T' });
+  let posts = 0;
+  const r = await run(s, { post: async () => { posts += 1; return { status: 200 }; } });
+  assert.equal(r.code, 0);
+  assert.equal(posts, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 1 });
+});
+
+test('--archive-no-draft lists undrafted records by default, moves them to node-archive only with --apply, and deletes nothing', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  put(s, 'b.json', { id: 'b', title: 'T' });
+  const lines = [];
+  const out = (l) => lines.push(l);
+  const argv = ['--outbox', s.outbox, '--archive-no-draft'];
+  assert.equal(await main(argv, {}, {}, out, () => {}), 0);
+  assert.deepEqual(JSON.parse(lines[0]).archiveNoDraft.candidates, ['b.json']);
+  assert.deepEqual(fs.readdirSync(s.outbox).sort(), ['a.json', 'b.json'], 'the default run moves nothing');
+  assert.equal(await main([...argv, '--apply'], {}, {}, out, () => {}), 0);
+  const archive = path.join(s.dir, 'queue', 'node-archive');
+  assert.deepEqual(fs.readdirSync(archive).sort(), ['b.json', 'b.json.reason.txt']);
+  assert.deepEqual(fs.readdirSync(s.outbox), ['a.json']);
+});
+
+test('the log line after a 409 move names the task id, reason and since-when, and the run still exits 0', async () => {
+  const s = setup();
+  put(s, 'a.json', REC('a'));
+  let t = Date.UTC(2026, 11, 19, 11, 48, 0);
+  const now = () => t;
+  const post = async (url) => { if (url.endsWith('/undeliverable')) return { status: 200 }; return { status: 409, body: 'no original record for this task' }; };
+  let last;
+  for (let i = 0; i < 5; i++) { last = await run(s, { post, now }); t += 11 * 60 * 1000; }
+  assert.equal(last.code, 0);
+  const errs = last.errs.join('');
+  assert.match(errs, /undeliverable 1: a "HTTP 409 at [^"]*no original record for this task" since 2026-12-19T12:\d\d:00\.000Z/);
+});
+
+test('a run with only skipped no-draft leftovers exits 0 and sends nothing', async () => {
+  const s = setup();
+  put(s, 'a.json', { ...REC('a'), implementResponse: '' });
+  put(s, 'b.json', { ...REC('b'), implementResponse: '   ' });
+  let posts = 0;
+  const r = await run(s, { post: async () => { posts += 1; return { status: 200 }; } });
+  assert.equal(r.code, 0);
+  assert.equal(posts, 0);
+  assert.deepEqual(r.result, { sent: 0, failed: 0, refused: 0, remaining: 2 });
 });

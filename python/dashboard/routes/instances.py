@@ -603,6 +603,62 @@ def api_instance_assignable_tasks(instance_id):
     return jsonify({"items": items})
 
 
+def _task_is_placed(qdir, task_id):
+    """True when the task file is in queue/pending/ or in some worker lane's queue/drafting/<lane>/."""
+    if (qdir / "pending" / f"{task_id}.json").is_file():
+        return True
+    try:
+        lanes = [p for p in (qdir / "drafting").iterdir() if p.is_dir()]
+    except OSError:
+        return False
+    return any((p / f"{task_id}.json").is_file() for p in lanes)
+
+
+def _restore_claim(claim, target):
+    """Put the claimed copy back at target WITHOUT overwriting (os.link refuses to). 'stamped' when it went back; 'recreated' when something
+    created target meanwhile, and then the claim is kept for a person (nothing is deleted)."""
+    try:
+        os.link(claim, target)
+    except FileExistsError:
+        return "recreated"
+    claim.unlink()
+    return "stamped"
+
+
+def _stamp_pending_task(pending_path, mutate):
+    """Edit a pending task record from a FRESH read, without ever recreating the file (src/node-claim.js stampFreshRecord pattern). The file is
+    renamed aside first, so a copy read before a slow call is never written back over a file a lane has claimed meanwhile. Returns 'stamped',
+    'moved' (the file is no longer in pending/; nothing written) or 'recreated' (a file appeared at the path meanwhile; the claim is kept)."""
+    claim = pending_path.with_name(pending_path.name + ".assigning")
+    try:
+        os.rename(pending_path, claim)
+    except FileNotFoundError:
+        return "moved"
+    try:
+        data = json.loads(claim.read_text(encoding="utf-8"))
+        mutate(data)
+        claim.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except (OSError, ValueError):
+        _restore_claim(claim, pending_path)
+        raise
+    return _restore_claim(claim, pending_path)
+
+
+def _note_assign_refused(qdir, task_id, instance_id, refusal):
+    """The assign-refused history line on the pending copy (no kill, no stamp). 'moved' when the task is no longer in pending/."""
+    pending_path = qdir / "pending" / f"{task_id}.json"
+    if not pending_path.is_file():
+        return "moved"
+
+    def add(data):
+        data.setdefault("history", []).append({
+            "stage": "assign-refused", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"not assigned to {instance_id}: {refusal}",
+        })
+
+    return _stamp_pending_task(pending_path, add)
+
+
 @instances_bp.route("/api/instances/<instance_id>/assign-task", methods=["POST"])
 def api_instance_assign_task(instance_id):
     """Operator override: pin a specific pending task to a specific worker lane,
@@ -642,6 +698,18 @@ def api_instance_assign_task(instance_id):
     qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         abort(404)
+    if (qdir / "drafting" / instance_id / f"{task_id}.json").is_file():
+        return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": False})
+
+    # The check runs BEFORE the relocate and the kill below (src/pinned-lane.js assignRunningLane, checkOnly): a pin that will be refused
+    # stops nothing -- no relocate, no kill, no write.
+    if not _task_is_placed(qdir, task_id):
+        abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
+    status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent), "--check"])
+    if status != 200:
+        refusal = res.get("error") or "refused"
+        _note_assign_refused(qdir, task_id, instance_id, refusal)
+        return jsonify({"error": refusal}), 409
 
     relocated = _relocate_task_to_pending(qdir, task_id, instance_id)
     if relocated["already_here"]:
@@ -656,26 +724,27 @@ def api_instance_assign_task(instance_id):
     if not pending_path.is_file():
         abort(404, description=f"'{task_id}' is not in queue/pending/ -- it may already have been claimed")
 
-    try:
-        data = json.loads(pending_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        abort(500, description="could not read the task file")
-    # The pin record first (src/pinned-lane.js assignRunningLane): a refused assignment writes no stamp, so the task is not left pinned to a lane that cannot run it.
+    # The pin record (src/pinned-lane.js assignRunningLane). A refusal here is a race since the check above; the stamp below is written only to a
+    # FRESH read of the file still in pending/, and never recreates it.
     status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent)])
     if status != 200:
         refusal = res.get("error") or "refused"
-        data.setdefault("history", []).append({
-            "stage": "assign-refused", "at": datetime.now(timezone.utc).isoformat(),
-            "detail": f"not assigned to {instance_id}: {refusal}",
-        })
-        pending_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _note_assign_refused(qdir, task_id, instance_id, refusal)
         return jsonify({"error": refusal}), 409
-    data["pinnedWorker"] = instance_id
-    data.setdefault("history", []).append({
-        "stage": "operator-assigned", "at": datetime.now(timezone.utc).isoformat(),
-        "detail": f"pinned to {instance_id} by operator override",
-    })
-    pending_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def stamp(data):
+        data["pinnedWorker"] = instance_id
+        data.setdefault("history", []).append({
+            "stage": "operator-assigned", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"pinned to {instance_id} by operator override",
+        })
+
+    try:
+        outcome = _stamp_pending_task(pending_path, stamp)
+    except (OSError, ValueError):
+        abort(500, description="could not read the task file")
+    if outcome == "recreated":
+        abort(409, description=f"'{task_id}' was put back in queue/pending/ during the assign; the stamped copy is kept as {task_id}.json.assigning -- nothing was deleted")
 
     inst_dir = instances_dir()
     hb = (read_json_safe(inst_dir / f"{instance_id}.json") if inst_dir else None) or {}
@@ -686,7 +755,10 @@ def api_instance_assign_task(instance_id):
             instance_id, f"cancelled by operator -- worker reassigned to {task_id}")
         preempted = result["killed"]
 
-    return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+    out = {"id": task_id, "pinnedTo": instance_id, "preempted": preempted}
+    if outcome == "moved":
+        out["note"] = "task moved during assign; note skipped"
+    return jsonify(out)
 
 
 @instances_bp.route("/api/instances/<instance_id>/stop-task", methods=["POST"])

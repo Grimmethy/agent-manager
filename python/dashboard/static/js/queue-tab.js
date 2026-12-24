@@ -10,6 +10,14 @@ var queueProjectFilter = { active: 'active', pending: 'active', done: 'active', 
 // The needs-clarification reasons handled as a design decision: an alias of the global DESIGN_DECISION_REASONS from nc-reasons.js, which must load before this script. A shared global: task-detail-modal.js reads it too.
 var QUEUE_TAB_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
 
+// One line per task.planPathResolutions entry (step 3 of the plan-path chain). The browser cannot require the CommonJS src/plan-path-resolver.js, so this mirrors its formatPlanPathLines output: `${path} [${action}]`. An optional error entry ({kind:'error'}, from a failed git ls-files) renders as its own line. Returns [] when the field is missing or empty, so old tasks render exactly as before.
+function planPathResolutionLines(resolutions) {
+  if (!Array.isArray(resolutions) || !resolutions.length) return [];
+  return resolutions.map((r) => (r && r.kind === 'error')
+    ? `plan path check failed: ${r.message || 'unknown error'}`
+    : `${r.path} [${r.action}]`);
+}
+
 // The row's own project (HUB0677-01): every row button carries data-project, the project label the list route gave the row ("active" or a registry
 // label), and it is sent in the body so the server acts on that row's queue, never on whichever project is active. No project -> no field (as before).
 function taskActionBody(body, project) {
@@ -334,7 +342,7 @@ async function renderQueueTab(state) {
     // root-cause report, held for a human read BEFORE its RECOMMENDED FOLLOW-UP FIX is
     // filed as an AC-NNN pipeline-fix candidate (applyForensicsReport pass 1 -> pass 2).
     const isForensicsConfirm = state === 'awaiting-confirm' && t.source === 'pipeline_forensics';
-    const detailCell = t.needsClarification
+    const detailCellBase = t.needsClarification
       ? `<span style="color:var(--warn)">⚠ ${t.needsClarification.reason === 'ambiguous' ? 'ambiguous match' : QUEUE_TAB_DESIGN_DECISION_REASONS.includes(t.needsClarification.reason) ? 'needs a human decision' : 'no anchor match'}</span>`
       : isAdhocConfirm
         ? '<span style="color:var(--warn)">⚠ real code diff ready to apply</span>'
@@ -354,6 +362,12 @@ async function renderQueueTab(state) {
             // wraps long words, producing broken markup. Slice the raw text first instead,
             // matching the sibling branch just above.
             : (t.blockedReason ? '<span style="color:var(--bad)">' + escapeHtmlBright(t.blockedReason.slice(0, 80)) + '</span>' : (t.branch || t.doneMarker || ''));
+    // Plan-path resolution lines (one per entry, single column). Shown under the existing detail text.
+    const planPathLines = planPathResolutionLines(t.planPathResolutions);
+    const planPathHtml = planPathLines.length
+      ? '<div class="plan-path-lines" style="margin-top:4px;display:flex;flex-direction:column;max-width:100%;word-break:break-all">' + planPathLines.map((l) => '<div>' + escapeHtmlBright(l) + '</div>').join('') + '</div>'
+      : '';
+    const detailCell = detailCellBase + planPathHtml;
     // Dead-adhoc-task flag (adhoc-staleness-flag.js). Chip + evidence tooltip; the
     // retire action is the row's existing Archive/Reject button, plus a Keep to dismiss.
     const sf = t.stalenessFlag;

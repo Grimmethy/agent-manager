@@ -762,13 +762,16 @@ function withGrepDirsHint(tools) {
 
 // readOnlyRoots: sibling repos the implement pass may read but not write -- they are NOT in allowedRoots here (so write_file/edit_file refuse them) and run_bash
 // mounts them read-only.
-function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = []) {
-  const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots });
+function buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots = [], options = {}) {
+  // Paths this drafting pass has written so far: run_bash uses them to name the covering test files when it refuses a whole-suite command.
+  const changedFiles = [];
+  const noteChanged = (p) => { if (typeof p === 'string' && p && !changedFiles.includes(p)) changedFiles.push(p); };
+  const runBash = (args) => runBashTool(allowedRoots, { command: args.command, readOnlyRoots, changedFiles, allowWholeSuite: options.allowWholeSuite === true });
   // A drafting command ends itself only when stuck (runBashTool), so executeToolCalls puts no tool time limit on it: that limit would discard the result of a long test.
   runBash.endsOnlyWhenStuck = true;
   return {
-    write_file: (args) => writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }),
-    edit_file: (args) => editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }),
+    write_file: (args) => { noteChanged(args.path); return writeFileTool(allowedRoots, { path: args.path, content: args.content, readOnlyRoots }); },
+    edit_file: (args) => { noteChanged(args.path); return editFileTool(allowedRoots, { path: args.path, find: args.find, replace: args.replace, readOnlyRoots }); },
     run_bash: runBash,
     queue_reviewed_task: (args) => queueReviewedTaskTool(pipelineDir, { title: args.title, description: args.description }),
   };
@@ -1360,7 +1363,7 @@ function repeatedCallTail(log, n) {
   return !/^(edit_file|write_file)$/.test(String(tail[0] && tail[0].tool)) && tail.every((e) => key(e) === first);
 }
 
-async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass }) {
+async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, source, allowWrite = false, onChunk, primaryRoot, extraRoots = [], usageSink, readOnlyRoots: rawReadOnlyRoots = [], forceSummaryOnCap = false, nudgeToEditEarly = false, leafMustEdit = false, allowSideFindings = true, allowAmplification = false, taskId = null, stage = null, conceptId = null, contextLogSessionId = null, orientTurnLimit = ORIENT_TURN_LIMIT, repeatStop = 0, consumer, taskClass, allowWholeSuite = false }) {
   const { pipelineDir, repoRoot } = getConfig();
   // allowWrite=true (Chat panel only) checks its OWN kill switch, separate from
   // arch_discovery's -- see WRITE_TOOLS' own header for why these must stay independent.
@@ -1404,7 +1407,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   const toolHandlers = allowWrite
     ? {
       ...buildToolHandlers(readableRoots, pipelineDir, readOnlyRoots),
-      ...(isChatCaller ? buildChatToolHandlers(allowedRoots, pipelineDir, repoRoot) : buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots)),
+      ...(isChatCaller ? buildChatToolHandlers(allowedRoots, pipelineDir, repoRoot) : buildWriteToolHandlers(allowedRoots, pipelineDir, readOnlyRoots, { allowWholeSuite })),
     }
     : buildToolHandlers(readableRoots, pipelineDir, readOnlyRoots);
   // 2026-08-24 -- caught live via the Chat panel's first real message: this loop's own
@@ -1776,6 +1779,8 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
   // narrationNudges' own budget -- the two correct unrelated omissions and neither should
   // starve the other's one chance.
   let contextLogNudgeFired = false;
+  // The first (nudged-away) reply, kept so a summary-only retry does not replace the answer the user already saw.
+  let contextLogEarlierAnswer = null;
   const CONTEXT_LOG_NUDGE_MESSAGE = 'You forgot the mandatory CONTEXT-LOG: block. Add it now, at the end of your response.';
 
   for (let turn = 0; turn < maxTurns; turn++) {
@@ -1912,6 +1917,7 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
       if (contextLogSessionId && !contextLogNudgeFired && turn < maxTurns - 1
           && !content.includes('CONTEXT-LOG:')) {
         contextLogNudgeFired = true;
+        if (content.trim()) contextLogEarlierAnswer = content;
         // Preserve the first reply so the retry builds on the original answer instead
         // of discarding it -- the model already produced real work, keep it in context.
         if (content.trim()) {
@@ -1964,7 +1970,14 @@ async function runPlanWithTools({ prompt, messages: reqMessages, maxTurns = 5, s
           && content.trim().length < CHAT_DEGENERATE_ANSWER_MAX_LEN) {
         return runForcedSummaryTurn('degenerate');
       }
-      return withUsage({ response: content, toolCallLog, turnsUsed, toolsDisabled: false });
+      // Chat summary-only retry: when the final reply is only a CONTEXT-LOG block, store the
+      // earlier answer text followed by the block (withUsage extracts the block into the inbox).
+      let finalContent = content;
+      if (contextLogSessionId && contextLogEarlierAnswer && content.includes('CONTEXT-LOG:')
+          && !extractContextLog(content).cleanText.trim()) {
+        finalContent = `${contextLogEarlierAnswer.trim()}\n\n${content.trim()}`;
+      }
+      return withUsage({ response: finalContent, toolCallLog, turnsUsed, toolsDisabled: false });
     }
     const toolLogStart = toolCallLog.length;
     const execT0 = Date.now();

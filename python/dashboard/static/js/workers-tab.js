@@ -39,18 +39,35 @@ async function setWorkerTask(instanceId, taskId, taskTitle, sourceLane) {
   if (!confirm(msg)) {
     return;
   }
-  await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ taskId }),
-  });
-  // Back to the type picker for this card's next assignment, rather than staying
-  // drilled into whatever type was just used -- the confirm() above already gated
-  // this on the operator actually going through with it (a decline returns before
-  // this point and leaves the drill-down as-is, so re-picking another task of the
-  // same type doesn't require re-choosing the type too).
-  delete selectedWorkerTaskType[instanceId];
+  // Optimistic marker: snapshot the prior state so a failed request can roll it back.
+  const hadPending = Object.prototype.hasOwnProperty.call(pendingWorkerAssign, instanceId);
+  const prevPending = pendingWorkerAssign[instanceId];
+  const hadChosen = Object.prototype.hasOwnProperty.call(selectedWorkerTaskType, instanceId);
+  const prevChosen = selectedWorkerTaskType[instanceId];
   pendingWorkerAssign[instanceId] = taskId;
+  await renderWorkers();
+  try {
+    const resp = await fetch(`/api/instances/${encodeURIComponent(instanceId)}/assign-task`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId }),
+    });
+    if (!resp.ok) {
+      throw new Error(`assign-task failed: ${resp.status} ${resp.statusText}`);
+    }
+  } catch (e) {
+    if (hadPending) pendingWorkerAssign[instanceId] = prevPending;
+    else delete pendingWorkerAssign[instanceId];
+    if (hadChosen) selectedWorkerTaskType[instanceId] = prevChosen;
+    else delete selectedWorkerTaskType[instanceId];
+    await renderWorkers();
+    alert(`Assign failed: ${e.message}`);
+    return;
+  }
+  // Back to the type picker for this card's next assignment, rather than staying
+  // drilled into whatever type was just used. Cleared only on success, so a failed
+  // assign leaves the drill-down exactly as the operator had it.
+  delete selectedWorkerTaskType[instanceId];
   await renderWorkers();
 }
 
@@ -322,7 +339,7 @@ async function renderWorkers(isPoll) {
   // Stranded sources banner (stranded-sources-banner.js): started on a non-poll render, NOT awaited (the route can take tens of seconds); it fills its slot when it answers.
   if (!isPoll && typeof refreshStrandedSources === 'function') refreshStrandedSources();
   const ownerHoldsStrip = getOwnerHoldsStripHtml();
-  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial] = await Promise.all([
+  const [instances, workerModels, costSummary, recentTasks, cloudMeter, stalledWorker, verifierWorker, needsworkWorker, contextMapWorker, contextMemoryWorker, contextImpactWorker, pipelineOpsWorkers, forgeMode, laneIdle, refreshCard, cloudDial, undeliverableCard] = await Promise.all([
     fetchJson('/api/instances'),
     fetchJson('/api/worker-models'),
     fetchJson('/api/models/cost-summary'),
@@ -353,6 +370,8 @@ async function renderWorkers(isPoll) {
     fetchJson('/api/price-refresh/card').catch(() => null),
     // Cloud agents dial (cloud-dial-panel.js): fail soft, a failed fetch hides the panel.
     fetchJson('/api/cloud-dial').catch(() => null),
+    // Undeliverable-records card of this node (src/node-undeliverable-card.js): fail soft; rides the existing refresh, no timer.
+    fetchJson('/api/nodes/undeliverable').catch(() => null),
   ]);
   const gpuSessionActive = !!(forgeMode && forgeMode.gpuSession && forgeMode.gpuSession.active);
   // Candidate list for each worker's own "assign task" override dropdown (2026-09-07
@@ -424,7 +443,7 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = ownerHoldsStrip + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + ((undeliverableCard && (undeliverableCard.count || undeliverableCard.unreadable) && undeliverableCard.html) || '') + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
