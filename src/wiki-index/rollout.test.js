@@ -7,6 +7,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { rollout } = require('./rollout.js');
 const { tempDir, git, put, makeRepo, fakeWikilink, fakeChecker } = require('./fixture.js');
+const { MAP_REL } = require('../codebase-map-check.js');
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..', '..');
 
@@ -107,6 +108,27 @@ test('registering a repo runs the map step and still succeeds when that step fai
   assert.strictEqual(failed.status, 0, failed.stderr);
   assert.match(failed.stderr, /the map step failed/);
   assert.ok(JSON.parse(fs.readFileSync(path.join(pkg, 'projects.json'), 'utf8')).some((e) => e.repoRoot === '/some/repo'));
+});
+
+test('a publish whose codebase map is not merged reports pending-map; once the map is in the checkout it reports the islands count', async (t) => {
+  const w = world(t);
+  const origin = path.join(w.dir, 'origin-map.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  git(w.own, 'config', 'user.name', 't');
+  git(w.own, 'config', 'user.email', 't@example.invalid');
+  git(w.own, 'remote', 'add', 'origin', origin);
+  git(w.own, 'push', '-q', 'origin', 'main');
+  const env = { ...w.env, WIKI_INDEX: 'on', WIKI_INDEX_ROLLOUT: 'on' };
+  const repos = [{ name: 'own', repoRoot: w.own, pipelineDir: path.join(w.dir, 'pipeline') }];
+  const first = await rollout({ env, repos, call: w.call });
+  assert.strictEqual(first.rows[0].reach.state, 'pending-map', JSON.stringify(first));
+  assert.strictEqual(first.rows[0].reach.islands, undefined);
+  put(w.own, { [MAP_REL]: '# Codebase Map\n' });
+  git(w.own, 'add', '-A');
+  git(w.own, 'commit', '-q', '-m', 'merge the codebase map');
+  git(w.own, 'push', '-q', 'origin', 'main');
+  const second = await rollout({ env, repos, call: w.call });
+  assert.strictEqual(typeof second.rows[0].reach.islands, 'number', JSON.stringify(second));
 });
 
 test('the projects list gives each repo the folder its task records go into', (t) => {
