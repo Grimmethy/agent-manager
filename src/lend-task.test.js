@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
-const { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedTo, releaseStaleLeasedToAsync, findRecordFile, main } = require('./lend-task.js');
+const { lendTask, reclaimExpired, applyNodeBlock, releaseStaleLeasedToAsync, findRecordFile, main } = require('./lend-task.js');
 const { leaseFor, listLeases } = require('./lease-ledger.js');
 const { createServer } = require('./node-intake-server.js');
 
@@ -186,7 +186,7 @@ test('the CLI runs as a real process against a real local intake', async () => {
   assert.equal(spawnSync(process.execPath, [path.join(__dirname, 'lend-task.js'), 'lend'], { env: { ...process.env, ...w.env }, encoding: 'utf8' }).status, 2);
 });
 
-test('releaseStaleLeasedTo clears leasedTo when the ledger row is expired or returned, and leaves a live lease alone', () => {
+test('releaseStaleLeasedTo clears leasedTo when the ledger row is expired or returned, and leaves a live lease alone', async () => {
   const w = world();
   const other = path.join(w.dir, 'other');
   for (const q of ['pending', 'adhoc']) fs.mkdirSync(path.join(other, 'queue', q), { recursive: true });
@@ -198,21 +198,21 @@ test('releaseStaleLeasedTo clears leasedTo when the ledger row is expired or ret
   lendLease('stale2', 'grimm', { ttlMs: 1000, now: T0, env: w.env });
   lendLease('live', 'grimm', { ttlMs: 3600000, now: T0, env: w.env });
   expireLeases({ now: T0 + 5000, env: w.env });
-  const healed = releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir, other], env: w.env });
+  const { healed } = await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir, other], env: w.env });
   assert.deepEqual(healed.sort(), ['stale', 'stale2']);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'pending', 'stale.json')).leasedTo, undefined);
   assert.equal(read(path.join(other, 'queue', 'pending', 'stale2.json')).leasedTo, undefined);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'adhoc', 'live.json')).leasedTo, 'grimm');
-  assert.deepEqual(releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir, other], env: w.env }), []);
+  assert.deepEqual((await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir, other], env: w.env })).healed, []);
 });
 
-test('releaseStaleLeasedTo leaves a record leased to a different node than the ledger row names', () => {
+test('releaseStaleLeasedTo leaves a record leased to a different node than the ledger row names', async () => {
   const w = world();
   const { lendLease, expireLeases } = require('./lease-ledger.js');
   w.put('pending', 't9', { leasedTo: 'other-node' });
   lendLease('t9', 'grimm', { ttlMs: 1000, now: T0, env: w.env });
   expireLeases({ now: T0 + 5000, env: w.env });
-  assert.deepEqual(releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }), []);
+  assert.deepEqual((await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env })).healed, []);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'pending', 't9.json')).leasedTo, 'other-node');
 });
 
@@ -296,7 +296,7 @@ test('releaseStaleLeasedToAsync returns an unreadable queue folder in failed, an
 
 // --- FF-7: a live dispatch claim keeps its leasedTo stamp (no lease row by design) ---
 
-function withDispatchQueue(entries, fn) {
+async function withDispatchQueue(entries, fn) {
   const { writeQueue } = require('./dispatch-queue-store.js');
   const crypto = require('node:crypto');
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'lend-dispatch-')), 'dispatch-queue.json');
@@ -304,7 +304,7 @@ function withDispatchQueue(entries, fn) {
   process.env.AGENT_MANAGER_DISPATCH_QUEUE = file;
   try {
     writeQueue(entries.map((e) => ({ id: crypto.randomUUID(), project: 'p', laneTypes: ['node'], size: 'normal', reason: 'r', ...e })));
-    return fn();
+    return await fn();
   } finally {
     if (saved === undefined) delete process.env.AGENT_MANAGER_DISPATCH_QUEUE; else process.env.AGENT_MANAGER_DISPATCH_QUEUE = saved;
   }
@@ -314,36 +314,36 @@ function registerSeen(w, id, ageMs) {
   fs.writeFileSync(path.join(w.dir, 'nodes', 'nodes.json'), JSON.stringify({ [id]: { id, lastSeen: new Date(Date.now() - ageMs).toISOString() } }));
 }
 
-test('releaseStaleLeasedTo keeps the leasedTo stamp of a task held by a live dispatch claim of that node', () => {
+test('releaseStaleLeasedTo keeps the leasedTo stamp of a task held by a live dispatch claim of that node', async () => {
   const w = world();
   w.put('pending', 'held', { leasedTo: 'grimm' });
   registerSeen(w, 'grimm', 5000);
   const claimed = new Date().toISOString();
-  const healed = withDispatchQueue([{ taskId: 'held', claimedBy: 'grimm', claimedAt: claimed, takenAt: claimed }], () => releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }));
+  const healed = await withDispatchQueue([{ taskId: 'held', claimedBy: 'grimm', claimedAt: claimed, takenAt: claimed }], async () => (await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env })).healed);
   assert.deepEqual(healed, []);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'pending', 'held.json')).leasedTo, 'grimm');
 });
 
-test('releaseStaleLeasedTo clears the stamp when the dispatch claim is stale, held by another node, or absent', () => {
+test('releaseStaleLeasedTo clears the stamp when the dispatch claim is stale, held by another node, or absent', async () => {
   const w = world();
   w.put('pending', 'stale-claim', { leasedTo: 'grimm' });
   w.put('pending', 'other-claim', { leasedTo: 'grimm' });
   w.put('pending', 'no-claim', { leasedTo: 'grimm' });
   registerSeen(w, 'grimm', 3600 * 1000);
   const claimed = new Date().toISOString();
-  const healed = withDispatchQueue([
+  const healed = await withDispatchQueue([
     { taskId: 'stale-claim', claimedBy: 'grimm', claimedAt: claimed, takenAt: claimed },
     { taskId: 'other-claim', claimedBy: 'worker-9', claimedAt: claimed, takenAt: claimed },
-  ], () => releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }));
+  ], async () => (await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env })).healed);
   assert.deepEqual(healed.sort(), ['no-claim', 'other-claim', 'stale-claim']);
 });
 
-test('the live dispatch claim must be the one of the node the stamp names, whatever that node is called', () => {
+test('the live dispatch claim must be the one of the node the stamp names, whatever that node is called', async () => {
   const w = world();
   w.put('pending', 'node-b-task', { leasedTo: 'node-b' });
   registerSeen(w, 'node-b', 5000);
   const claimed = new Date().toISOString();
-  const healed = withDispatchQueue([{ taskId: 'node-b-task', claimedBy: 'node-b', claimedAt: claimed, takenAt: claimed }], () => releaseStaleLeasedTo({ pipelineDirs: [w.pipelineDir], env: w.env }));
+  const healed = await withDispatchQueue([{ taskId: 'node-b-task', claimedBy: 'node-b', claimedAt: claimed, takenAt: claimed }], async () => (await releaseStaleLeasedToAsync({ pipelineDirs: [w.pipelineDir], env: w.env })).healed);
   assert.deepEqual(healed, []);
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'pending', 'node-b-task.json')).leasedTo, 'node-b');
 });
