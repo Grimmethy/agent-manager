@@ -33,4 +33,11 @@ function isOwnerOnly(kind, chain = readChain()) {
   return chain.ownerOnlyKinds.includes(kind);
 }
 
-module.exports = { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly };
+// True when `role` has its own line in the manager table, or is the top of the chain. False means nextHolder falls back to noManager silently.
+function hasManagerLine(role, chain = readChain()) {
+  const id = typeof role === 'string' ? role.trim() : '';
+  if (!id) return false;
+  return id === chain.top || Object.prototype.hasOwnProperty.call(chain.managers, id);
+}
+
+module.exports = { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly, hasManagerLine };

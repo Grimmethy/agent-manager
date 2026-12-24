@@ -35,7 +35,7 @@ const fs = require('fs');
 const path = require('path');
 const { appendHistoryEvent } = require('./task-history.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
-const { nextHolder } = require('./chain.js');
+const { nextHolder, hasManagerLine } = require('./chain.js');
 const concerns = require('./concern.js');
 const notify = require('./question-notify.js');
 
@@ -185,6 +185,8 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts 
     record.question.stalledTask = { id, project, stage, reason, critical };
   }
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
+  // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
+  if (!hasManagerLine(from)) appendHistoryEvent(record, 'chain-gap', `no manager line for ${from}; routed to ${holder}`);
   place(pipelineDir, record, null, opts);
   return record;
 }

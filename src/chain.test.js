@@ -6,7 +6,21 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly } = require('./chain.js');
+const { CHAIN_FILE, readChain, nextHolder, holderFor, isOwnerOnly, hasManagerLine } = require('./chain.js');
+
+test('a cletus question goes to the cletus handler, then the ceo, then the owner', () => {
+  assert.strictEqual(nextHolder('cletus'), 'cletus-handler');
+  assert.strictEqual(nextHolder('cletus-handler'), 'ceo');
+  assert.strictEqual(nextHolder('ceo'), 'owner');
+});
+
+test('a role with no manager line is reported as having none, and cletus has one', () => {
+  assert.strictEqual(nextHolder('unlisted-role'), 'ceo');
+  assert.strictEqual(hasManagerLine('unlisted-role'), false);
+  assert.strictEqual(hasManagerLine('cletus'), true);
+  assert.strictEqual(hasManagerLine('owner'), true);
+  assert.strictEqual(hasManagerLine('constructor'), false);
+});
 
 test('a developer question goes to the dev manager, then the ceo, then the owner', () => {
   assert.strictEqual(nextHolder('developer'), 'dev-manager');
