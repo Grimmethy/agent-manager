@@ -183,7 +183,7 @@ async function runVoteAndDecide(ctx) {
   task.voteErrors = voteResult.voteErrors;
   recordModelOutcome({ callId: task.abCallId, outcome: 'rejected', outcomeStage: 'review', outcomeReason: reason });
   appendHistoryEvent(task, 'blocked', reason);
-  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', factCheckVerdict };
+  return { succeeded: true, verdict: 'blocked', blockedReason: reason, blockedStage: 'review', blockedReasons: [...new Set(reasons)], factCheckVerdict };
 }
 
 module.exports = { runVoteAndDecide, rejectReason };
