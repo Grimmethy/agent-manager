@@ -279,6 +279,12 @@ async function main(argv, env = process.env, deps = {}, out = (s) => process.std
   }
   for (const name of Object.keys(backoff)) if (!fs.existsSync(path.join(outbox, name))) delete backoff[name];
   writeBackoff(backoffFile, backoff);
+  // The node-send log line: every record parked in node-undeliverable/ with its task id, reason and since when (read from history.jsonl; nothing is moved here).
+  try {
+    const card = require('./node-undeliverable-card.js');
+    const line = card.logLine(card.readUndeliverable(undeliverableDir));
+    if (line) err(line);
+  } catch (e) { /* the log line is informational */ }
   out(JSON.stringify({ sent, failed, refused, remaining: outboxFiles(outbox).length, ...(undeliverable ? { undeliverable } : {}), ...(backedOff ? { backedOff } : {}) }));
   return failed ? 3 : 0;
 }
