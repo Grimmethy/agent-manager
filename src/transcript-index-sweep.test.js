@@ -51,14 +51,14 @@ test('a decision whose quote is not an exact user-line substring is dropped; the
   assert.equal(kept[0].line, 1);
 });
 
-test('a resumed session appends to the existing note and creates no second note', () => {
+test('a resumed session appends to the existing note and creates no second note', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [
     userMsg('hello'),
     toolMsg('Edit', { file_path: 'feature-forge/features/alpha/spec.md' }),
   ]);
   const opts = { transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW };
-  const first = mod.sweep(opts);
+  const first = await mod.sweep(opts);
   assert.equal(first.status, 'swept');
 
   writeLines(transcriptPath, [
@@ -66,7 +66,7 @@ test('a resumed session appends to the existing note and creates no second note'
     toolMsg('Edit', { file_path: 'feature-forge/features/alpha/spec.md' }),
     userMsg('we decided to go with plan A'),
   ]);
-  const second = mod.sweep(opts);
+  const second = await mod.sweep(opts);
   assert.equal(second.status, 'swept');
   assert.equal(second.note, first.note);
   assert.equal(second.fromLine, 3);
@@ -79,13 +79,13 @@ test('a resumed session appends to the existing note and creates no second note'
   assert.match(body, /## Transcript lines 3-3/);
 });
 
-test('note filename matches the spec pattern and sits under the machine-written subdir', () => {
+test('note filename matches the spec pattern and sits under the machine-written subdir', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [
     userMsg('hello'),
     toolMsg('Edit', { file_path: 'feature-forge/features/alpha/spec.md' }),
   ]);
-  const res = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+  const res = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
   assert.equal(res.status, 'swept');
   assert.match(res.note, /^Claude Code Session \d{4}-\d{2}-\d{2} \d{4} [^:/\\]*$/);
   assert.equal(path.dirname(res.notePath), path.join(sb, mod.MACHINE_SUBDIR));
@@ -160,20 +160,20 @@ test('computeDuration returns null when no timestamps', () => {
   assert.equal(dur, null);
 });
 
-test('model call integrates with sweep and leaves cursor unchanged on failure', () => {
+test('model call integrates with sweep and leaves cursor unchanged on failure', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [
     userMsg('we decided to use the cursor'),
     toolMsg('Edit', { file_path: 'src/main.js' }),
   ]);
 
-  // Stub callOnce to simulate model failure.
+  // Stub callOnce to simulate model failure (async, like the real signature).
   const localClient = require('./local-client.js');
   const savedCallOnce = localClient.callOnce;
-  localClient.callOnce = () => { throw new Error('model unavailable'); };
+  localClient.callOnce = async () => { throw new Error('model unavailable'); };
 
   try {
-    const res = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    const res = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
     assert.equal(res.status, 'swept');
     assert.equal(res.modelUsed, false);
   } finally {
@@ -181,7 +181,7 @@ test('model call integrates with sweep and leaves cursor unchanged on failure', 
   }
 });
 
-test('model call success uses model decisions and marks status complete', () => {
+test('model call success uses model decisions and marks status complete', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [
     userMsg('we decided to use the cursor'),
@@ -194,7 +194,7 @@ test('model call success uses model decisions and marks status complete', () => 
 
   const localClient = require('./local-client.js');
   const savedCallOnce = localClient.callOnce;
-  localClient.callOnce = () => ({
+  localClient.callOnce = async () => ({
     text: JSON.stringify({
       summary: 'Test session about cursors',
       decisions: [{ line: 1, quote: 'we decided to use the cursor' }],
@@ -202,7 +202,7 @@ test('model call success uses model decisions and marks status complete', () => 
   });
 
   try {
-    const res = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    const res = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
     assert.equal(res.status, 'swept');
     assert.equal(res.modelUsed, true);
     const pending = JSON.parse(fs.readFileSync(path.join(pipe, 'transcript-index-pending', 'sess-abc.json'), 'utf8'));
@@ -215,11 +215,69 @@ test('model call success uses model decisions and marks status complete', () => 
   }
 });
 
-test('FF-3: a session mentioning taxharvest gets private/taxharvest in the note and pending JSON; later chunk grows tags without duplicates', () => {
+test('awaited callOnce answer is used for summary and decisions', async () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('we decided to use the cursor'),
+    toolMsg('Edit', { file_path: 'src/main.js' }),
+  ]);
+
+  const origModelFlag = process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL;
+  process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = '1';
+
+  const localClient = require('./local-client.js');
+  const savedCallOnce = localClient.callOnce;
+  localClient.callOnce = async () => ({
+    text: JSON.stringify({
+      summary: 'Awaited summary',
+      decisions: [{ line: 1, quote: 'we decided to use the cursor' }],
+    }),
+  });
+
+  try {
+    const res = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    assert.equal(res.status, 'swept');
+    assert.equal(res.modelUsed, true);
+    const pending = JSON.parse(fs.readFileSync(path.join(pipe, 'transcript-index-pending', 'sess-abc.json'), 'utf8'));
+    assert.equal(pending.summary.text, 'Awaited summary');
+    assert.equal(pending.decisions.length, 1);
+  } finally {
+    localClient.callOnce = savedCallOnce;
+    if (origModelFlag === undefined) delete process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL;
+    else process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = origModelFlag;
+  }
+});
+
+test('rejected callOnce falls back to keyword heuristic without unhandled rejection', async () => {
+  const { transcriptPath, sb, pipe } = setup();
+  writeLines(transcriptPath, [
+    userMsg('we decided to use the cursor'),
+    toolMsg('Edit', { file_path: 'src/main.js' }),
+  ]);
+
+  const origModelFlag = process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL;
+  process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = '1';
+
+  const localClient = require('./local-client.js');
+  const savedCallOnce = localClient.callOnce;
+  localClient.callOnce = async () => { throw new Error('model unavailable'); };
+
+  try {
+    const res = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    assert.equal(res.status, 'swept');
+    assert.equal(res.modelUsed, false);
+  } finally {
+    localClient.callOnce = savedCallOnce;
+    if (origModelFlag === undefined) delete process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL;
+    else process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL = origModelFlag;
+  }
+});
+
+test('FF-3: a session mentioning taxharvest gets private/taxharvest in the note and pending JSON; later chunk grows tags without duplicates', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [userMsg('please fix the taxharvest importer')]);
   const opts = { transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW };
-  const first = mod.sweep(opts);
+  const first = await mod.sweep(opts);
   assert.equal(first.status, 'swept');
   assert.ok(first.notePath.startsWith(sb));
   let note = fs.readFileSync(first.notePath, 'utf8');
@@ -231,7 +289,7 @@ test('FF-3: a session mentioning taxharvest gets private/taxharvest in the note 
     userMsg('please fix the taxharvest importer'),
     userMsg('also taxharvest and the books'),
   ]);
-  mod.sweep(opts);
+  await mod.sweep(opts);
   note = fs.readFileSync(first.notePath, 'utf8');
   assert.equal((note.match(/private\/taxharvest/g) || []).length, 1);
   assert.match(note, /^Tags: private\/books$/m);
@@ -239,17 +297,17 @@ test('FF-3: a session mentioning taxharvest gets private/taxharvest in the note 
   assert.equal(require('./private-topics.js').isPrivateNote(note), true);
 });
 
-test('FF-3: an untagged session writes no Tags line', () => {
+test('FF-3: an untagged session writes no Tags line', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [userMsg('hello there')]);
-  const r = mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+  const r = await mod.sweep({ transcriptPath, secondBrainDir: sb, pipelineDir: pipe, now: NOW });
   assert.doesNotMatch(fs.readFileSync(r.notePath, 'utf8'), /^Tags:/m);
 });
 
-test('FF-4: a throwing rebuild leaves onTranscriptEnd returning the same status shape as unstubbed', () => {
+test('FF-4: a throwing rebuild leaves onTranscriptEnd returning the same status shape as unstubbed', async () => {
   const plain = setup();
   writeLines(plain.transcriptPath, [userMsg('hello')]);
-  const expected = mod.onTranscriptEnd(plain.transcriptPath, { secondBrainDir: plain.sb, pipelineDir: plain.pipe, now: NOW });
+  const expected = await mod.onTranscriptEnd(plain.transcriptPath, { secondBrainDir: plain.sb, pipelineDir: plain.pipe, now: NOW });
 
   const stubbed = setup();
   writeLines(stubbed.transcriptPath, [userMsg('hello')]);
@@ -257,7 +315,7 @@ test('FF-4: a throwing rebuild leaves onTranscriptEnd returning the same status 
   const saved = dm.rebuildDiscussedIn;
   dm.rebuildDiscussedIn = () => { throw new Error('boom'); };
   try {
-    const got = mod.onTranscriptEnd(stubbed.transcriptPath, { secondBrainDir: stubbed.sb, pipelineDir: stubbed.pipe, now: NOW });
+    const got = await mod.onTranscriptEnd(stubbed.transcriptPath, { secondBrainDir: stubbed.sb, pipelineDir: stubbed.pipe, now: NOW });
     assert.equal(got.status, expected.status);
     assert.deepEqual(Object.keys(got).sort(), Object.keys(expected).sort());
     assert.notEqual(got.status, 'error');
@@ -266,7 +324,7 @@ test('FF-4: a throwing rebuild leaves onTranscriptEnd returning the same status 
   }
 });
 
-test('FF-4: one finished session calls the rebuild once with the note path; a dry-run calls it zero times', () => {
+test('FF-4: one finished session calls the rebuild once with the note path; a dry-run calls it zero times', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [userMsg('hello')]);
   const dm = require('./discussed-in-sweep.js');
@@ -274,14 +332,14 @@ test('FF-4: one finished session calls the rebuild once with the note path; a dr
   const calls = [];
   dm.rebuildDiscussedIn = (p) => { calls.push(p); return { status: 'rebuilt', updated: [] }; };
   try {
-    const res = mod.onTranscriptEnd(transcriptPath, { secondBrainDir: sb, pipelineDir: pipe, now: NOW });
+    const res = await mod.onTranscriptEnd(transcriptPath, { secondBrainDir: sb, pipelineDir: pipe, now: NOW });
     assert.equal(res.status, 'swept');
     assert.equal(calls.length, 1);
     assert.equal(calls[0], res.notePath);
 
     const dry = setup();
     writeLines(dry.transcriptPath, [userMsg('hello again')]);
-    const dryRes = mod.onTranscriptEnd(dry.transcriptPath, { secondBrainDir: dry.sb, pipelineDir: dry.pipe, now: NOW, dryRun: true });
+    const dryRes = await mod.onTranscriptEnd(dry.transcriptPath, { secondBrainDir: dry.sb, pipelineDir: dry.pipe, now: NOW, dryRun: true });
     assert.equal(dryRes.status, 'swept');
     assert.equal(calls.length, 1);
   } finally {
@@ -289,7 +347,7 @@ test('FF-4: one finished session calls the rebuild once with the note path; a dr
   }
 });
 
-test('FF-4: running the hook twice with the gate on leaves linked notes byte-identical', () => {
+test('FF-4: running the hook twice with the gate on leaves linked notes byte-identical', async () => {
   const { transcriptPath, sb, pipe } = setup();
   writeLines(transcriptPath, [userMsg('please look at the alpha entry')]);
   fs.mkdirSync(path.join(sb, 'Entries'), { recursive: true });
@@ -305,10 +363,10 @@ test('FF-4: running the hook twice with the gate on leaves linked notes byte-ide
   process.env.AGENT_MANAGER_DISCUSSED_IN_SWEEP = '1';
   try {
     const opts = { secondBrainDir: sb, pipelineDir: pipe, now: NOW };
-    mod.onTranscriptEnd(transcriptPath, opts);
+    await mod.onTranscriptEnd(transcriptPath, opts);
     const first = fs.readFileSync(entry, 'utf8');
     assert.ok(first.includes('- [[linker]]'));
-    mod.onTranscriptEnd(transcriptPath, opts);
+    await mod.onTranscriptEnd(transcriptPath, opts);
     assert.equal(fs.readFileSync(entry, 'utf8'), first);
   } finally {
     if (savedRoot === undefined) delete process.env.SECOND_BRAIN_DIR; else process.env.SECOND_BRAIN_DIR = savedRoot;

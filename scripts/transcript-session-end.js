@@ -33,7 +33,10 @@ function main(raw, opts = {}) {
     writeJsonAtomicSync(path.join(inboxDir, `${input.session_id}.json`), marker);
     try {
       const { onTranscriptEnd } = require('../src/transcript-index-sweep.js');
-      onTranscriptEnd(marker.transcriptPath);
+      // onTranscriptEnd is async (the model call is awaited); a rejection must not go unhandled.
+      Promise.resolve(onTranscriptEnd(marker.transcriptPath)).catch(() => {
+        // fail open: the sweep must never block the hook
+      });
     } catch {
       // fail open: the sweep must never block the hook
     }
