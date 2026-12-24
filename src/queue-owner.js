@@ -37,6 +37,13 @@ function fingerprint(record) {
   return crypto.createHash('sha256').update(JSON.stringify(canonical(kept))).digest('hex');
 }
 
+// True only when both records are objects with identical content, history included.
+// Unreadable or missing content is never proven equal, so it returns false (P-4).
+function sameRecord(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+}
+
 function readdirSafe(dir) {
   try {
     return fs.readdirSync(dir, { withFileTypes: true });
@@ -123,7 +130,7 @@ function appendHistory(file, entry) {
   return true;
 }
 
-// Incoming record (different taskId from the destination's) goes to queue/clash/<taskId>.clash,
+// Incoming record (not identical to the destination's) goes to queue/clash/<taskId>.clash,
 // is removed from its source, and a history line is appended to the existing destination record.
 function quarantine(loc, dst, toState, pipelineDir, taskId) {
   const clashDir = path.join(pipelineDir, 'queue', 'clash');
@@ -166,8 +173,8 @@ function move(taskId, toState, opts) {
   }
 
   const existing = readJsonSafe(dst);
-  if (existing && existing.taskId === loc.data.taskId) {
-    // Another writer already placed this same record; drop our duplicate source.
+  if (sameRecord(existing, loc.data)) {
+    // Another writer already placed this identical record; drop our duplicate source.
     fs.rmSync(loc.path, { force: true });
     return { moved: false, reason: 'raced' };
   }
