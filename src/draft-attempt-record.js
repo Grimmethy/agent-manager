@@ -44,6 +44,7 @@
 // never collapsed) as its durable source, not these records.
 
 const { startAttempt, noteAttemptDiff, stampFirstBuild } = require('./first-build.js');
+const { extractRecordedPrintMarkers } = require('./fact-checker.js');
 
 const PLAN_TEXT_CAP = 6000;
 const RESPONSE_TEXT_CAP = 4000;
@@ -185,6 +186,10 @@ function summariseToolCalls(toolCallLog) {
       const call = { n, tool, argKeys: entry && entry.args ? Object.keys(entry.args) : [], bytes };
       const preview = previewFor(tool, entry && entry.args);
       if (preview) call.preview = preview;
+      if (tool === 'run_bash' && entry && entry.args && typeof entry.args.command === 'string') {
+        const prints = [...extractRecordedPrintMarkers(entry.args.command)];
+        if (prints.length) call.prints = prints;
+      }
       if (isError) {
         call.error = true;
         const errorText = boundedText(result.error, ERROR_TEXT_CAP);

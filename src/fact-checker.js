@@ -767,6 +767,55 @@ function extractEchoMarkers(text) {
   return new Set([...text.matchAll(ECHO_MARKER_RE)].map((m) => m[1]));
 }
 
+// 2026-12-24: markers a run_bash command prints (echo or printf), read per part of the command.
+// Parts split on && || ; | and newline. A part holding a backtick or $( gives nothing; other parts still count.
+// In an echo/printf part a word NAME, NAME:$? or NAME=$? gives NAME. A cut preview's last part is unfinished and ignored.
+const RECORDED_PART_SPLIT_RE = /&&|\|\||;|\||\n/;
+const RECORDED_PRINT_PART_RE = /^(echo|printf)\b([\s\S]*)$/;
+const RECORDED_MARKER_TOKEN_RE = /^([A-Z][A-Z0-9]*_[A-Z0-9_]+)(?:[:=]\$\?)?$/;
+
+function extractRecordedPrintMarkers(command, { cut = false } = {}) {
+  const out = new Set();
+  if (typeof command !== 'string' || !command) return out;
+  const parts = command.split(RECORDED_PART_SPLIT_RE);
+  if (cut) parts.pop();
+  for (const part of parts) {
+    if (/`|\$\(/.test(part)) continue;
+    const m = RECORDED_PRINT_PART_RE.exec(part.trim());
+    if (!m) continue;
+    for (const raw of m[2].trim().split(/\s+/)) {
+      const token = raw.replace(/^["']+|["']+$/g, '');
+      const t = RECORDED_MARKER_TOKEN_RE.exec(token);
+      if (t) out.add(t[1]);
+    }
+  }
+  return out;
+}
+
+// The gate reads only the LAST draft attempt's own run_bash calls (task.draftAttempts[last].tiers[].toolCalls.calls[]).
+// A call's saved `prints` list is used when present; otherwise its `preview` is read (cut when it ends in an ellipsis).
+// Markers in read_file / grep calls, prose, or earlier attempts are never returned here.
+function recordedPrintMarkersForGate(task) {
+  const out = new Set();
+  const attempts = task && Array.isArray(task.draftAttempts) ? task.draftAttempts : [];
+  const last = attempts[attempts.length - 1];
+  if (!last || !Array.isArray(last.tiers)) return out;
+  for (const tier of last.tiers) {
+    const calls = tier && tier.toolCalls && Array.isArray(tier.toolCalls.calls) ? tier.toolCalls.calls : [];
+    for (const call of calls) {
+      if (!call || call.tool !== 'run_bash') continue;
+      if (Array.isArray(call.prints)) {
+        for (const p of call.prints) if (typeof p === 'string') out.add(p);
+        continue;
+      }
+      if (typeof call.preview !== 'string') continue;
+      const cut = call.preview.endsWith('\u2026');
+      for (const name of extractRecordedPrintMarkers(call.preview, { cut })) out.add(name);
+    }
+  }
+  return out;
+}
+
 // 2026-12-22 (printed-and-read marker): a capital-letter marker that the draft's own ADDED lines
 // both print (echo or printf) and read back (inside a regex literal, or on a line that calls
 // grep, match or matchAll) is a script artifact the draft defines for itself, not a claimed value.
@@ -1098,7 +1147,7 @@ function isEvidenceLabelOnly(name, draftText) {
   return seen;
 }
 
-function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared) {
+function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedMarkers) {
   if (!sourceText) return [];
   const flags = [];
   const scannableText = stripUnchangedDiffLines(stripVendoredDiffSections(draftText));
@@ -1108,7 +1157,7 @@ function checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared
   }
   const envReads = extractEnvReadIdentifiers(draftText);
   const testFixtureFields = fieldsOnlyInAddedTestFiles(draftText);
-  const echoMarkers = extractEchoMarkers(draftText);
+  const echoMarkers = new Set([...extractEchoMarkers(draftText), ...(recordedMarkers || [])]);
   const printedAndRead = extractPrintedAndReadMarkers(draftText);
   const templatePlaceholders = extractTemplatePlaceholders(draftText);
   const stdlibConstants = extractStdlibConstants(draftText);   // os.SEEK_END, stat.S_IXUSR ...: see src/fact-check-exemptions.js
@@ -1416,7 +1465,7 @@ function checkDraft(draftText, repoRoot, sourceText, extraRoots = [], ref, task)
   const relationshipChecks = checkRelationships(draftText, repoRoot, extraRoots);
   const blastRadiusFlag = checkBlastRadiusBias(draftText);
   const newlyDeclared = extractNewlyDeclaredIdentifiers(draftText);
-  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared);
+  const groundedFlags = checkGroundedValues(draftText, sourceText, repoRoot, ref, newlyDeclared, recordedPrintMarkersForGate(task));
   const { unconfirmedCitations, warnings: symbolWarnings } = checkFileLineCitations(draftText, sourceText, repoRoot, extraRoots, ref);
   let cleanedText = draftText;
   let strippedFileLineCitations = [];
@@ -1639,6 +1688,8 @@ module.exports = {
   checkRelationships,
   checkBlastRadiusBias,
   checkGroundedValues,
+  extractRecordedPrintMarkers,
+  recordedPrintMarkersForGate,
   checkFileLineCitations,
   preValidateCitedPaths,
   checkCitationsAgainstHarnessFiles,

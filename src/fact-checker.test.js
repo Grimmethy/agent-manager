@@ -2001,3 +2001,61 @@ test('split correction 5: a files list alone never lifts a path to a create targ
 test('split correction 6: a create wording plus another mention of X in the same piece keeps X flagged (the v.other === 0 rule)', () => {
   assert.equal(splitTargets(['Create src/ghost.js with tests. Then read src/ghost.js.']).has('src/ghost.js'), false);
 });
+
+// --- 2026-12-24: the gate excuses a marker only when the draft's OWN last attempt's run_bash printed it ---
+function gateTask(calls) {
+  return { draftAttempts: [{ tiers: [{ toolCalls: { calls } }] }] };
+}
+function gateFlagged(draft, task) {
+  return checkDraft(draft, makeRepo(), 'unrelated grounding', [], undefined, task).flags.map((f) => String(f.detail || ''));
+}
+const GATE_DRAFT = 'The check printed COMPILE_OK, so the file compiles.';
+
+test('gate: a marker the last attempt run_bash printed via echo is excused; without that call it is flagged', () => {
+  const call = { n: 1, tool: 'run_bash', argKeys: ['command'], bytes: 10, preview: 'python3 -m py_compile x.py && echo COMPILE_OK; grep' };
+  assert.ok(!gateFlagged(GATE_DRAFT, gateTask([call])).some((d) => d.includes('COMPILE_OK')));
+  assert.ok(gateFlagged(GATE_DRAFT, gateTask([])).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: a marker printed only in an EARLIER attempt is still flagged', () => {
+  const task = { draftAttempts: [
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', preview: 'echo COMPILE_OK' }] } }] },
+    { tiers: [{ toolCalls: { calls: [{ tool: 'run_bash', preview: 'ls' }] } }] },
+  ] };
+  assert.ok(gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: a marker found only in a grep or read_file call is still flagged', () => {
+  const task = gateTask([
+    { tool: 'grep_codebase', preview: 'echo COMPILE_OK' },
+    { tool: 'read_file', preview: 'echo COMPILE_OK' },
+  ]);
+  assert.ok(gateFlagged(GATE_DRAFT, task).some((d) => d.includes('COMPILE_OK')));
+});
+
+test('gate: the unfinished last part of a cut preview is ignored; the finished part still counts', () => {
+  const task = gateTask([{ tool: 'run_bash', preview: 'echo GREP_EXIT=$?; python3 check.py && echo FULL_OK\u2026' }]);
+  const draft = 'Checks: GREP_EXIT=0 and FULL_OK both pass.';
+  const flags = gateFlagged(draft, task);
+  assert.ok(!flags.some((d) => d.includes('GREP_EXIT')), 'finished part excuses GREP_EXIT');
+  assert.ok(flags.some((d) => d.includes('FULL_OK')), 'unfinished cut part excuses nothing');
+});
+
+test('gate: a part holding a backtick or $( gives nothing; the other parts still count', () => {
+  const task = gateTask([{ tool: 'run_bash', preview: 'echo NESTED_OK $(cat f) && echo GOOD_OK' }]);
+  const draft = 'Checks: NESTED_OK and GOOD_OK pass.';
+  const flags = gateFlagged(draft, task);
+  assert.ok(flags.some((d) => d.includes('NESTED_OK')));
+  assert.ok(!flags.some((d) => d.includes('GOOD_OK')));
+});
+
+test('gate: a saved prints list is used in place of the preview', () => {
+  const task = gateTask([{ tool: 'run_bash', prints: ['GREP_EXIT'], preview: 'echo OTHER…' }]);
+  const flags = gateFlagged('Checks: GREP_EXIT=0 pass.', task);
+  assert.ok(!flags.some((d) => d.includes('GREP_EXIT')));
+});
+
+test('gate: a record without commands is still refused; a missing task is still refused', () => {
+  assert.ok(gateFlagged(GATE_DRAFT, { draftAttempts: [{ tiers: [{}] }] }).some((d) => d.includes('COMPILE_OK')));
+  assert.ok(gateFlagged(GATE_DRAFT, undefined).some((d) => d.includes('COMPILE_OK')));
+});
