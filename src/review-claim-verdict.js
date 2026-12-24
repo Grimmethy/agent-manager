@@ -138,4 +138,18 @@ function finishedDiffLines(ev) {
   return lines;
 }
 
-module.exports = { reasonOf, titlesOf, applyClaimVerification, testTextsFor, finishedDiffLines };
+// The verdict of the finished-diff run and the basis it rests on. 'passed' with basis 'tests' only when at least one covering test file ran, was not skipped, and
+// the tests passed; 'passed' with basis 'command' when a run command confirmed with exit 0. An ordinary failure stays 'failed' (basis 'tests'). Anything else is
+// 'inconclusive' with a reason; 'noRunner' and 'couldNotStart' are not produced yet because the input that signals them is not in ev.
+function verdictOf(ev) {
+  if (!ev || ev.ran !== true) return { verdict: 'inconclusive', basis: 'inconclusive', reason: 'notRun' };
+  const tests = ev.tests || {};
+  const files = Array.isArray(tests.ran) ? tests.ran : [];
+  if (ev.result === 'failed') return { verdict: 'failed', basis: 'tests' };
+  if (tests.passed === true && files.length > 0 && !tests.skipped) return { verdict: 'passed', basis: 'tests' };
+  const commands = Array.isArray(ev.commands) ? ev.commands : [];
+  if (commands.some((c) => !!c && c.exitCode === 0)) return { verdict: 'passed', basis: 'command' };
+  return { verdict: 'inconclusive', basis: 'inconclusive', reason: 'noTestRan' };
+}
+
+module.exports = { reasonOf, titlesOf, applyClaimVerification, testTextsFor, finishedDiffLines, verdictOf };
