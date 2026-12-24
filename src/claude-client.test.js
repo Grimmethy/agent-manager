@@ -662,8 +662,15 @@ function withFakeBwrapOnPath(bwrapCapture, fn) {
   // Records its own invocation to bwrapCapture.args and exits 0 with nothing on stdout --
   // callOnce()'s own JSON.parse would fail on empty output, so this script hands back a
   // minimal valid result JSON, same shape execFileSync's mock returns elsewhere in this file.
-  fs.writeFileSync(fakeBwrap, `#!/bin/sh\necho "$@" > "${path.join(dir, 'captured-args.txt')}"\necho '{"result":"ok"}'\n`);
+  // It drains stdin first, as the real bwrap-wrapped claude reads its prompt, so the parent's
+  // stdin write never meets a closed pipe (EPIPE) when this fake exits early.
+  fs.writeFileSync(fakeBwrap, `#!/bin/sh\ncat >/dev/null\necho "$@" > "${path.join(dir, 'captured-args.txt')}"\necho '{"result":"ok"}'\n`);
   fs.chmodSync(fakeBwrap, 0o755);
+  // sandbox.js looks bwrap up with `which bwrap`, and this host may not ship `which` at all.
+  // The fake `which` resolves only the fake bwrap, so the lookup never depends on the host.
+  const fakeWhich = path.join(dir, 'which');
+  fs.writeFileSync(fakeWhich, `#!/bin/sh\n[ "$1" = bwrap ] && echo "${fakeBwrap}" && exit 0\nexit 1\n`);
+  fs.chmodSync(fakeWhich, 0o755);
   const priorPath = process.env.PATH;
   process.env.PATH = `${dir}:${priorPath}`;
   try {
