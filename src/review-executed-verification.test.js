@@ -253,6 +253,32 @@ test('a deterministic patch-apply block stays blocked through checkBlockSymbols 
   } finally { fx.cleanup(); }
 });
 
+test('an inconclusive result renders tests passed: not known with its reason, never tests passed: no', () => {
+  const { finishedDiffLines } = require('./review-claim-verdict.js');
+  const ev = { ran: true, result: 'inconclusive', tests: { ran: ['a.test.js'], passed: null, failures: [] } };
+  const lines = finishedDiffLines(ev);
+  assert.ok(lines.some((l) => l === 'tests passed: not known (no covering test ran)'));
+  assert.ok(!lines.some((l) => /tests passed: no\b/.test(l)));
+});
+
+test('a file with no runner or that could not start is named on the inconclusive line', () => {
+  const { finishedDiffLines } = require('./review-claim-verdict.js');
+  const ev = { ran: true, result: 'inconclusive', tests: { ran: [], passed: null, failures: [] } };
+  const noRunner = finishedDiffLines(ev, { verdict: 'inconclusive', basis: 'inconclusive', reason: 'noRunner', file: 'src/view.tsx' });
+  assert.ok(noRunner.includes('tests passed: not known (no test runner for src/view.tsx)'));
+  const couldNot = finishedDiffLines(ev, { verdict: 'inconclusive', basis: 'inconclusive', reason: 'couldNotStart', file: 'src/tool.js' });
+  assert.ok(couldNot.includes('tests passed: not known (src/tool.js could not start)'));
+});
+
+test('a pass from a confirmed command says so, and a test-backed pass keeps its exact line', () => {
+  const { finishedDiffLines } = require('./review-claim-verdict.js');
+  const cmd = finishedDiffLines({ ran: true, result: 'passed', tests: { ran: [], passed: false, failures: [] }, commands: [{ exitCode: 0 }] });
+  assert.ok(cmd.includes('basis: passed from a confirmed command (exit 0)'));
+  assert.ok(!cmd.some((l) => /tests passed: yes/.test(l)));
+  const tests = finishedDiffLines({ ran: true, result: 'passed', tests: { ran: ['a.test.js'], passed: true, passedFiles: ['a.test.js'], failures: [] } });
+  assert.ok(tests.includes('tests passed: yes; passed file(s): 1; failed test(s): 0'));
+});
+
 test('a whitespace-only diff never reaches the verify or provider path', () => {
   const fx = stackedFixture({ withHubBranch: false });
   try {
