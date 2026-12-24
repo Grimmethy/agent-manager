@@ -112,15 +112,69 @@ test('unusable entries up to the per-call limit answer null and every one is giv
   } finally { w.restore(); }
 });
 
-test('only MAX_DISPATCH_TRIES entries are tried per call: a usable entry beyond them is left unclaimed', () => {
-  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
-  const ids = Array.from({ length: MAX_DISPATCH_TRIES }, (_, i) => `bad-${i}`).concat(['good']);
-  const w = world(ids, { good: {} });
+const PAST_CAP = () => ({ draftAttempts: [{ implement: {} }, { implement: {} }, { implement: {} }] });
+
+test('an unusable entry does not use up a try: 40 past-cap entries then a usable one lends the 41st', () => {
+  const ids = Array.from({ length: 40 }, (_, i) => `capped-${i}`).concat(['good']);
+  const recs = Object.fromEntries(ids.slice(0, 40).map((id) => [id, PAST_CAP()]));
+  recs.good = {};
+  const w = world(ids, recs);
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
   try {
-    assert.equal(claim(w), null);
-    const q = readQueue();
-    assert.equal(q.length, MAX_DISPATCH_TRIES + 1);
-    assert.deepEqual(q.map((e) => e.claimedBy), ids.map(() => undefined));
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 'good');
+    assert.equal(skipped.length, 40);
+    assert.ok(skipped.every((s) => s.reason === 'past-cloud-pass-cap'));
+    assert.equal(readQueue().find((e) => e.taskId === 'good').claimedBy, 'node-a');
+    assert.equal(readQueue().filter((e) => e.claimedBy !== undefined).length, 1);
+  } finally { w.restore(); }
+});
+
+test('a task pinned to the claimant past the cloud pass cap is lent after 40 capped entries', () => {
+  const ids = Array.from({ length: 40 }, (_, i) => `capped-${i}`).concat(['pinned']);
+  const recs = Object.fromEntries(ids.slice(0, 40).map((id) => [id, PAST_CAP()]));
+  recs.pinned = { ...PAST_CAP(), pinnedWorker: 'node-a' };
+  const w = world(ids, recs);
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 'pinned');
+    assert.equal(skipped.length, 40);
+  } finally { w.restore(); }
+});
+
+test('all entries unusable returns null, leaves the queue file unchanged and no entry leased to node-a', () => {
+  const w = world(['capped-a', 'capped-b', 'missing'], { 'capped-a': PAST_CAP(), 'capped-b': PAST_CAP() });
+  w.env.AGENT_MANAGER_NODE_CLOUD_ONLY = 'node-a';
+  try {
+    const queueFile = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+    const before = fs.readFileSync(queueFile, 'utf8');
+    const skipped = [];
+    assert.equal(claim(w, { skipped }), null);
+    assert.equal(fs.readFileSync(queueFile, 'utf8'), before);
+    const counts = {};
+    for (const s of skipped) counts[s.reason] = (counts[s.reason] || 0) + 1;
+    assert.deepEqual(counts, { 'past-cloud-pass-cap': 2, 'record-missing': 1 });
+    assert.equal(w.rec('capped-a').leasedTo, undefined);
+    assert.equal(w.rec('capped-b').leasedTo, undefined);
+  } finally { w.restore(); }
+});
+
+test('a usable first entry: the record reader is called for the first entry only, not for the 3,000 entries behind it', () => {
+  const ids = Array.from({ length: 3001 }, (_, i) => `q-${i}`);
+  const w = world(ids, { 'q-0': {} });
+  const file0 = path.join(w.pipe, 'queue', 'pending', 'q-0.json');
+  const reads = [];
+  const lookup = (taskId) => {
+    reads.push(taskId);
+    return taskId === 'q-0' ? { pipelineDir: w.pipe, file: file0, record: JSON.parse(fs.readFileSync(file0, 'utf8')) } : null;
+  };
+  try {
+    const got = claim(w, { recordLookup: lookup });
+    assert.equal(got.task.id, 'q-0');
+    assert.deepEqual(reads, ['q-0']);
   } finally { w.restore(); }
 });
 
