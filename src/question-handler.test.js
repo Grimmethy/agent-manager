@@ -285,6 +285,57 @@ test('the reference pages come from the page folder setting', () => {
   assert.deepStrictEqual(referencePages(ceoTask.question, env).map((r) => r.title.split(' (')[0]), ['THE PRINCIPLES']);
 });
 
+// A stalled critical question held by the dev manager, read through the handler. The record reader, the claude stand-in and the routes are injected; the gate is the real takeAction.
+const PREMIUM_REPLY = { kind: 'other', action: 'answer', answer: 'Mark it premium.', basis: 'the stall needs it', evidence: 'src/x.js:1', do: { action: 'premium', text: '', reason: 'the task waits' } };
+
+async function runPremiumStall(reply, record, { failSecondRead = false } = {}) {
+  const pipelineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'question-stalled-'));
+  assert.ok(pipelineDir.startsWith(os.tmpdir() + path.sep), 'the scratch pipeline must be a temp folder');
+  const task = claimed({ fromRole: 'developer' });
+  task.question.stalledTask = { id: 'T-STALL', critical: true, project: pipelineDir, stage: 'implement', reason: 'blocked' };
+  let reads = 0;
+  const find = async () => {
+    reads += 1;
+    if (failSecondRead && reads > 1) throw new Error('record store offline');
+    return { data: { ...record, history: [] } };
+  };
+  const premium = [];
+  const routes = {
+    premium: async (t) => { premium.push(t.id); return { ok: true }; },
+    appendHistory: async () => true,
+  };
+  const claude = { callOnce: async () => ({ response: JSON.stringify(reply) }) };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    projects: [{ pipelineDir, repoRoot: pipelineDir }],
+    find,
+    claude,
+    actionRoutes: () => routes,
+  });
+  return { res, task, premium };
+}
+
+test('a stalled premium on a task already premium is refused through the handler: the premium route is not called', async () => {
+  const { res, task, premium } = await runPremiumStall(PREMIUM_REPLY, { premiumPriority: true });
+  assert.deepStrictEqual(premium, []);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /premium is already set/);
+});
+
+test('a stalled premium on a task not yet premium calls the premium route once', async () => {
+  const { res, premium } = await runPremiumStall(PREMIUM_REPLY, { premiumPriority: false });
+  assert.deepStrictEqual(premium, ['T-STALL']);
+  assert.strictEqual(res.outcome, 'acted');
+});
+
+test('a stalled premium whose record cannot be read at the action is refused: the premium route is not called', async () => {
+  const { res, task, premium } = await runPremiumStall(PREMIUM_REPLY, { premiumPriority: true }, { failSecondRead: true });
+  assert.deepStrictEqual(premium, []);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.match(task.question.passes[0].reason, /record unreadable: record store offline/);
+});
+
 test('a real model call from the question prompt path is refused', async () => {
   const provider = modelProvider.providerFor();
   await assert.rejects(provider.call({ prompt: 'x' }, 1), /real model call was attempted/);
