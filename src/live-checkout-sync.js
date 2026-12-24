@@ -56,6 +56,8 @@ const liveDrain = require('./live-checkout-drain');
 const AUDIT_FILE = 'live-checkout-sync.audit.jsonl';
 const STATE_FILE = 'live-checkout-sync-state.json';
 const GIT_TIMEOUT_MS = 10_000;
+// Publish-only git calls (fetch and publish) get their own, longer timeout: the 10 s default timed out in production.
+const PUBLISH_GIT_TIMEOUT_MS = 60000;
 const DEFAULT_UNITS = ['am-node-registry.service', 'am-package-intake.service'];
 const RESTART_TIMEOUT_MS = 60_000;
 const SHOWN_PATHS = 5;
@@ -67,12 +69,12 @@ function mode(env) {
   return v === 'on' || v === 'true' || v === '1' ? 'on' : v === 'dry-run' ? 'dry-run' : 'off';
 }
 
-function defaultGit(repoDir, args) {
+function defaultGit(repoDir, args, timeoutMs) {
   try {
     return { code: 0, out: execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
       cwd: repoDir,
       encoding: 'utf8',
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs || GIT_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
     }) };
   } catch (e) {
@@ -345,21 +347,21 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
   const auditPath = path.join(pipelineDir, AUDIT_FILE);
   const statePath = path.join(pipelineDir, STATE_FILE);
 
-  const fetched = git(repoDir, ['fetch', '--quiet', 'origin']);
+  const fetched = git(repoDir, ['fetch', '--quiet', 'origin'], PUBLISH_GIT_TIMEOUT_MS);
   if (fetched.code !== 0) {
     appendAudit(auditPath, { action: 'fetch-error', error: fetched.err || 'git fetch origin failed' });
     return { action: 'fetch-error' };
   }
 
   if (publishMode(env) === 'dry-run') {
-    const head = git(repoDir, ['rev-parse', 'origin/master']);
+    const head = git(repoDir, ['rev-parse', 'origin/master'], PUBLISH_GIT_TIMEOUT_MS);
     const sha8 = head.code === 0 ? head.out.trim().slice(0, 8) : 'unknown';
     appendAudit(auditPath, { action: 'publish', mode: 'dry-run', message: `would publish ${sha8} of origin/master` });
     return { action: 'publish', mode: 'dry-run', sha8 };
   }
 
   const outDir = publishDir(pipelineDir, env);
-  const headRef = git(repoDir, ['rev-parse', 'origin/master']);
+  const headRef = git(repoDir, ['rev-parse', 'origin/master'], PUBLISH_GIT_TIMEOUT_MS);
   const headSha = headRef.code === 0 ? headRef.out.trim() : '';
   const published = readPublished(outDir, PUBLISHED_REPO);
   const blocked = publishBlock(outDir, published, headSha, env, options.now || Date.now());
@@ -383,7 +385,7 @@ async function publishAfterFetch(repoDir, pipelineDir, options) {
   let res = null;
   let failure = null;
   try {
-    res = publishCode({ repoDir, pipelineDir, outDir });
+    res = publishCode({ repoDir, pipelineDir, outDir, timeoutMs: PUBLISH_GIT_TIMEOUT_MS });
   } catch (err) {
     failure = (err && err.message) || String(err);
   }
