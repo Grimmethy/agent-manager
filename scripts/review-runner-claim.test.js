@@ -112,3 +112,44 @@ for (const verdict of ['approved', 'blocked']) {
     for (const r of [clash, raced, gone]) assert.doesNotMatch(r.out + r.err, /left where it was|queued for apply-task/);
   });
 }
+
+// The give-up path (reviewFailureCount at the limit): its move to blocked/ names the copy in review/ (from: 'review'), and success is logged only on moved.
+function giveUpMoveLine() {
+  const line = SRC.split('\n').find((l) => l.includes('move_out="$(node -e') && l.includes("'blocked', {pipelineDir: process.argv[3], from: 'review'}"));
+  assert.ok(line, 'the give-up move line is in review-runner.sh');
+  return line;
+}
+
+function runGiveUpMove(records) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'review-giveup-'));
+  const q = path.join(pipe, 'queue');
+  for (const [state, rec] of Object.entries(records)) {
+    fs.mkdirSync(path.join(q, state), { recursive: true });
+    fs.writeFileSync(path.join(q, state, 'X.json'), JSON.stringify(rec));
+  }
+  const r = spawnSync('bash', ['-c', ['set -u', giveUpMoveLine(), 'echo "$move_out"'].join('\n')], {
+    encoding: 'utf8',
+    env: { ...process.env, PACKAGE_SRC_DIR: path.join(__dirname, '..', 'src'), QUEUE_DIR: q, task_id: 'X' },
+  });
+  return { out: r.stdout.trim(), err: r.stderr, q };
+}
+
+test('give-up: the reviewed copy in review/ goes to blocked/ and the stale copy in pending/ stays put', () => {
+  const r = runGiveUpMove({ pending: { id: 'X', marker: 'stale', reviewFailureCount: 4 }, review: { id: 'X', marker: 'reviewed', reviewFailureCount: 4 } });
+  assert.equal(r.out, 'moved', r.out + r.err);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.q, 'blocked', 'X.json'), 'utf8')).marker, 'reviewed');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.q, 'pending', 'X.json'), 'utf8')).marker, 'stale');
+});
+
+test('give-up: a refused move is not logged as moved to blocked/', () => {
+  const r = runGiveUpMove({ review: { id: 'X', taskId: 'X' }, blocked: { id: 'X', taskId: 'other' } });
+  assert.match(r.out, /^clash \(set aside at /, r.out + r.err);
+  assert.notEqual(r.out, 'moved');
+});
+
+test('give-up: "moved to blocked/" is printed only inside the moved branch', () => {
+  const lines = SRC.split('\n');
+  const at = lines.findIndex((l) => l.includes('giving up on %s after %s failed review attempts -- moved to blocked/'));
+  assert.ok(at > 0, 'the success line is in review-runner.sh');
+  assert.match(lines[at - 1], /^\s*if \[\[ "\$move_out" == "moved" \]\]; then$/);
+});
