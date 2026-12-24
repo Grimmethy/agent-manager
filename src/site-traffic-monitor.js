@@ -161,6 +161,40 @@ function freeRamGb(readMeminfo = () => fs.readFileSync('/proc/meminfo', 'utf8'),
   return Math.round((bytes / (1024 * 1024 * 1024)) * 100) / 100;
 }
 
+// The activity file pf-backend writes: one line per signed-in use, '<time> <account id>', the time as epoch milliseconds or an ISO date. Lines that do not parse
+// are skipped; a file with no valid line is 'no valid lines'. Returns {entries: [{at, account}]} or {error}. Account ids stay in memory and are never logged.
+function parseActivity(raw) {
+  const entries = [];
+  for (const line of String(raw || '').split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 2) continue;
+    const at = /^\d+$/.test(parts[0]) ? Number(parts[0]) : Date.parse(parts[0]);
+    if (!Number.isFinite(at)) continue;
+    entries.push({ at, account: parts[1] });
+  }
+  return entries.length ? { entries } : { error: 'no valid lines' };
+}
+
+function readActivityFile(file) {
+  try {
+    return parseActivity(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    return { error: 'unreadable' };
+  }
+}
+
+// The distinct accounts whose time is inside the idle window before `at`, and the newest of those times. Future times beyond 2 s are not trusted.
+function activeAccounts(entries, at, windowMs) {
+  const accounts = new Set();
+  let newest = null;
+  for (const e of entries) {
+    if (e.at > at + 2000 || at - e.at >= windowMs) continue;
+    accounts.add(e.account);
+    if (newest === null || e.at > newest) newest = e.at;
+  }
+  return { count: accounts.size, newest };
+}
+
 // The recent site-traffic pauses: a JSON array of {start, end, durationMs, peers: [{peer, local, class}]} in the monitor's state directory, newest last. Only the
 // last RECENT_PAUSES_KEEP are kept (the bound is for the owner to confirm). Written on a resume or a stop, never per pass.
 const RECENT_PAUSES_KEEP = 20;
@@ -253,7 +287,37 @@ function createMonitor({ env = process.env, recentFile = recentPausesPath(env), 
     appendRecentPause(recentFile, episode, end, log);
     episode = null;
   }
-  const state = { lastTrafficAt: null, pausedSince: null, stuckAlerted: false, ssFailing: false, backstopOn: false, paused: false };
+  const state = { lastTrafficAt: null, pausedSince: null, stuckAlerted: false, ssFailing: false, backstopOn: false, paused: false, activityMode: null };
+  // The activity file cache: re-read only when its mtime or size changes (one stat per pass).
+  const activityCache = { key: null, result: null };
+  function readActivityCached(file) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch (e) {
+      activityCache.key = null;
+      return { error: e.code === 'ENOENT' ? 'missing' : 'unreadable' };
+    }
+    const key = `${st.mtimeMs}:${st.size}`;
+    if (key !== activityCache.key) {
+      activityCache.key = key;
+      activityCache.result = readActivityFile(file);
+    }
+    return activityCache.result;
+  }
+  // The activity from the pf-backend file: {entries} when the file is usable, null when connections decide. Logs on each change of mode, never per pass.
+  function activityFor() {
+    const file = env.AGENT_MANAGER_SITE_ACTIVITY_FILE || '';
+    const result = file ? readActivityCached(file) : { error: 'unset' };
+    const mode = result.error || 'usable';
+    if (mode !== state.activityMode) {
+      state.activityMode = mode;
+      if (mode === 'usable') log('reading the activity file');
+      else if (mode === 'unset') log('no activity file set, counting connections');
+      else log(`activity file ${mode}, counting connections`);
+    }
+    return result.error ? null : result;
+  }
   const pauseOpts = (source, reason) => ({ reason, source, ttlMin: PAUSE_TTL_MIN });
 
   async function pass() {
@@ -281,17 +345,22 @@ function createMonitor({ env = process.env, recentFile = recentPausesPath(env), 
     let action = 'none';
     const foreign = () => current && !OWN_SOURCES.includes(current.source);
 
-    if (sockets >= cfg.minSockets) {
-      state.lastTrafficAt = at;
+    // With an activity file, a signed-in account decides (no connection starts a pause); otherwise the connection count does, as before.
+    const activity = activityFor();
+    const recent = activity ? activeAccounts(activity.entries, at, cfg.idleMin * 60 * 1000) : null;
+    const active = activity ? recent.count > 0 : sockets >= cfg.minSockets;
+    if (active) {
+      state.lastTrafficAt = activity ? Math.min(recent.newest, at) : at;
       if (!foreign()) {
         const newlyPaused = !current || current.source !== 'site-traffic';
-        setPause('node', pauseOpts('site-traffic', 'site in use'), env, at);
+        const reason = activity ? `signed-in account active (${recent.count} ${recent.count === 1 ? 'account' : 'accounts'})` : 'site in use';
+        setPause('node', pauseOpts('site-traffic', reason), env, at);
         if (newlyPaused) {
-          log(formatPauseLine(counted));
+          log(activity ? `paused: ${reason}` : formatPauseLine(counted));
           events.emit('node-pause', { source: 'site-traffic', paused: true });
         }
         if (newlyPaused || !episode) episode = { start: at, peers: [] };
-        addPeers(episode.peers, counted);
+        if (!activity) addPeers(episode.peers, counted);
         action = 'paused';
       }
     } else if (current && current.source === 'site-traffic') {
