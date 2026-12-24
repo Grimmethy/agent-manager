@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { scrub, buildPackage, buildRecordPackage, validatePackage, sendPackage, httpPost, isStopRecord, hasDraft, PACKAGE_STRIP, RECORD_PACKAGE_STRIP, SEND_TIMEOUT_MS } = require('./review-package.js');
+const { scrub, buildPackage, buildRecordPackage, validatePackage, sendPackage, httpPost, isStopRecord, isRecordedResult, hasDraft, PACKAGE_STRIP, RECORD_PACKAGE_STRIP, SEND_TIMEOUT_MS } = require('./review-package.js');
 
 const SHA = 'a'.repeat(40);
 const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
@@ -245,6 +245,22 @@ test('stop records and decompose parents are still valid version 2 packages', ()
   assert.deepEqual(validatePackage(buildRecordPackage({ record: stop, nodeId: 'grimm', now: T0 })), { ok: true, reason: '' });
   const parent = { id: 'HUB3-04-x', title: 'T', rawDiff: '', adhocResolution: 'decompose', subTaskProposals: [{ title: 'a', rawText: 'do a' }] };
   assert.deepEqual(validatePackage(buildRecordPackage({ record: parent, nodeId: 'grimm', now: T0 })), { ok: true, reason: '' });
+});
+
+test('a recorded result with no rawDiff is a draft and a valid version 2 package; a plain record with no diff is still refused', () => {
+  const recorded = { id: 'HUB4-01-x', title: 'T', terminalDisposition: 'recorded', history: [{ stage: 'handler', detail: 'recorded by handler' }] };
+  assert.equal(isRecordedResult(recorded), true);
+  assert.equal(hasDraft(recorded), true);
+  const pkg = buildRecordPackage({ record: recorded, nodeId: 'grimm', now: T0 });
+  assert.deepEqual(validatePackage(pkg), { ok: true, reason: '' });
+  assert.equal(pkg.handlerDetail, 'recorded by handler');
+  assert.equal('history' in pkg.record, false);
+  assert.equal(isRecordedResult({ ...recorded, rawDiff: 'diff --git a b' }), false);
+  const plain = { id: 'HUB4-02-x', title: 'T', rawDiff: '' };
+  assert.equal(isRecordedResult(plain), false);
+  assert.equal(validatePackage(buildRecordPackage({ record: plain, nodeId: 'grimm', now: T0 })).reason, 'record has no draft');
+  const plainWithDraft = { id: 'HUB4-03-x', title: 'T', implementResponse: 'did it' };
+  assert.equal(validatePackage(buildRecordPackage({ record: plainWithDraft, nodeId: 'grimm', now: T0 })).reason, 'record.rawDiff must be a non-empty string');
 });
 
 test('hasDraft is true for each draft signal and false for nothing', () => {
