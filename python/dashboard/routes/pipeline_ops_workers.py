@@ -15,6 +15,7 @@ State directory: $HOME/.local/state/pipeline-ops (each repo pins the same defaul
 each tick, once per Workers-tab refresh. Fails soft everywhere; a worker with no trace at all has {configured: False} and its card stays hidden. GET never writes.
 """
 import json
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -182,6 +183,75 @@ def build_worker(name, env=None, now=None, read_rows=read_ledger_tail, trigger=N
     }
 
 
+CLOUD_LEDGER = "cloud"
+PROMOTION_WINDOW_S = 7 * 24 * 3600
+log = logging.getLogger(__name__)
+
+
+def promotion_path(env=None):
+    """The cloud promotion ledger: CLOUD_PROMOTION_LEDGER (agent-manager-pipeline-ops src/cloud-promotion.js), else <state dir>/cloud-promotion.jsonl."""
+    env = _env(env)
+    return str(env.get("CLOUD_PROMOTION_LEDGER") or "").strip() or os.path.join(_state_dir(env), "cloud-promotion.jsonl")
+
+
+def _read_jsonl(path):
+    """Every JSON object row of a JSONL file, read once. Raises OSError if the file cannot be read; lines that are not JSON objects are skipped."""
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def cloud_dependency_summary(ledger_path, promotion_path):
+    """The Workers tab's cloud-dependency line. Reads the call-site ledger and the promotion ledger once each. An unreadable call-site ledger is {unknown: true} plus one 'cloud-dependency:' log line;
+    an unreadable promotion ledger counts as no promotions (fails soft)."""
+    try:
+        ledger_rows = _read_jsonl(ledger_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("cloud-dependency: call-site ledger unreadable (%s): %s", ledger_path, exc)
+        return {"unknown": True}
+    try:
+        promo_rows = _read_jsonl(promotion_path)
+    except (OSError, UnicodeDecodeError):
+        promo_rows = []
+    cutoff = time.time() - PROMOTION_WINDOW_S
+    sites = {}
+    for r in ledger_rows:
+        key = r.get("call_site") or r.get("what_it_is")
+        if key is None:
+            continue
+        sites[str(key)] = r   # the latest row for a call site wins
+    promoted = set()
+    for r in promo_rows:
+        if r.get("promoted") is not True:
+            continue
+        t = _parse_ts(r.get("at"))
+        if t is None or t < cutoff:
+            continue
+        promoted.add(str(r.get("call_site") or ""))
+    rows = [{
+        "what_it_is": r.get("what_it_is"),
+        "model": r.get("model"),
+        "uses_this_week": r.get("uses_this_week"),
+        "size_reduction_task": r.get("size_reduction_task"),
+        "size_reduction_stage": r.get("size_reduction_stage"),
+        "local_trials_passed": r.get("local_trials_passed"),
+        "local_capable": r.get("local_capable"),
+    } for r in sites.values()]
+    n, m = len(sites), len(promoted)
+    return {"unknown": False, "call_sites": n, "promoted_this_week": m,
+            "line": f"cloud-dependent: {n} call sites \u00b7 {m} promoted this week", "rows": rows}
+
+
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers")
 def api_pipeline_ops_workers():
     """The card payloads of every pipeline-ops worker for the Workers tab: {workers: {<name>: payload}}. See build_worker."""
@@ -190,7 +260,9 @@ def api_pipeline_ops_workers():
     card = overseer_card()
     if card["configured"]:
         workers["overseer"] = card
-    return jsonify({"workers": workers})
+    env = _env(None)
+    cloud = cloud_dependency_summary(ledger_path(CLOUD_LEDGER, env), promotion_path(env))
+    return jsonify({"workers": workers, "cloud_dependency": cloud})
 
 
 @pipeline_ops_workers_bp.route("/api/pipeline-ops-workers/deadend/batch")
