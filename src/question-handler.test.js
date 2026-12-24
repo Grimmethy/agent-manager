@@ -397,6 +397,7 @@ function runActing(task, reply, takeAction, routeSeen = []) {
     projects: OPS,
     takeAction,
     actionRoutes: (opts) => { routeSeen.push(opts); return { routes: true }; },
+    find: NO_HISTORY,
   });
 }
 
@@ -469,6 +470,7 @@ test('a route that finds the task moved on closes the question as overtaken, nev
     projects: OPS,
     takeAction: async () => ({ ok: false, movedOn: true, folder: 'pending', reason: 'the task is now in pending', text: 'fix it' }),
     actionRoutes: () => routes,
+    find: NO_HISTORY,
   });
   assert.strictEqual(res.outcome, 'overtaken');
   assert.strictEqual(task.question.state, 'answered');
@@ -512,6 +514,10 @@ test('a critical question held by the ceo and a non-critical question never call
 // FF-43: a critical stalled task is read by the claude client with read-only tools, not judged from the question text.
 const STALL = { id: 'HUB0042', project: '/home/x/ops-pipeline', stage: 'pending', reason: 'refused', critical: true };
 const OPS = [{ label: 'ops', repoRoot: '/home/x/ops-repo', pipelineDir: '/home/x/ops-pipeline' }];
+// FF-45: the stalled task's record, read for its history. NO_HISTORY is a readable record with no attempts; historyOf(...entries) one with these entries.
+const NO_HISTORY = async () => ({ data: { history: [] }, state: 'pending', path: '' });
+function historyOf(...entries) { return async () => ({ data: { history: entries }, state: 'pending', path: '' }); }
+const MANAGER_ACTION = (detail) => ({ stage: 'manager-action', at: '', detail });
 const GOOD = { kind: 'other', action: 'up', reason: 'the stall is a bad path', recommendation: 'Fix the path.', evidence: 'src/q.js:12' };
 
 function stalledClaim(extra = {}) {
@@ -530,9 +536,9 @@ function fakeClaude(reply, calls = [], fail = null) {
   };
 }
 
-async function runStalled(task, claude, projects = OPS) {
+async function runStalled(task, claude, projects = OPS, find = NO_HISTORY) {
   const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
-  return handleQuestion(task, { env: pages(), provider, claude, projects });
+  return handleQuestion(task, { env: pages(), provider, claude, projects, find });
 }
 
 async function withModel(value, fn) {
@@ -596,6 +602,68 @@ test('a stalled critical question passes through the real claude client to the c
     for (const k of names) { if (before[k] === undefined) delete process.env[k]; else process.env[k] = before[k]; }
     if (cached) require.cache[file] = cached; else delete require.cache[file];
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+}));
+
+// FF-45: the attempts already made on a stalled task choose the model; a third stall goes to the CEO.
+test('a first stall with no earlier attempt is read on sonnet', () => withModel(undefined, async () => {
+  const calls = [];
+  await runStalled(stalledClaim(), fakeClaude(GOOD, calls), OPS, NO_HISTORY);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+}));
+
+test('a second stall is read on opus, and the prompt holds the first attempt and how it ended', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'refused again' });
+  await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy')));
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'opus');
+  assert.match(calls[0].prompt, /dev-manager \(sonnet\): pin: lane was busy/);
+  assert.match(calls[0].prompt, /stage blocked, reason: refused again/);
+}));
+
+test('a third stall makes no model call and the CEO holds it with both attempts', () => withModel(undefined, async () => {
+  const calls = [];
+  const task = stalledClaim({ stage: 'blocked', reason: 'refused a third time' });
+  const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, historyOf(
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+  ));
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  const { recommendation } = task.question.passes[0];
+  assert.match(recommendation, /dev-manager \(sonnet\): pin: lane was busy/);
+  assert.match(recommendation, /dev-manager \(opus\): correction: wrong path/);
+}));
+
+test('after a merge the count starts again: two attempts, then merged, then a stall is read on sonnet', () => withModel(undefined, async () => {
+  const calls = [];
+  const history = historyOf(
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+    { stage: 'merged', at: '', detail: 'merged' },
+  );
+  await runStalled(stalledClaim(), fakeClaude(GOOD, calls), OPS, history);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+}));
+
+test('a history that cannot be read sends the question to the CEO with that reason, and no model call', () => withModel(undefined, async () => {
+  const unreadable = [
+    async () => { throw new Error('disk gone'); },
+    async () => null,
+    async () => ({ data: { history: 'not a list' } }),
+  ];
+  for (const find of unreadable) {
+    const calls = [];
+    const task = stalledClaim();
+    const res = await runStalled(task, fakeClaude(GOOD, calls), OPS, find);
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.strictEqual(task.question.holder, 'ceo');
+    assert.match(task.question.passes[0].reason, /^history unreadable: /);
   }
 }));
 
@@ -681,6 +749,9 @@ function homeFixture(registered) {
   const otherPipe = path.join(root, 'other-pipeline');
   for (const d of [repoRoot, otherRepo]) fs.mkdirSync(d);
   for (const d of [pipelineDir, otherPipe]) fs.mkdirSync(path.join(d, 'queue'), { recursive: true });
+  // FF-45: the stalled task's record is readable, with no history yet, so the history read finds it.
+  fs.mkdirSync(path.join(pipelineDir, 'queue', 'pending'), { recursive: true });
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'pending', 'HUB0042.json'), JSON.stringify({ id: 'HUB0042', history: [] }));
   const entries = registered
     ? [{ label: 'agent-manager', repoRoot, pipelineDir }]
     : [{ label: 'other', repoRoot: otherRepo, pipelineDir: otherPipe }];
