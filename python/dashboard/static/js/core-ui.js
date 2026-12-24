@@ -566,7 +566,7 @@ function isNarrowScreen() {
 // Rotating a phone (or resizing a window) across the breakpoint changes the order, so the strip is rebuilt.
 if (typeof window !== 'undefined' && window.matchMedia) {
   const mq = window.matchMedia(NARROW_QUERY);
-  if (mq.addEventListener) mq.addEventListener('change', () => { if (typeof renderNav === 'function' && document.getElementById('nav')) renderNav(); });
+  if (mq.addEventListener) mq.addEventListener('change', () => { if (typeof renderNav === 'function' && document.getElementById('nav')) renderNav(); if (typeof syncNavExpandControl === 'function') syncNavExpandControl(); });
 }
 
 const NAV_CHEVRON_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6l3 3 3-3"/></svg>';
@@ -750,7 +750,89 @@ function renderNav() {
     }
   }
   if (scrollLeft && isNarrowScreen()) nav.scrollLeft = scrollLeft;
+  if (typeof syncNavExpandControl === 'function') syncNavExpandControl();   // the expand button follows the breakpoint; an open overlay survives this rebuild
   if (typeof navNotchUpdate === 'function') navNotchUpdate(nav);
+}
+
+// Phone expand menu (FF-4). The expand button is a sibling of #nav, and the overlay is mounted directly under document.body, never inside #nav, so
+// renderNav() (which only rebuilds #nav's innerHTML) cannot wipe either. renderNav() does NOT close an open overlay: a Quick select or section change
+// while it is open is not shown until the next open (the overlay is rebuilt fresh on each open). A tab pick closes the overlay before switching tabs.
+// Crossing to desktop (the breakpoint listener, and every renderNav via syncNavExpandControl) closes an open overlay and removes the button.
+let navExpandOverlay = null;
+
+function closeNavExpandOverlay() {
+  if (navExpandOverlay) { navExpandOverlay.remove(); navExpandOverlay = null; }
+  const btn = document.getElementById('nav-expand-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function buildNavExpandOverlay() {
+  const overlay = document.createElement('div');
+  overlay.id = 'nav-expand-overlay';
+  overlay.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:1000;background:rgba(0,0,0,0.5);overflow-y:auto;padding:12px;box-sizing:border-box;';
+  // A tap on the dimmed backdrop (outside the panel) closes the overlay.
+  overlay.onclick = (e) => { if (e.target === overlay) closeNavExpandOverlay(); };
+  const panel = document.createElement('div');
+  panel.style.cssText = 'background:var(--panel, #fff);border-radius:8px;padding:8px;max-width:420px;margin:0 auto;';
+  const addTab = (tab, indent) => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.textContent = navTabPlainLabel(tab);
+    row.style.cssText = 'display:block;width:100%;text-align:left;padding:8px ' + (indent ? '24px' : '12px') + ';';
+    row.onclick = () => { closeNavExpandOverlay(); switchToTab(tab.key); };
+    panel.appendChild(row);
+  };
+  const addHeading = (label, sub) => {
+    const h = document.createElement('div');
+    h.textContent = label;
+    h.style.cssText = 'font-weight:' + (sub ? '600' : '700') + ';padding:8px 12px 2px;opacity:' + (sub ? '0.8' : '1') + ';';
+    panel.appendChild(h);
+  };
+  for (const section of navBuildSections()) {
+    addHeading(section.label, false);
+    for (const tab of section.items || []) addTab(tab, false);
+    for (const sub of section.subgroups || []) {
+      addHeading(sub.label, true);
+      for (const tab of sub.items || []) addTab(tab, true);
+    }
+  }
+  overlay.appendChild(panel);
+  return overlay;
+}
+
+function openNavExpandOverlay() {
+  closeNavExpandOverlay();
+  navExpandOverlay = buildNavExpandOverlay();
+  document.body.appendChild(navExpandOverlay);
+  const btn = document.getElementById('nav-expand-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+}
+
+// The expand button: one per page, inserted as a sibling of #nav (outside the scrolling strip), pinned at its left edge. Id-guarded.
+function ensureNavExpandButton() {
+  const existing = document.getElementById('nav-expand-btn');
+  if (existing) return existing;
+  const nav = document.getElementById('nav');
+  if (!nav || !nav.parentNode) return null;
+  const btn = document.createElement('button');
+  btn.id = 'nav-expand-btn';
+  btn.type = 'button';
+  btn.title = 'Show every tab';
+  btn.setAttribute('aria-label', 'Show every tab');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.innerHTML = NAV_EXPAND_SVG;
+  btn.style.cssText = 'position:sticky;left:0;flex:0 0 auto;z-index:2;';
+  btn.onclick = () => { if (navExpandOverlay) closeNavExpandOverlay(); else openNavExpandOverlay(); };
+  nav.parentNode.insertBefore(btn, nav);
+  return btn;
+}
+
+// Narrow: the button exists. Desktop: an open overlay is closed and the button removed.
+function syncNavExpandControl() {
+  if (isNarrowScreen()) { ensureNavExpandButton(); return; }
+  closeNavExpandOverlay();
+  const btn = document.getElementById('nav-expand-btn');
+  if (btn) btn.remove();
 }
 
 function fmtPct(x) { return x == null ? '-' : Math.round(x * 100) + '%'; }
