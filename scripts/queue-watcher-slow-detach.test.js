@@ -99,3 +99,28 @@ test('the readmit sweeps launch line is defined, and the real line run twice ret
   waitFor(w, () => w.ended('readmit-sweeps.sh'), 'the readmit-sweeps copy ended');
   assert.deepEqual(w.calls(), ['readmit-sweeps.sh'], 'one readmit-sweeps copy started, no second copy');
 });
+
+test('system-report and derived-premise run detached: no command substitution, each has a lock and a start_singleton_bg launch line', () => {
+  assert.doesNotMatch(text, /\$\([^)]*(derived-premise-sweep|system-report)\.js/, 'neither script runs in a command substitution');
+  assert.match(text, /^SYSTEM_REPORT_LOCK=/m);
+  assert.match(text, /^DERIVED_PREMISE_LOCK=/m);
+  assert.ok(lineOf('SYSTEM_REPORT_LOCK'), 'system-report launch line');
+  assert.ok(lineOf('DERIVED_PREMISE_LOCK'), 'derived-premise-sweep launch line');
+});
+
+test('the real system-report and derived-premise launch lines run twice at once and start one copy of each', () => {
+  const w = world(2);
+  const sr = lineOf('SYSTEM_REPORT_LOCK');
+  const dp = lineOf('DERIVED_PREMISE_LOCK');
+  const defs = ['SYSTEM_REPORT_LOCK="' + w.root + '/sr.lock"', 'DERIVED_PREMISE_LOCK="' + w.root + '/dp.lock"'];
+  const { r, took } = run(w, [...defs, sr, sr, dp, dp]);   // two ticks
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(took < 2000, 'four launches returned in ' + took + ' ms while each fake script sleeps 2 s');
+  wait(900);
+  assert.deepEqual(w.calls().sort(), ['derived-premise-sweep.js', 'system-report.js'], 'one copy of each, no second copies');
+  wait(1600);
+});
+
+test('the system-report launch line still passes --check-due', () => {
+  assert.match(lineOf('SYSTEM_REPORT_LOCK') || '', /--check-due/);
+});
