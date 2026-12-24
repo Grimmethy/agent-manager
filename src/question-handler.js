@@ -331,6 +331,20 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     const wanted = usableDo(reply);
     if (wanted) return actOnStalled(task, stalled, reply, wanted, ctx, project, by);
   }
+  // FF-47: the CEO's answer on a critical stalled task is carried out through the same path. 'none' closes it with its reason; a missing or unusable "do" goes up; owner-only kinds keep the path below (to the owner, never carried out).
+  if (q.holder === 'ceo' && reply.action === 'answer' && !isOwnerOnly(reply.kind)) {
+    if (reply.do && reply.do.action === 'none') {
+      if (typeof reply.do.reason === 'string' && reply.do.reason.trim()) {
+        questions.decide(task, { action: 'answer', answer: JSON.stringify({ action: 'none', reason: text(reply.do.reason), evidence: found(reply.evidence) }) }, { by });
+        appendHistoryEvent(task, 'question-basis', `evidence: ${reply.evidence} | ${reply.basis}`.slice(0, 200));
+        return outcomeOf(task, task.question.holder, 'answered');
+      }
+      return stalledUp(task, by, 'none given with no reason', response);
+    }
+    const ceoWanted = usableDo(reply);
+    if (!ceoWanted) return stalledUp(task, by, 'no usable "do" from the ceo', response);
+    return actOnStalled(task, stalled, reply, ceoWanted, ctx, project, by);
+  }
   if (reply.action === 'answer') reply.basis = `evidence: ${reply.evidence} | ${reply.basis}`;
   else reply.reason = `${reply.reason} (evidence: ${reply.evidence})`;
   return outcomeOf(task, q.holder, record(task, reply, model));
