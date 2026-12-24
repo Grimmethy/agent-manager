@@ -4,7 +4,7 @@ Tests that:
 - POST to a held branch (exists on origin, not in listing) returns 200 with pending:true
 - Pending file is created with correct structure
 - After listing refresh with matching SHA, verdict is applied and pending file removed
-- After listing refresh with different SHA, pending verdict is dropped
+- After listing refresh with different SHA, pending verdict is kept and no verdict is recorded
 - A branch unknown to origin still returns 404
 - No /fake/repo-* directories are created in the working tree
 - PermissionError is handled gracefully for non-root users
@@ -204,8 +204,8 @@ class TestPendingVerdicts(unittest.TestCase):
         self.assertIn(sha, verdicts["agent/feature-x"])
         self.assertEqual(verdicts["agent/feature-x"][sha]["verdict"], "merge")
 
-    def test_apply_pending_verdict_different_sha(self):
-        """Test dropping a pending verdict when SHA doesn't match."""
+    def test_apply_pending_verdict_sha_moved_keeps_pending(self):
+        """Test keeping a pending verdict unchanged when the listed SHA differs; no verdict is recorded."""
         # Create a branch and push it
         self.fx.branch_from_master("agent/feature-x")
         self.fx.write("feature.txt", "new feature\n")
@@ -243,9 +243,11 @@ class TestPendingVerdicts(unittest.TestCase):
             bv,
         )
 
-        # Verify the pending file is removed (dropped because SHA moved)
+        # Verify the pending file is kept, unchanged (never applied to a different head)
         pending = bvp.get_pending_verdict(str(self.fx.queue), "agent/feature-x")
-        self.assertIsNone(pending)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["headSha"], sha1)
+        self.assertEqual(pending["verdict"], "merge")
 
         # Verify no verdict was recorded
         verdicts = bv.load_verdicts(str(self.fx.queue))
