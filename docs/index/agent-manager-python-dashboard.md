@@ -23,10 +23,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/branch_projects.py` -- This Python module caches unmerged branches for every registered project, refreshes them with one background thread, and lists them read-only.
 - `python/dashboard/branch_redundancy.py` -- Decides which unmerged branches are not worth merging by flagging duplicate refactor candidates already on master and superseded alternative branches.
 - `python/dashboard/branch_removals.py` -- Appends a JSON line to a ledger for each agent/* branch removal from origin, recording why it was deleted, on a best-effort basis.
-- `python/dashboard/branch_reverify.py` -- Python helper module that flags "merge" verdicts on unmerged branches that can't be trusted now (conflicts, too far behind, or unfinished hub work) and demotes newly conflicting ones to needs-work.
+- `python/dashboard/branch_reverify.py` -- Python module of helpers that decide whether a "merge" verdict on an unmerged branch is still trustworthy, demoting conflicting ones to needs-work and annotating duplicates and verdict age.
 - `python/dashboard/branch_staleness.py` -- Classifies stale git branches as cleanup candidates or exclusions by behind-count threshold, with no I/O, for the agent-manager dashboard.
 - `python/dashboard/branch_verdict_log.py` -- Logs branch verdicts onto owning task and hub history, and stamps a redraft-guiding priorVerdict onto task promptContext.
-- `python/dashboard/branch_verdicts.py` -- Python module that records and checks verdicts (merge, needs-work, hold, discard) for unmerged git branches per commit SHA, for the dashboard's Unmerged Branches tab.
+- `python/dashboard/branch_verdicts.py` -- Python module that records merge, needs-work, hold, or discard verdicts per branch and commit SHA for the Unmerged Branches tab.
 - `python/dashboard/branch_verdicts_pending.py` -- Python module that stores, reads, removes, and applies pending verdicts for held branches, keeping files on SHA mismatch.
 
 ## chat
@@ -331,6 +331,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/event_stream.py` -- Shared watcher that pushes change events (counts, workers, branches, plugins, project, providers) to dashboard browser tabs over GET /api/stream, replacing their 5-second polling.
 - `python/dashboard/forge_mode.py` -- Dashboard endpoint module that starts, stops, and reports on forge mode, which pauses the pipeline for image runs via src/forge-mode.js.
 - `python/dashboard/gate_test_support.py` -- Test helpers for the main-push gate and the ungated merge-route tests, providing a bypassed Flask client, fake git, and ledger utilities.
+- `python/dashboard/git_checkout_ref.py` -- Python helper that fetches git tags, tries each candidate ref via checkout, and falls back to the origin/HEAD default branch, raising RuntimeError on failure.
 - `python/dashboard/grep_fetch_client.py` -- Python wrapper that lets Ornith Discuss sessions ground replies in project files by having the harness run a Node-based repo grep via arch-import-fetch.js.
 - `python/dashboard/grill_sessions.py` -- Dashboard logic for "Grill Me" Socratic Q&A sessions that enrich second-brain notes, with persisted state and a hard six-exchange cap.
 - `python/dashboard/local_tool_client.py` -- Python wrapper that runs the Node local-tool-client's multi-turn tool-calling loop for the dashboard's Chat panel, with a subprocess timeout and env setup.
@@ -347,5 +348,6 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `python/dashboard/stale_branch_lookup.py` -- Provides a discard path for hidden stale agent/* branches in the dashboard, looking up remote refs already merged or content-identical to main and returning a row the discard route accepts.
 - `python/dashboard/swr_cache.py` -- Caches an expensive computation (running 'node src/lanes.js') to serve stale values while refreshing in the background, invalidating on dependency changes rather than a timer.
 - `python/dashboard/touchpoints_per_day.py` -- Counts operator-manual requeues per UTC day over a rolling window for the owner-touchpoints dashboard, and lists operator actions that cannot yet be counted.
+- `python/dashboard/verdict_store.py` -- Python module defining a verdict store's path, file lock, strict and lenient readers, and atomic JSON writer.
 - `python/dashboard/worker_switch.py` -- Lets the dashboard read and toggle operator on/off switches for worker lanes by delegating marker-file writes to src/worker-switch.js.
 <!-- wiki-index:end -->

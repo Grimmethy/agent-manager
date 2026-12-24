@@ -134,7 +134,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/local-worker-recorded.test.js` -- Tests that verify how the local worker script files a draft result into the done, review, or blocked queue folders based on its recorded, blocked, and succeeded flags, plus deferUntil handling in the resume pass.
 - `scripts/local-worker-review.test.js` -- This Node test file checks that the cloud review-first gate runs a pending review before the local worker claims a new draft task, by running the worker tick against a fake review runner in a temporary sandbox.
 - `scripts/local-worker-task-sources-dedupe.test.js` -- It is a Node test file that checks how local-worker.sh dedupes task-sources.js runs per pipeline directory using a time-window stamp and lock.
-- `scripts/local-worker.sh` -- A bash script for an Ornith-worker daemon that claims drafts from pending/, invokes ornith-client to plan or implement them, and moves them to drafting/.
+- `scripts/local-worker.sh` -- A bash daemon script that claims draft tasks from a pending folder, runs an ornith-client node tool to plan or implement them, and handles single-tick and heartbeat modes.
 
 ## manifest
 
@@ -198,10 +198,10 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `scripts/queue-duplicates.test.js` -- Tests for a duplicate-task reconciler that run in temp directories, check that the newer copy is kept while the older is marked stale, and verify idempotency, sentinel preservation, single-copy no-ops, invalid-id errors, and missing-pipelineDir errors.
 - `scripts/queue-watcher-reconcile-detach.test.js` -- Test file that checks the queue watcher launches the brain-dump reconcile sweep detached and single-instance, not inline, by running the real launch line against a fake slow 'node'.
 - `scripts/queue-watcher-required-plugins.test.js` -- Tests that the queue-watcher script's required-plugins check runs correctly on each tick, reports unmet plugins as errors, and sits before the hub-tasks sweeps.
-- `scripts/queue-watcher-slow-detach.test.js` -- Tests that verify the queue-watcher's slow scripts (staleness flag, triage, fix-signature sweep) launch detached in the background so the watchdog tick never blocks on them.
+- `scripts/queue-watcher-slow-detach.test.js` -- A Node test file that runs queue-watcher.sh's real launch lines with a fake slow node and checks slow scripts start detached.
 - `scripts/queue-watcher-stale-report.test.js` -- Tests that the queue watcher's stale-task scan writes one small, non-duplicating report per stale task into a fixed log folder instead of copying whole records into new temp folders.
 - `scripts/queue-watcher-stall-start.test.js` -- Test file that checks a stall-announcer listener is started once, first in dead_process_pass, using stand-in commands in temporary directories.
-- `scripts/queue-watcher.sh` -- A bash daemon that periodically checks whether draft queue items are progressing, sources shared helper scripts, starts background heartbeat, plugin watchdog, and dead-process loops, and runs a polling loop.
+- `scripts/queue-watcher.sh` -- A bash daemon script that periodically checks whether queued draft items are progressing, starts plugin watchdogs, heartbeat, and dead-process loops, and runs lane health probes.
 
 ## readmit
 
@@ -263,7 +263,7 @@ Back to the [[doc/index/agent-manager|repo map]].
 ## sweep
 
 - `scripts/sweep-dirty-clone-blocks.js` -- Manually run, one-time script that releases blocked dirty-clone apply records into the approved queue for repos whose apply hold has cleared.
-- `scripts/sweep-gate-wiring.test.js` -- This test file checks that the watchdog's pool sweep logic, which consults the sweep gate and runs the defect and conflict sweeps but never the redo sweep, behaves correctly by running the real bash scripts against stub Node scripts.
+- `scripts/sweep-gate-wiring.test.js` -- This file is a Node.js test suite that checks the sweep gate's bash helper 'sweep_gate_skips' against stub scripts and verifies in text that the redo and readmit sweeps are wired into 'scripts/queue-watcher.sh'.
 - `scripts/sweep-idle-cost.js` -- Measures how much idle queue-scanning each watchdog sweep costs on a fixture of finished tasks, with the queue-events journal on versus off.
 - `scripts/sweep-idle-cost.test.js` -- Test file checking that the sweep-idle-cost benchmark reports the expected six rows, shows the journal mode skips done/ listings on idle passes, and cleans up its temp fixtures.
 - `scripts/sweep-overwritten-holds.js` -- Node.js script that sweeps the verdict store and queue-events journal to list branch heads where a person's hold was overwritten by a later automatic merge, writing a report file and exiting non-zero if the journal is unreadable.
