@@ -281,6 +281,9 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
   return outcomeOf(task, task.question.holder, 'acted');
 }
 
+// FF-45: a 'leave' is an attempt too: the dev manager judged the task fine and it stalled again, so it counts toward the two-attempt limit.
+const ATTEMPT_STAGES = ['manager-action', 'manager-action-left-alone'];
+
 // FF-45: the attempts the dev manager made on this stalled task since its last merge, read from the record's history (FF-39). Returns { attempts } or { error }.
 async function attemptsSinceMerge(stalled, ctx, project) {
   const find = ctx.find || require('./queue-owner.js').find;
@@ -295,7 +298,7 @@ async function attemptsSinceMerge(stalled, ctx, project) {
   if (!Array.isArray(history)) return { error: 'the record has no history list' };
   let start = 0;
   history.forEach((e, i) => { if (e && e.stage === 'merged') start = i + 1; });
-  return { attempts: history.slice(start).filter((e) => e && e.stage === 'manager-action') };
+  return { attempts: history.slice(start).filter((e) => e && ATTEMPT_STAGES.includes(e.stage)) };
 }
 
 // FF-45: the earlier attempts and how the stall went on, for the prompt of a second read or the CEO's question.
