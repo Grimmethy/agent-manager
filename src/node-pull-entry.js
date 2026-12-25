@@ -2,16 +2,18 @@
 
 // Daemon dependencies for `node src/node-pull.js --daemon` (FF-3 wiring): the real ensureRepo adapter, a worker-free check (up to AGENT_MANAGER_NODE_MAX_TASKS claimed tasks per node, default 1),
 // a pause marker and the optional class filter. buildDaemonDeps(env, overrides) returns { ensureRepo, isWorkerFree, isPaused, classes }.
-//   ensureRepo({remoteUrl, baseBranch}): the repo name is the last path segment of remoteUrl without .git; calls src/node-repo-ensure.js
+//   ensureRepo({remoteUrl, baseBranch}): the repo name is the last path segment of remoteUrl without .git; runs ensureRepo of src/node-repo-ensure.js in a child process (runEnsureRepoChild of src/node-repo-ensure-child.js, so a slow git call does not stop the event loop)
 //     ensureRepo({name, remoteUrl, baseBranch}, {env}); a result with ok:false (or no result) throws so pullOnce reports the failure.
 //   isWorkerFree(arrivingCount = 0): true only while the held records plus arrivingCount (tasks still arriving, e.g. being cloned) are fewer than AGENT_MANAGER_NODE_MAX_TASKS. The held records are in <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc, queue/pending or queue/drafting/<worker>/ have
 //     leasedTo equal to AGENT_MANAGER_NODE_ID (a whole number 1 to 8; unset or invalid means 1, i.e. one claimed task at a time per node). A missing directory is empty; an unreadable directory,
 //     an unset node id or an unset pipeline dir count as NOT free (safe). A record that vanishes or is not valid JSON while being read is skipped.
 //   isPaused(): true while <AGENT_MANAGER_STATE_DIR or ~/.local/state/agent-manager>/node-pull-paused exists (a marker the owner can touch).
 //   classes: AGENT_MANAGER_NODE_CLASSES (comma separated, trimmed, empty entries dropped) when it has an entry, else undefined.
-// overrides.ensure replaces the node-repo-ensure function (tests). No timers; Node built-ins only.
+// The default ensure runs the repo step (src/node-repo-ensure.js ensureRepo) in a child process (src/node-repo-ensure-child.js runEnsureRepoChild), so a slow git call does not block the daemon's event loop.
+// overrides.ensure replaces that function (tests); its result is awaited. No timers; Node built-ins only.
 
 const fs = require('node:fs');
+const { runEnsureRepoChild } = require('./node-repo-ensure-child.js');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -308,7 +310,7 @@ function blockedTaskIds(pipelineDir, limit = MAX_BLOCKED_IDS) {
 }
 
 function buildDaemonDeps(env = process.env, overrides = {}) {
-  const ensure = overrides.ensure || ((spec, opts) => require('./node-repo-ensure.js').ensureRepo(spec, opts));
+  const ensure = overrides.ensure || runEnsureRepoChild;
   const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
     // Default: query the registry to count commits behind. Returns null when unknown.
     // Production wiring would call the registry's /drift/count endpoint.
@@ -319,7 +321,7 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       const remoteUrl = info && info.remoteUrl;
       const name = repoNameFromUrl(remoteUrl);
       if (!name) throw new Error('cannot derive a repo name from the remote url');
-      const result = ensure({ name, remoteUrl, baseBranch: info && info.baseBranch }, { env });
+      const result = await ensure({ name, remoteUrl, baseBranch: info && info.baseBranch }, { env });
       if (!result || result.ok !== true) throw new Error((result && result.reason) || 'ensureRepo failed');
       return result;
     },

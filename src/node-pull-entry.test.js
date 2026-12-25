@@ -133,6 +133,14 @@ test('isWorkerFree(n) counts n arrivals against the max; isWorkerFree() with no 
   assert.equal(deps.isWorkerFree(1), false, '2 held + 1 arriving = 3, reaches 3');
 });
 
+test('a supplied overrides.ensure is used and its promised result is awaited; ok:false still throws', async (t) => {
+  const { env } = setup(t);
+  const awaited = buildDaemonDeps(env, { ensure: () => Promise.resolve({ ok: true, path: '/repos/r' }) });
+  assert.deepEqual(await awaited.ensureRepo({ remoteUrl: 'https://github.com/o/r.git' }), { ok: true, path: '/repos/r' });
+  const failing = buildDaemonDeps(env, { ensure: async () => ({ ok: false, reason: 'boom' }) });
+  await assert.rejects(() => failing.ensureRepo({ remoteUrl: 'https://github.com/o/r.git' }), /boom/);
+});
+
 test('the worker is free on empty or missing queues', (t) => {
   const { env, pipelineDir } = setup(t);
   assert.equal(buildDaemonDeps(env).isWorkerFree(), true, 'no directories at all');
