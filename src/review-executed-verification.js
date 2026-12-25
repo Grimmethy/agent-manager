@@ -329,6 +329,7 @@ function runExecutedVerificationStage({ task, repoRoot, pipelineDir, verifyDiffF
     if (ev && ev.status) {
       task.executedVerification = summariseExecutedVerification(ev);
       const reproLib = require('./review-repro.js');
+      // Live call: runs after every executed verification that returned a status (the 'Not reproduced' check, src/review-repro.js).
       reproLib.recordRepro(task, ev, appendHistoryEvent);
       const ranTests = ev.tests && ev.tests.ran ? ev.tests.ran.length : 0;
       const confirmed = (ev.commands || []).filter((c) => c.outcome === 'confirmed').length;
