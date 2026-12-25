@@ -4,7 +4,7 @@
 // a pause marker and the optional class filter. buildDaemonDeps(env, overrides) returns { ensureRepo, isWorkerFree, isPaused, classes }.
 //   ensureRepo({remoteUrl, baseBranch}): the repo name is the last path segment of remoteUrl without .git; calls src/node-repo-ensure.js
 //     ensureRepo({name, remoteUrl, baseBranch}, {env}); a result with ok:false (or no result) throws so pullOnce reports the failure.
-//   isWorkerFree(): true only while fewer than AGENT_MANAGER_NODE_MAX_TASKS records in <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc, queue/pending or queue/drafting/<worker>/ have
+//   isWorkerFree(arrivingCount = 0): true only while the held records plus arrivingCount (tasks still arriving, e.g. being cloned) are fewer than AGENT_MANAGER_NODE_MAX_TASKS. The held records are in <AGENT_MANAGER_PIPELINE_DIR>/queue/adhoc, queue/pending or queue/drafting/<worker>/ have
 //     leasedTo equal to AGENT_MANAGER_NODE_ID (a whole number 1 to 8; unset or invalid means 1, i.e. one claimed task at a time per node). A missing directory is empty; an unreadable directory,
 //     an unset node id or an unset pipeline dir count as NOT free (safe). A record that vanishes or is not valid JSON while being read is skipped.
 //   isPaused(): true while <AGENT_MANAGER_STATE_DIR or ~/.local/state/agent-manager>/node-pull-paused exists (a marker the owner can touch).
@@ -323,13 +323,13 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
       if (!result || result.ok !== true) throw new Error((result && result.reason) || 'ensureRepo failed');
       return result;
     },
-    isWorkerFree: () => {
+    isWorkerFree: (arrivingCount = 0) => {
       const pipelineDir = String(env.AGENT_MANAGER_PIPELINE_DIR || '').trim();
       const nodeId = String(env.AGENT_MANAGER_NODE_ID || '').trim();
       if (!pipelineDir || !nodeId) return false;
       try {
         const { held_counted } = countHeldTasks(pipelineDir, nodeId);
-        return held_counted < maxTasks(env);
+        return held_counted + arrivingCount < maxTasks(env);
       } catch (e) {
         return false;
       }
