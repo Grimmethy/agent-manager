@@ -181,12 +181,34 @@ function plannedNewNonRustModules(planText, repoRoot) {
   return found;
 }
 
+// The new non-test, non-Rust source files the task itself names: its Files: line and task.files when present.
+// Read the same way as plannedNewNonRustModules: a path must be in the repo and must not exist in the checkout.
+function taskNamedNewModules(task, repoRoot) {
+  if (!repoRoot || !task) return [];
+  const named = [];
+  if (Array.isArray(task.files)) named.push(...task.files.filter((f) => typeof f === 'string'));
+  const m = String((task.promptContext && task.promptContext.rawText) || '').match(/^\s*Files:\s*(.+)$/im);
+  if (m) named.push(...m[1].split(','));
+  const root = path.resolve(repoRoot);
+  const found = [];
+  for (const raw of named) {
+    const token = String(raw).replace(/[`*]/g, '').trim().split(/\s+/)[0] || '';
+    const file = token.replace(/^\.\//, '');
+    if (!file || file.startsWith('/') || !file.includes('/') || !P2_SOURCE_RE.test(file)) continue;
+    if (isTestFile(file) || found.includes(file)) continue;
+    if (!fs.existsSync(path.join(root, file))) found.push(file);
+  }
+  return found;
+}
+
 // The plan with a P-2 answer added once, or the plan unchanged. Returns { text, added }.
-function ensureP2Line(planText, { repoRoot, knownIds }) {
+// taskFiles: new modules the task names (see taskNamedNewModules); they count like modules named in the plan.
+function ensureP2Line(planText, { repoRoot, knownIds, taskFiles = [] }) {
   if (!knownIds.includes('P-2')) return { text: planText, added: false };
   const parsed = parsePrinciplesSection(planText, knownIds);
   if (!parsed.found || parsed.principles.some((p) => p.id === 'P-2')) return { text: planText, added: false };
   const modules = plannedNewNonRustModules(planText, repoRoot);
+  for (const f of taskFiles) if (!modules.includes(f)) modules.push(f);
   if (!modules.length) return { text: planText, added: false };
   const repoLang = repoLanguage(repoRoot) || languageOfFile(modules[0]);
   const lang = languageOfFile(modules[0]);
@@ -297,7 +319,7 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
     return { needsClarification: true };
   }
   // One deterministic fix before the review: add the P-2 line a new non-Rust module needs.
-  const p2 = ensureP2Line(replacement || planText, { repoRoot, knownIds: ids });
+  const p2 = ensureP2Line(replacement || planText, { repoRoot, knownIds: ids, taskFiles: taskNamedNewModules(task, repoRoot) });
   if (p2.added) {
     replacement = p2.text;
     parsed = parsePrinciplesSection(replacement, ids);
@@ -309,5 +331,5 @@ async function enforcePrinciples(task, { loaded, planText, replan, appendHistory
 
 module.exports = {
   MISSING_REASON, parsePrinciplesFile, readPrinciples, buildPrinciplesPromptBlock,
-  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile,
+  parsePrinciplesSection, stripPrinciplesSection, ensureP2Line, withP2Line, plannedNewNonRustModules, preparePlanPrompt, sendBackPrompt, enforcePrinciples, passesGate, isTestFile, taskNamedNewModules,
 };
