@@ -539,7 +539,13 @@ async function wireTaskCriticalControl(task) {
         const data = await res.json().catch(() => ({}));
         if (res.status === 409) { showError(data.error || 'Refused: another task or feature is critical.'); draw(data.current || critical); return; }
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        showToast(state.action === 'clear' ? 'Critical cleared' : 'Critical set: every lane that is on takes this task first', 'info');
+        let message = 'Critical cleared';
+        if (state.action !== 'clear') {
+          // read the list again so the line names the number this task got (1 = oldest)
+          const listed = await fetch('/api/critical').then((r) => r.json()).catch(() => ({}));
+          message = criticalSetMessage(listed.items, task.id);
+        }
+        showToast(message, 'info');
         draw(state.action === 'clear' ? null : (data.state || null));
       } catch (e) {
         showError('Could not change the critical state: ' + e.message);

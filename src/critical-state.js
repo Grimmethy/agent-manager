@@ -418,6 +418,20 @@ function recordCriticalAudit(instancesDir, entry) {
   } catch { /* best-effort */ }
 }
 
+// Display order and position for the list: 1 = the oldest setAt, then each later one. An item with no readable setAt comes last, in file order. Pure:
+// returns new objects and changes neither the stored file nor readCriticalList (the claim path keeps the stored order).
+function positionCriticalList(items) {
+  const time = (item) => { const t = Date.parse(item && item.setAt); return Number.isNaN(t) ? null : t; };
+  const indexed = items.map((item, index) => ({ item, index, t: time(item) }));
+  indexed.sort((a, b) => {
+    if (a.t === null && b.t === null) return a.index - b.index;
+    if (a.t === null) return 1;
+    if (b.t === null) return -1;
+    return (a.t - b.t) || (a.index - b.index);
+  });
+  return indexed.map((x, i) => ({ ...x.item, position: i + 1 }));
+}
+
 function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = () => new Date() } = {}) {
   const [cmd, arg] = argv;
   const byIdx = argv.indexOf('--by');
@@ -427,7 +441,8 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   const print = (o) => out(`${JSON.stringify(o)}\n`);
   if (cmd === 'status') {
     // critical = the first item (kept for consumers that only know the single slot), items = the whole list, suggestions = the non-owner requests.
-    const items = readCriticalList(pipelineDir);
+    // items come back in position order (oldest setAt first, each with position 1..N); critical = position 1, or null.
+    const items = positionCriticalList(readCriticalList(pipelineDir));
     print({ ok: true, critical: items[0] || null, items, suggestions: readSuggestions(pipelineDir) });
     return 0;
   }
@@ -450,6 +465,6 @@ function cli(argv, { out = (s) => process.stdout.write(s), pipelineDir, now = ()
   return 2;
 }
 
-module.exports = { readCritical, readCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
+module.exports = { readCritical, readCriticalList, positionCriticalList, criticalTaskIsWorkable, readSuggestions, setCritical, clearCritical, isCritical, compareCritical, criticalRank, compareCriticalRank, clearIfTaskFinished, recordCriticalAudit, cli, FILE_NAME, AUDIT_FILE, _statePath: statePath };
 
 if (require.main === module) process.exit(cli(process.argv.slice(2), { pipelineDir: process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT }));

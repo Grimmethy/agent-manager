@@ -301,7 +301,9 @@ async function renderWorkers(isPoll) {
     const claims = (crit && Array.isArray(crit.claims)) ? crit.claims : [];
     const lines = typeof criticalLines === 'function' ? criticalLines(items, claims) : ['Critical: unavailable'];
     const container = document.getElementById('critical-lines-container');
-    if (container && typeof renderCriticalLines === 'function') renderCriticalLines(container, lines);
+    // The number in front of each line is the server's position (1 = oldest setAt); the same filter as criticalLines (a falsy item is skipped).
+    const numbers = items.filter(Boolean).map((it, i) => (it.position || i + 1));
+    if (container && typeof renderCriticalLines === 'function') renderCriticalLines(container, lines, undefined, numbers);
     else if (container) { container.textContent = lines.join('\n'); }
   } catch (e) {
     const container = document.getElementById('critical-lines-container');
