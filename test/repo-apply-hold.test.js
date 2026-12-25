@@ -120,3 +120,35 @@ test('clearing the hold after the clone is clean removes it', () => {
   clearRepoApplyHold(repo);
   assert.equal(getRepoApplyHold(repo), null);
 });
+
+test('setRepoApplyHold stores the hold text under the hold key', () => {
+  const { setRepoApplyHold, getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: ['a.md'], hold: 'Hold: test' });
+  const stored = JSON.parse(require('fs').readFileSync(require('path').join(repo, '.git', 'agent-manager-repo-apply-hold.json'), 'utf8'));
+  assert.equal(stored.hold, 'Hold: test');
+  assert.equal(getRepoApplyHold(repo).hold, 'Hold: test');
+});
+
+test('holdRepoForDirtyClone stores an update-index fix line for each dirty file', () => {
+  const { holdRepoForDirtyClone } = require('../src/apply-task.js');
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  holdRepoForDirtyClone({ dirtyFiles: ['docs/one.md', 'docs/two.md'] }, repo);
+  const hold = getRepoApplyHold(repo).hold;
+  assert.ok(hold.includes('git update-index --assume-unchanged docs/one.md'), hold);
+  assert.ok(hold.includes('git update-index --assume-unchanged docs/two.md'), hold);
+});
+
+test('setRepoApplyHold without hold writes the other fields and hold: null', () => {
+  const { setRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  const record = setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: ['a.md'], at: '2026-01-01T00:00:00.000Z' });
+  assert.equal(record.hold, null);
+  assert.equal(record.reason, 'unattributable-dirt');
+  assert.deepEqual(record.files, ['a.md']);
+  assert.equal(record.at, '2026-01-01T00:00:00.000Z');
+  assert.equal(record.lastWriter, null);
+  const stored = JSON.parse(require('fs').readFileSync(require('path').join(repo, '.git', 'agent-manager-repo-apply-hold.json'), 'utf8'));
+  assert.deepEqual(Object.keys(stored).sort(), ['at', 'files', 'hold', 'lastWriter', 'reason']);
+});
