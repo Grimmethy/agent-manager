@@ -7,7 +7,87 @@ const os = require('node:os');
 const path = require('node:path');
 const queueEvents = require('./queue-events.js');
 const questionStore = require('./question.js');
-const { start } = require('./stalled-task-question.js');
+const { execFileSync } = require('child_process');
+const { start, pass } = require('./stalled-task-question.js');
+
+// A temp git repository whose only branch is master, with one commit.
+function masterRepo(root) {
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '-b', 'master');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  return { repo, sha: git('rev-parse', 'HEAD') };
+}
+
+function mergedEvent(taskId, at) { return { type: 'branch_merged', taskId, at }; }
+
+function taskStalledEvents(dir) {
+  return fs.readFileSync(queueEvents.journalPath(dir), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === 'task_stalled');
+}
+
+test('next-step: an open task whose promptContext.rawText names a file missing on the base gives one task_stalled event', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  assert.equal(pass(dir, deps), true);
+  const found = taskStalledEvents(dir).filter((e) => e.taskId === 'D1');
+  assert.equal(found.length, 1);
+  assert.match(found[0].reason, /src\/missing\.js/);
+}));
+
+test('next-step: a pipeline folder that is no git repository uses the repoRoot of its project entry', () => sandbox((dir) => {
+  const { repo } = masterRepo(dir);
+  execFileSync('git', ['-C', repo, 'update-ref', 'refs/remotes/origin/master', 'HEAD'], { stdio: 'ignore' });
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { projects: [{ pipelineDir: dir, repoRoot: repo }], log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 1);
+}));
+
+test('next-step: the first run saves the position and appends no task_stalled event', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} });
+  assert.equal(taskStalledEvents(dir).length, 0);
+  assert.ok(fs.existsSync(path.join(dir, 'queue-events', 'positions', 'next-step-check.json')));
+}));
+
+test('next-step: the same branch_merged event twice gives one event per finding', () => sandbox((dir) => {
+  const { repo, sha } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => sha, log: () => {} };
+  pass(dir, deps);
+  const ev = mergedEvent('M1', '2026-12-24T10:00:00.000Z');
+  queueEvents.append(dir, ev);
+  pass(dir, deps);
+  queueEvents.append(dir, ev);
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 1);
+}));
+
+test('next-step: an unreadable base gives no task_stalled event and one log line', () => sandbox((dir) => {
+  const { repo } = masterRepo(dir);
+  putTask(dir, 'pending', { id: 'D1', title: 'Dependent', dependsOn: ['M1'], promptContext: { rawText: 'Files: src/missing.js' } });
+  stall(dir, 'W0', 'blocked', 'warm-up');
+  const deps = { repoRoot: repo, baseBranch: 'master', readBaseSha: () => null, log: () => {} };
+  pass(dir, deps);
+  queueEvents.append(dir, mergedEvent('M1', '2026-12-24T10:00:00.000Z'));
+  pass(dir, deps);
+  assert.equal(taskStalledEvents(dir).filter((e) => e.taskId === 'D1').length, 0, 'first failure: no event');
+  pass(dir, deps);
+  const stalls = taskStalledEvents(dir).filter((e) => e.taskId === 'D1');
+  assert.equal(stalls.length, 1);
+  assert.match(stalls[0].reason, /^next step not checked: base branch cannot be read/);
+}));
 
 const STATE_ENV = 'AGENT_MANAGER_CRITICAL_STATE_DIR';
 

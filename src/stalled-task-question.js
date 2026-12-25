@@ -16,6 +16,10 @@ const { listProjects } = require('./chat-projects.js');
 const criticalState = require('./critical-state.js');
 const questionStore = require('./question.js');
 const failureCase = require('./failure-case.js');
+const { checkNextSteps } = require('./next-step-check.js');
+const { readBaseSha } = require('./base-ref-sha.js');
+const { detectDefaultBranch } = require('./git-runner.js');
+const { execFileSync, spawnSync } = require('child_process');
 
 const CONSUMER = 'stalled-task-question';
 // The general developer role (src/chain.js): holds a failure case when the stalled task has no entry developer.
@@ -48,6 +52,162 @@ function stallKey(taskId, stage, reason) {
 }
 
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex'); }
+
+// The next-step check (src/next-step-check.js) runs on each branch_merged event. It has its own consumer, so the stall consumer's position is unchanged.
+const NEXT_STEP_CONSUMER = 'next-step-check';
+const MERGED_TYPE = 'branch_merged';
+const OPEN_FOLDERS = ['adhoc', 'pending', 'blocked', 'needs-clarification', 'awaiting-confirm', 'review', 'approved', 'coordinating'];
+const nextStepSeen = new Set();
+
+// The file's text at a commit: null when the commit has no such file; throws with baseUnreadable set when the commit cannot be read.
+function gitFileAt(repoDir, sha, file) {
+  try {
+    return execFileSync('git', ['-C', repoDir, 'show', `${sha}:${file}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch (e) {
+    const commit = spawnSync('git', ['-C', repoDir, 'cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
+    if (commit.status === 0) return null;
+    const err = new Error(`base commit ${sha} cannot be read: ${e.message}`);
+    err.baseUnreadable = true;
+    throw err;
+  }
+}
+
+function safeSha(readSha, pipelineDir) {
+  try { return readSha(pipelineDir) || null; } catch { return null; }
+}
+
+// The open tasks of a pipeline: { id, folder, dependsOn, rawText }.
+function readOpenTasks(fs, pipelineDir) {
+  const out = [];
+  const allFolders = [...OPEN_FOLDERS];
+  try {
+    for (const lane of fs.readdirSync(path.join(pipelineDir, 'queue', 'drafting'))) allFolders.push(`drafting/${lane}`);
+  } catch { /* no drafting lanes */ }
+  for (const folder of allFolders) {
+    const dir = path.join(pipelineDir, 'queue', folder);
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { names = []; }
+    for (const n of names) {
+      const r = readTask(fs, path.join(dir, n));
+      if (!r.rec) continue;
+      out.push({
+        id: r.rec.id || path.basename(n, '.json'),
+        folder,
+        dependsOn: Array.isArray(r.rec.dependsOn) ? r.rec.dependsOn : [],
+        rawText: String((r.rec.promptContext && r.rec.promptContext.rawText) || r.rec.rawText || ''),
+      });
+    }
+  }
+  return out;
+}
+
+function logBaseUnreadable(fs, pipelineDir, log, mergedTask, dependentTask, reason) {
+  const line = { at: new Date().toISOString(), mergedTask, dependentTask, reason };
+  try {
+    fs.appendFileSync(path.join(pipelineDir, LOG_FILE), `${JSON.stringify(line)}\n`);
+  } catch (e) {
+    log(`stalled-task-question: could not write ${LOG_FILE} in ${pipelineDir}: ${e.message}`);
+  }
+}
+
+// The repoRoot of the project entry whose pipelineDir is this one; null when no entry matches.
+function repoRootFor(pipelineDir, projects) {
+  const want = path.resolve(pipelineDir);
+  const entry = (projects || []).find((p) => p && typeof p.pipelineDir === 'string' && path.resolve(p.pipelineDir) === want);
+  return entry ? entry.repoRoot : null;
+}
+
+// Events that could not be checked, keyed by pipeline and event. The first failure keeps the saved position (the event is tried again on the next pass); a second failure is answered below.
+const uncheckedOnce = new Map();
+
+// Answers one event that could not be checked. First time: logs that the position is not moved, returns false (not handled). A second time: gives each dependent one task_stalled event 'next step not checked: <why>' and returns true (the position moves on).
+function notChecked(events, pipelineDir, ev, eventId, mergedTask, dependents, why, log) {
+  const key = `${pipelineDir}|${eventId}`;
+  if (!uncheckedOnce.has(key)) {
+    uncheckedOnce.set(key, why);
+    log(`stalled-task-question: next-step check of ${mergedTask} in ${pipelineDir} not done (${why}); the saved position is not moved, so the next branch_merged event checks it again`);
+    return false;
+  }
+  uncheckedOnce.delete(key);
+  for (const dep of dependents) {
+    const stage = ['blocked', 'needs-clarification'].includes(dep.folder) ? dep.folder : 'pending';
+    events.append(pipelineDir, { type: 'task_stalled', taskId: dep.id, stage, reason: `next step not checked: ${why}`, since: ev.at || null });
+  }
+  log(`stalled-task-question: next-step check of ${mergedTask} in ${pipelineDir} not done a second time (${why}); ${dependents.length} dependent(s) got a task_stalled event and the position moves on`);
+  return true;
+}
+
+// One pass over the branch_merged events. For each event: runs checkNextSteps for the merged task against the base branch and appends one task_stalled event per new finding for the dependent task. A base that cannot be read writes no stall and one log line. Commits only when every event was handled. Returns true when committed.
+function pass(pipelineDir, deps = {}) {
+  const events = deps.events || queueEvents;
+  const fs = deps.fs || realFs;
+  const log = deps.log || ((m) => console.error(m));
+  const check = deps.checkNextSteps || checkNextSteps;
+  const chainOrder = Array.isArray(deps.chainOrder) ? deps.chainOrder : [];
+  const projects = deps.projects || listProjects();
+  const repoRoot = deps.repoRoot || repoRootFor(pipelineDir, projects);
+  // No project entry (repoRoot null): each event is answered through notChecked below, never silently skipped.
+  const noEntryWhy = repoRoot ? null : `no registered project has pipelineDir ${pipelineDir}`;
+  let baseBranch = deps.baseBranch;
+  if (!baseBranch && repoRoot) { try { baseBranch = detectDefaultBranch(repoRoot); } catch { baseBranch = null; } }
+  const readSha = deps.readBaseSha || (() => (repoRoot && baseBranch ? readBaseSha(repoRoot, baseBranch) : null));
+  const readFileAt = deps.readBaseFileAt || ((sha, file) => gitFileAt(repoRoot, sha, file));
+  // No saved position yet: this pass only saves where the journal stands, so old events are not checked against the base.
+  const firstRun = !fs.existsSync(path.join(pipelineDir, 'queue-events', 'positions', `${NEXT_STEP_CONSUMER}.json`));
+  const drained = events.drain(pipelineDir, NEXT_STEP_CONSUMER, { fs });
+  if (firstRun) { drained.commit(); return true; }
+  let allHandled = true;
+  for (const ev of drained.events) {
+    if (!ev || ev.type !== MERGED_TYPE) continue;
+    const mergedTask = typeof ev.taskId === 'string' ? ev.taskId : '';
+    if (!mergedTask) continue;
+    const eventId = `${ev.at || ''}|${mergedTask}`;
+    try {
+      const openTasks = readOpenTasks(fs, pipelineDir);
+      const dependents = openTasks.filter((t) => t.dependsOn.includes(mergedTask));
+      if (!dependents.length) continue;
+      let findings = null;
+      const sha = safeSha(readSha, pipelineDir);
+      if (sha) {
+        try {
+          findings = check({
+            mergedTask,
+            openTasks,
+            chainOrder,
+            baseHas: (p) => readFileAt(sha, p) !== null,
+            readBaseFile: (p) => { const t = readFileAt(sha, p); return t === null ? '' : t; },
+          });
+        } catch (e) {
+          if (!e.baseUnreadable) throw e;
+        }
+      }
+      if (findings === null) {
+        if (!notChecked(events, pipelineDir, ev, eventId, mergedTask, dependents, noEntryWhy || 'base branch cannot be read', log)) allHandled = false;
+        continue;
+      }
+      uncheckedOnce.delete(`${pipelineDir}|${eventId}`);
+      for (const finding of findings) {
+        const dep = dependents.find((t) => finding.startsWith(`${t.id}: `));
+        if (!dep) { log(`stalled-task-question: finding of ${mergedTask} names no dependent: ${finding}`); continue; }
+        const key = `${pipelineDir}|${eventId}|${dep.id}|${finding}`;
+        if (nextStepSeen.has(key)) continue;
+        const stage = ['blocked', 'needs-clarification'].includes(dep.folder) ? dep.folder : 'pending';
+        events.append(pipelineDir, { type: 'task_stalled', taskId: dep.id, stage, reason: finding, since: ev.at || null });
+        nextStepSeen.add(key);
+      }
+    } catch (e) {
+      log(`stalled-task-question: next-step check of ${mergedTask} in ${pipelineDir}: ${e.message}`);
+      allHandled = false;
+    }
+  }
+  if (allHandled) drained.commit();
+  return allHandled;
+}
+
+// Runs the next-step pass; a failure is logged, and the event stays unhandled for the next drain.
+function runNextSteps(pipelineDir, deps) {
+  try { pass(pipelineDir, deps); } catch (e) { deps.log(`stalled-task-question: next-step pass in ${pipelineDir}: ${e.message}`); }
+}
 
 function start(opts = {}) {
   const fs = opts.fs || realFs;
@@ -293,6 +453,7 @@ function start(opts = {}) {
       if (!ok) allHandled = false;
     }
     if (allHandled) drained.commit();
+    runNextSteps(pipelineDir, { events, fs, log });
   }
 
   function closeWatcher(folder) {
@@ -337,7 +498,7 @@ function start(opts = {}) {
   };
 }
 
-module.exports = { start, stallKey };
+module.exports = { start, stallKey, pass };
 
 if (require.main === module) {
   const s = start({});
