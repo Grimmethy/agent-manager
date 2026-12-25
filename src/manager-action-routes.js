@@ -196,6 +196,12 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
     'give-to-idle-lane': pin,
     'file-fix': fileFix,
     premium: async (task) => call(request, 'POST', `/api/task-anywhere/${enc(task.id)}/premium-priority`, { project, premium: true }),
+    // Rewrites the task's text and acceptance list through the dashboard amend route. The route refuses a new acceptance list without acceptanceReason, so the reason goes in both fields; the dropped list is never sent.
+    rewrite: async (task, { reason, rawText, acceptanceCriteria } = {}) => {
+      const folder = folderOf(task.id);
+      if (folder === null) return { ok: false, reason: `no record for ${task.id}` };
+      return call(request, 'POST', `/api/task/${folder}/${enc(task.id)}/amend`, { project, reason, rawText, acceptanceCriteria, acceptanceReason: reason });
+    },
     // Adds one entry to the record's history and keeps the old ones. false when the record is gone or cannot be written. Never throws.
     appendHistory(taskId, event, fields = {}) {
       try {
