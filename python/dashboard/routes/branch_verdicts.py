@@ -104,16 +104,17 @@ def api_git_record_branch_verdict(branch):
         task_ids, hub_id = bv.resolve_owner(repo_root, match.get("mainBranch") or "master", branch, _run_git, qdir,
                                             get_hub_data_provider().hub_for_branch, match.get("taskId"))
         bv.write_task_log(qdir, task_ids, hub_id or (match.get("hub") or {}).get("id"), branch, verdict, bv.history_reasons(reasons, verdict, prior, body.get("supersede_reason")), source, head_sha)
-    if scope:
-        # Verdicts don't change branch existence, so patch the cached row in place and mark it stale
-        # for the next background refresh. Merge/discard still call after_action() to recompute.
+    # Every project's verdict patches its cached row in place (the home project's list is app's own cache, another project's is branch_projects'). A refused patch
+    # is logged and the verdict stays recorded; only an exception drops the cards so the next list recomputes them.
+    try:
         err = branch_projects.patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record)
         if err:
-            # Log and continue — the verdict was still recorded, just the cache patch failed
             import logging
             logging.getLogger("branch-verdicts").warning(f"Failed to patch verdict cache for {branch}: {err}")
-    else:
-        _invalidate_branch_cache(refetch=False)  # a verdict moves no remote ref: drop the cached cards (they carry the verdict) but skip the fetch
+    except Exception as e:  # noqa: BLE001 -- the verdict is recorded; the cards are dropped so the next list rebuilds them
+        import logging
+        logging.getLogger("branch-verdicts").warning(f"Patch of verdict cache raised for {branch}: {type(e).__name__}: {e}")
+        _invalidate_branch_cache(refetch=False)
     view = dict(bv.get_verdict(qdir, branch, head_sha))
     view.pop("pending", None)  # a recorded response must not carry a pending key; the verdict view's flag is not part of this contract
     return jsonify({**view, "succeeded": True, "recorded": True, "written": written, "headSha": head_sha})

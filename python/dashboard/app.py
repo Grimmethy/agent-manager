@@ -2804,6 +2804,27 @@ def _invalidate_branch_cache(refetch=True, drop_branch=None):
             _branch_cache["branches"] = [b for b in _branch_cache["branches"] if b.get("branch") != drop_branch]
 
 
+def patch_home_verdict_cache(branch, verdict, reasons, head_sha, record=None):
+    """Home-project twin of branch_projects.patch_verdict_cache: patch the cached row of the ACTIVE project's list in place, with the same refusals (no cached list,
+    branch not listed, head mismatch -> an error string and the row untouched). The home entry keeps its timestamp: a verdict moves no remote ref, so the next
+    listing does not rebuild the list."""
+    with _branch_cache_lock:
+        if not _branch_cache.get("filled"):
+            return "no cached list for project"
+        row = next((b for b in (_branch_cache.get("branches") or []) if b.get("branch") == branch), None)
+        if not row:
+            return f"branch '{branch}' not in cached list"
+        if row.get("headSha") and head_sha and row["headSha"] != head_sha:
+            return f"head sha mismatch for '{branch}': cached row is for {row['headSha']}, verdict is for {head_sha}"
+        row["verdict"] = verdict
+        row["reasons"] = list(reasons) if reasons else []
+        row["stale"] = False
+        if isinstance(record, dict):
+            row["source"] = record.get("source")
+            row["verifiedAt"] = record.get("verifiedAt")
+    return None
+
+
 def _sync_live_checkout(main_branch):
     """Fast-forward the dashboard's own checkout after a merge (see _sync_live_checkout_unguarded).
     The merge is already on origin when this runs, so git being too slow to answer (a fetch takes ~47 s
