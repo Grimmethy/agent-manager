@@ -682,10 +682,10 @@ async function runAgenticDraftInWorktree(task, { runInWorktree, modelLabel, repo
   const groundingBranch = resolveGroundingRef(task, resolvedRepoRoot) || mainBranch;
   // Derive the project label for this repo root so the worktree name identifies the repo
   // (otherwise a feature-forge task gets an `agent-manager-adhoc-worktree-*` path and the
-  // model thinks it's in the wrong repo). Falls back to 'agent-manager' if no project is
-  // registered for this root (shouldn't happen in practice).
+  // model thinks it's in the wrong repo). Falls back to the repo folder name (path.basename) if no project is
+  // registered for this root (a freshly cloned repo, before the node's projects.json refresh).
   const projects = listProjects({ activeRepoRoot: resolvedRepoRoot });
-  const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || 'agent-manager';
+  const projectLabel = projects.find((p) => p.repoRoot === resolvedRepoRoot)?.label || path.basename(resolvedRepoRoot);
   const { worktreeDir, branchName } = agenticWorktreePaths(task.id, projectLabel);
 
   const prep = prepareAdhocWorktree(resolvedRepoRoot, groundingBranch, worktreeDir, branchName);
