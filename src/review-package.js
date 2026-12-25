@@ -35,6 +35,24 @@ function isStopRecord(record) {
   return !!nc && typeof nc === 'object' && !Array.isArray(nc) && typeof nc.reason === 'string' && nc.reason !== '';
 }
 
+// A question-only stop (the node stopped before any draft, with an open question):
+// needsClarification is an object with a non-blank reason and at least one non-blank question.
+// Carries no draft, no rawDiff. Accepts openQuestions as a string, an array of strings, or an
+// array of objects with a .question field; also accepts a bare nc.question string.
+function isQuestionOnlyStop(record) {
+  if (!record || typeof record !== 'object') return false;
+  const nc = record.needsClarification;
+  if (!nc || typeof nc !== 'object' || Array.isArray(nc)) return false;
+  if (typeof nc.reason !== 'string' || nc.reason.trim() === '') return false;
+  const questions = nc.openQuestions || nc.question || [];
+  const list = Array.isArray(questions) ? questions : [questions];
+  return list.some((q) => {
+    if (!q) return false;
+    const text = typeof q.question === 'string' ? q.question : (typeof q === 'string' ? q : null);
+    return !!text && text.trim().length > 0;
+  });
+}
+
 // A recorded result: terminalDisposition 'recorded' and no rawDiff (no diff to review, the outcome was recorded).
 function isRecordedResult(record) {
   if (!record || typeof record !== 'object') return false;
@@ -92,12 +110,13 @@ function validatePackage(pkg) {
   if (typeof pkg.nodeId !== 'string' || !pkg.nodeId) return { ok: false, reason: 'nodeId is missing' };
   if (pkg.version === RECORD_PACKAGE_VERSION) {
     if (pkg.kind !== 'record') return { ok: false, reason: "kind must be 'record'" };
-    if (!hasDraft(pkg.record)) return { ok: false, reason: 'record has no draft' };
+    if (!hasDraft(pkg.record) && !isQuestionOnlyStop(pkg.record)) return { ok: false, reason: 'no-draft-no-question' };
     const rawDiff = pkg.record.rawDiff;
     const stopOk = isStopRecord(pkg.record) && (rawDiff === undefined || rawDiff === '');
+    const questionStopOk = isQuestionOnlyStop(pkg.record) && (rawDiff === undefined || rawDiff === '');
     const noChanges = pkg.record.adhocResolution === 'no-changes-needed' && (rawDiff === undefined || rawDiff === '');
     const recorded = isRecordedResult(pkg.record);
-    if (!stopOk && !noChanges && !recorded && (typeof rawDiff !== 'string' || (rawDiff === '' && !isDecomposeParent(pkg.record)))) return { ok: false, reason: 'record.rawDiff must be a non-empty string' };
+    if (!stopOk && !questionStopOk && !noChanges && !recorded && (typeof rawDiff !== 'string' || (rawDiff === '' && !isDecomposeParent(pkg.record)))) return { ok: false, reason: 'record.rawDiff must be a non-empty string' };
     return { ok: true, reason: '' };
   }
   if (typeof pkg.sha !== 'string' || !SHA_RE.test(pkg.sha)) return { ok: false, reason: 'sha must be 40 hex characters' };

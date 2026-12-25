@@ -232,12 +232,72 @@ test('a no-changes-needed record with an empty or absent rawDiff is a valid vers
   assert.deepEqual(validatePackage(buildRecordPackage({ record: absent, nodeId: 'grimm', now: T0 })), { ok: true, reason: '' });
 });
 
-test('an undrafted record is refused with record has no draft', () => {
+test('an undrafted record with no usable question is refused with no-draft-no-question', () => {
   for (const record of [{ id: 'HUB3-02-x', title: 'T' }, { id: 'HUB3-02-x', title: 'T', rawDiff: '' }]) {
     const r = validatePackage(buildRecordPackage({ record, nodeId: 'grimm', now: T0 }));
     assert.equal(r.ok, false);
-    assert.equal(r.reason, 'record has no draft');
+    assert.equal(r.reason, 'no-draft-no-question');
   }
+});
+
+test('validatePackage accepts a question-only stop package (no draft, has question)', () => {
+  const record = {
+    id: 'HUB1-01-q',
+    title: 'T',
+    needsClarification: { reason: 'need more info', openQuestions: [{ question: 'Which database?' }] },
+    rawDiff: '',
+    implementResponse: '',
+  };
+  const pkg = buildRecordPackage({ record, nodeId: 'grimm', now: T0 });
+  const result = validatePackage(pkg);
+  assert.ok(result.ok, `expected accept, got: ${JSON.stringify(result)}`);
+});
+
+test('validatePackage accepts a question-only stop with openQuestions as a string', () => {
+  const record = {
+    id: 'HUB1-01-q2',
+    title: 'T',
+    needsClarification: { reason: 'design-decision', openQuestions: 'which path?' },
+    rawDiff: '',
+  };
+  const pkg = buildRecordPackage({ record, nodeId: 'grimm', now: T0 });
+  assert.deepEqual(validatePackage(pkg), { ok: true, reason: '' });
+});
+
+test('validatePackage accepts a question-only stop with absent rawDiff', () => {
+  const record = {
+    id: 'HUB1-01-q3',
+    title: 'T',
+    needsClarification: { reason: 'design-decision', openQuestions: 'which path?' },
+  };
+  const pkg = buildRecordPackage({ record, nodeId: 'grimm', now: T0 });
+  assert.deepEqual(validatePackage(pkg), { ok: true, reason: '' });
+});
+
+test('a record with blank reason and blank question is refused with no-draft-no-question', () => {
+  const record = {
+    id: 'HUB1-01-q4',
+    title: 'T',
+    needsClarification: { reason: '', openQuestions: '' },
+    rawDiff: '',
+  };
+  const pkg = buildRecordPackage({ record, nodeId: 'grimm', now: T0 });
+  const r = validatePackage(pkg);
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'no-draft-no-question');
+});
+
+test('a question-only stop with blank reason is refused with no-draft-no-question', () => {
+  const record = {
+    id: 'HUB1-01-q5',
+    title: 'T',
+    needsClarification: { reason: '', openQuestions: 'which?' },
+    rawDiff: '',
+  };
+  const pkg = buildRecordPackage({ record, nodeId: 'grimm', now: T0 });
+  const r = validatePackage(pkg);
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'no-draft-no-question');
 });
 
 test('stop records and decompose parents are still valid version 2 packages', () => {
@@ -258,7 +318,7 @@ test('a recorded result with no rawDiff is a draft and a valid version 2 package
   assert.equal(isRecordedResult({ ...recorded, rawDiff: 'diff --git a b' }), false);
   const plain = { id: 'HUB4-02-x', title: 'T', rawDiff: '' };
   assert.equal(isRecordedResult(plain), false);
-  assert.equal(validatePackage(buildRecordPackage({ record: plain, nodeId: 'grimm', now: T0 })).reason, 'record has no draft');
+  assert.equal(validatePackage(buildRecordPackage({ record: plain, nodeId: 'grimm', now: T0 })).reason, 'no-draft-no-question');
   const plainWithDraft = { id: 'HUB4-03-x', title: 'T', implementResponse: 'did it' };
   assert.equal(validatePackage(buildRecordPackage({ record: plainWithDraft, nodeId: 'grimm', now: T0 })).reason, 'record.rawDiff must be a non-empty string');
 });
