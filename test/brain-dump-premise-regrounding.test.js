@@ -14,6 +14,7 @@ process.env.XDG_STATE_HOME = path.join(tmpRoot, 'state');
 fs.mkdirSync(process.env.XDG_STATE_HOME, { recursive: true });
 
 const { resolveExistingTargets, validateDraftTargets } = require('../src/brain-dump-premise-resolver.js');
+const { checkEntryTargets } = require('../src/brain-dump-target-check.js');
 
 // The reason string an entry with no resolvable target is mapped to.
 const INVALID_PREMISE = 'invalid-premise';
@@ -78,4 +79,25 @@ test('validateDraftTargets is ok when every target exists', () => {
   });
   assert.equal(result.ok, true);
   assert.deepEqual(result.missing, []);
+});
+
+test('checkEntryTargets: all cited paths missing but the intent resolves to an existing path is not invalid-premise', () => {
+  const result = checkEntryTargets('Fix the widget-parser in `src/old-widget.js` so it handles empty input', {
+    repoRoot,
+    exists: (p) => p.endsWith('src/widget-parser.js'),
+  });
+  assert.equal(result.reasons.some((r) => r.startsWith('invalid-premise')), false);
+  assert.ok(result.targets.includes('src/widget-parser.js'));
+  assert.deepEqual(result.cited, ['src/old-widget.js']);
+});
+
+test('checkEntryTargets: all cited paths missing and the intent resolves to nothing returns invalid-premise', () => {
+  const result = checkEntryTargets('Make the frobnication dashboard nicer, see `src/gone.js`', {
+    repoRoot,
+    exists: () => false,
+  });
+  assert.equal(result.verdict, 'suspect');
+  assert.ok(result.reasons.some((r) => r.startsWith('invalid-premise')));
+  assert.deepEqual(result.targets, []);
+  assert.deepEqual(Object.keys(result).sort(), ['cited', 'reasons', 'targets', 'verdict']);
 });
