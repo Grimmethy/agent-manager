@@ -177,6 +177,25 @@ function quarantine(loc, dst, toState, pipelineDir, taskId, beforeHistoryWrite) 
   return { quarantine: qpath, historyWritten };
 }
 
+// Replace an existing record's content in place, under the same move.<id> lock appendHistory uses.
+// Writes only if the file is still present; a file that has gone (or a lock that cannot be taken)
+// writes nothing and returns false, so a rename can never recreate a record at its old path.
+function replaceExisting(file, data, pipelineDir, taskId) {
+  let handle;
+  try {
+    handle = acquire(taskMoveInstancesDir(pipelineDir), taskMoveLockKey(taskId), { skipPriorityBackoff: true });
+  } catch (e) {
+    return false;
+  }
+  try {
+    if (!fs.existsSync(file)) return false;
+    writeJsonAtomic(file, data);
+    return true;
+  } finally {
+    release(handle);
+  }
+}
+
 // Move a record to queue/<toState>/<taskId>.json. Returns { moved, reason, ... }.
 // reason: gone | not-in-from | already-there | moved-elsewhere | raced | clash
 // opts.from (optional state name): only the record in that state is looked up and moved.
@@ -232,8 +251,8 @@ function update(taskId, patch, opts) {
       };
     }
   }
-  if (!fs.existsSync(loc.path)) return { updated: false, reason: 'moved-elsewhere' };
-  writeJsonAtomic(loc.path, next);
+  // Locked replace-only-if-present: a record moved or deleted since find() is never recreated.
+  if (!replaceExisting(loc.path, next, opts.pipelineDir, taskId)) return { updated: false, reason: 'moved-elsewhere' };
   return { updated: true, state: loc.state, record: next };
 }
 
