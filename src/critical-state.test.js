@@ -377,7 +377,7 @@ test('cli status: every item in the order added, critical is the first one, and 
   assert.equal(out.ok, true);
   assert.deepEqual(ids(out.items), ['adhoc-first-1', 'feature-second', 'adhoc-third-3']);
   assert.deepEqual(out.critical, out.items[0]);
-  assert.deepEqual(out.items, JSON.parse(JSON.stringify(cs.readCriticalList(dir))));
+  assert.deepEqual(out.items, JSON.parse(JSON.stringify(cs.positionCriticalList(cs.readCriticalList(dir)))));
   assert.deepEqual(out.suggestions, JSON.parse(JSON.stringify(cs.readSuggestions(dir))));
   assert.deepEqual(ids(out.suggestions), ['adhoc-asked-4']);
   assert.equal(out.suggestions[0].setBy, 'a session');
