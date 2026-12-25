@@ -281,7 +281,10 @@ function createServer({
           if (!blocked.includes(taskId)) clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
         for (const taskId of blocked) {
-          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
+          const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+          const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+          const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
+          blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
@@ -428,8 +431,12 @@ function createServer({
       const blocked = cleanIds(payload.blocked, MAX_BLOCKED_IDS);
       try {
         for (const taskId of releaseUnheld(payload.id, inflight, { env, now: now() })) {
-          if (blocked.includes(taskId)) blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason: 'blocked on the node' });
-          else clearLeasedTo(taskId, payload.id, pipelineDirs);
+          if (blocked.includes(taskId)) {
+            const detailEntry = Array.isArray(payload.blockedDetails) ? payload.blockedDetails.find((d) => d && d.id === taskId) : undefined;
+            const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+            const detail = detailEntry ? { priorPartialDiff: detailEntry.priorPartialDiff, agenticContinuationNote: detailEntry.agenticContinuationNote, agenticContinuationCount: detailEntry.agenticContinuationCount, isAgenticContinuation: detailEntry.isAgenticContinuation } : undefined;
+            blockOnWok({ pipelineDirs, taskId, nodeId: payload.id, reason, ...(detail ? { detail } : {}) });
+          } else clearLeasedTo(taskId, payload.id, pipelineDirs);
         }
       } catch (e) { console.error(`node-registry: reconcile of ${payload.id} claims failed: ${e.message}`); }
     }
