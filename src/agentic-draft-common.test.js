@@ -17,6 +17,7 @@ const {
   parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, readResolution, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
+  askBackAllowed, buildChoiceNote, BUILD_CHOICE_RE,
 } = require('./agentic-draft-common.js');
 
 test('groundedOnlyBlock returns empty string for an empty list', () => {
@@ -25,6 +26,52 @@ test('groundedOnlyBlock returns empty string for an empty list', () => {
 
 test('groundedOnlyBlock drops absolute paths and returns empty when only absolute paths remain', () => {
   assert.equal(groundedOnlyBlock(['/etc/x']), '');
+});
+
+test('askBackAllowed: a build choice with a non-design blocker type is not allowed', () => {
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'infra-error'), false);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'missing-prerequisite'), false);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'budget-exhausted'), false);
+});
+
+test('askBackAllowed: a design-question or absent blocker type with a build choice is allowed', () => {
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', 'design-question'), true);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?'), true);
+  assert.equal(askBackAllowed('Use `redis` or in-memory?', undefined), true);
+});
+
+test('askBackAllowed: a question with no build-choice match is not allowed', () => {
+  assert.equal(BUILD_CHOICE_RE.test('Should we proceed at all?'), false);
+  assert.equal(askBackAllowed('Should we proceed at all?'), false);
+});
+
+test('askBackAllowed: each stop pattern blocks an otherwise-allowed build choice', () => {
+  const stops = [
+    'does this cost more in `a.js`?',
+    'delete data referenced by `a.js`?',
+    'remove data referenced by `a.js`?',
+    'call an outside system from `a.js`?',
+    'call an external service from `a.js`?',
+    'change product behaviour in `a.js`?',
+    'weaken check in `a.js`?',
+    'change existing test in `a.js`?',
+    'missing prerequisite in `a.js`?',
+  ];
+  for (const q of stops) {
+    assert.equal(BUILD_CHOICE_RE.test(q), true, q);
+    assert.equal(askBackAllowed(q), false, q);
+  }
+});
+
+test('buildChoiceNote: quotes the question, gives the choose instruction and lists all seven stop lines', () => {
+  assert.equal(
+    buildChoiceNote('Use `redis`?'),
+    '"Use `redis`?"\n\nYou are building this task. Choose one option and proceed. Do not ask a human for a design decision.\n\nStop patterns:\n'
+    + 'Do not ask about: money or cost\nDo not ask about: deleting or removing data\n'
+    + 'Do not ask about: outside system or external service\nDo not ask about: product behaviour\n'
+    + 'Do not ask about: weakening a check\nDo not ask about: changing an existing test\n'
+    + 'Do not ask about: missing prerequisite',
+  );
 });
 
 test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
