@@ -6,7 +6,7 @@
 
 const { ACTIONS } = require('./manager-action');
 
-// Facts the rules read. stallFacts() does not supply these yet; FF-1 is expected to.
+// Facts the rules read. These come from ruleFacts in src/stall-rule-facts.js.
 const REQUIRED_FACTS = [
   'stage',
   'claimed',
