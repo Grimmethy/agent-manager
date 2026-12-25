@@ -269,9 +269,21 @@ rm -f "$draft_out"
       printf '[worker-%s] %s needs a human decision -- moved to needs-clarification/\n' "$INSTANCE_ID" "$task_id" >&2
     fi
   elif [[ "$draft_succeeded" == "true" && "$draft_recorded" == "true" ]]; then
-    mkdir -p "${QUEUE_DIR}/done" >/dev/null 2>&1
-    mv -n "$wpath" "${QUEUE_DIR}/done/${name}"
-    printf '[worker-%s] recorded %s -- script handler finished, no review needed: moved to done/\n' "$INSTANCE_ID" "$task_id" >&2
+    # Recorded on a NODE: the result goes to queue/node-outbox/ so src/node-package-send.js ships it to wok, which closes the original in its queue/done/.
+    # A wok worker (is-node exit 1) files it in done/ as before. concern-/question- names keep today's path. is-node is asked only for other names.
+    recorded_dest="done"
+    if [[ "$name" != concern-* && "$name" != question-* ]]; then
+      recorded_is_node_rc=0
+      node "${PACKAGE_SRC_DIR}/node-outbox.js" is-node || recorded_is_node_rc=$?
+      if [[ "$recorded_is_node_rc" -eq 0 ]]; then
+        recorded_dest="node-outbox"
+      elif [[ "$recorded_is_node_rc" -ne 1 ]]; then
+        printf '[worker-%s] node-outbox.js is-node could not be asked (exit %s) -- recorded %s stays in done/ as before\n' "$INSTANCE_ID" "$recorded_is_node_rc" "$task_id" >&2
+      fi
+    fi
+    mkdir -p "${QUEUE_DIR}/${recorded_dest}" >/dev/null 2>&1
+    mv -n "$wpath" "${QUEUE_DIR}/${recorded_dest}/${name}"
+    printf '[worker-%s] recorded %s -- script handler finished, no review needed: moved to %s/\n' "$INSTANCE_ID" "$task_id" "$recorded_dest" >&2
     node "$(dirname "${BASH_SOURCE[0]}")/dispatch-cleanup.js" "$task_id" >&2 || printf '[worker-%s] dispatch-queue cleanup failed for %s (entry may remain)\n' "$INSTANCE_ID" "$task_id" >&2
     # CEO Concerns: a concern's new state decides where it really belongs (back in pending/, waiting in concerns/, or closed in done/).
     if [[ "$name" == concern-* ]]; then
