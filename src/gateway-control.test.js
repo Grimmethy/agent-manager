@@ -133,6 +133,28 @@ test('stopGateway returns ok:false when the unit stays active after stop', () =>
   assert.match(result.error, /still active after stop/);
 });
 
+test('startGateway reports a non-Error throw as its string value in error', () => {
+  const run = (args) => {
+    if (args[0] === 'start') throw 'boom';
+    if (args[0] === 'is-active') return 'inactive';
+    return '';
+  };
+  const result = gw.startGateway('cloud-providers-gw1.service', { run });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'boom');
+});
+
+test('stopGateway reports a non-Error throw as its string value in error', () => {
+  const run = (args) => {
+    if (args[0] === 'stop') throw 'boom';
+    if (args[0] === 'is-active') return 'active';
+    return '';
+  };
+  const result = gw.stopGateway('cloud-providers-gw1.service', { run });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'boom');
+});
+
 test('lane-gateway-map exports worker-cloud -> cloud-providers-gw1.service', () => {
   assert.equal(LANE_GATEWAY_MAP['worker-cloud'], 'cloud-providers-gw1.service');
 });
