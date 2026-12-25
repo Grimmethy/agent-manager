@@ -37,7 +37,7 @@ const DEVELOPER_HOLDERS = ['dev-manager', 'ceo'];
 // The kinds a manager's answer may settle once trusted (FF-8): the question kinds that never need the owner. Computed, not typed.
 const TRUSTABLE = KINDS.filter((k) => !NEVER_AUTO.has(k));
 // FF-44: the "do" field the read run gives for a stalled task. The action names come from ACTIONS, not typed again.
-const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix.';
+const DO_LINE = 'For a stalled task, also give "do": {"action": one of ' + ACTIONS.join(', ') + ', "text": the answer or the correction for the lane, "reason": one sentence}. Pick the action that fits the stop: "answer" for needs-clarification, "correction" for blocked, "pin", "give-to-idle-lane" or "premium" for a task that waits. Use "leave" when the task is fine and needs nothing: give the reason and the event that would make it stall again. For "file-fix" (a fault behind the stalled task, in another repo), also give "fix": {"seen": what was seen, "cost": what it costs, "wanted": the fix wanted, "check": how to check it, "repo": the repo that owns the fault, "title": a short task title, "where": the file or area, "keys": two or more search phrases}; "text" may be empty for file-fix. Use "rewrite" when the same line was refused twice or two instructions cannot both be met: "text" is the whole new task text, and also give "acceptanceCriteria": the whole new list, and "dropped": [{"line": the old acceptance line word for word, "shownBy": "path:number" that shows it is wrong about the code}]. Keep every other old line word for word; a line about the owner is never dropped.';
 
 function rolePageOf(role, env = process.env) {
   const set = String(env.QUESTION_ROLE_SKILLS_DIR || '').trim();
@@ -227,7 +227,7 @@ function refusedUp(task, by, wanted, why) {
   return outcomeOf(task, holder, 'passed-up');
 }
 
-// The stalled task's record as it is now: { premiumPriority } or { error }. Read at the moment of the action, never from an earlier read.
+// The stalled task's record as it is now: { premiumPriority, promptContext } or { error }. Read at the moment of the action, never from an earlier read.
 async function recordNow(stalled, ctx, project) {
   const find = ctx.find || require('./queue-owner.js').find;
   let loc;
@@ -237,7 +237,7 @@ async function recordNow(stalled, ctx, project) {
     return { error: (e && e.message) || String(e) };
   }
   if (!loc || !loc.data || typeof loc.data !== 'object') return { error: 'the stalled task record was not found' };
-  return { premiumPriority: loc.data.premiumPriority === true };
+  return { premiumPriority: loc.data.premiumPriority === true, promptContext: loc.data.promptContext };
 }
 
 // FF-44: carries out the dev manager's action through takeAction, once, and answers the question with the action, its text, reason and evidence.
@@ -250,6 +250,9 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
     routes = makeRoutes({ text: wanted.text, project: project.repoRoot, pipelineDir: project.pipelineDir, fix: wanted.fix });
     // The stalled task's record, read now (the moment of the action), so the gate sees its real premium mark. Unreadable: refused, and the gate is not called.
     const now = await recordNow(stalled, ctx, project);
+    // A rewrite is compared with the old text and list: without the old text every line would seem kept, so it is refused.
+    const rewrite = wanted.action === 'rewrite';
+    if (rewrite && !now.error && !text(now.promptContext && now.promptContext.rawText)) now.error = 'the stalled task has no text to compare the rewrite with';
     if (now.error) {
       try {
         await routes.appendHistory(stalled.id, 'manager-action-refused', { action: wanted.action, by, reason: wanted.reason, result: 'refused', refusedBy: 'record', refusal: `record unreadable: ${now.error}` });
@@ -258,7 +261,7 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
       }
       return refusedUp(task, by, wanted, `record unreadable: ${now.error}`);
     }
-    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind }, premiumPriority: now.premiumPriority }, action: wanted.action, reason: wanted.reason, by }, routes);
+    result = await takeIt({ task: { id: stalled.id, question: { kind: reply.kind }, premiumPriority: now.premiumPriority, ...(rewrite ? { promptContext: now.promptContext } : {}) }, action: wanted.action, reason: wanted.reason, by, ...(rewrite ? { text: wanted.text, acceptanceCriteria: wanted.acceptanceCriteria, dropped: wanted.dropped } : {}) }, routes);
   } catch (e) {
     return refusedUp(task, by, wanted, `threw: ${(e && e.message) || String(e)}`);
   }
