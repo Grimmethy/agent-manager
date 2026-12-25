@@ -286,7 +286,7 @@ function mergeUnique(a, b) {
 }
 
 // Opts: transcriptPath, cursorFile, secondBrainDir, pipelineDir, repoRoot, dryRun, now.
-function sweep(opts = {}) {
+async function sweep(opts = {}) {
   const { transcriptPath, secondBrainDir, dryRun = false } = opts;
   if (process.env.AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP !== '1') return { status: 'disabled' };
   if (!secondBrainDir || !fs.existsSync(secondBrainDir)) {
@@ -327,7 +327,7 @@ function sweep(opts = {}) {
       const { callOnce } = require('./local-client.js');
       if (typeof callOnce === 'function') {
         const prompt = buildModelPrompt(fresh, topic);
-        const result = callOnce({ prompt });
+        const result = await callOnce({ prompt });
         if (result && typeof result === 'object' && result.text) {
           modelResult = parseModelResponse(result.text);
         }
@@ -399,9 +399,9 @@ function sweep(opts = {}) {
 
 // Trigger: called by scripts/transcript-session-end.js after the marker is written.
 // Never throws; any failure is reported as a status object.
-function onTranscriptEnd(transcriptPath, opts = {}) {
+async function onTranscriptEnd(transcriptPath, opts = {}) {
   try {
-    const result = sweep({
+    const result = await sweep({
       transcriptPath,
       repoRoot: opts.repoRoot,
       pipelineDir: opts.pipelineDir,
