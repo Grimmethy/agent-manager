@@ -40,6 +40,11 @@ test('replacedById returns the taskId of a replaced-by link', () => {
   assert.equal(replacedById(rec), 'Y');
 });
 
+test('replacedById returns the first replaced-by link when a record has two', () => {
+  const rec = { links: [{ kind: 'replaced-by', taskId: 'X' }, { kind: 'replaced-by', taskId: 'Y' }] };
+  assert.equal(replacedById(rec), 'X');
+});
+
 test('replacedById returns null without a replaced-by link or links array', () => {
   assert.equal(replacedById({ links: [{ kind: 'repaired-by', taskId: 'Z' }] }), null);
   assert.equal(replacedById({ id: 'A' }), null);
@@ -83,6 +88,38 @@ test('resolveChainEnd returns loop when the walk revisits an id', () => {
     B: { links: [{ kind: 'replaced-by', taskId: 'A' }] },
   });
   assert.deepEqual(resolveChainEnd('A', w.load, w.finished), { status: 'loop', openId: 'A' });
+});
+
+test('resolveChainEnd returns loop with the revisited id when the loop starts mid-chain', () => {
+  const w = world({
+    A: { links: [{ kind: 'replaced-by', taskId: 'B' }] },
+    B: { links: [{ kind: 'replaced-by', taskId: 'C' }] },
+    C: { links: [{ kind: 'replaced-by', taskId: 'B' }] },
+  });
+  assert.deepEqual(resolveChainEnd('A', w.load, w.finished), { status: 'loop', openId: 'B' });
+});
+
+test('resolveChainEnd returns loop for a record that links to itself', () => {
+  const w = world({
+    A: { links: [{ kind: 'replaced-by', taskId: 'A' }] },
+  });
+  assert.deepEqual(resolveChainEnd('A', w.load, w.finished), { status: 'loop', openId: 'A' });
+});
+
+test('resolveChainEnd returns missing for a dangling link in the middle of a chain', () => {
+  const w = world({
+    A: { links: [{ kind: 'replaced-by', taskId: 'B' }] },
+    B: { links: [{ kind: 'replaced-by', taskId: 'GONE' }] },
+  });
+  assert.deepEqual(resolveChainEnd('A', w.load, w.finished), { status: 'missing', openId: 'GONE' });
+});
+
+test('resolveChainEnd stops at a finished record even when it still has a replaced-by link', () => {
+  const w = world({
+    A: { done: true, links: [{ kind: 'replaced-by', taskId: 'B' }] },
+    B: { links: [] },
+  });
+  assert.deepEqual(resolveChainEnd('A', w.load, w.finished), { status: 'finished', openId: null });
 });
 
 test('clearIfTaskFinished: a listed task whose pending replacement is merged is cleared only once the replacement is finished', () => withInstances((dir) => {
@@ -136,4 +173,14 @@ test('clearIfTaskFinished: an unfinished item stays listed when a finished item 
   assert.deepEqual(listedIds(dir), ['adhoc-s-1', 'adhoc-s-2']);
   assert.equal(tick(dir, q.pipe), true, 'the finished item is removed');
   assert.deepEqual(listedIds(dir), ['adhoc-s-2']);
+}));
+
+test('clearIfTaskFinished: returns false when the checked item is open, even if a later finished item is removed in the same pass', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('pending/adhoc-h-1', {});
+  q.put('done/adhoc-h-2', { mergedAt: '2026-12-19T00:00:00Z' });
+  cs.setCritical(owner('adhoc-h-1'), dir, NOW);
+  cs.setCritical(owner('adhoc-h-2'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false, 'the head item is still open');
+  assert.deepEqual(listedIds(dir), ['adhoc-h-1']);
 }));
