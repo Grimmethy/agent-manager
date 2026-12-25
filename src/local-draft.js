@@ -74,6 +74,7 @@ const { parseClarificationOptions } = require('./agentic-draft-common.js');
 const { resolveGroundingRef, readFileAtRef, resolveAtRef, repairTargetGone } = require('./stacked-grounding.js');
 const { checkDraft, checkCitationsAgainstHarnessFiles } = require('./fact-checker.js');
 const { draftAdhocViaLocalAgenticWrite } = require('./local-agentic-write-draft.js');
+const { runPendingDeveloperTurn } = require('./developer-case-lane-end.js');
 const { checkConflict } = require('./conflict-check.js');
 const { draftResearchImplement } = require('./research-agentic-draft.js');
 const { resolveSourceName, getRegisteredSource } = require('./task-source-registry.js');
@@ -2789,6 +2790,9 @@ async function main() {
   // bounded even when the apply loop (the other prune caller) is disabled.
   try { pruneWorkLogs(); } catch (_) { /* best-effort */ }
   process.stdout.write(JSON.stringify(result));
+  // Developer case (mode on only): runs after the result is saved and written. Never throws; does not write the task file or stdout.
+  // Developer-case turn (mode on only, see developer-case-lane-end.js). Runs after the result is written; the process waits for it. Never writes the task file or stdout.
+  try { await runPendingDeveloperTurn(task); } catch (_) { /* best-effort */ }
 }
 
 // ---------------------------------------------------------------------------
