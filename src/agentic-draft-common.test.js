@@ -224,6 +224,21 @@ test('resolveAgenticDraft(no-changes-needed + non-empty change): reclassified to
   });
 });
 
+// A stale task.needsClarification from an earlier pass must be cleared by a later clean pass.
+test('resolveAgenticDraft(implemented): clears a stale task.needsClarification left by an earlier pass', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'changed\n');
+    const task = { id: 'tstalenc', source: 'manual', domain: 'adhoc',
+      needsClarification: { reason: 'design-question', openQuestions: 'which one?' },
+      promptContext: { rawText: 'Change a.txt to changed.' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'Changed a.txt.\n\nRESOLUTION: implemented\n\ndone' }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, false, JSON.stringify(out).slice(0, 300));
+    assert.ok(!task.needsClarification, 'stale needsClarification must be cleared');
+  });
+});
+
 test('resolveAgenticDraft(no-changes-needed + non-empty change failing substance): blocked for that substance reason', () => {
   withRealRepo((wt) => {
     fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });

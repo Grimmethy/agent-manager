@@ -1331,6 +1331,9 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   task.retryableDraftBlock = false;
   // premature-stop note from an earlier attempt: reject-retry-check.js already showed and deleted it; never let a stale one pick the next feedback.
   delete task.prematureStopNote;
+  // needsClarification from an earlier pass must not survive a later pass either: a clean
+  // redraft returns blocked:false, and task-level readers must not still see the old question.
+  delete task.needsClarification;
   // draft-attempt-record.js: the caller records this tier's real output, tool activity,
   // and -- on a NON-clean outcome (degenerate / no RESOLUTION line / bad decompose) where
   // resolveAgenticDraft otherwise stages nothing -- whatever the model left in the
