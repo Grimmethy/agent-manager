@@ -378,11 +378,13 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
   const destPath = path.join(pipelineDir, 'queue', 'pending', `${taskId}.json`);
   if (fs.existsSync(destPath)) return collisionError(taskId, 'pending');
 
+  const typedFeedback = cleanTypedFeedback(feedback);
   const history = Array.isArray(data.history) ? [...data.history] : [];
   history.push({
     stage: 'requeued', at: nowIso(), note: `manually requeued from ${state}/ (via Chat)`,
     blockedReasonAtRequeue: data.blockedReason,
     priorRejectionFeedbackAtRequeue: data.priorRejectionFeedback,
+    ...(typedFeedback ? { requeueFeedback: typedFeedback } : {}),
   });
   const fresh = {
     id: data.id || taskId,
@@ -419,6 +421,12 @@ async function requeueBlockedTask(pipelineDir, repoRoot, taskId, { state, force 
     }
   }
 
+  // An ordinary blocked task keeps typed feedback in priorRejectionFeedback (the earlier list plus the text), as the dashboard route does.
+  // A redoSplit record already holds the text once, from the reasons above.
+  if (typedFeedback && !fresh.redoSplit) {
+    const earlier = Array.isArray(data.priorRejectionFeedback) ? data.priorRejectionFeedback : [];
+    fresh.priorRejectionFeedback = [...earlier, typedFeedback];
+  }
   writeAndUnlink(destPath, fresh, srcPath);
   await classifyBestEffort(data, { reasonHint: `manually requeued from ${state}/ via Chat` });
   return { ok: true, id: taskId };
