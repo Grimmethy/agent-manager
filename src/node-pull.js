@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const { checkDrift, readMaxBehind } = require('./node-code-drift.js');
+const { writeJsonAtomicSync } = require('./atomic-write.js');
 
 const DEBOUNCE_MS = 2000;
 const BACKOFF_FIRST_MS = 30000;
@@ -106,6 +107,30 @@ function okMarkerFrom(env = process.env) {
     return typeof marker === 'string' && marker.trim() ? marker.trim() : null;
   } catch (e) {
     return null;
+  }
+}
+
+// The state file named by pull.stateFile in the nodes config (same file and never-throws rules as okMarkerFrom). null when unset, empty or unreadable.
+function stateFileFrom(env = process.env) {
+  try {
+    const configPath = String((env && env.AGENT_MANAGER_NODES_CONFIG) || '').trim();
+    if (!configPath) return null;
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const pull = parsed && typeof parsed === 'object' ? parsed.pull : null;
+    const stateFile = pull && typeof pull === 'object' ? pull.stateFile : null;
+    return typeof stateFile === 'string' && stateFile.trim() ? stateFile.trim() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Writes the pull state record atomically to stateFile. Does nothing when stateFile is null. A write error is logged and never rethrown, so the daemon keeps running.
+function writePullState(stateFile, record) {
+  if (!stateFile) return;
+  try {
+    writeJsonAtomicSync(stateFile, record);
+  } catch (e) {
+    defaultLog(`node-pull: could not write pull state to ${stateFile}: ${errorMessage(e)}`);
   }
 }
 
@@ -670,7 +695,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
   };
 }
 
-module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, onRegistryEvent, clearOnSuccess, recoveryAllowed, applyRegistryReply, recoveryTargetFrom, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
+module.exports = { pullOnce, pullTaskOnce, makeState, startDaemon, onRegistryEvent, clearOnSuccess, recoveryAllowed, applyRegistryReply, recoveryTargetFrom, okMarkerFrom, stateFileFrom, writePullState, DEBOUNCE_MS, BACKOFF_FIRST_MS, BACKOFF_CAP_MS, SAFETY_RECHECK_MS, WATCHED_QUEUES };
 
 // Targeted pull (FF-10): node src/node-pull.js --task <id> claims and fetches that one task now and prints one JSON line { taskId, result, reason }.
 if (require.main === module && process.argv.includes('--task')) {
