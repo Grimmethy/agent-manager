@@ -142,6 +142,9 @@ def record_verdict(queue_dir, branch, sha, verdict, reasons, source, replaces_ti
         per_branch = verdicts.setdefault(branch, {})
         existing = per_branch.get(sha)
         _refuse_supersede(existing, verdict, source, replaces_time, supersede_reason)
+        # An owner's hold (owner_decision set) is never replaced by a merge from a non-human source: a drain or worker cannot merge over the owner's hold.
+        if existing and existing.get('owner_decision') is True and verdict == 'merge' and source not in HUMAN_SOURCES:
+            raise VerdictSupersedeRefused(existing)
         if existing and ((source == 'deterministic' and existing.get('source') != 'deterministic') or (source == 'worker' and existing.get('source') in HUMAN_SOURCES)):
             out['record'], out['written'] = existing, False
             return False
