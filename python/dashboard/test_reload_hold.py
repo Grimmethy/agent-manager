@@ -1,6 +1,7 @@
 """Unit tests for python/dashboard/reload_hold.py."""
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import flask
@@ -123,6 +124,15 @@ class ReloadHoldTests(unittest.TestCase):
         self.assertEqual(_hold_count(), 1)
         reload_hold.release()
         self.assertEqual(_hold_count(), 0)
+
+    def test_install_gate_called_once_in_main_before_app_run(self):
+        src = (Path(__file__).resolve().parent / "app.py").read_text(encoding="utf-8")
+        main_index = src.index('if __name__ == "__main__":')
+        install_index = src.index("install_gate()", main_index)
+        run_index = src.index("\n    app.run(", main_index)
+        self.assertLess(main_index, install_index)
+        self.assertLess(install_index, run_index)
+        self.assertEqual(src.count("install_gate()"), 1)
 
 
 if __name__ == "__main__":

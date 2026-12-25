@@ -3806,4 +3806,8 @@ if __name__ == "__main__":
     from routes.internal_chat import start_internal_chat_reservation_watchdog
     start_internal_chat_reservation_watchdog()
 
+    # Hold the stat reloader's restart until in-flight requests have been sent (reload_hold.py).
+    from reload_hold import install_gate
+    install_gate()
+
     app.run(host=host, port=port, debug=False, use_reloader=True, threaded=True, ssl_context=ssl_context)
