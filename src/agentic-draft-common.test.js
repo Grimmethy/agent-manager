@@ -1713,6 +1713,30 @@ async function withOriginAndClone(fn) {
   try { return await fn(clone); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
+test('runAgenticDraftInWorktree: an unregistered repo root is labelled by its folder name, not agent-manager', async () => {
+  const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unregistered-label-'));
+  const g = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const clone = path.join(dir, 'unregistered-repo-fixture');
+    g(['init', '-q', '--bare', '-b', 'main', origin], dir);
+    g(['clone', '-q', origin, clone], dir);
+    g(['config', 'user.email', 't@t'], clone); g(['config', 'user.name', 't'], clone);
+    g(['checkout', '-q', '-b', 'main'], clone);
+    fs.writeFileSync(path.join(clone, 'a.txt'), 'original\n');
+    g(['add', '-A'], clone); g(['commit', '-qm', 'init'], clone); g(['push', '-q', 'origin', 'main'], clone);
+    let wtName = null;
+    await runAgenticDraftInWorktree({ id: 'unregistered-label-1', history: [] }, {
+      repoRoot: clone, modelLabel: 'm',
+      runInWorktree: async (wtDir) => { wtName = path.basename(wtDir); return { response: 'RESOLUTION: no-changes-needed\nAlready covered: none' }; },
+    });
+    assert.ok(wtName, 'runInWorktree was called');
+    assert.ok(wtName.startsWith('unregistered-repo-fixture'), wtName);
+    assert.ok(!wtName.startsWith('agent-manager-adhoc-worktree'), wtName);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('runAgenticDraftInWorktree applies task.priorPartialDiff before the model runs and hands the outcome to runInWorktree; the result is cumulative', async () => {
   const { runAgenticDraftInWorktree } = require('./agentic-draft-common.js');
   await withOriginAndClone(async (clone) => {
