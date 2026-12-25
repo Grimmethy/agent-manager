@@ -74,7 +74,7 @@ function resolveDeps(deps = {}) {
 }
 
 function makeState() {
-  return { backoffMs: 0, nextAllowedAt: 0, maxHeldIds: HELD_IDS_DEFAULT, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [] };
+  return { backoffMs: 0, nextAllowedAt: 0, maxHeldIds: HELD_IDS_DEFAULT, consecutiveFailures: 0, gaveUp: false, gaveUpSince: null, lastFailureReason: null, wokShuttingDown: false, wokShuttingDownSince: null, recoverySuppressedCount: 0, recoverySuppressed: [], arrivals: new Map(), repoChains: new Map() };
 }
 
 // Give-up bound from the nodes config: the top-level "pull" key, {"pull": {"giveUpAfterFailures": N}}, in the file named by AGENT_MANAGER_NODES_CONFIG.
@@ -250,6 +250,27 @@ async function maybeRecover(d, env, state) {
   }
 }
 
+// Arrival work for a claimed task, once its remoteUrl is known: ensure the repo and the task's target repo, record the task as leased to this node, archive old copies of a pinned task, write it to queue/adhoc and log it. Returns { task, lease, repo } or the failure result; a thrown error reaches pullOnce's catch as before.
+async function arrive(d, state, { body, id, pipelineDir, remoteUrl }) {
+  const ensured = await d.ensureRepo({ remoteUrl });
+  await ensureTaskTargetRepo(d, body.task, remoteUrl);
+  const record = { ...body.task, leasedTo: id };
+  // The node's own checkout of the task's repo, just cloned or fetched (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its agent-manager checkout with the
+  // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
+  if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
+  else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
+  // A task the primary stamped for this node (an escalation, src/node-stamp-task.js) may have old copies here from an earlier attempt on this node; they would mark
+  // the new copy a dead duplicate, so they are archived first (held/stale-copies, nothing deleted).
+  if (body.task.pinnedWorker === id) {
+    try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
+  }
+  if (!d.writeAdhoc(pipelineDir, record)) {
+    return failure(d, state, `task ${body.task.id} is already queued`);
+  }
+  d.log(`node-pull: took task ${body.task.id}`);
+  return { task: body.task, lease: body.lease, repo: { remoteUrl } };
+}
+
 // resume: true lets exactly this one call run while state.gaveUp is set (used only by resumeFromGaveUp); the default is unchanged.
 async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false } = {}) {
   const d = resolveDeps(deps);
@@ -324,23 +345,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
         await releaseLease(d, claimUrl, token, id, body.task.id);
         return failure(d, state, `claim response has no repo.remoteUrl (task ${body.task.id})`);
       }
-      const ensured = await d.ensureRepo({ remoteUrl });
-      await ensureTaskTargetRepo(d, body.task, remoteUrl);
-      const record = { ...body.task, leasedTo: id };
-      // The node's own checkout of the task's repo, just cloned or fetched (2026-12-10: grimm drafted pipeline-ops and grillbot tasks in its agent-manager checkout with the
-      // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
-      if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
-      else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
-      // A task the primary stamped for this node (an escalation, src/node-stamp-task.js) may have old copies here from an earlier attempt on this node; they would mark
-      // the new copy a dead duplicate, so they are archived first (held/stale-copies, nothing deleted).
-      if (body.task.pinnedWorker === id) {
-        try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
-      }
-      if (!d.writeAdhoc(pipelineDir, record)) {
-        return failure(d, state, `task ${body.task.id} is already queued`);
-      }
-      d.log(`node-pull: took task ${body.task.id}`);
-      return { task: body.task, lease: body.lease, repo: { remoteUrl } };
+      return await arrive(d, state, { body, id, pipelineDir, remoteUrl });
     }
 
     const sec = Number(body.retryAfterSec);
