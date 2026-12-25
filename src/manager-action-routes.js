@@ -207,10 +207,11 @@ function actionRoutes({ text, project, pipelineDir, request = defaultRequest, fi
       try {
         const loc = findRecord(taskId, { pipelineDir });
         if (!loc) return false;
-        const { by, action, reason, refusal, error } = fields;
+        const { by, action, reason, refusal, error, old } = fields;
         let detail = `${by}: ${action}: ${reason}`;
         const why = refusal || error;
         if (why) detail += `; ${why}`;
+        if (old !== undefined) detail += `; old: ${JSON.stringify(old)}`;
         const entry = { stage: event, at: new Date().toISOString(), detail };
         const history = (Array.isArray(loc.data.history) ? loc.data.history : []).concat(entry);
         const out = updateRecord(taskId, { history }, { pipelineDir });
