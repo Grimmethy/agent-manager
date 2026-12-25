@@ -155,6 +155,44 @@ note_stalled_reviews() {
   AGENT_MANAGER_INSTANCES_DIR="$INSTANCES_DIR" node "${PACKAGE_SRC_DIR}/pool-projects.js" --note-stalled-reviews "$PIPELINE_DIR" "$reason" >>"$LOG_FILE" 2>&1 || true
 }
 
+# Critical-first borrow (2026-12-25, HUB1117 follow-up): at tick start, BEFORE premium reach, use src/critical-review-pick.js to find the oldest
+# unclaimed critical draft in any other registered project. If one exists elsewhere AND the home review/ holds no critical draft, run ONE borrowed
+# --once review tick for that draft (same shape as borrow_premium_review_from_projects: picker → env-args → --once child) and end the tick. A home
+# critical draft still wins the tie between two criticals (the picker's oldest-first rule picks the older of home vs. borrowed; if home's critical is
+# older the picker returns home and this function returns 1 so the borrow is skipped). Reuses the picker; does not write a second rule for what is critical.
+# Failure states: failed lookup, empty lookup, home holds a critical draft, or borrowed tick reviewed nothing -- all leave the tick as it is today (no
+# borrow, continue to premium / home scan). Kill switch AGENT_MANAGER_CRITICAL_REACH=false.
+borrow_critical_review_from_projects() {
+  [[ "${AGENT_MANAGER_CRITICAL_REACH:-true}" != "false" ]] || return 1
+  local pick
+  pick="$(node "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")" || return 1
+  [[ -n "$pick" ]] || return 1
+  local project name
+  IFS=$'\t' read -r project name <<< "$pick"
+  # Picker returned a critical draft in this home project -- home critical goes first, no borrow.
+  if [[ "$project" == "$PIPELINE_DIR" ]]; then
+    return 1
+  fi
+  # Check whether home review/ holds any critical draft (reuse the picker, scoped to home only).
+  local home_pick
+  home_pick="$(node -e 'const {pickCriticalReview}=require(process.argv[1]);const r=pickCriticalReview(process.argv[2],process.argv[3],{projects:[{pipelineDir:process.argv[2]}]});process.stdout.write(r?"found":"");' "${PACKAGE_SRC_DIR}/critical-review-pick.js" "$PIPELINE_DIR" "$INSTANCES_DIR" 2>>"$LOG_FILE")"
+  if [[ "$home_pick" == "found" ]]; then
+    return 1   # home holds a critical draft: it wins the tie, the home scan reviews it
+  fi
+  local env_args=()
+  mapfile -t env_args < <(node "${PACKAGE_SRC_DIR}/pool-projects.js" --env-args "$project" "$INSTANCES_DIR" 2>>"$LOG_FILE")
+  (( ${#env_args[@]} > 0 )) || return 1
+  printf '[review-%s] home has no critical review -- borrowing a CRITICAL review tick from %s\n' "$INSTANCE_ID" "$project"
+  local rc=0
+  env "${env_args[@]}" bash "${SCRIPT_DIR}/review-runner.sh" "$INSTANCE_ID" --once || rc=$?
+  if (( rc == 10 )); then
+    did_work=true
+    return 0
+  fi
+  if (( rc != 0 )); then printf '[review-%s] critical review tick from %s exited %s (treated as empty)\n' "$INSTANCE_ID" "$project" "$rc" >&2; fi
+  return 1
+}
+
 # Premium reach (2026-10-18, Grimmethy: "premium priority tasks happen regardless of what project repo is currently selected (currently
 # selected repo still wins the tie)"). Called by the daemon BEFORE its home review scan: when the home review/ holds no premium task and
 # another registered project (pooled or not) does, run ONE premium-only --once review tick there (least-recently-premium-borrowed first) and
@@ -240,8 +278,11 @@ while :; do
 
   did_work=false                                                                 # tracks whether this tick actually reviewed anything -- drives the idle-only backoff at the bottom of the loop (see its own comment).
 
-  # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
+  # Critical-first borrow: another project's critical review goes before this reviewer's home reviews (home critical still wins -- see the function). Runs BEFORE premium reach so a critical item in another project is reviewed before a home premium one.
   if ! "$ONCE"; then note_stalled_reviews 'no live reviewer has claimed it yet'; fi
+  if ! "$ONCE" && borrow_critical_review_from_projects; then sleep 1; continue; fi
+
+  # Premium reach: another project's premium review goes before this reviewer's home REGULAR reviews (home premium still wins -- see the function).
   if ! "$ONCE" && borrow_premium_review_from_projects; then sleep 1; continue; fi
   items=()
   while IFS= read -r name; do
