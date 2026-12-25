@@ -19,6 +19,22 @@ const applyGroupA = require('./apply-group-a.js');
 
 const { isEffectivelyEmptyResponse, parseArchDiscoveryCandidates, nextAvailableCandidateId, applyArchDiscoveryCandidates } = candidateDocs;
 
+test('applyArchDiscoveryCandidates: zero parsed candidates -> skipped + zeroCandidates:true, reason unchanged', () => {
+  const docPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cd-zero-')), 'D.md');
+  const r = applyArchDiscoveryCandidates({ implementResponse: '', candidatesPath: docPath });
+  assert.equal(r.skipped, true);
+  assert.equal(r.zeroCandidates, true);
+  assert.equal(r.reason, 'no candidates in implement response -- nothing to apply');
+  assert.equal(fs.existsSync(docPath), false);
+});
+
+test('applyArchDiscoveryCandidates: an applied candidate result does not carry zeroCandidates', () => {
+  const docPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cd-applied-')), 'D.md');
+  const r = applyArchDiscoveryCandidates({ implementResponse: '### AC-1 · Extract widget\nStrength: Strong\nFiles: src/a.js\n\nProblem:\nToo big.', candidatesPath: docPath });
+  assert.notEqual(r.zeroCandidates, true);
+  assert.match(fs.readFileSync(docPath, 'utf8'), /· Extract widget/);
+});
+
 test('apply-group-a.js re-exports the exact same function objects as candidate-docs.js', () => {
   assert.equal(applyGroupA.isEffectivelyEmptyResponse, candidateDocs.isEffectivelyEmptyResponse);
   assert.equal(applyGroupA.parseArchDiscoveryCandidates, candidateDocs.parseArchDiscoveryCandidates);

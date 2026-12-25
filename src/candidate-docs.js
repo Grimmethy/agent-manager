@@ -226,7 +226,8 @@ function renderCandidateSection(c, id, { snippet = null, dependsOnId = null } = 
 function applyArchDiscoveryCandidates({ implementResponse, candidatesPath, docTitle = '# Architecture Review Candidates', snippet = null, dedupe = false, symbol = null, requireStrength = null }) {
   let candidates = parseArchDiscoveryCandidates(implementResponse);
   if (candidates.length === 0) {
-    return { skipped: true, reason: 'no candidates in implement response -- nothing to apply' };
+    // zeroCandidates: structured flag so callers can detect "the parser produced nothing" without matching the reason text.
+    return { skipped: true, zeroCandidates: true, reason: 'no candidates in implement response -- nothing to apply' };
   }
   // Retraction-note gate (see retractionGateReason): drop blocks that retract an earlier candidate before anything else sees them.
   const skippedByGate = [];
