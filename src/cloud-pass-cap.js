@@ -85,4 +85,4 @@ function overCap({ task, lane, env }) {
   return { over: !!(lane && lane.cloud === true) && passes >= cap, passes, cap };
 }
 
-module.exports = { overCap, countImplementPasses, parseCap, ENV_VAR, DEFAULT_CAP };
+module.exports = { overCap, countImplementPasses, parseCap, latestFreshStart, ENV_VAR, DEFAULT_CAP };
