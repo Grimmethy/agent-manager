@@ -35,6 +35,9 @@ function sandbox({ lane = { gpu: 'x', ollamaUrl: 'http://127.0.0.1:9', model: 'x
   const lanesPath = path.join(root, 'lanes.json');
   fs.writeFileSync(lanesPath, JSON.stringify(lane ? [lane] : []));
   const queueFile = path.join(root, 'state', 'dispatch-queue.json');
+  // The real host's memory pressure must not pause the sandbox lane (every test here timed out on a tight host, 2026-12-25).
+  const marker = path.join(root, 'state', 'mem-pressure.json');
+  fs.writeFileSync(marker, JSON.stringify({ state: 'ok', seq: 1, at: new Date().toISOString() }));
   const env = {
     ...process.env,
     HOME: path.join(root, 'home'),
@@ -49,6 +52,7 @@ function sandbox({ lane = { gpu: 'x', ollamaUrl: 'http://127.0.0.1:9', model: 'x
     AGENT_MANAGER_POOL_BORROW: 'false',
     ORC_TICK_SECS: '2',
     AGENT_MANAGER_ENDPOINT_PROBE: 'off',
+    AGENT_MANAGER_MEM_PRESSURE_MARKER: marker,
   };
   const homeEnv = { ...env, AGENT_MANAGER_REPO_ROOT: path.join(root, 'repoA'), AGENT_MANAGER_PIPELINE_DIR: A, AGENT_MANAGER_DOMAINS_PATH: path.join(A, 'task-domains.json') };
   return { root, A, B, env, homeEnv, queueFile, repoB: path.join(root, 'repoB'), repoA: path.join(root, 'repoA') };
@@ -395,4 +399,44 @@ test('an ordinary tick (no dispatch id) still borrows a critical task of another
   setCritical(sb, 'crit-a', sb.repoA);
   const r = onceIn(sb, sb.B, sb.repoB);
   assert.match(r.stdout + r.stderr, /borrowing a tick from/, r.stdout + r.stderr);
+});
+
+test('a dispatched tick that ends without claiming its task ends the lane tick: the NEXT dispatch entry comes before home, borrowed or premium work', async () => {
+  const sb = sandbox();
+  task(sb.A, 'home-task');
+  task(sb.B, 'first-task');
+  task(sb.B, 'second-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('first-task', sb.repoB), entry('second-task', sb.repoB)]));
+  // A bash in front of the real one: the one-off run for first-task ends at once with 0 and leaves the task waiting; everything else is the real script.
+  const bin = path.join(sb.root, 'bin'); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'bash'), '#!/bin/sh\nif [ "$AGENT_MANAGER_DISPATCH_TASK_ID" = first-task ]; then exit 0; fi\nexec /bin/bash "$@"\n', { mode: 0o755 });
+  const lane = startLane(sb, { ...NO_IDLE_WAIT, PATH: `${bin}:${process.env.PATH}` });
+  try {
+    const ok = await waitFor(() => /claiming second-task\.json/.test(lane.log()) || /claiming home-task\.json/.test(lane.log()));
+    assert.ok(ok, lane.log());
+    assert.match(lane.log(), /first-task still waits in .* -- not claimed this tick -- released/);
+    assert.match(lane.log(), /claiming second-task\.json/);
+    assert.doesNotMatch(lane.log(), /claiming home-task\.json/, `home work was taken before the next entry; log:\n${lane.log()}`);
+    assert.equal((lane.log().match(/working first-task/g) || []).length, 1, 'the passed-over entry is not tried again inside the skip window');
+  } finally { stop(lane.child); }
+});
+
+test('a dispatched tick that stops for host RAM pressure keeps its entry first: it is claimed when the host is calm, before the next entry and before home work', async () => {
+  const sb = sandbox();
+  task(sb.A, 'home-task');
+  task(sb.B, 'first-task');
+  task(sb.B, 'second-task');
+  fs.writeFileSync(sb.queueFile, JSON.stringify([entry('first-task', sb.repoB), entry('second-task', sb.repoB)]));
+  // The first one-off run sees a tight host (its own marker); every other run, and the lane itself, sees the calm one.
+  const tight = path.join(sb.root, 'state', 'tight.json'); const once = path.join(sb.root, 'state', 'seen-tight');
+  fs.writeFileSync(tight, JSON.stringify({ state: 'critical', reason: 'test' }));
+  const bin = path.join(sb.root, 'bin'); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'bash'), `#!/bin/sh\nif [ -n "$AGENT_MANAGER_DISPATCH_TASK_ID" ] && [ ! -e "${once}" ]; then : > "${once}"; AGENT_MANAGER_MEM_PRESSURE_MARKER="${tight}"; export AGENT_MANAGER_MEM_PRESSURE_MARKER; fi\nexec /bin/bash "$@"\n`, { mode: 0o755 });
+  const lane = startLane(sb, { ...NO_IDLE_WAIT, PATH: `${bin}:${process.env.PATH}` });
+  try {
+    const ok = await waitFor(() => /claiming (first|second|home)-task\.json/.test(lane.log()));
+    assert.ok(ok, lane.log());
+    assert.match(lane.log(), /first-task was not started \(host RAM pressure\) -- released, it keeps its place/);
+    assert.equal(lane.log().match(/claiming (first|second|home)-task\.json/)[1], 'first', lane.log());
+  } finally { stop(lane.child); }
 });
