@@ -708,15 +708,17 @@ test('a claim stamped for this node archives its old blocked and node-sent copie
   assert.equal(written.old, undefined, 'the new copy is the claimed task, not an old one');
 });
 
-test('an unstamped claim leaves the old copies where they are', async (t) => {
+test('an unstamped claim archives old copies just like a stamped one', async (t) => {
   const { pipelineDir, env } = setup(t);
   fs.mkdirSync(path.join(pipelineDir, 'queue', 'blocked'), { recursive: true });
   fs.writeFileSync(path.join(pipelineDir, 'queue', 'blocked', 't-plain.json'), JSON.stringify({ id: 't-plain' }));
   const server = await claimServer(t, [{ body: { ok: true, task: { id: 't-plain' }, repo: { remoteUrl: 'https://example.invalid/r.git' } } }]);
   const out = await pullOnce({ env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url }, deps: { ensureRepo: async () => {}, log: noLog } });
   assert.equal(out.task.id, 't-plain');
-  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'blocked', 't-plain.json')), true);
-  assert.equal(fs.existsSync(path.join(pipelineDir, 'held')), false);
+  assert.equal(fs.existsSync(path.join(pipelineDir, 'queue', 'blocked', 't-plain.json')), false);
+  assert.equal(fs.readdirSync(path.join(pipelineDir, 'held', 'stale-copies')).filter((f) => f.endsWith('-t-plain.json')).length, 1);
+  const written = JSON.parse(fs.readFileSync(path.join(pipelineDir, 'queue', 'adhoc', 't-plain.json'), 'utf8'));
+  assert.equal(written.leasedTo, NODE_ID);
 });
 
 // FF-10 targeted pull: fetch and the other side effects are injected, so no test reaches a live claim URL.
