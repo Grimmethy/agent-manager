@@ -737,7 +737,6 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
     Returns the context dict the later helpers consume: {"match", "main_branch", "repo_root"}.
     Raises LookupError if the branch is not in a fresh list, PermissionError (the endpoint
     answers 409) if a gate blocks and the caller did not force."""
-    from app import _branch_cache_lock, _branch_fetch_state, list_unmerged_branches
 
     # Never trust a caller-supplied branch string as a raw git ref beyond what THIS
     # process already enumerated itself -- re-derive the current list (cheap: cached
@@ -748,9 +747,8 @@ def _validate_and_authorize_merge(repo_root, branch, force, scope=None):
         branches = branch_projects.refresh_branches(scope)  # another project: gate on ITS list as it is right now
         fetched_at = time.time()  # refresh_branches raises when its fetch fails, so reaching here means it fetched
     else:
-        branches = list_unmerged_branches(force=True)
-        with _branch_cache_lock:
-            fetched_at = _branch_fetch_state["at"]  # set only by a fetch that finished: a timed-out fetch leaves the old time and the merge fetches again
+        from merge_gate_rows import merge_gate_rows  # lazy, as the other imports here
+        branches, fetched_at = merge_gate_rows(branch)  # this branch and its hub siblings only, never the whole list; fetched_at is set only by a fetch that finished
     match = next((b for b in branches if b["branch"] == branch), None)
     if not match:
         raise LookupError(f"'{branch}' is not a currently-listed, pushed-but-unmerged agent/* branch")

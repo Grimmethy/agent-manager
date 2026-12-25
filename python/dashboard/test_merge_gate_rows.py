@@ -134,6 +134,20 @@ class MergeGateRowsTest(unittest.TestCase):
         self.assertEqual(sorted(r["branch"] for r in rows), ["agent/A", "agent/B"])
         self.assertIsNotNone(fetched_at)
 
+    def test_wanted_branch_not_in_own_hub_falls_back_to_full_list(self):
+        self.push_branch("agent/A", "a.txt", "a\n")
+        self.push_branch("agent/B", "b.txt", "b\n")
+        self.push_branch("agent/C", "c.txt", "c\n")
+        self.push_branch("agent/D", "d.txt", "d\n")  # unmerged, not in the hub: the full list has four rows
+        # agent/A is handed this hub, but the hub's pieces name only agent/B and agent/C.
+        hub = make_hub({"P1": "agent/B", "P2": "agent/C"})
+        self.hubs.update({"agent/A": hub})
+        rows, fetched_at = merge_gate_rows.merge_gate_rows("agent/A")
+        full = app.list_unmerged_branches(force=True)
+        self.assertEqual(rows, full)
+        self.assertEqual(sorted(r["branch"] for r in rows), ["agent/A", "agent/B", "agent/C", "agent/D"])
+        self.assertIsNotNone(fetched_at)
+
     def test_failed_fetch_raises(self):
         self.push_branch("agent/A", "a.txt", "a\n")
         git(self.work, "remote", "set-url", "origin", str(self.base / "no-such-origin.git"))
