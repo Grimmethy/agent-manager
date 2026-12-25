@@ -534,6 +534,59 @@ test('a route that finds the task moved on closes the question as overtaken, nev
   assert.match(writes[0][2].refusal, /fix it/);
 }));
 
+// FF-54: a rewrite goes through the real takeAction with the old text and list of the record; only the routes are fakes.
+const OLD_PC = { rawText: 'Do A.\nNever skip the guard.', acceptanceCriteria: ['A returns 1', 'B is wrong'] };
+const REWRITE = { action: 'rewrite', text: 'Do A well.\nNever skip the guard.', reason: 'line B was refused twice', acceptanceCriteria: ['A returns 1'], dropped: [{ line: 'B is wrong', shownBy: 'src/b.js:7' }] };
+
+async function runRewrite(wanted, pc = OLD_PC, answer = { ok: true }) {
+  const task = stalledClaim();
+  const sent = [];
+  const record = { history: [], promptContext: JSON.parse(JSON.stringify(pc)) };
+  const res = await handleQuestion(task, {
+    env: pages(),
+    provider: { call: async () => { throw new Error('provider.call used for a stalled critical question'); } },
+    claude: fakeClaude(doReply({ do: wanted })),
+    projects: OPS,
+    actionRoutes: () => ({ readChain: () => ({ ownerOnlyKinds: [] }), appendHistory: () => true, rewrite: async (t, args) => { sent.push([t.id, args]); return answer; } }),
+    find: async () => ({ data: record, state: 'blocked', path: '' }),
+  });
+  assert.deepStrictEqual(record.promptContext, pc);
+  return { task, res, sent };
+}
+
+test('a rewrite sends the new text and list once, and never the dropped list', () => withModel(undefined, async () => {
+  const { task, res, sent } = await runRewrite(REWRITE);
+  assert.strictEqual(res.outcome, 'acted');
+  assert.strictEqual(task.question.state, 'answered');
+  assert.deepStrictEqual(sent, [[STALL.id, { reason: REWRITE.reason, rawText: REWRITE.text, acceptanceCriteria: ['A returns 1'] }]]);
+}));
+
+test('a rewrite that loses a line of the old text or list is refused before the route and goes to the CEO', () => withModel(undefined, async () => {
+  for (const [change, why] of [[{ dropped: [] }, /rewrite refused: unlisted-drop/], [{ text: 'Do A well.' }, /rewrite refused: text-drop/], [{ acceptanceCriteria: undefined }, /rewrite refused: text and a non-empty/]]) {
+    const { task, res, sent } = await runRewrite({ ...REWRITE, ...change });
+    assert.strictEqual(res.outcome, 'passed-up');
+    assert.strictEqual(task.question.holder, 'ceo');
+    assert.match(task.question.passes[0].reason, why);
+    assert.strictEqual(sent.length, 0);
+  }
+}));
+
+test('a rewrite of a task without a readable old text is refused: nothing could be compared', () => withModel(undefined, async () => {
+  for (const pc of [{}, { rawText: '  ', acceptanceCriteria: ['A returns 1'] }]) {
+    const { task, sent } = await runRewrite(REWRITE, pc);
+    assert.match(task.question.passes[0].reason, /no text to compare/);
+    assert.strictEqual(sent.length, 0);
+  }
+}));
+
+test('when the amend route refuses a rewrite the task is unchanged and the question goes to the CEO with the refusal', () => withModel(undefined, async () => {
+  const { task, res, sent } = await runRewrite(REWRITE, OLD_PC, { ok: false, reason: 'HTTP 409' });
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(task.question.holder, 'ceo');
+  assert.match(task.question.passes[0].reason, /rewrite refused: HTTP 409/);
+}));
+
 test('a refusal that is not a move still goes up to the CEO with its reason', () => withModel(undefined, async () => {
   const task = stalledClaim();
   const res = await runActing(task, doReply(), async () => ({ ok: false, reason: 'HTTP 409' }));
