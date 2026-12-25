@@ -58,6 +58,15 @@ const rows = [
 const ok = (url) => ({ status: 200, body: url.includes('counts') ? { counts } : { rows, counts, note: { withoutFields: 1, noRecord: 0, unreadable: 0, malformed: 0 } } });
 
 test.beforeEach(() => { globalThis.ListView = require('./work-queue/list-view.js'); });
+
+test('the shared .wq-bar rule keeps its column-gap and row-gap on the 4px grid', () => {
+  const pageSource = fs.readFileSync(path.join(__dirname, 'work-queue-page.js'), 'utf8');
+  const barRule = pageSource.match(/\.wq-bar\{[^}]*\}/);
+  assert.ok(barRule, 'the .wq-bar rule is in the page stylesheet');
+  const gap = barRule[0].match(/(?:^|[;{])gap:(\d+)px/);
+  assert.ok(gap, 'the .wq-bar rule sets gap in px');
+  assert.equal(Number(gap[1]) % 4, 0, `.wq-bar gap ${gap[1]}px is not a multiple of 4px`);
+});
 test.afterEach(() => { delete globalThis.ListView; });
 
 test('the page draws features and fixes with number, title, colour and chip, and says what was shown with less', async () => {
