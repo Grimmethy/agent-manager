@@ -80,13 +80,14 @@ async function lendTask({ taskId, nodeId, pipelineDir, url, tokenFile, post = ht
 }
 
 // Drops `leasedTo` from the record of taskId in every pipeline dir, but only where it still names nodeId. Returns the files changed.
-function clearLeasedToInDirs(pipelineDirs, taskId, nodeId, note) {
+function clearLeasedToInDirs(pipelineDirs, taskId, nodeId, note, mutate) {
   const changed = [];
   for (const dir of pipelineDirs) {
     const file = findRecordFile(dir, taskId);
     const record = file ? readJson(file) : null;
     if (record && record.leasedTo === nodeId) {
       delete record.leasedTo;
+      if (mutate) mutate(record);
       if (note) appendHistoryEvent(record, note.stage, note.detail);
       writeJsonAtomicSync(file, record);
       changed.push(file);
@@ -107,10 +108,25 @@ function reclaimExpired({ pipelineDir, pipelineDirs, now = Date.now(), env = pro
 
 // The node reported the task blocked (its record sits in the node's queue/blocked or queue/needs-clarification): take the task back and
 // leave a trace on wok's record, history 'node-blocked <nodeId>' with the node's reason. Returns the files changed.
-function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '' } = {}) {
-  const detail = reason ? `${nodeId}: ${reason}` : String(nodeId);
-  return clearLeasedToInDirs((pipelineDirs || []).filter(Boolean), taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail });
+function applyNodeBlock({ pipelineDirs, taskId, nodeId, reason = '', detail } = {}) {
+  const dirs = (pipelineDirs || []).filter(Boolean);
+  if (!detail || typeof detail !== 'object') {
+    const text = reason ? `${nodeId}: ${reason}` : String(nodeId);
+    return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail: text });
+  }
+  const text = detail.reason ? `${nodeId}: ${detail.reason}` : String(nodeId);
+  // Written in the same write that clears leasedTo; only ever reached for a record leased to nodeId.
+  const mutate = (record) => {
+    // An empty priorPartialDiff never replaces a filled one.
+    if (!isEmptyValue(detail.priorPartialDiff)) record.priorPartialDiff = detail.priorPartialDiff;
+    if (detail.agenticContinuationNote !== undefined) record.agenticContinuationNote = detail.agenticContinuationNote;
+    if (detail.agenticContinuationCount !== undefined) record.agenticContinuationCount = detail.agenticContinuationCount;
+    if (detail.isAgenticContinuation !== undefined) record.isAgenticContinuation = detail.isAgenticContinuation;
+  };
+  return clearLeasedToInDirs(dirs, taskId, nodeId, { stage: `node-blocked ${nodeId}`, detail: text }, mutate);
 }
+
+function isEmptyValue(v) { return v === undefined || v === null || v === ''; }
 
 // P-4 (step 1 of 3): a record that cannot be read, parsed or written is a failure state, not a silent skip. The walk leaves that record as it is,
 // goes on with the next, and returns the failure as `failed: [{ file, reason }]`. The record keeps its lease stamp, so the next heartbeat pass

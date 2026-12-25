@@ -241,6 +241,28 @@ test('applyNodeBlock drops leasedTo and writes a node-blocked history event with
   assert.equal(read(path.join(w.pipelineDir, 'queue', 'adhoc', 'tc.json')).leasedTo, 'elsewhere');
 });
 
+test('applyNodeBlock with a detail leaves a record leased to another node byte-for-byte unchanged', () => {
+  const w = world();
+  const f = w.put('adhoc', 'td1', { leasedTo: 'elsewhere', priorPartialDiff: 'keep' });
+  const before = fs.readFileSync(f, 'utf8');
+  const changed = applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'td1', nodeId: 'grimm', reason: 'plan limit', detail: { reason: 'plan limit', priorPartialDiff: 'new', agenticContinuationNote: 'n', agenticContinuationCount: 2, isAgenticContinuation: true } });
+  assert.deepEqual(changed, []);
+  assert.equal(fs.readFileSync(f, 'utf8'), before);
+});
+
+test('applyNodeBlock with a detail: an empty priorPartialDiff does not replace a filled one; the four fields and the grimm history detail are written', () => {
+  const w = world();
+  const f = w.put('pending', 'td2', { leasedTo: 'grimm', priorPartialDiff: 'filled-diff' });
+  applyNodeBlock({ pipelineDirs: [w.pipelineDir], taskId: 'td2', nodeId: 'grimm', detail: { reason: 'plan limit', priorPartialDiff: '', agenticContinuationNote: 'note', agenticContinuationCount: 3, isAgenticContinuation: true } });
+  const rec = read(f);
+  assert.equal(rec.priorPartialDiff, 'filled-diff');
+  assert.equal(rec.agenticContinuationNote, 'note');
+  assert.equal(rec.agenticContinuationCount, 3);
+  assert.equal(rec.isAgenticContinuation, true);
+  assert.equal('leasedTo' in rec, false);
+  assert.equal(rec.history.at(-1).detail, 'grimm: plan limit');
+});
+
 // --- step 1 of 3: async record walk (heartbeat-safe) and P-4 failures ---
 
 test('releaseStaleLeasedToAsync answers a heartbeat before a 500-record pass resolves', async () => {
