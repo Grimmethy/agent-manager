@@ -22,6 +22,18 @@ function textFrame(obj) {
   return Buffer.concat([header, payload]);
 }
 
+// Server-to-client text frame with the mask bit set and a 4-byte mask key. Each payload
+// byte is XORed with maskKey[i % 4]. Payloads here stay under 126 bytes.
+function maskedTextFrame(obj, maskKey) {
+  const payload = Buffer.from(JSON.stringify(obj));
+  if (payload.length >= 126) throw new Error('maskedTextFrame: payload too long for this helper');
+  const masked = Buffer.alloc(payload.length);
+  for (let i = 0; i < payload.length; i++) {
+    masked[i] = payload[i] ^ maskKey[i % 4];
+  }
+  return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), Buffer.from(maskKey), masked]);
+}
+
 // The client's outgoing frames are short in these tests: 2-byte header, then JSON.
 function sentId(sock) {
   const last = sock.written[sock.written.length - 1];
@@ -120,6 +132,49 @@ test('two out-of-order replies each resolve their own send() promise', { timeout
     sock.emit('data', textFrame({ id: id1, result: { n: 1 } }));
     assert.deepStrictEqual(await p1, { n: 1 });
     assert.deepStrictEqual(await p2, { n: 2 });
+  } finally {
+    bridge.disconnect();
+    restore();
+  }
+});
+
+test('a masked server text frame is unmasked before its reply resolves', { timeout: 2000 }, async () => {
+  const { bridge, sock, restore } = await openBridge();
+  try {
+    const p = bridge._client.send('Test.masked', {});
+    const id = sentId(sock);
+    sock.emit('data', maskedTextFrame({ id, result: { ok: true, n: 42 } }, [0x12, 0xab, 0x34, 0xcd]));
+    assert.deepStrictEqual(await p, { ok: true, n: 42 });
+  } finally {
+    bridge.disconnect();
+    restore();
+  }
+});
+
+test('a CDP error reply rejects with its message', { timeout: 2000 }, async () => {
+  const { bridge, sock, restore } = await openBridge();
+  try {
+    const p = bridge._client.send('Test.fail', {});
+    sock.emit('data', textFrame({ id: sentId(sock), error: { message: 'boom' } }));
+    await assert.rejects(p, (err) => {
+      assert.strictEqual(err.message, 'ChromeBridge: CDP error: boom');
+      return true;
+    });
+  } finally {
+    bridge.disconnect();
+    restore();
+  }
+});
+
+test('a CDP error with no message rejects with its JSON body', { timeout: 2000 }, async () => {
+  const { bridge, sock, restore } = await openBridge();
+  try {
+    const p = bridge._client.send('Test.missing', {});
+    sock.emit('data', textFrame({ id: sentId(sock), error: { code: -32601 } }));
+    await assert.rejects(p, (err) => {
+      assert.strictEqual(err.message, 'ChromeBridge: CDP error: {"code":-32601}');
+      return true;
+    });
   } finally {
     bridge.disconnect();
     restore();
