@@ -3,7 +3,15 @@
 
 // The needs-clarification reasons treated as a design decision: aliased from the global DESIGN_DECISION_REASONS in nc-reasons.js (which must load before this script). Aliased to NC_DESIGN_DECISION_REASONS so the
 // existing callers below (renderClarificationPicker) keep working without a rename pass.
-var NC_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
+// Guarded: if nc-reasons.js did not load first, log it and fall back to an empty list instead of throwing a
+// ReferenceError at parse time that would take the whole task detail modal down.
+var NC_DESIGN_DECISION_REASONS;
+if (typeof DESIGN_DECISION_REASONS !== 'undefined') {
+  NC_DESIGN_DECISION_REASONS = DESIGN_DECISION_REASONS;
+} else {
+  console.error('task-detail-modal.js: DESIGN_DECISION_REASONS is not defined -- nc-reasons.js must load before task-detail-modal.js. Design-decision reasons will not be recognised until it does.');
+  NC_DESIGN_DECISION_REASONS = [];
+}
 
 function trajectoryLinkHtml(taskId) {
   return `<a href="/trajectory/${encodeURIComponent(taskId)}" target="_blank" rel="noopener" title="Agent-run trajectories: every recorded tool-loop run of this task as a timeline">trajectories</a>`;
