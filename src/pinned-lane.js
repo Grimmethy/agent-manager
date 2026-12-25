@@ -38,6 +38,9 @@ function pinsDir(env = process.env) {
 }
 
 const LANE_RE = /^worker-[a-z0-9]+$/;
+
+// A refusal: the pin is turned down for a reason the operator can act on (the CLI maps err.refusal to exit 1). The message is unchanged.
+function refusal(message) { const err = new Error(message); err.refusal = true; return err; }
 const pinFile = (laneId, env) => path.join(pinsDir(env), `${laneId}.json`);
 
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
@@ -70,7 +73,7 @@ function cloudLane(laneId, env) {
   if (!LANE_RE.test(String(laneId))) throw new Error(`'${laneId}' is not a worker lane id`);
   const lane = laneById(laneId, env);
   if (!lane) throw new Error(`unknown lane: ${laneId}`);
-  if (lane.provider !== 'cloud') throw new Error(`${laneId} is not a cloud lane (provider ${lane.provider || 'ollama'}); only a cloud lane is switched on for a pin`);
+  if (lane.provider !== 'cloud') throw refusal(`${laneId} is not a cloud lane (provider ${lane.provider || 'ollama'}); only a cloud lane is switched on for a pin`);
   return lane;
 }
 
@@ -79,7 +82,7 @@ const realOr = (p) => { try { return fs.realpathSync(p); } catch { return path.r
 function registeredPipelineDir(project, projectsPath) {
   const want = realOr(project);
   const entry = readProjects(projectsPath).find((e) => e && e.repoRoot && e.pipelineDir && realOr(e.repoRoot) === want);
-  if (!entry) throw new Error(`project ${project} is not registered in projects.json; the pin is refused`);
+  if (!entry) throw refusal(`project ${project} is not registered in projects.json; the pin is refused`);
   if (!fs.existsSync(path.join(entry.pipelineDir, 'queue'))) throw new Error(`project ${project} is registered but has no queue/ under ${entry.pipelineDir}`);
   return entry.pipelineDir;
 }
@@ -94,8 +97,8 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   if (!/^[A-Za-z0-9._-]+$/.test(String(taskId || ''))) throw new Error(`'${taskId}' is not a task id`);
 
   const lane = cloudLane(laneId, env);
-  if (!isSwitchedOff(laneId, env)) throw new Error(`${laneId} is already on; a pin is only for a lane that is off (use assign-task for a lane that is running)`);
-  if (readPin(laneId, env)) throw new Error(`${laneId} already has a pinned task (${readPin(laneId, env).taskId}); one task per lane`);
+  if (!isSwitchedOff(laneId, env)) throw refusal(`${laneId} is already on; a pin is only for a lane that is off (use assign-task for a lane that is running)`);
+  if (readPin(laneId, env)) throw refusal(`${laneId} already has a pinned task (${readPin(laneId, env).taskId}); one task per lane`);
 
   const pendingPath = path.join(queueDir, 'pending', `${taskId}.json`);
   const adhocPath = path.join(queueDir, 'adhoc', `${taskId}.json`);
@@ -111,7 +114,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
     task = readJson(reviewPath);
     fromReview = !!task;
   }
-  if (!task) throw new Error(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
+  if (!task) throw refusal(`'${taskId}' is not in queue/pending/ (a task that is drafting, reviewed or done cannot be pinned)`);
   // A review task's pinnedWorker is a node stamp, not a lane pin: the lane is allowed to claim it.
   // A task stamped for THIS node (pinnedWorker equals AGENT_MANAGER_NODE_ID, set when wok hands a chosen task to the node, src/node-claim.js) is the node's own to pin: the stamp is replaced by the lane.
   const nodeId = String((env && env.AGENT_MANAGER_NODE_ID) || '').trim();
@@ -136,7 +139,7 @@ function pinTaskToLane(taskId, laneId, opts = {}) {
   }
 
   const unit = g.gatewayUnitFor(lane, env);
-  if (!unit) throw new Error(`no cloud-providers gateway unit serves ${laneId} (port of ${lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL)})`);
+  if (!unit) throw refusal(`no cloud-providers gateway unit serves ${laneId} (port of ${lane.ollamaUrl || (lane.env && lane.env.OLLAMA_URL)})`);
 
   // A gateway that is ALREADY running (the owner left it up) is not ours to stop later: the lane's own switch is what keeps a cloud lane from spending.
   // The guard above refuses a lane that is on, so the lane is off before this pin. Only a dial-set on lane (not built yet) can reach here with it on.

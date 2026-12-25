@@ -288,3 +288,46 @@ test('assignRunningLane accepts a repeat assignment of the same task to the same
   assert.equal(pl.assignRunningLane('t-run', LANE, { env: w.env, queueDir: w.queueDir }).ok, true);
   assert.equal(pl.readPin(LANE, w.env).taskId, 't-run');
 });
+
+// Refusals thrown by pinTaskToLane carry err.refusal === true (the CLI maps it to exit 1); the message text is unchanged.
+const refused = (fn, re) => assert.throws(fn, (e) => e.refusal === true && re.test(e.message));
+
+test('pinTaskToLane marks each listed refusal with err.refusal and keeps its message', () => {
+  // not a cloud lane
+  let w = world();
+  fs.writeFileSync(w.d('lanes.json'), JSON.stringify([{ gpu: 'pintest', ollamaUrl: 'http://127.0.0.1:7999', model: 'x', provider: 'ollama' }]));
+  w.task('t-local');
+  refused(() => pl.pinTaskToLane('t-local', LANE, { env: w.env, queueDir: w.queueDir }), /is not a cloud lane/);
+
+  // lane already on (switch file removed)
+  w = world();
+  fs.rmSync(path.join(w.d('switch'), LANE));
+  w.task('t-on');
+  refused(() => pl.pinTaskToLane('t-on', LANE, { env: w.env, queueDir: w.queueDir }), /is already on/);
+
+  // second pin (a pin record already names another task)
+  w = world();
+  fs.mkdirSync(w.d('pins'), { recursive: true });
+  fs.writeFileSync(path.join(w.d('pins'), LANE + '.json'), JSON.stringify({ taskId: 't-other', laneId: LANE }));
+  w.task('t-second');
+  refused(() => pl.pinTaskToLane('t-second', LANE, { env: w.env, queueDir: w.queueDir }), /already has a pinned task/);
+
+  // task not pending
+  w = world();
+  refused(() => pl.pinTaskToLane('t-missing', LANE, { env: w.env, queueDir: w.queueDir }), /is not in queue\/pending\//);
+
+  // no gateway unit
+  w = world({ unit: false });
+  w.task('t-nounit');
+  refused(() => pl.pinTaskToLane('t-nounit', LANE, { env: w.env, queueDir: w.queueDir }), /no cloud-providers gateway unit serves/);
+
+  // unregistered project
+  w = world();
+  w.task('t-proj');
+  refused(() => pl.pinTaskToLane('t-proj', LANE, { env: w.env, project: w.d('not-registered'), projectsPath: w.d('projects.json') }), /is not registered in projects\.json/);
+});
+
+test('pinTaskToLane leaves a usage error unmarked (no err.refusal)', () => {
+  const w = world();
+  assert.throws(() => pl.pinTaskToLane('bad id!', LANE, { env: w.env, queueDir: w.queueDir }), (e) => e.refusal !== true && /is not a task id/.test(e.message));
+});
