@@ -529,4 +529,86 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   return null;
 }
 
-module.exports = { claimNext, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
+// Pure node-gating predicate shared by the named claim and the scans. Returns { ok: true } or { ok: false, reason }. It writes nothing.
+// Checks run in this order: question, premium, cloud pass cap (only when ctx.pastCloudCap is a function), node eligibility in filtered dirs, blocked twice,
+// pinned to another worker, stamped-only, classes, dependsOn (skipped when ctx.checkDeps is false).
+// ctx: { claimant, pipelineDir, filtered (Set of resolved dirs), domains, sources, allowStacked, skipPremium, classes, stampedOnly, checkDeps = true, pastCloudCap (fn or null) }.
+function isLendable(task, ctx = {}) {
+  if (!task || typeof task !== 'object') return { ok: false, reason: 'record-missing' };
+  const { claimant, pipelineDir, filtered, domains, sources, allowStacked, skipPremium, classes, stampedOnly, checkDeps = true, pastCloudCap } = ctx;
+  if (task.source === QUESTION_SOURCE) return { ok: false, reason: 'question-stays-on-primary' };
+  if (skipPremium && task.premiumPriority === true) return { ok: false, reason: 'premium-skipped' };
+  if (typeof pastCloudCap === 'function' && task.pinnedWorker !== claimant && pastCloudCap(task)) return { ok: false, reason: 'past-cloud-pass-cap' };
+  if (filtered && filtered.has(path.resolve(pipelineDir)) && !eligibleForNode(task, { pipelineDir, domains, sources, allowStacked, skipPremium })) return { ok: false, reason: 'not-eligible-for-node' };
+  if (nodeBlockedCount(task, claimant) >= MAX_NODE_BLOCKS) return { ok: false, reason: 'node-blocked-twice' };
+  if (task.pinnedWorker && task.pinnedWorker !== claimant) return { ok: false, reason: 'pinned-to-another-worker' };
+  if (stampedOnly && task.pinnedWorker !== claimant) return { ok: false, reason: 'not-stamped-for-node' };
+  if (Array.isArray(classes) && !classes.includes(taskClassOf(task))) return { ok: false, reason: 'class-not-offered' };
+  if (checkDeps && Array.isArray(task.dependsOn) && task.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) return { ok: false, reason: 'dependency-not-merged' };
+  return { ok: true };
+}
+
+// The lease-and-stamp write path for a named claim: lend the lease, then stamp leasedTo from a fresh read (stampFreshRecord). The first write of a named claim.
+// Returns { ok: true, lease, record } or { ok: false, reason }; a lease taken is cancelled on any failure.
+function leaseAndStamp(taskId, pipelineDir, claimant, { now, env }) {
+  const lease = lendLease(taskId, claimant, { ttlMs: 3600000, now, env });
+  if (!lease) return { ok: false, reason: 'already-leased' };
+  const file = findRecordFile(pipelineDir, taskId);
+  let stamp;
+  try {
+    stamp = file ? stampFreshRecord(file, claimant) : { ok: false, reason: 'moved-before-stamp' };
+  } catch (e) {
+    stamp = { ok: false, reason: 'stamp-failed' };
+  }
+  if (!stamp.ok) {
+    cancelLease(taskId, { env });
+    return { ok: false, reason: stamp.reason };
+  }
+  return { ok: true, lease, record: stamp.record };
+}
+
+// Named claim (the registry's pull for one task id). Looks up only that record, runs isLendable on it alone, and leases and stamps it only when every check passes.
+// Never falls back to another task. Returns { task, reason, lease, repo, skipped, heldSkips }: task is null with a specific reason on any refusal, and every refusal
+// comes before the first write (leaseAndStamp).
+function claimNamed(taskArg, opts = {}) {
+  // The registry server calls this with one object that carries taskId (src/node-registry-server.js); a bare id with an options object is accepted too.
+  const request = taskArg && typeof taskArg === 'object' ? { ...taskArg, ...opts } : { ...opts, taskId: taskArg };
+  const { taskId, nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = nodeId, classes, pipelineDirs = [], env = process.env, now = Date.now(), readRemote = readRemoteUrl, requireRemote = false, skipped = [], pastCloudCap: capOverride } = request;
+  const refuse = (reason) => { skipped.push({ taskId, reason }); return { task: null, reason, skipped, heldSkips: 0 }; };
+  if (!claimant || typeof taskId !== 'string' || !taskId) return { task: null, reason: 'bad-request', skipped, heldSkips: 0 };
+  const found = findDispatchRecord(taskId, { pipelineDirs });
+  if (!found) return { task: null, reason: 'task-not-found', skipped, heldSkips: 0 };
+  const { pipelineDir, record } = found;
+  if (record.leasedTo && record.leasedTo !== claimant) return refuse('already-leased');
+  if (listLeases(env).some((l) => l && l.taskId === taskId && l.state === 'lent' && Date.parse(l.expiresAt) > now)) return refuse('already-leased');
+  const stampedOnly = splitList(env.AGENT_MANAGER_NODE_STAMPED_ONLY).includes(claimant);
+  // A claimant listed in AGENT_MANAGER_NODE_CLOUD_ONLY is not lent a task past the cloud pass cap (a task stamped for it is still lent).
+  const cloudOnly = splitList(env.AGENT_MANAGER_NODE_CLOUD_ONLY).includes(claimant);
+  const passCap = capOverride || ((task) => { try { return overCap({ task, lane: { cloud: true }, env }).over; } catch (e) { return false; } });
+  const verdict = isLendable(record, {
+    claimant, pipelineDir, filtered: new Set(filteredDirs(env)), domains: filterDomains(env), sources: filterSources(env),
+    allowStacked: allowStackedFrom(env), skipPremium: skipPremiumFrom(env), classes, stampedOnly,
+    pastCloudCap: cloudOnly ? passCap : null,
+  });
+  if (!verdict.ok) return refuse(verdict.reason);
+  if (nodeId && countOutstandingLent(nodeId, now, env) >= resolveNodeCap(nodeId, env)) return refuse('node-cap-reached');
+  const readRecord = (id) => {
+    for (const dir of pipelineDirs) {
+      const f = findRecordFile(dir, id);
+      if (f) return readJson(f);
+    }
+    return null;
+  };
+  if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) return refuse('hub-blocked');
+  const repoRoot = repoRootOf(record, pipelineDir, env);
+  const remoteUrl = readRemote(repoRoot);
+  if (requireRemote && !remoteUrl) return refuse('no-remote');
+  const stamped = leaseAndStamp(taskId, pipelineDir, claimant, { now, env });
+  if (!stamped.ok) return refuse(stamped.reason);
+  const { dependsOn, ...rest } = stamped.record;
+  const verifiedIds = Array.isArray(dependsOn) ? dependsOn.slice() : [];
+  const lent = { ...rest, leasedTo: claimant, dependsOnResolved: { ids: verifiedIds, checkedAt: now } };
+  return { task: lent, reason: null, lease: stamped.lease, repo: { root: repoRoot, remoteUrl }, skipped, heldSkips: 0 };
+}
+
+module.exports = { claimNext, claimNamed, isLendable, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
