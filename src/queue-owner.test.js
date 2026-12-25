@@ -102,6 +102,32 @@ test('update writes nothing while another process holds the move lock', async ()
   }
 });
 
+test('update does not recreate a record removed after it was found', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T23', { taskId: 'T23', title: 'a' });
+  const file = fileAt(p, 'pending', 'T23');
+  const realExists = fs.existsSync;
+  let removed = false;
+  // Remove the record between find() and the existence check inside replaceExisting.
+  fs.existsSync = (f) => {
+    if (!removed && path.resolve(String(f)) === path.resolve(file)) {
+      removed = true;
+      fs.rmSync(file, { force: true });
+    }
+    return realExists(f);
+  };
+  let r;
+  try {
+    r = update('T23', { title: 'b' }, { pipelineDir: p });
+  } finally {
+    fs.existsSync = realExists;
+  }
+  assert.equal(removed, true);
+  assert.equal(r.updated, false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(countCopies(p, 'T23'), 0);
+});
+
 test('record moved by another writer is not recreated at its old path', () => {
   const p = mkPipeline();
   put(p, 'pending', 'T1', { taskId: 'T1', title: 'a' });
@@ -267,4 +293,25 @@ test('a normal clash history entry has stage clash and a detail naming the set-a
   assert.equal(entry.stage, 'clash');
   assert.equal(typeof entry.detail, 'string');
   assert.ok(entry.detail.includes('Y.clash'));
+});
+
+test('update does not report success when the record vanishes before the write', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T30', { taskId: 'T30', title: 'a' });
+  const target = fileAt(p, 'pending', 'T30');
+  const realExists = fs.existsSync;
+  // Remove the record right after find() located it, just before replaceExisting checks it.
+  fs.existsSync = function (f) {
+    if (f === target && new Error().stack.includes('replaceExisting')) fs.rmSync(target, { force: true });
+    return realExists.apply(this, arguments);
+  };
+  let r;
+  try {
+    r = update('T30', { title: 'b' }, { pipelineDir: p });
+  } finally {
+    fs.existsSync = realExists;
+  }
+  assert.equal(r.updated, false);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(countCopies(p, 'T30'), 0);
 });
