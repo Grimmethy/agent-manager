@@ -259,11 +259,8 @@ async function arrive(d, state, { body, id, pipelineDir, remoteUrl }) {
   // real repo read-only, and agent-manager tasks from a week-old base). scripts/local-worker.sh drafts the task there when the path is a git checkout.
   if (ensured && typeof ensured.path === 'string' && ensured.path.trim()) record.nodeRepoPath = ensured.path.trim();
   else delete record.nodeRepoPath; // never a path from an earlier claim (or from wok's copy)
-  // A task the primary stamped for this node (an escalation, src/node-stamp-task.js) may have old copies here from an earlier attempt on this node; they would mark
-  // the new copy a dead duplicate, so they are archived first (held/stale-copies, nothing deleted).
-  if (body.task.pinnedWorker === id) {
-    try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
-  }
+  // Old copies of this task in terminal queues would mark the new lent copy a dead duplicate, so archive them first (held/stale-copies, nothing deleted). Runs for every task the registry lends, not only pinned ones.
+  try { d.archiveOldCopies(pipelineDir, body.task.id, d.log); } catch (e) { d.log(`node-pull: could not archive old copies of ${body.task.id}: ${e.message}`); }
   if (!d.writeAdhoc(pipelineDir, record)) {
     return failure(d, state, `task ${body.task.id} is already queued`);
   }
