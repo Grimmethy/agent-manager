@@ -373,6 +373,7 @@ async function redoUncoveredSplit(task, ctx, split) {
 }
 
 const { noSplitReason } = require('./no-split-correction.js');
+const { foldDraftSplit, isVerificationOnlyPiece } = require('./tests-only-fold.js');
 
 async function runPreliminaryDecomposeGate(task, ctx) {
   const preliminaryDecomposeEnabled = process.env.AGENT_MANAGER_PRELIMINARY_DECOMPOSE !== 'false';
@@ -436,8 +437,14 @@ async function runPreliminaryDecomposeGate(task, ctx) {
       appendHistoryEvent(task, 'needs-clarification', 'the size check cannot cut this request without a decision');
       return { succeeded: true, blocked: false, needsClarification: true };
     }
-    if (split && split.subTasks.length >= 2) {
-      const finalSplit = await redoUncoveredSplit(task, ctx, split);
+    // Tests-only pieces fold into the code piece they test BEFORE the split is counted (tests-only-fold.js, the same rule apply uses after review;
+    // a second fold changes nothing). One code piece left: the split is dropped and the task is built whole, tests included. Two or more: the reviewer is shown the folded pieces.
+    const folded = split ? foldDraftSplit(split.subTasks, isVerificationOnlyPiece) : null;
+    const foldedToOne = !!folded && folded.dropped > 0 && folded.pieces.length < 2;
+    if (foldedToOne) appendHistoryEvent(task, 'implement-started', 'split dropped: one code piece after folding its tests');
+    const pieces = folded && folded.dropped > 0 && !foldedToOne ? folded.pieces : (split ? split.subTasks : []);
+    if (!foldedToOne && split && pieces.length >= 2) {
+      const finalSplit = await redoUncoveredSplit(task, ctx, { ...split, subTasks: pieces });
       appendHistoryEvent(task, 'implement-started', `adhoc: preliminary size check -> decompose (${finalSplit.subTasks.length} pieces${units ? ', from the plan units' : ''})`);
       task.adhocResolution = 'decompose';
       task.subTaskProposals = finalSplit.subTasks;
