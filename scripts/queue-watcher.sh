@@ -556,32 +556,42 @@ while :; do
     # Iterate all pending .json files — null-delimited find for safety.
     now_seconds="$(date +%s)"
     processed_count=0
+    # Program starts per pass, whatever the number of pending tasks: this one mkdir, the find and sort below, and the date above. Nothing runs per task.
+    mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
 
-    while IFS= read -r -d '' file; do
-        [[ "$(wc -c < "$file" 2>/dev/null || echo 0)" -gt 0 ]] || continue
-        _created_at_raw="$(stat --format=%W "$file" 2>/dev/null \
-                          || stat -f %m "$file" 2>/dev/null \
-                          || echo "$now_seconds")"
-        age=$(( now_seconds - _created_at_raw ))
+    while IFS= read -r -d '' rec; do
+        # One record per file from find -printf: "<birth> <mtime> <size> <path>", NUL-terminated. Split with bash text operations only; the path is last, so spaces and newlines in it survive.
+        btime=${rec%% *}; rest=${rec#* }
+        mtime=${rest%% *}; rest=${rest#* }
+        size=${rest%% *}; file=${rest#* }
+        [[ "$size" -gt 0 ]] || continue
+        # Created time, as today's `stat --format=%W` gives it. A numeric birth time is used as it is, including 0: that is what that stat prints on a file system with no birth time, so those tasks stay stale, as before. A "-" or empty birth time means find cannot read it, so the modification time is used instead (the fallback the task names).
+        btime=${btime%%.*}
+        mtime=${mtime%%.*}
+        if [[ "$btime" =~ ^[0-9]+$ ]]; then created=$btime; else created=$mtime; fi
+        age=$(( now_seconds - created ))
+        name=${file##*/}
+        base=${name%.json}
 
         if [[ "$age" -gt ${ORC_STALE_SECS:-86400} ]]; then
             stale_count=$((stale_count + 1))
             # One line per task, written (and warned about) only when it is new or the record was replaced. The old code copied the whole record into a new file
             # named by its age on every tick (176149 files, 6.8 GB, 2026-12-14).
-            mkdir -p "$HOME_LOGS/stale" 2>/dev/null || true
-            _stale_report="$HOME_LOGS/stale/$(basename "$file" .json).txt"
-            _stale_line="created=${_created_at_raw} record=${file}"
-            if [[ "$(cat "$_stale_report" 2>/dev/null)" != "$_stale_line" ]]; then
+            _stale_report="$HOME_LOGS/stale/${base}.txt"
+            _stale_line="created=${created} record=${file}"
+            _old=""
+            if [[ -f "$_stale_report" ]]; then _old="$(<"$_stale_report")"; fi
+            if [[ "$_old" != "$_stale_line" ]]; then
                 printf '%s\n' "$_stale_line" >"$_stale_report"
                 printf '[watchdog] WARNING: %s is stale (%ds past threshold)\n' \
-                    "$(basename "$file")" "$age" >&2
+                    "$name" "$age" >&2
             fi
         else
+            # Healthy tasks are only counted; the tick result line carries the count, so there is no per-task "(ok)" line.
             processed_count=$((processed_count + 1))
-            printf '[watchdog] %s: %ds old (ok)\n' "$(basename "$file")" "$age" >&2
         fi
     done < <(find "${_pending_dir}" -maxdepth 1 -name '*.json' \! -empty -type f \
-                -print0 2>/dev/null | sort -z)    # -print0/sort -z: NUL-delimited throughout, matching the `read -r -d ''` loop below. Was plain `find | sort` (newline-delimited) feeding a NUL-delimited read -- with no NUL byte anywhere in the stream, `read -d ''` reads the ENTIRE piped output as one "line" on its first (and only) iteration, so $file became every filename joined by newlines, "$file" as a literal path never existed, `wc -c < "$file"` failed, and the loop body never ran for ANY real file, ever -- reproduced live 2026-08-14: this exact loop against 2 real dummy files still logged 0 iterations. Confirmed by every single watchdog tick this whole session logging "processed=0 stale=0" regardless of actual queue/pending/ contents.
+                -printf '%B@ %T@ %s %p\0' | sort -z)    # -printf/sort -z: NUL-delimited throughout, matching the `read -r -d ''` loop below. Was plain `find | sort` (newline-delimited) feeding a NUL-delimited read -- with no NUL byte anywhere in the stream, `read -d ''` reads the ENTIRE piped output as one "line" on its first (and only) iteration, so $file became every filename joined by newlines, "$file" as a literal path never existed, `wc -c < "$file"` failed, and the loop body never ran for ANY real file, ever -- reproduced live 2026-08-14: this exact loop against 2 real dummy files still logged 0 iterations. Confirmed by every single watchdog tick this whole session logging "processed=0 stale=0" regardless of actual queue/pending/ contents.
 
     printf '[watchdog] %s tick result: processed=%d stale=%d\n' \
         "${INSTANCE_ID}" "$processed_count" "$stale_count" >&2
