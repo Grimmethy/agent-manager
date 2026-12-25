@@ -1,0 +1,15 @@
+# Hand-written reproduction: git log -S for the checkFilePaths ref parameter returned
+# e9efdc50 ("Thread stacked branch ref into fact-checker existence check") as the likely
+# introducer, but git show was not run on it, so this fixture is hand-written. Pattern: checkFilePaths gains an optional
+# 4th `ref` parameter, and a new call site in the diff does not pass it.
+diff --git a/src/fact-checker.js b/src/fact-checker.js
+--- a/src/fact-checker.js
++++ b/src/fact-checker.js
+@@ -367,3 +367,3 @@ function checkFilePaths(text, repoRoot, extraRoots = []) {
+-function checkFilePaths(text, repoRoot, extraRoots = []) {
++function checkFilePaths(text, repoRoot, extraRoots = [], ref) {
+   return [];
+ }
+@@ -1460,2 +1460,3 @@ function runFactCheck(text) {
+   const found = [];
++  const extra = checkFilePaths(text, repoRoot);

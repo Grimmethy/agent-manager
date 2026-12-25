@@ -1,0 +1,11 @@
+# Hand-written reproduction: the stamp sites were located by reading src/blocked-drain.js:63
+# and src/blocked-task-classifiers.js:289 (the consumers). Pattern: a new site stamps
+# reviewInconclusive:true, which feeds a permanent hold if its consumer never re-rolls it.
+diff --git a/src/local-draft.js b/src/local-draft.js
+--- a/src/local-draft.js
++++ b/src/local-draft.js
+@@ -40,3 +40,4 @@ function stampDraftBlock(task, reason) {
+   task.blockedReason = reason;
++  task.reviewInconclusive = true;
+   return task;
+ }

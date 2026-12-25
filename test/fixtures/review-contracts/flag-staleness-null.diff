@@ -1,0 +1,21 @@
+# Hand-written reproduction, not a git-show-derived diff: the introducing commit was not
+# located in this pass. Pattern: buildStalenessAuditTask gains a `return null` path and a
+# caller reads .id on its result with no null check. The real caller at
+# src/task-sources.js:2281 is now guarded by `if (task === null)`, so the caller hunk below
+# is a synthetic unguarded caller reproducing the defect.
+diff --git a/src/staleness-audit.js b/src/staleness-audit.js
+--- a/src/staleness-audit.js
++++ b/src/staleness-audit.js
+@@ -409,6 +409,7 @@ function buildStalenessAuditTask(candidate, domain) {
+ function buildStalenessAuditTask(candidate, domain) {
+   const task = candidate.task;
++  if (!titleHasFileLineRef(task.title)) return null;
+   return { id: task.id, domain };
+ }
+diff --git a/src/task-sources.js b/src/task-sources.js
+--- a/src/task-sources.js
++++ b/src/task-sources.js
+@@ -2280,3 +2280,4 @@ function nextStalenessAuditTask(candidates, coverage) {
+   const picked = candidates[0];
++  if (taskIdExistsInQueue(buildStalenessAuditTask(picked, defaultDomain).id)) continue;
+   const task = buildStalenessAuditTask(picked, defaultDomain);

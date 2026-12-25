@@ -1,0 +1,12 @@
+# Hand-written reproduction: git log -S for isEditMode returned no commits, so the introducing
+# commit is not in history. Pattern: a HUB0111 editMode guard that reads task.options.editMode
+# with no writer for that field.
+diff --git a/src/review-mode.js b/src/review-mode.js
+--- a/src/review-mode.js
++++ b/src/review-mode.js
+@@ -1,2 +1,6 @@ module.exports = {};
++function isEditMode(task) {
++  return Boolean(task.options && task.options.editMode);
++}
++
+ module.exports = {};
