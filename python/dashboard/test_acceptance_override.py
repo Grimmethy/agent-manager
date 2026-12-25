@@ -151,6 +151,39 @@ class AcceptanceOverrideRouteTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self._assert_replaced(json.loads(p.read_text(encoding="utf-8")))
 
+    def test_amend_text_only_with_stored_list_reports_kept(self):
+        p = self._write_task("blocked", "t-kept-1", OLD)
+        r = self._amend("blocked", "t-kept-1", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        body = r.get_json()
+        self.assertEqual(body["acceptanceKept"], OLD)
+        self.assertIn("still decides", body["acceptanceKeptNote"])
+        rec = json.loads(self._find("t-kept-1").read_text(encoding="utf-8"))
+        self.assertEqual(rec["promptContext"]["acceptanceCriteria"], OLD)
+        self.assertEqual(rec["promptContext"]["rawText"], "new text")
+        self.assertIn("acceptance list kept", [h.get("acceptance") for h in rec["history"]])
+
+    def test_amend_text_with_new_list_reports_replaced_not_kept(self):
+        self._write_task("blocked", "t-repl-1", OLD)
+        r = self._amend("blocked", "t-repl-1", {"rawText": "new text", "reason": REASON, "acceptanceCriteria": NEW})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertNotIn("acceptanceKept", r.get_json())
+        rec = json.loads(self._find("t-repl-1").read_text(encoding="utf-8"))
+        self.assertEqual(rec["promptContext"]["acceptanceCriteria"], NEW)
+        accs = [h.get("acceptance") for h in rec["history"]]
+        self.assertIn("acceptance list replaced", accs)
+        self.assertNotIn("acceptance list kept", accs)
+
+    def test_amend_text_only_without_stored_list_unchanged(self):
+        self._write_task("blocked", "t-none-1", [])
+        r = self._amend("blocked", "t-none-1", {"rawText": "new text", "reason": REASON})
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertNotIn("acceptanceKept", r.get_json())
+        rec = json.loads(self._find("t-none-1").read_text(encoding="utf-8"))
+        accs = [h.get("acceptance") for h in rec["history"]]
+        self.assertNotIn("acceptance list kept", accs)
+        self.assertNotIn("acceptance list replaced", accs)
+
     # --- answer route ---
 
     def test_answer_replaces_list_and_keeps_old(self):
