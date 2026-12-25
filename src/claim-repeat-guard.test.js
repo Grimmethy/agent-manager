@@ -201,6 +201,27 @@ test('three rounds of draft-started, blocked, then an automatic requeue (detail 
   assert.deepEqual([r.trip, r.count], [true, 3]);
 });
 
+test('a node question (node-stop-received) then its answer resets the count', (t) => {
+  const r = claimRun(t, 'T-40', [['draft-started', { stage: 'node-stop-received', detail: 'which branch to use?' }], ['needs-clarification-resolved'], []]);
+  assert.deepEqual([r.trip, r.count], [false, 1]);
+});
+
+test('a node question with no answer still trips at the third claim', (t) => {
+  const r = claimRun(t, 'T-41', [['draft-started', { stage: 'node-stop-received', detail: 'which branch to use?' }], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('the same node question answered again does not restart the count', (t) => {
+  const stop = { stage: 'node-stop-received', detail: 'which branch to use?' };
+  const r = claimRun(t, 'T-42', [[stop], ['needs-clarification-resolved'], [stop], ['needs-clarification-resolved'], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
+test('a node-blocked entry between claims does not clear the earlier claims', (t) => {
+  const r = claimRun(t, 'T-43', [['draft-started', { stage: 'node-blocked', detail: 'grimm' }], [], []]);
+  assert.deepEqual([r.trip, r.count], [true, 3]);
+});
+
 test('a needs-clarification stop then needs-clarification-resolved resets the count', (t) => {
   const r = claimRun(t, 'T-17', [['draft-started', 'needs-clarification'], ['needs-clarification-resolved'], []]);
   assert.deepEqual([r.trip, r.count], [false, 1]);
