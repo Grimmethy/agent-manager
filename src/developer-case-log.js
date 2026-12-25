@@ -9,6 +9,7 @@
 // logDeveloperCase is called, reads happen only in the CLI.
 //
 // CLI: node src/developer-case-log.js [days] [--json]
+//      node src/developer-case-log.js --line <pipelineDir>...   one line over all these projects (the Workers tab, GET /api/developer-cases)
 
 const fs = require('fs');
 const path = require('path');
@@ -106,7 +107,7 @@ function countSolves(entries) {
   return counts;
 }
 
-// One line for the Pipeline strip: solved/total overall, then each level (always shown) and unknown (when present).
+// One line for the Workers tab: solved/total overall, then each level (always shown) and unknown (when present).
 function formatSolveRateLine(counts) {
   const c = counts || {};
   const total = c.total || 0;
@@ -123,6 +124,11 @@ function formatSolveRateLine(counts) {
   return parts.join(' · ');
 }
 
+// The same line over several projects: a case is logged in the pipeline folder of its task's project.
+function solveRateLineFor(pipelineDirs) {
+  return formatSolveRateLine(countSolves([...new Set(pipelineDirs)].flatMap((d) => readDeveloperCaseLog(d).entries)));
+}
+
 function printRows(title, rows) {
   console.log(title);
   const sorted = Object.entries(rows).sort((a, b) => b[1].total - a[1].total);
@@ -133,10 +139,12 @@ function printRows(title, rows) {
 
 module.exports = {
   DEVELOPER_CASES_ENV, AUDIT_FILENAME, FIELDS, LEVELS, isDeveloperCaseLogEnabled, developerCaseAuditPath,
-  logDeveloperCase, readDeveloperCaseLog, countSolves, formatSolveRateLine,
+  logDeveloperCase, readDeveloperCaseLog, countSolves, formatSolveRateLine, solveRateLineFor,
 };
 
-if (require.main === module) {
+if (require.main === module && process.argv[2] === '--line') {
+  console.log(solveRateLineFor(process.argv.slice(3)));
+} else if (require.main === module) {
   const dayArg = process.argv.slice(2).find((a) => /^\d+$/.test(a));
   const days = dayArg ? Number(dayArg) : null;
   const { entries, malformed } = readDeveloperCaseLog(defaultPipelineDir(), { days });

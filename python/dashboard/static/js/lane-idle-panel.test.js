@@ -74,3 +74,32 @@ test('lane names are escaped', () => {
   assert.doesNotMatch(html, /<b>x/);
   assert.match(html, /&lt;b&gt;x/);
 });
+
+const casesHtml = (state) => { const ctx = load(); ctx.s = state; return vm.runInContext('buildDeveloperCasesHtml(s)', ctx); };
+
+test('developer solve rate: the line as given, escaped; no cases says which setting opens them; a failure says so', () => {
+  assert.match(casesHtml({ line: 'Developer cases 3/5 solved · design-gap 0/1' }), />Developer cases 3\/5 solved · design-gap 0\/1<\/div>$/);
+  assert.match(casesHtml({ line: 'Developer cases: none logged' }), /none logged \(a case is opened only when AGENT_MANAGER_DEVELOPER_TURNS is dry-run or on\)/);
+  assert.match(casesHtml({ error: '<b>x' }), /could not be read \(&lt;b&gt;x\)/);
+  assert.match(casesHtml(null), /checking/);
+});
+
+test('refreshDeveloperCasesLine fetches once, fills the line on the page and is kept for the next redraw', async () => {
+  const ctx = load(); const calls = []; const el = { outerHTML: '' };
+  ctx.fetchJson = async (u) => { calls.push(u); return { line: 'Developer cases 1/1 solved' }; };
+  ctx.document = { getElementById: (id) => (id === 'developer-cases-line' ? el : null) };
+  await vm.runInContext('refreshDeveloperCasesLine()', ctx);
+  assert.deepEqual(calls, ['/api/developer-cases']);
+  assert.match(el.outerHTML, /1\/1 solved/);
+  assert.match(vm.runInContext('renderDeveloperCasesLine()', ctx), /1\/1 solved/);
+  ctx.fetchJson = async () => { throw new Error('timed out'); };
+  await vm.runInContext('refreshDeveloperCasesLine()', ctx);
+  assert.match(el.outerHTML, /could not be read \(timed out\)/);
+});
+
+test('the Workers tab shows the line and fetches it only when the tab is opened, not on the poll', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
+  assert.match(src, /if \(!isPoll && typeof refreshDeveloperCasesLine === 'function'\) refreshDeveloperCasesLine\(\);/);
+  assert.equal(src.match(/refreshDeveloperCasesLine\(\)/g).length, 1);
+  assert.match(src, /\? renderDeveloperCasesLine\(\) : ''/);
+});
