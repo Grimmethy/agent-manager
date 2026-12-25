@@ -80,7 +80,7 @@ test('429 retry: fails after maxAttempts exhausted', async () => {
       () => postJson(url, { model: 'test' }, 5000),
       (err) => err.statusCode === 429
     );
-    assert.strictEqual(callCount, 5, `expected 5 calls (MAX_429_ATTEMPTS), got ${callCount}`);
+    assert.strictEqual(callCount, 4, `expected 4 calls (1 + MAX_RATE_LIMIT_RETRIES=3 retries), got ${callCount}`);
   } finally {
     await stopMockServer({ server });
   }
@@ -128,12 +128,13 @@ test('429 retry: measures backoff delays (first delay ~1s, second ~2s)', async (
     const result = await postJson(url, { model: 'test' }, 10000);
     const elapsed = Date.now() - start;
     assert.deepStrictEqual(result, { success: true });
-    // First backoff: 1s, second: 2s. Total minimum ~3s (plus network overhead).
-    assert.ok(elapsed >= 2500, `expected at least 2.5s elapsed, got ${elapsed}ms`);
-    // Check that the delays are increasing (exponential backoff).
+    // Fixed RATE_LIMIT_WAIT_MS (2000ms) before each retry, two retries here: total minimum ~4s.
+    assert.ok(elapsed >= 3800, `expected at least 3.8s elapsed, got ${elapsed}ms`);
+    // Fixed wait: both gaps are about 2s, not growing.
     const delay1 = timestamps[1] - timestamps[0];
     const delay2 = timestamps[2] - timestamps[1];
-    assert.ok(delay2 > delay1, `expected exponential backoff: delay2 (${delay2}ms) > delay1 (${delay1}ms)`);
+    assert.ok(delay1 >= 1900 && delay2 >= 1900, `expected ~2000ms waits, got ${delay1}ms and ${delay2}ms`);
+    assert.ok(Math.abs(delay2 - delay1) < 500, `expected a fixed wait: delay1 ${delay1}ms, delay2 ${delay2}ms`);
   } finally {
     await stopMockServer({ server });
   }
