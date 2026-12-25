@@ -449,6 +449,12 @@ function getConfig() {
     approvalModeOverrides, defaultApprovalMode,
     taskTierOverrides,
     reviewMockSeamCheck: process.env.AGENT_MANAGER_REVIEW_MOCK_SEAM_CHECK || 'advisory',
+    models: {
+      local: process.env.LOCAL_MODEL || undefined,
+      ollamaUrl: process.env.OLLAMA_URL || 'http://localhost:11434',
+      claude: process.env.CLAUDE_MODEL || 'sonnet',
+      statsDbPath: process.env.AGENT_MANAGER_MODEL_STATS_DB_PATH || path.join(pipelineDir, 'model-stats.db'),
+    },
   };
 }
 
