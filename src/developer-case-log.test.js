@@ -139,3 +139,15 @@ test('CLI --json prints total and per-level counts', () => {
   assert.equal(counts.byLevel['design-gap'].solved, 1);
   assert.equal(counts.malformed, 0);
 });
+
+test('CLI --line prints one line over several projects: each folder counted once, a folder without a log counts nothing', () => {
+  const [a, b, empty] = [tmpDir(), tmpDir(), tmpDir()];
+  withEnv(undefined, () => {
+    log.logDeveloperCase({ type: 'case', taskId: 't1', level: 'feature-developer', outcome: 'solved' }, a);
+    log.logDeveloperCase({ type: 'case', taskId: 't2', level: 'feature-developer', outcome: 'passed-up' }, b);
+    log.logDeveloperCase({ type: 'case', taskId: 't3', level: 'general-developer', outcome: 'solved' }, b);
+  });
+  const run = (...dirs) => execFileSync(process.execPath, [path.join(__dirname, 'developer-case-log.js'), '--line', ...dirs], { encoding: 'utf8' });
+  assert.equal(run(a, b, empty, a), 'Developer cases 2/3 solved · feature-developer 1/2 · general-developer 1/1 · design-gap 0/0\n');
+  assert.equal(run(empty), 'Developer cases: none logged\n');
+});
