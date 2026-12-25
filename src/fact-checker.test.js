@@ -744,6 +744,25 @@ test('checkGroundedValues does not flag a namespace import bound under a new nam
   assert.deepEqual(brief(flags), []);
 });
 
+// Mutant-kill tests (SAW 2026-12-23): each pins one branch of the rename rule so a weakened regex fails here.
+
+test('a rename pattern with no = after the braces declares nothing (const { KEY: A_B } with no =)', () => {
+  assert.deepEqual(flagsFor('+const { KEY: A_B };'), ['A_B']);
+});
+
+test('a rename pattern followed by == is a comparison, not a declaration (const { KEY: A_B } == x)', () => {
+  assert.deepEqual(flagsFor('+const { KEY: A_B } == x;'), ['A_B']);
+});
+
+test('an import rename with no from clause declares nothing (import { x as A_B } without from)', () => {
+  assert.deepEqual(flagsFor("+import { x as A_B } 'mod';"), ['A_B']);
+});
+
+test('a renamed part must match to its end: trailing junk or a default value does not declare the name', () => {
+  assert.ok(flagsFor('+const { KEY: A_B junk } = x;').includes('A_B'));
+  assert.ok(flagsFor('+const { K: A_B = 1 } = x;').includes('A_B'));
+});
+
 test('extractNewlyDeclaredIdentifiers does not return a property name (PROP_NAME in const { PROP_NAME: local } = x)', () => {
   const { extractNewlyDeclaredIdentifiers } = require('./fact-checker.js');
   const text = '+const { PROP_NAME: local } = require("./m.js");';
