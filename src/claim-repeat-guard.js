@@ -47,7 +47,8 @@ function writeLedger(pipelineDir, ledger) {
 }
 
 const FINISHED_REVIEW_STAGES = ['approved', 'needs-work', 'blocked'];
-const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop'];
+// node-stop-received is a node's question (src/package-intake-server.js); node-blocked is left out on purpose: it brings nothing new.
+const STOP_STAGES = ['blocked', 'needs-clarification', 'prerequisite-stop', 'node-stop-received'];
 // The detail the guard writes on its own blocked entry; that entry never finishes a claim.
 const GUARD_DETAIL = 'claim-repeat-guard';
 
