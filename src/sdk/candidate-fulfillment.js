@@ -59,7 +59,6 @@ const MIN_ANCHOR_SYMBOL_CHARS = 4;
 // candidates write the same way: they quote the actual code symbol or snippet they're
 // pointing at ("the `catch (e)` block", "`taskIdExistsInQueue`"), not just a description
 // of it.
-const QUOTED_SYMBOL_RE = /`([^`]{3,80})`/g;
 
 // 2026-08-27 (Grimmethy: "we should be looking for code content instead of the line
 // itself"): a `Snippet:` field, when present, is a deterministic pass-through of the
@@ -92,7 +91,6 @@ const SNIPPET_FIELD_RE = /^Snippet:\s*\n```\n([\s\S]*?)\n```/m;
 // fail). Takes the FIRST number after "line"/"lines" -- a range's start is close enough
 // to center a window on, and matches this doc format's own convention of citing the
 // start of a block ("lines 1255-1270" for a try, "line 1271" for its catch).
-const LINE_CITATION_RE = /\blines?\s+(\d+)/i;
 
 // 2026-08-27 (Grimmethy, investigating a fresh round of blocked observability_fix/
 // arch_review tasks after the AC-3 grounding-staleness fix): a flat truncation from byte 0
