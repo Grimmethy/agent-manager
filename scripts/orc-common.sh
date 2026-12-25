@@ -75,10 +75,9 @@ if [[ -z "$SNAPSHOT_FILE" ]]; then
   done
 fi
 if [[ -z "$SNAPSHOT_FILE" ]]; then
-  if [ -z "${INSTANCE_ID:-}" ]; then
-    INSTANCE_ID="${AGENT_MANAGER_INSTANCE_ID:-unknown}"
-  fi
-  SNAPSHOT_FILE="/dev/shm/agent-manager-queue-tick-${INSTANCE_ID}.json"
+  # INSTANCE_ID may already be readonly (set by local-worker.sh / review-runner.sh), so this block only reads it, never assigns it.
+  snapshot_name="${INSTANCE_ID:-${AGENT_MANAGER_INSTANCE_ID:-unknown}}"
+  SNAPSHOT_FILE="/dev/shm/agent-manager-queue-tick-${snapshot_name}.json"
 fi
 
 # agent-manager-common.sh's functions (write_heartbeat_file, write_task_json, etc.) require
