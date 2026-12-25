@@ -331,3 +331,39 @@ test('P-2: a section-only answer after a send-back gets the P-2 line on the appe
   assert.match(task.planResponse, /^P-2: JavaScript, because this repo is JavaScript/m);
   assert.deepEqual(task.plan.principles.map((p) => p.id).sort(), ['P-1', 'P-2']);
 });
+
+// Fresh repo folders for the P-2 language tests: one with a JavaScript manifest, one with no manifest at all.
+const lineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-principles-lang-'));
+after(() => fs.rmSync(lineDir, { recursive: true, force: true }));
+const jsRepo = path.join(lineDir, 'js-repo');
+const bareRepo = path.join(lineDir, 'bare-repo');
+fs.mkdirSync(jsRepo);
+fs.mkdirSync(bareRepo);
+fs.writeFileSync(path.join(jsRepo, 'package.json'), '{}');
+
+test('P-2 line: a plan that already answers P-2 is returned unchanged, even when it names a new .js module', () => {
+  const { ensureP2Line } = require('./plan-principles.js');
+  const plan = `${NEW_JS_STEPS}\n## Principles\nP-1: the file change wakes it\nP-2: JavaScript, because this repo is JavaScript\n\nCRITERIA:\n- the test passes\n`;
+  const out = ensureP2Line(plan, { repoRoot: jsRepo, knownIds: ['P-1', 'P-2'] });
+  assert.equal(out.added, false);
+  assert.equal(out.text, plan);
+});
+
+test('P-2 line: a JavaScript module in a JavaScript repo says "this repo is JavaScript"; a Python module says the existing code is JavaScript', () => {
+  const { ensureP2Line } = require('./plan-principles.js');
+  const js = ensureP2Line(NEW_JS_PLAN, { repoRoot: jsRepo, knownIds: ['P-1', 'P-2'] });
+  assert.equal(js.added, true);
+  assert.match(js.text, /^P-2: JavaScript, because this repo is JavaScript \(new module: src\/widget-cache\.js\)$/m);
+  const py = '1. Create tools/new_tool.py that prints the value.\n2. Add a focused test that runs it.\n3. Run the test module and confirm both cases pass.\n\n## Principles\nP-1: the file change wakes it\nnot applicable: P-2\n\nCRITERIA:\n- the test passes\n';
+  const out = ensureP2Line(py, { repoRoot: jsRepo, knownIds: ['P-1', 'P-2'] });
+  assert.equal(out.added, true);
+  assert.match(out.text, /^P-2: Python, because the repo's existing code is JavaScript \(new module: tools\/new_tool\.py\)$/m);
+});
+
+test('P-2 line: with no repo manifest, a JavaScript module is said to be in a JavaScript repo', () => {
+  const { ensureP2Line } = require('./plan-principles.js');
+  const plan = '1. Create src/new-widget.js with the cache update.\n2. Add a focused test for it.\n3. Run the test module and confirm both cases pass.\n\n## Principles\nP-1: the file change wakes it\nnot applicable: P-2\n\nCRITERIA:\n- the test passes\n';
+  const out = ensureP2Line(plan, { repoRoot: bareRepo, knownIds: ['P-1', 'P-2'] });
+  assert.equal(out.added, true);
+  assert.equal(out.text.split('\n').find((l) => l.startsWith('P-2: ')), 'P-2: JavaScript, because this repo is JavaScript (new module: src/new-widget.js)');
+});
