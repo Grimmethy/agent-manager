@@ -615,3 +615,125 @@ test('a claim whose connection is already closed lends nothing', async () => {
     assert.equal(claims.length, 1, 'a later claim from the same node is served');
   } finally { await s.close(); }
 });
+
+test('a dispatch-node heartbeat writes the real blockedReason and carried fields from blockedDetails', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1', 't2'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => null,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3'],
+      blocked: ['t1', 't2'],
+      blockedDetails: [
+        { id: 't1', blockedReason: 'waiting on model', priorPartialDiff: 'diff-abc', agenticContinuationNote: 'note1', agenticContinuationCount: 2, isAgenticContinuation: true },
+        { id: 't99', blockedReason: 'ignored', priorPartialDiff: 'diff-x' },
+      ],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'waiting on model', detail: { priorPartialDiff: 'diff-abc', agenticContinuationNote: 'note1', agenticContinuationCount: 2, isAgenticContinuation: true } },
+      { pipelineDirs: [], taskId: 't2', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node heartbeat falls back to the fixed reason when blockedDetails is absent', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => null,
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      state: 'up',
+      load: 0,
+      freeRamGb: 8,
+      paused: false,
+      inFlight: ['t3'],
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node claim writes the real blockedReason and carried fields from blockedDetails', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => ({ task: { id: 't2' }, lease: { taskId: 't2', nodeId: 'grimm' }, repo: { root: '/pipes/a', remoteUrl: 'git@example.test:x/y.git' } }),
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      task: 't2',
+      inflight: ['t3'],
+      blocked: ['t1'],
+      blockedDetails: [
+        { id: 't1', blockedReason: 'waiting on reviewer', priorPartialDiff: 'diff-xyz', agenticContinuationNote: 'note2', agenticContinuationCount: 1, isAgenticContinuation: false },
+      ],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'waiting on reviewer', detail: { priorPartialDiff: 'diff-xyz', agenticContinuationNote: 'note2', agenticContinuationCount: 1, isAgenticContinuation: false } },
+    ]);
+  } finally { await s.close(); }
+});
+
+test('a dispatch-node claim falls back to the fixed reason when blockedDetails is absent', async () => {
+  const blocked = [];
+  const s = await start({
+    env: { AGENT_MANAGER_NODE_DISPATCH: 'grimm' },
+    server: {
+      releaseUnheldNodeClaims: () => ['t1'],
+      applyNodeBlock: (args) => { blocked.push(args); return []; },
+      claimNext: () => ({ task: { id: 't2' }, lease: { taskId: 't2', nodeId: 'grimm' }, repo: { root: '/pipes/a', remoteUrl: 'git@example.test:x/y.git' } }),
+      recordEvent: () => {},
+      leaseFor: () => ({ taskId: 't', nodeId: 'grimm' }),
+      returnLease: () => true,
+    },
+  });
+  try {
+    const r = await s.post({
+      id: 'grimm',
+      task: 't2',
+      inflight: ['t3'],
+      blocked: ['t1'],
+    }, s.auth);
+    assert.equal(r.status, 200);
+    assert.deepEqual(blocked, [
+      { pipelineDirs: [], taskId: 't1', nodeId: 'grimm', reason: 'blocked on the node' },
+    ]);
+  } finally { await s.close(); }
+});
