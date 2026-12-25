@@ -34,6 +34,7 @@ test('decide: closes only when every named path is a create target and all of th
   assert.match(withOther.reason, /names other paths that may still need work: src\/b\.js/);
   assert.equal(decide('Fix the bug in src/a.js', onBase('src/a.js')).close, false, 'a fix is not a create');
   assert.equal(decide('', onBase()).close, false);
+  assert.equal(decide('Create src/only.js', onBase()).close, false, 'the only path is a create target absent from the base');
 });
 
 test('baseReader asks git for origin/master or origin/main and lists a path exactly', () => {
