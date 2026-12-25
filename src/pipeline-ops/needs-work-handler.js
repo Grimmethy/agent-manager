@@ -18,7 +18,10 @@ const MAX_RETRIES = 3;
 
 // Handles a single needs-work task. Returns a result object indicating what
 // happened (retried, merged, or blocked).
-async function handleNeedsWork({ taskId, claim, node, env = process.env }) {
+async function handleNeedsWork({ taskId, claim, node, env = process.env, deps = {} }) {
+  // Injection seam for tests; production callers pass no deps and get the stubs below.
+  const apply = deps.applySuggestedChanges || applySuggestedChanges;
+  const verify = deps.runVerification || runVerification;
   // Gate: only review-capable nodes run the full pipeline.
   if (!isReviewCapable(node.id, env)) {
     return { action: 'handoff', reason: 'node not review-capable' };
@@ -42,13 +45,13 @@ async function handleNeedsWork({ taskId, claim, node, env = process.env }) {
   // Apply changes to the working branch (caller must provide applyChanges).
   // This is a placeholder; the actual implementation would use the atomizer
   // or diff-applier from the node's working directory.
-  const applied = await applySuggestedChanges(claim.workingBranch, bestReview.suggestedChanges);
+  const applied = await apply(claim.workingBranch, bestReview.suggestedChanges);
   if (!applied.success) {
     return { action: 'retry', reason: 'apply failed', retryCount: retryCount + 1 };
   }
 
   // Re-run verification.
-  const verified = await runVerification(claim.workingBranch, env);
+  const verified = await verify(claim.workingBranch, env);
   if (verified.success) {
     return { action: 'merge', reason: 'verification passed' };
   }
