@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { recheckAbandoned, loadState } = require('./abandoned-recheck.js');
+const { recheckAbandoned, loadState, scanForAbandoned } = require('./abandoned-recheck.js');
 const { recordBranchRemoval } = require('./branch-removal-ledger.js');
 
 const BR = 'agent/decompose-hub-1791297583352';
@@ -107,4 +107,38 @@ test('no repo or ctx -> nothing happens; later runs rescan only files touched si
   put(d, abandoned('a2'));
   run(d, gitFor(), { now: NOW + 8 * 3600 * 1000 });
   assert.ok(loadState(d).abandoned.includes('a2'));
+});
+
+// An unreadable (non-missing) record: a directory at the record path makes readFileSync fail with EISDIR, which works even as root.
+test('criterion 1: scanForAbandoned keeps a tracked id whose record path cannot be read', () => {
+  const d = pipeline();
+  const doneDir = path.join(d, 'queue', 'done');
+  fs.mkdirSync(path.join(doneDir, 'U1.json'));
+  const st = { scannedAtMs: 0, abandoned: ['U1'], checked: {} };
+  assert.equal(scanForAbandoned(doneDir, st).ok, true);
+  assert.ok(st.abandoned.includes('U1'));
+});
+
+test('criterion 2: recheckAbandoned keeps an unreadable id, does not count it as rechecked, and stamps checked', () => {
+  const d = pipeline();
+  fs.mkdirSync(path.join(d, 'queue', 'done', 'U2.json'));
+  fs.writeFileSync(path.join(d, 'queue', 'abandoned-recheck-state.json'), JSON.stringify({ scannedAtMs: NOW, abandoned: ['U2'], checked: {} }));
+  const out = run(d, gitFor());
+  assert.equal(out.rechecked, 0);
+  const st = loadState(d);
+  assert.ok(st.abandoned.includes('U2'));
+  assert.ok(st.checked['U2']);
+});
+
+test('criterion 3: once the path holds a readable non-abandoned record, the next scan removes the id', () => {
+  const d = pipeline();
+  const doneDir = path.join(d, 'queue', 'done');
+  fs.mkdirSync(path.join(doneDir, 'U3.json'));
+  const st = { scannedAtMs: 0, abandoned: ['U3'], checked: {} };
+  scanForAbandoned(doneDir, st);
+  assert.ok(st.abandoned.includes('U3'));
+  fs.rmSync(path.join(doneDir, 'U3.json'), { recursive: true, force: true });
+  put(d, { ...abandoned('U3'), terminalDisposition: 'merged' });
+  scanForAbandoned(doneDir, st);
+  assert.ok(!st.abandoned.includes('U3'));
 });
