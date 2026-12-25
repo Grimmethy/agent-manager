@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { recheckAbandoned, loadState, scanForAbandoned } = require('./abandoned-recheck.js');
+const { recheckAbandoned, loadState, scanForAbandoned, readJsonResult } = require('./abandoned-recheck.js');
 const { recordBranchRemoval } = require('./branch-removal-ledger.js');
 
 const BR = 'agent/decompose-hub-1791297583352';
@@ -141,4 +141,20 @@ test('criterion 3: once the path holds a readable non-abandoned record, the next
   put(d, { ...abandoned('U3'), terminalDisposition: 'merged' });
   scanForAbandoned(doneDir, st);
   assert.ok(!st.abandoned.includes('U3'));
+});
+
+
+// readJsonResult's unreadable branch must carry the underlying error's message as a string, and a missing file must be kind 'missing'.
+test('readJsonResult: an unreadable (not missing) record reports its error as a message string; a missing file is kind missing', () => {
+  const d = pipeline();
+  const dirAsRecord = path.join(d, 'queue', 'done', 'E1.json');
+  fs.mkdirSync(dirAsRecord);
+  let expected;
+  try { fs.readFileSync(dirAsRecord, 'utf8'); } catch (e) { expected = e.message; }
+  assert.equal(typeof expected, 'string', 'the directory fixture must make readFileSync throw');
+  const r = readJsonResult(dirAsRecord);
+  assert.equal(r.kind, 'unreadable');
+  assert.equal(typeof r.error, 'string', 'error must be the message string, not the Error object');
+  assert.equal(r.error, expected);
+  assert.deepEqual(readJsonResult(path.join(d, 'queue', 'done', 'missing.json')), { kind: 'missing' });
 });

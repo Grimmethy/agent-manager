@@ -131,4 +131,4 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   return out;
 }
 
-module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, TTL_MS };
+module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, readJsonResult, TTL_MS };
