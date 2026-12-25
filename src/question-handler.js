@@ -26,6 +26,8 @@ const questions = require('./question.js');
 const { KINDS, NEVER_AUTO, classifyQuestion } = require('./grill/question-kinds.js');
 const { isTrusted, recordCheck } = require('./question-trust.js');
 const { ACTIONS, takeAction } = require('./manager-action.js');
+const { decideByRule } = require('./stall-rules.js');
+const { ruleFacts } = require('./stall-rule-facts.js');
 
 const OWNER = 'owner';
 const OTHER_KIND = 'other';
@@ -283,6 +285,8 @@ async function actOnStalled(task, stalled, reply, wanted, ctx, project, by) {
 
 // FF-45: a 'leave' is an attempt too: the dev manager judged the task fine and it stalled again, so it counts toward the two-attempt limit.
 const ATTEMPT_STAGES = ['manager-action', 'manager-action-left-alone'];
+// FF-3: a rule-settled stall writes a history entry whose detail starts with '<holder> (rule: '. It is not an attempt and does not count toward the limit.
+const RULE_DETAIL = /^[\w-]+ \(rule: /;
 
 // FF-45: the attempts the dev manager made on this stalled task since its last merge, read from the record's history (FF-39). Returns { attempts } or { error }.
 async function attemptsSinceMerge(stalled, ctx, project) {
@@ -298,7 +302,7 @@ async function attemptsSinceMerge(stalled, ctx, project) {
   if (!Array.isArray(history)) return { error: 'the record has no history list' };
   let start = 0;
   history.forEach((e, i) => { if (e && e.stage === 'merged') start = i + 1; });
-  return { attempts: history.slice(start).filter((e) => e && ATTEMPT_STAGES.includes(e.stage)) };
+  return { attempts: history.slice(start).filter((e) => e && ATTEMPT_STAGES.includes(e.stage) && !RULE_DETAIL.test(String(e.detail || ''))) };
 }
 
 // FF-45: the earlier attempts and how the stall went on, for the prompt of a second read or the CEO's question.
@@ -315,6 +319,32 @@ function recordUsage(task, model, usage) {
   (task.question.usageLog = task.question.usageLog || []).push(entry);
 }
 
+// FF-3: the plain rules judge a stalled dev-manager question before any model is called. Returns the outcome of actOnStalled, or null when no rule fits or the facts or a rule threw (the reason goes on the question's history).
+async function settleByRule(task, stalled, ctx, project) {
+  let decision;
+  try {
+    const find = ctx.find || require('./queue-owner.js').find;
+    const loc = await find(stalled.id, { pipelineDir: project.pipelineDir });
+    const { isDependencySatisfied } = require('./task-sources.js');
+    const facts = (ctx.ruleFacts || ruleFacts)({
+      record: loc && loc.data,
+      folder: loc && loc.state,
+      stalled,
+      askedAt: task.createdAt,
+      dependencyMerged: (id) => isDependencySatisfied(project.pipelineDir, id),
+    });
+    decision = decideByRule(facts);
+  } catch (e) {
+    appendHistoryEvent(task, 'question-rule-failed', String((e && e.message) || e).slice(0, 200));
+    return null;
+  }
+  if (!decision) return null;
+  const ruleText = `rule ${decision.rule}: ${decision.reason}`;
+  const reply = { kind: OTHER_KIND, action: 'answer', answer: ruleText, basis: ruleText, evidence: ruleText };
+  const by = `${task.question.holder} (rule: ${decision.rule})`;
+  return actOnStalled(task, stalled, reply, { action: decision.action, text: '', reason: decision.reason }, ctx, project, by);
+}
+
 async function readStalledQuestion(task, stalled, ctx, page, references) {
   const q = task.question;
   const defaultModel = process.env.STALLED_CRITICAL_MODEL || 'sonnet';
@@ -328,6 +358,11 @@ async function readStalledQuestion(task, stalled, ctx, page, references) {
     attempts = read.attempts;
   }
   if (attempts.length >= 2) return stalledUp(task, `${q.holder} (${defaultModel})`, 'stalled again after two manager actions', triedText(attempts, stalled));
+  // FF-3: the plain rules go first for a dev manager's stall; a null result (no rule fits, or a rule threw) takes the model read below.
+  if (q.holder === 'dev-manager') {
+    const ruled = await settleByRule(task, stalled, ctx, project);
+    if (ruled !== null) return ruled;
+  }
   const model = attempts.length === 1 ? (process.env.STALLED_CRITICAL_BACKUP_MODEL || 'opus') : defaultModel;
   const by = `${q.holder} (${model})`;
   const queueDir = path.join(project.pipelineDir, 'queue');
