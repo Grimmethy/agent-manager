@@ -111,6 +111,51 @@ test('a spent budget after the announced reset time is a new episode with its ow
   assert.equal(fs.readFileSync(path.join(dir, 'state', 'hits.jsonl'), 'utf8').trim().split('\n').length, 2);
 });
 
+test('a stored episode whose announced reset time has already passed starts a new episode', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ resetsAt: new Date(T0 - 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+});
+
+test('a stored episode with an unparseable reset time does not suppress a new episode', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ resetsAt: 'not a date' }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+});
+
+test('a stored episode still inside its announced window suppresses a second record', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ resetsAt: new Date(T0 + 60 * 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), false);
+  assert.equal(fs.existsSync(path.join(dir, 'state', 'hits.jsonl')), false);
+});
+
+test('an episode whose announced reset time has passed is over: a spent budget then starts a new episode', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ startedAt: '2026-11-11T17:00:00.000Z', resetsAt: new Date(T0 - 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+  assert.equal(fs.readFileSync(path.join(dir, 'state', 'hits.jsonl'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('an episode with an unparseable reset time does not suppress a new hit', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ startedAt: '2026-11-11T17:00:00.000Z', resetsAt: 'not a date' }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), true);
+});
+
+test('an episode still inside its announced window suppresses a new hit and writes nothing', () => {
+  const { env, dir } = tmpEnv();
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state', 'episode.json'), JSON.stringify({ startedAt: '2026-11-11T17:00:00.000Z', resetsAt: new Date(T0 + 60 * 1000).toISOString() }));
+  assert.equal(recordHit(budgetFromMeter(SPENT), env, T0), false);
+  assert.equal(fs.existsSync(path.join(dir, 'state', 'hits.jsonl')), false);
+});
+
 test('a damaged episode file is treated as no episode', () => {
   const { env, dir } = tmpEnv();
   fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
