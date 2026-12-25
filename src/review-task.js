@@ -762,7 +762,18 @@ function decideInconclusiveOutcome(sourceName, voteResult) {
   return { passThrough: false };
 }
 
-module.exports = { checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+// HUB1273 (1/3): pure gate for the brain_dump_sort critique skip. Returns
+// skipCritique only when the task's domain is exactly 'brain_dump_sort' AND the
+// deterministic gates did not block (gated.early falsy). Fails closed: a missing or
+// non-object gated result never skips. No I/O, no state. Not yet called from runReview
+// (wiring is held pending the owner's decision on where the critique gate belongs).
+function brainDumpSortCritiqueGate(task, gated) {
+  const isBrainDumpSort = !!task && task.domain === 'brain_dump_sort';
+  const notBlocked = !!gated && typeof gated === 'object' && !gated.early;
+  return { skipCritique: isBrainDumpSort && notBlocked };
+}
+
+module.exports = { brainDumpSortCritiqueGate, checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();
