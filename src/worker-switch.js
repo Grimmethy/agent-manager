@@ -218,13 +218,15 @@ function isDisabled(id, env = process.env, now = Date.now(), deps = {}) {
 }
 
 // disabled true writes the marker, false removes it (a no-op when there is none). Returns the new disabled state. An invalid id throws.
-function setDisabled(id, disabled, env = process.env) {
+function setDisabled(id, disabled, env = process.env, reason) {
   if (!isValidWorkerId(id)) throw new Error(`invalid worker id ${JSON.stringify(id)}`);
   const dir = switchDir(env);
   const marker = path.join(dir, id);
   if (disabled) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(marker, `${JSON.stringify({ disabledAt: new Date().toISOString() })}\n`);
+    const body = { disabledAt: new Date().toISOString() };
+    if (reason !== undefined) body.reason = reason;
+    fs.writeFileSync(marker, `${JSON.stringify(body)}\n`);
     clearEnabledUntil(id, env);                                   // off clears the limit: a later switch-on is not undone by a stale time
     return true;
   }
