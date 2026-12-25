@@ -154,15 +154,16 @@ function appendHistory(file, entry, pipelineDir, taskId, beforeWrite) {
   }
 }
 
-// Incoming record (not identical to the destination's) goes to queue/clash/<taskId>.clash,
-// is removed from its source, and a history line is appended to the existing destination record.
+// Incoming record (not identical to the destination's) is copied to queue/clash/<taskId>.clash.
+// The source is deliberately LEFT IN PLACE: the source may be the only copy of an approved record,
+// and a clash must never delete it. A history line is appended to the existing destination record.
+// Returns { quarantine, historyWritten }; historyWritten=false means the history line was not written.
 function quarantine(loc, dst, toState, pipelineDir, taskId, beforeHistoryWrite) {
   const clashDir = path.join(pipelineDir, 'queue', 'clash');
   fs.mkdirSync(clashDir, { recursive: true });
   let qpath = path.join(clashDir, `${taskId}.clash`);
   if (fs.existsSync(qpath)) qpath = path.join(clashDir, `${taskId}-${Date.now()}.clash`);
   writeJsonAtomic(qpath, loc.data);
-  fs.rmSync(loc.path, { force: true });
   const setAside = path.basename(qpath);
   const historyWritten = appendHistory(dst, {
     type: 'clash',
