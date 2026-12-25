@@ -101,14 +101,12 @@ for (const [name, records, extra, reason] of [
   });
 }
 
-test('unusable entries up to the per-call limit answer null and every one is given back', () => {
-  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
+test('unusable entries all answer null and every one is left unclaimed', () => {
   const ids = Array.from({ length: 5 }, (_, i) => `bad-${i}`);
   const w = world(ids, {});
   try {
     assert.equal(claim(w), null);
     assert.deepEqual(readQueue().map((e) => e.claimedBy), ids.map(() => undefined));
-    assert.ok(MAX_DISPATCH_TRIES >= 5);
   } finally { w.restore(); }
 });
 
@@ -279,7 +277,7 @@ test('boundaries: a task pinned to this node, a premium task without the knob, a
   } finally { w5.restore(); }
 });
 
-test('a stale-claimed entry before a usable one: the claim gives the stale entry back once and returns the usable entry', () => {
+test('a stale-claimed entry before a usable one: the node passes it over, keeps its claim, and returns the usable entry', () => {
   const w = world(['stale', 't2'], { stale: {}, t2: {} });
   try {
     const q = readQueue().map((e) => (e.taskId === 'stale' ? { ...e, claimedBy: 'node-gone', claimedAt: new Date(0).toISOString() } : e));
@@ -287,30 +285,173 @@ test('a stale-claimed entry before a usable one: the claim gives the stale entry
     const got = claim(w);
     assert.equal(got.task.id, 't2');
     assert.equal(readQueue().find((e) => e.taskId === 't2').claimedBy, 'node-a');
-    assert.equal(readQueue().find((e) => e.taskId === 'stale').claimedBy, undefined, 'the stale entry is given back');
+    assert.equal(readQueue().find((e) => e.taskId === 'stale').claimedBy, 'node-gone', 'the stale claim stays: lanes on the primary node take over stale claims');
   } finally { w.restore(); }
 });
 
-test('when the tries run out no entry stays claimed by the node', () => {
-  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
-  const staleIds = Array.from({ length: MAX_DISPATCH_TRIES + 1 }, (_, i) => `stale-${i}`);
+// Counts writes that land on the queue file (a direct write or a rename onto it) while fn runs.
+function countQueueWrites(file, fn) {
+  let n = 0;
+  const origWrite = fs.writeFileSync;
+  const origRename = fs.renameSync;
+  fs.writeFileSync = (p, ...rest) => { if (path.resolve(String(p)) === path.resolve(file)) n += 1; return origWrite(p, ...rest); };
+  fs.renameSync = (a, b, ...rest) => { if (path.resolve(String(b)) === path.resolve(file)) n += 1; return origRename(a, b, ...rest); };
+  try { fn(); } finally { fs.writeFileSync = origWrite; fs.renameSync = origRename; }
+  return n;
+}
+
+const staleClaim = (taskId) => ({ claimedBy: 'node-gone', claimedAt: new Date(0).toISOString() });
+
+test('one stale claim at the head and a free entry after it: the free one is returned, the head keeps its claimedBy, the queue is written once', () => {
+  const w = world(['stale', 't2'], { stale: {}, t2: {} });
+  try {
+    writeQueue(readQueue().map((e) => (e.taskId === 'stale' ? { ...e, ...staleClaim() } : e)));
+    const queueFile = process.env.AGENT_MANAGER_DISPATCH_QUEUE;
+    let got;
+    const writes = countQueueWrites(queueFile, () => { got = claim(w); });
+    assert.equal(got.task.id, 't2');
+    assert.equal(writes, 1);
+    assert.equal(readQueue().find((e) => e.taskId === 'stale').claimedBy, 'node-gone');
+    assert.equal(readQueue().find((e) => e.taskId === 't2').claimedBy, 'node-a');
+  } finally { w.restore(); }
+});
+
+test('30 stale claims before a free entry: the free one is returned and the stale claims stay', () => {
+  const staleIds = Array.from({ length: 30 }, (_, i) => `stale-${i}`);
   const w = world(staleIds.concat(['good']), { good: {} });
   try {
-    const q = readQueue().map((e) => (e.taskId === 'good' ? e : { ...e, claimedBy: 'node-gone', claimedAt: new Date(0).toISOString() }));
-    writeQueue(q);
-    assert.equal(claim(w), null);
-    assert.equal(readQueue().filter((e) => e.claimedBy === 'node-a').length, 0);
+    writeQueue(readQueue().map((e) => (e.taskId === 'good' ? e : { ...e, ...staleClaim() })));
+    assert.equal(claim(w).task.id, 'good');
+    assert.equal(readQueue().filter((e) => e.claimedBy === 'node-gone').length, 30);
   } finally { w.restore(); }
 });
 
-test('held tasks are passed over without costing a try: a usable entry behind more than the per-call limit of held ones is still taken', () => {
-  const { MAX_DISPATCH_TRIES } = require('./node-claim.js');
-  const heldIds = Array.from({ length: MAX_DISPATCH_TRIES + 5 }, (_, i) => `held-${i}`);
+test('held tasks are passed over with no claim and no write: a usable entry behind 30 held ones is still taken', () => {
+  const heldIds = Array.from({ length: 30 }, (_, i) => `held-${i}`);
   const w = world(heldIds.concat(['good']), { good: {} });
   try {
     const got = claim(w, { held: heldIds });
     assert.equal(got.task.id, 'good');
     assert.deepEqual(readQueue().filter((e) => e.claimedBy).map((e) => e.taskId), ['good']);
+  } finally { w.restore(); }
+});
+
+test('a held entry first and a free one second: the free one is lent, the held one has no claimedBy and no leasedTo, and once the hold is lifted it is lent', () => {
+  const w = world(['t1', 't2'], { t1: { hold: { active: true, id: 't1' } }, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 't2');
+    assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, undefined);
+    assert.equal(w.rec('t1').leasedTo, undefined);
+    assert.equal(skipped.find((s) => s.taskId === 't1').reason, 'on-hold');
+    const rec = w.rec('t1');
+    rec.hold.active = false;
+    fs.writeFileSync(path.join(w.pipe, 'queue', 'pending', 't1.json'), JSON.stringify(rec));
+    assert.equal(claim(w).task.id, 't1');
+  } finally { w.restore(); }
+});
+
+test('the chosen entry is claimed by another lane between the scan and the claim: the next usable one is returned', () => {
+  const w = world(['t1', 't2'], { t1: {}, t2: {} });
+  try {
+    const got = claim(w, { readRemote: () => {
+      writeQueue(readQueue().map((e) => (e.taskId === 't1' ? { ...e, claimedBy: 'worker-x', claimedAt: new Date(w.nowMs).toISOString() } : e)));
+      return REMOTE();
+    } });
+    assert.equal(got.task.id, 't2');
+    assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, 'worker-x');
+  } finally { w.restore(); }
+});
+
+test('the record file moves away between the scan and the stamp: the next usable entry is returned and the first entry has no claimedBy', () => {
+  const w = world(['t1', 't2'], { t1: {}, t2: {} });
+  try {
+    const file = path.join(w.pipe, 'queue', 'pending', 't1.json');
+    let moved = false;
+    const got = claim(w, { readRemote: () => {
+      if (!moved) { moved = true; fs.renameSync(file, path.join(w.pipe, 'moved-away.json')); }
+      return REMOTE();
+    } });
+    assert.equal(got.task.id, 't2');
+    assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, undefined, 'the first entry is given back');
+  } finally { w.restore(); }
+});
+
+
+// --- the node takes no entry a lane holds: a stale claim is passed over, a restricted claim takes only its own entry, a held record is passed over ---
+
+const { STALE_HEARTBEAT_SECONDS } = require('./heartbeat-thresholds.js');
+
+// A lanes folder with one lane file per id; each heartbeat is stale or fresh.
+function laneFolder(w, working, stale) {
+  const dir = path.join(w.root, `lanes-${crypto.randomUUID()}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const ago = stale ? (STALE_HEARTBEAT_SECONDS + 60) * 1000 : 5000;
+  for (const [id, taskId] of Object.entries(working)) fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ instanceId: id, status: 'working', currentTaskId: taskId, lastHeartbeat: new Date(w.nowMs - ago).toISOString() }));
+  return dir;
+}
+
+// Sets claimedBy (and the times) on the queue entries listed in byId.
+function setClaims(byId, claimedAt) {
+  writeQueue(readQueue().map((e) => (byId[e.taskId] ? { ...e, claimedBy: byId[e.taskId], claimedAt, takenAt: claimedAt } : e)));
+}
+
+test('one stale claim at the head: the free entry after it is returned, the head keeps its claimedBy and the queue is written once', () => {
+  const w = world(['head', 't2'], { head: {}, t2: {} });
+  const lanes = laneFolder(w, { 'node-gone': 'head' }, true);
+  setClaims({ head: 'node-gone' }, new Date(w.nowMs - 7200e3).toISOString());
+  const queueFile = path.join(w.root, 'dispatch-queue.json');
+  const realRename = fs.renameSync;
+  let writes = 0;
+  fs.renameSync = (from, to) => { if (to === queueFile) writes += 1; return realRename(from, to); };
+  try {
+    const got = claim(w, { instancesDir: lanes });
+    assert.equal(got.task.id, 't2');
+    assert.equal(readQueue().find((e) => e.taskId === 'head').claimedBy, 'node-gone', 'the head keeps its claimedBy');
+    assert.equal(writes, 1, 'the queue is written once');
+  } finally { fs.renameSync = realRename; w.restore(); }
+});
+
+test('30 stale-heartbeat claims before a free entry: the free entry is returned', () => {
+  const stale = Array.from({ length: 30 }, (_, i) => `stale-${i}`);
+  const w = world([...stale, 'free'], Object.fromEntries([...stale, 'free'].map((id) => [id, {}])));
+  const claimant = (id) => `node-gone-${id}`;
+  const lanes = laneFolder(w, Object.fromEntries(stale.map((id) => [claimant(id), id])), true);
+  setClaims(Object.fromEntries(stale.map((id) => [id, claimant(id)])), new Date(w.nowMs - 7200e3).toISOString());
+  try {
+    const got = claim(w, { instancesDir: lanes });
+    assert.equal(got.task.id, 'free');
+    assert.equal(readQueue().find((e) => e.taskId === 'free').claimedBy, 'node-a');
+  } finally { w.restore(); }
+});
+
+test('the chosen entry is claimed by another lane between the scan and the claim: the next usable entry is returned', () => {
+  const w = world(['t1', 't2'], { t1: {}, t2: {} });
+  try {
+    const got = claim(w, { readRemote: () => {
+      setClaims({ t1: 'worker-x' }, new Date(w.nowMs).toISOString());
+      return REMOTE();
+    } });
+    assert.equal(got.task.id, 't2');
+    assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, 'worker-x');
+    assert.equal(readQueue().find((e) => e.taskId === 't2').claimedBy, 'node-a');
+  } finally { w.restore(); }
+});
+
+test('a held entry first and a free one second: the free one is lent, the held one has no claimedBy and no leasedTo, and with the hold lifted it is lent', () => {
+  const w = world(['t1', 't2'], { t1: { hold: { active: true, id: 't1' } }, t2: {} });
+  try {
+    const skipped = [];
+    const got = claim(w, { skipped });
+    assert.equal(got.task.id, 't2');
+    assert.deepEqual(skipped.map((s) => [s.taskId, s.reason]), [['t1', 'on-hold']]);
+    assert.equal(readQueue().find((e) => e.taskId === 't1').claimedBy, undefined);
+    assert.equal(w.rec('t1').leasedTo, undefined);
+    const rec = w.rec('t1');
+    rec.hold.active = false;
+    fs.writeFileSync(path.join(w.pipe, 'queue', 'pending', 't1.json'), JSON.stringify(rec));
+    assert.equal(claim(w, { claimant: 'node-b', nodeId: 'node-b' }).task.id, 't1');
   } finally { w.restore(); }
 });
 

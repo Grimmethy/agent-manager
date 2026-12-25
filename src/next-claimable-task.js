@@ -81,6 +81,11 @@ const { taskMatchesScope, scopeSkipReason } = require('./lane-scope-filter.js');
 
 const PREFERRED_LANE_HEARTBEAT_FRESH_MS = 90 * 1000; // an idle lane heartbeats every tick (~30s)
 
+// True when a task's own hold is active (hold.active === true and hold.id === task.id). The one rule for a held record: the scan skips it and the node path passes it over.
+function isHeldRecord(task) {
+  return !!(task && task.hold && task.hold.active === true && task.hold.id === task.id);
+}
+
 
 // True when `instanceId` is a secondary lane and the preferred lane is alive and idle right now.
 function preferredLaneIsIdle({ instanceId, instancesDir, lanes, now = Date.now() }) {
@@ -269,7 +274,7 @@ function pickClaimableTasks(pendingDir, instanceId, opts = {}) {
     // Critical-borrow tick: a task not on the critical list is not claimable here, pinned or not (see borrowOnly above).
     if (borrowOnly && (!task || criticalRank(task, criticalList, { pipelineDir, cache: featureSlugCache }) === Infinity)) continue;
     // Hold check: a task whose own hold is active (hold.id names this task) is skipped. Predicate only skips; it never accepts a task.
-    if (task && task.hold && task.hold.active === true && task.hold.id === task.id) { skippedHeld.push(task.id); continue; }
+    if (isHeldRecord(task)) { skippedHeld.push(task.id); continue; }
     if (!claimableOnNode(task, nodeId)) continue; // leased to another node, or unleased and this worker is not on the ledger owner
     const supNote = pinnedWorker === instanceId ? null : supersededNote(task);
     if (supNote) { // flagged superseded by a merged sibling: skipped like a record pinned elsewhere, and the skip says why
@@ -608,7 +613,7 @@ function listAssignableTasks(queueDir, instanceId, opts = {}) {
   return out;
 }
 
-module.exports = { rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
+module.exports = { isHeldRecord, rankReason, listRankReasons, pickClaimableTasks, pickNextPendingTask, preferredLaneIsIdle, lanePreferenceGraceMs, listAssignableTasks, effectivePriority, rankPriorityOfTask, BOT_ADHOC_PRIORITY_PENALTY };
 
 // --- CLI --------------------------------------------------------------------------
 // Two modes:

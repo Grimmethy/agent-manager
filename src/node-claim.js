@@ -38,6 +38,7 @@ const { readRemoteUrl } = require('./remote-url.js');
 const { workerNode } = require('./node-affinity.js');
 const { rankPriorityResolved } = require('./rank-priority.js');
 const { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims } = require('./dispatch-claim.js');
+const { isHeldRecord } = require('./next-claimable-task.js');
 const { readQueue } = require('./dispatch-queue-store.js');
 const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
 const { overCap } = require('./cloud-pass-cap.js');
@@ -182,9 +183,8 @@ function mergeCandidateLists(lists) {
 }
 
 // Dispatch-queue scan (claimFromDispatchQueue): the queue is read once and walked in order. An entry that cannot be handed out is recorded in skipped with its reason and passed
-// over: it is never claimed, so it writes nothing and costs no try. The first usable entry is claimed (dispatchClaimNext) and stamped leasedTo. Only a claim or stamp that fails
-// counts toward MAX_DISPATCH_TRIES; null when no entry is usable.
-const MAX_DISPATCH_TRIES = 25;
+// over: it is never claimed, so it writes nothing. The first usable entry is claimed (dispatchClaimNext, restricted to that one entry) and stamped leasedTo.
+// One scan, one restricted claim per candidate, no retry budget. Null when no entry is usable.
 
 // The record of a queue entry: its own project's pipeline dir first, then the other pipeline dirs. Returns { pipelineDir, file, record } or null.
 function findDispatchRecord(taskId, { project, pipelineDirs = [] } = {}) {
@@ -290,18 +290,12 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
       process.stderr.write(`node-claim: dead-claim release failed: ${err.message}\n`);
     }
   }
-  const claimedIds = () => {
-    if (!laneError) return [];
-    try { return readQueue().filter((e) => e && e.claimedBy !== undefined).map((e) => e.taskId); } catch (e) { return []; }
-  };
   const heldSet = new Set(Array.isArray(held) ? held : []);
-  // Ids judged this call (unusable, or passed over after a failed claim): never judged twice, and never offered to dispatchClaimNext again.
+  // Ids judged this call (unusable, lost to another claimant, or given back after a failed stamp): never judged twice.
   const judged = new Set();
   const isNodeEntry = (e) => Array.isArray(e.laneTypes) && (e.laneTypes.includes('node') || e.laneTypes.includes('all'));
-  let failedClaims = 0;
   // One read of the queue, walked in order. A candidate is judged from its record; an unusable one is recorded in skipped and passed over (no write).
   for (const entry of readQueue()) {
-    if (failedClaims >= MAX_DISPATCH_TRIES) break;
     if (!isNodeEntry(entry) || entry.claimedBy !== undefined || heldSet.has(entry.taskId) || judged.has(entry.taskId)) continue;
     const giveBack = (reason) => {
       skipped.push({ taskId: entry.taskId, reason });
@@ -320,22 +314,14 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     if (Array.isArray(classes) && !classes.includes(taskClassOf(record))) { giveBack('class-not-offered'); continue; }
     if (isHubBlocked(record, claimant, now, { leases: listLeases(env), readRecord, env })) { giveBack('hub-blocked'); continue; }
     if (Array.isArray(held) && held.includes(entry.taskId)) { giveBack('node-holds-it'); continue; }
+    if (isHeldRecord(record)) { giveBack('on-hold'); continue; }
     if (Array.isArray(record.dependsOn) && record.dependsOn.some((dep) => !isDependencySatisfied(pipelineDir, dep))) { giveBack('dependency-not-merged'); continue; }
     const repoRoot = repoRootOf(record, pipelineDir, env);
     const remoteUrl = readRemote(repoRoot);
     if (requireRemote && !remoteUrl) { giveBack('no-remote'); continue; }
-    // Usable: claim it. Every earlier candidate is judged or held, so the claim lands on this entry; anything else is given back and passed over.
-    // A claim that lands on another entry (a stale-claimed one the walk skipped) is given back and judged, and the claim is tried again for this same walked entry,
-    // still counting against MAX_DISPATCH_TRIES. When the tries run out, the entry claimed last has been given back and null is returned.
-    for (;;) {
-      const claimed = dispatchClaimNext(claimant, 'node', { now, env, instancesDir: laneDir, skipTaskIds: [...heldSet, ...judged, ...claimedIds()] });
-      if (!claimed) return null;
-      if (claimed.taskId === entry.taskId) break;
-      dispatchRelease(claimed.taskId, claimant, { now, env });
-      judged.add(claimed.taskId);
-      failedClaims += 1;
-      if (failedClaims >= MAX_DISPATCH_TRIES) return null;
-    }
+    // Usable: one restricted claim of this entry (dispatchClaimNext with onlyTaskId). null means another claimant got it first: it is judged and the walk goes on.
+    const claimed = dispatchClaimNext(claimant, 'node', { now, env, instancesDir: laneDir, onlyTaskId: entry.taskId, skipTaskIds: [...heldSet, ...judged] });
+    if (!claimed) { judged.add(entry.taskId); continue; }
     // The stamp is taken from a fresh read at the write (stampFreshRecord), so an amend made during readRemote is kept and a file moved meanwhile is not recreated.
     let stamp;
     try {
@@ -344,9 +330,13 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
       stamp = { ok: false, reason: 'stamp-failed' };
     }
     if (!stamp.ok) {
-      dispatchRelease(entry.taskId, claimant, { now, env });
+      // The claim was taken above: give it back before the walk goes on. A failing release (the lock is busy) is logged and the walk goes on.
+      try {
+        dispatchRelease(entry.taskId, claimant, { now, env });
+      } catch (err) {
+        process.stderr.write(`node-claim: release after failed stamp failed for ${entry.taskId}: ${err.message}\n`);
+      }
       giveBack(stamp.reason);
-      failedClaims += 1;
       continue;
     }
     const fresh = stamp.record;
@@ -522,4 +512,4 @@ function claimNext({ nodeId = process.env.AGENT_MANAGER_NODE_ID, claimant = node
   return null;
 }
 
-module.exports = { claimNext, MAX_DISPATCH_TRIES, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };
+module.exports = { claimNext, eligibleForNode, filteredDirs, filterDomains, filterSources, allowStackedFrom, skipPremiumFrom };

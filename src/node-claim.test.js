@@ -692,13 +692,14 @@ test('lanes folder: an entry a lane works on with a fresh heartbeat keeps its cl
   });
 });
 
-test('lanes folder: an entry whose lane heartbeat is stale is still taken over', () => {
+test('lanes folder: an entry whose lane heartbeat is stale is not taken over: the node gets the free entry and the lane keeps its claim', () => {
   withLaneFolder((w) => {
     const now = Date.now();
     laneWorld(w, now, (STALE_HEARTBEAT_SECONDS + 60) * 1000);
     const r = claimNext({ claimant: 'node-a', dispatchQueue: true, pipelineDirs: [w.pipe], env: w.env, now, readRemote: () => '', instancesDir: w.lanes });
     assert.ok(r);
-    assert.notStrictEqual(laneOf('lane-task'), 'worker-cloud2', 'the dead lane loses its claim');
+    assert.strictEqual(r.task.id, 'free-task');
+    assert.strictEqual(laneOf('lane-task'), 'worker-cloud2', 'the node does not take over a stale lane claim');
   });
 });
 
