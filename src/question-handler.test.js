@@ -918,3 +918,67 @@ test('a stalled project not in projects.json goes up as project not registered, 
   assert.match(got.passes[0].reason, /project not registered/);
 });
 
+// FF-3: the plain rules settle a stalled dev-manager question before any model is called.
+const RULE_ASKED = '2026-01-01T00:00:00.000Z';
+function ruleRecord(record, state = 'pending', history = []) {
+  return async () => ({ data: { history, ...record }, state, path: '' });
+}
+function runRuled(task, extra = {}) {
+  const provider = { call: async () => { throw new Error('provider.call used for a stalled critical question'); } };
+  return handleQuestion(task, { env: pages(), provider, projects: OPS, actionRoutes: () => ({}), ...extra });
+}
+
+test('an unclaimed stall of a task that is not premium is settled by its rule, with no model call', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  const takes = [];
+  const takeAction = async (args) => { takes.push(args); return { ok: true }; };
+  const res = await runRuled(task, { claude: fakeClaude(GOOD, calls), takeAction, find: ruleRecord({ premiumPriority: false }) });
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(takes.length, 1);
+  assert.strictEqual(takes[0].action, 'premium');
+  assert.strictEqual(takes[0].by, 'dev-manager (rule: premium-unclaimed)');
+  assert.strictEqual(res.outcome, 'acted');
+}));
+
+test('a stall whose record is in the blocked folder still makes the model call', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  const takes = [];
+  const takeAction = async (args) => { takes.push(args); return { ok: true }; };
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), takeAction, find: ruleRecord({ premiumPriority: false }, 'blocked') });
+  assert.strictEqual(takes.length, 0);
+  assert.strictEqual(calls.length, 1);
+}));
+
+test('two rule entries do not send the case to the CEO, two model entries do, and a model entry naming a rule later still counts', () => withModel(undefined, async () => {
+  const rule = { stage: 'manager-action', at: '', detail: 'dev-manager (rule: premium-unclaimed): premium: unclaimed and not premium' };
+  const calls = [];
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), find: ruleRecord({ premiumPriority: true }, 'pending', [rule, rule]) });
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].model, 'sonnet');
+  const modelTask = stalledClaim({ stage: 'unclaimed' });
+  modelTask.createdAt = RULE_ASKED;
+  const modelCalls = [];
+  const res = await runRuled(modelTask, { claude: fakeClaude(GOOD, modelCalls), find: ruleRecord({ premiumPriority: true }, 'pending', [
+    MANAGER_ACTION('dev-manager (sonnet): pin: lane was busy (rule: premium-unclaimed)'),
+    MANAGER_ACTION('dev-manager (opus): correction: wrong path'),
+  ]) });
+  assert.strictEqual(modelCalls.length, 0);
+  assert.strictEqual(res.outcome, 'passed-up');
+  assert.strictEqual(modelTask.question.holder, 'ceo');
+}));
+
+test('a ruleFacts that throws still makes the model call, and the reason is on the question history', () => withModel(undefined, async () => {
+  const task = stalledClaim({ stage: 'unclaimed' });
+  task.createdAt = RULE_ASKED;
+  const calls = [];
+  await runRuled(task, { claude: fakeClaude(GOOD, calls), ruleFacts: () => { throw new Error('facts broke'); }, find: ruleRecord({ premiumPriority: false }) });
+  assert.strictEqual(calls.length, 1);
+  assert.ok(task.history.some((h) => h.stage === 'question-rule-failed' && h.detail.includes('facts broke')));
+}));
+
