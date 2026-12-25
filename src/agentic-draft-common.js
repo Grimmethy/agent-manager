@@ -1175,6 +1175,36 @@ function resolveNeedsHuman(ctx) {
         needsClarification: true,
       };
     }
+    // A stop with no failed call is not an environment failure: the model named the environment, but no logged call failed. Keep the model's own text and the tail of its last run_bash output for the next attempt, and set no infraErrorRetry flag. An empty or non-array log keeps the path below unchanged.
+    const loggedCalls = (result && result.toolCallLog) || [];
+    if (Array.isArray(loggedCalls) && loggedCalls.length > 0 && !loggedCalls.some((c) => toolCallFailed(c))) {
+      const lastRun = loggedCalls.filter((c) => c && c.tool === 'run_bash').pop();
+      const runRaw = lastRun ? (lastRun.result != null ? lastRun.result : lastRun.output) : null;
+      const runText = runRaw == null ? '' : (typeof runRaw === 'string' ? runRaw : JSON.stringify(runRaw));
+      const runTail = runText.slice(-600);
+      const noFailureNote = [String(summary || '').trim(), runTail ? 'last run_bash output (tail): ' + runTail : ''].filter(Boolean).join('\n\n');
+      const noFailureReason = 'the build stopped and named the environment, but no tool failed';
+      const continued = !!capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS;
+      const detail = buildInfraErrorDetail({ toolCallLog: loggedCalls, finalText: summary, lane: null, sandbox: null });
+      task.infraErrorDetail = detail;
+      delete task.infraErrorRetry;
+      task.infraErrorNote = noFailureNote;
+      task.retryableDraftBlock = true;
+      if (continued) {
+        task.agenticContinuationCount = continuations + 1;
+        task.agenticContinuationNote = noFailureNote;
+        task.priorPartialDiff = capturedDiff;
+        task.isAgenticContinuation = true;
+      }
+      appendHistoryEvent(task, 'blocked', `Agentic implement pass tagged BLOCKER-TYPE: infra-error -- ${noFailureReason}; requeued for a clean retry -- infraErrorDetail: ${(JSON.stringify(detail) || '').slice(0, 2000)}`);
+      return {
+        succeeded: true,
+        blocked: true,
+        blockedReason: noFailureReason,
+        ...meta,
+        capturedDiff: continued ? capturedDiff : undefined,
+      };
+    }
     if (capturedDiff && continuations < MAX_AGENTIC_CONTINUATIONS) {
       task.agenticContinuationCount = continuations + 1;
       task.agenticContinuationNote = summary;

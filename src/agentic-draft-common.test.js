@@ -964,7 +964,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, zero
       result: {
         response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.',
         forcedSummary: false,
-        toolCallLog: [{ tool: 'read_file' }],
+        toolCallLog: [{ tool: 'read_file' }, { tool: 'edit_file', args: {}, result: { error: 'unable to create .git/index.lock' } }],
       },
       worktreeDir: wt,
     });
@@ -1054,7 +1054,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with 
       result: {
         response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.',
         forcedSummary: false,
-        toolCallLog: [{ tool: 'read_file' }],
+        toolCallLog: [{ tool: 'read_file' }, { tool: 'edit_file', args: {}, result: { error: 'unable to create .git/index.lock' } }],
       },
       worktreeDir: wt,
     });
@@ -1083,6 +1083,68 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with 
     assert.equal(out.needsClarification, true);
     assert.equal(task.isAgenticContinuation, undefined, 'must NOT be treated as continuation');
     assert.match(out.blockedReason, /target is missing or misdirected/);
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, every logged call succeeded, last run_bash printed "not ok 3" -> no infraErrorRetry, the run output reaches the next attempt', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'nofail-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe test suite fails in this environment.',
+        forcedSummary: false,
+        toolCallLog: [
+          { tool: 'read_file', args: { path: 'a.js' }, result: 'const a = 1;' },
+          { tool: 'run_bash', args: { command: 'node --test a.test.js' }, result: { stdout: 'ok 1\nnot ok 3 - parses\n' } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.equal(task.infraErrorBefore, undefined);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.match(task.infraErrorNote, /not ok 3/);
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with one failed call -> still sets infraErrorRetry and infraErrorBefore', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'nofail-2' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe edit tool is failing in this environment.',
+        forcedSummary: false,
+        toolCallLog: [
+          { tool: 'read_file', args: {}, result: 'x' },
+          { tool: 'edit_file', args: {}, result: { error: 'unable to create .git/index.lock' } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.equal(task.infraErrorBefore, true);
+    assert.notEqual(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with an empty tool call log -> still sets infraErrorRetry', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'nofail-3' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe environment failed before any tool call.',
+        forcedSummary: false,
+        toolCallLog: [],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.equal(task.infraErrorBefore, true);
   });
 });
 
@@ -1148,7 +1210,7 @@ test('resolveAgenticDraft: infra-error after a refused tool call (not in the rep
   });
 });
 
-test('resolveAgenticDraft: infra-error with a successful last tool call says no tool call failed and keeps the report; the retry is unchanged', () => {
+test('resolveAgenticDraft: infra-error with a successful last tool call -> no infraErrorRetry, the no-failure reason and the report reach the next attempt', () => {
   withRealRepo((wt) => {
     const task = { id: 'infra-no-failure-1' };
     const out = resolveAgenticDraft(task, {
@@ -1161,12 +1223,12 @@ test('resolveAgenticDraft: infra-error with a successful last tool call says no 
     });
     assert.equal(out.blocked, true);
     assert.equal(task.retryableDraftBlock, true);
-    assert.equal(task.infraErrorRetry, true);
-    assert.match(out.blockedReason, /BLOCKER-TYPE: infra-error but no tool call failed \(the last, grep_codebase, succeeded\)/);
-    assert.match(out.blockedReason, /The search found nothing/);
-    assert.doesNotMatch(out.blockedReason, /a tool\/environment failure/);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.equal(task.infraErrorBefore, undefined);
+    assert.equal(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+    assert.match(task.infraErrorNote, /The search found nothing/);
     const ev = task.history.find((e) => e.stage === 'blocked');
-    assert.ok(ev && /no tool call failed/.test(ev.detail));
+    assert.ok(ev && /no tool failed/.test(ev.detail));
   });
 });
 
@@ -1867,7 +1929,7 @@ test('premature-stop: a real infra-error tag (forced summary, early, no edits, n
   withRealRepo((wt) => {
     const task = { id: 'premature-stop-real-infra-1' };
     const out = resolveAgenticDraft(task, {
-      result: prematureReplayResult({ response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.' }),
+      result: prematureReplayResult({ response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.', toolCallLog: [{ tool: 'run_bash', args: { command: 'git status' }, result: { error: 'unable to create .git/index.lock' } }] }),
       worktreeDir: wt, maxTurns: 35,
     });
     assert.match(out.blockedReason, /BLOCKER-TYPE: infra-error -- a tool\/environment failure/);
