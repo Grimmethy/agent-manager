@@ -369,11 +369,24 @@ async function sweep(opts = {}) {
   const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
 
   fs.mkdirSync(path.dirname(notePath), { recursive: true });
-  appendMarkdownLineAtomic(notePath, fullContent);
+  // Idempotent retry: an earlier run may have appended this exact line range and then failed on a later write, leaving the cursor behind. Skip the append when the chunk header is already in the note.
+  const chunkHeader = `## Transcript lines ${fromLine}-${toLine}\n`;
+  const noteHasChunk = fs.existsSync(notePath) && fs.readFileSync(notePath, 'utf8').includes(chunkHeader);
+  if (!noteHasChunk) appendMarkdownLineAtomic(notePath, fullContent);
 
   const pendingFile = path.join(pipelineDir, 'transcript-index-pending', `${key}.json`);
   const prevPending = readJsonOr(pendingFile, {});
   const prevSummary = prevPending.summary || {};
+  // Decisions are keyed by line and quote so a retried run does not append the same decision twice.
+  const prevDecisions = Array.isArray(prevPending.decisions) ? prevPending.decisions : [];
+  const decisionKey = (d) => `${d && d.line}\u0000${d && d.quote}`;
+  const seenDecisions = new Set(prevDecisions.map(decisionKey));
+  const newDecisions = decisions.filter((d) => {
+    const k = decisionKey(d);
+    if (seenDecisions.has(k)) return false;
+    seenDecisions.add(k);
+    return true;
+  });
   fs.mkdirSync(path.dirname(pendingFile), { recursive: true });
   writeJsonAtomicSync(pendingFile, {
     sessionId: key,
@@ -387,7 +400,7 @@ async function sweep(opts = {}) {
       repoEdits: mergeUnique(prevSummary.repoEdits, ex.repoEdits),
       text: summary,
     },
-    decisions: [...(Array.isArray(prevPending.decisions) ? prevPending.decisions : []), ...decisions],
+    decisions: [...prevDecisions, ...newDecisions],
     modelUsed,
     tags,
   });
