@@ -292,22 +292,29 @@ function onWorkerAssignableLoaded(id) {
   renderWorkers();
 }
 
+// Fills the Workers view's #critical-lines-container (written in renderWorkers' main.innerHTML). No-op when the view has no container.
+function paintCriticalLines(lines, numbers) {
+  const container = document.getElementById('critical-lines-container');
+  if (!container) return;
+  if (typeof renderCriticalLines === 'function') renderCriticalLines(container, lines, undefined, numbers);
+  else container.textContent = lines.join('\n');
+}
+
 async function renderWorkers(isPoll) {
   const isStale = renderStaleCheck();
-  // FF-28: critical-lines banner -- top of the Workers tab.
+  // FF-28: critical-lines banner -- top of the Workers tab. The fetch happens here; the DOM write is deferred to criticalPaint(), which runs after the view markup is built (the container does not exist yet at this point).
+  let criticalPaint = () => {};
   try {
     const crit = await fetchJson('/api/critical');
-    const items = (crit && Array.isArray(crit.items)) ? crit.items : [];
+    if (!crit || !Array.isArray(crit.items)) throw new Error('unreadable /api/critical response');
+    const items = crit.items;
     const claims = (crit && Array.isArray(crit.claims)) ? crit.claims : [];
     const lines = typeof criticalLines === 'function' ? criticalLines(items, claims) : ['Critical: unavailable'];
-    const container = document.getElementById('critical-lines-container');
     // The number in front of each line is the server's position (1 = oldest setAt); the same filter as criticalLines (a falsy item is skipped).
     const numbers = items.filter(Boolean).map((it, i) => (it.position || i + 1));
-    if (container && typeof renderCriticalLines === 'function') renderCriticalLines(container, lines, undefined, numbers);
-    else if (container) { container.textContent = lines.join('\n'); }
+    criticalPaint = () => paintCriticalLines(lines, numbers);
   } catch (e) {
-    const container = document.getElementById('critical-lines-container');
-    if (container) { container.textContent = 'Critical: owner — route unavailable'; }
+    criticalPaint = () => paintCriticalLines(['Critical: unavailable'], []);
   }
   if (typeof workersViewMode === 'function' && workersViewMode() === 'graph') { await renderGraphView(document.getElementById('main'), isPoll); return; }
   if (isPoll) {
@@ -445,7 +452,7 @@ async function renderWorkers(isPoll) {
   // can push #main well past one screen, and a poll landing mid-scroll would otherwise
   // silently reset the operator back to the top every 5s.
   const scrollY = window.scrollY;
-  main.innerHTML = ownerHoldsStrip + ((undeliverableCard && (undeliverableCard.count || undeliverableCard.unreadable) && undeliverableCard.html) || '') + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + (shown.length === 0
+  main.innerHTML = ownerHoldsStrip + ((undeliverableCard && (undeliverableCard.count || undeliverableCard.unreadable) && undeliverableCard.html) || '') + (typeof getStrandedSourcesSlotHtml === 'function' ? getStrandedSourcesSlotHtml() : '') + (typeof workersHeaderLine === 'function' ? '<div class="meta">' + workerSwitchEsc(workersHeaderLine(workerSwitchHostName())) + '</div>' : '') + filterBar + rankSyncHtml + '<div id="critical-lines-container" class="critical-lines"></div>' + (shown.length === 0
     ? '<div class="empty">No workers match this filter.</div>'
     : shown.map(inst => `
     <div class="worker-card clickable${typeof workerCardOffClass === 'function' ? workerCardOffClass(inst) : ''}" data-instance-id="${escapeAttr(inst.instanceId)}">
@@ -487,6 +494,7 @@ async function renderWorkers(isPoll) {
       </div>` : ''}
     </div>
   `).join('')) + renderRefreshCardSection(refreshCard) + (typeof renderLaneIdlePanel === 'function' ? (laneIdle === null ? renderLaneIdleError() : renderLaneIdlePanel(laneIdle)) : '') + (typeof renderUnlaunchedSection === 'function' ? renderUnlaunchedSection() : '') + (typeof renderCloudSpendSection === 'function' ? renderCloudSpendSection(cloudMeter) : '') + (typeof cloudDialHostHtml === 'function' ? cloudDialHostHtml() : '') + (typeof renderStalledWorkerSection === 'function' ? renderStalledWorkerSection(stalledWorker) : '') + (typeof renderVerifierWorkerSection === 'function' ? renderVerifierWorkerSection(verifierWorker) : '') + (typeof renderNeedsworkWorkerSection === 'function' ? renderNeedsworkWorkerSection(needsworkWorker) : '') + (typeof renderContextWorkerSection === 'function' ? renderContextWorkerSection(contextMapWorker, contextMemoryWorker, Date.now(), contextImpactWorker) : '') + (typeof renderPipelineOpsWorkersSection === 'function' ? renderPipelineOpsWorkersSection(pipelineOpsWorkers) : '') + renderCompletedTasksSection();
+  criticalPaint();
   if (typeof rememberWorkersSignature === 'function' && renderSignature) rememberWorkersSignature(renderSignature);
   if (typeof mountCloudDialPanel === 'function') mountCloudDialPanel(main.querySelector('#cloud-dial-host'), cloudDial);
   window.scrollTo(0, scrollY);
