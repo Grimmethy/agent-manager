@@ -610,15 +610,17 @@ test('the safety re-check timer is armed after a successful claim and fires exac
   const timers = fakeTimers();
   const w = recordingWatch();
   const server = await claimServer(t, [{ body: { ok: true, task: { id: 't-safe' }, repo: { remoteUrl: 'https://example.invalid/r.git' } } }]);
+  let slots = 1; // the node is full after each claim: an arrival now looks for a free slot at once
   const daemon = startDaemon({
     env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url },
-    deps: { now: clock().now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, watch: w.watch, log: noLog, ensureRepo: async () => {}, writeAdhoc: () => true },
+    deps: { now: clock().now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, watch: w.watch, log: noLog, ensureRepo: async () => {}, writeAdhoc: () => true, isWorkerFree: () => server.requests.length < slots },
   });
   t.after(() => daemon.stop());
   await waitForRequests(server, 1);
   const armed = timers.live();
   assert.equal(armed.length, 1, 'exactly one timer armed after the successful claim');
   assert.equal(armed[0].ms, SAFETY_RECHECK_MS);
+  slots = 2;
   timers.fireLast();
   await waitForRequests(server, 2);
   await settle();
@@ -844,4 +846,77 @@ test('stop() closes the marker watcher and a later marker event fetches nothing'
   w.cb();
   await settle();
   assert.equal(h.fetches.length, 1);
+});
+
+// Background arrivals: the next claim does not wait for the repo of the last task.
+const REPO_A = 'https://example.invalid/r-a.git';
+const REPO_B = 'https://example.invalid/r-b.git';
+
+// A daemon whose ensureRepo waits until the test settles it. tasks: [[id, repo url], ...], handed out in order; after them the server answers idle.
+async function arrivalDaemon(t, tasks, isWorkerFree = () => true) {
+  const { env, pipelineDir } = setup(t);
+  const server = await claimServer(t, [
+    ...tasks.map(([id, remoteUrl]) => ({ body: { ok: true, task: { id }, repo: { remoteUrl } } })),
+    { body: { ok: true, task: null, retryAfterSec: 600 } },
+  ]);
+  const timers = fakeTimers();
+  const clones = []; // one entry per ensureRepo call, in order: { url, resolve, reject }
+  const ensureRepo = ({ remoteUrl }) => new Promise((resolve, reject) => { clones.push({ url: remoteUrl, resolve, reject }); });
+  const daemon = startDaemon({
+    env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url },
+    deps: {
+      now: clock().now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, watch: () => ({ close() {}, on() {} }), log: noLog,
+      ensureRepo, isWorkerFree, heldIds: () => [], inFlightIds: () => [], wokRecover: null,
+    },
+  });
+  t.after(() => daemon.stop());
+  const written = (id) => fs.existsSync(path.join(pipelineDir, 'queue', 'adhoc', `${id}.json`));
+  return { server, timers, clones, written };
+}
+
+test('while task A is still being cloned a second claim is sent that names A as held and in flight, and task B is written', async (t) => {
+  const h = await arrivalDaemon(t, [['t-a', REPO_A], ['t-b', REPO_B]]);
+  await waitForRequests(h.server, 3);
+  assert.deepEqual(h.clones.map((c) => c.url), [REPO_A, REPO_B]);
+  assert.deepEqual(h.server.requests[1].body.held, ['t-a']);
+  assert.deepEqual(h.server.requests[1].body.inflight, ['t-a']);
+  h.clones[1].resolve({});
+  await settle();
+  assert.equal(h.written('t-b'), true, 'B is written while A is still being cloned');
+  assert.equal(h.written('t-a'), false);
+});
+
+test('an arriving task counts as a used slot: no further claim until it has arrived, and the safety timer is armed meanwhile', async (t) => {
+  let inUse = 1;
+  const h = await arrivalDaemon(t, [['t-a', REPO_A]], (arriving) => inUse + arriving < 2);
+  await waitForRequests(h.server, 1);
+  await pause(50);
+  assert.equal(h.server.requests.length, 1, 'one slot in use and one task arriving fill both slots');
+  assert.deepEqual(h.timers.live().map((x) => x.ms), [SAFETY_RECHECK_MS]);
+  inUse = 0;
+  h.clones[0].resolve({});
+  await waitForRequests(h.server, 2);
+  assert.equal(h.server.requests.length, 2, 'the arrival itself starts the next claim');
+});
+
+test('two tasks of the same repo are never cloned at the same time', async (t) => {
+  const h = await arrivalDaemon(t, [['t-a', REPO_A], ['t-c', REPO_A]]);
+  await waitForRequests(h.server, 3);
+  assert.equal(h.clones.length, 1, 'the second one waits for the first');
+  h.clones[0].resolve({});
+  await settle();
+  assert.equal(h.clones.length, 2);
+  h.clones[1].resolve({});
+  await settle();
+  assert.deepEqual([h.written('t-a'), h.written('t-c')], [true, true]);
+});
+
+test('when the first clone fails, the next task of the same repo is still written', async (t) => {
+  const h = await arrivalDaemon(t, [['t-a', REPO_A], ['t-c', REPO_A]]);
+  await waitForRequests(h.server, 3);
+  h.clones[0].reject(new Error('clone failed'));
+  await settle();
+  h.clones[1].resolve({});
+  await settle();
+  assert.deepEqual([h.written('t-a'), h.written('t-c')], [false, true]);
 });

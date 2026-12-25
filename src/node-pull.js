@@ -344,6 +344,14 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
     let blocked = [];
     try { blocked = typeof d.blockedIds === 'function' ? d.blockedIds() : []; } catch (e) { blocked = []; }
     blocked = Array.isArray(blocked) ? blocked.filter((x) => typeof x === 'string' && x) : [];
+    // Tasks still being cloned (arrivals): include their ids in held/inflight so the registry does not re-offer them while a clone is pending. Each id once.
+    if (background) {
+      for (const [taskId, repoUrl] of state.arrivals) {
+        if (typeof taskId !== 'string' || !taskId) continue;
+        if (!held.includes(taskId)) held.push(taskId);
+        if (inflight !== null && !inflight.includes(taskId)) inflight.push(taskId);
+      }
+    }
     const requestBody = { id, ...(classes.length > 0 ? { classes } : {}), ...(held.length > 0 ? { held } : {}), ...(inflight ? { inflight } : {}), ...(inflight && blocked.length > 0 ? { blocked } : {}) };
     const res = await d.fetch(claimUrl, {
       method: 'POST',
@@ -481,7 +489,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
       return;
     }
     if (d.isPaused()) return;
-    if (!d.isWorkerFree()) {
+    if (!d.isWorkerFree(state.arrivals.size)) {
       if (!fullNodeLogged) {
         let summary = null;
         try { summary = d.fullNodeSummary(); } catch (e) { summary = null; }
@@ -498,7 +506,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
       return;
     }
     inFlight = true;
-    pullOnce({ env, deps: d, state }).then(() => {
+    pullOnce({ env, deps: d, state, background: true }).then((res) => {
       inFlight = false;
       if (stopped) return;
       if (state.gaveUp) {
@@ -510,6 +518,10 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         // Error or retryAfterSec: retry only. Never a safety timer alongside it.
         safetyTimer = clear(safetyTimer);
         armRetry();
+      } else if (res && res.arriving) {
+        // A background arrival: the task is being cloned, re-check free slots now. The safety timer is armed first, so a full node with a lost watch event still wakes up.
+        armSafety();
+        trigger();
       } else {
         armSafety();
       }
@@ -519,6 +531,9 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
       }
     });
   };
+
+  // Hook for background arrivals: when a cloned task settles (or fails), re-check free slots.
+  state.onArrival = trigger;
 
   // Resume from a gave-up state on a marker-file event: one fetch through pullOnce, under the in-flight guard. No timers.
   // Success clears gaveUp and the failure count; failure leaves the daemon gave-up.
