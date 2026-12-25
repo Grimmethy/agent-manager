@@ -25,4 +25,19 @@ function exitAliasLines(tier, exitOf) {
   return lines;
 }
 
-module.exports = { exitAliasName, exitAliasLines };
+// Derives the exit alias from the program actually executed: the command in the
+// recorded call's input (call.input.command or call.args.command), not the tool name.
+// Leading VAR=value assignments are skipped and a path-qualified binary keeps only its
+// last segment. Returns null for a missing, non-string or empty command.
+function exitAliasNameFromCommand(call) {
+  const source = call && typeof call === 'object' ? (call.input || call.args) : null;
+  const command = source && typeof source.command === 'string' ? source.command : '';
+  const tokens = command.trim().split(/\s+/).filter((t) => t !== '');
+  const program = tokens.find((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
+  if (program === undefined) return null;
+  const binary = program.split('/').pop();
+  if (binary === '') return null;
+  return exitAliasName(binary);
+}
+
+module.exports = { exitAliasName, exitAliasLines, exitAliasNameFromCommand };
