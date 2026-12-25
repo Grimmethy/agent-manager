@@ -1051,12 +1051,23 @@ dispatch_claim_tick() {
     rc=0
     env ${env_args[@]+"${env_args[@]}"} AGENT_MANAGER_DISPATCH_TASK_ID="$task_id" bash "${SCRIPT_DIR}/local-worker.sh" "$INSTANCE_ID" --once || rc=$?
     stage="$(node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --waiting "$target" "$task_id" 2>>"$LOG_FILE")" || stage=""
+    if (( rc == 12 )); then
+      # The host was short of memory, which says nothing about this task: release it WITHOUT the skip window, so it is still the first entry when the host
+      # is calm. The next tick meets the same pressure check at its top and waits there.
+      printf '[worker-%s] dispatch queue: %s was not started (host RAM pressure) -- released, it keeps its place\n' "$INSTANCE_ID" "$task_id"
+      node "${PACKAGE_SRC_DIR}/dispatch-tick.js" --release "$task_id" "$INSTANCE_ID" >>"$LOG_FILE" 2>&1 || true
+      did_work=true
+      return 0
+    fi
     if [[ -n "$stage" ]]; then dispatch_pass_over "$task_id" "still waits in $target/queue/$stage -- not claimed this tick"; fi
     if (( rc == 10 || rc == 11 )); then
       did_work=true
       if (( rc == 11 )); then TICK_HAD_INFRA_FAILURE=true; fi
       return 0
     fi
+    # Ended without a fault and without its task: end this lane tick, so the next one takes the NEXT entry (this one is on the skip list). Going on
+    # here gave the lane to home, borrowed or premium work while pinned entries waited (seen 2026-12-25: a borrowed task held the lane for over an hour).
+    if (( rc == 0 )) && [[ -n "$stage" ]]; then did_work=true; return 0; fi
     if (( rc != 0 )); then printf '[worker-%s] dispatch tick in %s exited %s (continuing with the home tick)\n' "$INSTANCE_ID" "$target" "$rc"; fi
     return 1
   done
@@ -1258,6 +1269,7 @@ while :; do                                                                     
   if mem_pressure_high; then
     printf '[worker-%s] yielding this tick -- host RAM pressure (see mem-guard in the log).\n' "$INSTANCE_ID" >&2
     write_heartbeat_file "$INSTANCE_ID" "paused" "$HEARTBEAT_MODEL" "" "ram" "$STARTED_AT"   # status paused, pass ram: the Workers tab and the cloud-dial counts can tell a RAM hold from a GPU-session pause (pass gpu-session) and from idle
+    if "$ONCE" && [[ -n "${AGENT_MANAGER_DISPATCH_TASK_ID:-}" ]]; then exit 12; fi   # tells dispatch_claim_tick: the host paused, the task was not looked at
     if "$ONCE" && [[ "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]]; then exit 0; fi   # a one-shot lane has one task and no later tick: it waits out the pressure (its runner bounds the wait)
     sleep "${ORC_TICK_SECS:-30}"
     continue
