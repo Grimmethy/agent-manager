@@ -271,8 +271,35 @@ async function arrive(d, state, { body, id, pipelineDir, remoteUrl }) {
   return { task: body.task, lease: body.lease, repo: { remoteUrl } };
 }
 
+// Background arrival (step 3 of 4): records the task in state.arrivals, runs arrive() behind the last arrival for the same repo url (state.repoChains), and returns at once.
+// When it settles, the id leaves state.arrivals and state.onArrival is called if it is a function. A rejection goes through failure() with failureReasonOf(e), as pullOnce's catch does.
+function startArrival(d, state, { body, id, pipelineDir, remoteUrl }) {
+  const taskId = body.task.id;
+  state.arrivals.set(taskId, remoteUrl);
+  const prev = state.repoChains.get(remoteUrl) || Promise.resolve();
+  const p = prev
+    .catch(() => {})
+    .then(() => arrive(d, state, { body, id, pipelineDir, remoteUrl }));
+  state.repoChains.set(remoteUrl, p);
+  const settle = () => {
+    state.arrivals.delete(taskId);
+    if (typeof state.onArrival === 'function') {
+      try {
+        state.onArrival();
+      } catch (e) {
+        d.log(`node-pull: onArrival failed: ${errorMessage(e)}`);
+      }
+    }
+  };
+  p.then(settle, (e) => {
+    failure(d, state, failureReasonOf(e));
+    settle();
+  });
+  return { task: body.task, arriving: true };
+}
+
 // resume: true lets exactly this one call run while state.gaveUp is set (used only by resumeFromGaveUp); the default is unchanged.
-async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false } = {}) {
+async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false, background = false } = {}) {
   const d = resolveDeps(deps);
   d.giveUpAfter = giveUpAfterFailuresFrom(env);
   if (state.gaveUp && !resume) return { error: 'gave up after consecutive failures', gaveUp: true };
@@ -345,6 +372,7 @@ async function pullOnce({ env = process.env, deps = {}, state = makeState(), res
         await releaseLease(d, claimUrl, token, id, body.task.id);
         return failure(d, state, `claim response has no repo.remoteUrl (task ${body.task.id})`);
       }
+      if (background) return startArrival(d, state, { body, id, pipelineDir, remoteUrl });
       return await arrive(d, state, { body, id, pipelineDir, remoteUrl });
     }
 
