@@ -50,8 +50,8 @@ test('statusBadgeClass: a stale heartbeat is always bad', () => {
 
 test('statusLabel: the two GPU-session states are spelled out, the rest pass through', () => {
   assert.equal(h.statusLabel('paused', 'gpu-session'), 'paused: GPU session');
-  assert.equal(h.statusLabel('paused', 'ram'), 'paused: host RAM/io pressure');
-  assert.equal(h.statusLabel('paused'), 'paused');
+  assert.equal(h.statusLabel('paused', 'ram'), 'paused: memory pressure');
+  assert.equal(h.statusLabel('paused'), 'paused: GPU session');
   assert.equal(h.statusLabel('paused', 'something-else'), 'paused');
   assert.equal(h.statusLabel('working', 'ram'), 'working');
   assert.equal(h.statusLabel('warming'), 'resuming: model warming');
