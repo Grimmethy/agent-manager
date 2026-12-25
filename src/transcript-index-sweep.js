@@ -281,6 +281,19 @@ function renderChunk(from, to, ex, duration) {
   return out.join('\n') + '\n';
 }
 
+// Marker appended at the end of each chunk so crash recovery can tell whether its append landed.
+function chunkMarker(key, toLine) {
+  return `<!-- transcript-index-sweep:${key}:${toLine} -->`;
+}
+
+function noteHasMarker(notePath, marker) {
+  try {
+    return fs.readFileSync(notePath, 'utf8').includes(marker);
+  } catch {
+    return false;
+  }
+}
+
 function mergeUnique(a, b) {
   return [...new Set([...(a || []), ...(b || [])])];
 }
@@ -302,7 +315,12 @@ async function sweep(opts = {}) {
   const key = path.basename(transcriptPath, '.jsonl');
   const cursors = loadCursors(cursorFile);
   const prev = cursors[key] && typeof cursors[key] === 'object' ? cursors[key] : {};
-  const lastLine = Number.isInteger(prev.lastLine) ? prev.lastLine : 0;
+  // Crash recovery: an intent is recorded before the note append. If the chunk's end marker is in the
+  // note, the append landed but the cursor save was lost, so resume from the intent's toLine.
+  const pendingPrev = prev.pending && typeof prev.pending === 'object' ? prev.pending : null;
+  const landed = !!pendingPrev && Number.isInteger(pendingPrev.to) && typeof pendingPrev.note === 'string'
+    && noteHasMarker(path.join(secondBrainDir, MACHINE_SUBDIR, `${pendingPrev.note}.md`), chunkMarker(key, pendingPrev.to));
+  const lastLine = landed ? pendingPrev.to : (Number.isInteger(prev.lastLine) ? prev.lastLine : 0);
 
   const all = readTranscript(transcriptPath);
   const fresh = all.filter((l) => l.line > lastLine);
@@ -317,7 +335,13 @@ async function sweep(opts = {}) {
   if (dryRun) {
     return { status: 'dry-run', note, notePath, fromLine, toLine, decisions: ex.decisions.length, duration };
   }
-  if (fresh.length === 0) return { status: 'no-new-lines', note, notePath, toLine };
+  if (fresh.length === 0) {
+    // A landed append whose cursor save was lost: persist the recovered position and clear the intent.
+    if (landed) {
+      saveCursors(cursorFile, { ...cursors, [key]: { lastLine, note, tags: Array.isArray(prev.tags) ? prev.tags : [], updatedAt: new Date(opts.now ?? Date.now()).toISOString() } });
+    }
+    return { status: 'no-new-lines', note, notePath, toLine };
+  }
 
   // Try model call for summary and decisions (only if AGENT_MANAGER_TRANSCRIPT_INDEX_SWEEP_MODEL is set).
   let modelResult = null;
@@ -366,9 +390,13 @@ async function sweep(opts = {}) {
   const tags = [...new Set([...prevTags, ...found])].sort();
   const addedTags = tags.filter((t) => !prevTags.includes(t));
   const tagsBlock = addedTags.length ? `\n${renderTagsLine(addedTags)}\n` : '';
-  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock;
+  const fullContent = tagsBlock + summaryBlock + chunk + tasksBlock + reposBlock + designBlock + `\n${chunkMarker(key, toLine)}\n`;
 
   fs.mkdirSync(path.dirname(notePath), { recursive: true });
+  // Intent before the append: if the process dies after the append but before the cursor save, the
+  // next run sees this pending record, finds the marker in the note, and resumes instead of re-appending.
+  cursors[key] = { ...prev, pending: { to: toLine, note } };
+  saveCursors(cursorFile, cursors);
   appendMarkdownLineAtomic(notePath, fullContent);
 
   const pendingFile = path.join(pipelineDir, 'transcript-index-pending', `${key}.json`);
