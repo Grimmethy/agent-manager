@@ -397,6 +397,93 @@ async function bodyFor(t, depsExtra) {
   return server.requests[0].body;
 }
 
+// --- the held-id cap (maxHeldIds from the registry reply; HELD_IDS_DEFAULT before one arrives or after a refusal) ---
+
+const CAP_IDS = (n) => Array.from({ length: n }, (_, i) => 'id-' + i);
+const claimEnv = (env) => ({ ...env, AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim' });
+
+// A stubbed fetch that answers each claim from the scripted replies (the last one repeats); a { refused: true } entry answers HTTP 503.
+function capFetch(replies) {
+  const sent = [];
+  let i = 0;
+  const fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    const r = replies[Math.min(i, replies.length - 1)];
+    i += 1;
+    return r.refused ? { ok: false, status: 503 } : { ok: true, status: 200, json: async () => r.body };
+  };
+  return { fetch, sent };
+}
+
+// Deps whose heldIds records the limit it was called with and returns `count` ids.
+function capDeps(fetch, limits, count) {
+  return {
+    log: noLog,
+    ensureRepo: async () => {},
+    fetch,
+    heldIds: (log, limit) => { limits.push(limit); return CAP_IDS(count); },
+  };
+}
+
+const IDLE = { ok: true, task: null, retryAfterSec: 0 };
+
+test('the held-id cap: before any reply the held list is asked for 1000 ids', async (t) => {
+  const { env } = setup(t);
+  const { fetch } = capFetch([{ body: IDLE }]);
+  const limits = [];
+  await pullOnce({ env: claimEnv(env), deps: capDeps(fetch, limits, 3), state: makeState() });
+  assert.deepEqual(limits, [1000]);
+});
+
+test('the held-id cap: a reply with maxHeldIds 5000 makes the next claim ask for 5000, and a list over 1000 ids is sent', async (t) => {
+  const { env } = setup(t);
+  const { fetch, sent } = capFetch([{ body: { ...IDLE, maxHeldIds: 5000 } }]);
+  const limits = [];
+  const deps = capDeps(fetch, limits, 1500);
+  const state = makeState();
+  await pullOnce({ env: claimEnv(env), deps, state });
+  await pullOnce({ env: claimEnv(env), deps, state });
+  assert.deepEqual(limits, [1000, 5000]);
+  assert.equal(sent[1].held.length, 1500);
+});
+
+test('the held-id cap: a later reply without maxHeldIds returns the next claim to 1000', async (t) => {
+  const { env } = setup(t);
+  const { fetch } = capFetch([{ body: { ...IDLE, maxHeldIds: 5000 } }, { body: IDLE }]);
+  const limits = [];
+  const deps = capDeps(fetch, limits, 3);
+  const state = makeState();
+  await pullOnce({ env: claimEnv(env), deps, state });
+  await pullOnce({ env: claimEnv(env), deps, state });
+  await pullOnce({ env: claimEnv(env), deps, state });
+  assert.deepEqual(limits, [1000, 5000, 1000]);
+});
+
+test('the held-id cap: a refused claim gives 1000 on the next claim', async (t) => {
+  const { env } = setup(t);
+  const { fetch } = capFetch([{ body: { ...IDLE, maxHeldIds: 5000 } }, { refused: true }]);
+  const limits = [];
+  const deps = capDeps(fetch, limits, 3);
+  const state = makeState();
+  await pullOnce({ env: claimEnv(env), deps, state });
+  await pullOnce({ env: claimEnv(env), deps, state });
+  await pullOnce({ env: claimEnv(env), deps, state });
+  assert.deepEqual(limits, [1000, 5000, 1000]);
+});
+
+test('the held-id cap: maxHeldIds of 0, the string 5000 or -1 is ignored and the next claim asks for 1000', async (t) => {
+  for (const value of [0, '5000', -1]) {
+    const { env } = setup(t);
+    const { fetch } = capFetch([{ body: { ...IDLE, maxHeldIds: value } }]);
+    const limits = [];
+    const deps = capDeps(fetch, limits, 3);
+    const state = makeState();
+    await pullOnce({ env: claimEnv(env), deps, state });
+    await pullOnce({ env: claimEnv(env), deps, state });
+    assert.deepEqual(limits, [1000, 1000], JSON.stringify(value));
+  }
+});
+
 test('without deps.classes the request body has exactly the key id', async (t) => {
   const body = await bodyFor(t, {});
   assert.deepEqual(Object.keys(body), ['id']);
