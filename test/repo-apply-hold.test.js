@@ -120,3 +120,24 @@ test('clearing the hold after the clone is clean removes it', () => {
   clearRepoApplyHold(repo);
   assert.equal(getRepoApplyHold(repo), null);
 });
+
+test('dirty-clone hold record stores the fix text for each dirty file', () => {
+  const { holdRepoForDirtyClone } = require('../src/apply-task.js');
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  holdRepoForDirtyClone({ dirtyFiles: ['docs/out.html'] }, repo);
+  const rec = getRepoApplyHold(repo);
+  assert.equal(rec.reason, 'unattributable-dirt');
+  assert.deepEqual(rec.files, ['docs/out.html']);
+  assert.ok(rec.hold.includes('git update-index --assume-unchanged docs/out.html'), rec.hold);
+});
+
+test('setRepoApplyHold stores the hold text alongside reason and files', () => {
+  const { setRepoApplyHold, getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: ['a.md'], hold: 'x' });
+  const rec = getRepoApplyHold(repo);
+  assert.equal(rec.hold, 'x');
+  assert.equal(rec.reason, 'unattributable-dirt');
+  assert.deepEqual(rec.files, ['a.md']);
+});
