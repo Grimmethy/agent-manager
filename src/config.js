@@ -470,6 +470,10 @@ function ensureRegistered() {
     const { registerPath } = getConfig();
     paths = registerPath ? registerPath.split(',').map((s) => s.trim()).filter(Boolean) : [];
   }
+  // Realpath bookkeeping: two distinct configured entries that resolve to one file would
+  // register the same plugin twice. Duplicates are collected and reported after the loop.
+  const realpathOwners = new Map();
+  const duplicates = [];
   for (const p of paths) {
     try {
       require(p);
@@ -482,7 +486,25 @@ function ensureRegistered() {
       // a single bad plugin crashes every apply and every worker, exactly as happened
       // when hygiene's register.js wired two unfinished sources.
       console.error(`[config] failed to load plugin ${p}: ${e.message}`);
+      continue;
     }
+    try {
+      // require.resolve already follows symlinks, so compare the configured paths: two
+      // different configured entries whose realpath matches are the same plugin twice.
+      const abs = require('node:path').resolve(p);
+      const real = require('node:fs').realpathSync(require.resolve(p));
+      if (realpathOwners.has(real)) {
+        const first = realpathOwners.get(real);
+        if (first.configured !== abs) duplicates.push(`${first.configured} and ${abs} (both resolve to ${real})`);
+      } else {
+        realpathOwners.set(real, { configured: abs });
+      }
+    } catch (e) {
+      console.error(`[config] could not resolve plugin ${p}: ${e.message}`);
+    }
+  }
+  if (duplicates.length) {
+    throw new Error(`[config] duplicate plugin registration: ${duplicates.join('; ')}`);
   }
 }
 
