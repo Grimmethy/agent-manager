@@ -37,6 +37,71 @@ function countCopies(p, taskId) {
   return n;
 }
 
+test('update with the record present rewrites content at the same path', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T20', { taskId: 'T20', title: 'a' });
+  const r = update('T20', { title: 'b' }, { pipelineDir: p });
+  assert.equal(r.updated, true);
+  assert.equal(readJson(fileAt(p, 'pending', 'T20')).title, 'b');
+  assert.equal(countCopies(p, 'T20'), 1);
+});
+
+test('update writes nothing when the move lock cannot be taken', () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T21', { taskId: 'T21', title: 'a' });
+  const blocker = path.join(p, 'not-a-dir');
+  fs.writeFileSync(blocker, 'x');
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = blocker;
+  try {
+    const r = update('T21', { title: 'b' }, { pipelineDir: p });
+    assert.equal(r.updated, false);
+    assert.equal(readJson(fileAt(p, 'pending', 'T21')).title, 'a');
+    assert.equal(countCopies(p, 'T21'), 1);
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR;
+    else process.env.AGENT_MANAGER_INSTANCES_DIR = prev;
+  }
+});
+
+test('update writes nothing while another process holds the move lock', async () => {
+  const p = mkPipeline();
+  put(p, 'pending', 'T22', { taskId: 'T22', title: 'a' });
+  const instances = path.join(p, 'instances');
+  fs.mkdirSync(instances, { recursive: true });
+  const { spawn } = require('child_process');
+  // A separate process takes the real move.T22 lock and keeps it; flock is per open file description.
+  const child = spawn(process.execPath, ['-e', [
+    "const m = require(process.env.LOCK_MODULE);",
+    "m.acquire(process.env.LOCK_DIR, m.taskMoveLockKey('T22'), { skipPriorityBackoff: true });",
+    "process.stdout.write('READY\\n');",
+    'setInterval(() => {}, 1000);',
+  ].join('\n')], {
+    env: { ...process.env, LOCK_MODULE: path.join(__dirname, 'single-flight-lock.js'), LOCK_DIR: instances },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const prevDir = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  const prevTimeout = process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS;
+  try {
+    await new Promise((resolve, reject) => {
+      child.stdout.once('data', (d) => (String(d).includes('READY') ? resolve() : reject(new Error(String(d)))));
+      child.once('exit', (code) => reject(new Error('child exited ' + code)));
+    });
+    process.env.AGENT_MANAGER_INSTANCES_DIR = instances;
+    process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS = '1';
+    const r = update('T22', { title: 'b' }, { pipelineDir: p });
+    assert.equal(r.updated, false);
+    assert.equal(readJson(fileAt(p, 'pending', 'T22')).title, 'a');
+    assert.equal(countCopies(p, 'T22'), 1);
+  } finally {
+    child.kill();
+    if (prevDir === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR;
+    else process.env.AGENT_MANAGER_INSTANCES_DIR = prevDir;
+    if (prevTimeout === undefined) delete process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS;
+    else process.env.SINGLE_FLIGHT_LOCK_TIMEOUT_SECS = prevTimeout;
+  }
+});
+
 test('record moved by another writer is not recreated at its old path', () => {
   const p = mkPipeline();
   put(p, 'pending', 'T1', { taskId: 'T1', title: 'a' });
