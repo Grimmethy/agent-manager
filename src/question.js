@@ -12,7 +12,8 @@
 //     state   'waiting' | 'answered' | 'closed',
 //     passes  [{ at, by, from, to, reason, recommendation, kind? }],  kind only on a suggested answer (its question-kinds kind); older entries have none
 //     answer  null | { text, by, at }
-//     closed  only when the owner closed it without an answer (a test or a duplicate): { reason, by, at }
+//     closed  when the owner closed it without an answer (a test or a duplicate), or by 'claim-check' when a stalled task moved on before a lane read it: { reason, by, at }
+//     stalledTask  only on a stalled-task question: { id, project, stage, reason, critical, folder?, lastHistoryAt? } (folder and lastHistoryAt: the task when asked)
 //     delivery  only when answered and chatId is set: { state: 'pending' | 'delivered' | 'failed' | 'closed', at, attempts, reason }
 //   }
 //
@@ -129,6 +130,61 @@ function decide(record, decision, { by, now = new Date().toISOString() } = {}) {
   return record;
 }
 
+// The stages that mean a stalled task moved on after its question was asked (owner 2026-12-24).
+const MOVED_ON_STAGES = ['requeued', 'amended', 'answered', 'claimed', 'review', 'approved'];
+const MOVED_ON_BY = 'claim-check';
+
+const timeOf = (value) => {
+  const t = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(t) ? t : null;
+};
+
+// The snapshot fields kept on stalledTask: folder (a queue folder name) and lastHistoryAt (an ISO time, or null for a task with no dated history).
+// A field that is not of that shape is left out, so an old-shape caller writes the record it wrote before.
+function snapshotOf({ folder, lastHistoryAt } = {}) {
+  const out = {};
+  if (typeof folder === 'string' && folder.trim()) out.folder = folder.trim();
+  if (lastHistoryAt === null || timeOf(lastHistoryAt) !== null) out.lastHistoryAt = lastHistoryAt;
+  return out;
+}
+
+// Plain code, no model: has the stalled task moved on since its question was asked? loc is the task's record now, as queue-owner find gives it
+// ({ data, state }). Returns { moved: true, folder } or { moved: false, why }. A question with no snapshot (filed before the fields existed)
+// or a record that cannot be read is never moved on: it is answered as before.
+function stalledTaskMovedOn(stalledTask, loc) {
+  const st = stalledTask && typeof stalledTask === 'object' ? stalledTask : null;
+  if (!st || typeof st.folder !== 'string' || !st.folder || !('lastHistoryAt' in st)) return { moved: false, why: 'no snapshot on the question' };
+  const asked = st.lastHistoryAt === null ? null : timeOf(st.lastHistoryAt);
+  if (st.lastHistoryAt !== null && asked === null) return { moved: false, why: 'the snapshot time cannot be read' };
+  if (!loc || !loc.data || typeof loc.data !== 'object' || typeof loc.state !== 'string' || !loc.state) return { moved: false, why: 'the task record cannot be read' };
+  const folder = loc.state;
+  // Newer than the snapshot; with no dated history at the asking, every dated entry is newer. An entry whose time cannot be read is ignored.
+  const newer = (at) => {
+    const t = timeOf(at);
+    return t !== null && (asked === null || t > asked);
+  };
+  const history = Array.isArray(loc.data.history) ? loc.data.history : [];
+  if (folder === 'archived') return { moved: true, folder };
+  if (newer(loc.data.mergedAt) || history.some((e) => e && e.stage === 'merged' && newer(e.at))) return { moved: true, folder };
+  if (history.some((e) => e && MOVED_ON_STAGES.includes(e.stage) && newer(e.at))) return { moved: true, folder };
+  return { moved: false, why: 'the task stands where it stood' };
+}
+
+// Closes, in memory, a stalled-task question whose task moved on, at the claim and before any model call. Not the owner's close: it goes to
+// nobody (no pass up, no answer, nothing delivered) and settle puts it in done/. Throws, changing nothing, on a question that is not waiting.
+function closeMovedOn(record, { folder, now = new Date().toISOString() } = {}) {
+  if (!isQuestion(record)) throw new Error('question: not a question record');
+  const q = record.question;
+  if (q.state !== 'waiting') throw new Error(`question: not waiting (${q.state})`);
+  if (!q.stalledTask) throw new Error('question: not a stalled-task question');
+  const reason = `the task moved on: ${need(folder, 'folder')}`;
+  q.closed = { reason, by: MOVED_ON_BY, at: now };
+  q.state = 'closed';
+  record.status = 'closed';
+  appendHistoryEvent(record, 'question-closed', `${MOVED_ON_BY}: ${reason}`.slice(0, 200));
+  return record;
+}
+
 function recordPath(pipelineDir, dir, id) {
   return path.join(pipelineDir, 'queue', dir, `${id}.json`);
 }
@@ -181,8 +237,10 @@ function fileQuestion({ fromRole, chatId, title, body, stalledTask } = {}, opts 
     question: { fromRole: from, chatId: text(chatId), holder, state: 'waiting', filedAt: now, since: now, passes: [], answer: null },
   };
   if (stalledTask && typeof stalledTask === 'object') {
-    const { id, project, stage, reason, critical } = stalledTask;
+    const { id, project, stage, reason, critical, folder, lastHistoryAt } = stalledTask;
     record.question.stalledTask = { id, project, stage, reason, critical };
+    // The task's folder and the time of its last history entry when the question was asked; the claim checks them (stalledTaskMovedOn).
+    Object.assign(record.question.stalledTask, snapshotOf({ folder, lastHistoryAt }));
   }
   appendHistoryEvent(record, 'filed', `question from ${from} to ${holder}`);
   // A role with no line in src/chain.json falls back to the ceo silently; the gap is recorded on this same write.
@@ -427,7 +485,7 @@ function release(opts = {}) {
 // Restarts a stalled-task question: it goes back to the dev manager with the new stage, reason and body. Refused (returns { ok: false, reason } and
 // changes nothing) while a lane holds it in drafting/, or when it is not waiting. The old body is kept as one `Earlier stall:` line after the new body.
 // Never throws.
-function restall(questionId, { stage, reason } = {}, bodyText, opts = {}) {
+function restall(questionId, { stage, reason, ...snapshot } = {}, bodyText, opts = {}) {
   try {
     if (typeof questionId !== 'string' || !/^question-[a-z0-9-]+$/.test(questionId)) return { ok: false, reason: 'bad id' };
     const pipelineDir = opts.pipelineDir || defaultPipelineDir();
@@ -452,7 +510,7 @@ function restall(questionId, { stage, reason } = {}, bodyText, opts = {}) {
       const oldBody = text(record.promptContext && record.promptContext.rawText).replace(/\s+/g, ' ');
       const keep = oldBody ? `\nEarlier stall: ${oldBody}` : '';
       record.promptContext = { ...(record.promptContext || {}), rawText: `${newBody}${keep}` };
-      q.stalledTask = { ...q.stalledTask, stage: newStage, reason: newReason };
+      q.stalledTask = { ...q.stalledTask, stage: newStage, reason: newReason, ...snapshotOf(snapshot) };
       q.holder = holder;
       q.since = now;
       delete record.blockedReason;
@@ -468,7 +526,7 @@ function restall(questionId, { stage, reason } = {}, bodyText, opts = {}) {
   }
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor, restall };
+module.exports = { SOURCE, MOVED_ON_STAGES, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, closeMovedOn, stalledTaskMovedOn, decide, place, settle, release, deliverPending, isQuestion, dirFor, restall };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);

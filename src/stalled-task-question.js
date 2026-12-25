@@ -41,6 +41,16 @@ function stageFolders(stage) {
   return stage === 'blocked' || stage === 'needs-clarification' ? [stage] : ['adhoc', 'pending'];
 }
 
+// The `at` of the record's last history entry that has a readable time, or null when there is none.
+function lastHistoryAt(record) {
+  const history = Array.isArray(record && record.history) ? record.history : [];
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const at = history[i] && history[i].at;
+    if (typeof at === 'string' && Number.isFinite(Date.parse(at))) return at;
+  }
+  return null;
+}
+
 function oneLine(text) { return String(text == null ? '' : text).replace(/\s+/g, ' ').trim(); }
 
 function stallKey(taskId, stage, reason) {
@@ -66,7 +76,8 @@ function start(opts = {}) {
     let last = { missing: true };
     for (const name of names) {
       const r = readTask(fs, path.join(pipelineDir, 'queue', name, `${id}.json`));
-      if (r.rec || r.error) return r;
+      if (r.rec) return { ...r, folder: name };
+      if (r.error) return r;
       last = r;
     }
     return last;
@@ -255,11 +266,13 @@ function start(opts = {}) {
       return true;
     }
     const body = bodyOf(pipelineDir, taskId, stage, reason, record, key);
-    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true };
+    // The task as it stands when asked: its folder and the time of its last dated history entry (null when it has none). The claim compares them.
+    const snapshot = { folder: found.folder, lastHistoryAt: lastHistoryAt(record) };
+    const stalledTask = { id: taskId, project: typeof ev.project === 'string' && ev.project ? ev.project : pipelineDir, stage, reason, critical: true, ...snapshot };
     const waiting = findWaitingForTask(taskId);
     // A question no lane has started yet takes the new stall in place. One a lane holds gets a new question, as before.
     if (waiting && ['adhoc', 'pending', 'questions'].includes(waiting.folder)) {
-      const r = questions.restall(waiting.id, { stage, reason }, body, { pipelineDir: homeDir });
+      const r = questions.restall(waiting.id, { stage, reason, ...snapshot }, body, { pipelineDir: homeDir });
       if (!r || !r.ok) {
         log(`stalled-task-question: ${waiting.id} for ${taskId} not restarted: ${r && r.reason ? r.reason : 'no result'}`);
         return false;
@@ -337,7 +350,7 @@ function start(opts = {}) {
   };
 }
 
-module.exports = { start, stallKey };
+module.exports = { start, stallKey, lastHistoryAt };
 
 if (require.main === module) {
   const s = start({});

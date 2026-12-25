@@ -630,6 +630,65 @@ async function runStalled(task, claude, projects = OPS, find = NO_HISTORY) {
   return handleQuestion(task, { env: pages(), provider, claude, projects, find });
 }
 
+// The moved-on check at the claim: a question whose task moved on closes with no model call; one at the same stop, or unreadable, is read as before.
+const ASKED_AT = '2026-12-24T23:03:00.000Z';
+const SNAP_STALL = { ...STALL, folder: 'pending', lastHistoryAt: ASKED_AT };
+const ANSWER_READ = { kind: 'other', action: 'up', reason: 'the stall is a bad path', recommendation: 'Fix the path.', evidence: 'src/q.js:12' };
+
+function snapClaim(extra = {}) {
+  const task = claimed(FILE_Q);
+  task.question.stalledTask = { ...SNAP_STALL, ...extra };
+  return task;
+}
+
+for (const [name, loc, folder] of [
+  ['merged', { state: 'done', data: { mergedAt: '2026-12-24T23:20:00.000Z', history: [{ stage: 'merged', at: '2026-12-24T23:20:00.000Z' }] } }, 'done'],
+  ['archived', { state: 'archived', data: { history: [] } }, 'archived'],
+  ['requeued after it was asked', { state: 'pending', data: { history: [{ stage: 'blocked', at: ASKED_AT }, { stage: 'requeued', at: '2026-12-24T23:10:00.000Z' }] } }, 'pending'],
+]) {
+  test(`a stalled-task question whose task was ${name} closes at the claim with no model call`, () => withModel(undefined, async () => {
+    const task = snapClaim();
+    const calls = [];
+    const res = await runStalled(task, fakeClaude(ANSWER_READ, calls), OPS, async () => loc);
+    assert.strictEqual(calls.length, 0);
+    assert.strictEqual(res.outcome, 'closed');
+    assert.strictEqual(task.question.state, 'closed');
+    assert.strictEqual(task.question.closed.reason, `the task moved on: ${folder}`);
+    assert.strictEqual(task.question.holder, 'dev-manager', 'not passed to the CEO or the owner');
+    assert.deepStrictEqual(task.question.passes, []);
+  }));
+}
+
+test('a question whose task stands at the same stop is read by the model as before', () => withModel(undefined, async () => {
+  const task = snapClaim();
+  const calls = [];
+  const loc = { state: 'pending', data: { history: [{ stage: 'blocked', at: ASKED_AT }, { stage: 'stalled-note', at: '2026-12-24T23:30:00.000Z' }] } };
+  const res = await runStalled(task, fakeClaude(ANSWER_READ, calls), OPS, async () => loc);
+  assert.strictEqual(calls.length, 1);
+  assert.notStrictEqual(task.question.state, 'closed');
+  assert.strictEqual(res.outcome, 'passed-up');
+}));
+
+test('a task record that cannot be read, or an old question with no snapshot, is read by the model in the same tick', () => withModel(undefined, async () => {
+  const calls = [];
+  let reads = 0;
+  const flaky = async () => { reads += 1; if (reads === 1) throw new Error('record store offline'); return { data: { history: [] }, state: 'pending', path: '' }; };
+  const a = snapClaim();
+  await runStalled(a, fakeClaude(ANSWER_READ, calls), OPS, flaky);
+  assert.strictEqual(calls.length, 1);
+  assert.notStrictEqual(a.question.state, 'closed');
+  const b = snapClaim();
+  let breads = 0;
+  const goneFirst = async () => { breads += 1; return breads === 1 ? null : { data: { history: [] }, state: 'pending', path: '' }; };
+  await runStalled(b, fakeClaude(ANSWER_READ, calls), OPS, goneFirst);
+  assert.strictEqual(calls.length, 2);
+  assert.notStrictEqual(b.question.state, 'closed');
+  const old = stalledClaim();
+  await runStalled(old, fakeClaude(ANSWER_READ, calls), OPS, async () => ({ state: 'archived', data: { history: [] } }));
+  assert.strictEqual(calls.length, 3);
+  assert.notStrictEqual(old.question.state, 'closed');
+}));
+
 async function withModel(value, fn) {
   const before = process.env.STALLED_CRITICAL_MODEL;
   if (value === undefined) delete process.env.STALLED_CRITICAL_MODEL;
