@@ -48,9 +48,26 @@ class TestBranchTaskLog(unittest.TestCase):
             ],
         }
         s = app._summarize_task_record(rec, "done")
-        self.assertEqual(s["reviewVotes"], "votes: 2/3 real")
+        self.assertIsNone(s["reviewVotes"])
+        self.assertEqual(s["provenanceNote"], "votes: 2/3 real")
         self.assertEqual([h["stage"] for h in s["history"]], ["created", "approved", "applied"])
         self.assertEqual(s["terminalDisposition"], "merged")
+
+    def test_review_votes_only_from_structured_majority_vote(self):
+        rec = {
+            "id": "x",
+            "majorityVote": {"approved": True, "yes": 2, "no": 0, "voters": ["a", "b"]},
+            "history": [{"stage": "approved", "at": "2", "detail": "approved 5-0"}],
+        }
+        s = app._summarize_task_record(rec, "done")
+        self.assertEqual(s["reviewVotes"], {"approved": True, "yes": 2, "no": 0, "voters": ["a", "b"]})
+        self.assertEqual(s["provenanceNote"], "approved 5-0")
+
+    def test_review_votes_none_for_malformed_majority_vote(self):
+        rec = {"id": "x", "majorityVote": "approved 5-0", "history": []}
+        s = app._summarize_task_record(rec, "done")
+        self.assertIsNone(s["reviewVotes"])
+        self.assertIsNone(s["provenanceNote"])
 
     def test_summarize_task_record_shows_note_text_when_detail_is_absent(self):
         # The pre-task-history.js {"status": "pending", "note": ...} shape, and the

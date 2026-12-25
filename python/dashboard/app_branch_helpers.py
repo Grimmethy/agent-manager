@@ -503,11 +503,18 @@ def _summarize_task_record(data, state):
     full `history[]` (created -> plan -> implement tiers -> review votes -> applied ->
     disposition), plus the fields that say what it did and where it stands."""
     history = data.get("history") or []
-    review_votes = None
+    provenance_note = None
     for e in reversed(history):
         if (e.get("stage") or e.get("status")) == "approved" and e.get("detail"):
-            review_votes = e.get("detail")
+            provenance_note = e.get("detail")
             break
+    # reviewVotes is read ONLY from the structured majorityVote record; history text is never a vote.
+    review_votes = None
+    mv = data.get("majorityVote")
+    if (isinstance(mv, dict) and isinstance(mv.get("approved"), bool)
+            and isinstance(mv.get("yes"), int) and isinstance(mv.get("no"), int)
+            and isinstance(mv.get("voters"), list)):
+        review_votes = {"approved": mv["approved"], "yes": mv["yes"], "no": mv["no"], "voters": list(mv["voters"])}
     return {
         "id": data.get("id"),
         "title": data.get("title"),
@@ -518,6 +525,7 @@ def _summarize_task_record(data, state):
         "adhocResolution": data.get("adhocResolution"),
         "description": _describe_change(data),
         "reviewVotes": review_votes,
+        "provenanceNote": provenance_note,
         "decomposedFrom": (data.get("promptContext") or {}).get("decomposedFrom"),
         "history": [
             {"stage": e.get("stage") or e.get("status"), "at": e.get("at"), "detail": _history_entry_detail_text(e)}
