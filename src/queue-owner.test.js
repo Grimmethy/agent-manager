@@ -62,7 +62,7 @@ test('clash quarantines the incoming copy and records history on the existing re
   put(p, 'approved', 'T1', { taskId: 'OTHER', title: 'existing' });
   const r = move('T1', 'approved', { pipelineDir: p });
   assert.equal(r.reason, 'clash');
-  assert.equal(fs.existsSync(fileAt(p, 'review', 'T1')), false);
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'T1')), true);
   const q = path.join(p, 'queue', 'clash', 'T1.clash');
   assert.equal(r.quarantine, q);
   assert.equal(readJson(q).taskId, 'T1');
@@ -156,7 +156,7 @@ test('same id, records differing only in history is a clash, not a duplicate: so
   put(p, 'approved', 'T5', { taskId: 'T5', title: 'a', history: [] });
   const r = move('T5', 'approved', { pipelineDir: p });
   assert.equal(r.reason, 'clash');
-  assert.equal(fs.existsSync(fileAt(p, 'review', 'T5')), false);
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'T5')), true);
   assert.deepEqual(readJson(r.quarantine), incoming);
   const kept = readJson(fileAt(p, 'approved', 'T5'));
   assert.equal(kept.title, 'a');
@@ -188,6 +188,7 @@ test('clash history line does not recreate a record moved away during the histor
   assert.equal(r.historyWritten, false);
   assert.equal(fs.existsSync(fileAt(p, 'approved', 'X')), false);
   assert.equal(fs.existsSync(fileAt(p, 'done', 'X')), true);
+  assert.equal(fs.existsSync(fileAt(p, 'review', 'X')), true);
   assert.equal(fs.existsSync(r.quarantine), true);
   assert.equal(path.basename(r.quarantine), 'X.clash');
 });
