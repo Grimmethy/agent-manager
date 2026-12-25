@@ -2699,6 +2699,7 @@ def _store_branch_list(branches):
         _branch_cache["at"] = time.time()
         _branch_cache["branches"] = branches
         _branch_cache["filled"] = True   # a list was computed at least once: an invalidated cache still has a last good list to serve
+        _branch_cache["stored_at"] = _branch_cache["at"]   # survives invalidation (at is reset to 0), so a served older answer can say how old it is
         fingerprint = event_stream.digest([branches, _branch_cache.get("held"), _branch_cache.get("held_other")])
         changed = fingerprint != _branch_cache.get("digest")
         _branch_cache["digest"] = fingerprint
@@ -2765,10 +2766,17 @@ def branch_list_refreshing():
         return bool(_branch_fetch_state["refreshing"]) or (time.time() - _branch_cache["at"]) >= _BRANCH_CACHE_TTL_SECONDS     # an invalidated cache (at = 0) is older than any TTL
 
 
+def held_hub_cache_age():
+    """Seconds since the served held-hub groups were last computed (0 when never)."""
+    with _branch_cache_lock:
+        stored = _branch_cache.get("stored_at") or _branch_cache["at"]
+    return max(0, int(time.time() - stored)) if stored else 0
+
+
 def list_held_hub_groups(include_other_projects=False):
     """Hubs whose built children are pushed but not listed yet (see partition_held_hub_branches). include_other_projects adds the groups the background
     refresh found in every other registered project, each tagged with its `project` ({label, repoRoot}); a project not scanned yet contributes nothing."""
-    list_unmerged_branches(force=False)
+    list_unmerged_branches(force=False, stale_ok=True)      # an older answer is served at once while ONE background refresh runs; only a never-computed cache waits
     with _branch_cache_lock:
         groups = list(_branch_cache.get("held") or [])
         others = dict(_branch_cache.get("held_other") or {})
