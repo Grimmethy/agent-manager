@@ -204,6 +204,7 @@ function failure(d, state, error) {
   if (state.consecutiveFailures >= bound) {
     state.gaveUp = true;
     state.gaveUpSince = new Date(d.now()).toISOString();
+    writePullState(d.stateFile, { state: 'gave-up', since: state.gaveUpSince, lastFailureReason: state.lastFailureReason, failures: state.consecutiveFailures });
     d.log(`node-pull: ${reason}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
     return { error: reason, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
   }
@@ -324,6 +325,7 @@ function startArrival(d, state, { body, id, pipelineDir, remoteUrl }) {
 async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false, background = false } = {}) {
   const d = resolveDeps(deps);
   d.giveUpAfter = giveUpAfterFailuresFrom(env);
+  d.stateFile = stateFileFrom(env);
   if (state.gaveUp && !resume) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
@@ -572,6 +574,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         state.gaveUpSince = null;
         state.consecutiveFailures = 0;
         state.backoffMs = 0;
+        writePullState(stateFileFrom(env), { state: 'ok', since, lastFailureReason: null, failures: 0 });
         d.log(`node-pull: resumed from gave-up on ${source || 'marker event'}`);
         // Re-enter the normal path: the same follow-up the trigger() handler does after a pull.
         if (state.nextAllowedAt > d.now()) armRetry();
