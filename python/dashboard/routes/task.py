@@ -1253,6 +1253,9 @@ def api_task_requeue(state, task_id):
         fresh["premiumSetBy"] = data["premiumSetBy"]
     if "premiumSetAt" in data:
         fresh["premiumSetAt"] = data["premiumSetAt"]
+    # Feature Forge link (FF-1/1e): without it a requeued task loses its feature and ranks as unranked.
+    if "featureSlug" in data:
+        fresh["featureSlug"] = data["featureSlug"]
     # Acceptance-criteria replacement record (acceptance_override.py): top-level, never in promptContext,
     # so the old list is kept on the record without reaching the reviewer or the planner.
     if "acceptanceCriteriaReplaced" in data:
