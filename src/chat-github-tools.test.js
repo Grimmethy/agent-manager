@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The read-only GitHub tools as CHAT sees them: registered once in CHAT_TOOLS only, handlers wired with the argument shapes github-readonly.js really takes,
 // and AGENT_MANAGER_CHAT_GITHUB=off removing tools AND handlers without breaking the rest of the module. The client itself is tested in github-readonly.test.js.

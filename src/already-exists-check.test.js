@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,8 +11,9 @@ const { checkTask, decide, targetsOf, baseReader, mode, LEDGER } = require('./al
 const FILER = 'Create src/size-refactor-filer.js and its test src/size-refactor-filer.test.js. It exports fileRefactorTasks.';
 const onBase = (...files) => (p) => files.includes(p);
 
-test('mode: off and on, anything else is dry-run', () => {
-  assert.deepEqual(['off', 'ON', ' on ', '', undefined, 'yes'].map((v) => mode({ AGENT_MANAGER_CLOSE_EXISTING: v })), ['off', 'on', 'on', 'dry-run', 'dry-run', 'dry-run']);
+test('mode: off, on and dry-run; unset or empty is dry-run; anything else throws', () => {
+  assert.deepEqual(['off', 'ON', ' on ', '', undefined].map((v) => mode({ AGENT_MANAGER_CLOSE_EXISTING: v })), ['off', 'on', 'on', 'dry-run', 'dry-run']);
+  assert.throws(() => mode({ AGENT_MANAGER_CLOSE_EXISTING: 'yes' }), /AGENT_MANAGER_CLOSE_EXISTING.*yes/);
 });
 
 test('targetsOf: create targets and other paths, per line', () => {

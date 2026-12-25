@@ -157,7 +157,8 @@ function reconcileBrainDumpEntries(options) {
           }
         }
         if (!taskId && entry.serial != null) {
-          const keyBySerial = `brain-dump-${entry.serial}`;
+          // buildTaskIndex stores keys without the 'brain-dump-' prefix, so look up the bare serial.
+          const keyBySerial = String(entry.serial);
           if (idx.byRaisedFrom.has(keyBySerial)) {
             const task = idx.byRaisedFrom.get(keyBySerial);
             if (task.source !== 'brain_dump_sort' && task.domain !== 'brain_dump_sort') {

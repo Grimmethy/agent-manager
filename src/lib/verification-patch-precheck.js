@@ -3,9 +3,13 @@
 // Pre-test patch check for executed verification (HUB1124 2/5). Runs BEFORE the diff is applied to the scratch worktree, so tests are never spent on a
 // diff that is empty or cannot apply. A dry run only: `git apply --check` reads the patch and writes nothing to the worktree.
 //
-// Returns { kind: 'ok' | 'patch-empty' | 'patch-apply-failed', detail, conflictDetail? }.
+// Returns { kind: 'ok' | 'patch-empty' | 'patch-apply-failed' | 'grounding-missing-path', detail, conflictDetail? }.
+// 'grounding-missing-path' means the diff's base ref does not contain a file the diff edits (git: "does not exist in index"); it carries the exact path in `path`.
 
 const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 // Run git apply with the given args (stdin via input). Returns { ok, stderr }.
 function runGitApply(worktree, diff, args) {
@@ -49,6 +53,7 @@ function parseConflictDetail(stderr) {
         hunkStartLine: currentStart !== null ? currentStart : null,
         hunkEndLine: currentEnd !== null ? currentEnd : null,
         context: currentContext.slice(),
+        groundingMissing: currentContext.some((l) => /does not exist in index$/.test(l)),
       });
     }
     currentPath = null;
@@ -73,6 +78,16 @@ function parseConflictDetail(stderr) {
     if (pdMatch) {
       flush();
       currentPath = pdMatch[1];
+      currentStart = null;
+      currentEnd = null;
+      currentContext.push(line);
+      continue;
+    }
+    // error: <path>: does not exist in index (the base ref lacks a file the diff edits)
+    const missingMatch = line.match(/^error: (.+): does not exist in index$/);
+    if (missingMatch) {
+      flush();
+      currentPath = missingMatch[1];
       currentStart = null;
       currentEnd = null;
       currentContext.push(line);
@@ -104,6 +119,12 @@ function parseConflictDetail(stderr) {
   return entries;
 }
 
+// True when every file header in the diff is a creation (--- /dev/null): such a diff needs no base blob or index entry.
+function isCreationOnly(diff) {
+  const headers = String(diff || '').split('\n').filter((l) => l.startsWith('--- '));
+  return headers.length > 0 && headers.every((l) => l === '--- /dev/null');
+}
+
 function defaultCheck(worktree, diff) {
   try {
     execFileSync('git', ['apply', '--check', '-'], {
@@ -120,9 +141,40 @@ function defaultCheck(worktree, diff) {
   }
 }
 
+// Checks the diff against a named ref's tree (e.g. origin/<hub branch>) instead of the live worktree. The ref's tree is read into a throwaway index
+// (GIT_INDEX_FILE), so the real index and working tree are untouched, and `git apply --cached --check` runs against that index. Writes nothing.
+// An unknown ref makes read-tree throw; the caller treats that as no precheck, not as "diff does not apply".
+function checkAgainstRef(worktree, diff, baseRef) {
+  // New-file diffs (--- /dev/null) are creations: check them against the worktree, without depending on the base index.
+  if (isCreationOnly(diff)) {
+    const created = runGitApply(worktree, diff, ['--check']);
+    if (created.ok) return { kind: 'ok', detail: `the new file(s) can be created (checked as creations, not against ${baseRef})` };
+    return { kind: 'patch-apply-failed', detail: `the diff does not apply to the scratch worktree: ${created.stderr || 'unknown'}`, conflictDetail: parseConflictDetail(created.stderr) };
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'precheck-index-'));
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, 'index') };
+  try {
+    execFileSync('git', ['read-tree', baseRef], { cwd: worktree, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+    try {
+      execFileSync('git', ['apply', '--cached', '--check', '-'], { cwd: worktree, env, input: diff, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000 });
+    } catch (e) {
+      const stderr = e && e.stderr ? String(e.stderr).trim() : '';
+      const conflictDetail = parseConflictDetail(stderr);
+      const missing = conflictDetail.find((c) => c.groundingMissing);
+      // A missing grounding path is reported as its own result, never as a generic apply failure.
+      if (missing) return { kind: 'grounding-missing-path', detail: `grounding path ${missing.filePath} is missing from ${baseRef}`, path: missing.filePath, conflictDetail };
+      return { kind: 'patch-apply-failed', detail: `the diff does not apply to the scratch worktree: ${stderr || String((e && e.message) || e)}`, conflictDetail };
+    }
+    return { kind: 'ok', detail: `the diff applies cleanly to ${baseRef}` };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // Retry ladder: --check -> --3way --check -> (diagnostic) -> structured failure.
 // Backward-compatible: if deps.check is provided, use it as the sole strategy.
-function precheckPatch({ diff, worktree, deps = {} } = {}) {
+function precheckPatch({ diff, worktree, deps = {}, baseRef = null } = {}) {
   if (!String(diff || '').trim()) return { kind: 'patch-empty', detail: 'the diff is empty' };
   if (!worktree || typeof worktree !== 'string') {
     return { kind: 'patch-apply-failed', detail: 'no scratch worktree to check the patch against' };
@@ -136,6 +188,9 @@ function precheckPatch({ diff, worktree, deps = {} } = {}) {
     }
     return { kind: 'ok', detail: 'the diff applies cleanly' };
   }
+
+  // A named base ref (a stacked piece's hub branch) is checked directly, not the live worktree.
+  if (baseRef) return checkAgainstRef(worktree, diff, baseRef);
 
   // Step 1: primary --check
   let r = runGitApply(worktree, diff, ['--check']);

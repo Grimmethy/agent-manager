@@ -56,6 +56,11 @@ function pluginDirs(pluginsConfig) {
 // Public modules = every src module (src/<m>, src/sdk/<m>, src/lib/<m>) that the API doc
 // names, plus everything under src/sdk. Returned relative to src/, sorted.
 function derivePublicModules(docText, srcDir) {
+  // Fail loudly instead of returning an empty set: an empty public set would make --init
+  // allowlist every current import, silently passing the boundary check.
+  if (!/^## The contract\s*$/m.test(docText)) {
+    throw new Error('cannot derive public modules: docs/PLUGIN_API.md has no "## The contract" section');
+  }
   const named = new Set();
   for (const m of docText.matchAll(/(?:src\/)?((?:sdk\/|lib\/)?[A-Za-z0-9_-]+\.js)\b/g)) {
     if (fs.existsSync(path.join(srcDir, m[1]))) named.add(m[1]);
@@ -63,6 +68,9 @@ function derivePublicModules(docText, srcDir) {
   const sdkDir = path.join(srcDir, 'sdk');
   if (fs.existsSync(sdkDir)) {
     for (const f of fs.readdirSync(sdkDir)) if (f.endsWith('.js') && !f.endsWith('.test.js')) named.add(`sdk/${f}`);
+  }
+  if (named.size === 0) {
+    throw new Error('cannot derive public modules: docs/PLUGIN_API.md names no existing src/*.js module and src/sdk is empty');
   }
   return [...named].sort();
 }
@@ -111,9 +119,15 @@ function main(argv) {
   const shrink = argv.includes('--shrink');
   if (init || shrink) {
     const boundary = fs.existsSync(DEFAULT_BOUNDARY_JSON) ? loadJson(DEFAULT_BOUNDARY_JSON) : {};
-    const publicModules = init
-      ? derivePublicModules(fs.readFileSync(DEFAULT_API_DOC, 'utf8'), path.join(REPO_ROOT, 'src'))
-      : boundary.publicModules;
+    let publicModules;
+    try {
+      publicModules = init
+        ? derivePublicModules(fs.readFileSync(DEFAULT_API_DOC, 'utf8'), path.join(REPO_ROOT, 'src'))
+        : boundary.publicModules;
+    } catch (e) {
+      console.error(`${e.message} (${DEFAULT_API_DOC})`);
+      return 1;
+    }
     const { current, missing } = scanAll(loadJson(DEFAULT_PLUGINS_JSON), publicModules);
     if (missing.length) { console.error(`refusing to rewrite: missing ${missing.join(', ')}`); return 2; }
     const allowlist = init ? current : (boundary.allowlist || []).filter((k) => current.includes(k));

@@ -3,7 +3,7 @@
 // wait-for-change.js -- block until one of the given directories changes, or the fallback time is up (ADR-0024 stage S3: lanes wake on change instead of
 // re-checking on a timer).
 //
-//   node src/wait-for-change.js --timeout <secs> [--since <epoch-ms>] [--debounce <ms>] [--subdirs a,b] [--pool-queues <homeQueueDir>] [dir ...]
+//   node src/wait-for-change.js --timeout <secs> [--since <epoch-ms>] [--debounce <ms>] [--subdirs a,b] [--pool-queues <homeQueueDir>] [--file <path> ...] [dir ...]
 //
 // Prints ONE line to stdout and exits 0:
 //   event <dir>      an entry was ADDED to (or renamed into) a watched directory, after a short debounce so a burst is one wake. Removals are ignored on
@@ -38,7 +38,9 @@ function newerEntry(dir, sinceMs) {
   return null;
 }
 
-function waitForChange({ dirs, timeoutMs, sinceMs = null, debounceMs = 1000, watch = fs.watch, exists = fs.existsSync }) {
+// `files` (friction 2489): single files whose write wakes the waiter too (the dispatch queue file). Its folder is watched and only an event naming that file counts,
+// so the other files beside it never wake a lane; a write through temp file + rename (writeJsonAtomicSync) and an in-place write both report the file's name.
+function waitForChange({ dirs, files = [], timeoutMs, sinceMs = null, debounceMs = 1000, watch = fs.watch, exists = fs.existsSync }) {
   return new Promise((resolve) => {
     const watchers = [];
     let done = false;
@@ -66,7 +68,21 @@ function waitForChange({ dirs, timeoutMs, sinceMs = null, debounceMs = 1000, wat
         watchers.push(w);
       } catch { /* cannot watch this one: skip it */ }
     }
+    for (const file of [...new Set(files)]) {
+      const dir = path.dirname(file);
+      const name = path.basename(file);
+      try {
+        const w = watch(dir, { persistent: true }, (eventType, filename) => {
+          if (debounce || !filename || String(filename) !== name) return;
+          if (!exists(file)) return;
+          debounce = setTimeout(() => finish({ reason: 'event', dir: file }), debounceMs);
+        });
+        w.on('error', () => { /* the folder vanished: the timeout still covers it */ });
+        watchers.push(w);
+      } catch { /* cannot watch this one: skip it */ }
+    }
     if (sinceMs !== null) {
+      for (const file of files) { try { if (fs.statSync(file).ctimeMs > sinceMs) return finish({ reason: 'catchup', dir: file }); } catch { /* no such file yet */ } }
       for (const dir of existing) { if (newerEntry(dir, sinceMs)) return finish({ reason: 'catchup', dir }); }   // after the watches exist: nothing can fall in a gap
     }
     const reasonOnTimeout = watchers.length ? 'timeout' : 'sleep';
@@ -91,6 +107,7 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   const opt = { timeout: 120, since: null, debounce: 1000 };
   const dirs = [];
+  const files = [];
   let subdirs = ['pending', 'adhoc'];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -98,10 +115,11 @@ if (require.main === module) {
     else if (a === '--since') opt.since = Number(args[++i]);
     else if (a === '--debounce') opt.debounce = Number(args[++i]);
     else if (a === '--subdirs') subdirs = String(args[++i]).split(',').map((x) => x.trim()).filter(Boolean);
+    else if (a === '--file') files.push(String(args[++i]));
     else if (a === '--pool-queues') dirs.push(...poolQueueDirs(args[++i], subdirs));
     else dirs.push(a);
   }
   if (!Number.isFinite(opt.timeout) || opt.timeout <= 0) opt.timeout = 120;
-  waitForChange({ dirs, timeoutMs: opt.timeout * 1000, sinceMs: Number.isFinite(opt.since) ? opt.since : null, debounceMs: Number.isFinite(opt.debounce) ? opt.debounce : 1000 })
+  waitForChange({ dirs, files, timeoutMs: opt.timeout * 1000, sinceMs: Number.isFinite(opt.since) ? opt.since : null, debounceMs: Number.isFinite(opt.debounce) ? opt.debounce : 1000 })
     .then((r) => { console.log(r.dir ? `${r.reason} ${r.dir}` : r.reason); process.exit(0); });
 }

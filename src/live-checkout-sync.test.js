@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -401,6 +402,18 @@ test('three branch_merged events in one drain publish once', async (t) => {
   await onBranchMerged(r.checkout, { env, pipelineDir, notify });
 
   assert.equal(fakePub.calls.length, 1);
+});
+
+test('the publish call gets the publish-only git timeout', async (t) => {
+  resetPublisher();
+  const r = makeRepos(t);
+  const pipelineDir = path.join(r.root, 'pipeline');
+  fs.mkdirSync(pipelineDir, { recursive: true });
+  enqueueBranchMerged(pipelineDir, 1);
+  const env = { ...process.env, AGENT_MANAGER_LIVE_SYNC: 'on', AGENT_MANAGER_LIVE_CHECKOUT_SYNC: 'on' };
+  await onBranchMerged(r.checkout, { env, pipelineDir, notify: makeFakeNotify() });
+  assert.equal(fakePub.calls.length, 1);
+  assert.equal(fakePub.calls[0].timeoutMs, 60000);
 });
 
 test('dry-run never calls the publisher and audits would publish', async (t) => {

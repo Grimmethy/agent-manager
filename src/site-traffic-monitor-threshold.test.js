@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The minimum number of site sockets that count as 'site in use' (AGENT_MANAGER_SITE_PAUSE_MIN_SOCKETS, default 1) in src/site-traffic-monitor.js.
 
@@ -66,7 +67,7 @@ test('with a minimum of 3: one or two sockets never pause, three do, and the rea
   t.ss = sockets(3);
   assert.equal((await t.pass()).action, 'paused');
   assert.equal(t.marker().source, 'site-traffic');
-  assert.deepEqual(t.logs, ['paused: site in use (3 sockets)']);
+  assert.deepEqual(t.logs.filter((l) => !l.startsWith('no activity file set')), ['paused: site in use (3 sockets: 192.168.40.20:51000->8080 lan, 192.168.40.20:51001->8080 lan, 192.168.40.20:51002->8080 lan)']);
 });
 
 test('below the minimum is idle: a pause lapses after the idle wait even while one or two sockets stay open, and three keep refreshing it', async () => {

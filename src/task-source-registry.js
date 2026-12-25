@@ -91,6 +91,12 @@ const domainAliases = Object.create(null);
 /** Unresolved-task drops, keyed by task id + raw source + raw domain. */
 const unresolvedDrops = new Map();
 
+/** Cap on recorded updateTaskSource collisions; the oldest entries are dropped past this. */
+const UPDATE_COLLISION_CAP = 500;
+
+/** Overwrites of an already-set field by updateTaskSource: [{ name, field, previous, next, at }]. */
+const updateCollisions = [];
+
 /** Markers for gated next() wrappers, so a function is never double-wrapped. */
 const gatedNextFns = new WeakSet();
 
@@ -102,6 +108,13 @@ const gatedNextFns = new WeakSet();
  * @param {Function} next - the source's next() implementation
  * @returns {Function} the gated next()
  */
+// The one source a node still generates from (its pulled tasks are adhoc records promoted by nextAdhocTask).
+const NODE_GENERATING_SOURCES = new Set(['adhoc']);
+
+function nodeOnlyWhenLedgerOwner(next) {
+  return (...args) => (require('./node-generated-lease.js').nodeMayGenerateFulfillment() ? next(...args) : null);
+}
+
 function gateNext(gate, next) {
   if (gatedNextFns.has(next)) return next;
   const gated = (...args) => (gate() ? next(...args) : null);
@@ -130,10 +143,10 @@ function registerTaskSource(name, config) {
   // calling the source. Wrapped here so EVERY caller -- getNextTask, the always-run watchdog sweeps that call a
   // source directly -- sees the gate, not just the priority ladder.
   validateGate(name, config);
-  // A candidate-fulfillment source generates only on the ledger owner (src/node-generated-lease.js nodeMayGenerateFulfillment): on a node its task would be refused by wok and regenerated.
-  if (config && config.candidateFulfillment === true && typeof config.next === 'function') {
-    const fulfillNext = config.next;
-    config = { ...config, next: (...args) => (require('./node-generated-lease.js').nodeMayGenerateFulfillment() ? fulfillNext(...args) : null) };
+  // On a node (AGENT_MANAGER_NODE_ID set and not wok) only the 'adhoc' source generates: the tasks a node works come from wok through the pull and arrive as adhoc records. Every other source,
+  // core or plugin, generates on the ledger owner only (src/node-generated-lease.js nodeMayGenerateFulfillment); on a node its tasks cannot be delivered to wok and pile up in pending.
+  if (config && !NODE_GENERATING_SOURCES.has(name) && typeof config.next === 'function') {
+    config = { ...config, next: nodeOnlyWhenLedgerOwner(config.next) };
   }
   if (config && typeof config.gate === 'function' && typeof config.next === 'function') {
     config = { ...config, next: gateNext(config.gate, config.next) };
@@ -179,7 +192,8 @@ function registerTaskSource(name, config) {
  * @returns {object[]} Array of stored entries.
  */
 function getRegisteredSources() {
-  return Object.values(registry).sort((a, b) => {
+  // applyOnly entries (src/lib/apply-core.js writeArtifact dispatch targets, AC-212) are not real task sources: never enumerate them.
+  return Object.values(registry).filter((s) => !s.applyOnly).sort((a, b) => {
     const pa = a.priority ?? Infinity;
     const pb = b.priority ?? Infinity;
     return pa - pb;
@@ -234,6 +248,7 @@ function clearRegistry() {
   Object.keys(sourceAliases).forEach(key => delete sourceAliases[key]);
   Object.keys(domainAliases).forEach(key => delete domainAliases[key]);
   unresolvedDrops.clear();
+  updateCollisions.length = 0;
   seedBuiltinAliases();
 }
 
@@ -305,11 +320,25 @@ function updateTaskSource(name, partialConfig) {
   // Same gate as registration: a gated source's next() must stay gated even when it is attached
   // or replaced after registration, or when a gate is attached later.
   validateGate(name, partialConfig);
+  // Record every overwrite of an already-set field (before the gate reassignment below, so the
+  // caller's own values are compared). The merge result itself is unchanged.
+  for (const key of Object.keys(partialConfig)) {
+    const previous = registry[name][key];
+    if (previous !== undefined && previous !== partialConfig[key]) {
+      updateCollisions.push({ name, field: key, previous, next: partialConfig[key], at: Date.now() });
+      if (updateCollisions.length > UPDATE_COLLISION_CAP) updateCollisions.shift();
+    }
+  }
   const merged = { ...registry[name], ...partialConfig };
   if (typeof merged.gate === 'function' && typeof merged.next === 'function' && !gatedNextFns.has(merged.next)) {
     partialConfig = { ...partialConfig, next: gateNext(merged.gate, merged.next) };
   }
   Object.assign(registry[name], partialConfig);
+}
+
+/** Recorded updateTaskSource overwrites of already-set fields: [{ name, field, previous, next, at }]. Returns a copy. */
+function getUpdateCollisions() {
+  return updateCollisions.map(r => ({ ...r }));
 }
 
 /** The parent source `name` is a variant of, or null. Follows chains (a variant of a variant) to the root; cycle-safe. */
@@ -330,4 +359,4 @@ function getVariantsOf(parent) {
 
 seedBuiltinAliases();
 
-module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources, ownerMismatchCounts };
+module.exports = { variantParentOf, getVariantsOf, registerTaskSource, getRegisteredSources, getRegisteredSource, clearRegistry, updateTaskSource, resolveSourceName, registerSourceAlias, registerDomainAlias, getUnresolvedSourceCount, getUnresolvedSources, getUpdateCollisions, ownerMismatchCounts };

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the critique skip behavior (HUB0131): brain_dump_sort tasks skip the
 // critique model call entirely, while other sources (e.g. code_review) do not.

@@ -2,7 +2,7 @@
 
 const { test, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { runDecomposeStructureCheck, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
+const { runDecomposeStructureCheck, checkDecompositionCoverage, REQUIRED_PREFIX, HUB_PIECE_PREFIX } = require('./decompose-structure-check.js');
 
 const KEY = 'AGENT_MANAGER_DECOMPOSE_STRUCTURE_CHECK';
 const saved = process.env[KEY];
@@ -134,6 +134,58 @@ test('piece contract check, off (and any other value but refuse/off means report
 test('piece contract check: a piece without rawText or a throwing check never blocks the draft', () => {
   delete process.env[MODE_KEY];
   assert.equal(runDecomposeStructureCheck({}, withPieces([{ title: 'x', rawText: 'plain text, no contract' }])), null);
+});
+
+// --- decomposition coverage (chain step 1): numbered items must be named by a piece's covers ---
+test('coverage: a numbered item no piece covers is refused and named in the reason', () => {
+  const taskText = '1. first want here\n2. second want here\n3. third want here';
+  const pieces = [{ title: 'a', rawText: 'does one', covers: [1] }, { title: 'b', rawText: 'does two', covers: [2] }];
+  const r = checkDecompositionCoverage(taskText, pieces);
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.reason, /numbered item 3/);
+  assert.ok(r.reason.includes('third want here'));
+});
+
+test('coverage rule 3: a failure state named by no piece blocks, and the reason names it', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down';
+  const r = checkDecompositionCoverage(taskText, [{ title: 'a', rawText: 'Handle disk full by stopping.' }]);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"network down"'));
+  assert.ok(!r.reason.includes('"disk full"'));
+});
+
+test('coverage rule 3: pieces that hold every failure state pass', () => {
+  const taskText = 'Build it.\nFailure states:\n- disk full\n- network down';
+  const pieces = [{ title: 'a', rawText: 'Handle disk full.' }, { title: 'b', rawText: 'Handle network down.' }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
+});
+
+test('coverage rule 3: "Failure states: none (pure function)" passes', () => {
+  assert.equal(checkDecompositionCoverage('Build it.\nFailure states: none (pure function)', [{ title: 'a', rawText: 'Do it.' }]), null);
+});
+
+test('coverage rule 3: a live-check line no piece holds blocks and is named', () => {
+  const r = checkDecompositionCoverage('Build it.\nLive check: run the importer against a sample feed', [{ title: 'a', rawText: 'Build the importer.' }]);
+  assert.equal(r.verdict, 'blocked');
+  assert.ok(r.reason.includes('"run the importer against a sample feed"'));
+});
+
+test('coverage rule 3: a request with neither line is unchanged', () => {
+  assert.equal(checkDecompositionCoverage('Build it.', [{ title: 'a', rawText: 'Do it.' }]), null);
+});
+
+test('coverage: pieces that all say "do not edit any file" are refused', () => {
+  const taskText = '1. first want\n2. second want';
+  const pieces = [{ title: 'a', rawText: 'do not edit any file', covers: [1, 2] }, { title: 'b', rawText: 'do not edit any file', covers: [] }];
+  const r = checkDecompositionCoverage(taskText, pieces);
+  assert.equal(r.verdict, 'blocked');
+  assert.match(r.reason, /do not edit/);
+});
+
+test('coverage: every numbered item covered and no "do not edit" passes (null)', () => {
+  const taskText = '1. first want\n2) second want\nprose line is not an item';
+  const pieces = [{ title: 'a', rawText: 'builds one', covers: [1] }, { title: 'b', rawText: 'builds two', covers: ['2'] }];
+  assert.equal(checkDecompositionCoverage(taskText, pieces), null);
 });
 
 // --- language / cross-repo validation (HUB1174) ---

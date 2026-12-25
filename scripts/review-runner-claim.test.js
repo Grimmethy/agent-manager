@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The per-item claim in scripts/review-runner.sh (two review daemons share queue/review/). The functions are lifted out of the script between their
 // markers and run in a real bash, so this tests the shipped code, not a copy.
@@ -58,4 +59,97 @@ test('review-runner.sh releases the claim at the top of each item, after the loo
   assert.match(SRC, /\n  done\n  release_current_claim/);
   assert.match(SRC, /trap release_current_claim EXIT/);
   assert.match(SRC, /claim_review_item "\$name" \|\| continue/);
+});
+
+// The approval move names the folder it reviewed (from: 'review'), so a stale copy of the same id in pending/ is left where it is.
+test('an approval moves the reviewed copy in review/ and leaves a stale copy in pending/', () => {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'review-approve-'));
+  const q = path.join(pipe, 'queue');
+  for (const s of ['pending', 'review', 'approved']) fs.mkdirSync(path.join(q, s), { recursive: true });
+  fs.writeFileSync(path.join(q, 'pending', 'X.json'), JSON.stringify({ id: 'X', marker: 'stale' }));
+  fs.writeFileSync(path.join(q, 'review', 'X.json'), JSON.stringify({ id: 'X', marker: 'reviewed' }));
+  const line = SRC.split('\n').find((l) => l.includes('move_out="$(node -e') && l.endsWith('"approved" "$QUEUE_DIR/..")"'));
+  assert.ok(line, 'the approval move line is in review-runner.sh');
+  const r = spawnSync('bash', ['-c', ['set -u', line, 'echo "$move_out"'].join('\n')], {
+    encoding: 'utf8',
+    env: { ...process.env, PACKAGE_SRC_DIR: path.join(__dirname, '..', 'src'), QUEUE_DIR: q, task_id: 'X' },
+  });
+  assert.equal(r.stdout.trim(), 'moved', r.stdout + r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(q, 'approved', 'X.json'), 'utf8')).marker, 'reviewed');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(q, 'pending', 'X.json'), 'utf8')).marker, 'stale');
+});
+
+// Runs the real if/else around the move for one verdict and returns what the runner logs.
+function runVerdictMove(verdict, records) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'review-refused-'));
+  const q = path.join(pipe, 'queue');
+  for (const [state, rec] of Object.entries(records)) {
+    fs.mkdirSync(path.join(q, state), { recursive: true });
+    fs.writeFileSync(path.join(q, state, 'X.json'), JSON.stringify(rec));
+  }
+  const lines = SRC.split('\n');
+  const from = lines.findIndex((l) => l.includes('move_out="$(node -e') && l.endsWith(`"${verdict}" "$QUEUE_DIR/..")"`));
+  const to = lines.findIndex((l, i) => i > from && l === '      fi');
+  assert.ok(from > 0 && to > from, `the ${verdict} block is in review-runner.sh`);
+  const r = spawnSync('bash', ['-c', ['set -u', ...lines.slice(from, to + 1)].join('\n')], {
+    encoding: 'utf8',
+    env: { ...process.env, PACKAGE_SRC_DIR: path.join(__dirname, '..', 'src'), QUEUE_DIR: q, INSTANCE_ID: 't', task_id: 'X', review_result: 'the reason' },
+  });
+  return { out: r.stdout, err: r.stderr, inReview: fs.existsSync(path.join(q, 'review', 'X.json')), q };
+}
+
+for (const verdict of ['approved', 'blocked']) {
+  test(`${verdict}: a refused move is logged with what really happened to the copy in review/`, () => {
+    const clash = runVerdictMove(verdict, { review: { id: 'X', taskId: 'X' }, [verdict]: { id: 'X', taskId: 'other' } });
+    assert.equal(clash.out, '');
+    assert.match(clash.err, /NOT moved to \w+\/: clash \(set aside at .*X\.clash\)/);
+    assert.ok(fs.existsSync(path.join(clash.q, 'clash', 'X.clash')));
+    const raced = runVerdictMove(verdict, { review: { id: 'X', taskId: 'X' }, [verdict]: { id: 'X', taskId: 'X' } });
+    assert.match(raced.err, /NOT moved to \w+\/: raced \(the target folder already holds this id, so the copy in review\/ was removed\)/);
+    assert.equal(raced.inReview, false);
+    const gone = runVerdictMove(verdict, { done: { id: 'X' } });
+    assert.match(gone.err, /NOT moved to \w+\/: not-in-from/);
+    for (const r of [clash, raced, gone]) assert.doesNotMatch(r.out + r.err, /left where it was|queued for apply-task/);
+  });
+}
+
+// The give-up path (reviewFailureCount at the limit): its move to blocked/ names the copy in review/ (from: 'review'), and success is logged only on moved.
+function giveUpMoveLine() {
+  const line = SRC.split('\n').find((l) => l.includes('move_out="$(node -e') && l.includes("'blocked', {pipelineDir: process.argv[3], from: 'review'}"));
+  assert.ok(line, 'the give-up move line is in review-runner.sh');
+  return line;
+}
+
+function runGiveUpMove(records) {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'review-giveup-'));
+  const q = path.join(pipe, 'queue');
+  for (const [state, rec] of Object.entries(records)) {
+    fs.mkdirSync(path.join(q, state), { recursive: true });
+    fs.writeFileSync(path.join(q, state, 'X.json'), JSON.stringify(rec));
+  }
+  const r = spawnSync('bash', ['-c', ['set -u', giveUpMoveLine(), 'echo "$move_out"'].join('\n')], {
+    encoding: 'utf8',
+    env: { ...process.env, PACKAGE_SRC_DIR: path.join(__dirname, '..', 'src'), QUEUE_DIR: q, task_id: 'X' },
+  });
+  return { out: r.stdout.trim(), err: r.stderr, q };
+}
+
+test('give-up: the reviewed copy in review/ goes to blocked/ and the stale copy in pending/ stays put', () => {
+  const r = runGiveUpMove({ pending: { id: 'X', marker: 'stale', reviewFailureCount: 4 }, review: { id: 'X', marker: 'reviewed', reviewFailureCount: 4 } });
+  assert.equal(r.out, 'moved', r.out + r.err);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.q, 'blocked', 'X.json'), 'utf8')).marker, 'reviewed');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.q, 'pending', 'X.json'), 'utf8')).marker, 'stale');
+});
+
+test('give-up: a refused move is not logged as moved to blocked/', () => {
+  const r = runGiveUpMove({ review: { id: 'X', taskId: 'X' }, blocked: { id: 'X', taskId: 'other' } });
+  assert.match(r.out, /^clash \(set aside at /, r.out + r.err);
+  assert.notEqual(r.out, 'moved');
+});
+
+test('give-up: "moved to blocked/" is printed only inside the moved branch', () => {
+  const lines = SRC.split('\n');
+  const at = lines.findIndex((l) => l.includes('giving up on %s after %s failed review attempts -- moved to blocked/'));
+  assert.ok(at > 0, 'the success line is in review-runner.sh');
+  assert.match(lines[at - 1], /^\s*if \[\[ "\$move_out" == "moved" \]\]; then$/);
 });

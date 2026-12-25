@@ -164,7 +164,7 @@ worker_switch_message() {
 # spawns node; every other tick is one file test. A failure is ignored: the watchdog settles too.
 cloud_settle_pin() {
   local id="${1:-}"
-  [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 0
+  [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 0
   [[ -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] || return 0
   local here out rc
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,7 +183,11 @@ cloud_settle_pin() {
 # No timer or loop here: the caller's tick is the trigger.
 lane_take_review() {
   local id="${1:-}"
-  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" ]] || return 1
+  [[ "${AGENT_MANAGER_LANE_DOES_REVIEW:-}" == "true" && "${LOCAL_WORKER_PIN_ONLY:-}" != 1 ]] || return 1   # a pin-only tick does its one task, never a review
+  # A script lane (provider 'script', src/lanes.js sets AGENT_MANAGER_LANE_PROVIDER=script) never reviews: its OLLAMA_URL is the service its script talks to
+  # (GPU broker, dashboard), not a model server, so every vote failed 'Ollama HTTP 404' and blocked the task (2026-12-19, worker-tuner / worker-uiconf).
+  # cloud_take_review needs no such guard: its id test only admits worker-cloud / worker-cloudN.
+  [[ "${AGENT_MANAGER_LANE_PROVIDER:-}" != "script" ]] || return 1
   [[ "$id" =~ ^worker-[a-z0-9]+$ ]] || return 1
   [[ ! "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   compgen -G "${QUEUE_DIR:-${PIPELINE_DIR:-}/queue}/review/*.json" >/dev/null || return 1
@@ -197,10 +201,37 @@ lane_take_review() {
   [[ $rc -eq 10 ]]
 }
 
+# cloud_take_critical_review <instance_id> -> exit 0 when this free cloud lane just reviewed an unclaimed CRITICAL item waiting in ANOTHER registered project (src/critical-review-pick.js;
+# critical = the critical list's task, feature piece or chain step), run as review-runner.sh reviewer-<gpu> --once in that project's env the way review-runner.sh borrows. 1 otherwise.
+# No node spawn at all when there is no critical list file. No timer: the caller's tick is the trigger.
+cloud_take_critical_review() {
+  local id="${1:-}" here state_dir pick pipe name
+  state_dir="${AGENT_MANAGER_CRITICAL_STATE_DIR:-${AGENT_MANAGER_INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}}"
+  [[ -f "${state_dir}/critical-state.json" ]] || return 1
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  pick="$(node "${here}/../src/critical-review-pick.js" "${PIPELINE_DIR:-}" "${INSTANCES_DIR:-}" 2>/dev/null)" || return 1
+  [[ "$pick" == *$'\t'* ]] || return 1
+  pipe="${pick%%$'\t'*}"; name="${pick#*$'\t'}"
+  local env_args=()
+  mapfile -t env_args < <(node "${here}/../src/pool-projects.js" --env-args "$pipe" "${INSTANCES_DIR:-${PIPELINE_DIR:-}/instances}" 2>/dev/null)
+  (( ${#env_args[@]} > 0 )) || return 1
+  # Make it the oldest item of that project so the runner picks it first.
+  touch -d '@1' "${pipe}/queue/review/${name}" 2>/dev/null || true
+  local runner="${AGENT_MANAGER_CLOUD_REVIEW_RUNNER:-${here}/review-runner.sh}"
+  write_heartbeat_file "$id" "working" "${HEARTBEAT_MODEL:-}" "" "review" "${STARTED_AT:-}"
+  local rc=0
+  env "${env_args[@]}" bash "$runner" "reviewer-${id#worker-}" --once || rc=$?
+  [[ $rc -eq 10 ]]
+}
+
 cloud_take_review() {
   local id="${1:-}"
   [[ "$id" =~ ^worker-cloud[0-9]*$ ]] || return 1
   [[ "${LANE_RULES_CLOUD_REVIEWS:-true}" != "false" ]] || return 1
+  # Critical first, from any project (a lane with a pin record does only its pinned task, so it skips this).
+  if [[ ! -f "${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json" ]] && cloud_take_critical_review "$id"; then
+    return 0
+  fi
   # A lane switched on for ONE pinned task (src/pinned-lane.js, pin record in the pinned-lanes dir) does that task only: it must not spend the lane on reviews first.
   # Exception: a pin whose kind is 'review' (src/pinned-lane.js writes kind='review' when pinning from queue/review/) IS a review pin: the lane claims and reviews exactly that item before any other review, even when AGENT_MANAGER_LANE_DOES_REVIEW is unset. Drafting pins (kind unset or 'drafting') still skip.
   local pin_file="${AGENT_MANAGER_PINNED_LANES_DIR:-${HOME}/.local/state/agent-manager/pinned-lanes}/${id}.json"
@@ -462,6 +493,55 @@ mem_pressure_high() {
 # elsewhere in these scripts, so there's no risk of collision.
 SINGLE_FLIGHT_LOCK_FD=200
 
+# Holder record (src/endpoint-lock-holder.js owns the format: <lockfile>.holder.json). Bash only calls it; every helper fails open so a
+# record problem never fails an acquired lock.
+_sf_holder_js() {
+  printf '%s/endpoint-lock-holder.js' "${PACKAGE_SRC_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../src}"
+}
+
+# single_flight_holder_write <lockfile>: records lane (AGENT_MANAGER_INSTANCE_ID), task (AGENT_MANAGER_TASK_ID, else AGENT_MANAGER_TASK), since and the endpoint key.
+single_flight_holder_write() {
+  local lockfile="$1"
+  node -e '
+    const path = require("path");
+    const h = require(process.argv[1]);
+    const { localOllamaLockKey } = require(path.join(path.dirname(process.argv[1]), "lib", "ollama-lock-key.js"));
+    h.writeHolder(process.argv[2], {
+      lane: process.env.AGENT_MANAGER_INSTANCE_ID || "unknown",
+      task: process.env.AGENT_MANAGER_TASK_ID || process.env.AGENT_MANAGER_TASK || "unknown",
+      since: new Date().toISOString(),
+      endpointKey: localOllamaLockKey(process.env),
+    });
+  ' "$(_sf_holder_js)" "$lockfile" 2>/dev/null || printf '[single-flight] could not write holder record for %s\n' "$lockfile" >&2
+  return 0
+}
+
+# single_flight_holder_report <lockfile>: prints who holds the lock, from the record.
+single_flight_holder_report() {
+  local line
+  line="$(node -e '
+    const r = require(process.argv[1]).readHolder(process.argv[2]);
+    if (!r) { console.log("holder unknown"); process.exit(0); }
+    console.log("held by lane=" + r.lane + " task=" + r.task + " since=" + r.since + " endpoint=" + r.endpointKey + " stale=" + r.stale);
+  ' "$(_sf_holder_js)" "$1" 2>/dev/null)" || line="holder unknown"
+  printf '[single-flight] %s\n' "${line:-holder unknown}" >&2
+  return 0
+}
+
+# single_flight_holder_probe_release <lockfile> <url>: one probe of the holder's own endpoint. On connection refused the record is marked stale
+# (and kept) and the flock is released so a dead endpoint does not block other lanes; returns 1 then, else 0.
+single_flight_holder_probe_release() {
+  local out
+  out="$(node -e '
+    require(process.argv[1]).probeHolderEndpoint(process.argv[2], process.argv[3]).then((r) => console.log(r.refused ? "refused" : "ok"), () => console.log("ok"));
+  ' "$(_sf_holder_js)" "$1" "$2" 2>/dev/null)" || return 0
+  if [[ "$out" == "refused" ]]; then
+    eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
 acquire_single_flight_lock() {
   # 2026-08-24 (Grimmethy: "move the user interaction to the highest priority possible...
   # no matter what other tasks may be in queue, if a user interaction shows up, it's
@@ -579,9 +659,9 @@ acquire_single_flight_lock() {
 
     # Am I at the head of the line?
     local head
-    head="$(ls "$queue_dir" 2>/dev/null | grep -E '^[0-9]{20}\.' | LC_ALL=C sort | head -n1)"
+    head="$(am_single_flight_head "$queue_dir")"
     if [[ -n "$head" && "$head" != "$ticket_name" ]]; then
-      sleep 0.5
+      sleep 0.5  # poll-ok: queue poll cadence (re-reads the head each tick), not a retry loop
       continue
     fi
 
@@ -608,8 +688,50 @@ acquire_single_flight_lock() {
     # first added for).
     eval "exec ${SINGLE_FLIGHT_LOCK_FD}>&-" 2>/dev/null || true
     printf '[single-flight] lock acquisition timed out after %ss waiting for lock '\''%s'\'' (never reached the head of the FIFO queue)\n' "$timeout_secs" "${key:-(default)}" >&2
+    single_flight_holder_report "$lockfile"
     return 1
   fi
+  single_flight_holder_write "$lockfile"
+  # The holder checks its own endpoint once (only when OLLAMA_URL is set): a refused endpoint marks the record stale and frees the flock.
+  if [[ -n "${OLLAMA_URL:-}" ]] && ! single_flight_holder_probe_release "$lockfile" "$OLLAMA_URL"; then
+    printf '[single-flight] endpoint %s refused; holder marked stale and lock released\n' "$OLLAMA_URL" >&2
+    return 1
+  fi
+  return 0
+}
+
+# am_single_flight_head <qdir> -> prints the head ticket name of a single-flight queue, or nothing when the queue is empty. The head is the lowest rank, then the
+# oldest name, over names matching ^[0-9]{20}\. ; a ticket whose rank text is empty, unreadable or non-integer counts as rank 2. Other copy of this rule: queueHead(qdir)
+# in src/single-flight-lock.js (the reference) -- keep the two in step. Builtins only, no forks per tick: nullglob and LC_ALL are saved and restored.
+am_single_flight_head() {
+  local qdir="$1" f base text rank sign t
+  local best="" best_rank=0
+  local had_lc="${LC_ALL+set}" old_lc="${LC_ALL-}" saved_nullglob
+  saved_nullglob="$(shopt -p nullglob)"
+  shopt -s nullglob
+  LC_ALL=C
+  for f in "$qdir"/*; do
+    base="${f##*/}"
+    [[ "$base" =~ ^[0-9]{20}\. ]] || continue
+    text=""
+    if [[ -r "$f" ]]; then
+      { text="$(<"$f")"; } 2>/dev/null || text=""
+    fi
+    text="${text#"${text%%[![:space:]]*}"}"
+    text="${text%"${text##*[![:space:]]}"}"
+    rank=2
+    if [[ "$text" =~ ^[+-]?[0-9]+$ ]]; then
+      sign=""; t="$text"
+      if [[ "$t" == -* ]]; then sign="-"; t="${t#-}"; elif [[ "$t" == +* ]]; then t="${t#+}"; fi
+      rank=$(( ${sign}10#${t} ))
+    fi
+    if [[ -z "$best" ]] || (( rank < best_rank )) || { (( rank == best_rank )) && [[ "$base" < "$best" ]]; }; then
+      best="$base"; best_rank="$rank"
+    fi
+  done
+  eval "$saved_nullglob"
+  if [[ -n "$had_lc" ]]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+  [[ -z "$best" ]] || printf '%s\n' "$best"
   return 0
 }
 
@@ -710,7 +832,7 @@ write_heartbeat_file() {
   # Approved currentPass values -- must match APPROVED_PASS_SET in src/heartbeat.js (HUB1142).
   if [[ -n "$pass" ]]; then
     case "$pass" in
-      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|planlimit|orient|plan-critique|implement-retry|decompose-check|candidate-premise|deep-dive-grounding|local-agentic-write) ;;
+      plan|implement|critique|review|apply|revise|harness-search|local-agentic|ram|gpu-session|model-warmup|endpoint-unreachable|draft|dial|site-in-use|planlimit|orient|plan-critique|implement-retry|decompose-check|candidate-premise|deep-dive-grounding|local-agentic-write) ;;
       *) echo "write_heartbeat_file: unapproved currentPass \"$pass\"" >&2; return 1 ;;
     esac
   fi

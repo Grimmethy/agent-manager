@@ -230,6 +230,8 @@ from app_source_plugin_helpers import (  # noqa: F401
     _validate_catalog_pricing,
     _validate_catalog_source,
     _validate_plugin_tab,
+    _validate_plugin_url,
+    _validate_plugin_process,
     _version_tuple,
     validate_plugin_catalog,
 )
@@ -555,7 +557,7 @@ def record_project_registry_entry(repo_root: str, pipeline_dir: str, domains_pat
         # upsert silently drop it. `pool` (docs/design-notes/idle-pool-borrowing.md) is the same kind of
         # hand-set opt-in: an idle lane may borrow work from this project; switching to the
         # project from the Project tab must not silently un-opt it.
-        for k in ("applyRepoRoot", "grepDirs", "pool"):
+        for k in ("applyRepoRoot", "grepDirs", "pool", "applyMode"):
             if prior.get(k):
                 entry[k] = prior[k]
         entries.insert(0, entry)
@@ -828,6 +830,13 @@ def read_json_safe(path: Path):
         return None
 
 
+def read_heartbeat_safe(path: Path):
+    """A lane heartbeat: the file's JSON object when it has an instanceId, else None. The instances folder also holds other
+    files (critical-suggestions.json is a list, 2026-12-21 it made /api/instances answer 500); those are not heartbeats."""
+    data = read_json_safe(path)
+    return data if isinstance(data, dict) and data.get("instanceId") else None
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -1029,20 +1038,28 @@ def _scan_recently_completed_tasks(limit, before_iso=None, reviewed_only=False):
         entries = [(e.path, round(e.stat().st_mtime, 6)) for e in os.scandir(done_dir) if e.is_file() and e.name.endswith(".json")]
     except OSError:
         return [], None
-    entries.sort(key=lambda e: e[1], reverse=True)
+    entries.sort(key=lambda e: (e[1], Path(e[0]).stem), reverse=True)
 
     before_ts = None
+    before_stem = None
     if before_iso:
+        cursor_iso, _, cursor_stem = before_iso.partition("|")
         try:
-            before_ts = round(datetime.fromisoformat(before_iso.replace("Z", "+00:00")).timestamp(), 6)
+            before_ts = round(datetime.fromisoformat(cursor_iso.replace("Z", "+00:00")).timestamp(), 6)
+            before_stem = cursor_stem or None
         except ValueError:
             before_ts = None
 
     results = []
     next_cursor = None
+    last_done_cursor = None
     for path, mtime in entries:
-        if before_ts is not None and mtime >= before_ts:
-            continue
+        stem = Path(path).stem
+        if before_ts is not None:
+            if mtime > before_ts:
+                continue
+            if mtime == before_ts and (before_stem is None or stem >= before_stem):
+                continue
         rec = read_json_safe(Path(path))
         if not isinstance(rec, dict):
             continue
@@ -1061,8 +1078,10 @@ def _scan_recently_completed_tasks(limit, before_iso=None, reviewed_only=False):
             "outcome": rec.get("terminalDisposition") or rec.get("status"),
             "reviewProvider": rec.get("reviewProvider"),
         })
+        cursor = f"{mtime_iso}|{stem}"
+        last_done_cursor = cursor
         if len(results) >= limit:
-            next_cursor = mtime_iso
+            next_cursor = cursor
             break
 
     # Chat sessions (instance_id='chat') -- also folded into the completed log so the
@@ -1076,8 +1095,9 @@ def _scan_recently_completed_tasks(limit, before_iso=None, reviewed_only=False):
     _add_chat_completed_rows(results, before_ts, limit - len(results))
 
     if len(results) >= limit and not next_cursor:
-        # Chat rows pushed us past the limit; the cursor is the oldest mtime we kept.
-        next_cursor = results[-1].get("completedAt")
+        # Chat rows pushed us past the limit; the cursor is the mtime-based cursor of the last done row kept
+        # (never the history 'at' value, which is free-form and not on the same clock as the filter).
+        next_cursor = last_done_cursor
     return results, next_cursor
 
 
@@ -1314,7 +1334,7 @@ def _work_log_for(task_id: str) -> dict | None:
         return None
 
 
-def _stamp_manual_archive(src, state, reason=None):
+def _stamp_manual_archive(src, state, reason=None, reason_code=None):
     """Records WHAT a manual archive of an unfinished task means, on the record, before it is moved.
 
     Root-caused 2026-09-19: the Archive button only moved the file, so a blocked/needs-clarification task archived by a
@@ -1344,7 +1364,9 @@ def _stamp_manual_archive(src, state, reason=None):
         "detail": f"archived by a human from {state}/ via the dashboard" + (f" -- {why}" if why else ""),
     })
     data["terminalDisposition"] = "abandoned"
-    data["manualArchive"] = {"at": now_iso, "from": state, "reason": why}
+    code = reason_code or "MANUAL"
+    data["reasonCode"] = code
+    data["manualArchive"] = {"at": now_iso, "from": state, "reason": why, "reasonCode": code}
     try:
         src.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -2217,6 +2239,10 @@ def _worker_project_info(hb: dict, active_label, active_qdir):
 _HUB_LABEL_RE = re.compile(r"^HUB\d{4}$")
 
 
+class TaskLookupConflict(ValueError):
+    """A task id is present in more than one active queue location (queue state or drafting lane)."""
+
+
 def _find_task_record_anywhere(qdir, task_id):
     """(data, state) for a task id across every queue location a branch's task could be
     sitting in -- the QUEUE_STATES dirs, the manual + dated + superseded archives, and the
@@ -2251,28 +2277,42 @@ def _find_task_record_anywhere(qdir, task_id):
             f"Ambiguous hub label {task_id!r}: matches {len(matching)} hubs "
             f"({', '.join(str(i) for i in ids)})"
         )
+    # Active locations: queue states and drafting lanes. The same id in more than one
+    # of these is a race or corrupt state, so raise instead of guessing which copy is live.
+    active = []
     for state in QUEUE_STATES:
         d = read_json_safe(qdir / state / f"{task_id}.json")
         if d:
-            return d, state
-    for sub, label in (("_archived_no_action", "archived"), ("_superseded", "superseded")):
-        d = read_json_safe(qdir / "done" / sub / f"{task_id}.json")
-        if d:
-            return d, label
-    dated = qdir / "done" / "_archived"
-    if dated.is_dir():
-        for month_dir in dated.iterdir():
-            if month_dir.is_dir():
-                d = read_json_safe(month_dir / f"{task_id}.json")
-                if d:
-                    return d, "archived"
+            active.append((d, state))
     drafting = qdir / "drafting"
     if drafting.is_dir():
-        for sub in drafting.iterdir():
+        for sub in sorted(drafting.iterdir()):
             if sub.is_dir():
                 d = read_json_safe(sub / f"{task_id}.json")
                 if d:
-                    return d, "drafting"
+                    active.append((d, "drafting"))
+    if len(active) > 1:
+        states = [s for _, s in active]
+        logger.warning("task lookup conflict for %s: found in %s", task_id, states)
+        raise TaskLookupConflict(
+            f"Task {task_id!r} exists in more than one active location: {', '.join(states)}"
+        )
+    if active:
+        return active[0]
+    # Archive fallbacks, consulted only when no active copy exists.
+    for sub, label in (("_archived_no_action", "archived"), ("_superseded", "superseded")):
+        d = read_json_safe(qdir / "done" / sub / f"{task_id}.json")
+        if d:
+            logger.info("task lookup for %s resolved from archive fallback %s", task_id, sub)
+            return d, label
+    dated = qdir / "done" / "_archived"
+    if dated.is_dir():
+        for month_dir in sorted(dated.iterdir()):
+            if month_dir.is_dir():
+                d = read_json_safe(month_dir / f"{task_id}.json")
+                if d:
+                    logger.info("task lookup for %s resolved from archive fallback %s", task_id, month_dir.name)
+                    return d, "archived"
     return None, None
 
 
@@ -2309,6 +2349,10 @@ def _hub_and_piece_for_branch(qdir, branch, commit_task_ids):
                     break
         if d.get("branch") == branch or piece_id is not None:
             return _summarize_hub(d, hstate), piece_id
+        # A sub-task that was run on its own branch (per-sub-task `branch` field, see
+        # Docs/PARALLEL_HUB_BRANCHES.md) also identifies the hub that owns it.
+        if any(isinstance(st, dict) and st.get("branch") == branch for st in (d.get("subTasks") or [])):
+            return _summarize_hub(d, hstate), None
         sub_ids = {st.get("id") for st in (d.get("subTasks") or []) if isinstance(st, dict)}
         if task_set & sub_ids:
             return _summarize_hub(d, hstate), None
@@ -2368,6 +2412,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
             if data:
                 return {
                     "title": data.get("title") or subject or task_id,
+                    "titleIsFallback": not data.get("title"),
                     "domain": data.get("domain"),
                     "source": data.get("source"),
                     "matchedTaskState": state,
@@ -2377,6 +2422,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
         if log_data:
             return {
                 "title": log_data.get("title") or subject or task_id,
+                "titleIsFallback": not log_data.get("title"),
                 "domain": log_data.get("domain"),
                 "source": log_data.get("source"),
                 "matchedTaskState": "task-log",
@@ -2391,6 +2437,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
             gate = hub["integrationGate"]["status"]
             return {
                 "title": hub["title"] or subject or task_id,
+                "titleIsFallback": not hub["title"],
                 "domain": "adhoc",
                 "source": "decompose-hub",
                 "matchedTaskState": hub["state"],
@@ -2401,7 +2448,7 @@ def _label_for_branch(task_id, pipeline_dir, subject, repo_root=None):
                     + (" -- ready to merge" if hub["readyToMerge"] and hub["state"] != "done" else "" if hub["readyToMerge"] else " -- not ready to merge")
                 ),
             }
-    return {"title": subject or task_id, "domain": None, "source": None, "matchedTaskState": None, "description": None}
+    return {"title": subject or task_id, "titleIsFallback": not subject, "domain": None, "source": None, "matchedTaskState": None, "description": None}
 
 
 # The rolling triage branch has no task record, so its card/detail title falls back to the TIP commit's subject, and every commit says "Triage batch: 1
@@ -2450,15 +2497,112 @@ def _branch_content_state(repo_root, main_branch, full_ref):
         return None      # git failed: the answer is False for the listing (the branch stays), but it is not final, so a memo must not keep it
 
 
+def drain_parked_for_project(project, branches):
+    """Drain one project's parked verdicts into its branch list. `project` is a dict with
+    "repo_root" and "qdir" (the project's queue dir). A verdict that attaches is removed from
+    the parked dir and never recorded twice (branch_verdicts_pending.apply_pending_verdicts). A
+    failed record is written onto its parked record as drainError and retried on the next listing.
+    Best-effort: a drain failure is logged and the rows are returned unchanged."""
+    qdir = project.get("qdir")
+    repo_root = project.get("repo_root")
+    if not qdir or not repo_root:
+        return branches
+    try:
+        import branch_verdicts_pending as bvp
+        import branch_verdicts  # lazy: keeps app.py's import block untouched
+        qdir = Path(qdir)
+        repo_root = Path(repo_root)
+        parked = len(bvp.list_pending_verdicts(qdir))
+        bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, branch_verdicts)      # returns at once when nothing is parked
+        if len(bvp.list_pending_verdicts(qdir)) != parked:
+            branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
+    except Exception as exc:  # noqa: BLE001 -- listing must never fail because of a parked verdict
+        print(f"[branches] pending verdict drain for {repo_root} failed (non-fatal): {exc}", file=sys.stderr)
+    return branches
+
+
 def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """One build of a project's list at a time (branch_build_gate): a request that arrives while one runs waits and shares its result instead of starting a second
     pass of one git checkout per branch. force_fetch=True is the caller that just changed something (a verdict, a merge, a discard, an action on another project): it
     only takes a build that started after it arrived. The work itself is _build_unmerged_branch_list."""
     import branch_build_gate
-    return branch_build_gate.run(
+    branches = branch_build_gate.run(
         str(repo_root) if repo_root else "",
         lambda: _build_unmerged_branch_list(force_fetch=force_fetch, repo_root=repo_root, pipeline_dir=pipeline_dir, fetch_timeout=fetch_timeout),
         must_start_after_arrival=bool(force_fetch))
+    if repo_root and isinstance(branches, list):
+        # The other project's parked verdicts drain here, once its list is built (idempotent: a drained verdict is never recorded twice).
+        drain_parked_for_project({"repo_root": str(repo_root), "qdir": Path(pipeline_dir or repo_root) / "queue"}, branches)
+    return branches
+
+
+def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo, full_ref, head_sha, pushed_at, subject):
+    """One branch's row for the unmerged list, or None when the branch is skipped (fully merged, landed by squash, or its ahead-count unreadable).
+    Moved out of _build_unmerged_branch_list's loop unchanged in behaviour; memo is passed in so the shared branch_git_memo cache stays owned by the caller."""
+    branch = full_ref.removeprefix("origin/")
+    task_id = branch.removeprefix("agent/")
+
+    try:
+        ahead = memo(repo_root, base_sha, head_sha, "ahead",
+                     lambda: int(_run_git(["rev-list", "--count", f"origin/{main_branch}..{full_ref}"], repo_root).strip() or "0"))
+    except (RuntimeError, ValueError) as exc:
+        logger.warning("Skipping branch %s: failed to compute ahead-count (%s: %s)", full_ref, type(exc).__name__, exc)
+        return None
+    if ahead == 0:
+        # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
+        # the remote) -- nothing for a human to act on, would just be clutter here.
+        return None
+    if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
+        # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
+        return None
+
+    try:
+        behind = memo(repo_root, base_sha, head_sha, "behind",
+                      lambda: int(_run_git(["rev-list", "--count", f"{full_ref}..origin/{main_branch}"], repo_root).strip() or "0"))
+    except (RuntimeError, ValueError):
+        behind = None
+
+    # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
+    conflict = branch_conflict_carry.conflict_answer(
+        repo_root, branch, base_sha, head_sha, run_git=_run_git,
+        check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
+
+    try:
+        label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
+        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
+        try:
+            trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
+        except (RuntimeError, subprocess.SubprocessError, OSError):
+            trailers = []
+        hub = get_hub_data_provider().hub_for_branch(qdir, branch, list(dict.fromkeys([task_id, *trailers])))
+    except Exception as exc:  # noqa: BLE001 -- one malformed task record must not blank the whole project's list
+        print(f"[branches] label/hub for {branch} failed (non-fatal): {type(exc).__name__}: {exc}", file=sys.stderr)
+        label = {"title": subject.strip(), "domain": None, "source": None, "matchedTaskState": None, "description": None}
+        candidate_count = 0
+        hub = None
+    return {
+        "branch": branch,
+        "taskId": task_id,
+        "title": f"Triage batch: {candidate_count} candidate-doc update(s)" if candidate_count else label["title"],
+        "domain": label["domain"],
+        "source": label["source"],
+        "matchedTaskState": label["matchedTaskState"],
+        "description": label["description"],
+        "subject": subject.strip(),
+        "headSha": head_sha,
+        **({"candidateCount": candidate_count} if candidate_count else {}),
+        "pushedAt": pushed_at,
+        "ahead": ahead,
+        "behind": behind,
+        "mainBranch": main_branch,
+        "willConflict": conflict["willConflict"],
+        "conflictFiles": conflict["conflictFiles"],
+        # Present only when a coordinator hub owns this branch -- carries progress +
+        # integration-gate status + a `readyToMerge` flag the UI uses to warn before a
+        # premature merge (a stacked file-decompose branch merged before its wiring
+        # task 404s the moved routes).
+        "hub": hub,
+    }
 
 
 def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
@@ -2503,70 +2647,9 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
         if len(parts) != 4:
             continue
         full_ref, head_sha, pushed_at, subject = parts
-        branch = full_ref.removeprefix("origin/")
-        task_id = branch.removeprefix("agent/")
-
-        try:
-            ahead = memo(repo_root, base_sha, head_sha, "ahead",
-                         lambda: int(_run_git(["rev-list", "--count", f"origin/{main_branch}..{full_ref}"], repo_root).strip() or "0"))
-        except (RuntimeError, ValueError) as exc:
-            logger.warning("Skipping branch %s: failed to compute ahead-count (%s: %s)", full_ref, type(exc).__name__, exc)
-            continue
-        if ahead == 0:
-            # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
-            # the remote) -- nothing for a human to act on, would just be clutter here.
-            continue
-        if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
-            # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
-            continue
-
-        try:
-            behind = memo(repo_root, base_sha, head_sha, "behind",
-                          lambda: int(_run_git(["rev-list", "--count", f"{full_ref}..origin/{main_branch}"], repo_root).strip() or "0"))
-        except (RuntimeError, ValueError):
-            behind = None
-
-        # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
-        conflict = branch_conflict_carry.conflict_answer(
-            repo_root, branch, base_sha, head_sha, run_git=_run_git,
-            check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
-
-        try:
-            label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
-            candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
-            try:
-                trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
-            except (RuntimeError, subprocess.SubprocessError, OSError):
-                trailers = []
-            hub = get_hub_data_provider().hub_for_branch(qdir, branch, list(dict.fromkeys([task_id, *trailers])))
-        except Exception as exc:  # noqa: BLE001 -- one malformed task record must not blank the whole project's list
-            print(f"[branches] label/hub for {branch} failed (non-fatal): {type(exc).__name__}: {exc}", file=sys.stderr)
-            label = {"title": subject.strip(), "domain": None, "source": None, "matchedTaskState": None, "description": None}
-            candidate_count = 0
-            hub = None
-        branches.append({
-            "branch": branch,
-            "taskId": task_id,
-            "title": f"Triage batch: {candidate_count} candidate-doc update(s)" if candidate_count else label["title"],
-            "domain": label["domain"],
-            "source": label["source"],
-            "matchedTaskState": label["matchedTaskState"],
-            "description": label["description"],
-            "subject": subject.strip(),
-            "headSha": head_sha,
-            **({"candidateCount": candidate_count} if candidate_count else {}),
-            "pushedAt": pushed_at,
-            "ahead": ahead,
-            "behind": behind,
-            "mainBranch": main_branch,
-            "willConflict": conflict["willConflict"],
-            "conflictFiles": conflict["conflictFiles"],
-            # Present only when a coordinator hub owns this branch -- carries progress +
-            # integration-gate status + a `readyToMerge` flag the UI uses to warn before a
-            # premature merge (a stacked file-decompose branch merged before its wiring
-            # task 404s the moved routes).
-            "hub": hub,
-        })
+        row = _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo, full_ref, head_sha, pushed_at, subject)
+        if row is not None:
+            branches.append(row)
 
     delta = branch_git_memo.take_delta()
     if delta["misses"]:
@@ -2580,18 +2663,6 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
     _annotate_hub_sibling_conflicts(repo_root, branches)
     import branch_verdicts  # lazy: keeps app.py's import block untouched
     branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
-    if other and qdir:
-        # A verdict posted for a branch this project's list did not (yet) show waits in ITS queue/pending_verdicts. The active project's list applies its own after every
-        # refresh (_store_branch_list); no one drained the others', so those verdicts never reached a card. Apply them here, after the cards carry headSha (the apply drops a
-        # verdict whose listing row has none), then enrich again so THIS refresh already returns the verdict. A held hub branch is not in `branches`: its verdict keeps waiting.
-        try:
-            import branch_verdicts_pending as bvp
-            parked = len(bvp.list_pending_verdicts(qdir))
-            bvp.apply_pending_verdicts(qdir, repo_root, lambda force=False: branches, _run_git, branch_verdicts)      # returns at once when nothing is parked
-            if len(bvp.list_pending_verdicts(qdir)) != parked:
-                branch_verdicts.enrich_branches_with_verdicts(qdir, repo_root, branches, _run_git, hub_lookup=get_hub_data_provider().hub_for_branch)
-        except Exception as exc:  # noqa: BLE001 -- listing must never fail because of a parked verdict
-            print(f"[branches] pending verdict apply for {repo_root} failed (non-fatal): {exc}", file=sys.stderr)
     branches.sort(key=lambda b: b["pushedAt"])
     return branches
 
@@ -2636,6 +2707,7 @@ def _store_branch_list(branches):
         _branch_cache["at"] = time.time()
         _branch_cache["branches"] = branches
         _branch_cache["filled"] = True   # a list was computed at least once: an invalidated cache still has a last good list to serve
+        _branch_cache["stored_at"] = _branch_cache["at"]   # survives invalidation (at is reset to 0), so a served older answer can say how old it is
         fingerprint = event_stream.digest([branches, _branch_cache.get("held"), _branch_cache.get("held_other")])
         changed = fingerprint != _branch_cache.get("digest")
         _branch_cache["digest"] = fingerprint
@@ -2702,10 +2774,17 @@ def branch_list_refreshing():
         return bool(_branch_fetch_state["refreshing"]) or (time.time() - _branch_cache["at"]) >= _BRANCH_CACHE_TTL_SECONDS     # an invalidated cache (at = 0) is older than any TTL
 
 
+def held_hub_cache_age():
+    """Seconds since the served held-hub groups were last computed (0 when never)."""
+    with _branch_cache_lock:
+        stored = _branch_cache.get("stored_at") or _branch_cache["at"]
+    return max(0, int(time.time() - stored)) if stored else 0
+
+
 def list_held_hub_groups(include_other_projects=False):
     """Hubs whose built children are pushed but not listed yet (see partition_held_hub_branches). include_other_projects adds the groups the background
     refresh found in every other registered project, each tagged with its `project` ({label, repoRoot}); a project not scanned yet contributes nothing."""
-    list_unmerged_branches(force=False)
+    list_unmerged_branches(force=False, stale_ok=True)      # an older answer is served at once while ONE background refresh runs; only a never-computed cache waits
     with _branch_cache_lock:
         groups = list(_branch_cache.get("held") or [])
         others = dict(_branch_cache.get("held_other") or {})
@@ -2739,6 +2818,27 @@ def _invalidate_branch_cache(refetch=True, drop_branch=None):
         if drop_branch:
             # The branch that was just merged or discarded must leave the list at once, even though the full recompute now runs in the background.
             _branch_cache["branches"] = [b for b in _branch_cache["branches"] if b.get("branch") != drop_branch]
+
+
+def patch_home_verdict_cache(branch, verdict, reasons, head_sha, record=None):
+    """Home-project twin of branch_projects.patch_verdict_cache: patch the cached row of the ACTIVE project's list in place, with the same refusals (no cached list,
+    branch not listed, head mismatch -> an error string and the row untouched). The home entry keeps its timestamp: a verdict moves no remote ref, so the next
+    listing does not rebuild the list."""
+    with _branch_cache_lock:
+        if not _branch_cache.get("filled"):
+            return "no cached list for project"
+        row = next((b for b in (_branch_cache.get("branches") or []) if b.get("branch") == branch), None)
+        if not row:
+            return f"branch '{branch}' not in cached list"
+        if row.get("headSha") and head_sha and row["headSha"] != head_sha:
+            return f"head sha mismatch for '{branch}': cached row is for {row['headSha']}, verdict is for {head_sha}"
+        row["verdict"] = verdict
+        row["reasons"] = list(reasons) if reasons else []
+        row["stale"] = False
+        if isinstance(record, dict):
+            row["source"] = record.get("source")
+            row["verifiedAt"] = record.get("verifiedAt")
+    return None
 
 
 def _sync_live_checkout(main_branch):
@@ -3199,9 +3299,10 @@ def _stop_pipeline(force: bool = False) -> list:
     stopped = []
     if inst_dir and inst_dir.is_dir():
         for f in inst_dir.glob("*.json"):
-            data = read_json_safe(f)
-            if data and data.get("instanceId"):
-                stopped.append(data["instanceId"])
+            data = read_heartbeat_safe(f)
+            if data is None:
+                continue   # not a heartbeat (a list, a damaged file, state): neither read for a pid nor removed
+            stopped.append(data["instanceId"])
             if os.name == "nt":
                 pid = data.get("pid") if data else None
                 if pid:
@@ -3249,6 +3350,9 @@ def _stop_pipeline(force: bool = False) -> list:
                 )
                 stopped = False
 
+    # FF-1/1c: the pipeline-intent record says stopped (a stop on purpose must not be resumed by recovery).
+    from pipeline_intent import write_from_env
+    write_from_env("stopped")
     return stopped
 
 
@@ -3339,6 +3443,16 @@ def _build_pipeline_env(raw_path: str, include_apply: bool, skip_push: bool) -> 
     else:
         remove_env_value(ENV_FILE_PATH, "AGENT_MANAGER_GREP_DIRS")
         os.environ.pop("AGENT_MANAGER_GREP_DIRS", None)
+
+    # AGENT_MANAGER_APPLY_MODE is 'dedicated' only for an exact registry applyMode of 'dedicated'
+    # (the same exact-match rule as poolEnvFor in src/pool-projects.js). Any other value, or none,
+    # clears it so a stale value cannot carry over from a previous project.
+    if existing_registration and existing_registration.get("applyMode") == "dedicated":
+        write_env_value(ENV_FILE_PATH, "AGENT_MANAGER_APPLY_MODE", "dedicated")
+        os.environ["AGENT_MANAGER_APPLY_MODE"] = "dedicated"
+    else:
+        remove_env_value(ENV_FILE_PATH, "AGENT_MANAGER_APPLY_MODE")
+        os.environ.pop("AGENT_MANAGER_APPLY_MODE", None)
 
     env_overrides = read_env_file(ENV_FILE_PATH)
     env_overrides["AGENT_MANAGER_REPO_ROOT"] = raw_path
@@ -3436,6 +3550,10 @@ def _start_pipeline(raw_path: str, include_apply: bool, skip_push: bool) -> dict
     result = _launch_pipeline_subprocess(child_env, raw_path, include_apply, skip_push)
     if isinstance(result, dict) and preflight_report is not None:
         result["preflight"] = preflight_report
+    if isinstance(result, dict) and result.get("started"):
+        # FF-1/1c: the pipeline-intent record says running (crash recovery resumes only from this).
+        from pipeline_intent import write_intent
+        write_intent("running", raw_path, include_apply, skip_push)
     return result
 
 
@@ -3504,6 +3622,7 @@ from routes.task_amend import task_amend_bp  # noqa: E402
 from routes.shared_misc import shared_misc_bp  # noqa: E402
 from routes.cloud_meter import cloud_meter_bp  # noqa: E402
 from routes.cloud_dial import cloud_dial_bp  # noqa: E402
+from routes.cloud_cost import cloud_cost_bp  # noqa: E402
 from routes.price_refresh_run import price_refresh_run_bp  # noqa: E402
 from routes.price_refresh_card import price_refresh_card_bp  # noqa: E402
 from routes.feature_rank import feature_rank_bp  # noqa: E402
@@ -3517,7 +3636,13 @@ from routes.context_worker import context_worker_bp  # noqa: E402
 from routes.event_stream import event_stream_bp  # noqa: E402
 from routes.new_task import new_task_bp  # noqa: E402
 from routes.failures import failures_bp  # noqa: E402
+from routes.concerns import concerns_bp  # noqa: E402
+from routes.schedule import schedule_bp; from routes.nav_usage import nav_usage_bp  # noqa: E402
 from routes.lane_idle import lane_idle_bp  # noqa: E402
+from routes.stranded_sources import stranded_sources_bp  # noqa: E402
+from routes.owner_holds import owner_holds_bp; from routes.work_queue import work_queue_bp; from routes.wikilink_card import wikilink_card_bp  # noqa: E402,E702 -- one line: the file's tail is size-frozen
+from routes.held_hub_actions import register_held_hub_actions  # noqa: E402
+from routes.unlaunched_workers import unlaunched_workers_bp  # noqa: E402
 
 app.register_blueprint(reports_bp)
 app.register_blueprint(event_stream_bp)
@@ -3541,8 +3666,12 @@ app.register_blueprint(instances_bp)
 app.register_blueprint(chat_bp)
 app.register_blueprint(internal_chat_bp)
 app.register_blueprint(plugin_proxy_bp)
+app.register_blueprint(unlaunched_workers_bp)
 app.register_blueprint(failures_bp)
+app.register_blueprint(concerns_bp)
+app.register_blueprint(schedule_bp); app.register_blueprint(nav_usage_bp)
 app.register_blueprint(lane_idle_bp)
+app.register_blueprint(stranded_sources_bp)
 app.register_blueprint(project_bp)
 app.register_blueprint(task_anywhere_1_more_bp)
 app.register_blueprint(task_anywhere_other_pipelines_bp)
@@ -3552,6 +3681,7 @@ app.register_blueprint(plugins_bp)
 app.register_blueprint(new_task_bp)
 app.register_blueprint(cloud_meter_bp)
 app.register_blueprint(cloud_dial_bp)
+app.register_blueprint(cloud_cost_bp)
 app.register_blueprint(price_refresh_run_bp)
 app.register_blueprint(price_refresh_card_bp)
 app.register_blueprint(feature_rank_bp)
@@ -3565,6 +3695,8 @@ app.register_blueprint(context_worker_bp)
 app.register_blueprint(task_bp)
 app.register_blueprint(task_amend_bp)
 app.register_blueprint(shared_misc_bp)
+app.register_blueprint(owner_holds_bp); app.register_blueprint(work_queue_bp); app.register_blueprint(wikilink_card_bp)  # noqa: E702
+register_held_hub_actions(app)
 
 
 def _wait_for_plugin_health(entry: dict, timeout_s: float = 5.0) -> bool:

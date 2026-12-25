@@ -74,7 +74,17 @@
      state in localStorage. */
   .plugin-sidebar { width: 380px; border-left: 2px solid var(--border); height: calc(100vh - 53px); position: sticky; top: 53px; display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
   .plugin-sidebar.sidebar-collapsed { width: 0; overflow: hidden; border-left: none; }
-  .plugin-sidebar iframe { width: 100%; height: 100%; border: none; display: block; }
+  .plugin-sidebar iframe { width: 100%; height: 100%; border: none; display: block; min-height: 0; }
+  /* Show/hide controls above the chat iframe (chat-layout-controls.js): two buttons and a note line; 44 px tall on touch screens. */
+  .plugin-sidebar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 2px solid var(--border); flex-shrink: 0; background: var(--panel); }
+  .plugin-sidebar-controls button { font-size: 13px; padding: 4px 10px; }
+  .plugin-sidebar-controls .layout-note { flex-basis: 100%; font-size: 12px; color: var(--muted); }
+  .plugin-sidebar-controls .layout-note:empty { display: none; }
+  .plugin-sidebar-controls .layout-note { order: 9; }
+  .plugin-sidebar-controls .stopall-confirm { order: 8; flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+  .plugin-sidebar-controls .stopall-confirm[hidden] { display: none; }
+  .plugin-sidebar-controls .stopall-text { flex-basis: 100%; overflow-wrap: anywhere; }
+  @media (pointer: coarse) { .plugin-sidebar-controls button { min-height: 44px; } }
   .plugin-sidebar-toggle { position: fixed; right: 0; top: 70px; writing-mode: vertical-rl; background: var(--panel); border: 2px solid var(--border); border-right: none; border-radius: 6px 0 0 6px; color: var(--muted); padding: 10px 6px; cursor: pointer; font-size: 12px; z-index: 5; }
   .plugin-sidebar-toggle:hover { color: var(--text); }
   nav button { display: flex; justify-content: space-between; width: 100%; padding: 8px 20px; background: none; border: none; color: var(--text); text-align: left; cursor: pointer; font-size: 14px; }
@@ -123,6 +133,12 @@
   .nav-notch { position: absolute; top: 0; left: calc(100% - 16px); width: 12px; height: 12px; pointer-events: none; will-change: transform; }
   .nav-notch::before { content: ''; position: absolute; inset: -4px; border: 2px solid var(--border); border-radius: 50%; background: var(--bg); }
   .nav-notch-ball { position: absolute; inset: 0; border-radius: 50%; background: var(--accent); }
+  /* FF-3 drag-sort: grip on the item being dragged, an insertion line on the target, and the Reset order control. */
+  nav .nav-dragging { opacity: 0.7; outline: 2px dashed var(--accent); touch-action: none; }
+  nav .nav-dragging::before { content: '\2807'; margin-right: 4px; color: var(--accent); }
+  nav .nav-drop-before { box-shadow: 0 -3px 0 var(--accent); }
+  nav .nav-drop-after { box-shadow: 0 3px 0 var(--accent); }
+  nav button.nav-reset-order { min-height: 44px; margin-top: 8px; color: var(--muted); font-size: 12px; }
   nav .count { color: var(--muted); font-variant-numeric: tabular-nums; }
   /* min-width:0 lets main shrink below its content (a flex item's default min-width:auto kept it at its widest child, so nav + main + the 380px
      sidebar summed past the window and the whole page scrolled sideways, clipping the sidebar's right edge); overflow-x:auto scrolls wide content
@@ -159,6 +175,8 @@
   .worker-model-select { margin-left: 12px; margin-right: auto; font-size: 12px; max-width: 220px; }
   .worker-model-fixed { margin: 0 auto 0 12px; }
   .worker-card .meta { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  /* A <p class="meta"> keeps the browser's default 1em bottom margin (14px at the 14px body size), off the 4px grid. Reset it to the grid; inline margin-top still wins. */
+  p.meta { margin: 0 0 12px; }
   .worker-card.clickable { cursor: pointer; }
   .worker-card.worker-off { opacity: .65; }
   /* Workers Graph view (workflow-graph-view.js): edges under absolutely positioned node cards inside ONE scroll box, so the page itself never scrolls sideways. */
@@ -361,7 +379,7 @@
   .chip.chip-solo { margin-left: 0; }
   .chip.chip-block { margin-left: 0; margin-bottom: 4px; }
   .chip-gap { margin-left: 8px; }
-  .chip-note { margin-left: 4px; font-size: 12px; }
+  .chip-note { display: inline-block; max-width: 100%; min-width: 0; margin-left: 4px; font-size: 12px; overflow-wrap: anywhere; }
   .bd-entry a.jump { color: var(--link); font-size: 12px; text-decoration: none; }
   .note-content { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 2px solid var(--border); border-radius: 6px; padding: 12px; font-size: 13px; max-height: 500px; overflow-y: auto; font-family: monospace; }
   .grill-transcript { max-height: 360px; overflow-y: auto; background: var(--bg); border: 2px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-top: 8px; display: flex; flex-direction: column; gap: 10px; }
@@ -402,6 +420,9 @@
     nav { width: 100%; height: auto; position: static; display: flex; flex-direction: row; align-items: center; overflow-x: auto; overflow-y: hidden; min-height: 0; border-right: none; border-bottom: 2px solid var(--border); padding: 6px 8px; -webkit-overflow-scrolling: touch; }
     nav button, nav button.nav-sh, nav button.nav-sub-sh { flex: none; width: auto; white-space: nowrap; padding: 8px 12px; }
     nav button.active { border-left: none; border-bottom: 3px solid var(--accent); }
+    nav .nav-drop-before { box-shadow: -3px 0 0 var(--accent); }
+    nav .nav-drop-after { box-shadow: 3px 0 0 var(--accent); }
+    nav button.nav-reset-order { margin-top: 0; min-width: 44px; }
     nav button { gap: 6px; }
     nav .nav-div { flex: none; width: 1px; height: 20px; margin: 0 6px; background: var(--border-strong); }
     .nav-notch { display: none; }
@@ -431,6 +452,7 @@
   <span class="pipeline-dir" id="pipeline-status">loading...</span>
   <span id="memory-chip" hidden></span>
   <span id="touchpoints-chip" hidden></span>
+  <span id="open-findings" hidden></span>
   <button class="action" id="global-brain-dump-btn" style="margin-left:auto" title="Capture a quick note to Brain Dump from any tab">+ Brain Dump</button>
   <button class="action" id="global-new-task-btn" title="File a new task into a chosen repo">+ New task</button>
 </header>
@@ -455,20 +477,30 @@
 <script src="/static/js/forge-navigate.js"></script>
 <script src="/static/js/nav-icons.js"></script>
 <script src="/static/js/nav-sections.js"></script>
+<script src="/static/js/nav-drag.js"></script>
+<script src="/static/js/nav-usage.js"></script>
 <script src="/static/js/queue-filter.js"></script>
 <script src="{{ url_for('static', filename='js/queue-slow-fetch.js') }}"></script>
 <script src="/static/js/nc-reasons.js"></script>
+<script src="/static/js/nc-prior-reasons.js"></script>
+<script src="/static/js/hub-rows.js"></script>
 <script src="/static/js/queue-tab.js"></script>
 <script src="/static/js/queue-view.js"></script>
 <script src="/static/js/plugins-tab.js"></script>
+<script src="/static/js/cloud-dependency-line.js"></script>
 <script src="/static/js/rank-badge.js"></script>
 <script src="/static/js/worker-task-picker.js"></script>
+<script src="/static/js/worker-assignable-loader.js"></script>
 <script src="/static/js/worker-model-select.js"></script>
 <script src="/static/js/worker-status-helpers.js"></script>
+<script src="/static/js/worker-stale-badge.js"></script>
 <script src="/static/js/worker-machine-badge.js"></script>
 <script src="/static/js/worker-pin-state.js"></script>
+<script src="/static/js/critical-lines.js"></script>
 <script src="/static/js/workers-tab.js"></script>
 <script src="/static/js/owner-holds-strip.js"></script>
+<script src="/static/js/wikilink-card-tab.js"></script>
+<script src="/static/js/stranded-sources-banner.js"></script>
 <script src="/static/js/workers-render-signature.js"></script>
 <script src="/static/js/workers-offline-cloud.js"></script>
 <script src="/static/js/worker-switch-ui.js"></script>
@@ -482,6 +514,8 @@
 <script src="/static/js/workflow-node-panel.js"></script>
 <script src="/static/js/workflow-graph-view.js"></script>
 <script src="/static/js/cloud-spend-panel.js"></script>
+<script src="/static/js/unlaunched-workers-panel.js"></script>
+<script src="/static/js/cloud-dial-panel.js"></script>
 <script src="/static/js/required-plugins-banner.js"></script>
 <script src="/static/js/triggers-tab.js"></script>
 <script src="/static/js/stalled-worker-panel.js"></script>
@@ -490,6 +524,9 @@
 <script src="/static/js/needswork-worker-panel.js"></script>
 <script src="/static/js/context-worker-panel.js"></script>
 <script src="/static/js/pipeline-ops-workers-panel.js"></script>
+<script src="/static/js/pipeline-ops-owner-batch.js"></script>
+<script src="/static/js/chat-layout-controls.js"></script>
+<script src="/static/js/viz-frame-resize.js"></script>
 <script src="/static/js/sidebar-and-claude-panels.js"></script>
 <script src="{{ url_for('static', filename='js/reports-paging.js') }}"></script>
 <script src="{{ url_for('static', filename='js/lib/deep-dive.js') }}"></script>
@@ -500,11 +537,22 @@
 <script src="/static/js/premium-provenance.js"></script>
 <script src="/static/js/critical-control.js"></script>
 <script src="/static/js/hub-retire.js"></script>
+<script src="/static/js/plan-principles.js"></script>
 <script src="/static/js/task-detail-modal.js"></script>
+<script src="/static/js/work-queue/row-model.js"></script>
+<script src="/static/js/work-queue/list-renderer.js"></script>
+<script src="/static/js/work-queue/list-paging.js"></script>
+<script src="/static/js/work-queue/queue-filter.js"></script>
+<script src="/static/js/work-queue/list-view.js"></script>
+<script src="/static/js/work-queue-host.js"></script>
+<script src="/static/js/work-queue-triage.js"></script>
+<script src="/static/js/work-queue-page.js"></script>
 <script src="/static/js/branch-verdicts.js"></script>
 <script src="/static/js/branch-projects.js"></script>
+<script src="/static/js/branch-confirm-dialog.js"></script>
 <script src="/static/js/branch-pending-list.js"></script>
 <script src="/static/js/skeleton.js"></script>
+<script src="/static/js/merge-error-message.js"></script>
 <script src="/static/js/branches-joblist-hardware-tabs.js"></script>
 <script src="/static/js/merge-outcome.js"></script>
 <script src="/static/js/project-options.js"></script>
@@ -534,6 +582,10 @@ const CORE_TABS = [
   { key: 'filed', label: '🗂️ Filed Findings', description: 'Every finding a pipeline sweep raised on its own -- side-findings, debrief follow-ups, concept research, review/audit findings -- split out of Brain Dump (2026-09-14) so a human note never gets crowded out by machine-filed volume.' },
   { key: 'hygiene', label: '🧹 Hygiene', description: 'How much hygiene work is waiting for the active project, read-only: scanner flags not yet tasked, candidates (waiting, stuck, awaiting your merge), tasks in flight, and a rough estimate of the model time to clear it. Hygiene findings live in flag files and candidate docs, so the queue alone never shows the pile.' },
   { key: 'concepts', label: '🔬 Concepts', description: 'Track named concepts (e.g. chat-context-trimming) that get research-fork treatment -- a running audit log of research and build work per concept, plus a self-reported (unverified) built-from-scratch vs adapted tally.' },
+  { key: 'concerns', label: '🧭 Profession Concerns', description: 'Profession Concerns: things to break into pieces or hand to a role, one view per role, and the same actions by hand.' },
+  { key: 'questions', label: '❓ Waiting questions', description: 'Questions that went up the chain and are not answered yet: who holds each, since when, the suggested answer, and your reply.' },
+  { key: 'wikilinks', label: '🔗 Wiki links', description: 'Wiki links: dangling and ambiguous links per folder, since when a folder is unchecked, callers still on the old link code, and one link batch to approve or change.' },
+  { key: 'schedule', label: '🗓️ Schedule', description: 'Every recurring job in the schedule registry: next due, last run, last result, overdue, and the polls still to be replaced by triggers. Read-only.' },
   { key: 'failures', label: '📉 Failures', description: 'How often each failure cause happens, whether it is resolved, carries by hand and by Sonnet/Opus, the 7-day trend and the tasks hit (Feature Forge Failures tab FF-2).' },
   { key: 'reports', label: '🕒 Time Tracking', description: 'Review how much time the pipeline has spent per job, stage, or project.' },
   { key: 'triggers', label: '⚡ Triggers', description: 'The data trail of host memory pressure: when it hit, how long it lasted, why, and which processes were biggest at the time, so we know what to optimise.' },
@@ -546,6 +598,7 @@ const CORE_TABS = [
   { key: 'branches', label: '🌿 Unmerged Branches', description: 'List branches the pipeline has created that have not yet been merged, so nothing gets lost or forgotten.' },
   { key: 'adhoc', label: '📌 Adhoc Tasks', description: 'Every adhoc task in one place, with which queue state it currently sits in -- cuts across the whole Job Status group instead of checking each state tab by hand.' },
   { group: 'Job Status', children: [
+    { key: 'workqueue', label: '🧾 Work queue', description: 'Every task in one numbered list, in the order the overseer works them, coloured by severity, with a filter for each queue state and a search.' },
     { key: 'pending', label: '⏳ Pending', description: 'Jobs queued and waiting for an agent to pick them up.' },
     { key: 'drafting', label: '✍️ Drafting', description: 'Jobs where an agent is currently writing the initial implementation.' },
     { key: 'review', label: '👀 Review', description: 'Jobs with a draft implementation waiting on review before they can proceed.' },
@@ -902,11 +955,11 @@ document.getElementById('global-new-task-btn').onclick = openNewTaskModal;
 // is load-bearing: the row's own onclick (openDetail) must not also fire when a button
 // inside that row is clicked.
 // Incremental loading (2026-07-26, Grimmethy: "long task lists take a while to load,
-// we should do incremental loading, 10 at a time, expanding as the user scrolls to the
+// we should do incremental loading, 50 at a time (10 until 2026-12-15: a needs-clarification list of 197 took 20 pages), expanding as the user scrolls to the
 // bottom"). queueLoadedCount/queueHasMore persist per-state across the generic 5s
 // refresh() poll and across tab switches (switching away and back keeps your scroll
 // depth) -- only a full page reload resets them to the first page.
-const QUEUE_PAGE_SIZE = 10;
+const QUEUE_PAGE_SIZE = 50;
 const QUEUE_STATE_TABS = ['pending', 'drafting', 'review', 'approved', 'blocked', 'needs-clarification', 'awaiting-confirm', 'coordinating', 'done'];
 const queueLoadedCount = {};
 const queueHasMore = {};
@@ -1298,6 +1351,7 @@ document.getElementById('main').addEventListener('click', (e) => {
 // active-tab redirect before its own first renderNav(), so the very first call below
 // already folds in any plugin-declared tab before the first paint.
 refresh();  // always -- populates counts + renders nav regardless of which tab is active
+loadNavQuickSelect();   // FF-2: one read of the tab usage on page load; Quick select stays frozen after it
 if (activeTab === 'project') enterProjectTab();
 startPageLiveUpdates();   // the event stream (live-updates.js); the old 5 s refresh only runs if the stream is unavailable
 mountPersistentSidebarPlugins();
@@ -1308,14 +1362,9 @@ mountPersistentSidebarPlugins();
 // autoResize -- inside the iframe's own window (confirmed: neither fired in testing).
 // The top-level window always gets a real resize event, so push the new size into the
 // iframe's network directly from here instead of relying on the iframe to notice on its
-// own.
+// own. A cross-origin viz frame cannot be read, so resizeVizFrame() skips it instead of throwing.
 window.addEventListener('resize', () => {
-  const iframe = document.querySelector('iframe.viz');
-  const net = iframe && iframe.contentWindow && iframe.contentWindow.network;
-  if (!net) return;
-  const rect = iframe.getBoundingClientRect();
-  net.setSize(rect.width + 'px', rect.height + 'px');
-  net.redraw();
+  resizeVizFrame(document.querySelector('iframe.viz'));
 });
 </script>
 </body>

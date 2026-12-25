@@ -59,16 +59,16 @@ def lane_fields_for(instance_id, lane_defs):
 @instances_bp.route("/api/instances")
 def api_instances():
     from app import (
-        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids,
-        instances_dir, parse_hb_timestamp, read_json_safe, worker_lane_defs,
+        OTHER_STALE_SECONDS, WORKING_STALE_SECONDS, _expected_instance_ids, _heartbeat_owner_alive,
+        instances_dir, parse_hb_timestamp, read_heartbeat_safe, worker_lane_defs,
     )
     results = []
     seen_ids = set()
     inst_dir = instances_dir()
     if inst_dir and inst_dir.is_dir():
         for f in sorted(inst_dir.glob("*.json")):
-            data = read_json_safe(f)
-            if not data or not data.get("instanceId") or not data.get("lastHeartbeat"):
+            data = read_heartbeat_safe(f)
+            if not data or not data.get("lastHeartbeat"):
                 continue
             seen_ids.add(data["instanceId"])
             last_hb = parse_hb_timestamp(data["lastHeartbeat"])
@@ -88,6 +88,8 @@ def api_instances():
                 "stateAgeSeconds": round(state_age) if state_age is not None else None,
                 "stale": age is not None and age > threshold,
                 "staleThresholdSeconds": threshold,
+                # Is the daemon behind a stale heartbeat still running? The Workers tab says "idle, waiting" for a live one and "dead" for a gone one. None when not stale.
+                "processAlive": _heartbeat_owner_alive(data) if age is not None and age > threshold else None,
             })
     # Fill in a placeholder "offline" card for every daemon launch.sh would normally start
     # but that has no (fresh-enough) heartbeat file on disk -- previously the Workers tab
@@ -112,7 +114,7 @@ def api_instances():
                 "staleThresholdSeconds": None,
             })
     # HUB#### of whatever each worker is on, so a hub in progress is recognisable on the card (Workers tab).
-    from app import _active_project_label, _hub_label_index, _worker_project_info, get_hub_data_provider, queue_dir
+    from app import _active_project_label, _find_task_record_anywhere, _hub_label_index, _worker_project_info, get_hub_data_provider, queue_dir
     qdir = queue_dir()
     active_label = _active_project_label()
     hub_indexes = {}
@@ -128,7 +130,12 @@ def api_instances():
             key = str(task_qdir)
             if key not in hub_indexes:
                 hub_indexes[key] = _hub_label_index(task_qdir)
-            r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], index=hub_indexes[key], qdir=task_qdir)
+            # A task that has left this queue must not keep a hub label from a stale subTasks or id-prefix match: report no hub for it.
+            task_rec, _ = _find_task_record_anywhere(task_qdir, r["currentTaskId"])
+            if task_rec is None:
+                r["hub"] = None
+            else:
+                r["hub"] = get_hub_data_provider().hub_info_for_task(r["currentTaskId"], task=task_rec, index=hub_indexes[key], qdir=task_qdir)
     # Operator on/off switch (src/worker-switch.js): worker lanes carry `switchable` and `disabled` so the Workers tab can draw the toggle. A switched-off worker
     # that is still finishing a task shows status working with disabled true ("turning off after this task"); once idle its heartbeat status is disabled.
     from worker_switch import disabled_workers, is_switchable, enabled_until, until_passed
@@ -196,6 +203,35 @@ def api_instance_set_enabled(instance_id):
         "disabled": instance_id in disabled_workers(),
         "onUntil": on_until,
     })
+
+
+@instances_bp.route("/api/instances/<instance_id>/restart", methods=["POST"])
+def api_instance_restart(instance_id):
+    """Planned restart of one worker lane (Workers tab Restart button; HUB1316, 2026-12-08): runs scripts/restart-lane.sh, which checks the lane's
+    daemon pid really is local-worker.sh <lane>, writes the restart marker instances/<lane>.restart and sends that one pid SIGTERM. The watchdog starts
+    the lane again at its next tick (no 300 s stale wait); the new pid shows on the card once its first heartbeat lands. Only defined worker lanes
+    (src/lanes.js) can be restarted. 200 {"ok": true, "pid": <old pid>, ...}; 404 unknown lane; 409 {"ok": false, "error"} when the script refused."""
+    from app import instances_dir, worker_lane_ids
+    lanes = worker_lane_ids()
+    if not instance_id.startswith("worker-") or instance_id not in (lanes or []):
+        abort(404, description=f"'{instance_id}' is not a defined worker lane")
+    inst_dir = instances_dir()
+    if inst_dir is None:
+        abort(404, description="no active pipeline")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    env = {**os.environ, "AGENT_MANAGER_INSTANCES_DIR": str(inst_dir)}
+    try:
+        res = subprocess.run(["bash", os.path.join(repo_root, "scripts", "restart-lane.sh"), instance_id],
+                             capture_output=True, text=True, cwd=repo_root, env=env, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return jsonify({"ok": False, "lane": instance_id, "error": f"could not run restart-lane.sh: {e}"}), 500
+    try:
+        body = json.loads((res.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        body = {"ok": False, "lane": instance_id, "error": (res.stderr or res.stdout or "restart-lane.sh printed nothing").strip()[:300]}
+    if body.get("ok"):
+        body["note"] = "the watchdog starts the lane again at its next tick"
+    return jsonify(body), (200 if body.get("ok") else 409)
 
 
 def _run_pinned_lane_cli(args):
@@ -528,22 +564,90 @@ def api_instance_assignable_tasks(instance_id):
     script = PACKAGE_ROOT / "src" / "next-claimable-task.js"
     if not script.is_file():
         return jsonify({"items": []})
-    try:
+    env = {**os.environ, **read_env_file(ENV_FILE_PATH)}
+
+    def scan(qd, lane):
         cp = subprocess.run(
-            ["node", str(script), "--list-assignable", str(qdir), instance_id],
-            capture_output=True, text=True, timeout=15,
-            env={**os.environ, **read_env_file(ENV_FILE_PATH)},
+            ["node", str(script), "--list-assignable", str(qd), lane],
+            capture_output=True, text=True, timeout=15, env=env,
         )
-        items = json.loads((cp.stdout or "[]").strip() or "[]")
+        return json.loads((cp.stdout or "[]").strip() or "[]")
+
+    try:
+        # One scan per (queue, lane) and one hub lookup per task, reused while the queue's own change signature is unchanged
+        # (assignable_cache.py; task ...-1796124166626: the per-lane, per-poll rescans made the poll burst take ~15.8 s).
+        import assignable_cache
         from app import _hub_label_index, get_hub_data_provider
-        hub_index = _hub_label_index(qdir)
         hub_data = get_hub_data_provider()
-        for it in items:
-            it["hub"] = hub_data.hub_info_for_task(it.get("id"), index=hub_index, qdir=qdir)
+        index_box = []
+
+        def hub_lookup(task_id):
+            if not index_box:
+                index_box.append(_hub_label_index(qdir))
+            return hub_data.hub_info_for_task(task_id, index=index_box[0], qdir=qdir)
+
+        signature = assignable_cache.queue_signature(qdir, extra_paths=(ENV_FILE_PATH,))
+        items = assignable_cache.assignable_items(qdir, instance_id, signature, scan, hub_lookup)
     except Exception as e:  # noqa: BLE001 -- best-effort; an empty list is a safe fallback for a dropdown
         print(f"[assignable-tasks] failed for {instance_id} (non-fatal): {e}", file=sys.stderr, flush=True)
         items = []
     return jsonify({"items": items})
+
+
+def _task_is_placed(qdir, task_id):
+    """True when the task file is in queue/pending/ or in some worker lane's queue/drafting/<lane>/."""
+    if (qdir / "pending" / f"{task_id}.json").is_file():
+        return True
+    try:
+        lanes = [p for p in (qdir / "drafting").iterdir() if p.is_dir()]
+    except OSError:
+        return False
+    return any((p / f"{task_id}.json").is_file() for p in lanes)
+
+
+def _restore_claim(claim, target):
+    """Put the claimed copy back at target WITHOUT overwriting (os.link refuses to). 'stamped' when it went back; 'recreated' when something
+    created target meanwhile, and then the claim is kept for a person (nothing is deleted)."""
+    try:
+        os.link(claim, target)
+    except FileExistsError:
+        return "recreated"
+    claim.unlink()
+    return "stamped"
+
+
+def _stamp_pending_task(pending_path, mutate):
+    """Edit a pending task record from a FRESH read, without ever recreating the file (src/node-claim.js stampFreshRecord pattern). The file is
+    renamed aside first, so a copy read before a slow call is never written back over a file a lane has claimed meanwhile. Returns 'stamped',
+    'moved' (the file is no longer in pending/; nothing written) or 'recreated' (a file appeared at the path meanwhile; the claim is kept)."""
+    claim = pending_path.with_name(pending_path.name + ".assigning")
+    try:
+        os.rename(pending_path, claim)
+    except FileNotFoundError:
+        return "moved"
+    try:
+        data = json.loads(claim.read_text(encoding="utf-8"))
+        mutate(data)
+        claim.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except (OSError, ValueError):
+        _restore_claim(claim, pending_path)
+        raise
+    return _restore_claim(claim, pending_path)
+
+
+def _note_assign_refused(qdir, task_id, instance_id, refusal):
+    """The assign-refused history line on the pending copy (no kill, no stamp). 'moved' when the task is no longer in pending/."""
+    pending_path = qdir / "pending" / f"{task_id}.json"
+    if not pending_path.is_file():
+        return "moved"
+
+    def add(data):
+        data.setdefault("history", []).append({
+            "stage": "assign-refused", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"not assigned to {instance_id}: {refusal}",
+        })
+
+    return _stamp_pending_task(pending_path, add)
 
 
 @instances_bp.route("/api/instances/<instance_id>/assign-task", methods=["POST"])
@@ -585,6 +689,18 @@ def api_instance_assign_task(instance_id):
     qdir = _queue_dir_for_project_label(project) if project else queue_dir()
     if not qdir:
         abort(404)
+    if (qdir / "drafting" / instance_id / f"{task_id}.json").is_file():
+        return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": False})
+
+    # The check runs BEFORE the relocate and the kill below (src/pinned-lane.js assignRunningLane, checkOnly): a pin that will be refused
+    # stops nothing -- no relocate, no kill, no write.
+    if not _task_is_placed(qdir, task_id):
+        abort(404, description=f"'{task_id}' was not found in pending/ or any worker's drafting/")
+    status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent), "--check"])
+    if status != 200:
+        refusal = res.get("error") or "refused"
+        _note_assign_refused(qdir, task_id, instance_id, refusal)
+        return jsonify({"error": refusal}), 409
 
     relocated = _relocate_task_to_pending(qdir, task_id, instance_id)
     if relocated["already_here"]:
@@ -599,16 +715,27 @@ def api_instance_assign_task(instance_id):
     if not pending_path.is_file():
         abort(404, description=f"'{task_id}' is not in queue/pending/ -- it may already have been claimed")
 
+    # The pin record (src/pinned-lane.js assignRunningLane). A refusal here is a race since the check above; the stamp below is written only to a
+    # FRESH read of the file still in pending/, and never recreates it.
+    status, res = _run_pinned_lane_cli(["assign", task_id, instance_id, "--pipeline-dir", str(qdir.parent)])
+    if status != 200:
+        refusal = res.get("error") or "refused"
+        _note_assign_refused(qdir, task_id, instance_id, refusal)
+        return jsonify({"error": refusal}), 409
+
+    def stamp(data):
+        data["pinnedWorker"] = instance_id
+        data.setdefault("history", []).append({
+            "stage": "operator-assigned", "at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"pinned to {instance_id} by operator override",
+        })
+
     try:
-        data = json.loads(pending_path.read_text(encoding="utf-8"))
+        outcome = _stamp_pending_task(pending_path, stamp)
     except (OSError, ValueError):
         abort(500, description="could not read the task file")
-    data["pinnedWorker"] = instance_id
-    data.setdefault("history", []).append({
-        "stage": "operator-assigned", "at": datetime.now(timezone.utc).isoformat(),
-        "detail": f"pinned to {instance_id} by operator override",
-    })
-    pending_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    if outcome == "recreated":
+        abort(409, description=f"'{task_id}' was put back in queue/pending/ during the assign; the stamped copy is kept as {task_id}.json.assigning -- nothing was deleted")
 
     inst_dir = instances_dir()
     hb = (read_json_safe(inst_dir / f"{instance_id}.json") if inst_dir else None) or {}
@@ -619,7 +746,72 @@ def api_instance_assign_task(instance_id):
             instance_id, f"cancelled by operator -- worker reassigned to {task_id}")
         preempted = result["killed"]
 
-    return jsonify({"id": task_id, "pinnedTo": instance_id, "preempted": preempted})
+    out = {"id": task_id, "pinnedTo": instance_id, "preempted": preempted}
+    if outcome == "moved":
+        out["note"] = "task moved during assign; note skipped"
+    return jsonify(out)
+
+
+@instances_bp.route("/api/instances/<instance_id>/stop-task", methods=["POST"])
+def api_instance_stop_task(instance_id):
+    """Operator stop (2026-12-20, owner: "We need you to be able to kill a task in progress... precedent in the chat plugin which
+    force kills a GPU process"): kill the lane's in-flight model child and put its task back, with no replacement task named (assign-task
+    is the only other way to stop one). Body, all optional: taskId (must equal the lane's current task, else 409), archive (true: archive the
+    task through the archive route's own code AFTER the kill), reason (written on the history line and the archive reason), dependents
+    ('release'|'keep', passed to the archive).
+
+    Worker lanes go through the same _worker_lane_refusal as assign-task (an assignable:false heartbeat is refused, so its process is never
+    killed); the reviewer lane is also stoppable here (its task stays in review/ and is re-reviewed; an archive of it is refused by the
+    archive route while the lane's heartbeat still claims it). Any other id -> 404. An idle lane answers killed false with a message."""
+    from app import _kill_and_requeue_instance, _worker_lane_refusal, instances_dir, read_json_safe
+    if instance_id == "reviewer":
+        inst_dir = instances_dir()
+        if not (inst_dir and (inst_dir / "reviewer.json").is_file()):
+            abort(404, description="'reviewer' is not running (no heartbeat)")
+    else:
+        refusal = _worker_lane_refusal(instance_id)
+        if refusal:
+            abort(404, description=refusal)
+
+    body = request.get_json(silent=True) or {}
+    want_task = body.get("taskId")
+    archive = body.get("archive")
+    if archive is not None and not isinstance(archive, bool):
+        abort(400, description="archive must be true or false")
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        abort(400, description="reason must be text")
+    reason = (reason or "").strip()
+
+    inst_dir = instances_dir()
+    hb = (read_json_safe(inst_dir / f"{instance_id}.json") if inst_dir else None) or {}
+    current = hb.get("currentTaskId")
+    if want_task and want_task != current:
+        return jsonify({"killed": False, "taskId": current, "archived": False,
+                        "message": f"'{instance_id}' is running {current or 'nothing'}, not '{want_task}' -- nothing was stopped"}), 409
+
+    note = f"stopped by operator on {instance_id}" + (f" -- {reason}" if reason else "") + " (no retry counted)"
+    result = _kill_and_requeue_instance(instance_id, note, stage="operator-stopped")
+    out = {"killed": result["killed"], "taskId": result["taskId"], "lane": instance_id, "archived": False}
+    if not result["killed"]:
+        out["message"] = (f"'{instance_id}' has no model call in flight to stop"
+                          + (f" (it holds {result['taskId']} between passes)" if result["taskId"] else " (it is idle)"))
+        return jsonify(out)
+    out["message"] = f"stopped {result['taskId'] or 'the in-flight call'} on {instance_id}; the task is back in the queue"
+    if archive and result["taskId"]:
+        from flask import current_app
+        from routes.task import api_task_archive
+        archive_body = {"reason": reason or f"stopped and archived by operator on {instance_id}"}
+        if body.get("dependents") is not None:
+            archive_body["dependents"] = body["dependents"]
+        with current_app.test_request_context(f"/api/task/pending/{result['taskId']}/archive", method="POST", json=archive_body):
+            resp = api_task_archive("pending", result["taskId"])
+        resp, status = (resp if isinstance(resp, tuple) else (resp, 200))
+        info = resp.get_json(silent=True) or {}
+        out["archived"] = status == 200 and bool(info.get("archived"))
+        out["archive"] = info
+        out["message"] += ("; archived" if out["archived"] else f"; NOT archived: {info.get('error') or status}")
+    return jsonify(out)
 
 
 @instances_bp.route("/api/instances/<instance_id>/pin-lane", methods=["POST"])

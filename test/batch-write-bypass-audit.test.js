@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Pins the current batch-write bypass: sweep() files one adhoc child per filled spec section
 // and never calls generationThrottled. If a future pacing change is added to the filing path,

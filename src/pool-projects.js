@@ -29,6 +29,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { openQueueCache, readTaskCached } = require('./queue-cache.js');   // node built-ins only: safe to load from the bash-called CLI too
 const { unmetPrerequisiteHubs } = require('./hub-prerequisites.js');   // fs + path only: safe to load from the bash-called CLI
+const { dependencyReleased } = require('./dependency-release.js');   // built-ins and leaf modules only: safe to load from the bash-called CLI
 
 const PROJECTS_PATH = process.env.AGENT_MANAGER_PROJECTS_PATH || path.join(__dirname, '..', 'projects.json');
 
@@ -218,23 +219,13 @@ function premiumStageDirs(role, lane) {
 // home queue's adhoc/ were each held by an unmet dependsOn (their dependency sat in needs-clarification, blocked, coordinating or adhoc for 66-69 h), yet
 // hasPremium counted them, so every lane answered "home has premium work", never borrowed another repo's premium task, and last did so on 2026-10-22.
 // These helpers mirror the gates nextAdhocLikeTask (task-sources.js) applies to adhoc/ and derived/ candidates, WITHOUT loading config, the source
-// registry or git (hasPremium is called from bash on every tick). Deliberate gaps, all in the fail-closed direction or the old behaviour: no git
-// reconcile fallback (a done record that is neither stamped nor stacked reads as unreleased), no per-source dependencyRelease override, and not
-// hubOrder.siblingHolds or the derived hold (a premium task held only by those still counts, as before).
-const NO_CODE_COMING_DISPOSITIONS = new Set(['noop', 'dismissed', 'filed', 'abandoned', 'superseded', 'aged-out']);
-const NESTED_HUB_PIECE_DONE = new Set(['pending-merge', 'done', 'merged', 'applied-direct', 'gone', ...NO_CODE_COMING_DISPOSITIONS]);
+// registry (hasPremium is called from bash on every tick). dependsOn is answered by the lanes' own rule (dependency-release.js, read-only; git is
+// asked only for a done record nothing else releases). Deliberate gaps, both the old behaviour: not hubOrder.siblingHolds or the derived hold (a
+// premium task held only by those still counts, as before).
 const GATED_PREMIUM_STAGES = new Set(['adhoc', 'derived']);   // the only stages whose claim path gates on dependsOn/softDependsOn/prerequisiteHubs
 
 function readJsonSafe(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-
-// task-sources.js nestedHubBuilt: a coordinating record with a stacked branch whose pieces are all finished releases its dependents.
-function nestedHubBuilt(pipelineDir, depId) {
-  const rec = readJsonSafe(path.join(pipelineDir, 'queue', 'coordinating', `${depId}.json`));
-  if (!rec || !rec.stacked || !rec.stacked.branch) return false;
-  const subs = Array.isArray(rec.subTasks) ? rec.subTasks : [];
-  return subs.length > 0 && subs.every((sub) => sub && typeof sub.status === 'string' && NESTED_HUB_PIECE_DONE.has(sub.status));
 }
 
 const DONE_DIRS = [['done'], ['done', '_archived_no_action']];
@@ -246,21 +237,6 @@ function doneRecord(pipelineDir, depId) {
   return null;
 }
 
-// task-sources.js isDependencySatisfied + defaultReleaseSignals (minus the git fallback and the per-source override).
-function dependencyReleased(pipelineDir, depId) {
-  const id = String(depId || '').trim();
-  if (!id) return true;   // a blank or malformed entry blocks nothing
-  if (nestedHubBuilt(pipelineDir, id)) return true;
-  for (const parts of DONE_DIRS) {
-    const rec = readJsonSafe(path.join(pipelineDir, 'queue', ...parts, `${id}.json`));
-    if (!rec) continue;
-    if (rec.mergedAt || rec.terminalDisposition === 'applied-direct') return true;
-    if (NO_CODE_COMING_DISPOSITIONS.has(rec.terminalDisposition)) return true;
-    if (rec.stacked && rec.stacked.branch) return true;   // a stacked child reaching done/ is committed on the shared branch
-  }
-  return false;
-}
-
 // task-sources.js isSoftDependencySatisfied: reaching done/ at all is the signal.
 function softDependencyReleased(pipelineDir, depId) {
   const id = String(depId || '').trim();
@@ -268,9 +244,9 @@ function softDependencyReleased(pipelineDir, depId) {
 }
 
 // False when a lane could not claim this adhoc/derived premium task right now. Any unexpected error counts the task (the pre-fix behaviour).
-function premiumTaskClaimable(pipelineDir, task) {
+function premiumTaskClaimable(pipelineDir, task, cache) {   // cache: one Map per pass over a stage (dependency-release.js)
   try {
-    if (Array.isArray(task.dependsOn) && task.dependsOn.some((id) => !dependencyReleased(pipelineDir, id))) return false;
+    if (Array.isArray(task.dependsOn) && task.dependsOn.some((id) => !dependencyReleased(pipelineDir, id, { cache }))) return false;
     if (Array.isArray(task.softDependsOn) && task.softDependsOn.some((id) => !softDependencyReleased(pipelineDir, id))) return false;
     if (unmetPrerequisiteHubs(pipelineDir, task).length > 0) return false;
   } catch { return true; }
@@ -280,10 +256,11 @@ function premiumTaskClaimable(pipelineDir, task) {
 // Is there a task in `dir` (one stage directory) with a top-level premiumPriority === true that a lane could claim? `names` are its .json files and `read`
 // turns a full path into { task }: the cached reader normally, a direct read when the cache layer itself broke.
 function stageHasPremium(pipelineDir, stage, dir, names, read) {
+  const cache = new Map();
   for (const name of names) {
     const { task } = read(path.join(dir, name));
     if (!task || task.premiumPriority !== true) continue;
-    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task)) continue;   // gated premium work does not hold the tie
+    if (GATED_PREMIUM_STAGES.has(stage) && !premiumTaskClaimable(pipelineDir, task, cache)) continue;   // gated premium work does not hold the tie
     return true;
   }
   return false;
@@ -351,11 +328,12 @@ function markPremiumEmpty(pipelineDir, { role = 'worker', lane = null, now = new
 
 // Borrow tasks from a specific project. `project` is one of the objects returned by poolProjects() / registeredProjects() / premiumProjects()
 // (shape: { label, repoRoot, pipelineDir, domainsPath, applyRepoRoot, grepDirs }). `opts` accepts:
-//   - onlyCritical: when true, only return tasks that cover the critical slot (task.id, hubIdForTask(task), or task.hubPieceOf matches the slot id).
-//     Requires criticalTaskId in opts.
-//   - criticalTaskId: the critical task id (used with onlyCritical to filter).
+//   - onlyCritical: when true, only return tasks covered by ANY item of the critical list (critical-state.js readCriticalList: a listed task, a piece
+//     of its hub, or a task of a listed feature), ordered by list position (item 1's rows first), then mtime/id.
+//   - criticalTaskId: optional extra task id, added to the list when it is not already listed.
+//   - criticalPipelineDir: optional dir the list is read from (default the HOME pipeline, AGENT_MANAGER_PIPELINE_DIR).
 // Returns an array of task objects read from the project's queue (pending, review, adhoc stages in that order). Empty array when the project has no
-// claimable work or when onlyCritical is true and no task matches the critical slot.
+// claimable work or when onlyCritical is true and no task is covered by a listed item (or nothing is listed).
 //
 // ---- stalled reviews (2026-11-10) ----
 // A record can sit in some project's queue/review/ with nobody reviewing it: 2026-11-10 a premium pf-backend record waited 22+ minutes because every reviewer
@@ -454,7 +432,7 @@ function premiumMayRunUnderPressure({ state, hasPremiumReview, env = process.env
 }
 
 // -> { set: {KEY: value}, unset: [KEY] } for running ONE invocation in `project`'s context from a lane whose home instances dir is
-// `homeInstancesDir`.
+// `homeInstancesDir`. AGENT_MANAGER_APPLY_MODE is 'dedicated' only when project.applyMode is exactly 'dedicated'; otherwise it is unset.
 function poolEnvFor(project, homeInstancesDir) {
   const set = {
     AGENT_MANAGER_REPO_ROOT: project.repoRoot,
@@ -465,6 +443,7 @@ function poolEnvFor(project, homeInstancesDir) {
   };
   const unset = [];
   if (project.applyRepoRoot) set.AGENT_MANAGER_APPLY_REPO_ROOT = project.applyRepoRoot; else unset.push('AGENT_MANAGER_APPLY_REPO_ROOT');
+  if (project.applyMode === 'dedicated') set.AGENT_MANAGER_APPLY_MODE = 'dedicated'; else unset.push('AGENT_MANAGER_APPLY_MODE');   // exact match only: any other value (or none) is cleared so an inherited value cannot carry over
   if (project.grepDirs) set.AGENT_MANAGER_GREP_DIRS = project.grepDirs; else unset.push('AGENT_MANAGER_GREP_DIRS');
   return { set, unset };
 }
@@ -476,8 +455,8 @@ function poolEnvArgs(project, homeInstancesDir) {
 }
 
 // borrowFromProject(project, opts) -> [{ id, state: 'pending', path, project }] for one registered project's queue (pending, review, adhoc stages), oldest-first (file mtime,
-// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the task that isCritical() covers for opts.criticalTaskId (the task itself, or a
-// piece of its hub). opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
+// then id). `project` is either a repo root string (looked up via registeredProjects) or a project object with pipelineDir. opts.onlyCritical keeps only the tasks isCritical() covers for EVERY item of
+// readCriticalList() (plus opts.criticalTaskId when given), sorted by criticalRank so the first-listed item is borrowed first. opts.projectsPath overrides projects.json. An unknown or unregistered project, or an unreadable queue, returns [] and never throws.
 //
 // When onlyCritical is true and the borrow fails to find any matching task, a 'critical-borrow-failed' history event is written to the HOME project's
 // pipeline history (the project the lane is running under, not the project it tried to borrow from). The event carries criticalTaskId, criticalProject,
@@ -513,14 +492,27 @@ function borrowFromProject(project, opts = {}) {
     }
     rows.sort((a, b) => a.mtime - b.mtime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     let picked = rows;
+    let criticalList = [];
     if (onlyCritical) {
-      if (!criticalTaskId) return [];
-      const { isCritical } = require('./critical-state.js');
-      const slot = { type: 'task', id: String(criticalTaskId) };
-      picked = rows.filter((r) => isCritical({ ...r.rec, id: r.id }, slot, { pipelineDir: entry.pipelineDir }));
+      const { readCriticalList, criticalRank, compareCriticalRank } = require('./critical-state.js');
+      // The critical list is global (one file for the machine, or the HOME pipeline's instances dir), never the borrowed project's own.
+      const listDir = opts.criticalPipelineDir || process.env.AGENT_MANAGER_PIPELINE_DIR || process.env.AGENT_MANAGER_REPO_ROOT;
+      criticalList = readCriticalList(listDir);
+      if (criticalTaskId && !criticalList.some((item) => item.type === 'task' && item.id === String(criticalTaskId))) {
+        criticalList = [...criticalList, { type: 'task', id: String(criticalTaskId) }];
+      }
+      if (!criticalList.length) return [];
+      const ctx = { pipelineDir: entry.pipelineDir, cache: new Map() };
+      // Rank each row by the first listed item isCritical() says covers it (Infinity = not covered, dropped); Array#sort is stable, so equal ranks keep
+      // the mtime-then-id order.
+      picked = rows
+        .map((r) => ({ r, rank: criticalRank({ ...r.rec, id: r.id }, criticalList, ctx) }))
+        .filter((x) => x.rank !== Infinity)
+        .sort((a, b) => compareCriticalRank(a.rank, b.rank))
+        .map((x) => x.r);
     }
     const tasks = picked.map((r) => ({ id: r.id, state: 'pending', path: r.file, project: entry.repoRoot }));
-    if (onlyCritical && tasks.length === 0 && criticalTaskId) {
+    if (onlyCritical && tasks.length === 0 && criticalList.length) {
       // Borrow failed: could not find any task matching the critical slot in this project.
       // Write a history event to the home project so the failure is visible alongside other audit trails.
       try {
@@ -528,7 +520,8 @@ function borrowFromProject(project, opts = {}) {
         if (homePipelineDir) {
           const homeProject = readProjects().find((e) => e && e.pipelineDir && real(e.pipelineDir) === real(homePipelineDir));
           require('./history.js').logHistoryEvent(homePipelineDir, 'critical-borrow-failed', {
-            criticalTaskId,
+            criticalTaskId: criticalTaskId || criticalList[0].id,
+            criticalIds: criticalList.map((item) => item.id),
             criticalProject: entry.label || path.basename(entry.pipelineDir),
             homeProject: (homeProject && (homeProject.label || path.basename(homePipelineDir))) || path.basename(homePipelineDir),
             timestamp: new Date().toISOString(),
@@ -540,8 +533,90 @@ function borrowFromProject(project, opts = {}) {
   } catch { return []; }
 }
 
+// Pure ordering for the housekeeping pass and --next: groups pipes into critical, premium, changed, rest (first group that applies wins) and sorts
+// each group by facts[key].lastPass ascending, then by original index. facts is a Map or plain object keyed by pipe.pipe || pipe.pipelineDir || pipe.
+// A pipe with no facts entry lands in rest. A missing or non-numeric lastPass sorts after every present one (ties keep index order).
+// Does not mutate pipes or facts; returns a new array.
+function orderPoolPipes(pipes, facts) {
+  if (!Array.isArray(pipes)) throw new TypeError('orderPoolPipes: pipes must be an array');
+  const lookup = (key) => {
+    if (facts instanceof Map) return facts.get(key);
+    return facts && typeof facts === 'object' ? facts[key] : undefined;
+  };
+  const groups = { critical: [], premium: [], changed: [], rest: [] };
+  pipes.forEach((pipe, index) => {
+    const key = pipe && typeof pipe === 'object' ? (pipe.pipe || pipe.pipelineDir || pipe.id) : pipe;
+    const fact = lookup(key) || {};   // no facts entry: rest
+    let group = 'rest';
+    if (fact.critical) group = 'critical';
+    else if (fact.premium) group = 'premium';
+    else if (fact.changed) group = 'changed';
+    const raw = fact.lastPass;
+    const last = Number.isFinite(raw) ? raw : (typeof raw === 'string' && Number.isFinite(Date.parse(raw)) ? Date.parse(raw) : Infinity);
+    groups[group].push({ pipe, index, last });
+  });
+  const byLastPass = (a, b) => (a.last === b.last ? a.index - b.index : (a.last < b.last ? -1 : 1));
+  return [
+    ...groups.critical.sort(byLastPass),
+    ...groups.premium.sort(byLastPass),
+    ...groups.changed.sort(byLastPass),
+    ...groups.rest.sort(byLastPass),
+  ].map((x) => x.pipe);
+}
+
+// Facts for one pipe entry, read by the housekeeping pass. Impure: reads critical-state.json (through readCriticalList), the queue/blocked folder and the
+// pass stamp. Never throws.
+//   critical: the critical list names an item for this pipeline.
+//   premium:  queue/blocked holds a task with premiumPriority === true.
+//   changed:  queue/ was modified after the stamp's time. The stamp is line 1 of <pipelineDir>/pool-pass-stamp (an ISO time of the last visit). A missing or
+//             unreadable stamp counts as changed, so a new pipe is never starved.
+//   lastPass: the stamp time in ms, or null when there is no usable stamp.
+function readPoolPassFacts(entry) {
+  const facts = { critical: false, premium: false, changed: true, lastPass: null };
+  try {
+    const pipelineDir = entry && entry.pipelineDir;
+    if (!pipelineDir) return facts;
+    try {
+      const { readCriticalList } = require('./critical-state.js');
+      facts.critical = readCriticalList(pipelineDir).length > 0;
+    } catch (e) { facts.factsError = `critical: ${e && e.message}`; }
+    try {
+      const dir = path.join(pipelineDir, 'queue', 'blocked');
+      facts.premium = fs.readdirSync(dir).some((n) => {
+        if (!n.endsWith('.json')) return false;
+        try { const t = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); return !!t && t.premiumPriority === true; } catch { return false; }
+      });
+    } catch { /* no blocked folder: no premium work held there */ }
+    try {
+      const line1 = fs.readFileSync(path.join(pipelineDir, 'pool-pass-stamp'), 'utf8').split('\n')[0].trim();
+      const at = Date.parse(line1);
+      if (Number.isFinite(at)) {
+        facts.lastPass = at;
+        facts.changed = fs.statSync(path.join(pipelineDir, 'queue')).mtimeMs > at;
+      }
+    } catch { /* no stamp: changed stays true */ }
+    return facts;
+  } catch (e) {
+    return { ...facts, factsError: String(e && e.message) };
+  }
+}
+
+// Ordering for one visit of the housekeeping pass. Keeps only the entries whose key is in `visited` (an array or Set of pipe keys, the same key
+// orderPoolPipes uses), builds facts with readFacts(entry) once per kept entry, and returns orderPoolPipes(kept, facts). The caller calls it again with the
+// grown `visited` set, so the order can change mid-pass. readFacts is injected so tests never touch live files. Does not mutate its arguments.
+function poolPassOrder(entries, visited, readFacts) {
+  if (!Array.isArray(entries)) throw new TypeError('poolPassOrder: entries must be an array');
+  if (typeof readFacts !== 'function') throw new TypeError('poolPassOrder: readFacts must be a function');
+  const seen = visited instanceof Set ? visited : new Set(visited || []);
+  const keyOf = (e) => (e && typeof e === 'object' ? (e.pipe || e.pipelineDir || e.id) : e);
+  const kept = entries.filter((e) => seen.has(keyOf(e)));
+  const facts = new Map();
+  for (const e of kept) facts.set(keyOf(e), readFacts(e));
+  return orderPoolPipes(kept, facts);
+}
+
 module.exports = {
-  enabled, poolProjects, poolEnvFor, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
+  enabled, poolProjects, poolEnvFor, orderPoolPipes, readPoolPassFacts, poolPassOrder, poolEnvArgs, borrowFromProject, markBorrowed, markEmpty, readProjects, PROJECTS_PATH,
   registeredProjects, premiumReachEnabled, premiumStageDirs, hasPremium, premiumTaskClaimable, dependencyReleased, premiumProjects, markPremiumBorrowed, markPremiumEmpty,
   stalledReviews, noteStalledReviews, STALL_MIN_AGE_MS, premiumMayRunUnderPressure,
 };

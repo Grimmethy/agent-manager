@@ -24,9 +24,13 @@ const PATH_RE = /(?<![\w./-])((?:[\w.-]+\/)+[\w.-]+\.(?:js|mjs|cjs|ts|py|json|md
 const CREATE_RE = /\b(create|creates|add|adds|new file|write|writes|build|builds)\b/i;
 const OTHER_RE = /\b(modify|modifies|edit|edits|update|updates|change|changes|extend|extends|wire|wires|call|calls|rename|renames|remove|removes|delete|deletes|replace|replaces|fix|fixes|read|reads|import|imports|require|requires|register|registers)\b/i;
 
+// Unset or empty -> 'dry-run' (the documented default). Any other value that is not off/on/dry-run throws: a misspelt mode must not silently become dry-run.
 function mode(env = process.env) {
-  const m = String(env.AGENT_MANAGER_CLOSE_EXISTING || '').trim().toLowerCase();
-  return m === 'off' || m === 'on' ? m : 'dry-run';
+  const raw = String(env.AGENT_MANAGER_CLOSE_EXISTING || '').trim();
+  if (raw === '') return 'dry-run';
+  const m = raw.toLowerCase();
+  if (m === 'off' || m === 'on' || m === 'dry-run') return m;
+  throw new Error(`AGENT_MANAGER_CLOSE_EXISTING has unrecognised value '${raw}' (expected off, on or dry-run)`);
 }
 
 // -> { create: [paths], other: [paths] } from the lines of a task's text. A path counts as a create target when a create word precedes it on its line and
@@ -79,11 +83,12 @@ function ledgerPath(env = process.env) {
   return path.join(dir, LEDGER);
 }
 
-// The whole check for one task. Never throws. -> null when nothing applies (mode off, not an adhoc task, a rule says no, git unreadable), else
+// The whole check for one task. Throws only on an unrecognised AGENT_MANAGER_CLOSE_EXISTING (see mode()); every other failure is swallowed. -> null when nothing applies (mode off, not an adhoc task, a rule says no, git unreadable), else
 // { mode, close, files, base, reason, text } for the caller to act on. The row is written here (dry-run and on alike).
 function checkTask(task, { repoRoot, env = process.env, gitFn = git, now = () => new Date() } = {}) {
+  // Outside the try below on purpose: an unrecognised AGENT_MANAGER_CLOSE_EXISTING must surface to the caller, not be swallowed as null.
+  const m = mode(env);
   try {
-    const m = mode(env);
     if (m === 'off' || !task || (task.source && task.source !== 'adhoc')) return null;
     const text = (task.promptContext && task.promptContext.rawText) || '';
     const reader = baseReader(repoRoot, gitFn);

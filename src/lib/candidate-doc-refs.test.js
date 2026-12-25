@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for candidate-doc-refs.js -- run against REAL git (a bare repo standing in for GitHub).
 // Incident (2026-09-19, PropertyForager): candidate ids were allocated from one branch's working tree

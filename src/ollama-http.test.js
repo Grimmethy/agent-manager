@@ -29,6 +29,59 @@ function withServer(handler, fn) {
   });
 }
 
+// --- HTTP 429 policy: 1 request + MAX_RATE_LIMIT_RETRIES (3) retries = exactly 4 requests; rate-limit vs plan-limit classification ---
+const fs429 = require('node:fs');
+const os429 = require('node:os');
+const path429 = require('node:path');
+const { readPipelineHistory } = require('./pipeline-history.js');
+
+function serve429(body) {
+  return (req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(body); });
+  };
+}
+
+test('429 rate-limit: exactly 4 requests (1 + 3 retries), then rethrows classed rate-limit', async () => {
+  let hits = 0;
+  await withServer((req, res) => { hits += 1; serve429('{"error":"too many requests"}')(req, res); }, async (base) => {
+    await assert.rejects(
+      postJson(`${base}/api/generate`, { a: 1 }, 5000),
+      (e) => e.statusCode === 429 && e.rateLimitClass === 'rate-limit',
+    );
+    assert.equal(hits, 4, 'exactly 4 requests: the first plus MAX_RATE_LIMIT_RETRIES = 3 retries');
+  });
+});
+
+test('429 plan-limit: bounded to exactly 4 requests, then rethrown classed plan-limit (the caller defers it)', async () => {
+  let hits = 0;
+  await withServer((req, res) => { hits += 1; serve429('{"error":"You have reached your plan limit"}')(req, res); }, async (base) => {
+    await assert.rejects(
+      postJson(`${base}/api/generate`, { a: 1 }, 5000),
+      (e) => e.statusCode === 429 && e.rateLimitClass === 'plan-limit',
+    );
+    assert.equal(hits, 4, 'a plan-limit 429 is bounded to the same 4 requests');
+  });
+});
+
+test('429 outcomes are logged to pipeline history (type ollama-429) once per outcome; the error body is never logged', async () => {
+  const dir = fs429.mkdtempSync(path429.join(os429.tmpdir(), 'ollama-429-'));
+  const saved = process.env.AGENT_MANAGER_PIPELINE_DIR;
+  process.env.AGENT_MANAGER_PIPELINE_DIR = dir;
+  try {
+    await withServer(serve429('{"error":"You have reached your plan limit"}'), async (base) => {
+      await assert.rejects(postJson(`${base}/api/generate`, { a: 1 }, 5000), (e) => e.rateLimitClass === 'plan-limit');
+    });
+    const outcomes = readPipelineHistory(dir, { type: 'ollama-429' }).map((e) => e.outcome);
+    assert.deepEqual(outcomes, ['rate-limit-retry', 'rate-limit-retry', 'rate-limit-retry', 'plan-limit-deferred']);
+    const raw = fs429.readFileSync(path429.join(dir, 'instances', 'pipeline-history.log'), 'utf8');
+    assert.ok(!raw.includes('plan limit'), 'the 429 body (account or plan details) is never written to the log');
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_MANAGER_PIPELINE_DIR; else process.env.AGENT_MANAGER_PIPELINE_DIR = saved;
+    fs429.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('postJson sends extraHeaders alongside the standard ones', async () => {
   let receivedHeaders = null;
   await withServer(
@@ -217,6 +270,88 @@ test('postJson works with no extraHeaders (backward compatible)', async () => {
   );
 });
 
+// X-Arbiter-Ticket / X-Arbiter-Class: sent only when BOTH ticketId and cls are given, merged AFTER extraHeaders.
+test('postJson sends X-Arbiter-Ticket and X-Arbiter-Class when both ticketId and cls are given', async () => {
+  let receivedHeaders = null;
+  await withServer(
+    (req, res) => {
+      receivedHeaders = req.headers;
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      await postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, undefined, 'ticket-123', 'review');
+      assert.equal(receivedHeaders['x-arbiter-ticket'], 'ticket-123');
+      assert.equal(receivedHeaders['x-arbiter-class'], 'review');
+    }
+  );
+});
+
+test('postJson sends neither arbiter header when only one of ticketId / cls is given', async () => {
+  const seen = [];
+  await withServer(
+    (req, res) => {
+      seen.push(req.headers);
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      await postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, undefined, 'ticket-only');
+      await postJson(`${base}/api/generate`, { a: 2 }, 5000, undefined, undefined, undefined, 'review');
+      assert.equal(seen.length, 2);
+      for (const h of seen) {
+        assert.equal(h['x-arbiter-ticket'], undefined);
+        assert.equal(h['x-arbiter-class'], undefined);
+      }
+    }
+  );
+});
+
+test('postJsonStream sends X-Arbiter-Ticket and X-Arbiter-Class when both ticketId and cls are given', async () => {
+  const { postJsonStream: streamPost } = require('./ollama-http.js');
+  let receivedHeaders = null;
+  await withServer(
+    (req, res) => {
+      receivedHeaders = req.headers;
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.end('{"done":true}\n');
+      });
+    },
+    async (base) => {
+      await streamPost(`${base}/api/generate`, { a: 1 }, 5000, undefined, () => {}, undefined, 'ticket-s', 'draft');
+      assert.equal(receivedHeaders['x-arbiter-ticket'], 'ticket-s');
+      assert.equal(receivedHeaders['x-arbiter-class'], 'draft');
+    }
+  );
+});
+
+test('a ticket header overrides a same-named key in extraHeaders (added after extraHeaders)', async () => {
+  let receivedHeaders = null;
+  await withServer(
+    (req, res) => {
+      receivedHeaders = req.headers;
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    },
+    async (base) => {
+      await postJson(`${base}/api/generate`, { a: 1 }, 5000, { 'X-Arbiter-Class': 'from-extra' }, undefined, 'ticket-o', 'review');
+      assert.equal(receivedHeaders['x-arbiter-class'], 'review');
+      assert.equal(receivedHeaders['x-arbiter-ticket'], 'ticket-o');
+    }
+  );
+});
+
 // --- a switched-off CLOUD lane makes no further cloud call (2026-12-01) ---
 const { postJsonStream, cloudLaneOffError, guardDeps } = require('./ollama-http.js');
 const GATEWAY = 'http://127.0.0.1:7480';
@@ -258,4 +393,87 @@ test('postJson and postJsonStream: a switched-off cloud lane sends nothing; swit
       guardDeps.isCloudEndpoint = saved.cloud; guardDeps.isSwitchedOff = saved.off;
     }
   });
+});
+
+// --- premature close, silent socket, trickle, deadline and lease (step 1 of 4) ---
+const DEADLINE_TEST_MS = 200;
+
+test('postJson: headers and part of a body, then close -> STREAM_ERROR', async () => {
+  await withServer(
+    (req, res) => {
+      res.on('error', () => {});
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 1000 });
+        res.write('{"partial":');
+        setTimeout(() => res.socket && res.socket.destroy(), 20);
+      });
+    },
+    async (base) => {
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+        (e) => e.code === OLLAMA_ERROR_CODES.STREAM_ERROR,
+      );
+    }
+  );
+});
+
+test('postJson: accepts and sends nothing -> TIMEOUT at the deadline', async () => {
+  await withServer(() => {}, async (base) => {
+    await assert.rejects(
+      postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+      (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT && e.timeoutMs === DEADLINE_TEST_MS,
+    );
+  });
+});
+
+test('postJson: trickles one byte at a time past the deadline -> TIMEOUT', async () => {
+  await withServer(
+    (req, res) => {
+      res.on('error', () => {});
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100000 });
+        const trickle = (n) => {
+          if (res.destroyed || n > 100) return;
+          res.write(' ');
+          setTimeout(() => trickle(n + 1), 10);
+        };
+        trickle(0);
+      });
+    },
+    async (base) => {
+      await assert.rejects(
+        postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS }),
+        (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT,
+      );
+    }
+  );
+});
+
+test('a failed call releases the GPU lease (withGpu releases on the failure path)', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { withGpu, liveTickets } = require('./gpu-arbiter.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lease-test-'));
+  try {
+    await withServer(() => {}, async (base) => {
+      await assert.rejects(
+        withGpu(dir, { cls: 'direct', model: 'lease-test-model', taskId: null, phase: null }, () =>
+          postJson(`${base}/api/generate`, { a: 1 }, 5000, undefined, { deadlineMs: DEADLINE_TEST_MS })),
+        (e) => e.code === OLLAMA_ERROR_CODES.TIMEOUT,
+      );
+      assert.equal([...liveTickets(dir, 'lease-test-model')].length, 0, 'the lease ticket is released after the failed call');
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('strictDeadline with no deadlineMs fails at once, naming the deadlineMs key', async () => {
+  await assert.rejects(
+    postJson('http://127.0.0.1:9/api/generate', { a: 1 }, 5000, undefined, { strictDeadline: true }),
+    (e) => e.code === OLLAMA_ERROR_CODES.DEADLINE_MISSING && /deadlineMs/.test(e.message),
+  );
 });

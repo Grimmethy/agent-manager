@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for recorded tool output grounding (2026-11-03)
 // Verifies that values produced by commands run during a task are available
@@ -128,3 +129,43 @@ test('extractRecordedToolOutput: captures large stdout', () => {
 });
 
 console.log('All tests passed!');
+
+{
+  const { test: aliasTest } = require('node:test');
+  const assertA = require('node:assert/strict');
+  const { recordedToolOutputText: renderOut } = require('./recorded-tool-output.js');
+  const { exitAliasName: aliasName } = require('./exit-alias.js');
+  const GREP = aliasName('grep');
+  const tier = (stage, toolCallLog) => ({ attempt: 1, tiers: [{ stage, toolCallLog }] });
+  const call = (tool, exitCode) => ({ tool, args: {}, result: { exitCode, stdout: '', stderr: '' } });
+
+  aliasTest('exit alias: stage grep, exits 0 and 1 -> GREP_EXIT once each, exit_code kept', () => {
+    const out = renderOut([tier('grep', [call('run_bash', 0), call('run_bash', 1)])]).join('\n');
+    assertA.equal(out.split(GREP + '=0').length - 1, 1);
+    assertA.equal(out.split(GREP + '=1').length - 1, 1);
+    assertA.ok(out.includes('exit_code=0'));
+    assertA.ok(out.includes('exit_code=1'));
+  });
+
+  aliasTest('exit alias: token derives from stage, never from tool name', () => {
+    const out = renderOut([tier('grep', [call('run_bash', 0)])]).join('\n');
+    const tokens = out.match(/[A-Z0-9_]+_EXIT=/g) || [];
+    assertA.ok(tokens.length > 0);
+    for (const t of tokens) assertA.equal(t, GREP + '=');
+    assertA.ok(!out.includes('RUN_BASH_EXIT'));
+  });
+
+  aliasTest('exit alias: missing or unknown stage emits no _EXIT line', () => {
+    const noStage = renderOut([{ attempt: 1, tiers: [{ toolCallLog: [call('run_bash', 0)] }] }]).join('\n');
+    const unknown = renderOut([tier('unknown', [call('run_bash', 0)])]).join('\n');
+    assertA.ok(!/_EXIT=/.test(noStage));
+    assertA.ok(!/_EXIT=/.test(unknown));
+  });
+
+  aliasTest('exit alias: null call and string result do not throw', () => {
+    const weird = [tier('grep', [null, { tool: 'run_bash', result: 'oops' }, call('run_bash', 2)])];
+    const out = renderOut(weird).join('\n');
+    assertA.ok(out.includes(GREP + '=2'));
+    assertA.equal(out.split('_EXIT=').length - 1, 1);
+  });
+}

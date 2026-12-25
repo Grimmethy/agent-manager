@@ -279,6 +279,10 @@ elif [[ -n "${AGENT_MANAGER_REPO_ROOT:-}" && -d "${AGENT_MANAGER_REPO_ROOT}" ]];
   start_bg "queue-watchdog" "${PID_DIR}/queue-watchdog.pid" "${LOG_DIR}/queue-watchdog.log" \
     bash "${SCRIPT_DIR}/queue-watcher.sh" watchdog
 
+  # Ollama proxy (observe mode only: a streaming pass-through on a spare port, src/ollama-proxy.js). Same pid-file guard as the other instances; it never queues or rejects a call.
+  start_bg "ollama-proxy" "${PID_DIR}/ollama-proxy.pid" "${LOG_DIR}/ollama-proxy.log" \
+    node "${REPO_DIR}/src/ollama-proxy.js"
+
   # --- plugin trigger pass (begin) ---
   # A start is the event that brings the plugin drains back (the verifier, Needs-Work worker, checker, merger, hub worker and the rest). A stop ends them, and each one is
   # started again only by its plugin trigger script, which until 2026-11-29 only the watchdog tick ran, far down the tick after its slow sweeps: after a start or a project

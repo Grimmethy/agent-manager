@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // pool-projects.js + instances-dir.js: which suite projects an idle lane may borrow from, in what order, with what env; and that the shared
 // (lock/heartbeat) instances dir can be pinned. Run: node --test src/pool-projects.test.js
@@ -16,8 +17,64 @@ const CACHE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-projects-cache-')
 process.env.AGENT_MANAGER_QUEUE_CACHE_DIR = CACHE_ROOT;
 process.on('exit', () => { try { fs.rmSync(CACHE_ROOT, { recursive: true, force: true }); } catch (_) { /* best-effort */ } });
 
-const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled } = require('./pool-projects.js');
+const { poolProjects, poolEnvFor, poolEnvArgs, markBorrowed, enabled, orderPoolPipes } = require('./pool-projects.js');
 const { sharedInstancesDir } = require('./instances-dir.js');
+
+const { poolPassOrder } = require('./pool-projects.js');
+
+test('poolPassOrder keeps only visited entries and orders them with orderPoolPipes, calling readFacts once per kept entry', () => {
+  const entries = [{ pipelineDir: 'p1' }, { pipelineDir: 'p2' }, { pipelineDir: 'p3' }, { pipelineDir: 'p4' }];
+  const stub = { p1: { lastPass: 5 }, p2: { critical: true, lastPass: 9 }, p3: { premium: true }, p4: { critical: true, lastPass: 1 } };
+  const calls = [];
+  const readFacts = (e) => { calls.push(e.pipelineDir); return stub[e.pipelineDir]; };
+  const out = poolPassOrder(entries, ['p1', 'p2', 'p4'], readFacts);
+  assert.deepEqual(out.map((e) => e.pipelineDir), ['p4', 'p2', 'p1']);
+  assert.deepEqual(calls.sort(), ['p1', 'p2', 'p4']);
+});
+
+test('poolPassOrder re-run with a grown visited set moves a critical entry ahead of earlier list order', () => {
+  const entries = [{ pipelineDir: 'p1' }, { pipelineDir: 'p2' }];
+  const readFacts = (e) => (e.pipelineDir === 'p2' ? { critical: true } : {});
+  assert.deepEqual(poolPassOrder(entries, ['p1'], readFacts).map((e) => e.pipelineDir), ['p1']);
+  assert.deepEqual(poolPassOrder(entries, ['p1', 'p2'], readFacts).map((e) => e.pipelineDir), ['p2', 'p1']);
+});
+
+test('orderPoolPipes groups critical, premium, changed, rest and sorts each group by lastPass', () => {
+  const pipes = ['a', 'b', 'c', 'd', 'e'];
+  const facts = {
+    a: { lastPass: 5 },
+    b: { critical: true, lastPass: 9 },
+    c: { premium: true, lastPass: 1 },
+    d: { changed: true },
+    e: { critical: true, lastPass: 2 },
+  };
+  assert.deepEqual(orderPoolPipes(pipes, facts), ['e', 'b', 'c', 'd', 'a']);
+});
+
+test('orderPoolPipes breaks ties by original index and puts a missing facts entry in rest', () => {
+  assert.deepEqual(orderPoolPipes(['p2', 'p1'], { p2: { critical: true, lastPass: 1 }, p1: { critical: true, lastPass: 1 } }), ['p2', 'p1']);
+  assert.deepEqual(orderPoolPipes(['x', 'y', 'z'], {}), ['x', 'y', 'z']);
+  assert.deepEqual(orderPoolPipes(['n', 'c'], { c: { critical: true } }), ['c', 'n']);
+});
+
+test('orderPoolPipes does not mutate its inputs and rejects a non-array', () => {
+  const pipes = ['b', 'a'];
+  const facts = { a: { critical: true, lastPass: 3 }, b: { critical: true, lastPass: 1 } };
+  const pipesBefore = JSON.stringify(pipes);
+  const factsBefore = JSON.stringify(facts);
+  const out = orderPoolPipes(pipes, facts);
+  assert.deepEqual(out, ['b', 'a']);
+  assert.notEqual(out, pipes);
+  assert.equal(JSON.stringify(pipes), pipesBefore);
+  assert.equal(JSON.stringify(facts), factsBefore);
+  assert.throws(() => orderPoolPipes('not-an-array', {}), TypeError);
+});
+
+// The CLI tests run pool-projects.js from a temp copy of the package. Every module it loads must be in the copy, including the ones under src/lib:
+// copy the whole folder instead of a hand list that goes stale each time a module gains a require.
+function copyLib(pkgDir) {
+  fs.cpSync(path.join(__dirname, 'lib'), path.join(pkgDir, 'src', 'lib'), { recursive: true });
+}
 
 function fixture(entries) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-projects-'));
@@ -82,13 +139,32 @@ test('poolEnvFor sets the project paths, PINS the lane\'s home instances dir, an
   assert.equal(p.set.AGENT_MANAGER_REPO_ROOT, plain.repoRoot);
   assert.equal(p.set.AGENT_MANAGER_INSTANCES_DIR, home);
   assert.equal(p.set.AGENT_MANAGER_BORROWING_FROM, 'plain');
-  assert.deepEqual(p.unset.sort(), ['AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_GREP_DIRS']);
+  assert.deepEqual(p.unset.sort(), ['AGENT_MANAGER_APPLY_MODE', 'AGENT_MANAGER_APPLY_REPO_ROOT', 'AGENT_MANAGER_GREP_DIRS']);
   const r = poolEnvFor(rich, home);
   assert.equal(r.set.AGENT_MANAGER_APPLY_REPO_ROOT, '/x/apply');
   assert.equal(r.set.AGENT_MANAGER_GREP_DIRS, 'src,docs');
-  assert.deepEqual(r.unset, []);
+  assert.deepEqual(r.unset, ['AGENT_MANAGER_APPLY_MODE']);
   const args = poolEnvArgs(plain, home);
   assert.ok(args.includes('-u') && args.includes('AGENT_MANAGER_APPLY_REPO_ROOT') && args.includes(`AGENT_MANAGER_INSTANCES_DIR=${home}`));
+});
+
+test('AGENT_MANAGER_APPLY_MODE is set only for applyMode exactly dedicated; every other value or none clears it', () => {
+  const base = { repoRoot: '/r', pipelineDir: '/p', domainsPath: '/d', label: 'x' };
+  const home = '/home/instances';
+  const dedicated = poolEnvFor({ ...base, applyMode: 'dedicated' }, home);
+  assert.equal(dedicated.set.AGENT_MANAGER_APPLY_MODE, 'dedicated');
+  assert.ok(!dedicated.unset.includes('AGENT_MANAGER_APPLY_MODE'));
+  for (const applyMode of ['in-place', 'Dedicated', ' dedicated', '']) {
+    const e = poolEnvFor({ ...base, applyMode }, home);
+    assert.ok(!('AGENT_MANAGER_APPLY_MODE' in e.set), `set for applyMode ${JSON.stringify(applyMode)}`);
+    assert.ok(e.unset.includes('AGENT_MANAGER_APPLY_MODE'), `unset for applyMode ${JSON.stringify(applyMode)}`);
+  }
+  const none = poolEnvFor(base, home);
+  assert.ok(!('AGENT_MANAGER_APPLY_MODE' in none.set));
+  assert.ok(none.unset.includes('AGENT_MANAGER_APPLY_MODE'));
+  assert.ok(poolEnvArgs({ ...base, applyMode: 'dedicated' }, home).includes('AGENT_MANAGER_APPLY_MODE=dedicated'));
+  const off = poolEnvArgs({ ...base, applyMode: 'in-place' }, home);
+  assert.ok(off.some((t, i) => t === '-u' && off[i + 1] === 'AGENT_MANAGER_APPLY_MODE'));
 });
 
 test('sharedInstancesDir follows the pipeline dir by default and is pinned by AGENT_MANAGER_INSTANCES_DIR', () => {
@@ -120,8 +196,9 @@ test('CLI: --list prints the pool as JSON, --env-args prints one env token per l
   const dir = path.join(fx.root, 'pkg');
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
   fs.copyFileSync(script, path.join(dir, 'src', 'pool-projects.js'));
-  fs.copyFileSync(path.join(__dirname, 'hub-prerequisites.js'), path.join(dir, 'src', 'hub-prerequisites.js'));   // pool-projects.js requires it
+  for (const f of ['hub-prerequisites.js', 'dependency-release.js', 'silent-noop.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));   // pool-projects.js requires them
   fs.copyFileSync(path.join(__dirname, 'queue-cache.js'), path.join(dir, 'src', 'queue-cache.js'));   // and so does hasPremium's cache
+  copyLib(dir);                                                                                          // queue-cache.js requires ./lib/shared-branch (and more may follow)
   fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
   const run = (...args) => execFileSync('node', [path.join(dir, 'src', 'pool-projects.js'), ...args], { env, encoding: 'utf8' });
   const list = JSON.parse(run('--list'));
@@ -264,7 +341,8 @@ test('CLI: --env-args resolves a non-pool project, --has-premium exits 0/1, --pr
   delete env.AGENT_MANAGER_PREMIUM_REACH;
   const dir = path.join(fx.root, 'pkg');
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  for (const f of ['pool-projects.js', 'pipeline-history.js', 'hub-prerequisites.js', 'queue-cache.js', 'dependency-release.js', 'silent-noop.js']) fs.copyFileSync(path.join(__dirname, f), path.join(dir, 'src', f));
+  copyLib(dir);
   fs.copyFileSync(fx.projectsPath, path.join(dir, 'projects.json'));
   const cli = path.join(dir, 'src', 'pool-projects.js');
   const run = (...args) => execFileSync('node', [cli, ...args], { env, encoding: 'utf8' });

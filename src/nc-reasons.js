@@ -31,4 +31,6 @@ const DESIGN_DECISION_REASONS = Object.freeze([DESIGN_DECISION, ...EXHAUSTION_RE
 const isExhaustionReason = (reason) => EXHAUSTION_REASONS.includes(reason);
 const isDesignDecisionReason = (reason) => DESIGN_DECISION_REASONS.includes(reason);
 
-module.exports = { DESIGN_DECISION, EXHAUSTION_REASONS, DESIGN_DECISION_REASONS, isExhaustionReason, isDesignDecisionReason };
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { DESIGN_DECISION, EXHAUSTION_REASONS, DESIGN_DECISION_REASONS, isExhaustionReason, isDesignDecisionReason };
+}

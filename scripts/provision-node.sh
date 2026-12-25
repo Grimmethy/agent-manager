@@ -11,6 +11,8 @@
 #   <pipeline-dir>/lanes.json         ONE lane, the cloud lane of lanes.example.json, DISABLED; an existing lanes.json is never overwritten
 #   <pipeline-dir>/node.env           AGENT_MANAGER_NODE_ID, AGENT_MANAGER_PIPELINE_DIR, AGENT_MANAGER_REPO_ROOT, AGENT_MANAGER_DOMAINS_PATH, AGENT_MANAGER_LANES_PATH (rewritten identically; the commented AGENT_MANAGER_CLAIM_URL, AGENT_MANAGER_NODE_TOKEN_FILE and AGENT_MANAGER_NODE_REPOS_DIR lines are appended)
 #   [unit-dir]/am-node-pull.service, am-node-send.path, am-node-send.service, am-node-retry.service, am-node-retry.path (written only, never enabled or started; an existing unit file is kept, never overwritten)
+#   [unit-dir]/am-node-worker-<name>.service, one per cloud lane worker-<name> in <pipeline-dir>/lanes.json (escalation lanes, owner 2026-12-09): runs scripts/node-lane-worker.sh <lane id>; same rules
+#     (written only, kept when present). Once enabled it keeps the lane's worker up across reboots; the worker claims nothing while the lane is switched off.
 #     Both services run <node-repo-dir>/src/... with the absolute node binary found by `command -v node` and read <pipeline-dir>/node.env as an EnvironmentFile. The send service passes
 #     --url ${AGENT_MANAGER_PACKAGE_URL} and --token-file ${AGENT_MANAGER_NODE_TOKEN_FILE} (systemd fills them from node.env once the operator uncomments them), --node-id <node-id> and --outbox <pipeline-dir>/queue/node-outbox.
 # Exit 1 (nothing created) when node is not on PATH as an absolute path. Exit 2 (nothing created) for a missing argument, an extra one, the id 'wok', an id that is not lowercase letters, digits and dashes (1 to 31 characters, not
@@ -208,12 +210,72 @@ Unit=am-node-retry.service
 WantedBy=default.target
 EOF
 
+# One worker unit per cloud lane (escalation lanes, owner 2026-12-09). The lane ids are read from the node's lanes.json as written or kept above (disabled entries too:
+# the unit exits 78 with the reason until the entry is enabled, and RestartPreventExitStatus=78 stops a restart loop).
+mapfile -t CLOUD_LANES < <("$NODE_BIN" -e '
+  const lanes = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  for (const l of Array.isArray(lanes) ? lanes : []) {
+    if (!l || l.provider !== "cloud") continue;
+    const id = l.id === undefined ? `worker-${l.gpu}` : String(l.id).trim().toLowerCase();
+    if (/^worker-[a-z0-9]+$/.test(id)) console.log(id);
+  }
+' "$LANES")
+for lane_id in ${CLOUD_LANES[@]+"${CLOUD_LANES[@]}"}; do
+  write_unit_if_absent "$UNIT_DIR/am-node-${lane_id}.service" <<EOF
+[Unit]
+Description=Agent Manager node lane worker ${lane_id} (claims only while the lane is switched on)
+
+[Service]
+WorkingDirectory=$REPO_DIR
+EnvironmentFile=$PIPELINE_DIR/node.env
+ExecStart=/bin/bash $REPO_DIR/scripts/node-lane-worker.sh ${lane_id}
+Nice=10
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target
+EOF
+done
+
 printf 'AGENT_MANAGER_NODE_ID=%s\nAGENT_MANAGER_PIPELINE_DIR=%s\nAGENT_MANAGER_REPO_ROOT=%s\nAGENT_MANAGER_DOMAINS_PATH=%s\nAGENT_MANAGER_LANES_PATH=%s\n' \
   "$NODE_ID" "$PIPELINE_DIR" "$REPO_DIR" "$PIPELINE_DIR/task-domains.json" "$LANES" > "$PIPELINE_DIR/node.env"
 printf '# AGENT_MANAGER_CLAIM_URL=\n# AGENT_MANAGER_NODE_TOKEN_FILE=\n# AGENT_MANAGER_NODE_REPOS_DIR=\n# AGENT_MANAGER_PACKAGE_URL=\n' >> "$PIPELINE_DIR/node.env"
 printf 'wrote   %s\n' "$PIPELINE_DIR/node.env"
 
 [[ -d "$REPO_DIR" ]] || printf 'note: %s does not exist yet (the node repo is cloned separately)\n' "$REPO_DIR"
+
+setup_mirror() {
+  local mirror="${AGENT_MANAGER_MIRROR_DIR:-$REPO_DIR.mirror.git}"
+  command -v git >/dev/null 2>&1 || { printf 'provision-node: git is not on PATH (mirror setup)\n' >&2; exit 1; }
+  # Source: the node repo's origin, else AGENT_MANAGER_NODE_MIRROR_SOURCE (bundle-imported clones have no origin).
+  local source=""
+  source="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
+  [[ -n "$source" ]] || source="${AGENT_MANAGER_NODE_MIRROR_SOURCE:-}"
+  if [[ -d "$mirror" ]]; then
+    git -C "$mirror" remote update --prune >/dev/null || { printf 'provision-node: could not sync the mirror %s\n' "$mirror" >&2; exit 1; }
+    printf 'synced  %s\n' "$mirror"
+  else
+    [[ -n "$source" ]] || { printf 'provision-node: no origin in %s and AGENT_MANAGER_NODE_MIRROR_SOURCE is not set; no mirror was created\n' "$REPO_DIR" >&2; exit 1; }
+    git clone --mirror -q "$source" "$mirror" || { printf 'provision-node: git clone --mirror failed from %s\n' "$source" >&2; rm -rf "$mirror"; exit 1; }
+    printf 'created %s (mirror of %s)\n' "$mirror" "$source"
+  fi
+  MIRROR_DIR="$mirror"
+  printf 'AGENT_MANAGER_NODE_MIRROR=%s\n' "$mirror" >> "$PIPELINE_DIR/node.env"
+  printf 'after each bundle import run: git -C <clone-dir> push origin master\n'
+}
+
+print_sudo_commands() {
+  local user="${AGENT_MANAGER_NODE_USER:-<node-user>}"
+  printf 'sudo commands for the restricted node user (printed only, run them yourself; take the user, groups and permissions from D16):\n'
+  printf '  sudo useradd --system --no-create-home --shell /usr/sbin/nologin %s\n' "$user"
+  printf '  sudo chown -R %s %s\n' "$user" "$MIRROR_DIR"
+  printf '  sudo chmod -R u+rwX,go-rwx %s\n' "$MIRROR_DIR"
+}
+
+setup_mirror
+print_sudo_commands
 
 # Low-trust node (FF-8): the node user must hold no secret beyond its own node token. The check walks $HOME and judges this environment; it fails loudly.
 TRUST_ARGS=(--home "$HOME" --own "$PIPELINE_DIR/node.env")

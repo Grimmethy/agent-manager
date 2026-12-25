@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for the provider-agnostic agentic-draft helpers extracted from the (deleted)
 // adhoc-agentic-draft.js -- the parse helpers and resolveAgenticDraft's verdict mapping.
@@ -13,10 +14,24 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const {
-  parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock,
+  parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
   RESOLUTION_RE, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
 } = require('./agentic-draft-common.js');
+
+test('groundedOnlyBlock returns empty string for an empty list', () => {
+  assert.equal(groundedOnlyBlock([]), '');
+});
+
+test('groundedOnlyBlock drops absolute paths and returns empty when only absolute paths remain', () => {
+  assert.equal(groundedOnlyBlock(['/etc/x']), '');
+});
+
+test('groundedOnlyBlock renders a GROUNDED-ONLY block for a relative path', () => {
+  const out = groundedOnlyBlock(['src/a.js']);
+  assert.ok(out.includes('GROUNDED-ONLY'));
+  assert.ok(out.includes('  - src/a.js'));
+});
 
 test('parseSubTaskProposals pulls a 2+ {title,rawText} array out of surrounding prose', () => {
   const text = 'here is the split:\n[{"title":"a","rawText":"do a"},{"title":"b","rawText":"do b"}]\nthat is why';
@@ -134,6 +149,15 @@ test('formatSubTaskProposalsForReview renders a numbered title+rawText listing, 
   );
 });
 
+test('formatSubTaskProposalsForReview shows which parent acceptance lines a piece covers, only when the piece says', () => {
+  const out = formatSubTaskProposalsForReview([
+    { title: 'A', rawText: 'Do a.', covers: [1, 3] },
+    { title: 'B', rawText: 'Do b.', covers: [] },
+    { title: 'C', rawText: 'Do c.' },
+  ]);
+  assert.equal(out, '1. A\n   Do a.\n   Covers parent acceptance lines: 1, 3\n2. B\n   Do b.\n   Covers parent acceptance lines: none\n3. C\n   Do c.');
+});
+
 test('formatSubTaskProposalsForReview returns an empty string for null/empty input, never throws', () => {
   assert.equal(formatSubTaskProposalsForReview(null), '');
   assert.equal(formatSubTaskProposalsForReview([]), '');
@@ -179,6 +203,54 @@ function withRealRepo(fn) {
   g(['add', '-A'], wt); g(['commit', '-qm', 'init'], wt);
   try { return fn(wt); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
+
+// 2026-12-23: a build whose change is captured but whose closing text says no-changes-needed
+// is judged by its change (reclassified to implemented), not thrown away.
+test('resolveAgenticDraft(no-changes-needed + non-empty change): reclassified to implemented, change kept, history recorded', () => {
+  withRealRepo((wt) => {
+    const g = (args) => execFileSync('git', args, { cwd: wt, encoding: 'utf8' });
+    fs.mkdirSync(path.join(wt, 'src'));
+    fs.writeFileSync(path.join(wt, 'src', 'app.js'), 'let a = 1;\n');
+    g(['add', '-A']); g(['commit', '-qm', 'files']);
+    fs.writeFileSync(path.join(wt, 'src', 'app.js'), 'let a = 2;\n');
+    const task = { id: 'tnochg', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'Changed a from 1 to 2 in src/app.js.\n\nRESOLUTION: no-changes-needed\n\ndone' }, worktreeDir: wt,
+    });
+    assert.notEqual(out.blocked, true, JSON.stringify(out).slice(0, 300));
+    assert.equal(task.adhocResolution, 'implemented');
+    assert.match(task.rawDiff, /diff --git a\/src\/app\.js/);
+    assert.ok(task.history.some((e) => e.stage === 'advisory' && /treated as implemented/.test(e.detail || '')), 'reclassification recorded in history');
+  });
+});
+
+test('resolveAgenticDraft(no-changes-needed + non-empty change failing substance): blocked for that substance reason', () => {
+  withRealRepo((wt) => {
+    fs.mkdirSync(path.join(wt, 'docs', 'adr'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'docs', 'adr', '0022-thing.md'), '# ADR\n\nsome design prose\n');
+    const task = { id: 'tnochgdoc', source: 'manual', domain: 'adhoc',
+      promptContext: { rawText: 'Combine job types into expandable rows in python/dashboard/templates/index.html -- renderJobListTab().' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: 'wrote an ADR\n\nRESOLUTION: no-changes-needed\n\ndone' }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /not a real implementation -- diff only touches documentation/);
+    assert.equal(task.retryableDraftBlock, true);
+  });
+});
+
+test('resolveAgenticDraft(no-changes-needed + empty change + no Already covered block): blocked as today', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'tnochgempty', source: 'manual', domain: 'adhoc', promptContext: { rawText: 'Change a to 2 in src/app.js.' } };
+    const out = resolveAgenticDraft(task, {
+      result: { response: "I'm not making code changes here.\n\nRESOLUTION: no-changes-needed\n\ndone" }, worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /^Agentic implement pass resolved no-changes-needed but /);
+    assert.ok(task.adhocNoChangesClaimFeedback);
+    assert.notEqual(task.adhocResolution, 'implemented');
+  });
+});
 
 test('resolveAgenticDraft(implemented): a docs-only diff for a code task -> retryable block with pointed feedback', () => {
   withRealRepo((wt) => {
@@ -824,6 +896,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: budget-exhausted,
         // complete") -- the tag alone must be enough.
         response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nOpen blocker (not a design question -- a pass-budget overrun): I oriented fully but have no tool budget left to write the file. A fresh pass starting from the computed line map should complete it.',
         forcedSummary: false,
+        turnsUsed: 35,
         toolCallLog: [{ tool: 'grep_codebase' }, { tool: 'read_file' }],
       },
       worktreeDir: wt,
@@ -842,7 +915,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: budget-exhausted 
     fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
     const task = { id: 'blocker-type-2' };
     const out = resolveAgenticDraft(task, {
-      result: { response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nGot partway through; ran low on tool calls before finishing the remaining edits.' },
+      result: { turnsUsed: 35, response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nGot partway through; ran low on tool calls before finishing the remaining edits.' },
       worktreeDir: wt,
     });
     assert.equal(out.blocked, true);
@@ -891,7 +964,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, zero
       result: {
         response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.',
         forcedSummary: false,
-        toolCallLog: [{ tool: 'read_file' }],
+        toolCallLog: [{ tool: 'read_file' }, { tool: 'edit_file', args: {}, result: { error: 'unable to create .git/index.lock' } }],
       },
       worktreeDir: wt,
     });
@@ -904,6 +977,36 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, zero
     assert.match(task.infraErrorNote, /index\.lock/);
     assert.match(out.blockedReason, /BLOCKER-TYPE: infra-error/);
   });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: missing-prerequisite -> the prerequisite route (needs-clarification, the stated blocker, no retries, no infra flags)', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'blocker-type-prereq-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: missing-prerequisite\nRow names and tap-to-expand are not on this branch yet; pieces 7 to 10 must merge first.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'read_file' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(out.blockedStage, 'needs-clarification');
+    assert.equal(out.blockedReason, 'Row names and tap-to-expand are not on this branch yet; pieces 7 to 10 must merge first.');
+    assert.equal(task.blockedReason, out.blockedReason);
+    assert.ok((task.history || []).some((h) => h.stage === 'prerequisite-stop' || /prerequisite-stop/.test(JSON.stringify(h))));
+    assert.equal(task.infraErrorBefore, undefined);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.equal(task.infraErrorDetail, undefined);
+    assert.notEqual(task.retryableDraftBlock, true);
+  });
+});
+
+test('BLOCKER_TYPE_RE knows missing-prerequisite, and infra-attribution does not read it as infra-error', () => {
+  const { BLOCKER_TYPE_RE } = require('./agentic-draft-common.js');
+  assert.equal(BLOCKER_TYPE_RE.exec('BLOCKER-TYPE: missing-prerequisite\nx')[1], 'missing-prerequisite');
+  assert.equal(BLOCKER_TYPE_RE.exec('BLOCKER-TYPE: infra-error\nx')[1], 'infra-error');
 });
 
 test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error but report shows missing target -> reclassified to needs-clarification, NOT requeued', () => {
@@ -951,7 +1054,7 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with 
       result: {
         response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.',
         forcedSummary: false,
-        toolCallLog: [{ tool: 'read_file' }],
+        toolCallLog: [{ tool: 'read_file' }, { tool: 'edit_file', args: {}, result: { error: 'unable to create .git/index.lock' } }],
       },
       worktreeDir: wt,
     });
@@ -980,6 +1083,169 @@ test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with 
     assert.equal(out.needsClarification, true);
     assert.equal(task.isAgenticContinuation, undefined, 'must NOT be treated as continuation');
     assert.match(out.blockedReason, /target is missing or misdirected/);
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error, every logged call succeeded, last run_bash printed "not ok 3" -> no infraErrorRetry, the run output reaches the next attempt', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'nofail-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe test suite fails in this environment.',
+        forcedSummary: false,
+        toolCallLog: [
+          { tool: 'read_file', args: { path: 'a.js' }, result: 'const a = 1;' },
+          { tool: 'run_bash', args: { command: 'node --test a.test.js' }, result: { stdout: 'ok 1\nnot ok 3 - parses\n' } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.equal(task.infraErrorBefore, undefined);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.match(task.infraErrorNote, /not ok 3/);
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with one failed call -> still sets infraErrorRetry and infraErrorBefore', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'nofail-2' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe edit tool is failing in this environment.',
+        forcedSummary: false,
+        toolCallLog: [
+          { tool: 'read_file', args: {}, result: 'x' },
+          { tool: 'edit_file', args: {}, result: { error: 'unable to create .git/index.lock' } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.equal(task.infraErrorBefore, true);
+    assert.notEqual(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+  });
+});
+
+test('resolveAgenticDraft(needs-human-decision): BLOCKER-TYPE: infra-error with an empty tool call log -> still sets infraErrorRetry', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'nofail-3' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe environment failed before any tool call.',
+        forcedSummary: false,
+        toolCallLog: [],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.infraErrorRetry, true);
+    assert.equal(task.infraErrorBefore, true);
+  });
+});
+
+// 2026-12-17 (yield loop, cause 'tagged infra-error'): a failed tool call is { error }, anything else is a result; the three refusal wordings seen live are a missing target.
+test('buildInfraErrorDetail: a last tool call that succeeded is stored as a result, not as an error', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const ok = buildInfraErrorDetail({ toolCallLog: [{ tool: 'grep_codebase', args: { query: 'x' }, result: [{ file: 'src/a.js', line: 3, text: 'x' }] }], finalText: 'done', lane: null, sandbox: null });
+  assert.equal(ok.toolFailed, false);
+  assert.equal(ok.error, '');
+  assert.equal(ok.note, 'the last tool call succeeded');
+  assert.match(ok.result, /src\/a\.js/);
+  const listing = buildInfraErrorDetail({ toolCallLog: [{ tool: 'list_directory', args: {}, result: { path: '.', entries: [{ name: 'README.md' }] } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(listing.toolFailed, false);
+  assert.equal(listing.error, '');
+});
+
+test('buildInfraErrorDetail: a refused or thrown tool call is stored as an error; no tool call keeps its note', () => {
+  const { buildInfraErrorDetail } = require('./agentic-draft-common.js');
+  const refused = buildInfraErrorDetail({ toolCallLog: [{ tool: 'read_file', args: {}, result: { error: 'path is not inside any accessible repo, refusing to read: src/x.js' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(refused.toolFailed, true);
+  assert.match(refused.error, /not inside any accessible repo/);
+  assert.equal(refused.result, undefined);
+  const thrown = buildInfraErrorDetail({ toolCallLog: [{ tool: 'edit_file', args: {}, result: { error: 'tool edit_file failed: boom' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(thrown.toolFailed, true);
+  assert.deepEqual(buildInfraErrorDetail({ toolCallLog: [], finalText: '', lane: null, sandbox: null }), { tool: null, note: 'no tool call in transcript' });
+});
+
+test('buildInfraErrorDetail: an entry carrying error itself is a failure; an empty error text is not', () => {
+  const { buildInfraErrorDetail, lastToolFailureText } = require('./agentic-draft-common.js');
+  const direct = buildInfraErrorDetail({ toolCallLog: [{ tool: 'run_bash', args: {}, error: 'spawn failed' }], finalText: '', lane: null, sandbox: null });
+  assert.equal(direct.toolFailed, true);
+  assert.equal(direct.error, 'spawn failed');
+  const empty = buildInfraErrorDetail({ toolCallLog: [{ tool: 'run_bash', args: {}, result: { error: '', stdout: 'ok' } }], finalText: '', lane: null, sandbox: null });
+  assert.equal(empty.toolFailed, false);
+  assert.equal(lastToolFailureText([{ tool: 'read_file', result: { error: 'root is not an accessible repo: x' } }]), 'root is not an accessible repo: x');
+  assert.equal(lastToolFailureText([{ tool: 'read_file', result: { error: 'x' } }, { tool: 'grep_codebase', result: [] }]), '');
+  assert.equal(lastToolFailureText(undefined), '');
+});
+
+test('detectMissingTargetReport: knows the accessible-root refusals the tools give, and not a credential refusal', () => {
+  const { detectMissingTargetReport } = require('./agentic-draft-common.js');
+  assert.ok(detectMissingTargetReport('root is not an accessible repo: /media/model-cache/github/claude-skills (call list_roots)'));
+  assert.ok(detectMissingTargetReport('path is not inside any accessible repo, refusing to read: src/dependency-release.js'));
+  assert.ok(detectMissingTargetReport('/media/model-cache/github/worldforge-client is not inside any accessible root'));
+  assert.equal(detectMissingTargetReport('refusing to read a credential-looking file in a read-only sibling repo: .env'), null);
+});
+
+test('resolveAgenticDraft: infra-error after a refused tool call (not in the report) is reclassified to needs-clarification, NOT requeued', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-refused-tool-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nI could not read the file.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'read_file', args: { path: 'src/x.js' }, result: { error: 'path is not inside any accessible repo, refusing to read: src/x.js' } }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.match(out.blockedReason, /target is missing or misdirected/);
+  });
+});
+
+test('resolveAgenticDraft: infra-error with a successful last tool call -> no infraErrorRetry, the no-failure reason and the report reach the next attempt', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-no-failure-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe search found nothing that matches the task, so I stopped.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'grep_codebase', args: { query: 'x' }, result: [{ file: 'src/a.js', line: 1, text: 'x' }] }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.equal(task.infraErrorBefore, undefined);
+    assert.equal(out.blockedReason, 'the build stopped and named the environment, but no tool failed');
+    assert.match(task.infraErrorNote, /The search found nothing/);
+    const ev = task.history.find((e) => e.stage === 'blocked');
+    assert.ok(ev && /no tool failed/.test(ev.detail));
+  });
+});
+
+test('resolveAgenticDraft: infra-error with a thrown tool error keeps the tool/environment wording and the retry', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-thrown-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nEvery edit fails.',
+        forcedSummary: false,
+        toolCallLog: [{ tool: 'edit_file', args: {}, result: { error: 'tool edit_file failed: unable to create .git/index.lock' } }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.needsClarification, undefined);
+    assert.equal(task.infraErrorRetry, true);
+    assert.match(out.blockedReason, /a tool\/environment failure/);
   });
 });
 
@@ -1151,6 +1417,29 @@ test('resolveAgenticDraft: decompose-into-ONE again after already being re-scope
     assert.equal(task.adhocResolution, 'needs-human-decision');
     assert.match(task.implementResponse, /twice without implementing/);
   });
+});
+
+test('a pass the context stopped says so, is not continued at the same size, and is flagged for a split; one stopped by turns is still continued', () => {
+  const run = (reason) => withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'half done\n');
+    const task = { id: `ctx-${reason}` };
+    const out = resolveAgenticDraft(task, {
+      result: { response: '', forcedSummary: true, forcedSummaryReason: reason, turnsUsed: 13, toolCallLog: [{ tool: 'edit_file' }] },
+      worktreeDir: wt,
+    });
+    return { out, task };
+  });
+  const ctx = run('context');
+  assert.equal(ctx.out.blocked, true);
+  assert.match(ctx.out.blockedReason, /context filled up \(not because it ran out of turns\)/);
+  assert.doesNotMatch(ctx.out.blockedReason, /continuation/);
+  assert.equal(ctx.task.isAgenticContinuation, undefined);
+  assert.equal(ctx.task.agenticContinuationCount, undefined);
+  assert.equal(ctx.task.turnBudgetExhaustedBefore, true, 'sticky: a leaf that blew its budget may choose to decompose');
+  assert.equal(ctx.task.retryableDraftBlock, true);
+  const turns = run('turns');
+  assert.match(turns.out.blockedReason, /ran out of turns with partial work .* continuation 1\/2/);
+  assert.equal(turns.task.isAgenticContinuation, true);
 });
 
 test('resolveAgenticDraft: forcedSummary + an edit_file call keeps the needs-human-decision path even with an empty worktree', () => {
@@ -1547,10 +1836,11 @@ test('resolveAgenticDraft: premature budget-exhausted tag (9 of 35) with partial
       maxTurns: 35,
     });
     assert.equal(out.blocked, true);
-    assert.equal(task.agenticContinuationCount, 0);
+    assert.equal(task.agenticContinuationCount, 1);
     assert.match(task.priorPartialDiff, /a\.txt/);
-    assert.deepEqual(task.prematureBudgetTag, { turnsUsed: 9, maxTurns: 35 });
-    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+    assert.deepEqual(task.earlyStop, { turnsUsed: 9, maxTurns: 35, reason: 'stop' });
+    assert.match(out.blockedReason, /stopped early: stop, 9 of 35 turns/);
+    assert.doesNotMatch(out.blockedReason, /budget-exhausted/);
   });
 });
 
@@ -1583,9 +1873,333 @@ test('resolveAgenticDraft: premature budget-exhausted tag with unset agenticCont
       maxTurns: 35,
     });
     assert.equal(out.blocked, true);
-    assert.equal(task.agenticContinuationCount, undefined, 'the premature path must not write the counter');
+    assert.equal(task.agenticContinuationCount, 1, 'an early stop advances the counter');
     assert.doesNotMatch(out.blockedReason, /undefined/);
-    assert.match(out.blockedReason, /continuation 0\/2/);
-    assert.match(out.blockedReason, /premature budget tag: 9 of 35 turns; not counted as a continuation/);
+    assert.match(out.blockedReason, /continuation 1\/2/);
+    assert.match(out.blockedReason, /stopped early: stop, 9 of 35 turns/);
+  });
+});
+
+// --- premature-stop (2026-12-07 carry) ---------------------------------------------------
+// Replay of the 2026-12-03 worklog of adhoc-ff-1-1b-1b-worker-core-1796309242683 (worker-cloud2, claude-haiku-5-5): three working tool calls,
+// a voluntary stop, then the forced no-tools summary turn (turn 5) claimed the pass had no tools and tagged BLOCKER-TYPE: infra-error.
+const PREMATURE_REPLAY_RESPONSE = 'I could not make the edits in this session. I have no file read, edit, or shell tools here, so nothing in the working tree has changed.\n\n'
+  + 'The prior pass\'s claim that the worker core is done does not match what is on disk.\n\n'
+  + 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nNo edit or shell tool was available in this session, so the change could not be written or tested.';
+const prematureReplayResult = (over = {}) => ({
+  response: PREMATURE_REPLAY_RESPONSE, forcedSummary: true, forcedSummaryReason: 'voluntary-stop', turnsUsed: 5,
+  toolCallLog: [{ tool: 'run_bash' }, { tool: 'read_file' }, { tool: 'run_bash' }], ...over,
+});
+
+test('premature-stop: replayed worklog (5 of 35 turns, no edits, forced summary says no tools, infra-error tag) -> premature-stop block with the note, not infra-error', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-stop-replay-1' };
+    const out = resolveAgenticDraft(task, { result: prematureReplayResult(), worktreeDir: wt, maxTurns: 35 });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, undefined);
+    assert.match(out.blockedReason, /premature-stop/);
+    assert.doesNotMatch(out.blockedReason, /infra-error --/);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.deepEqual(task.prematureStop, { turnsUsed: 5, maxTurns: 35 });
+    assert.match(task.prematureStopNote, /stopped after 5 of 35 turns without editing/);
+    assert.match(task.prematureStopNote, /you have file tools \(read_file, run_bash, edit_file, write_file\) for the whole pass/);
+    assert.match(task.prematureStopNote, /before summarising/);
+    assert.equal(task.infraErrorNote, undefined, 'not routed through the infra-error path');
+    assert.equal(task.infraErrorRetry, undefined);
+    assert.notEqual(task.turnBudgetExhausted, true, 'it did not exhaust its budget');
+    assert.ok(task.history.some((h) => h.stage === 'premature-stop'));
+  });
+});
+
+test('premature-stop: the same claim with no RESOLUTION line at all -> premature-stop block', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-stop-nores-1' };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ response: 'I did not make the edit. This environment has no edit or shell tools, and the call site is not yet determined.' }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /premature-stop/);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.notEqual(task.turnBudgetExhausted, true);
+  });
+});
+
+test('premature-stop: a real infra-error tag (forced summary, early, no edits, no no-tools claim) is unchanged', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-stop-real-infra-1' };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe worktree git index is locked -- every edit_file call fails with "unable to create .git/index.lock". Not a design question.', toolCallLog: [{ tool: 'run_bash', args: { command: 'git status' }, result: { error: 'unable to create .git/index.lock' } }] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.match(out.blockedReason, /BLOCKER-TYPE: infra-error -- a tool\/environment failure/);
+    assert.equal(task.infraErrorRetry, true);
+    assert.equal(task.prematureStop, undefined);
+    assert.equal(task.prematureStopNote, undefined);
+  });
+});
+
+test('premature-stop: not applied when the pass used most of its turns, made an edit, or had no forced summary', () => {
+  withRealRepo((wt) => {
+    const late = { id: 'premature-stop-late-1' };
+    const outLate = resolveAgenticDraft(late, { result: prematureReplayResult({ turnsUsed: 30 }), worktreeDir: wt, maxTurns: 35 });
+    assert.doesNotMatch(outLate.blockedReason, /premature-stop/);
+    assert.equal(late.prematureStopNote, undefined);
+    const edited = { id: 'premature-stop-edited-1' };
+    const outEdited = resolveAgenticDraft(edited, { result: prematureReplayResult({ toolCallLog: [{ tool: 'read_file' }, { tool: 'edit_file' }] }), worktreeDir: wt, maxTurns: 35 });
+    // 2026-12-24: an edit that landed alongside the no-tools claim is a premature stop too (no diff captured here, so it retries with the note).
+    assert.match(String(outEdited.blockedReason || ''), /premature-stop/);
+    assert.match(edited.prematureStopNote, /Already written by that pass: an unnamed file/);
+    const unforced = { id: 'premature-stop-unforced-1' };
+    const outUnforced = resolveAgenticDraft(unforced, { result: prematureReplayResult({ forcedSummary: false }), worktreeDir: wt, maxTurns: 35 });
+    assert.doesNotMatch(String(outUnforced.blockedReason || ''), /premature-stop/);
+    assert.equal(unforced.prematureStopNote, undefined);
+  });
+});
+
+test('premature-stop: a stale note from an earlier attempt is cleared when the next draft resolves', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'premature-stop-stale-1', prematureStopNote: 'old note' };
+    resolveAgenticDraft(task, { result: prematureReplayResult({ turnsUsed: 30 }), worktreeDir: wt, maxTurns: 35 });
+    assert.equal(task.prematureStopNote, undefined);
+  });
+});
+
+test('premature-stop: a no-tools claim after two successful write_file calls keeps the diff, continues, and names both files (no infraErrorDetail)', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'first file\n');
+    fs.writeFileSync(path.join(wt, 'b.txt'), 'second file\n');
+    const task = { id: 'edit-claim-cont-1', agenticContinuationCount: 0 };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ toolCallLog: [
+        { tool: 'write_file', args: { path: 'a.txt', content: 'x' }, result: 'ok' },
+        { tool: 'write_file', args: { path: 'b.txt', content: 'y' }, result: 'ok' },
+      ] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, undefined);
+    assert.match(out.blockedReason, /continuation 1\/2/);
+    assert.match(out.blockedReason, /a\.txt, b\.txt/);
+    assert.doesNotMatch(out.blockedReason, /infra-error --/);
+    assert.equal(task.infraErrorDetail, undefined);
+    assert.equal(task.infraErrorNote, undefined);
+    assert.equal(task.isAgenticContinuation, true);
+    assert.equal(task.agenticContinuationCount, 1);
+    assert.match(task.priorPartialDiff, /a\.txt/);
+    assert.match(task.priorPartialDiff, /b\.txt/);
+    assert.match(task.agenticContinuationNote, /a\.txt, b\.txt/);
+    assert.match(task.agenticContinuationNote, /It was wrong: you have file tools/);
+  });
+});
+
+test('premature-stop: a no-tools claim whose last tool call really failed is still infra-error with infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'first file\n');
+    const task = { id: 'edit-claim-failed-1' };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ toolCallLog: [
+        { tool: 'write_file', args: { path: 'a.txt', content: 'x' }, result: 'ok' },
+        { tool: 'edit_file', args: { path: 'b.txt' }, result: { error: 'unable to create .git/index.lock' } },
+      ] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.ok(task.infraErrorDetail, 'infraErrorDetail must be set');
+    assert.equal(task.infraErrorDetail.tool, 'edit_file');
+    assert.doesNotMatch(String(out.blockedReason || ''), /premature-stop/);
+  });
+});
+
+test('premature-stop: edits with a no-tools claim and no captured diff retry with the premature-stop note naming the files', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'edit-claim-nodiff-1' };
+    const out = resolveAgenticDraft(task, {
+      result: prematureReplayResult({ toolCallLog: [
+        { tool: 'write_file', args: { path: 'a.txt' }, result: 'ok' },
+        { tool: 'write_file', args: { path: 'b.txt' }, result: 'ok' },
+      ] }),
+      worktreeDir: wt, maxTurns: 35,
+    });
+    assert.equal(out.blocked, true);
+    assert.match(out.blockedReason, /premature-stop/);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.match(task.prematureStopNote, /a\.txt, b\.txt/);
+    assert.equal(task.infraErrorDetail, undefined);
+  });
+});
+
+test('NO_TOOLS_CLAIM_RE matches the three phrasings seen live on 2026-12-03 and not ordinary summaries', () => {
+  const { NO_TOOLS_CLAIM_RE } = require('./agentic-draft-common.js');
+  for (const s of ['I have no file read, edit, or shell tools here', 'This environment has no edit or shell tools', 'This session gives me no edit or write tool']) {
+    assert.match(s, NO_TOOLS_CLAIM_RE, s);
+  }
+  for (const s of ['I read the file and found the bug in src/x.js.', 'The tools module has no tests yet; I need a decision on the API shape.']) {
+    assert.doesNotMatch(s, NO_TOOLS_CLAIM_RE, s);
+  }
+});
+
+test('infra-error with tool call: captures infraErrorDetail with trimmed fields and appends to blocked history', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-capture-1' };
+    const longArgs = 'x'.repeat(500);
+    const longError = 'y'.repeat(800);
+    const longFinalText = 'z'.repeat(800);
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nTool failed: ' + longError,
+        toolCallLog: [
+          { tool: 'read_file', args: { path: 'small.js' }, result: 'ok' },
+          { tool: 'edit_file', args: longArgs, result: { error: longError } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.retryableDraftBlock, true);
+    assert.ok(task.infraErrorDetail, 'infraErrorDetail must be set');
+    const detail = task.infraErrorDetail;
+    assert.equal(detail.tool, 'edit_file', 'must take the LAST tool call');
+    assert.equal(detail.args.length, 300, 'args must be trimmed to 300 chars');
+    assert.equal(detail.error.length, 600, 'error must be trimmed to 600 chars');
+    assert.equal(detail.finalText.length, 600, 'finalText must be trimmed to 600 chars');
+    // Check that the history event contains the detail
+    const blockedEvents = (task.history || []).filter(e => e.stage === 'blocked');
+    assert.ok(blockedEvents.length > 0, 'must have a blocked history event');
+    const lastBlocked = blockedEvents[blockedEvents.length - 1];
+    assert.ok(lastBlocked.detail.includes('infraErrorDetail:'), 'blocked detail must include infraErrorDetail');
+    assert.ok(lastBlocked.detail.length <= 2000, 'blocked detail must be trimmed to 2000 chars');
+  });
+});
+
+test('infra-error with no tool call: records null tool and note', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-capture-no-tool-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nNo tools available',
+        toolCallLog: [],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.ok(task.infraErrorDetail, 'infraErrorDetail must be set');
+    assert.equal(task.infraErrorDetail.tool, null);
+    assert.equal(task.infraErrorDetail.note, 'no tool call in transcript');
+  });
+});
+
+test('design-question pass does NOT get infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'design-no-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: design-question\nNeed clarification on the API shape',
+        toolCallLog: [{ tool: 'read_file', args: {}, result: '' }],
+      },
+      worktreeDir: wt,
+    });
+    // design-question goes to needs-clarification, not blocked
+    assert.equal(task.infraErrorDetail, undefined, 'design-question must NOT set infraErrorDetail');
+  });
+});
+
+test('budget-exhausted pass does NOT get infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'budget-no-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: budget-exhausted\nRan out of turns',
+        toolCallLog: [{ tool: 'read_file', args: {}, result: '' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(task.infraErrorDetail, undefined, 'budget-exhausted must NOT set infraErrorDetail');
+  });
+});
+
+test('infra-error missing target does NOT get infraErrorDetail (reclassified)', () => {
+  withRealRepo((wt) => {
+    const task = { id: 'infra-misdirected-no-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nThe requested branch "feature-x" does not exist in this repository',
+        toolCallLog: [{ tool: 'read_file', args: {}, result: '' }],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.equal(out.needsClarification, true, 'must be reclassified to needs-clarification');
+    assert.equal(task.infraErrorDetail, undefined, 'misdirected must NOT set infraErrorDetail');
+  });
+});
+
+test('infraErrorDetail trimming boundaries: exact 300/600 chars not trimmed, over-limit trimmed', () => {
+  withRealRepo((wt) => {
+    const exact300 = 'a'.repeat(300);
+    const exact600 = 'b'.repeat(600);
+    const over300 = 'c'.repeat(301);
+    const over600 = 'd'.repeat(601);
+    const task = { id: 'infra-trim-boundary-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\n' + over600,
+        toolCallLog: [
+          { tool: 'test_tool', args: over300, result: { error: over600 } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    const detail = task.infraErrorDetail;
+    // over300 (301 chars) gets trimmed to 300
+    assert.equal(detail.args.length, 300, 'over 300 must be trimmed to 300');
+    assert.equal(detail.args, 'c'.repeat(300), 'trimmed args must be 300 c\'s');
+    // over600 (601 chars) gets trimmed to 600 (error comes from result.error)
+    assert.equal(detail.error.length, 600, 'over 600 must be trimmed to 600');
+    assert.equal(detail.error, 'd'.repeat(600), 'trimmed error must be 600 d\'s');
+    // finalText (over 600) gets trimmed to 600
+    assert.equal(detail.finalText.length, 600, 'over 600 must be trimmed to 600');
+  });
+});
+
+test('infra-error continuation (partial work) also captures infraErrorDetail', () => {
+  withRealRepo((wt) => {
+    // Create a file to generate a diff
+    fs.writeFileSync(path.join(wt, 'existing.js'), 'const x = 1;\n');
+    const task = { id: 'infra-continuation-capture-1' };
+    const out = resolveAgenticDraft(task, {
+      result: {
+        response: 'RESOLUTION: needs-human-decision\nBLOCKER-TYPE: infra-error\nGot partial work done then failed',
+        toolCallLog: [
+          { tool: 'write_file', args: { path: 'existing.js' }, result: 'ok' },
+          { tool: 'run_bash', args: { cmd: 'ls' }, result: { error: 'command not found' } },
+        ],
+      },
+      worktreeDir: wt,
+    });
+    assert.equal(out.blocked, true);
+    assert.ok(task.infraErrorDetail, 'continuation must also capture infraErrorDetail');
+    assert.equal(task.infraErrorDetail.tool, 'run_bash', 'must take the LAST tool call');
+    assert.equal(task.isAgenticContinuation, true, 'must be treated as continuation');
+    assert.ok(task.priorPartialDiff, 'must have priorPartialDiff');
+  });
+});
+
+
+test('resolveAgenticDraft: a non-compliant final turn with text and a partial diff continues; without a diff it still goes to a human', () => {
+  withRealRepo((wt) => {
+    const res = { response: 'Let me check one more file', forcedSummary: true, forcedSummaryNonCompliant: true, turnsUsed: 35, toolCallLog: [{ tool: 'edit_file' }] };
+    const none = { id: 'oot-5' };
+    assert.equal(resolveAgenticDraft(none, { result: res, worktreeDir: wt }).needsClarification, true);
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'partial work landed\n');
+    const task = { id: 'oot-6' };
+    const out = resolveAgenticDraft(task, { result: res, worktreeDir: wt });
+    assert.equal(out.needsClarification, undefined);
+    assert.match(out.blockedReason, /continuation 1\/2/);
+    assert.match(task.priorPartialDiff, /a\.txt/);
+    const capped = { id: 'oot-7', agenticContinuationCount: 2 };
+    assert.equal(resolveAgenticDraft(capped, { result: res, worktreeDir: wt }).needsClarification, undefined);
+    assert.equal(capped.turnBudgetExhaustedBefore, true);
   });
 });

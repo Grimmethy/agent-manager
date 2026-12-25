@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/node-pull-entry.js buildDaemonDeps(): repo name derivation, the ensureRepo adapter, the one-task-at-a-time worker-free check,
 // the pause marker and the class filter. The repo-ensure module is injected (overrides.ensure) so no git runs. Temp dirs only, no network, no timers.
@@ -9,7 +10,66 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER } = require('./node-pull-entry.js');
-const { maxTasks, countHeldTasks } = require('./node-pull-entry.js');
+const { maxTasks, countHeldTasks, heldTaskIds, REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
+
+test('held list: finished ids come newest file first, and a limit keeps the newest', (t) => {
+  const { pipelineDir } = setup(t);
+  for (let i = 1; i <= 5; i += 1) {
+    put(pipelineDir, 'blocked', 't' + i, {});
+    fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 't' + i + '.json'), 1000 + i, 1000 + i);
+  }
+  assert.deepEqual(heldTaskIds(pipelineDir, 3), ['t5', 't4', 't3']);
+});
+
+test('held list: working claims come before finished ids, even when the finished id is newer', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'w1', {});
+  fs.utimesSync(path.join(pipelineDir, 'queue', 'adhoc', 'w1.json'), 1000, 1000);
+  put(pipelineDir, 'blocked', 'f1', {});
+  fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 'f1.json'), 9000, 9000);
+  assert.deepEqual(heldTaskIds(pipelineDir), ['w1', 'f1']);
+});
+
+test('held list logs one line only when the list is cut', (t) => {
+  const { pipelineDir } = setup(t);
+  for (let i = 1; i <= 4; i += 1) put(pipelineDir, 'adhoc', 'a' + i, {});
+  const lines = [];
+  const log = (line) => lines.push(line);
+  assert.equal(heldTaskIds(pipelineDir, 2, log).length, 2);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /4/);
+  assert.match(lines[0], /2/);
+  assert.equal(heldTaskIds(pipelineDir, 10, log).length, 4);
+  assert.equal(lines.length, 1);
+});
+
+test('held list: a finished entry whose stat fails stays in the list, after the readable ones', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'ok1', {});
+  put(pipelineDir, 'blocked', 'ok2', {});
+  const dir = path.join(pipelineDir, 'queue', 'blocked');
+  fs.utimesSync(path.join(dir, 'ok1.json'), 1000, 1000);
+  fs.utimesSync(path.join(dir, 'ok2.json'), 2000, 2000);
+  fs.symlinkSync(path.join(dir, 'missing-target'), path.join(dir, 'x.json'));
+  assert.deepEqual(heldTaskIds(pipelineDir), ['ok2', 'ok1', 'x']);
+});
+
+test('heldIds(log, limit) keeps the newest ids, logs the cut line once, and an undefined limit uses the default', (t) => {
+  const { env, pipelineDir } = setup(t);
+  for (let i = 1; i <= 4; i += 1) {
+    put(pipelineDir, 'blocked', 'h' + i, {});
+    fs.utimesSync(path.join(pipelineDir, 'queue', 'blocked', 'h' + i + '.json'), 1000 + i, 1000 + i);
+  }
+  const deps = buildDaemonDeps(env);
+  const lines = [];
+  assert.deepEqual(deps.heldIds((line) => lines.push(line), 2), ['h4', 'h3']);
+  assert.deepEqual(lines, ['held list cut: 4 held ids, sent 2']);
+  assert.equal(deps.heldIds(() => {}).length, 4, 'undefined limit is the default, so 4 ids are not cut');
+});
+
+test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
+  assert.equal(REGISTRY_MAX_HELD_IDS, 5000);
+});
 
 const NODE = 'grimm';
 
@@ -58,6 +118,27 @@ test('ensureRepo throws with the reason on ok:false, on no result, and when no n
   await assert.rejects(() => counting.ensureRepo({ remoteUrl: '' }), /repo name/);
   await assert.rejects(() => counting.ensureRepo(undefined), /repo name/);
   assert.equal(called, 0);
+});
+
+test('isWorkerFree(n) counts n arrivals against the max; isWorkerFree() with no argument is unchanged', (t) => {
+  const { env, pipelineDir } = setup(t, { AGENT_MANAGER_NODE_MAX_TASKS: '3' });
+  put(pipelineDir, 'adhoc', 't1', { leasedTo: NODE });
+  const deps = buildDaemonDeps(env);
+  assert.equal(deps.isWorkerFree(), true, '1 held of 3, no arrivals');
+  assert.equal(deps.isWorkerFree(0), true, 'explicit 0 is the same');
+  assert.equal(deps.isWorkerFree(1), true, '1 held + 1 arriving = 2, below 3');
+  assert.equal(deps.isWorkerFree(2), false, '1 held + 2 arriving = 3, reaches 3');
+  put(pipelineDir, 'adhoc', 't2', { leasedTo: NODE });
+  assert.equal(deps.isWorkerFree(), true, '2 held of 3, no arrivals');
+  assert.equal(deps.isWorkerFree(1), false, '2 held + 1 arriving = 3, reaches 3');
+});
+
+test('a supplied overrides.ensure is used and its promised result is awaited; ok:false still throws', async (t) => {
+  const { env } = setup(t);
+  const awaited = buildDaemonDeps(env, { ensure: () => Promise.resolve({ ok: true, path: '/repos/r' }) });
+  assert.deepEqual(await awaited.ensureRepo({ remoteUrl: 'https://github.com/o/r.git' }), { ok: true, path: '/repos/r' });
+  const failing = buildDaemonDeps(env, { ensure: async () => ({ ok: false, reason: 'boom' }) });
+  await assert.rejects(() => failing.ensureRepo({ remoteUrl: 'https://github.com/o/r.git' }), /boom/);
 });
 
 test('the worker is free on empty or missing queues', (t) => {
@@ -218,10 +299,10 @@ function runDaemon(t, { paused }) {
   });
 }
 
-test('a started daemon makes exactly one claim with body {id} and the bearer token', async (t) => {
+test('a started daemon makes exactly one claim with body {id, inflight: []} (nothing in flight is still said) and the bearer token', async (t) => {
   const seen = await runDaemon(t, { paused: false });
   assert.equal(seen.length, 1);
-  assert.deepEqual(seen[0].body, { id: NODE });
+  assert.deepEqual(seen[0].body, { id: NODE, inflight: [] });
   assert.equal(seen[0].auth, 'Bearer tok');
 });
 
@@ -318,6 +399,41 @@ test('the pause marker keeps the started daemon from claiming at all', async (t)
 // ---- dead duplicates: a leased adhoc/pending record whose name also sits in a sibling queue does not hold a slot ----
 const { isDeadDuplicate } = require('./node-pull-entry.js');
 
+test('countHeldTasks: a leased adhoc record with no claimedAt, whose copy in done/ or node-undeliverable/ has the same createdAt and a claimedAt, is ignored', (t) => {
+  for (const dead of ['done', 'node-undeliverable']) {
+    const { pipelineDir } = setup(t);
+    put(pipelineDir, 'adhoc', 'd1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+    put(pipelineDir, dead, 'd1', { createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-02T00:00:00.000Z' });
+    assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 0, duplicates_ignored: 1 }, dead);
+  }
+});
+
+test('countHeldTasks: a leased adhoc record with a claimedAt later than its done/ copy is counted', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'r1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-03T00:00:00.000Z' });
+  put(pipelineDir, 'done', 'r1', { createdAt: '2026-12-01T00:00:00.000Z', claimedAt: '2026-12-02T00:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+});
+
+test('countHeldTasks: a leased adhoc record with no copy in any terminal folder is counted', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'n1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+});
+
+test('countHeldTasks: a done/ folder with other names is not read, and a malformed file there does not throw', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'adhoc', 'x1', { leasedTo: NODE, createdAt: '2026-12-01T00:00:00.000Z' });
+  const doneDir = path.join(pipelineDir, 'queue', 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  fs.writeFileSync(path.join(doneDir, 'other.json'), '{ not json');
+  const orig = fs.readFileSync;
+  const reads = [];
+  t.mock.method(fs, 'readFileSync', (...args) => { reads.push(String(args[0])); return orig(...args); });
+  assert.deepEqual(countHeldTasks(pipelineDir, NODE), { held_total: 1, held_counted: 1, duplicates_ignored: 0 });
+  assert.equal(reads.some((p) => p.endsWith(path.join('done', 'other.json'))), false);
+});
+
 for (const sib of ['needs-clarification', 'blocked', 'node-sent', 'node-refused', 'node-outbox']) {
   test(`a leased adhoc record also present in ${sib} is a dead duplicate and is not counted`, (t) => {
     const { env, pipelineDir } = setup(t);
@@ -382,13 +498,13 @@ test('grimm-shaped queue: many stale copies and a few live drafts leave the work
   assert.equal(buildDaemonDeps(env).isWorkerFree(), false, 'the eighth live record fills the limit');
 });
 
-test('the same name in done (not a dead-duplicate directory) still counts', (t) => {
+test('a same-named done copy with no timestamps on either side makes the adhoc record a duplicate (not a newer attempt)', (t) => {
   const { pipelineDir } = setup(t);
   put(pipelineDir, 'adhoc', 'dup', { leasedTo: NODE });
   put(pipelineDir, 'done', 'dup', {});
   const { held_counted, duplicates_ignored } = countHeldTasks(pipelineDir, NODE);
-  assert.equal(held_counted, 1);
-  assert.equal(duplicates_ignored, 0);
+  assert.equal(held_counted, 0);
+  assert.equal(duplicates_ignored, 1);
 });
 
 test('a leased drafting record with a same-named needs-clarification file still counts', (t) => {
@@ -463,4 +579,38 @@ test('buildDaemonDeps wires heldIds to the node pipeline dir', () => {
   fs.mkdirSync(path.join(dir, 'queue', 'pending'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'queue', 'pending', 'x1.json'), '{}');
   assert.deepEqual(buildDaemonDeps({ AGENT_MANAGER_PIPELINE_DIR: dir }).heldIds(), ['x1']);
+});
+
+// --- FF-2 of 'Dispatch claims never leak': what the node has in flight and what it ended as blocked ---
+
+test('inFlightTaskIds lists adhoc, pending, drafting/* and node-outbox each once and leaves blocked, sent, refused and clarification out', () => {
+  const { inFlightTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inflight-ids-'));
+  const q = path.join(dir, 'queue');
+  const put = (sub, name) => { fs.mkdirSync(path.join(q, sub), { recursive: true }); fs.writeFileSync(path.join(q, sub, name), '{}'); };
+  put('adhoc', 'a1.json'); put('pending', 'p1.json'); put('adhoc', 'dup.json'); put('node-outbox', 'dup.json'); put(path.join('drafting', 'worker-cloud'), 'd1.json'); put('node-outbox', 'o1.json');
+  put('blocked', 'b1.json'); put('node-sent', 's1.json'); put('node-refused', 'r1.json'); put('needs-clarification', 'n1.json'); put('adhoc', 'notes.txt');
+  assert.deepEqual([...inFlightTaskIds(dir)].sort(), ['a1', 'd1', 'dup', 'o1', 'p1']);
+  assert.deepEqual(inFlightTaskIds(path.join(dir, 'nowhere')), []);
+  assert.equal(inFlightTaskIds(dir, 2).length, 2, 'the limit caps the list');
+});
+
+test('blockedTaskIds lists queue/blocked newest first, ignores non-json files, honours the limit and survives a missing folder', () => {
+  const { blockedTaskIds } = require('./node-pull-entry.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blocked-ids-'));
+  const b = path.join(dir, 'queue', 'blocked');
+  fs.mkdirSync(b, { recursive: true });
+  const put = (name, mtimeSec) => { const p = path.join(b, name); fs.writeFileSync(p, '{}'); fs.utimesSync(p, mtimeSec, mtimeSec); };
+  put('old.json', 1000); put('new.json', 3000); put('mid.json', 2000); put('notes.txt', 4000);
+  assert.deepEqual(blockedTaskIds(dir), ['new', 'mid', 'old']);
+  assert.deepEqual(blockedTaskIds(dir, 2), ['new', 'mid']);
+  assert.deepEqual(blockedTaskIds(path.join(dir, 'nowhere')), []);
+});
+
+test('buildDaemonDeps wires inFlightIds and blockedIds to the node pipeline dir', (t) => {
+  const { env, pipelineDir } = setup(t);
+  put(pipelineDir, 'pending', 'p1', {}); put(pipelineDir, 'blocked', 'b1', {}); put(pipelineDir, 'node-outbox', 'o1', {});
+  const deps = buildDaemonDeps(env);
+  assert.deepEqual([...deps.inFlightIds()].sort(), ['o1', 'p1']);
+  assert.deepEqual(deps.blockedIds(), ['b1']);
 });

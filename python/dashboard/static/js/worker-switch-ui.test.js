@@ -215,3 +215,163 @@ test('click on Turn on with other and an invalid number posts nothing and shows 
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(JSON.parse(calls.fetch[0].init.body), { enabled: true, hours: 36 });
 });
+
+// HUB1316 (2026-12-08): the Restart button on each local lane card.
+test('buildWorkerRestartHtml: a Restart button on a switchable worker lane, none on other cards', () => {
+  const { ctx } = load();
+  const html = vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "idle", pid: 5 }, {})', ctx);
+  assert.match(html, /class="secondary worker-restart-btn" data-instance-id="worker-tuner"/);
+  assert.match(html, /↻ Restart/);
+  assert.doesNotMatch(html, /disabled/);
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "reviewer", switchable: true }, {})', ctx), '');
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-node", switchable: false }, {})', ctx), '');
+  const busy = vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-3090", switchable: true, status: "working" }, {})', ctx);
+  assert.match(busy, /the draft in flight stops now and the task resumes after the restart/);
+});
+
+test('buildWorkerRestartHtml: no Restart button on a script lane (not a local-worker.sh daemon), one on local and cloud lanes', () => {
+  const { ctx } = load();
+  assert.equal(vm.runInContext('buildWorkerRestartHtml({ instanceId: "worker-uiconf", switchable: true, provider: "script" }, {})', ctx), '');
+  for (const provider of ['local', 'cloud']) {
+    assert.match(vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-x", switchable: true, provider: "${provider}", stale: true, processAlive: false }, {})`, ctx), /worker-restart-btn/);
+  }
+});
+
+test('buildWorkerRestartHtml: restarting while the pid is the old one, restarted with the new pid after', () => {
+  const { ctx } = load();
+  const pending = '{ "worker-tuner": { oldPid: 5 } }';
+  const waiting = vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "restarting", pid: 5, daemonPid: 5 }, ${pending})`, ctx);
+  assert.match(waiting, /restarting \(was pid 5\)/);
+  assert.match(waiting, / disabled>/);
+  // right after the click the old heartbeat (old pid, still idle) has not changed yet: still restarting, not restarted
+  const notYet = vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "idle", pid: 5, daemonPid: 5 }, ${pending})`, ctx);
+  assert.match(notYet, /restarting \(was pid 5\)/);
+  const done = vm.runInContext(`buildWorkerRestartHtml({ instanceId: "worker-tuner", switchable: true, status: "idle", pid: 77, daemonPid: 77 }, ${pending})`, ctx);
+  assert.match(done, /restarted: pid 77/);
+  assert.doesNotMatch(done, / disabled>/);
+});
+
+test('restartWorkerLane: POSTs the restart route, remembers the old pid and redraws; a refusal is shown as a toast', async () => {
+  const ok = load({ fetch: async (url, init) => ({ ok: true, status: 200, json: async () => ({ ok: true, pid: 42 }) }) });
+  ok.ctx.fetchLog = [];
+  const res = await vm.runInContext('restartWorkerLane("worker-tuner")', ok.ctx);
+  assert.equal(res, true);
+  assert.equal(vm.runInContext('workerRestartPending["worker-tuner"].oldPid', ok.ctx), 42);
+  assert.equal(ok.calls.renders, 1);
+  const refused = load({ fetch: async () => ({ ok: false, status: 409, json: async () => ({ ok: false, error: 'pid 1 is not local-worker.sh worker-tuner' }) }) });
+  assert.equal(await vm.runInContext('restartWorkerLane("worker-tuner")', refused.ctx), false);
+  assert.match(refused.calls.toasts[0], /is not local-worker.sh worker-tuner/);
+});
+
+// 2026-12-20: the Stop button on a lane card (POST /api/instances/<id>/stop-task), with an inline confirm row and no native dialog.
+const working = '{ instanceId: "worker-3090", status: "working", currentTaskId: "t-1" }';
+
+test('buildWorkerStopHtml: a Stop button only on a working worker lane or the reviewer, none when idle or on other cards', () => {
+  const { ctx } = load();
+  const html = vm.runInContext(`buildWorkerStopHtml(${working}, {})`, ctx);
+  assert.match(html, /class="secondary worker-stop-btn" data-instance-id="worker-3090" data-task-id="t-1"/);
+  assert.match(html, /■ Stop/);
+  assert.match(vm.runInContext('buildWorkerStopHtml({ instanceId: "reviewer", status: "working", currentTaskId: "r-1" }, {})', ctx), /worker-stop-btn/);
+  assert.equal(vm.runInContext('buildWorkerStopHtml({ instanceId: "worker-3090", status: "idle", currentTaskId: null }, {})', ctx), '');
+  assert.equal(vm.runInContext('buildWorkerStopHtml({ instanceId: "worker-3090", status: "idle", currentTaskId: "t-1" }, {})', ctx), '');
+  assert.equal(vm.runInContext('buildWorkerStopHtml({ instanceId: "watchdog", status: "working", currentTaskId: "t-1" }, {})', ctx), '');
+  assert.equal(vm.runInContext('buildWorkerStopHtml(null, {})', ctx), '');
+});
+
+test('buildWorkerStopHtml: the confirm row is inline (stop, stop and archive, cancel); the reviewer has no archive choice; the row wraps for 375 px', () => {
+  const { ctx } = load();
+  const html = vm.runInContext(`buildWorkerStopHtml(${working}, { "worker-3090": { confirm: true, taskId: "t-1" } })`, ctx);
+  assert.match(html, /Stop t-1\?/);
+  assert.match(html, /worker-stop-go" data-instance-id="worker-3090" data-archive="false"/);
+  assert.match(html, /worker-stop-go" data-instance-id="worker-3090" data-archive="true"/);
+  assert.match(html, /worker-stop-cancel/);
+  assert.doesNotMatch(html, /worker-stop-btn/);
+  assert.match(html, /flex-wrap:wrap/);
+  const rev = vm.runInContext('buildWorkerStopHtml({ instanceId: "reviewer", status: "working", currentTaskId: "r-1" }, { reviewer: { confirm: true, taskId: "r-1" } })', ctx);
+  assert.doesNotMatch(rev, /data-archive="true"/);
+  const busy = vm.runInContext(`buildWorkerStopHtml(${working}, { "worker-3090": { confirm: true, busy: true, taskId: "t-1" } })`, ctx);
+  assert.match(busy, /worker-stop-go"[^>]* disabled/);
+});
+
+test('buildWorkerStopHtml: the last answer shows as a note, even after the lane went idle, and is escaped', () => {
+  const { ctx } = load();
+  const html = vm.runInContext('buildWorkerStopHtml({ instanceId: "worker-3090", status: "idle", currentTaskId: null }, { "worker-3090": { msg: "stopped <b>t-1</b>", ok: true } })', ctx);
+  assert.match(html, /badge ok worker-stop-note/);
+  assert.match(html, /stopped &lt;b&gt;t-1&lt;\/b&gt;/);
+  assert.match(vm.runInContext('buildWorkerStopHtml({ instanceId: "worker-3090", status: "idle" }, { "worker-3090": { msg: "Not stopped: x", ok: false } })', ctx), /badge warn worker-stop-note/);
+});
+
+test('stopWorkerLane: POSTs stop-task with the shown task id and the archive choice, shows the answer and redraws', async () => {
+  const seen = [];
+  const { ctx, calls } = load({ fetch: async (url, init) => { seen.push({ url, init }); return { ok: true, status: 200, json: async () => ({ killed: true, taskId: 't-1', message: 'stopped t-1 on worker-3090; the task is back in the queue' }) }; } });
+  vm.runInContext('workerStopUi["worker-3090"] = { confirm: true, taskId: "t-1" }', ctx);
+  const ok = await vm.runInContext('stopWorkerLane("worker-3090", true)', ctx);
+  assert.equal(ok, true);
+  assert.equal(seen[0].url, '/api/instances/worker-3090/stop-task');
+  assert.equal(seen[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(seen[0].init.body), { taskId: 't-1', archive: true });
+  assert.equal(calls.renders, 1);
+  assert.match(calls.toasts[0], /stopped t-1/);
+  const ui = JSON.parse(vm.runInContext('JSON.stringify(workerStopUi["worker-3090"])', ctx));
+  assert.equal(ui.confirm, false);
+  assert.equal(ui.ok, true);
+});
+
+test('stopWorkerLane: killed false (idle lane), a 409 and a network error are shown as not stopped', async () => {
+  const cases = [
+    [async () => ({ ok: true, status: 200, json: async () => ({ killed: false, message: "'worker-3090' has no model call in flight to stop (it is idle)" }) }), /Not stopped: 'worker-3090' has no model call/],
+    [async () => ({ ok: false, status: 409, json: async () => ({ killed: false, message: "'worker-3090' is running t-9, not 't-1' -- nothing was stopped" }) }), /Not stopped: .*running t-9/],
+    [async () => ({ ok: false, status: 404, json: async () => ({ description: 'not a worker lane' }) }), /Not stopped: not a worker lane/],
+    [async () => { throw new Error('offline'); }, /Could not stop worker-3090: offline/],
+  ];
+  for (const [fetchFn, want] of cases) {
+    const { ctx, calls } = load({ fetch: fetchFn });
+    vm.runInContext('workerStopUi["worker-3090"] = { confirm: true, taskId: "t-1" }', ctx);
+    const ok = await vm.runInContext('stopWorkerLane("worker-3090", false)', ctx);
+    assert.equal(ok, false);
+    assert.match(vm.runInContext('workerStopUi["worker-3090"].msg', ctx), want);
+    assert.equal(vm.runInContext('workerStopUi["worker-3090"].ok', ctx), false);
+    assert.equal(calls.renders, 1);
+  }
+});
+
+test('wireWorkerStopButtons: Stop opens the confirm row without a request, Cancel closes it, a go button sends the request; no native dialog is used', async () => {
+  const seen = [];
+  const { ctx, calls } = load({
+    fetch: async (url, init) => { seen.push(url); return { ok: true, status: 200, json: async () => ({ killed: true, message: 'ok' }) }; },
+    confirm: () => { throw new Error('native confirm used'); }, alert: () => { throw new Error('native alert used'); }, prompt: () => { throw new Error('native prompt used'); },
+  });
+  const stop = { dataset: { instanceId: 'worker-3090', taskId: 't-1' }, onclick: null };
+  const cancel = { dataset: { instanceId: 'worker-3090' }, onclick: null };
+  const go = { dataset: { instanceId: 'worker-3090', archive: 'false' }, disabled: false, onclick: null };
+  ctx.__root = { querySelectorAll: (sel) => ({ '.worker-stop-btn': [stop], '.worker-stop-cancel': [cancel], '.worker-stop-go': [go] }[sel] || []) };
+  vm.runInContext('wireWorkerStopButtons(__root)', ctx);
+  stop.onclick({ stopPropagation() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(seen.length, 0);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(workerStopUi["worker-3090"])', ctx)), { confirm: true, taskId: 't-1', msg: '' });
+  cancel.onclick({ stopPropagation() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(vm.runInContext('workerStopUi["worker-3090"].confirm', ctx), false);
+  assert.equal(seen.length, 0);
+  go.onclick({ stopPropagation() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(go.disabled, true);
+  assert.deepEqual(seen, ['/api/instances/worker-3090/stop-task']);
+  assert.ok(calls.renders >= 2);
+});
+
+test('the Workers tab card draws the Stop control beside Restart, and the redraw signature includes its state', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'workers-tab.js'), 'utf8');
+  assert.match(src, /buildWorkerRestartHtml\(inst\) : ''\}\n\s+\$\{typeof buildWorkerStopHtml === 'function' \? buildWorkerStopHtml\(inst\) : ''\}/);
+  assert.match(src, /stop: \(typeof workerStopUi !== 'undefined' \? workerStopUi : null\)/);
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, 'worker-switch-ui.js'), 'utf8'), /\b(confirm|alert|prompt)\(/);
+});
+
+test('wireWorkerSwitchButtons also wires the Stop buttons of the redrawn cards', async () => {
+  const { ctx } = load();
+  const stop = { dataset: { instanceId: 'worker-3090', taskId: 't-1' }, onclick: null };
+  ctx.__root = { querySelectorAll: (sel) => (sel === '.worker-stop-btn' ? [stop] : []) };
+  vm.runInContext('wireWorkerSwitchButtons(__root)', ctx);
+  assert.equal(typeof stop.onclick, 'function');
+});

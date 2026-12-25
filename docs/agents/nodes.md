@@ -13,7 +13,7 @@ A node id is lowercase letters, digits and dashes, at most 31 characters, not st
 
 ## Registering a node
 
-`node src/node-registry.js register grimm --address 192.168.40.83 --cores 4 --ram-gb 15 --gpu "RX 580" --providers claude-haiku,claude-sonnet --cap 3`
+`node src/node-registry.js register grimm --address 192.0.2.40 --cores 4 --ram-gb 15 --gpu "RX 580" --providers claude-haiku,claude-sonnet --cap 3`
 
 It prints `{record, token}` as JSON. Copy the token to the node into a file only that machine's user can read (the heartbeat client reads it from a file, never from the environment or a repository). Running the command again for an existing node updates its details and keeps the token (`token` prints as `null`); add `--rotate` to make a new one. `node src/node-registry.js list` prints every node with its computed status.
 
@@ -40,7 +40,7 @@ After every heartbeat the intake calls `sweepStale`, so a heartbeat from any nod
 
 `node src/node-heartbeat.js` runs on every machine, wok included. One run builds the payload `{id, state: "up", load, freeRamGb, paused, at}` (free RAM is `MemAvailable` from `/proc/meminfo`, which counts reclaimable cache, falling back to `os.freemem()`), POSTs it to the intake and prints one JSON line.
 
-Settings (environment): `AGENT_MANAGER_NODE_ID`, `AGENT_MANAGER_NODE_URL` (the **intake** URL, for example `http://192.168.40.11:7471/heartbeat`, not the dashboard), `AGENT_MANAGER_NODE_TOKEN_FILE` (a file holding the node's token; the token is never read from the environment, never printed or logged, never in a repository), optional `AGENT_MANAGER_NODE_ADDRESS` and `AGENT_MANAGER_NODE_TIMEOUT_MS` (default 5000). Missing settings or an unreadable or empty token file exit 2 so a timer shows the unit as failed.
+Settings (environment): `AGENT_MANAGER_NODE_ID`, `AGENT_MANAGER_NODE_URL` (the **intake** URL, for example `http://192.0.2.30:7471/heartbeat`, not the dashboard), `AGENT_MANAGER_NODE_TOKEN_FILE` (a file holding the node's token; the token is never read from the environment, never printed or logged, never in a repository), optional `AGENT_MANAGER_NODE_ADDRESS` and `AGENT_MANAGER_NODE_TIMEOUT_MS` (default 5000). Missing settings or an unreadable or empty token file exit 2 so a timer shows the unit as failed.
 
 The reply's `globalPause` is applied to this machine's markers: true sets a global pause with source `wok` and a 3 minute expiry that every heartbeat refreshes, so it ends by itself if wok stops answering; false clears the global pause only when its source is `wok`. A global pause set here by anyone else is never overwritten or cleared, and the node pause is never touched. A POST that cannot be made, a non-2xx answer or a reply that is not JSON changes nothing and still exits 0.
 
@@ -53,7 +53,7 @@ Description=Agent Manager node heartbeat
 [Service]
 Type=oneshot
 Environment=AGENT_MANAGER_NODE_ID=grimm
-Environment=AGENT_MANAGER_NODE_URL=http://192.168.40.11:7471/heartbeat
+Environment=AGENT_MANAGER_NODE_URL=http://192.0.2.30:7471/heartbeat
 Environment=AGENT_MANAGER_NODE_TOKEN_FILE=%h/.config/agent-manager/node-token
 ExecStart=/usr/bin/node /path/to/agent-manager/src/node-heartbeat.js
 
@@ -76,7 +76,7 @@ Enable with `systemctl --user enable --now am-node-heartbeat.timer`.
 [Unit]
 Description=Agent Manager node registry intake
 [Service]
-Environment=AGENT_MANAGER_NODES_BIND=192.168.40.11
+Environment=AGENT_MANAGER_NODES_BIND=192.0.2.30
 Environment=AGENT_MANAGER_PIPELINE_DIR=/media/model-cache/github/agent-manager
 Environment=AGENT_MANAGER_NOTIFY_URL=http://<wok tailnet address>:<port>/agentmanager
 ExecStart=/usr/bin/node /media/model-cache/github/agent-manager/src/node-registry-server.js

@@ -29,14 +29,16 @@
 
 const fs = require('fs');
 const path = require('path');
+const { parseEnumEnv } = require('./config.js');
 
 const AUDIT_FILENAME = 'tool-loop-audit.log';
 const DEFAULT_WINDOW_DAYS = 7;
 const EDIT_TOOLS = new Set(['edit_file', 'write_file']);
+const TOOL_LOOP_AUDIT_ALLOWED = ['on', 'off', '0', 'false'];
 
 function isAuditEnabled() {
-  const v = String(process.env.AGENT_MANAGER_TOOL_LOOP_AUDIT || '').trim().toLowerCase();
-  return !(v === 'off' || v === '0' || v === 'false');
+  const v = parseEnumEnv('AGENT_MANAGER_TOOL_LOOP_AUDIT', TOOL_LOOP_AUDIT_ALLOWED, 'on');
+  return v !== 'off' && v !== '0' && v !== 'false';
 }
 
 function auditPath(pipelineDir) {
@@ -130,7 +132,21 @@ function buildTurnEndEntry(ctx, { message, usage, doneReason }, timing) {
 // flake and resampled inside chatTurnWithFlakeRecovery before turn-end is ever logged -- which is exactly what a thought cut
 // off at the token limit looks like, so the audit was blind to it. info: { attempt (1-based), message, usage, doneReason }.
 function buildEmptyAttemptEntry(ctx, { attempt, message, usage, doneReason }) {
-  return { ...buildTurnEndEntry(ctx, { message, usage, doneReason }), attempt: attempt == null ? null : attempt };
+  return { ...buildTurnEndEntry(ctx, { message, usage, doneReason }), attempt: attempt == null ? null : attempt, stopReason: attemptStopReason({ message, doneReason }) };
+}
+
+// stopReason (step 2 of 4): the specific reason this attempt ended, from src/attempt-stop-reason.js. Required lazily:
+// attempt-stop-reason.js requires this module, so a top-level require would read a half-built exports object. Any throw
+// or non-string result is recorded as 'unknown' so the attempt record is still written.
+function attemptStopReason({ message, doneReason }) {
+  try {
+    const { mapAttemptStopReason } = require('./attempt-stop-reason.js');
+    const content = message && typeof message.content === 'string' ? message.content : '';
+    const reason = mapAttemptStopReason({ doneReason, content });
+    return typeof reason === 'string' && reason ? reason : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 // One entry per edit_file/write_file call in `calls` (a slice of runPlanWithTools'

@@ -399,6 +399,7 @@ function renderTaskDetailModal(task) {
   // section and the timeline is the only hint anything ran. Say it explicitly.
   const emptyPlan = !task.planResponse && /plan pass degenerate/i.test(task.blockedReason || '');
   const emptyImpl = !task.implementResponse && /implement pass degenerate/i.test(task.blockedReason || '');
+  if (typeof principlesDetailHtml === 'function') html += principlesDetailHtml(task);
   if (task.planResponse) html += `<div class="field-label">Plan</div><pre>${escapeHtmlBright(task.planResponse)}</pre>`;
   else if (emptyPlan) html += `<div class="field-label">Plan</div><pre class="meta">(the plan pass returned an empty response — nothing was drafted; see Blocked Reason above)</pre>`;
   if (task.implementResponse && !reportShown) html += `<div class="field-label">Implement</div><pre>${escapeHtmlBright(task.implementResponse)}</pre>`;
@@ -533,12 +534,18 @@ async function wireTaskCriticalControl(task) {
       showError('');
       try {
         const res = state.action === 'clear'
-          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+          ? await fetch('/api/critical/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: task.id }) })
           : await fetch('/api/critical', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'task', id: task.id, by: 'operator-ui' }) });
         const data = await res.json().catch(() => ({}));
         if (res.status === 409) { showError(data.error || 'Refused: another task or feature is critical.'); draw(data.current || critical); return; }
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        showToast(state.action === 'clear' ? 'Critical cleared' : 'Critical set: every lane that is on takes this task first', 'info');
+        let message = 'Critical cleared';
+        if (state.action !== 'clear') {
+          // read the list again so the line names the number this task got (1 = oldest)
+          const listed = await fetch('/api/critical').then((r) => r.json()).catch(() => ({}));
+          message = criticalSetMessage(listed.items, task.id);
+        }
+        showToast(message, 'info');
         draw(state.action === 'clear' ? null : (data.state || null));
       } catch (e) {
         showError('Could not change the critical state: ' + e.message);
@@ -592,7 +599,7 @@ function renderDesignDecisionPicker(task) {
   const nc = task.needsClarification;
   let html = `<div class="field-label">⚠ Needs a Human Decision</div>`;
   html += `<div class="meta">The agentic draft investigated this for real and has genuine open questions it shouldn't guess at:</div>`;
-  html += `<div class="grill-session" style="margin-top:8px; white-space:pre-wrap">${escapeHtmlBright(nc.openQuestions || '')}</div>`;
+  html += `<div class="grill-session" style="margin-top:8px; white-space:pre-wrap">${escapeHtmlBright(nc.openQuestions || '')}</div>${typeof NcPriorReasons === 'undefined' ? '' : NcPriorReasons.block(task, escapeHtmlBright)}`;
 
   // Multiple-choice shortcut (2026-08-24, Grimmethy: "build in some multiple choice
   // options into the task log... reduce the friction caused by pausing the pipeline to
@@ -905,8 +912,18 @@ async function openTaskAnywhere(taskId) {
     const task = await fetchJson(`/api/task-anywhere/${encodeURIComponent(taskId)}`);
     renderTaskDetailModal(task);
   } catch (e) {
-    alert('Could not load task details: ' + e.message);
+    showTaskLoadNote(taskId, e);
   }
+}
+
+// A failed load shows its reason inside the task modal (no native alert: on the phone it freezes the page until dismissed).
+function showTaskLoadNote(taskId, e) {
+  const backdrop = document.getElementById('modal-backdrop');
+  const content = document.getElementById('modal-content');
+  if (!backdrop || !content) return;
+  content.innerHTML = `<button class="close" onclick="closeDetail()">&times;</button><h2>${escapeHtml(String(taskId))}</h2>`
+    + `<p class="muted" id="task-load-error">Could not load task details: ${escapeHtml((e && e.message) || String(e))}</p>`;
+  backdrop.classList.add('open');
 }
 
 function closeDetail() {

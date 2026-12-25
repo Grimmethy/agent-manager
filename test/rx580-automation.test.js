@@ -1,199 +1,183 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
-const { describe, it, before, after, afterEach } = require('node:test');
+const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const path = require('path');
 const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
 
-const {
-  onLimitStatusChange,
-  enableRx580,
-  disableRx580,
-  isRx580Enabled,
-  setManualOverride,
-  resetState,
-  HYSTERESIS_MS,
-} = require('../src/rx580-automation.js');
+const { check, LANE_ID } = require('../src/rx580-automation.js');
+const { setDisabled, isSwitchedOff } = require('../src/worker-switch.js');
 
-// Test helpers
-function createSandbox() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rx580-test-'));
-  const lanesPath = path.join(dir, 'lanes.json');
-  // Start with an empty registry (no rx580 lane).
-  fs.writeFileSync(lanesPath, JSON.stringify([]));
-  const env = { AGENT_MANAGER_LANES_PATH: lanesPath };
-  return { dir, lanesPath, env, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+const SCRIPT = path.join(__dirname, '..', 'src', 'rx580-automation.js');
+const NOW = Date.parse('2026-12-24T12:00:00Z');
+const WEEK_RESET = new Date(NOW + 3 * 24 * 3600 * 1000).toISOString();
+const PAST_RESET = new Date(NOW - 3600 * 1000).toISOString();
+
+// A temp gateway folder, a temp marker folder and the env that points the code at them. Never the live lane.
+function withSandbox(fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rx580-test-'));
+  const gw = path.join(root, 'cloud-providers');
+  const sw = path.join(root, 'disabled-workers');
+  fs.mkdirSync(gw, { recursive: true });
+  fs.mkdirSync(sw, { recursive: true });
+  const env = { HOME: root, RX580_GATEWAY_STATE_DIR: gw, AGENT_MANAGER_DISABLED_WORKERS_DIR: sw };
+  try {
+    return fn({ root, gw, sw, env });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
-function makeRegistry(env, entries) {
-  const lanesPath = env.AGENT_MANAGER_LANES_PATH;
-  fs.writeFileSync(lanesPath, JSON.stringify(entries, null, 2));
+function limitFile(sb, gwName, data) {
+  const dir = path.join(sb.gw, gwName);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'plan-limit.json'), typeof data === 'string' ? data : JSON.stringify(data));
 }
 
-function nowAt(offsetMs) {
-  return Date.now() + offsetMs;
+function laneOn(sb) {
+  return !isSwitchedOff(LANE_ID, sb.env, NOW);
 }
 
-describe('RX 580 automation', () => {
-  let sandbox;
+function stateExists(sb) {
+  return fs.existsSync(path.join(sb.gw, 'rx580-on-limit.json'));
+}
 
-  before(() => {
-    resetState();
-  });
+// Makes the marker path a directory: the lane then reads as off, and removing it fails, so the switch on fails.
+function blockSwitch(sb) {
+  const marker = path.join(sb.sw, LANE_ID);
+  fs.rmSync(marker, { force: true });
+  fs.mkdirSync(marker);
+}
 
-  afterEach(() => {
-    resetState();
-    if (sandbox) {
-      sandbox.cleanup();
-      sandbox = null;
+function unblockSwitch(sb) {
+  fs.rmSync(path.join(sb.sw, LANE_ID), { recursive: true, force: true });
+  setDisabled(LANE_ID, true, sb.env);
+}
+
+describe('rx580 automation', () => {
+  it('a weekly limit with a future reset switches worker-rx580 on once', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+    assert.equal(check(sb.env, NOW).action, 'switched-on');
+    assert.equal(laneOn(sb), true);
+    assert.equal(stateExists(sb), true);
+    assert.equal(check(sb.env, NOW + 60e3).action, 'none', 'second run changes nothing');
+    assert.equal(laneOn(sb), true);
+  }));
+
+  it('a five-hour, past, missing, unreadable or malformed limit does not switch the lane on', () => {
+    const cases = {
+      'five-hour window': (sb) => limitFile(sb, 'gw1', { window: 'five-hour', resetsAt: WEEK_RESET }),
+      'past reset': (sb) => limitFile(sb, 'gw1', { window: 'weekly', resetsAt: PAST_RESET }),
+      'missing file': () => {},
+      'unreadable file': (sb) => fs.mkdirSync(path.join(sb.gw, 'gw1', 'plan-limit.json'), { recursive: true }),
+      'malformed file': (sb) => limitFile(sb, 'gw1', 'not json'),
+    };
+    for (const [name, setup] of Object.entries(cases)) {
+      withSandbox((sb) => {
+        setDisabled(LANE_ID, true, sb.env);
+        setup(sb);
+        assert.equal(check(sb.env, NOW).action, 'none', name);
+        assert.equal(laneOn(sb), false, `${name} must not switch on`);
+        assert.equal(stateExists(sb), false, name);
+      });
     }
   });
 
-  it('turns on rx580 when limit starts (after hysteresis)', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // Simulate limit status held for 6 minutes (past hysteresis).
-    // First call: status changes to 'limited' (starts hysteresis timer).
-    onLimitStatusChange('limited', sandbox.env, t0);
-    // Second call: status still 'limited' after 6 minutes (hysteresis passes).
-    const acted = onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-
-    assert.equal(acted, true, 'automation should have acted');
-    assert.equal(isRx580Enabled(sandbox.env), true, 'rx580 should be enabled');
+  it('when the limit ends the lane goes off only if the automation switched it on', () => {
+    withSandbox((sb) => {
+      setDisabled(LANE_ID, true, sb.env);
+      limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+      check(sb.env, NOW);
+      assert.equal(laneOn(sb), true);
+      limitFile(sb, 'gw1', { window: 'weekly', resetsAt: PAST_RESET });
+      assert.equal(check(sb.env, NOW).action, 'switched-off');
+      assert.equal(laneOn(sb), false);
+      assert.equal(stateExists(sb), false);
+    });
+    withSandbox((sb) => {
+      // A person switched the lane on by hand: it is left on when the limit ends.
+      limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+      assert.equal(check(sb.env, NOW).action, 'none');
+      assert.equal(laneOn(sb), true);
+      limitFile(sb, 'gw1', { window: 'weekly', resetsAt: PAST_RESET });
+      assert.equal(check(sb.env, NOW).action, 'none');
+      assert.equal(laneOn(sb), true, 'a lane a person switched on is left alone');
+    });
   });
 
-  it('turns off rx580 when limit clears (after hysteresis)', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
+  it('a lane switched off by hand during the limit stays off', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+    check(sb.env, NOW);
+    assert.equal(laneOn(sb), true);
+    setDisabled(LANE_ID, true, sb.env); // the owner switches it off by hand
+    assert.equal(check(sb.env, NOW + 60e3).action, 'none');
+    assert.equal(laneOn(sb), false, 'still limited: not switched on again');
+    assert.equal(stateExists(sb), true);
+  }));
 
-    // First, enable rx580 via automation (cloud limited).
-    // Two calls: first starts hysteresis, second (6 min later) acts.
-    onLimitStatusChange('limited', sandbox.env, t0);
-    onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-    assert.equal(isRx580Enabled(sandbox.env), true, 'rx580 should be enabled');
+  it('a failing switch throws, records nothing, and the next run tries again', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+    blockSwitch(sb);
+    assert.throws(() => check(sb.env, NOW));
+    assert.equal(stateExists(sb), false, 'nothing recorded after a failed switch');
+    unblockSwitch(sb);
+    assert.equal(check(sb.env, NOW).action, 'switched-on');
+    assert.equal(laneOn(sb), true);
+    assert.equal(stateExists(sb), true);
+  }));
 
-    // Now, clear the limit (held for 6 minutes).
-    // Two calls: first starts hysteresis, second (6 min later) acts.
-    const t1 = t0 + 12 * 60 * 1000;
-    onLimitStatusChange('clear', sandbox.env, t1);
-    const acted = onLimitStatusChange('clear', sandbox.env, t1 + 6 * 60 * 1000);
+  it('the command exits 1 on a failed switch and 0 on the retry', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+    const cliEnv = { ...process.env, ...sb.env };
+    blockSwitch(sb);
+    const failed = spawnSync(process.execPath, [SCRIPT, 'check'], { env: cliEnv, encoding: 'utf8' });
+    assert.equal(failed.status, 1);
+    assert.ok(failed.stderr.includes('rx580-automation'), failed.stderr);
+    unblockSwitch(sb);
+    const ok = spawnSync(process.execPath, [SCRIPT, 'check'], { env: cliEnv, encoding: 'utf8' });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout).action, 'switched-on');
+  }));
 
-    assert.equal(acted, true, 'automation should have acted');
-    assert.equal(isRx580Enabled(sandbox.env), false, 'rx580 should be disabled');
+  it('an unreadable record throws and changes nothing', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    limitFile(sb, 'gw1', { window: 'weekly', resetsAt: WEEK_RESET });
+    fs.writeFileSync(path.join(sb.gw, 'rx580-on-limit.json'), 'not json');
+    assert.throws(() => check(sb.env, NOW), /malformed/);
+    assert.equal(laneOn(sb), false);
+  }));
+
+  it('a gateway state folder that does not exist is not a limit: the lane stays off and nothing is written', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    const env = { ...sb.env, RX580_GATEWAY_STATE_DIR: path.join(sb.root, 'no-such-gateway-folder') };
+    assert.equal(check(env, NOW).action, 'none');
+    assert.equal(isSwitchedOff(LANE_ID, env, NOW), true, 'lane stays off');
+    assert.equal(fs.existsSync(path.join(env.RX580_GATEWAY_STATE_DIR, 'rx580-on-limit.json')), false, 'no state file written');
+  }));
+
+  it('the systemd units watch gw1 to gw14 and retry the check on failure', () => {
+    const dir = path.join(__dirname, '..', 'scripts', 'systemd');
+    const pathUnit = fs.readFileSync(path.join(dir, 'rx580-on-limit.path'), 'utf8');
+    for (let n = 1; n <= 14; n++) {
+      assert.ok(pathUnit.includes(`PathChanged=%h/.local/state/cloud-providers/gw${n}/plan-limit.json`), `gw${n}`);
+    }
+    assert.ok(pathUnit.includes('Unit=rx580-on-limit.service'));
+    const service = fs.readFileSync(path.join(dir, 'rx580-on-limit.service'), 'utf8');
+    assert.ok(service.includes('ExecStart=/usr/bin/env node src/rx580-automation.js check'));
+    assert.ok(service.includes('Restart=on-failure'));
+    assert.ok(service.includes('Type=oneshot'));
   });
 
-  it('does not toggle on brief blip', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // Rapidly flip status: limited → clear → limited, each for only 3 minutes.
-    onLimitStatusChange('limited', sandbox.env, t0 + 3 * 60 * 1000);
-    onLimitStatusChange('clear', sandbox.env, t0 + 4 * 60 * 1000);
-    onLimitStatusChange('limited', sandbox.env, t0 + 5 * 60 * 1000);
-
-    // rx580 should never have been touched.
-    assert.equal(isRx580Enabled(sandbox.env), false, 'rx580 should still be disabled');
-  });
-
-  it('respects manual switch off', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // Enable rx580 via automation (cloud limited, held for 6 minutes).
-    onLimitStatusChange('limited', sandbox.env, t0);
-    onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-    assert.equal(isRx580Enabled(sandbox.env), true, 'rx580 should be enabled');
-
-    // Owner manually disables rx580.
-    disableRx580(sandbox.env);
-    assert.equal(isRx580Enabled(sandbox.env), false);
-
-    // Cloud clears (held for 6 minutes). Automation should NOT re-enable
-    // because it didn't turn rx580 on (owner did), and automation only
-    // disables what it enabled.
-    onLimitStatusChange('clear', sandbox.env, t0 + 12 * 60 * 1000);
-    const acted = onLimitStatusChange('clear', sandbox.env, t0 + 18 * 60 * 1000);
-
-    assert.equal(acted, false, 'automation should not have acted');
-    assert.equal(isRx580Enabled(sandbox.env), false, 'rx580 should stay off');
-  });
-
-  it('does not re-enable manually switched-off rx580 when limit starts', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // Owner manually disables rx580 (before any cloud event).
-    // Start with rx580 enabled, then disable it.
-    enableRx580(sandbox.env);
-    assert.equal(isRx580Enabled(sandbox.env), true);
-    disableRx580(sandbox.env);
-    assert.equal(isRx580Enabled(sandbox.env), false);
-
-    // Cloud becomes limited. Automation should NOT re-enable (owner's choice).
-    const acted = onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-
-    // Note: this test expects the automation to respect the manual override.
-    // However, the current implementation doesn't track manual overrides
-    // automatically. The caller must invoke setManualOverride(true) when
-    // they detect a manual change. For this test, we'll verify the behavior
-    // with the manual override flag.
-    // Actually, let's test the scenario where the caller DOES set the flag.
-  });
-
-  it('respects manual override flag when limit starts', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // Owner manually disables rx580 and sets manual override.
-    enableRx580(sandbox.env);
-    disableRx580(sandbox.env);
-    setManualOverride(true);
-    assert.equal(isRx580Enabled(sandbox.env), false);
-
-    // Cloud becomes limited. Automation should NOT re-enable.
-    const acted = onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-
-    assert.equal(acted, false, 'automation should not have acted');
-    assert.equal(isRx580Enabled(sandbox.env), false, 'rx580 should stay off');
-  });
-
-  it('ignores repeated status (no-op)', () => {
-    sandbox = createSandbox();
-    const t0 = Date.now();
-
-    // First call: status changes from null to 'limited' (starts hysteresis).
-    const acted1 = onLimitStatusChange('limited', sandbox.env, t0);
-    assert.equal(acted1, false, 'first call should not act (hysteresis)');
-
-    // Second call: same status 'limited' after 6 minutes (hysteresis passes, acts).
-    const acted2 = onLimitStatusChange('limited', sandbox.env, t0 + 6 * 60 * 1000);
-    assert.equal(acted2, true, 'second call should act (hysteresis passed)');
-
-    // Third call: same status 'limited' again (already acted, no-op).
-    const acted3 = onLimitStatusChange('limited', sandbox.env, t0 + 7 * 60 * 1000);
-    assert.equal(acted3, false, 'repeated status after acting should be ignored');
-  });
-
-  it('enableRx580 creates entry if missing', () => {
-    sandbox = createSandbox();
-    // Registry is empty (no rx580 lane).
-    assert.equal(enableRx580(sandbox.env), true);
-    assert.equal(isRx580Enabled(sandbox.env), true);
-
-    // Verify the entry structure.
-    const entries = JSON.parse(fs.readFileSync(sandbox.lanesPath, 'utf8'));
-    const rx580 = entries.find(e => e.gpu === 'rx580');
-    assert.ok(rx580, 'rx580 entry should exist');
-    assert.equal(rx580.enabled, true);
-    assert.equal(rx580.ollamaUrl, 'http://localhost:11434');
-  });
-
-  it('disableRx580 is safe when lane missing', () => {
-    sandbox = createSandbox();
-    // Registry is empty.
-    const acted = disableRx580(sandbox.env);
-    assert.equal(acted, false, 'should return false when lane missing');
+  it('the automation no longer writes lanes.json or keeps in-memory state', () => {
+    const src = fs.readFileSync(SCRIPT, 'utf8');
+    assert.equal(src.includes('lanes.json'), false);
+    assert.equal(src.includes('AGENT_MANAGER_LANES_PATH'), false);
   });
 });

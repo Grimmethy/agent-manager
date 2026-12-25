@@ -1,25 +1,31 @@
 // CLI bridge between the Flask Failures tab and the FF-1 reader.
 // Read (default): prints one JSON line {rows, resolved, grillModels} from readFailureReport({ days }) and readMarks() (FF-3 added grillModels; a reader that
 // returns a plain row array, as the tests inject, gives {rows, resolved}).
+// Drafting model (FF-5): --drafting-model [--from YYYY-MM-DD] [--to YYYY-MM-DD] prints {from, to, models, turnsSource, turnsError} from readDraftingReport; with --cache <file> --lock <file>
+// it writes that body (or {error}) to the cache file and removes the lock, as --refresh does.
 // Write (--write-mark <cause>): reads {note, fixTaskId} as JSON from stdin and records the mark.
 // Exit codes: 0 ok, 2 invalid input (unknown cause or bad JSON), 1 unexpected error.
 'use strict';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { readFailureReport } = require('./failure-reader');
+const { readFailureReport, readDraftingReport } = require('./failure-reader');
 const { readMarks, writeMark, DEFAULT_MARKS_PATH } = require('./failures-resolved');
 
 const DEFAULT_CACHE_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.json');
 const DEFAULT_LOCK_PATH = path.join(os.homedir(), '.local', 'state', 'agent-manager', 'failures-cache.lock');
 
 function parseArgs(argv) {
-  const args = { days: 7, writeMark: null, refresh: false, lock: null };
+  const args = { days: 7, writeMark: null, refresh: false, lock: null, draftingModel: false, from: '', to: '', cache: null };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--days') args.days = Number(argv[++i]);
     else if (argv[i] === '--write-mark') args.writeMark = argv[++i];
     else if (argv[i] === '--refresh') args.refresh = true;
     else if (argv[i] === '--lock') args.lock = argv[++i];
+    else if (argv[i] === '--drafting-model') args.draftingModel = true;
+    else if (argv[i] === '--from') args.from = argv[++i] || '';
+    else if (argv[i] === '--to') args.to = argv[++i] || '';
+    else if (argv[i] === '--cache') args.cache = argv[++i];
   }
   return args;
 }
@@ -40,8 +46,34 @@ function readStdin() {
   });
 }
 
-async function run(argv, { readFailures: read = readFailureReport, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock } = {}) {
+async function runDrafting(args, { readDrafting, clock }) {
+  const computedAt = new Date((clock || Date.now)()).toISOString();
+  const lockPath = args.cache ? (args.lock || null) : null;
+  if (lockPath) fs.writeFileSync(lockPath, '');
+  let result;
+  let body;
+  try {
+    body = { computedAt, ...(await readDrafting({ from: args.from, to: args.to })) };
+    result = { exitCode: 0, stdout: JSON.stringify(body) };
+  } catch (e) {
+    body = { computedAt, error: e.message };
+    result = { exitCode: /^invalid |is after to/.test(e.message) ? 2 : 1, stdout: JSON.stringify({ error: e.message }) };
+  }
+  if (args.cache) {
+    try {
+      fs.mkdirSync(path.dirname(args.cache), { recursive: true });
+      const tmpPath = args.cache + '.tmp.' + process.pid;
+      fs.writeFileSync(tmpPath, JSON.stringify(body));
+      fs.renameSync(tmpPath, args.cache);
+    } catch (e) { result = { exitCode: 1, stdout: JSON.stringify({ error: e.message }) }; }
+    if (lockPath) { try { fs.unlinkSync(lockPath); } catch {} }
+  }
+  return result;
+}
+
+async function run(argv, { readFailures: read = readFailureReport, marksPath = DEFAULT_MARKS_PATH, readInput = readStdin, cachePath, clock, readDrafting = readDraftingReport } = {}) {
   const args = parseArgs(argv);
+  if (args.draftingModel) return runDrafting(args, { readDrafting, clock });
   if (args.writeMark !== null && args.writeMark !== undefined) {
     let body;
     try { body = JSON.parse((await readInput()) || 'null') || {}; } catch { return { exitCode: 2, stdout: JSON.stringify({ error: 'stdin must be a JSON object' }) }; }

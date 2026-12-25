@@ -23,7 +23,7 @@ const { isArchivedDirName } = require('./lib/archived-dirs.js');
 // invisible to grounding -- PF-Client-Portal's `backend-storage` volume (in docker-compose.yml)
 // "did not appear in this repo", and a task's premise was declared false. Deliberately NOT
 // .json/.html/.css: data and markup files are large-and-noisy and would eat the match budget.
-const MATCH_EXTENSIONS = ['.js', '.jsx', '.ts', '.tsx', '.py', '.sh', '.ps1', '.md', '.yml', '.yaml', '.toml', '.conf', '.example', '.sql'];
+const MATCH_EXTENSIONS = ['.js', '.jsx', '.ts', '.tsx', '.rs', '.py', '.sh', '.ps1', '.md', '.yml', '.yaml', '.toml', '.conf', '.example', '.sql'];
 const MATCH_BASENAMES = ['Dockerfile', 'Makefile'];
 const MAX_MATCHES = 20;
 // With context lines each hit is several lines, so fewer of them before the payload gets
@@ -101,7 +101,7 @@ function resolvePrimaryDirs(repoRoot, allowedDirs, dir) {
 // PF-Client-Portal: plan grounding cited hits from a .venv), burning the match budget on noise.
 const GREP_SKIP_DIRS = new Set([
   'node_modules', '.git', 'queue',
-  '.venv', 'venv', '__pycache__', 'dist', 'build', 'coverage', '.next', '.agent-manager-cache', 'graphify-out',
+  '.venv', 'venv', '__pycache__', 'dist', 'build', 'coverage', '.next', '.agent-manager-cache', 'graphify-out', 'target',
 ]);
 
 function grepCodebase({ query, dir, root, contextLines }) {

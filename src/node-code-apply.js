@@ -13,6 +13,9 @@ const { refresh } = require('./node-code-refresh');
 const IMPORT_SCRIPT = path.join(__dirname, '..', 'scripts', 'import-repo-bundle.sh');
 const IMPORT_TIMEOUT_MS = 120000;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+// Builds every latest.json validation message: one literal prefix, so the wording stays in one place.
+function applyCodeMessage(detail) { return 'applyCode: latest.json ' + detail; }
 const DEFAULT_REPO = 'agent-manager';
 
 // Default run: stdout of a command, no shell.
@@ -33,20 +36,20 @@ function readLatest(inDir, repo = DEFAULT_REPO) {
   try {
     latest = JSON.parse(fs.readFileSync(path.join(inDir, 'latest.json'), 'utf8'));
   } catch (e) {
-    throw new Error(`applyCode: latest.json missing or unparsable in ${inDir}: ${e.message}`);
+    throw new Error(applyCodeMessage(`missing or unparsable in ${inDir}: ${e.message}`));
   }
-  if (!latest || typeof latest !== 'object') throw new Error('applyCode: latest.json is not an object');
+  if (!latest || typeof latest !== 'object') throw new Error(applyCodeMessage('is not an object'));
   let entry = latest;
   if (Array.isArray(latest)) {
     entry = latest.find((item) => item && typeof item === 'object' && item.repo === repo);
   } else if (repo !== DEFAULT_REPO) {
     entry = null;
   }
-  if (!entry) throw new Error(`applyCode: latest.json has no entry for ${repo}`);
+  if (!entry) throw new Error(applyCodeMessage(`has no entry for ${repo}`));
   const { sha, bundle, branch } = entry;
-  if (typeof sha !== 'string' || !SHA_PATTERN.test(sha)) throw new Error('applyCode: latest.json sha must be 40 lowercase hex');
+  if (typeof sha !== 'string' || !SHA_PATTERN.test(sha)) throw new Error(applyCodeMessage('sha must be 40 lowercase hex'));
   if (typeof bundle !== 'string' || !bundle || bundle.includes('/') || bundle.includes('..')) {
-    throw new Error('applyCode: latest.json bundle must be a plain file name');
+    throw new Error(applyCodeMessage('bundle must be a plain file name'));
   }
   return { sha, bundle, branch };
 }

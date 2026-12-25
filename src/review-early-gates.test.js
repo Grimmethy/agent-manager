@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The early deterministic gates moved out of runReview (roadmap P6.3a). The review-task tests cover each gate's behaviour; these tests cover what the move can
 // break silently: each gate directly, the order of runEarlyGates, and the call site handing the validator its secondBrainDir and repoRoot.

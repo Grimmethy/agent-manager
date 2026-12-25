@@ -19,6 +19,9 @@ _lock = threading.Lock()
 _state = {"cache": {}, "thread": None}  # cache: real repo root -> {"at": epoch, "branches": [...], "error": str|None}
 _queue = []  # project dicts waiting for a scan, front = next (guarded by _lock)
 _current = {"root": None}  # real repo root the scan thread is working on right now (guarded by _lock)
+_requested = {}  # real repo root -> how many scan_one_now asks were made (guarded by _lock)
+_served = {}  # real repo root -> the _requested count the last finished scan started with (guarded by _lock)
+_scan_done = threading.Condition(_lock)  # notified whenever a scan result is stored in _served
 
 # Per-project scan timeout: a single project's git fetch + per-branch work must finish within this window
 # or the project is marked errored and the queue keeps moving. Default 30 s (enough for a healthy repo on
@@ -117,15 +120,16 @@ def _pop_next():
         return p
 
 
-def _scan_bounded(repo_root, pipeline_dir):
+def _scan_bounded(repo_root, pipeline_dir, on_late=None):
     """Run one project's scan with a timeout. Returns (branches, error) tuple.
 
-    On timeout or exception, returns ([], error_string) so the queue keeps moving. The
-    background thread for a timed-out scan is daemon and will be reaped by the interpreter;
-    we do not wait for it. This is intentional: a stuck git fetch must not block the whole
-    tab. The project will be retried at the next TTL."""
+    On timeout or exception, returns ([], error_string) so the queue keeps moving: a stuck git
+    fetch must not block the whole tab. The thread of a timed-out scan is not stopped; when it
+    finishes after all, on_late(branches, error) is called once with its result, on that thread."""
     import app
     result = {"branches": None, "error": None}
+    handover = threading.Lock()
+    timed_out = {"yes": False}
 
     def _target():
         try:
@@ -137,19 +141,46 @@ def _scan_bounded(repo_root, pipeline_dir):
         except Exception as e:  # noqa: BLE001
             result["branches"] = []
             result["error"] = f"{type(e).__name__}: {e}"
+        with handover:
+            result["finished"] = True
+            late = timed_out["yes"]
+        if late and on_late:
+            on_late(result["branches"], result["error"])
 
     t = threading.Thread(target=_target, daemon=True)
     t.start()
     t.join(timeout=BRANCH_SCAN_TIMEOUT_S)
-    if t.is_alive():
-        return [], f"Scan timed out after {BRANCH_SCAN_TIMEOUT_S}s"
+    with handover:
+        if not result.get("finished"):
+            timed_out["yes"] = True
+            return [], f"Scan timed out after {BRANCH_SCAN_TIMEOUT_S}s"
     return result["branches"], result["error"]
+
+
+def _store_late_scan(project, started_at, branches, err):
+    """The result of a scan that finished after its timeout. Stored unless it failed or a newer scan has stored its own list meanwhile. `at` is the scan's start, so
+    the list is as old as it really is."""
+    import event_stream
+    root = project["repoRoot"]
+    if err:
+        return
+    with _lock:
+        entry = _state["cache"].get(root) or {}
+        if entry.get("startedAt", 0.0) > started_at:
+            return
+        _state["cache"][root] = {
+            "at": min(entry.get("at", started_at), started_at), "branches": branches, "error": None,
+            "pipelineDir": project["pipelineDir"], "startedAt": started_at, "finishedAt": time.time(),
+        }
+    if event_stream.digest(branches) != event_stream.digest(entry.get("branches")):
+        event_stream.announce("branch-list-changed", project=root)
 
 
 def _refresh_stale(projects=None):
     """Background thread body: drain the queue, recomputing one project at a time until it is empty. Optional `projects` are enqueued first. The thread slot is cleared in the
     same lock hold that finds the queue empty, so a request that enqueues meanwhile either lands in this drain or starts a new thread. A failure stamps the entry anyway
-    (keeping any previous list) so a broken repo is retried at the next TTL, not on every request."""
+    (keeping any previous list, with the error beside it) so a broken repo is retried at the next TTL, not on every request. A scan that only ran past its timeout
+    replaces that entry when it finishes (_store_late_scan)."""
     import event_stream
     me = threading.current_thread()
     if projects:
@@ -157,19 +188,28 @@ def _refresh_stale(projects=None):
             _enqueue_locked(projects)
     try:
         for p in iter(_pop_next, None):
+            with _lock:
+                started = _requested.get(p["repoRoot"], 0)
             started_at = time.time()
-            branches, err = _scan_bounded(p["repoRoot"], p["pipelineDir"])
+            branches, err = _scan_bounded(p["repoRoot"], p["pipelineDir"],
+                                          on_late=lambda b, e, p=p, at=started_at: _store_late_scan(p, at, b, e))
             if err:
                 print(f"[branches] project {p['label']} failed (non-fatal): {err}", file=sys.stderr)
             with _lock:
                 previous = _state["cache"].get(p["repoRoot"]) or {}
-                _state["cache"][p["repoRoot"]] = {
-                    "at": time.time(),
-                    "branches": branches,
-                    "error": err,
-                    "startedAt": started_at,
-                    "finishedAt": time.time(),
-                }
+                if err:
+                    branches = previous.get("branches") or []  # a failed scan knows nothing about the branches: the last good list stays, the error beside it
+                if not (err and previous.get("startedAt") == started_at):  # else the late result of this very scan is stored already
+                    _state["cache"][p["repoRoot"]] = {
+                        "at": time.time(),
+                        "branches": branches,
+                        "error": err,
+                        "pipelineDir": p["pipelineDir"],
+                        "startedAt": started_at,
+                        "finishedAt": time.time(),
+                    }
+                _served[p["repoRoot"]] = started
+                _scan_done.notify_all()
                 _current["root"] = None
             if event_stream.digest(branches) != event_stream.digest(previous.get("branches")):
                 event_stream.announce("branch-list-changed", project=p["repoRoot"])
@@ -281,7 +321,7 @@ def scan_one_now(project_root_or_label):
     """Scan one project immediately, ahead of the queue. Used by the /scan-project route.
 
     Takes either a label or a repo root. Returns the cached entry (branches + error) for that project
-    after the scan completes (blocking up to BRANCH_SCAN_TIMEOUT_S). If the project is not registered,
+    after a scan that started after this call completes (waits up to BRANCH_SCAN_TIMEOUT_S + 0.5 s, queue time included). If the project is not registered,
     returns (None, "unknown project").
     """
     real = None
@@ -295,25 +335,37 @@ def scan_one_now(project_root_or_label):
     # Enqueue at front and wait for it
     project = next(p for p in registered_projects(None) if p["repoRoot"] == real)
     with _lock:
-        _enqueue_locked([project], front_root=real)
+        _requested[real] = _requested.get(real, 0) + 1
+        target = _requested[real]
+        # Front of the queue even when this root is being scanned right now: that scan started before this request, so it cannot satisfy it.
+        _queue[:] = [q for q in _queue if q["repoRoot"] != real]
+        _queue.insert(0, project)
         _ensure_thread_locked()
 
-    # Wait for this specific project to finish (or timeout)
-    deadline = time.time() + BRANCH_SCAN_TIMEOUT_S
-    while time.time() < deadline:
-        with _lock:
-            entry = _state["cache"].get(real)
-            if entry and (entry.get("branches") or entry.get("error")):
-                return entry, None
-        time.sleep(0.05)
-
-    # Timed out waiting for the queue to reach this project
+    # Wait until a scan that started after this call has stored its result (or the bound runs out).
+    # The bound includes time queued behind other roots; the +0.5 s lets the worker's own timeout write land first.
+    deadline = time.monotonic() + BRANCH_SCAN_TIMEOUT_S + 0.5
+    with _scan_done:
+        while _served.get(real, 0) < target:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            _scan_done.wait(remaining)
+        served = _served.get(real, 0) >= target
     with _lock:
         entry = _state["cache"].get(real) or {}
-    return entry, entry.get("error") or f"Scan timed out waiting in queue"
+    if served:
+        return entry, entry.get("error")
+    return entry, f"Scan did not finish within {BRANCH_SCAN_TIMEOUT_S}s"
 
 
 def combined_branches(active_branches, active_root):
+    """(rows, pending project labels): combined_branches_with_notices without the notices. Kept so callers that have not moved to the 3-tuple keep their contract."""
+    rows, pending, _notices = combined_branches_with_notices(active_branches, active_root)
+    return rows, pending
+
+
+def combined_branches_with_notices(active_branches, active_root):
     """Active project's branches first (their existing order), then each other project's, projects A-Z and oldest push first within one. Every row is a copy carrying a
     `project` tag, so the cached lists are never mutated. Returns (rows, pending project labels)."""
     projects = registered_projects(active_root)
@@ -331,7 +383,15 @@ def combined_branches(active_branches, active_root):
     for p, branches in sorted(others, key=lambda pb: pb[0]["label"].lower()):
         tag = project_tag(p)
         rows.extend({**b, "project": tag} for b in sorted(branches, key=lambda b: b.get("pushedAt") or ""))
-    return rows, pending
+    # One notice per other project whose last scan failed. Its rows are already absent above; the notice says why, instead of dropping it silently.
+    with _lock:
+        cache_now = dict(_state["cache"])
+    notices = [
+        {"projectId": p["repoRoot"], "message": (cache_now.get(p["repoRoot"]) or {}).get("error")}
+        for p in sorted((p for p in projects if not p["active"]), key=lambda p: p["label"].lower())
+        if (cache_now.get(p["repoRoot"]) or {}).get("error")
+    ]
+    return rows, pending, notices
 
 
 def resolve_scope(project_root, active_root):
@@ -393,7 +453,7 @@ def refresh_branches(scope):
     rows = app._list_unmerged_branches_uncached(force_fetch=True, repo_root=scope["repoRoot"], pipeline_dir=scope["pipelineDir"],
                                                 fetch_timeout=app._ACTION_FETCH_TIMEOUT_SECONDS)
     with _lock:
-        _state["cache"][scope["repoRoot"]] = {"at": time.time(), "branches": rows, "error": None}
+        _state["cache"][scope["repoRoot"]] = {"at": time.time(), "branches": rows, "error": None, "pipelineDir": scope["pipelineDir"]}
     return rows
 
 
@@ -417,15 +477,25 @@ def patch_verdict_cache(scope, branch, verdict, reasons, head_sha, record=None):
     background refresh redoes it. Merge/discard still call after_action() because a card can disappear.
 
     Returns None on success, an error string on failure (the verdict was still recorded; only the cache patch failed).
+    scope None is the active (home) project: its list is app's own cache, patched by app.patch_home_verdict_cache with the same refusals.
     """
+    if scope is None:
+        import app  # lazy: the home project's list lives in app.py
+        return app.patch_home_verdict_cache(branch, verdict, reasons, head_sha, record)
     with _lock:
         cache = dict(_state["cache"])
     entry = cache.get(scope["repoRoot"])
     if not entry:
         return "no cached list for project"
+    # A cached list built for a different pipeline dir must not be patched by a caller that names another one.
+    if entry.get("pipelineDir") and scope.get("pipelineDir") and os.path.realpath(str(scope["pipelineDir"])) != os.path.realpath(str(entry["pipelineDir"])):
+        return f"scope mismatch: cached list for project was built for pipeline dir '{entry['pipelineDir']}'"
     row = next((b for b in entry["branches"] if b["branch"] == branch), None)
     if not row:
         return f"branch '{branch}' not in cached list"
+    # A verdict is for one commit; a cached row for a different head must not take it.
+    if row.get("headSha") and head_sha and row["headSha"] != head_sha:
+        return f"head sha mismatch for '{branch}': cached row is for {row['headSha']}, verdict is for {head_sha}"
     row["verdict"] = verdict
     row["reasons"] = list(reasons) if reasons else []
     row["stale"] = False

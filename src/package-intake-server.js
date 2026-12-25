@@ -35,7 +35,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { verifyToken, loadNodes } = require('./node-registry.js');
-const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord } = require('./review-package.js');
+const { validatePackage, RECORD_PACKAGE_VERSION, isStopRecord, isRecordedResult } = require('./review-package.js');
 const { findRecordFile } = require('./lend-task.js');
 const { leaseFor, returnLease, recordEvent } = require('./lease-ledger.js');
 const { hasLiveDispatchClaim } = require('./dispatch-hold.js');
@@ -43,6 +43,7 @@ const { removeTaskFromQueue } = require('../scripts/dispatch-cleanup.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { notify } = require('./notify.js');
 const { normalizeIp, bearer, TASK_ID_RE } = require('./node-intake-server.js');
+const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -122,7 +123,7 @@ function storePackage(pipelineDir, pkg) {
 }
 
 // The leased original on wok (queue/pending or queue/adhoc, the file named after the task id), or null when it is missing or is not that task's record.
-// extraDirs are the other pipelines the registry hands tasks out of (AGENT_MANAGER_NODE_PIPELINE_DIRS): the original may sit in any of them, the draft always lands in pipelineDir's queue/review.
+// extraDirs are the other pipelines the registry hands tasks out of (nodePipelineDirs, the shared resolver): the original may sit in any of them, the draft always lands in pipelineDir's queue/review.
 function findOriginal(pipelineDir, taskId, extraDirs = []) {
   for (const dir of [pipelineDir, ...extraDirs]) {
     const file = findRecordFile(dir, taskId);
@@ -134,15 +135,35 @@ function findOriginal(pipelineDir, taskId, extraDirs = []) {
   return null;
 }
 
-// AGENT_MANAGER_NODE_PIPELINE_DIRS: a comma separated list of pipeline directories (blanks and empty entries dropped).
+// The pipeline an original record sits in: <pipeline>/queue/<sub>/<name>.json. The draft is filed in THAT pipeline, so a task of another project (grillbot, cloud-providers, pipeline-ops) is reviewed and
+// applied where it belongs, not in the intake server's own pipeline. Falls back to the given pipeline when the path does not have that shape.
+function pipelineOfOriginal(originalFile, fallback) {
+  const queueDir = path.dirname(path.dirname(originalFile));
+  return path.basename(queueDir) === 'queue' ? path.dirname(queueDir) : fallback;
+}
+
+// The pipelines the original record may sit in: the same resolver the claim side lends from (src/node-pipeline-dirs.js), so an unset list means every
+// registered project, the word all means every registered project, and a receive can never refuse a task the claim could lend.
 function nodePipelineDirs(env) {
-  return String(env.AGENT_MANAGER_NODE_PIPELINE_DIRS || '').split(',').map((d) => d.trim()).filter((d) => d.length > 0);
+  return resolveNodePipelineDirs({ env, registryPath: String(env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || '').trim() || undefined });
 }
 
 // Files the node's drafted record in wok's queue/review/ under the original's file name, then removes the original (write first, so a crash never loses the task).
 // A STOP record (isStopRecord: the node stopped on an open question, no diff) is filed in queue/needs-clarification/ instead, keeps its needsClarification and
 // adhocResolution, gets no needs-review status and a node-stop-received history entry naming the node and the reason.
 function replaceWithDraft(pipelineDir, originalFile, pkg, atMs) {
+  if (isRecordedResult(pkg.record)) {
+    // A recorded result (terminalDisposition 'recorded', no diff): nothing to review, so it closes in queue/done/ with the handler's detail as its history line.
+    const closed = { ...pkg.record, fromNode: pkg.nodeId };
+    delete closed.leasedTo;
+    const detail = typeof pkg.handlerDetail === 'string' ? pkg.handlerDetail : `recorded on ${pkg.nodeId}`;
+    closed.history = [...(Array.isArray(closed.history) ? closed.history : []), { stage: 'node-result-recorded', at: new Date(atMs).toISOString(), detail }];
+    const doneDir = path.join(pipelineDir, 'queue', 'done');
+    fs.mkdirSync(doneDir, { recursive: true });
+    writeJsonAtomicSync(path.join(doneDir, path.basename(originalFile)), closed);
+    fs.unlinkSync(originalFile);
+    return;
+  }
   const stop = isStopRecord(pkg.record);
   const draft = stop ? { ...pkg.record, fromNode: pkg.nodeId } : { ...pkg.record, fromNode: pkg.nodeId, status: 'needs-review' };
   delete draft.leasedTo;
@@ -205,11 +226,12 @@ function createServer({ env = process.env, now = () => Date.now(), send: sendNot
       const holdsLease = Boolean(lease) && lease.nodeId === nodeId;
       if (!holdsLease && !hasLiveDispatchClaim(pkg.taskId, nodeId, { env, now: now() })) return send(res, 409, { ok: false, error: 'no lease for this task on this node' });
 
-      const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, nodePipelineDirs(env)) : null;
-      if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task' });
+      const extraDirs = nodePipelineDirs(env);
+      const original = pkg.version === RECORD_PACKAGE_VERSION ? findOriginal(pipelineDir, pkg.taskId, extraDirs) : null;
+      if (pkg.version === RECORD_PACKAGE_VERSION && !original) return send(res, 409, { ok: false, error: 'no original record for this task', searched: [pipelineDir, ...extraDirs] });
       storePackage(pipelineDir, pkg);
       if (original) {
-        replaceWithDraft(pipelineDir, original, pkg, now());
+        replaceWithDraft(pipelineOfOriginal(original, pipelineDir), original, pkg, now());
         // The task has left the draft lane: its dispatch-queue entry goes, as it does when a wok lane finishes (scripts/local-worker.sh). Never fails the intake.
         try { removeTaskFromQueue(pkg.taskId); } catch (e) { console.error(`package-intake: dispatch-queue cleanup failed for ${pkg.taskId}: ${e.message}`); }
       }
@@ -242,4 +264,4 @@ if (require.main === module) {
   server.listen(port, host, () => process.stdout.write(`package intake listening on ${host}:${port}\n`));
 }
 
-module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, replaceWithDraft, MAX_BODY_BYTES };
+module.exports = { createServer, refusal, storePackage, findOriginal, nodePipelineDirs, pipelineOfOriginal, replaceWithDraft, MAX_BODY_BYTES };

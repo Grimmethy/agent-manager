@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -395,4 +396,37 @@ test('the restart planned by a rollback starts a new wait: it does not inherit t
   assert.equal(after.alerted, false);
   assert.equal(after.stuckAlerted, undefined);
   assert.equal(after.newSha, OLD);
+});
+
+test('a build that finishes 25 minutes after apply, with a pending restart record, does not roll back', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: NEW, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 25 * MIN, fs, env: {} }).decision, 'waiting');
+});
+
+test('past the drain limit with a pending restart record still rolls back as today', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: NEW, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 31 * MIN, fs, env: {} }).decision, 'rollback');
+});
+
+test('a pending restart record for another version does not hold the judge: past the deadline it rolls back', () => {
+  const fs = memFs();
+  apply(fs);
+  fs.files[PENDING] = JSON.stringify({ oldSha: OLD, newSha: OTHER, since: new Date(T0).toISOString(), units: true, pipeline: true });
+  assert.equal(judge({ pipelineDir: PIPE, heartbeatOk: false, now: T0 + 11 * MIN, fs, env: {} }).decision, 'rollback');
+});
+
+test('when code-bad-sha.json cannot be written the restore still stands, the log names it and one notice goes out', async () => {
+  const fs = armed();
+  fs.writeFileSync = (p, data) => { if (p.endsWith('code-bad-sha.json.tmp')) throw new Error('EACCES: permission denied'); fs.files[p] = String(data); };
+  const notify = notifier();
+  const r = await restore(fs, fakeRun(), notify);
+  assert.equal(r.action, 'restored');
+  assert.equal(BAD in fs.files, false);
+  assert.match(fs.files[path.join(PIPE, 'instances', 'code-sync.log')], /code-bad-sha\.json was not written/);
+  assert.equal(notify.calls.filter((c) => c.message.key === 'code-bad-sha-write:bbbbbbbb').length, 1);
+  assert.equal(notify.calls.length, 2);
 });

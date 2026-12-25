@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The currentPass allowlist (src/heartbeat.js APPROVED_PASS_SET, mirrored by the case list in write_heartbeat_file of scripts/agent-manager-common.sh) must cover every pass
 // label the live call sites hand to maybeLocked / maybeLockedOn (src/lib/draft-context.js writes it as the heartbeat currentPass and throws on an unapproved one, which

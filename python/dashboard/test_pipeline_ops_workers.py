@@ -135,8 +135,24 @@ class BuildWorker(unittest.TestCase):
         self.assertEqual(got["decisions"], 1)
 
     def test_workers_are_independent_and_named(self):
-        self.assertEqual(po.WORKERS, ("scout", "checker", "merger", "steward", "hub", "atomizer", "featuremanager"))
+        self.assertEqual(po.WORKERS, ("scout", "checker", "merger", "steward", "hub", "atomizer", "featuremanager", "yield", "shepherd"))
         self.assertEqual(build(name="checker", trigger=TRIG)["name"], "checker")
+
+    def test_shepherd_appears_with_configured_mode_lastTickAt_when_ledger_and_switch_are_set(self):
+        tmp = tempfile.mkdtemp(prefix="po-shepherd-")
+        ledger = os.path.join(tmp, "shepherd-ledger.jsonl")
+        with open(ledger, "w") as fh:
+            fh.write(json.dumps({"at": ISO(120), "mode": "on", "key": "T1", "phase": "result", "outcome": "FILE-TASK", "action": "file-task", "result": "filed: T1", "reason": "ok"}) + "\n")
+        env = {"HOME": tmp, "SHEPHERD_LEDGER_PATH": ledger, "SHEPHERD_DISABLED_PATH": os.path.join(tmp, "nope-disabled")}
+        got = po.build_worker("shepherd", env=env, now=NOW, trigger=lambda: None, read_sw=lambda n, e: OFF)
+        self.assertTrue(got["configured"])
+        self.assertEqual(got["name"], "shepherd")
+        self.assertEqual(got["mode"], "on")
+        self.assertEqual(got["lastTickAt"], ISO(120))
+        self.assertEqual(got["lastTickAgeS"], 120)
+        self.assertFalse(got["switch"]["disabled"])
+        self.assertEqual(got["decisions"], 1)
+        self.assertEqual(got["today"], {"FILE-TASK": 1})
 
 
 class Paths(unittest.TestCase):
@@ -152,6 +168,11 @@ class Paths(unittest.TestCase):
         self.assertEqual(po.switch_path("checker", {"HOME": home, "CHECKER_DISABLED_PATH": "/x/m"}), "/x/m")
         self.assertEqual(po.ledger_path("merger", {"HOME": home, "MERGER_LEDGER_PATH": "/x/l"}), "/x/l")
         self.assertEqual(po.ledger_path("steward", {"HOME": home}), os.path.join(base, "steward-ledger.jsonl"))
+        # shepherd (step 1 of 3 of the shepherd-card chain) uses the same keyed paths and variable names as the others
+        self.assertEqual(po.ledger_path("shepherd", {"HOME": home}), os.path.join(base, "shepherd-ledger.jsonl"))
+        self.assertEqual(po.ledger_path("shepherd", {"HOME": home, "SHEPHERD_LEDGER_PATH": "/x/sh"}), "/x/sh")
+        self.assertEqual(po.switch_path("shepherd", {"HOME": home}), os.path.join(base, "shepherd-disabled"))
+        self.assertEqual(po.switch_path("shepherd", {"HOME": home, "SHEPHERD_DISABLED_PATH": "/x/sh-off"}), "/x/sh-off")
         # the hub worker (docs/hub-worker.md) uses the same keyed paths and variable names as the others
         self.assertEqual(po.ledger_path("hub", {"HOME": home}), os.path.join(base, "hub-ledger.jsonl"))
         self.assertEqual(po.ledger_path("hub", {"HOME": home, "HUB_LEDGER_PATH": "/x/h"}), "/x/h")

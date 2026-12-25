@@ -1,4 +1,5 @@
 'use strict';
+require('../test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // The draft sandbox's toolchain (2026-09-20, PF HUB0005-01): a private copy of node_modules in the worktree, and a deterministic strip of
 // plan-derived criteria that need a toolchain the sandbox does not have. Real git + real cp.
@@ -12,7 +13,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, dropToolchainCriteria, filterCriteriaForSandbox, externalDependencyLinks, codeBindPaths } = require('./draft-sandbox.js');
+const { planNodeModules, sandboxHasToolchain, copyNodeModules, copyPythonVenv, repoHasPython, describeWorktreeVenv, dropToolchainCriteria, filterCriteriaForSandbox, externalDependencyLinks, codeBindPaths } = require('./draft-sandbox.js');
 const { prepareAdhocWorktree, cleanupAdhocWorktree } = require('../agentic-draft-common.js');
 
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
@@ -203,6 +204,51 @@ test('codeBindPaths: an allowlisted entry that is a symlink OUT of the target is
   fs.symlinkSync(outside, path.join(t, 'src'));
   fs.mkdirSync(path.join(t, 'lib'));
   assert.deepEqual(codeBindPaths(t).map((p) => path.basename(p)), ['lib']);
+});
+
+// --- describeWorktreeVenv / repoHasPython (2026-12-24): fake worktrees and an injected run, so no interpreter is spawned ---
+
+test('describeWorktreeVenv: a present interpreter that imports pytest but not unittest', () => {
+  const wt = tmp('sbx-probe-pytest-');
+  fs.mkdirSync(path.join(wt, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.venv', 'bin', 'python'), '');
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push({ cmd, mod: args[1] });
+    if (args[1] === 'import unittest') { const e = new Error('no unittest'); e.status = 1; throw e; }
+    return '';
+  };
+  const r = describeWorktreeVenv(wt, { run });
+  const python = path.join(wt, '.venv', 'bin', 'python');
+  assert.equal(r.present, true);
+  assert.equal(r.python, python);
+  assert.deepEqual(r.runners, { unittest: false, pytest: true });
+  assert.deepEqual(calls, [{ cmd: python, mod: 'import unittest' }, { cmd: python, mod: 'import pytest' }]);
+});
+
+test('describeWorktreeVenv: a missing interpreter is { present:false } and nothing is run', () => {
+  const wt = tmp('sbx-probe-missing-');
+  let ran = 0;
+  const r = describeWorktreeVenv(wt, { run: () => { ran++; return ''; } });
+  assert.deepEqual(r, { present: false });
+  assert.equal(ran, 0);
+});
+
+test('describeWorktreeVenv: a probe that throws is { present:false } and never throws out', () => {
+  const wt = tmp('sbx-probe-throws-');
+  fs.mkdirSync(path.join(wt, '.venv', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.venv', 'bin', 'python'), '');
+  const r = describeWorktreeVenv(wt, { run: () => { throw new Error('spawn EACCES'); } });
+  assert.deepEqual(r, { present: false });
+});
+
+test('repoHasPython: true only when <repo>/.venv/bin/python exists', () => {
+  const repo = tmp('sbx-haspy-');
+  assert.equal(repoHasPython(repo), false, 'no .venv at all');
+  fs.mkdirSync(path.join(repo, '.venv', 'bin'), { recursive: true });
+  assert.equal(repoHasPython(repo), false, 'a .venv without a python');
+  fs.writeFileSync(path.join(repo, '.venv', 'bin', 'python'), '');
+  assert.equal(repoHasPython(repo), true);
 });
 
 // --- copyPackageNodeModules (2026-10-08): a NESTED package's node_modules, on demand ---------------------------------------------------------------------------

@@ -57,6 +57,7 @@ const { parseJsonMaybeFenced } = require('./json-fence.js');
 const { appendHistoryEvent, setHistoryPersistHook } = require('./task-history.js');
 const { unnamedChangedFiles } = require('./lib/draft-side-effects.js');
 const { getRegisteredSource, resolveSourceName } = require('./task-source-registry.js');
+const { findUnifiedDiff } = require('./diff-extractor.js');
 const { getDecomposeProposalDetection } = require('./hub-review-detection.js');
 const { getSplitCoverageJudging } = require('./split-coverage-judging-route.js');
 const { EXECUTED_VERIFY_BUDGET_MS, EV_MAX_ITEMS, summariseSyntax, extractTaskDiff, summariseExecutedVerification, summariseUnpinned, executedVerificationBlockReason, isHubChildTask, GATE_REPLAY_MAX_ITEMS, summariseGateReplay } = require('./review-executed-verification.js');
@@ -67,6 +68,9 @@ const { verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecompo
 const { runDeterministicGates } = require('./review-deterministic-gates.js');
 const { runPreVoteChecks } = require('./review-prevote-checks.js');
 const { runVoteAndDecide } = require('./review-vote-decision.js');
+const { discountReason } = require('./review-vote-discount.js');
+const reviewRejectCategory = require('./review-reject-category.js');
+const { renderFailureText } = require('./lib/verification-failure-text.js');
 // script-extract.js stays in core (also required directly by scripts/extract-core-ui.js,
 // a standalone dev CLI that can't depend on an optional plugin) -- this require reaches
 // its registerDeterministicReview('script-extract', ...) side effect normally, same as any
@@ -248,9 +252,9 @@ function formatExecutedVerificationSection(ev) {
   }
   if (Array.isArray(tests.timedOutFiles) && tests.timedOutFiles.length) out.push(`- Covering test files that did NOT finish within the review's per-run cap, so the REST of their tests are unverified -- not a failure and not a reason to reject by itself: ${evList(tests.timedOutFiles, EV_MAX_FILES)}.`);
   if (Array.isArray(tests.dependentsUnverified) && tests.dependentsUnverified.length) out.push(`- Dependent test files (they only import a changed module) that did NOT finish in the review budget, so they are unverified -- NOT a failure and not a reason to reject on their own: ${evList(tests.dependentsUnverified, EV_MAX_FILES)}.`);
-  if (Array.isArray(tests.failures) && tests.failures.length) out.push(`- Failing tests the diff introduced: ${evList(tests.failures.map((f) => String(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
+  if (Array.isArray(tests.failures) && tests.failures.length) out.push(`- Failing tests the diff introduced: ${evList(tests.failures.map((f) => renderFailureText(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
   if (Array.isArray(tests.preexisting) && tests.preexisting.length) {
-    out.push(`- Tests that ALREADY fail on the base branch in this sandbox (not caused by the diff, so not counted against it): ${evList(tests.preexisting.map((f) => String(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
+    out.push(`- Tests that ALREADY fail on the base branch in this sandbox (not caused by the diff, so not counted against it): ${evList(tests.preexisting.map((f) => renderFailureText(f).slice(0, 120)), EV_MAX_ITEMS)}.`);
   }
   const cmds = Array.isArray(ev.commands) ? ev.commands : [];
   const confirmed = cmds.filter((c) => c.outcome === 'confirmed').map((c) => `\`${String(c.command).slice(0, 100)}\``);
@@ -273,6 +277,7 @@ function formatExecutedVerificationSection(ev) {
     out.push(`- Changed code NOT pinned by any test (${unpinned.hunks.length} of ${unpinned.checked} hunk(s) checked): ${evList(where, EV_MAX_ITEMS)}. The harness reverted each of these hunks on its own and every covering test still passed, so no test demonstrates that this code does what the draft claims. It may be a pure refactor, so this alone is not a reason to reject; but do not accept the draft's claims about the behavior of these lines as demonstrated, and check that its Acceptance block does not rest on them.`);
   }
   if (ev.status === 'inconclusive' && Array.isArray(ev.reasons) && ev.reasons.length) out.push(`- Why it is inconclusive: ${evList(ev.reasons.map((r) => String(r).slice(0, 200)), 2)}.`);
+  if (ev.status === 'passed') out.push('NAMING-MISMATCH RULE: the executed verification of this draft ran and PASSED. In that case, a difference in the NAME of an identifier that a criterion marks "invented identifier" (the plan made the name up; the request did not give it) must not by itself justify REJECT: the real name is acceptable if the behaviour is met. When you let such a mismatch pass, name the identifier and the criterion in your reason. This rule is narrow: missing or wrong behaviour, a missing test, a failed check, and a name that is not marked "invented identifier" are still reasons to REJECT.');
   out.push('How to use this: PASSED means ONLY that the listed tests passed and the listed commands exited 0 against the diff applied to its base. It says nothing about whether the diff does what the TASK asked, stays in scope, or meets every requirement -- keep judging those yourself. INCONCLUSIVE is neither a pass nor a failure: the harness could not decide, so judge the draft on the rest of the evidence and do not count it either way. Do not re-litigate a confirmed check or call its reported result fabricated, and do not reject a draft because a file IT CREATES is missing from the live repo -- that file is added by the diff.');
   return out.join('\n');
 }
@@ -401,6 +406,8 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
     lines.push('These come from a literal-text check, not proof of a defect: a name may live in a different real file, or be one this draft proposes to create. Verify each against the real grounding source; reject only if a claim about EXISTING code is actually false.');
     lines.push('');
   }
+  for (const l of require('./review-claim-verdict.js').finishedDiffLines(task.executedVerification)) lines.push(l);
+  lines.push('');
   if (groundingText) {
     lines.push('--- Real grounding source (the material the drafter was actually given -- use this to verify SPECIFIC claims, not just the fact-check above) ---');
     lines.push(groundingText.length > 40000 ? `${groundingText.slice(0, 40000)}\n...[truncated]` : groundingText);
@@ -446,6 +453,7 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
   lines.push('Respond with EXACTLY one of these two forms, nothing else. BOTH require a concrete, specific reason -- cite an actual file name, field name, or line of the draft. A reason that just restates the verdict word ("looks correct", "seems fine", "meets requirements") is not acceptable and will be discarded as unreasoned.');
   lines.push('APPROVE: <one-sentence reason citing the specific requirement(s) you verified are met>');
   lines.push('REJECT: <one-sentence reason citing the specific problem>');
+  for (const l of reviewRejectCategory.promptLines()) lines.push(l);
   return lines.join('\n');
 }
 
@@ -453,7 +461,9 @@ function buildVerdictPrompt(task, factCheck, groundingText) {
 // duplicated rather than imported since it lives inline in that file's CLI section, not
 // exported. minReasoningChars=20: discards a vote whose reasoning (after stripping the
 // verdict marker + colon) is too short to carry real signal.
-function classifyVote(markers, minReasoningChars) {
+// opts.diffText (optional): the change under review; opts.fileExists(path) (optional) answers whether a path exists in the repo under review. A REJECT that withdraws its own objection, or whose only claim is that a name the diff declares
+// before use is undefined, is not counted (src/review-vote-discount.js); each such vote is pushed to opts.discounted when that array is given.
+function classifyVote(markers, minReasoningChars, opts = {}) {
   return (text) => {
     const lower = text.toLowerCase();
     const marker = markers.find((m) => lower.includes(m.toLowerCase()));
@@ -461,6 +471,13 @@ function classifyVote(markers, minReasoningChars) {
     if (minReasoningChars > 0) {
       const stripped = text.replace(new RegExp(`${marker}\\s*:?`, 'i'), '').trim();
       if (stripped.length < minReasoningChars) return null;
+    }
+    if (marker === 'REJECT' && opts && typeof opts.diffText === 'string') {
+      const why = discountReason(text, opts.diffText, opts);
+      if (why) {
+        if (Array.isArray(opts.discounted)) opts.discounted.push(why);
+        return null;
+      }
     }
     return marker;
   };
@@ -533,6 +550,20 @@ function formatSkipPathSection(sp) {
  * The actual review logic, independent of the CLI/stdout wrapper below -- exported (via
  * the reviewTask wrapper) so tests can call it directly with a fake localMajorityVote.
  */
+// Deterministic pre-vote refusal (2026-12-01 incident): an adhoc implement draft whose record holds neither an implementResponse nor a rawDiff has no code to judge, so no vote is spent on it. A draft that resolved no-changes-needed, decompose or research is not an implement draft and is left alone.
+const EMPTY_DRAFT_EXEMPT_RESOLUTIONS = ['no-changes-needed', 'decompose', 'research'];
+function emptyAdhocDraftReason(task) {
+  if (!task || task.domain !== 'adhoc') return null;
+  if (EMPTY_DRAFT_EXEMPT_RESOLUTIONS.includes(task.adhocResolution)) return null;
+  const implEmpty = typeof task.implementResponse !== 'string' || task.implementResponse.trim() === '';
+  const diffEmpty = typeof task.rawDiff !== 'string' || task.rawDiff.trim() === '';
+  if (implEmpty && diffEmpty) return 'the draft is empty: no code and no diff';
+  // 2026-12-14: an implemented record whose summary is there but whose diff is not (rawDiff blank and nothing after the last '=== DIFF ===' marker) was approved
+  // by two of three reviewers who read only the summary's claims. findUnifiedDiff looks everywhere a diff can live (rawDiff, an object diff, the marker section).
+  if (task.adhocResolution === 'implemented' && !findUnifiedDiff(task)) return 'the draft has a summary but no diff: nothing to review';
+  return null;
+}
+
 async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsPath, instancesDir, deepDiveCoveragePath, localMajorityVote = null, recordModelOutcome = defaultRecordModelOutcome, verifyDiffFn = null, findInertFn = null, findSkipPathsFn = null, findUndefinedFn = null, findOverlapFn = null } = {}) {
   // Resolved here rather than as a static default param, same reasoning as
   // local-draft.js's draftTask() -- the right backend depends on the task's reasoning
@@ -576,6 +607,12 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
     : baseMajorityVote;
   appendHistoryEvent(task, 'review-started');
 
+  const emptyReason = emptyAdhocDraftReason(task);
+  if (emptyReason) {
+    appendHistoryEvent(task, 'needs-work', emptyReason);
+    return { succeeded: true, verdict: 'needs-work', blockedReason: emptyReason, blockedStage: 'review', reasons: [emptyReason] };
+  }
+
   const earlyResult = runEarlyGates({ task, recordModelOutcome, secondBrainDir, repoRoot });
   if (earlyResult) return earlyResult;
 
@@ -590,7 +627,7 @@ async function runReview(task, { repoRoot, pipelineDir, secondBrainDir, domainsP
   const preVoteBlock = runPreVoteChecks({ task, repoRoot, repoRootForCheck, pipelineDir, factCheckVerdict, recordModelOutcome, trimmedImplResponse, verifyDiffFn, findInertFn, findOverlapFn, findUndefinedFn, findSkipPathsFn });
   if (preVoteBlock) return preVoteBlock;
 
-  return runVoteAndDecide({ task, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
+  return runVoteAndDecide({ task, repoRootForCheck: repoRootForCheck || repoRoot, factCheck, groundingText, factCheckVerdict, instancesDir, resolvedMajorityVote, recordModelOutcome, waitForLocalAvailability, buildVerdictPrompt, classifyVote, decideInconclusiveOutcome });
 }
 
 async function reviewTask(task, opts = {}) {
@@ -611,6 +648,27 @@ async function reviewTask(task, opts = {}) {
     }
   }
   return result;
+}
+
+// Drops a model-vote block's symbol-absence claims when the base ref defines the symbol, and
+// approves the task if no claim survives. A block made by code (reviewProvider 'deterministic-*')
+// carries its own reason, which can be raw test output, so it is never rewritten here. Mutates
+// task and result in place. verify defaults to verifySymbolClaims from src/lib/symbol-claim-verifier.js.
+function checkBlockSymbols(task, result, repoRoot, verify = require('./lib/symbol-claim-verifier.js').verifySymbolClaims) {
+  const isDeterministicBlock = String(task.reviewProvider || result.reviewProvider || '').startsWith('deterministic-');
+  const verified = isDeterministicBlock
+    ? { droppedClaims: [], verifiedReasons: [String(result.blockedReason || '')] }
+    : verify([String(result.blockedReason || '')], repoRoot);
+  const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
+  if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
+  if (claimCheck.blockedReason === undefined) {
+    result.verdict = 'approved';
+    delete task.blockedReason;
+    delete task.blockedStage;
+  } else {
+    task.blockedReason = claimCheck.blockedReason;
+    if (result.blockedStage) task.blockedStage = result.blockedStage;
+  }
 }
 
 async function main() {
@@ -649,18 +707,7 @@ async function main() {
 
   if (result.succeeded) {
     if (result.verdict === 'blocked') {
-      // Drop block claims that a named symbol does not exist when the base ref defines it.
-      const verified = require('./lib/symbol-claim-verifier.js').verifySymbolClaims([String(result.blockedReason || '')], repoRoot);
-      const claimCheck = { droppedClaims: verified.droppedClaims, blockedReason: verified.verifiedReasons.length ? verified.verifiedReasons[0] : undefined };
-      if (claimCheck.droppedClaims && claimCheck.droppedClaims.length) task.droppedClaims = claimCheck.droppedClaims;
-      if (claimCheck.blockedReason === undefined) {
-        result.verdict = 'approved';
-        delete task.blockedReason;
-        delete task.blockedStage;
-      } else {
-        task.blockedReason = claimCheck.blockedReason;
-        if (result.blockedStage) task.blockedStage = result.blockedStage;
-      }
+      checkBlockSymbols(task, result, repoRoot);
       const contradiction = detectTextContradiction(task, result.blockedReason);   // a label only, never a different verdict
       if (contradiction) { task.blockedLabel = contradiction.blockedLabel; task.blockedLabelQuotes = contradiction.quotes; } else { delete task.blockedLabel; delete task.blockedLabelQuotes; }
     }
@@ -704,13 +751,18 @@ function detectTextContradiction(task, reason) {
 // has only ever burned tokens without changing task complexity. Exported so it is
 // testable in isolation.
 function decideInconclusiveOutcome(sourceName, voteResult) {
+  // Zero real votes means no reviewer read the change: never a pass-through approval. The reviewer fault itself is
+  // recorded upstream by the 'review-inconclusive' throw in review-vote-decision.js.
+  if (voteResult.realVoteCount === 0) {
+    return { passThrough: false, reason: 'review votes inconclusive (0/3 real)' };
+  }
   if (sourceName === 'adhoc' && !voteResult.verdict) {
     return { passThrough: true, outcome: 'pass-with-caveat' };
   }
   return { passThrough: false };
 }
 
-module.exports = { structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
+module.exports = { checkBlockSymbols, classifyVote, structuredSubTasksLine, detectTextContradiction, writeTaskJson, namesExtractedPieces, getDomainConfig, EXECUTED_VERIFY_BUDGET_MS, reviewTask, extractTaskDiff, waitForLocalAvailability, buildVerdictPrompt, formatExecutedVerificationSection, summariseExecutedVerification, formatInertAdditionsSection, summariseInertAdditions, isHubChildTask, formatSkipPathSection, summariseSkipPaths, formatGateReplaySection, summariseGateReplay, formatPolicyChangeSection, executedVerificationBlockReason, formatUndefinedRemovalSection, summariseUndefinedRemoval, undefinedRemovalBlockReason, editsOfImplementResponse, NON_IMPL_PATTERNS, verifyDeterministicScriptExtractDraft, verifyDeterministicOnePassDecomposeDraft, decideInconclusiveOutcome, renderImplementResponseForReview, INERT_MAX_ITEMS };
 
 if (require.main === module) {
   main();

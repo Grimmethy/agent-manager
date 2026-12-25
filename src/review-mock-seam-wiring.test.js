@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // HUB0321: the mock-seam check as wired into review-task.js (the inline block in runReview, gated by AGENT_MANAGER_REVIEW_MOCK_SEAM_CHECK = false | advisory | block, default advisory).
 // The detector itself is tested in src/review-mock-seam.test.js; this file drives the whole review with the detector's own fixture diffs.

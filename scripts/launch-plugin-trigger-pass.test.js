@@ -1,4 +1,5 @@
 'use strict';
+require('../src/test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // scripts/launch.sh runs the plugin trigger pass (scripts/run-plugin-watchdog-scripts.sh) once at a start, detached, so the plugin drains come back without waiting for the
 // watchdog's first tick. Runs the REAL block of launch.sh (between its markers) against a fixture scripts folder whose helper records how it was called, and pins where the

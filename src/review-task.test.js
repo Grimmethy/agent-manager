@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Unit tests for review-task.js -- previously untested entirely, despite being the
 // review gate that decides approved vs. blocked for every task in this pipeline.
@@ -3300,14 +3301,18 @@ test('only brain-dump-derived, non-hub adhoc fixes are short-circuited', async (
 });
 
 test('the kill switch AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK=false sends a comment-only diff to the vote', async () => {
-  process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = 'false';
+  const prevCheck = process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK;
   try {
+    process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = 'false';
     const task = brainDumpFix({ id: 'co-off' });
     const { captured } = await reviewWithVote(task);
     assert.equal(captured.length, 1);
     assert.notEqual(task.reviewProvider, 'deterministic-comment-only');
     assert.equal(task.rawDiff, COMMENT_ONLY_DIFF);
-  } finally { delete process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK; }
+  } finally {
+    if (prevCheck === undefined) delete process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK;
+    else process.env.AGENT_MANAGER_REVIEW_COMMENT_ONLY_CHECK = prevCheck;
+  }
 });
 
 // 2026-11-02 stalled-task loop: a function_length_review Solution that NAMES the extracted pieces is concrete without a code fence -----------------------------------------
@@ -3368,4 +3373,50 @@ test('text contradiction: no label without a plan on the record, without a reaso
 test('text contradiction: a refusal in the plan that shares no distinctive word with any quoted phrase does not label', () => {
   const t = taskWith({ planResponse: 'PLAN\n1. Create the helper module.\nThe tests do not need fixtures.\n2. Add tests.' });
   assert.equal(detectTextContradiction(t, HUB1086_REASON), null);
+});
+
+// --- checkBlockSymbols (symbol-absence claim check on blocks) ---
+// A deterministic block (reviewProvider 'deterministic-*') carries its own reason, which can be
+// raw test output, so it stays a block. A block from the model votes is still corrected.
+const { checkBlockSymbols } = require('./review-task.js');
+const BLOCK_SYMBOLS_REASON = 'the function add does not exist here';
+
+function makeRepoWithAdd() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-block-symbols-'));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(dir, 'lib.js'), 'function add(a, b) {\n  return a + b;\n}\n');
+  git('add', 'lib.js');
+  git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init');
+  git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+  return dir;
+}
+
+test('checkBlockSymbols: a deterministic block whose reason names an existing function stays blocked with its reason', () => {
+  const dir = makeRepoWithAdd();
+  try {
+    const task = { reviewProvider: 'deterministic-executed-verification', blockedReason: BLOCK_SYMBOLS_REASON };
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: BLOCK_SYMBOLS_REASON };
+    checkBlockSymbols(task, result, dir);
+    assert.equal(result.verdict, 'blocked');
+    assert.equal(task.blockedReason, BLOCK_SYMBOLS_REASON);
+    assert.equal(task.droppedClaims, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkBlockSymbols: the same words from a voted block are still dropped and the task is approved', () => {
+  const dir = makeRepoWithAdd();
+  try {
+    const task = { reviewProvider: 'local', blockedReason: BLOCK_SYMBOLS_REASON };
+    const result = { succeeded: true, verdict: 'blocked', blockedReason: BLOCK_SYMBOLS_REASON };
+    checkBlockSymbols(task, result, dir);
+    assert.equal(result.verdict, 'approved');
+    assert.equal(task.blockedReason, undefined);
+    assert.equal(task.droppedClaims.length, 1);
+    assert.equal(task.droppedClaims[0].symbol, 'add');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -176,5 +176,136 @@ function wireWorkerSwitchButtons(root) {
   root.querySelectorAll('.worker-switch-other').forEach((inp) => {
     inp.onclick = (e) => e.stopPropagation();
   });
+  wireWorkerRestartButtons(root);
+  wireWorkerStopButtons(root);
   if (typeof renderMachinePauseBar === 'function') renderMachinePauseBar(root); // machine-pause-bar.js, when loaded
+}
+
+// Restart button (HUB1316, 2026-12-08): a planned restart of one lane through POST /api/instances/<id>/restart, so merged lane code goes live from the
+// phone without anyone running `kill`. workerRestartPending remembers the old pid per lane until a heartbeat with a different pid arrives.
+const workerRestartPending = {};
+
+function workerRestartState(inst, pending) {
+  const p = pending && inst ? pending[inst.instanceId] : null;
+  if (!p) return null;
+  const pid = inst.daemonPid != null ? inst.daemonPid : inst.pid;
+  if (pid != null && String(pid) !== String(p.oldPid) && inst.status !== 'restarting' && inst.status !== 'offline') return { done: true, pid };
+  return { done: false, oldPid: p.oldPid };
+}
+
+function buildWorkerRestartHtml(inst, pending) {
+  if (!inst || inst.switchable !== true || !String(inst.instanceId || '').startsWith('worker-')) return '';
+  if (inst.provider === 'script') return ''; // a script lane is not a local-worker.sh daemon: the restart route would refuse it
+  const id = workerSwitchEsc(inst.instanceId);
+  const state = workerRestartState(inst, pending === undefined ? workerRestartPending : pending);
+  const busy = inst.status === 'working';
+  const title = 'Restarts this lane onto the current code: the watchdog starts it again within about a minute.'
+    + (busy ? ' It is working: the draft in flight stops now and the task resumes after the restart.' : '');
+  const note = state
+    ? (state.done ? '<span class="badge ok worker-restart-note">restarted: pid ' + workerSwitchEsc(state.pid) + '</span>'
+      : '<span class="badge warn worker-restart-note">restarting (was pid ' + workerSwitchEsc(state.oldPid) + ')…</span>')
+    : '';
+  return '<span class="worker-restart-box" data-instance-id="' + id + '"> <button type="button" class="secondary worker-restart-btn" data-instance-id="' + id
+    + '" title="' + workerSwitchEsc(title) + '" style="margin-top:4px"' + (state && !state.done ? ' disabled' : '') + '>↻ Restart</button>'
+    + (note ? ' ' + note : '') + '</span>';
+}
+
+async function restartWorkerLane(instanceId) {
+  let res;
+  let body = {};
+  try {
+    res = await fetch('/api/instances/' + encodeURIComponent(instanceId) + '/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    body = await res.json().catch(() => ({}));
+  } catch (e) {
+    showToast('Could not restart ' + instanceId + ': ' + e.message);
+    return false;
+  }
+  if (!res.ok || !body.ok) {
+    showToast('Could not restart ' + instanceId + ': ' + (body.error || body.description || 'HTTP ' + res.status));
+    return false;
+  }
+  workerRestartPending[instanceId] = { oldPid: body.pid, at: Date.now() };
+  showToast(instanceId + ': restart sent (was pid ' + body.pid + '); the watchdog starts it within about a minute', 'success');
+  await renderWorkers();
+  return true;
+}
+
+function wireWorkerRestartButtons(root) {
+  root.querySelectorAll('.worker-restart-btn').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation(); // the card itself expands on click
+      btn.disabled = true;
+      restartWorkerLane(btn.dataset.instanceId).then((ok) => { if (!ok) btn.disabled = false; });
+    };
+  });
+}
+
+// Stop button (2026-12-20, owner: "We need you to be able to kill a task in progress"): POST /api/instances/<id>/stop-task kills the lane's in-flight call and puts
+// the task back (optionally archives it). No native dialog: the first click opens an inline confirm row on the card, so it works at 375 px and survives the 5 s redraw.
+// workerStopUi[lane] = { confirm: bool, taskId, busy, msg, ok } is kept here because renderWorkers replaces the card HTML.
+const workerStopUi = {};
+
+function buildWorkerStopHtml(inst, ui) {
+  const st = ui === undefined ? workerStopUi : ui;
+  if (!inst) return '';
+  const lane = String(inst.instanceId || '');
+  if (!(lane.startsWith('worker-') || lane === 'reviewer')) return '';
+  const id = workerSwitchEsc(lane);
+  const cur = st && st[lane] ? st[lane] : {};
+  const running = !!inst.currentTaskId && (inst.status === 'working' || inst.status === 'queued');
+  const note = cur.msg ? '<span class="badge ' + (cur.ok ? 'ok' : 'warn') + ' worker-stop-note" style="white-space:normal">' + workerSwitchEsc(cur.msg) + '</span>' : '';
+  if (!running && !note) return '';
+  let body = '';
+  const wrap = 'style="display:inline-flex; flex-wrap:wrap; gap:4px; max-width:100%; margin-top:4px"';
+  if (running && cur.confirm) {
+    const dis = cur.busy ? ' disabled' : '';
+    body = '<span class="worker-stop-confirm" ' + wrap + '><span class="meta" style="white-space:normal">Stop ' + workerSwitchEsc(cur.taskId || inst.currentTaskId) + '? It goes back in the queue, no retry counted.</span>'
+      + '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="false"' + dis + '>Stop task</button>'
+      + (lane === 'reviewer' ? '' : '<button type="button" class="secondary worker-stop-go" data-instance-id="' + id + '" data-archive="true"' + dis + '>Stop and archive</button>')
+      + '<button type="button" class="secondary worker-stop-cancel" data-instance-id="' + id + '"' + dis + '>Cancel</button></span>';
+  } else if (running) {
+    body = '<button type="button" class="secondary worker-stop-btn" data-instance-id="' + id + '" data-task-id="' + workerSwitchEsc(inst.currentTaskId)
+      + '" title="Kills the call in flight now and puts the task back in the queue (no retry counted)." style="margin-top:4px">■ Stop</button>';
+  }
+  return '<span class="worker-stop-box" data-instance-id="' + id + '" ' + wrap + '>' + body + note + '</span>';
+}
+
+async function stopWorkerLane(instanceId, archive) {
+  const cur = workerStopUi[instanceId] || (workerStopUi[instanceId] = {});
+  cur.busy = true;
+  let res;
+  let body = {};
+  try {
+    res = await fetch('/api/instances/' + encodeURIComponent(instanceId) + '/stop-task', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ taskId: cur.taskId, archive: !!archive }),
+    });
+    body = await res.json().catch(() => ({}));
+  } catch (e) {
+    workerStopUi[instanceId] = { confirm: false, busy: false, msg: 'Could not stop ' + instanceId + ': ' + e.message, ok: false };
+    await renderWorkers();
+    return false;
+  }
+  const ok = res.ok && body.killed === true;
+  const text = body.message || body.description || body.error || ('HTTP ' + res.status);
+  workerStopUi[instanceId] = { confirm: false, busy: false, msg: ok ? text : 'Not stopped: ' + text, ok };
+  showToast(ok ? text : 'Not stopped: ' + text, ok ? 'success' : undefined);
+  await renderWorkers();
+  return ok;
+}
+
+function wireWorkerStopButtons(root) {
+  const setUi = (id, patch) => { workerStopUi[id] = { ...(workerStopUi[id] || {}), ...patch }; return renderWorkers(); };
+  root.querySelectorAll('.worker-stop-btn').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: true, taskId: btn.dataset.taskId, msg: '' }); };
+  });
+  root.querySelectorAll('.worker-stop-cancel').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); setUi(btn.dataset.instanceId, { confirm: false }); };
+  });
+  root.querySelectorAll('.worker-stop-go').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      btn.disabled = true;
+      stopWorkerLane(btn.dataset.instanceId, btn.dataset.archive === 'true');
+    };
+  });
 }

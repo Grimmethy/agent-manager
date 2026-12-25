@@ -71,6 +71,7 @@ function taskMatchesEntry(task, entry) {
 }
 
 // First existing task for `entry` across `pipelineDirs` -> { taskId, state, how, pipelineDir, scanned } or null.
+// Falls back to resolveTaskId when exact match fails.
 function findExistingWorkForEntry(pipelineDirs, entry) {
   if (!entry || !entry.id) return null;
   const capturedMs = Date.parse(entry.capturedAt);
@@ -97,6 +98,83 @@ function findExistingWorkForEntry(pipelineDirs, entry) {
       if (how) return { taskId: task.id || base.replace(/\.json$/, ''), state, how, pipelineDir: pd, scanned };
     }
   }
+  // Exact match failed -- try the resolver (prefix / title fallback). Pass capturedAt so the resolver
+  // can apply the same mtime filter and not match tasks written before the entry existed.
+  const resolved = resolveTaskId(dirs, entry, capturedMs);
+  if (resolved) {
+    return {
+      taskId: resolved.task.id,
+      state: resolved.state,
+      how: resolved.reason,
+      pipelineDir: resolved.pipelineDir,
+      scanned,
+    };
+  }
+  return null;
+}
+
+// resolveTaskId fallback: try to find a task for `entry` when exact matches fail.
+// Resolution order:
+//   1. Exact match (same rules as findExistingWorkForEntry).
+//   2. Prefix match on entry.brainDumpEntryId (first 15 chars). If exactly one task shares the prefix across all
+//      states (FLAT_DIRS / NESTED_DIRS), return it with reason 'prefix-unique'. If two or more share it, return null
+//      -- never pick one, the prefix is ambiguous.
+//   3. Title match on entry.title. If exactly one task has a matching title, return it with reason 'title-unique'.
+//      If multiple match, return null.
+// `capturedMs` is optional; when provided, only tasks with mtime >= capturedMs are considered (same filter as
+// findExistingWorkForEntry, so the resolver does not match tasks written before the entry existed).
+// Returns { task, reason, state, pipelineDir } or null if no match.
+function resolveTaskId(pipelineDirs, entry, capturedMs) {
+  if (!entry || !entry.id) return null;
+  const dirs = [...new Set((Array.isArray(pipelineDirs) ? pipelineDirs : [pipelineDirs]).filter(Boolean))];
+
+  // Collect every task across all states once, applying the mtime filter if capturedMs is provided.
+  const tasks = [];
+  for (const pd of dirs) {
+    for (const { file, state } of candidateFiles(path.join(pd, 'queue'))) {
+      const base = path.basename(file);
+      if (Number.isFinite(capturedMs) && !base.includes(entry.id)) {
+        let mtime;
+        try { mtime = fs.statSync(file).mtimeMs; } catch { continue; }
+        if (mtime < capturedMs) continue;
+      }
+      let raw;
+      try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+      let task;
+      try { task = JSON.parse(raw); } catch { continue; }
+      if (!task || typeof task !== 'object') continue;
+      tasks.push({ task, state, pipelineDir: pd });
+    }
+  }
+
+  // 1) Exact match (mirrors findExistingWorkForEntry's logic).
+  for (const { task, state, pipelineDir } of tasks) {
+    const how = taskMatchesEntry(task, entry);
+    if (how) return { task, reason: 'exact', state, pipelineDir };
+  }
+
+  // 2) Prefix match on brainDumpEntryId.
+  const rawId = entry.brainDumpEntryId;
+  if (typeof rawId === 'string' && rawId.length >= 15) {
+    const prefix = rawId.slice(0, 15);
+    const matches = tasks.filter(({ task }) => {
+      const tid = task.id || '';
+      return typeof tid === 'string' && tid.startsWith(prefix);
+    });
+    if (matches.length === 1) return { task: matches[0].task, reason: 'prefix-unique', state: matches[0].state, pipelineDir: matches[0].pipelineDir };
+    // matches.length === 0 or >= 2: do NOT pick one; return null.
+  }
+
+  // 3) Title match.
+  const title = entry.title;
+  if (typeof title === 'string' && title.length > 0) {
+    const matches = tasks.filter(({ task }) => {
+      const t = task.title || '';
+      return typeof t === 'string' && t === title;
+    });
+    if (matches.length === 1) return { task: matches[0].task, reason: 'title-unique', state: matches[0].state, pipelineDir: matches[0].pipelineDir };
+  }
+
   return null;
 }
 
@@ -111,4 +189,4 @@ function linkEntryToExistingWork(entry, found, by) {
   return entry;
 }
 
-module.exports = { findExistingWorkForEntry, linkEntryToExistingWork, taskMatchesEntry, raisedFromMatches, candidateFiles };
+module.exports = { findExistingWorkForEntry, linkEntryToExistingWork, taskMatchesEntry, raisedFromMatches, candidateFiles, resolveTaskId };

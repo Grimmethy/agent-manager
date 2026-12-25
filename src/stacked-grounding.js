@@ -16,12 +16,11 @@
 
 const path = require('path');
 const { createRealGitRunner } = require('./git-runner.js');
-const { execFileSync } = require('child_process');
-// GIT_ENV and execFileSync were dropped from this module by AC-151 (2026-11-18, the move to git-env.js); AC-164's redo (2026-11-19) then added
-// refHasBlob/refExists, which call execFileSync with GIT_ENV and GIT_TIMEOUT_MS -- three names this module no longer defined. Every resolveAtRef
-// call threw 'execFileSync is not defined' and every caller swallowed it, so the stacked-branch rescue (plan-target guard, review fact-check) never worked.
-const { GIT_ENV, runGit } = require('./git-env.js');
-const { gitTimeoutMs } = require('./lib/git-timeout.js');   // AGENT_MANAGER_GIT_TIMEOUT_MS (default 60000), read on each call -- the same timeout runGit uses
+// Every git call in this module goes through git-env.js runGit (AC-124, rebased 2026-12-10): one place sets the env, encoding and timeout
+// (AGENT_MANAGER_GIT_TIMEOUT_MS, read per call), and a call passes only what differs (maxBuffer, stdio). History: AC-151 (2026-11-18) moved the
+// git env to git-env.js; AC-164's redo (2026-11-19) then added refHasBlob/refExists with their own execFileSync calls, which first broke
+// (names no longer defined) and were later patched back in place; they now use runGit like the rest.
+const { runGit } = require('./git-env.js');
 
 // Returns the stacked branch's plain name (e.g. "agent/decompose-autodecomp-...") if
 // `task` is a stacked child AND that branch genuinely exists on origin right now, else
@@ -30,11 +29,22 @@ const { gitTimeoutMs } = require('./lib/git-timeout.js');   // AGENT_MANAGER_GIT
 // second hand-rolled check -- fetchBranch() is a best-effort fetch (never throws), so a
 // network hiccup just falls back to null (matches today's behavior) instead of failing
 // whatever drafting/grounding pass is asking.
-function resolveGroundingRef(task, repoRoot) {
+// Per-tick cache key: one fetch per (repo, branch) within a tick. Shared contract with staleness-audit.js's stackedExistsAtRef.
+function tickCacheKey(repoRoot, branch) {
+  return `${repoRoot}\0${branch}`;
+}
+
+// Optional tickCache = { fetched: Set<string> } (created once per tick by the caller). A cache hit for this repo+branch skips
+// runner.fetchBranch; a real fetch marks the key in the cache, whether or not the best-effort fetch succeeded. No cache = unchanged behavior.
+function resolveGroundingRef(task, repoRoot, tickCache) {
   const branch = task && task.stacked && task.stacked.branch;
   if (!branch || !repoRoot) return null;
   const runner = createRealGitRunner(repoRoot);
-  runner.fetchBranch(branch);
+  const k = tickCacheKey(repoRoot, branch);
+  if (!(tickCache && tickCache.fetched.has(k))) {
+    runner.fetchBranch(branch);
+    if (tickCache) tickCache.fetched.add(k);
+  }
   return runner.remoteBranchExists(branch) ? branch : null;
 }
 
@@ -81,7 +91,7 @@ function grepAtRef(repoRoot, ref, pattern, paths) {
 // Callers must have verified the ref (refExists) first, so a git answer of non-zero here means the path is absent.
 function refHasBlob(repoRoot, ref, p) {
   try {
-    return execFileSync('git', ['cat-file', '-t', `origin/${ref}:${p}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs(), stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'blob';
+    return runGit(['cat-file', '-t', `origin/${ref}:${p}`], repoRoot, { stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'blob';
   } catch (e) {
     if (e && typeof e.status === 'number' && !e.signal) return false;
     throw new Error(`resolveAtRef: git cat-file failed for origin/${ref}:${p}: ${e && e.message ? e.message : e}`, { cause: e });
@@ -91,7 +101,7 @@ function refHasBlob(repoRoot, ref, p) {
 // True when origin/<ref> resolves to a commit. Exit 1 (--quiet, unknown ref) is false; any other failure rethrows.
 function refExists(repoRoot, ref) {
   try {
-    execFileSync('git', ['rev-parse', '--verify', '--quiet', `origin/${ref}^{commit}`], { cwd: repoRoot, encoding: 'utf8', env: GIT_ENV, timeout: gitTimeoutMs(), stdio: ['ignore', 'pipe', 'ignore'] });
+    runGit(['rev-parse', '--verify', '--quiet', `origin/${ref}^{commit}`], repoRoot, { stdio: ['ignore', 'pipe', 'ignore'] });
     return true;
   } catch (e) {
     if (e && e.status === 1 && !e.signal && !e.code) return false;
@@ -127,4 +137,21 @@ function resolveAtRef(repoRoot, ref, candidatePath, extraRoots = []) {
   return null;
 }
 
-module.exports = { resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };
+// A repair task edits a branch that must already exist. Once that branch is merged or removed the draft would silently run on the base branch and park
+// with a design question (9 of the 389 first-attempt failures, 2026-12-06..13). True only when origin positively says the branch is not there:
+// `git ls-remote --exit-code` exits 2 for "no such ref"; any other failure (network, no remote) is unknown and retires nothing.
+function repairTargetGone(task, repoRoot) {
+  const branch = task && task.stacked && task.stacked.branch;
+  if (!branch || !repoRoot) return null;
+  const rawText = String((task.promptContext && task.promptContext.rawText) || '');
+  if (!/^\s*REPAIR TASK for the existing branch\b/.test(rawText)) return null;
+  const name = String(branch).replace(/^origin\//, '');
+  try {
+    runGit(['ls-remote', '--exit-code', 'origin', `refs/heads/${name}`], repoRoot, { stdio: 'ignore' });
+    return null;
+  } catch (e) {
+    return e && e.status === 2 ? name : null;
+  }
+}
+
+module.exports = { repairTargetGone, resolveGroundingRef, readFileAtRef, grepAtRef, resolveAtRef };

@@ -1,4 +1,5 @@
 'use strict';
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
 
 // Tests for src/gate-replay.js and its sandbox-side runner. The replay is exercised for real: a throwaway git repo holds the "base" gate, the working tree holds the
 // "diff" version, the corpus is a fake pipeline's queue/done, and `run` is a test double that executes the copied runner with plain node (no bwrap) in the worktree.

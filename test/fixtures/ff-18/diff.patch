@@ -1,0 +1,13 @@
+diff --git a/src/auth/register.js b/src/auth/register.js
+new file mode 100644
+--- /dev/null
++++ b/src/auth/register.js
+@@ -0,0 +1,8 @@
++// Basic registration handler
++function handleRegistration(req, res) {
++  const { email, secret } = req.body;
++  if (!email || !secret) {
++    return res.status(400).json({ error: 'Missing fields' });
++  }
++  res.json({ message: 'Registration endpoint created' });
++}

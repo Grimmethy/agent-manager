@@ -39,8 +39,10 @@ const poWorkerInfo = {
   hub: { label: '🧩 hub worker', does: 'drains the hidden hubs: answers or requeues stuck pieces, replaces abandoned ones, retires dead hubs' },
   atomizer: { label: '⚛️ task atomizer', does: 'built on src/worker-kit.js (HUB0014, docs/task-atomizer.md): replays a loop\'s model stages on smaller models and files the next step: lower a stage, split it, or ask the owner' },
   featuremanager: { label: '🧭 feature manager', does: 'built on src/worker-kit.js: decides the next step for each feature and records it in the ledger' },
+  yield: { label: '🎯 first-pass report', does: 'reports how many builds pass on the first try, why the others fail, and which stopped records would pass now (no model call)' },
+  deadend: { label: '🪦 dead-end register', does: 'lists every open stopped task and needs-work branch with its cause, age and responder (no model call)' },
 };
-const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager'];
+const poWorkerOrder = ['scout', 'checker', 'merger', 'steward', 'hub', 'atomizer', 'featuremanager', 'yield', 'deadend'];
 
 function poWorkerLabel(name) {
   return poWorkerInfo[name] ? poWorkerInfo[name].label : name;
@@ -132,6 +134,94 @@ function poWorkerRecentHtml(name, recent) {
   return '<div style="margin-top:8px"><strong>' + poWorkerEsc(poWorkerLabel(name)) + ' history</strong>' + rows + '</div>';
 }
 
+// The first-pass card's figures (payload.report, routes/yield_report_card.py). Stacked lines that wrap, so it stays one column on a phone.
+function poWorkerReportHtml(r) {
+  if (!r) return '';
+  const line = (html) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere">' + html + '</div>';
+  const block = (html) => '<div class="po-worker-report" style="margin-top:6px">' + html + '</div>';
+  if (r.state === 'missing') return block(line('<span class="badge warn">no report</span> No report has been written yet.'));
+  if (r.state !== 'ok' && r.state !== 'stale') return block(line('<span class="badge warn">report unreadable</span> The report file cannot be read.'));
+  const stale = r.state === 'stale' ? '<span class="badge warn" title="The report is older than a day">stale</span> report written ' + poWorkerEsc(poWorkerAge(r.ageS)) + ' ago · ' : '';
+  const rate = r.decided > 0 ? Math.round(100 * r.pass / r.decided) + '% (' + poWorkerInt(r.pass) + ' of ' + poWorkerInt(r.decided) + ' code builds' : 'no result yet (0 code builds decided';
+  const causes = Array.isArray(r.topCauses) ? r.topCauses : [];
+  const more = r.causeCount > causes.length ? line('+' + poWorkerInt(r.causeCount - causes.length) + ' more causes') : '';
+  // The failures by stop facts (src/yield-groups.js): each group is a row that opens on tap to list its task ids. Only when the report has the groups.
+  const groups = Array.isArray(r.topGroups) ? r.topGroups : [];
+  const moreGroups = r.groupCount > groups.length ? line('+' + poWorkerInt(r.groupCount - groups.length) + ' more groups') : '';
+  const groupRows = groups.map((g) => {
+    const ids = Array.isArray(g.taskIds) ? g.taskIds : [];
+    const idMore = g.count > ids.length ? ' +' + poWorkerInt(g.count - ids.length) + ' more (yield-report.json has all)' : '';
+    return '<details style="margin-top:2px"><summary class="meta" style="overflow-wrap:anywhere;cursor:pointer">' + poWorkerInt(g.count) + ' × ' + poWorkerEsc(g.key)
+      + '</summary><div class="meta" style="overflow-wrap:anywhere">' + poWorkerEsc(ids.join(', ')) + poWorkerEsc(idMore) + '</div></details>';
+  }).join('');
+  const groupBlock = r.hasGroups ? line(groups.length ? 'First-try failures by stop facts (tap a row for its task ids):' : 'No first-try failures to group.') + groupRows + moreGroups : '';
+  // The answer scores (src/yield-score.js, through the report and routes/yield_report_card.py): the owner's line, then one row per scored cause that opens on tap to its checks and record ids.
+  const scores = Array.isArray(r.topScores) ? r.topScores : [];
+  const scoreLine = r.scoreLine && Number.isFinite(r.scoreLine.share) && Number.isFinite(r.scoreLine.checks)
+    ? 'Line: ' + Math.round(100 * r.scoreLine.share) + '% of at least ' + poWorkerInt(r.scoreLine.checks) + ' checks' : 'Line not set';
+  const scoreRows = scores.map((c) => {
+    const ids = Array.isArray(c.taskIds) ? c.taskIds : [];
+    const problems = Array.isArray(c.problems) ? c.problems : [];
+    return '<details style="margin-top:2px"><summary class="meta" style="overflow-wrap:anywhere;cursor:pointer">' + poWorkerEsc(c.verdict || 'no verdict') + ' · ' + poWorkerInt(c.passed) + ' of '
+      + poWorkerInt(c.ran) + ' checks · ' + poWorkerEsc(c.state) + '</summary>'
+      + problems.map((x) => '<div class="meta" style="overflow-wrap:anywhere">' + poWorkerEsc(x.state) + ': ' + poWorkerEsc(x.check) + (x.why ? ' — ' + poWorkerEsc(x.why) : '') + '</div>').join('')
+      + '<div class="meta" style="overflow-wrap:anywhere">' + poWorkerEsc(ids.join(', ')) + '</div></details>';
+  }).join('');
+  const moreScores = r.scoreCount > scores.length ? line('+' + poWorkerInt(r.scoreCount - scores.length) + ' more scored causes') : '';
+  const droppedScores = r.scoreDropped > 0 ? line(poWorkerInt(r.scoreDropped) + ' score entries could not be read') : '';
+  const scoreBlock = r.hasScores === true
+    ? line('Answer scores. ' + poWorkerEsc(scoreLine)) + (scores.length ? scoreRows : line('No scored cause yet.')) + moreScores + droppedScores
+    : line('No score yet.');
+  return block(line(stale + '<strong>First pass ' + rate + ', ' + poWorkerInt(r.pending) + ' pending)</strong>')
+    + line(causes.length ? 'Top causes of first-try failure:' : 'No first-try failures.')
+    + causes.map((c) => line(poWorkerInt(c.count) + ' × ' + poWorkerEsc(c.cause))).join('') + more
+    + groupBlock
+    + scoreBlock
+    + line(poWorkerInt(r.wouldPass) + ' stopped records would pass now · ' + poWorkerInt(r.unreadable) + ' unreadable records'));
+}
+
+// The first-pass card's investigation lines (payload.investigation, routes/yield_report_card.py read_investigation): the investigation switch, and per model how many
+// causes it closed alone and how many it failed on. Stacked lines, one column on a phone. A dry run says it takes no action, so the 'live' badge above is not read as 'acting'.
+function poWorkerInvestigationHtml(inv) {
+  if (!inv || inv.state === 'missing') return '';
+  const line = (html) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere">' + html + '</div>';
+  const block = (html) => '<div class="po-worker-investigation" style="margin-top:6px">' + html + '</div>';
+  if (inv.state !== 'ok') return block(line('<span class="badge warn">investigation unreadable</span> The investigation state cannot be read.'));
+  const mode = inv.mode === 'dry-run' || inv.mode === 'on' || inv.mode === 'off' ? inv.mode : null;
+  const badge = mode === null ? '<span class="badge warn">mode not recorded</span>'
+    : '<span class="badge ' + (mode === 'on' ? 'ok' : 'warn') + '">' + poWorkerEsc(mode) + '</span>';
+  const says = mode === 'dry-run' ? ' takes no action: it only records what it would escalate' : mode === 'off' ? ' is switched off' : mode === 'on' ? ' is acting' : '';
+  const models = Array.isArray(inv.models) ? inv.models : [];
+  return block(line('<strong>Investigation</strong> ' + badge + poWorkerEsc(says))
+    + models.map((m) => line(poWorkerEsc(m.model) + ': ' + poWorkerInt(m.closedAlone) + ' closed alone, ' + poWorkerInt(m.failed) + ' failed')).join(''));
+}
+
+// The dead-end register card's figures (payload.register, routes/deadend_register_card.py): the total, the oldest age, one line per cause and per responder. Stacked
+// lines that wrap, no table and nothing on hover, so it reads on a phone without opening the card.
+function poWorkerRegisterHtml(r) {
+  if (!r) return '';
+  const line = (html) => '<div class="meta" style="margin-top:2px;overflow-wrap:anywhere">' + html + '</div>';
+  const block = (html) => '<div class="po-worker-register" style="margin-top:6px">' + html + '</div>';
+  if (r.state !== 'ok' && r.state !== 'stale') {
+    return block(line('<span class="badge warn">no data yet</span> ' + (r.state === 'missing' ? 'There is no register file.' : 'The register file cannot be read.'))
+      + line(r.lastGoodAt ? 'Last good read: ' + poWorkerEsc(r.lastGoodAt) : 'No good read since the dashboard started.'));
+  }
+  const c = r.card;
+  const written = 'register written ' + poWorkerEsc(poWorkerAge(r.ageS)) + ' ago';
+  const stale = r.state === 'stale' ? '<span class="badge warn">stale</span> Something changed after this register was started. ' : '';
+  const rows = (list, key) => list.map((i) => line(poWorkerInt(i.count) + ' × ' + poWorkerEsc(i[key]))).join('');
+  const skipped = Number(r.counts.projectsSkipped) || 0;
+  const unreadable = Number(r.counts.unreadableRecords) || 0;
+  return block(line('<strong>' + poWorkerInt(c.total) + ' open cases</strong>')
+    + line(stale + written)
+    + (c.oldest ? line('Oldest: ' + poWorkerEsc(poWorkerAge(c.oldest.ageS)) + ' (' + poWorkerEsc(c.oldest.cause) + ')') : '')
+    + (skipped ? line('<span class="badge warn">incomplete</span> projects skipped: ' + poWorkerInt(skipped)) : '')
+    + (unreadable ? line('<span class="badge warn">unreadable</span> records that cannot be read: ' + poWorkerInt(unreadable)) : '')
+    + r.ledgers.filter((l) => l.state !== 'ok').map((l) => line('<span class="badge warn">ledger ' + poWorkerEsc(l.state) + '</span> ' + poWorkerEsc(l.tool) + (l.why ? ': ' + poWorkerEsc(l.why) : ''))).join('')
+    + (c.byCause.length ? line('By cause:') + rows(c.byCause, 'cause') : '')
+    + (c.byResponder.length ? line('By responder:') + rows(c.byResponder, 'responder') : ''));
+}
+
 function buildPipelineOpsWorkerHtml(name, p) {
   if (!p || !p.configured) return '';
   const off = !!(p.switch && p.switch.disabled === true);
@@ -147,15 +237,53 @@ function buildPipelineOpsWorkerHtml(name, p) {
   const toggle = '<div class="meta" style="margin-top:4px">' + (open ? '▾ Hide history' : '▸ Show history') + (p.decisions !== undefined ? ' (' + poWorkerInt(p.decisions) + ' decisions)' : '') + '</div>';
   const detail = open ? '<div class="worker-recent-tasks"><div class="meta" style="margin-top:8px"><strong>Today</strong> ' + poWorkerTodayText(p) + '</div>'
     + poWorkerRecentHtml(name, p.recent) + '</div>' : '';
+  const batch = typeof poOwnerBatchHtml === 'function' ? poOwnerBatchHtml(p.ownerBatch) : '';
+  const report = poWorkerReportHtml(p.report) + poWorkerInvestigationHtml(p.investigation) + poWorkerRegisterHtml(p.register) + batch;
   return '<div id="po-worker-panel-' + poWorkerEsc(name) + '" class="worker-card clickable' + (off ? ' worker-off' : '') + '" data-po-worker-expand="' + poWorkerEsc(name) + '" aria-expanded="' + open + '">'
-    + head + meta + holds + toggle + detail + '</div>';
+    + head + report + meta + holds + toggle + detail
+    // The atomizer has its own page; stopPropagation keeps the click from also opening the card.
+    + (name === 'atomizer' ? '<div class="meta"><a href="/atomizer" onclick="event.stopPropagation()">All attempts per stage →</a></div>' : '') + '</div>';
+}
+
+// The shepherd card (step 2 of 3 of the shepherd-card chain): one stacked column at 375 px, shown even when the worker is not configured (buildPipelineOpsWorkerHtml returns '' for that).
+// Mode, last tick, last outcome (payload.recent[0], the newest row) and the Turn on/off button, each on its own line. No timer: it redraws only with the Workers-tab refresh.
+function shepherdCardHtml(p) {
+  const name = 'shepherd';
+  const line = (html) => '<div class="meta" style="margin-top:4px;overflow-wrap:anywhere">' + html + '</div>';
+  const head = '<div class="row"><span class="id">' + poWorkerEsc(poWorkerLabel(name)) + '</span></div>';
+  if (!p || p.configured !== true) {
+    return '<div id="po-worker-panel-' + name + '" class="worker-card">' + head
+      + line('<span class="badge idle">not configured</span> No ledger, trigger state or switch marker has been written for this worker yet, so there is nothing to show.')
+      + '</div>';
+  }
+  const off = !!(p.switch && p.switch.disabled === true);
+  const age = poWorkerAge(p.lastTickAgeS);
+  const last = Array.isArray(p.recent) && p.recent.length ? p.recent[0] : null;
+  const outcome = last
+    ? 'last outcome: ' + poWorkerEsc(last.outcome || 'no outcome') + ' · action ' + poWorkerEsc(last.action || 'none') + ' · result ' + poWorkerEsc(last.result || 'none')
+    : 'no outcome yet';
+  return '<div id="po-worker-panel-' + name + '" class="worker-card' + (off ? ' worker-off' : '') + '">' + head
+    + line('mode: ' + poWorkerModeBadge(name, p.mode) + (off ? ' ' + poWorkerSwitchBadge(p.switch) : ''))
+    + line(age ? 'last tick ' + poWorkerEsc(age) + ' ago' : 'no tick recorded yet')
+    + line(outcome)
+    + line(poWorkerSwitchButton(name, p.switch))
+    + '</div>';
+}
+
+// The overseer card: what happened to the parked tasks (routes/overseer_card.py). One count per line, so it reads in one column at 375 px. No switch here.
+function overseerCardHtml(p) {
+  if (!p || p.configured !== true || !p.parked) return '';
+  const line = (label, n) => '<div class="meta" style="margin-top:4px;overflow-wrap:anywhere">' + label + ': ' + poWorkerEsc(n == null ? 'cannot be read' : n) + '</div>';
+  return '<div id="po-worker-panel-overseer" class="worker-card"><div class="row"><span class="id">🧭 overseer: parked tasks</span></div>'
+    + line('archived', p.parked.archived) + line('moved', p.parked.moved) + line('retried', p.parked.retried) + line('waiting on you', p.parked.waiting)
+    + '</div>';
 }
 
 // What renderWorkers() appends: one card per configured worker, in poWorkerOrder; nothing at all unless a worker has left a trace (ledger, trigger state or a switched-off marker).
 function renderPipelineOpsWorkersSection(payload) {
   const workers = payload && typeof payload.workers === 'object' && payload.workers ? payload.workers : {};
   const names = poWorkerOrder.filter((n) => workers[n]).concat(Object.keys(workers).filter((n) => poWorkerOrder.indexOf(n) < 0));
-  return names.map((n) => buildPipelineOpsWorkerHtml(n, workers[n])).join('');
+  return names.map((n) => (n === 'shepherd' ? shepherdCardHtml(workers[n]) : n === 'overseer' ? overseerCardHtml(workers[n]) : buildPipelineOpsWorkerHtml(n, workers[n]))).join('');
 }
 
 // POST the switch, then redraw the Workers tab. Returns true on success.
@@ -191,6 +319,7 @@ function wirePipelineOpsWorkerSwitch(root) {
 
 // Click anywhere on a card (but its Turn on/off button, which stops propagation) opens or closes that card's history.
 function wirePipelineOpsWorkerExpand(root, redraw) {
+  if (typeof wirePoOwnerBatch === 'function') wirePoOwnerBatch(root);
   root.querySelectorAll('[data-po-worker-expand]').forEach((card) => {
     card.onclick = () => { const n = card.dataset.poWorkerExpand; poWorkerExpanded[n] = !poWorkerExpanded[n]; if (typeof redraw === 'function') redraw(); };
   });

@@ -692,3 +692,49 @@ class EnrichWithFailures(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- _check_redundant_snapshot: deletions count as unique work ---
+import branch_verdicts as _rs_bv
+
+_RS_MAIN = "main"
+_RS_BRANCH = "agent/triage-rescued-1"
+
+
+def _rs_fake_git(branch_diff, rolling_diff):
+    routes = {
+        ("rev-parse", "--verify", "--quiet", f"origin/{_rs_bv.ROLLING_BRANCH}"): "sha\n",
+        ("diff", "--unified=0", f"origin/{_RS_MAIN}...origin/{_RS_BRANCH}"): branch_diff,
+        ("diff", "--unified=0", f"origin/{_RS_MAIN}...origin/{_rs_bv.ROLLING_BRANCH}"): rolling_diff,
+    }
+
+    def run_git(args, cwd):
+        value = routes.get(tuple(args))
+        if value is None:
+            raise RuntimeError(f"unexpected git call: {args}")
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return run_git
+
+
+def _rs_check(branch_diff, rolling_diff):
+    return _rs_bv._check_redundant_snapshot(_rs_fake_git(branch_diff, rolling_diff), ".", _RS_MAIN, _RS_BRANCH)
+
+
+def test_redundant_snapshot_deletion_only_branch_not_discarded():
+    assert _rs_check("-old line\n", "+new line\n") is None
+
+
+def test_redundant_snapshot_added_and_removed_subset_discarded():
+    verdict = _rs_check("+a\n-b\n", "+a\n-b\n+c\n")
+    assert verdict is not None and verdict[0] == "discard"
+
+
+def test_redundant_snapshot_extra_deletion_not_discarded():
+    assert _rs_check("+a\n-x\n", "+a\n") is None
+
+
+def test_redundant_snapshot_git_failure_returns_none():
+    assert _rs_check(RuntimeError("boom"), "+a\n") is None
