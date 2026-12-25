@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { resolveDisposition, realGit } = require('./task-disposition.js');
 const { appendHistoryEvent } = require('./task-history.js');
+const { logPipelineEvent } = require('./pipeline-history.js');
 const { shouldRestore, restoreRecord, restoreEnabled } = require('./shared-branch-restore.js');
 
 const TTL_MS = 6 * 3600 * 1000;
@@ -30,17 +31,63 @@ const readJson = (p) => {
   }
 };
 
+// Reads the state file once and reports its status: 'missing' (no file), 'ok' (a parsed object), 'malformed' (not valid JSON or not an object), or
+// 'unreadable' (an I/O or permission error other than ENOENT; the file is left alone).
+function readStateStatus(pipelineDir) {
+  const file = statePath(pipelineDir);
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (err) {
+    if (err && err.code === 'ENOENT') return { status: 'missing' };
+    console.warn(`abandoned-recheck: could not read ${file} (${(err && err.code) || 'read-error'}): ${err && err.message}`);
+    return { status: 'unreadable' };
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return { status: 'malformed' }; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { status: 'malformed' };
+  return { status: 'ok', state: parsed };
+}
+
+function freshState({ keepFile = false, stateReset = false } = {}) {
+  return { scannedAtMs: 0, abandoned: [], checked: {}, keepFile, stateReset };
+}
+
+// Returns the state plus two flags: keepFile (leave the file on disk, do not save over it) and stateReset (a malformed file was reset).
 function loadState(pipelineDir) {
   const file = statePath(pipelineDir);
-  const s = readJson(file);
-  // The file exists but could not be read or parsed: keep it on disk rather than overwrite it with defaults, so a transient failure cannot erase the throttle state.
-  const keepFile = !s && fs.existsSync(file);
-  const base = s || {};
-  return { scannedAtMs: Number(base.scannedAtMs) || 0, abandoned: Array.isArray(base.abandoned) ? base.abandoned : [], checked: base.checked && typeof base.checked === 'object' ? base.checked : {}, keepFile };
+  const r = readStateStatus(pipelineDir);
+  if (r.status === 'missing') return freshState();
+  if (r.status === 'unreadable') return freshState({ keepFile: true });
+  if (r.status === 'ok') {
+    const base = r.state;
+    return { scannedAtMs: Number(base.scannedAtMs) || 0, abandoned: Array.isArray(base.abandoned) ? base.abandoned : [], checked: base.checked && typeof base.checked === 'object' ? base.checked : {}, keepFile: false, stateReset: false };
+  }
+  // Malformed: move the file aside under a timestamped name (never deleted) and start fresh. The event records the quarantine path only, never file contents.
+  const quarantinePath = `${file}.corrupt-${new Date().toISOString()}`;
+  try {
+    fs.renameSync(file, quarantinePath);
+  } catch (err) {
+    // Could not move it: reset in memory but leave the bad file in place for a person to inspect; saveState will not overwrite it.
+    console.warn(`abandoned-recheck: could not quarantine malformed ${file}: ${err && err.message}`);
+    logPipelineEvent(pipelineDir, 'abandoned-recheck-state-malformed', { path: file, quarantineError: err && err.message });
+    return freshState({ keepFile: true, stateReset: true });
+  }
+  console.warn(`abandoned-recheck: malformed state moved to ${quarantinePath}; starting fresh`);
+  logPipelineEvent(pipelineDir, 'abandoned-recheck-state-malformed', { quarantinePath });
+  return freshState({ stateReset: true });
 }
+
+// Atomic write: the JSON goes to a per-process temp file that is renamed onto the state path. On failure the temp file is removed and the error is reported.
 function saveState(pipelineDir, st) {
   if (st.keepFile) return; // unreadable state file: left in place for a human to inspect
-  try { fs.writeFileSync(statePath(pipelineDir), JSON.stringify({ updatedAt: new Date().toISOString(), scannedAtMs: st.scannedAtMs, abandoned: [...new Set(st.abandoned)].sort(), checked: st.checked }, null, 2)); } catch { /* best-effort */ }
+  const file = statePath(pipelineDir);
+  const tmp = `${file}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ updatedAt: new Date().toISOString(), scannedAtMs: st.scannedAtMs, abandoned: [...new Set(st.abandoned)].sort(), checked: st.checked }, null, 2));
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* temp file was never created */ }
+    console.warn(`abandoned-recheck: could not write ${file}: ${err && err.message}`);
+  }
 }
 
 // Finds abandoned done records touched since the last scan (all of them on the first run).
@@ -71,11 +118,12 @@ function scanForAbandoned(doneDir, st) {
 }
 
 function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Date.now(), ttlMs = TTL_MS, limit = LIMIT, dryRun = false, env = process.env }) {
-  const out = { rechecked: 0, corrected: [], restored: [], errors: 0 };
+  const out = { rechecked: 0, corrected: [], restored: [], errors: 0, stateReset: false };
   if (!pipelineDir || !repoRoot || !ctx) return out;
   if (String(env.AGENT_MANAGER_ABANDONED_RECHECK || '').trim().toLowerCase() === 'false') return out;
   const doneDir = path.join(pipelineDir, 'queue', 'done');
   const st = loadState(pipelineDir);
+  out.stateReset = st.stateReset;
   const scan = scanForAbandoned(doneDir, st);
   if (!scan.ok) {
     out.errors += 1;
@@ -122,4 +170,4 @@ function recheckAbandoned({ pipelineDir, repoRoot, ctx, git = realGit, now = Dat
   return out;
 }
 
-module.exports = { recheckAbandoned, scanForAbandoned, loadState, readJson, TTL_MS };
+module.exports = { recheckAbandoned, scanForAbandoned, loadState, saveState, readJson, TTL_MS };

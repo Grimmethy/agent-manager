@@ -94,7 +94,7 @@ test('dry run reports but changes nothing; the kill switches AGENT_MANAGER_ABAND
 test('no repo or ctx -> nothing happens; later runs rescan only files touched since the watermark; a record healed elsewhere is dropped from the list', () => {
   const d = pipeline();
   put(d, abandoned('a1'));
-  assert.deepEqual(recheckAbandoned({ pipelineDir: d, repoRoot: null, ctx: ctx(), now: NOW }), { rechecked: 0, corrected: [], restored: [], errors: 0 });
+  assert.deepEqual(recheckAbandoned({ pipelineDir: d, repoRoot: null, ctx: ctx(), now: NOW }), { rechecked: 0, corrected: [], restored: [], errors: 0, stateReset: false });
   run(d, gitFor());
   const st = loadState(d);
   assert.deepEqual(st.abandoned, ['a1']);
