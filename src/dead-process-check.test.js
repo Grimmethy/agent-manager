@@ -83,6 +83,28 @@ test('a genuinely dead worker (pid gone, stale heartbeat) still produces a resta
   assert.match(actions[0].reason, /process confirmed gone/);
 });
 
+test('flag and restart actions carry the instance lastHeartbeat as a heartbeat field, or empty string when absent', async () => {
+  const dir = tempInstancesDir();
+  const staleTime = new Date(Date.now() - 400_000).toISOString();
+  const cooldownPath = path.join(dir, '.watchdog-restart-cooldown.json');
+  // restart: a dead lane worker with a stale heartbeat
+  writeHeartbeat(dir, 'worker-3090', { pid: 999999, lastHeartbeat: staleTime });
+  // flag: a dead instance no restart rule matches
+  writeHeartbeat(dir, 'mystery-node', { pid: 999999, lastHeartbeat: staleTime });
+  // flag: a dead instance with no lastHeartbeat at all
+  const noHb = { instanceId: 'nameless-node', pid: 999999, status: 'idle' };
+  fs.writeFileSync(path.join(dir, 'nameless-node.json'), JSON.stringify(noHb));
+
+  const actions = await deadProcessCheck({ instancesDir: dir, cooldownPath, now: Date.now() });
+  const byId = Object.fromEntries(actions.map((a) => [a.instanceId, a]));
+  assert.equal(byId['worker-3090'].action, 'restart');
+  assert.equal(byId['worker-3090'].heartbeat, staleTime);
+  assert.equal(byId['mystery-node'].action, 'flag');
+  assert.equal(byId['mystery-node'].heartbeat, staleTime);
+  assert.equal(byId['nameless-node'].action, 'flag');
+  assert.equal(byId['nameless-node'].heartbeat, '');
+});
+
 // Regression, 2026-09-15: root-caused live from a real duplicate worker-3090 (pids 205693
 // and 1198141 both running). heartbeat.js's writeHeartbeatFile overwrites plain `pid`
 // with the in-flight local-draft.js child's OWN pid during a real call -- if that child
