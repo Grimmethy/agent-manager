@@ -1,6 +1,39 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { replacedById, resolveChainEnd } = require('./critical-chain.js');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+require('./test-tmp-cleanup');   // removes the temp folders this file makes (src/test-tmp-cleanup.js)
+// No registered project and no real machine-wide slot: a test run never reads the live queues or critical state.
+process.env.AGENT_MANAGER_PROJECTS_PATH = path.join(os.tmpdir(), 'critical-chain-no-projects.json');
+delete process.env.AGENT_MANAGER_CRITICAL_STATE_DIR;
+const cs = require('./critical-state.js');
+
+const NOW = new Date('2026-12-01T08:00:00.000Z');
+
+// Every test gets its own instances dir, so the real critical-state.json is never read or written.
+function withInstances(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-chain-'));
+  const prev = process.env.AGENT_MANAGER_INSTANCES_DIR;
+  process.env.AGENT_MANAGER_INSTANCES_DIR = dir;
+  try { return fn(dir); } finally { if (prev === undefined) delete process.env.AGENT_MANAGER_INSTANCES_DIR; else process.env.AGENT_MANAGER_INSTANCES_DIR = prev; }
+}
+// A temp pipeline dir: put(rel, record) writes queue/<rel>.json, drop(rel) removes it.
+function chainPipe() {
+  const pipe = fs.mkdtempSync(path.join(os.tmpdir(), 'critical-chain-pipe-'));
+  fs.mkdirSync(path.join(pipe, 'queue', 'done'), { recursive: true });
+  const file = (rel) => path.join(pipe, 'queue', `${rel}.json`);
+  return {
+    pipe,
+    put: (rel, record) => { fs.mkdirSync(path.dirname(file(rel)), { recursive: true }); fs.writeFileSync(file(rel), JSON.stringify(record)); },
+    drop: (rel) => fs.unlinkSync(file(rel)),
+  };
+}
+const owner = (id) => ({ type: 'task', id, setBy: 'operator-ui' });
+const listedIds = (dir) => cs.readCriticalList(dir).map((i) => i.id);
+const tick = (dir, pipe) => cs.clearIfTaskFinished(cs.readCritical(dir), pipe, dir);
+const link = (taskId) => ({ links: [{ kind: 'replaced-by', taskId }] });
 
 test('replacedById returns the taskId of a replaced-by link', () => {
   const rec = { links: [{ kind: 'replaces', taskId: 'X' }, { kind: 'replaced-by', taskId: 'Y' }] };
@@ -51,3 +84,56 @@ test('resolveChainEnd returns loop when the walk revisits an id', () => {
   });
   assert.deepEqual(resolveChainEnd('A', w.load, w.finished), { status: 'loop', openId: 'A' });
 });
+
+test('clearIfTaskFinished: a listed task whose pending replacement is merged is cleared only once the replacement is finished', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('pending/adhoc-r-1', link('adhoc-r-2'));
+  q.put('pending/adhoc-r-2', {});
+  cs.setCritical(owner('adhoc-r-1'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false, 'the replacement is still pending');
+  assert.deepEqual(listedIds(dir), ['adhoc-r-1']);
+  q.drop('pending/adhoc-r-2');
+  q.put('done/adhoc-r-2', { mergedAt: '2026-12-19T00:00:00Z' });
+  assert.equal(tick(dir, q.pipe), true, 'the replacement is merged');
+  assert.deepEqual(listedIds(dir), []);
+}));
+
+test('clearIfTaskFinished: a chain of two replacements is followed to its end; a missing link end keeps the item', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('pending/adhoc-c-1', link('adhoc-c-2'));
+  q.put('pending/adhoc-c-2', link('adhoc-c-3'));
+  cs.setCritical(owner('adhoc-c-1'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false, 'the last replacement does not exist');
+  assert.deepEqual(listedIds(dir), ['adhoc-c-1']);
+  q.put('done/adhoc-c-3', { mergedAt: '2026-12-19T00:00:00Z' });
+  assert.equal(tick(dir, q.pipe), true, 'the chain ends in a merged record');
+  assert.deepEqual(listedIds(dir), []);
+}));
+
+test('clearIfTaskFinished: a loop of replacements does not clear the item', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('pending/adhoc-l-1', link('adhoc-l-2'));
+  q.put('pending/adhoc-l-2', link('adhoc-l-1'));
+  cs.setCritical(owner('adhoc-l-1'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false);
+  assert.deepEqual(listedIds(dir), ['adhoc-l-1']);
+}));
+
+test('clearIfTaskFinished: a pending-merge record with no replaced-by link stays listed', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('done/adhoc-p-1', { terminalDisposition: 'pending-merge' });
+  cs.setCritical(owner('adhoc-p-1'), dir, NOW);
+  assert.equal(tick(dir, q.pipe), false);
+  assert.deepEqual(listedIds(dir), ['adhoc-p-1']);
+}));
+
+test('clearIfTaskFinished: an unfinished item stays listed when a finished item before it is removed in the same pass', () => withInstances((dir) => {
+  const q = chainPipe();
+  q.put('done/adhoc-s-1', { mergedAt: '2026-12-19T00:00:00Z' });
+  q.put('pending/adhoc-s-2', {});
+  cs.setCritical(owner('adhoc-s-1'), dir, NOW);
+  cs.setCritical(owner('adhoc-s-2'), dir, NOW);
+  assert.deepEqual(listedIds(dir), ['adhoc-s-1', 'adhoc-s-2']);
+  assert.equal(tick(dir, q.pipe), true, 'the finished item is removed');
+  assert.deepEqual(listedIds(dir), ['adhoc-s-2']);
+}));

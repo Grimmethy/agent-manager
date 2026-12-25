@@ -15,7 +15,7 @@
 //   - it is a CLAIM ORDER rule only (compareCritical: critical before premium and before feature rank, in both claim paths). It does not switch a
 //     lane on, change a model, or override a lane switch, a lane's allowlist, the cloud pass cap, review, apply or the merge checks.
 //   - no timer. A finished item leaves the list on the claim tick that sees it (clearIfTaskFinished): a task once its record in queue/done is
-//     merged (or archived with no action), a feature once its checklist has no open item and each of its tasks is finished that way.
+//     merged (or archived with no action), or once the end of its replaced-by chain is finished; a feature once its checklist has no open item and each of its tasks is finished that way.
 //
 // CLI: node src/critical-state.js status | set-task <task id> [--by who] [--project <name>] | set-feature <slug> [--by who] [--project <name>] | clear [<id>] [--by who]
 //      Each prints one JSON object; set exits 3 when refused. status prints { ok, critical, items, suggestions }: items = every listed item in the
@@ -28,6 +28,7 @@ const { sharedInstancesDir } = require('./instances-dir.js');
 const { hubIdForTask } = require('./hub-priority.js');
 const { resolveFeatureSlug } = require('./feature-rank.js');
 const { assertExplicitSlotDir, logSlotChange } = require('./critical-slot-guard.js');
+const { resolveChainEnd } = require('./critical-chain.js');
 
 const FILE_NAME = 'critical-state.json';
 const AUDIT_FILE = 'critical-claim-audit.log';
@@ -385,13 +386,41 @@ function featureFinished(slug, queuePipelineDir) {
   return !pipelines.some((p) => hasOpenTaskOf(p, slug));
 }
 
+// A task record in any queue folder or archive month (not only the open ones), or null. Ids that are not plain names are never read.
+function taskRecordAnywhere(pipelineDir, id) {
+  if (typeof id !== 'string' || !ID_RE.test(id)) return null;
+  const done = path.join(pipelineDir, 'queue', 'done');
+  const dirs = [...OPEN_FOLDERS.map((f) => path.join(pipelineDir, 'queue', f)), done, path.join(done, '_archived_no_action')];
+  try { for (const m of fs.readdirSync(path.join(done, '_archived'))) dirs.push(path.join(done, '_archived', m)); } catch { /* none archived */ }
+  for (const dir of dirs) {
+    try {
+      const record = JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), 'utf8'));
+      if (record && typeof record === 'object' && !Array.isArray(record)) return record;
+    } catch { /* not in this folder */ }
+  }
+  return null;
+}
+
+// A listed task whose own record is not finished may have been replaced: follow its replaced-by links (critical-chain.js) and report whether the
+// chain ends in a finished record. Missing, looping and open ends are not finished.
+function replacementChainFinished(pipelineDir, id) {
+  const idOf = new WeakMap();
+  const loadRecord = (rid) => {
+    const record = taskRecordAnywhere(pipelineDir, rid);
+    if (record) idOf.set(record, rid);
+    return record;
+  };
+  const isFinished = (record) => taskFinishState(pipelineDir, idOf.get(record)) === 'done';
+  return resolveChainEnd(id, loadRecord, isFinished).status === 'finished';
+}
+
 // Remove every finished item from the list. A task item is looked up in the queue being claimed from, so a task of another project is removed by that
 // project's tick. Called from the claim tick with the item it holds; returns true when THAT item was removed.
 function clearIfTaskFinished(state, queuePipelineDir, statePipelineDir) {
   assertExplicitSlotDir(statePipelineDir);
   if (!state || !queuePipelineDir) return false;
   const finished = readCriticalList(statePipelineDir).filter((item) => (item.type === 'task'
-    ? taskFinishState(queuePipelineDir, item.id) === 'done'
+    ? (taskFinishState(queuePipelineDir, item.id) === 'done' || replacementChainFinished(queuePipelineDir, item.id))
     : featureFinished(item.id, queuePipelineDir)));
   if (!finished.length) return false;
   // Read again just before writing: an item the owner added while the checks ran is kept.
