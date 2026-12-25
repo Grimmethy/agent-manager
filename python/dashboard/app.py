@@ -2536,6 +2536,75 @@ def _list_unmerged_branches_uncached(force_fetch=True, repo_root=None, pipeline_
     return branches
 
 
+def _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo, full_ref, head_sha, pushed_at, subject):
+    """One branch's row for the unmerged list, or None when the branch is skipped (fully merged, landed by squash, or its ahead-count unreadable).
+    Moved out of _build_unmerged_branch_list's loop unchanged in behaviour; memo is passed in so the shared branch_git_memo cache stays owned by the caller."""
+    branch = full_ref.removeprefix("origin/")
+    task_id = branch.removeprefix("agent/")
+
+    try:
+        ahead = memo(repo_root, base_sha, head_sha, "ahead",
+                     lambda: int(_run_git(["rev-list", "--count", f"origin/{main_branch}..{full_ref}"], repo_root).strip() or "0"))
+    except (RuntimeError, ValueError) as exc:
+        logger.warning("Skipping branch %s: failed to compute ahead-count (%s: %s)", full_ref, type(exc).__name__, exc)
+        return None
+    if ahead == 0:
+        # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
+        # the remote) -- nothing for a human to act on, would just be clutter here.
+        return None
+    if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
+        # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
+        return None
+
+    try:
+        behind = memo(repo_root, base_sha, head_sha, "behind",
+                      lambda: int(_run_git(["rev-list", "--count", f"{full_ref}..origin/{main_branch}"], repo_root).strip() or "0"))
+    except (RuntimeError, ValueError):
+        behind = None
+
+    # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
+    conflict = branch_conflict_carry.conflict_answer(
+        repo_root, branch, base_sha, head_sha, run_git=_run_git,
+        check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
+
+    try:
+        label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
+        candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
+        try:
+            trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
+        except (RuntimeError, subprocess.SubprocessError, OSError):
+            trailers = []
+        hub = get_hub_data_provider().hub_for_branch(qdir, branch, list(dict.fromkeys([task_id, *trailers])))
+    except Exception as exc:  # noqa: BLE001 -- one malformed task record must not blank the whole project's list
+        print(f"[branches] label/hub for {branch} failed (non-fatal): {type(exc).__name__}: {exc}", file=sys.stderr)
+        label = {"title": subject.strip(), "domain": None, "source": None, "matchedTaskState": None, "description": None}
+        candidate_count = 0
+        hub = None
+    return {
+        "branch": branch,
+        "taskId": task_id,
+        "title": f"Triage batch: {candidate_count} candidate-doc update(s)" if candidate_count else label["title"],
+        "domain": label["domain"],
+        "source": label["source"],
+        "matchedTaskState": label["matchedTaskState"],
+        "description": label["description"],
+        "subject": subject.strip(),
+        "headSha": head_sha,
+        **({"candidateCount": candidate_count} if candidate_count else {}),
+        "pushedAt": pushed_at,
+        "ahead": ahead,
+        "behind": behind,
+        "mainBranch": main_branch,
+        "willConflict": conflict["willConflict"],
+        "conflictFiles": conflict["conflictFiles"],
+        # Present only when a coordinator hub owns this branch -- carries progress +
+        # integration-gate status + a `readyToMerge` flag the UI uses to warn before a
+        # premature merge (a stacked file-decompose branch merged before its wiring
+        # task 404s the moved routes).
+        "hub": hub,
+    }
+
+
 def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=None, fetch_timeout=30):
     """The ACTIVE project's list by default. repo_root/pipeline_dir name another registered project (branch_projects.py): it always fetches (the caller owns that
     project's timer) and leaves the active project's held-hub cache and fetch timer alone."""
@@ -2578,70 +2647,9 @@ def _build_unmerged_branch_list(force_fetch=True, repo_root=None, pipeline_dir=N
         if len(parts) != 4:
             continue
         full_ref, head_sha, pushed_at, subject = parts
-        branch = full_ref.removeprefix("origin/")
-        task_id = branch.removeprefix("agent/")
-
-        try:
-            ahead = memo(repo_root, base_sha, head_sha, "ahead",
-                         lambda: int(_run_git(["rev-list", "--count", f"origin/{main_branch}..{full_ref}"], repo_root).strip() or "0"))
-        except (RuntimeError, ValueError) as exc:
-            logger.warning("Skipping branch %s: failed to compute ahead-count (%s: %s)", full_ref, type(exc).__name__, exc)
-            continue
-        if ahead == 0:
-            # Already fully merged (e.g. landed by hand, or a stale ref pending prune on
-            # the remote) -- nothing for a human to act on, would just be clutter here.
-            continue
-        if memo(repo_root, base_sha, head_sha, "squashed", lambda: _branch_content_state(repo_root, main_branch, full_ref), final=lambda v: v is not None) is True:
-            # Landed by SQUASH (or an identical hand-applied change): the commits are "ahead" by ancestry but there is nothing left to merge.
-            continue
-
-        try:
-            behind = memo(repo_root, base_sha, head_sha, "behind",
-                          lambda: int(_run_git(["rev-list", "--count", f"{full_ref}..origin/{main_branch}"], repo_root).strip() or "0"))
-        except (RuntimeError, ValueError):
-            behind = None
-
-        # The real merge in a checkout runs only when it can have changed: branch_conflict_carry keeps the answer while main moves without touching the branch's files.
-        conflict = branch_conflict_carry.conflict_answer(
-            repo_root, branch, base_sha, head_sha, run_git=_run_git,
-            check=lambda: memo(repo_root, base_sha, head_sha, "conflict", lambda: _check_merge_conflict(repo_root, main_branch, branch), final=lambda v: v.get("checked") is True))
-
-        try:
-            label = _label_for_branch(task_id, pipeline_dir, subject.strip(), repo_root=repo_root)
-            candidate_count = _triage_candidate_count(repo_root, main_branch, full_ref, subject, label)
-            try:
-                trailers = memo(repo_root, base_sha, head_sha, "trailers", lambda: branch_trailer_ids(_run_git, repo_root, main_branch, full_ref))
-            except (RuntimeError, subprocess.SubprocessError, OSError):
-                trailers = []
-            hub = get_hub_data_provider().hub_for_branch(qdir, branch, list(dict.fromkeys([task_id, *trailers])))
-        except Exception as exc:  # noqa: BLE001 -- one malformed task record must not blank the whole project's list
-            print(f"[branches] label/hub for {branch} failed (non-fatal): {type(exc).__name__}: {exc}", file=sys.stderr)
-            label = {"title": subject.strip(), "domain": None, "source": None, "matchedTaskState": None, "description": None}
-            candidate_count = 0
-            hub = None
-        branches.append({
-            "branch": branch,
-            "taskId": task_id,
-            "title": f"Triage batch: {candidate_count} candidate-doc update(s)" if candidate_count else label["title"],
-            "domain": label["domain"],
-            "source": label["source"],
-            "matchedTaskState": label["matchedTaskState"],
-            "description": label["description"],
-            "subject": subject.strip(),
-            "headSha": head_sha,
-            **({"candidateCount": candidate_count} if candidate_count else {}),
-            "pushedAt": pushed_at,
-            "ahead": ahead,
-            "behind": behind,
-            "mainBranch": main_branch,
-            "willConflict": conflict["willConflict"],
-            "conflictFiles": conflict["conflictFiles"],
-            # Present only when a coordinator hub owns this branch -- carries progress +
-            # integration-gate status + a `readyToMerge` flag the UI uses to warn before a
-            # premature merge (a stacked file-decompose branch merged before its wiring
-            # task 404s the moved routes).
-            "hub": hub,
-        })
+        row = _build_branch_row(repo_root, pipeline_dir, qdir, main_branch, base_sha, memo, full_ref, head_sha, pushed_at, subject)
+        if row is not None:
+            branches.append(row)
 
     delta = branch_git_memo.take_delta()
     if delta["misses"]:
