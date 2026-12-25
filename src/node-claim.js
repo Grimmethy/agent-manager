@@ -40,7 +40,7 @@ const { rankPriorityResolved } = require('./rank-priority.js');
 const { dispatchClaimNext, dispatchRelease, releaseOrphanedClaims } = require('./dispatch-claim.js');
 const { readQueue } = require('./dispatch-queue-store.js');
 const { countOutstandingLent, resolveNodeCap } = require('./node-cap.js');
-const { overCap } = require('./cloud-pass-cap.js');
+const { overCap, latestFreshStart } = require('./cloud-pass-cap.js');
 const { SOURCE: QUESTION_SOURCE } = require('./question.js');
 const { SOURCE: CONCERN_SOURCE } = require('./concern.js');
 
@@ -96,12 +96,19 @@ function skipPremiumFrom(env = process.env) {
   return ['true', '1', 'on'].includes(String(env.AGENT_MANAGER_NODE_SKIP_PREMIUM || '').trim().toLowerCase());
 }
 
-// How many times a node reported this task blocked (history stage 'node-blocked <nodeId>', written by lend-task applyNodeBlock). A node that
-// blocked it MAX_NODE_BLOCKS times is not offered the task again, so a task a node cannot do does not bounce between wok and that node.
+// How many times a node reported this task blocked (history stage 'node-blocked <nodeId>', written by lend-task applyNodeBlock). Only blocks after the task's
+// latest real fresh start (latestFreshStart in src/cloud-pass-cap.js: an answer, an amend, or a requeue with a named cause fixed) count; with no fresh start, all count.
+// Entries with no readable time still count. A node that blocked it MAX_NODE_BLOCKS times is not offered the task again, so a task a node cannot do does not bounce between wok and that node.
 const MAX_NODE_BLOCKS = 2;
 function nodeBlockedCount(task, nodeId) {
   if (!task || !Array.isArray(task.history) || !nodeId) return 0;
-  return task.history.filter((h) => h && h.stage === `node-blocked ${nodeId}`).length;
+  const since = latestFreshStart(task);
+  const blocks = task.history.filter((h) => h && h.stage === `node-blocked ${nodeId}`);
+  if (since === null) return blocks.length;
+  return blocks.filter((h) => {
+    const t = typeof h.at === 'number' ? h.at : Date.parse(String(h.at));
+    return !Number.isFinite(t) || t > since;
+  }).length;
 }
 
 function readJson(file) {
