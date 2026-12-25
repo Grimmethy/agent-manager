@@ -39,7 +39,7 @@ test('a valid heartbeat is recorded and answered with ok, globalPause false and 
   try {
     const r = await s.post({ id: 'grimm', state: 'up', load: 0.5, freeRamGb: 11, paused: false }, s.auth);
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null });
+    assert.deepEqual(r.body, { ok: true, globalPause: false, serverTime: '2026-11-11T12:00:00.000Z', concurrencyCap: null, skillsSha: null, maxHeldIds: 5000 });
     const rec = loadNodes(s.env).grimm;
     assert.equal(rec.lastSeen, '2026-11-11T12:00:00.000Z');
     assert.equal(rec.freeRamGb, 11);
@@ -132,7 +132,7 @@ test('/claim answers idle with task null and a 60 second retry when the queue is
   try {
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
   } finally { await s.close(); }
 });
 
@@ -142,7 +142,7 @@ test('/claim never calls claimNext for a paused node and answers idle', async ()
   try {
     await s.post({ id: 'grimm', state: 'up', paused: true }, s.auth);
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
     assert.equal(calls, 0);
   } finally { await s.close(); }
 });
@@ -153,12 +153,12 @@ test('/claim lends to a node paused only by site-traffic (its cloud lanes keep w
   try {
     await s.post({ id: 'grimm', state: 'up', paused: true, pauseSource: 'site-traffic' }, s.auth);
     const lent = await s.post({ id: 'grimm' }, s.auth, '/claim');
-    assert.deepEqual(lent.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' });
+    assert.deepEqual(lent.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo', maxHeldIds: 5000 });
     assert.equal(calls, 1);
     for (const hb of [{ paused: true, pauseSource: 'operator' }, { paused: true, pauseSource: 'site-backstop' }, { paused: true }]) {
       await s.post({ id: 'grimm', state: 'up', ...hb }, s.auth);
       const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
-      assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 }, JSON.stringify(hb));
+      assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 }, JSON.stringify(hb));
     }
     assert.equal(calls, 1, 'nothing lent under any other pause');
   } finally { await s.close(); }
@@ -170,7 +170,7 @@ test('/claim with a claimable task answers the task, lease and repo and passes t
   try {
     const r = await s.post({ id: 'grimm', classes: ['adhoc'] }, s.auth, '/claim');
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo' });
+    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: { taskId: 'T1' }, repo: '/repo', maxHeldIds: 5000 });
     assert.equal(seen[0].nodeId, 'grimm');
     assert.equal(seen[0].claimant, 'grimm');
     assert.deepEqual(seen[0].classes, ['adhoc']);
@@ -233,7 +233,7 @@ test('an idle claim that looked at unusable entries writes one log line with the
   } });
   try {
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
-    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60 });
+    assert.deepEqual(r.body, { ok: true, task: null, retryAfterSec: 60, maxHeldIds: 5000 });
     assert.equal(lines.length, 1);
     assert.match(lines[0], /^dispatch idle: looked at 3 entries; skipped: /);
     assert.match(lines[0], /past-cloud-pass-cap=2/);
@@ -268,7 +268,7 @@ test('a dispatch claim answered with a null lease is passed to the node as it is
   try {
     const r = await s.post({ id: 'grimm' }, s.auth, '/claim');
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' } });
+    assert.deepEqual(r.body, { ok: true, task: { id: 'T1' }, lease: null, repo: { remoteUrl: 'u' }, maxHeldIds: 5000 });
   } finally { await s.close(); }
 });
 
@@ -358,19 +358,22 @@ test('a claim with 600 held ids (about 40 KB) is read and the whole list reaches
   assert.deepEqual(r.held, ids);
 });
 
-test('the held list is capped at 1000 ids, and non-strings, empty strings and ids over 300 characters are dropped', async () => {
-  const many = Array.from({ length: 1500 }, (_, i) => `t${i}`);
-  assert.equal((await heldSeen(many)).held.length, 1000);
+test('the held list is capped at 5000 ids, and non-strings, empty strings and ids over 300 characters are dropped', async () => {
+  const many = Array.from({ length: 5100 }, (_, i) => `t${i}`);
+  assert.equal((await heldSeen(many)).held.length, 5000);
   assert.deepEqual((await heldSeen([1, null, '', 'x'.repeat(301), 'ok', 'y'.repeat(300)])).held, ['ok', 'y'.repeat(300)]);
   assert.deepEqual((await heldSeen('nope')).held, []);
 });
 
-test('a claim body over 128 KB is still refused as too large', async () => {
+test('a heartbeat body over 128 KB is refused as too large, and a claim body over the claim cap is refused too', async () => {
   const s = await start();
   try {
-    const r = await s.post({ id: 'grimm', held: ['x'.repeat(1000)], pad: 'x'.repeat(140000) }, s.auth, '/claim');
-    assert.equal(r.status, 400);
-    assert.equal(r.body.error, 'body too large');
+    const hb = await s.post({ id: 'grimm', pad: 'x'.repeat(140000) }, s.auth, '/heartbeat');
+    assert.equal(hb.status, 400);
+    assert.equal(hb.body.error, 'body too large');
+    const claim = await s.post({ id: 'grimm', pad: 'x'.repeat(1600000) }, s.auth, '/claim');
+    assert.equal(claim.status, 400);
+    assert.equal(claim.body.error, 'body too large');
   } finally { await s.close(); }
 });
 

@@ -47,11 +47,13 @@ const { withoutLiveDispatchClaims, hasLiveDispatchClaim } = require('./dispatch-
 const { dispatchRelease, releaseUnheldNodeClaims } = require('./dispatch-claim.js');
 const { writeJsonAtomicSync } = require('./atomic-write.js');
 const { resolveNodePipelineDirs } = require('./node-pipeline-dirs.js');
+const { REGISTRY_MAX_HELD_IDS } = require('./node-pull-entry.js');
 
 // A claim request carries the node's held task ids (src/node-pull-entry.js heldTaskIds, up to MAX_HELD_IDS of them), which is far over a heartbeat's size.
 const MAX_BODY_BYTES = 128 * 1024;
-const MAX_HELD_IDS = 1000;
 const MAX_HELD_ID_LENGTH = 300;
+// The claim body is sized for REGISTRY_MAX_HELD_IDS ids of at most MAX_HELD_ID_LENGTH characters each, plus 16 KiB of JSON around them. Only the claim route uses it.
+const CLAIM_MAX_BODY_BYTES = REGISTRY_MAX_HELD_IDS * (MAX_HELD_ID_LENGTH + 3) + 16 * 1024;
 const MAX_INFLIGHT_IDS = 200;   // the ids a node has in flight and the ids it ended as blocked (src/node-pull-entry.js inFlightTaskIds, blockedTaskIds)
 const MAX_BLOCKED_IDS = 200;
 const RETRY_AFTER_SEC = 60;
@@ -79,7 +81,10 @@ function send(res, status, body, extraHeaders = {}) {
   res.end(text);
 }
 
-function readBody(req) {
+// Every /claim and heartbeat reply names the registry's held-id cap, so a node knows how many ids it may send.
+const withMaxHeldIds = (body) => ({ ...body, maxHeldIds: REGISTRY_MAX_HELD_IDS });
+
+function readBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -87,7 +92,7 @@ function readBody(req) {
     req.on('data', (c) => {
       if (tooLarge) return;
       size += c.length;
-      if (size > MAX_BODY_BYTES) { tooLarge = true; reject(Object.assign(new Error('body too large'), { status: 400 })); return; }
+      if (size > limit) { tooLarge = true; reject(Object.assign(new Error('body too large'), { status: 400 })); return; }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -282,7 +287,7 @@ function createServer({
     }
     const pause = readPause('global', env, now());
     // concurrencyCap: the node's cap from its record, so its lane feed holds carries to one lane each, up to it (escalation lanes, owner 2026-12-09).
-    return send(res, 200, { ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() });
+    return send(res, 200, withMaxHeldIds({ ok: true, globalPause: pause !== null && pause.source !== 'wok', serverTime: new Date(now()).toISOString(), concurrencyCap: Number.isInteger(rec.concurrencyCap) ? rec.concurrencyCap : null, skillsSha: readSkillsSha(env), ...shutdownField() }));
   };
 
   const handleSkillsSha = async (res, payload) => {
@@ -404,8 +409,8 @@ function createServer({
     }
     refreshPipelineDirs();
     nodeShutdowns.delete(payload.id);
-    const notLendable = () => send(res, 200, { ok: true, task: null, reason: 'named-task-not-lendable', retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
-    const idle = () => send(res, 200, { ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() });
+    const notLendable = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, reason: 'named-task-not-lendable', retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
+    const idle = () => send(res, 200, withMaxHeldIds({ ok: true, task: null, retryAfterSec: RETRY_AFTER_SEC, ...shutdownField() }));
     // The unusable queue entries this claim looked at (src/node-claim.js skipped). A claim that ends idle with some writes one line for them; a logger failure is logged and the idle answer still goes out.
     const skipped = [];
     const logIdleSkips = (list) => {
@@ -434,7 +439,7 @@ function createServer({
       console.error(`node-registry: ${payload.id} closed its claim connection before the answer; nothing was lent`);
       return;
     }
-    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, MAX_HELD_IDS) : [];
+    const held = Array.isArray(payload.held) ? payload.held.filter((id) => typeof id === 'string' && id.length > 0 && id.length <= MAX_HELD_ID_LENGTH).slice(0, REGISTRY_MAX_HELD_IDS) : [];
     // A busy dispatch queue lock is retried inside this request (CLAIM_LOCK_ATTEMPTS tries, CLAIM_LOCK_WAIT_MS apart); still busy, the node gets the idle answer with retryAfterSec 5.
     // Any other error reaches the catch-all (500, one log line).
     let result = null;
@@ -450,7 +455,7 @@ function createServer({
         break;
       } catch (e) {
         if (!isBusyLock(e)) throw e;
-        if (attempt >= CLAIM_LOCK_ATTEMPTS) return send(res, 200, { ok: true, task: null, retryAfterSec: CLAIM_LOCK_RETRY_AFTER_SEC, ...shutdownField() });
+        if (attempt >= CLAIM_LOCK_ATTEMPTS) return send(res, 200, withMaxHeldIds({ ok: true, task: null, retryAfterSec: CLAIM_LOCK_RETRY_AFTER_SEC, ...shutdownField() }));
         await new Promise((resolve) => setTimeout(resolve, CLAIM_LOCK_WAIT_MS));
       }
     }
@@ -460,7 +465,7 @@ function createServer({
       return idle();
     }
     if (result.lease && result.lease.state === 'lent') armSettle(result.lease.taskId, Date.parse(result.lease.expiresAt), onDue);
-    return send(res, 200, { ok: true, task: result.task, lease: result.lease, repo: result.repo, ...shutdownField() });
+    return send(res, 200, withMaxHeldIds({ ok: true, task: result.task, lease: result.lease, repo: result.repo, ...shutdownField() }));
   };
 
   const handleEvent = async (res, payload) => {
@@ -516,7 +521,7 @@ function createServer({
 
       let payload;
       try {
-        payload = JSON.parse(await readBody(req));
+        payload = JSON.parse(await readBody(req, url === '/claim' ? CLAIM_MAX_BODY_BYTES : MAX_BODY_BYTES));
       } catch (e) {
         // Answer first, then drop the connection, so an oversized upload gets its 400 and is not read to the end.
         if (e.status) res.once('finish', () => req.destroy());
