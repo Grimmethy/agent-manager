@@ -52,6 +52,9 @@ async function handleNeedsWork({ taskId, claim, node, env = process.env }) {
   if (verified.success) {
     return { action: 'merge', reason: 'verification passed' };
   }
+  if (verified.reason === 'verifier not implemented') {
+    return { action: 'block', reason: 'verification not implemented' };
+  }
 
   // Verification failed; return to needs-work with the next reviewer's feedback.
   const nextReview = claim.reviews && claim.reviews[(retryCount + 1) % claim.reviews.length];
@@ -67,14 +70,16 @@ async function handleNeedsWork({ taskId, claim, node, env = process.env }) {
 // would use the node's atomizer or diff-applier.
 async function applySuggestedChanges(branch, changes) {
   // TODO: implement using node's working directory and atomizer.
-  return { success: true };
+  // A stub must never report success.
+  return { success: false, reason: 'apply not implemented' };
 }
 
 // Placeholder for running verification. In a real implementation this would
 // invoke the verifier on the working branch.
 async function runVerification(branch, env) {
   // TODO: implement using node's verifier.
-  return { success: true };
+  // A stub must never report success.
+  return { success: false, reason: 'verifier not implemented' };
 }
 
 module.exports = {
