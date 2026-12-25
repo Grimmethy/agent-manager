@@ -238,6 +238,11 @@ function stopRemovedLanes({ instancesDir, heartbeats, pidDir, env = process.env,
 }
 
 // dryRun (node src/dead-process-check.js --dry-run): the same actions are returned, but nothing is written or killed: no cooldown entry, no restart marker removed, no surviving draft child killed.
+// Heartbeat carried on flag and restart actions (contract for the bash parser): the instance's lastHeartbeat, or '' when absent.
+function heartbeatOf(hb) {
+  return hb.lastHeartbeat != null ? String(hb.lastHeartbeat) : '';
+}
+
 async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), dryRun = false, killDraftChild = killSurvivingDraftChild, hotplug = null }) {
   const actions = [];
   let names = [];
@@ -314,6 +319,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
         actions.push({
           instanceId: hb.instanceId,
           pid: hb.pid,
+          heartbeat: heartbeatOf(hb),
           action: 'restart',
           reason: `planned restart (restart marker or 'restarting' heartbeat), process gone, heartbeat ${Math.round(ageSeconds)}s old`,
           script: plannedTarget.script,
@@ -359,7 +365,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
 
       const target = restartTargetFor(hb.instanceId);
       if (!target) {
-        actions.push({ instanceId: hb.instanceId, pid: hb.pid, action: 'flag', reason: `stale ${Math.round(ageSeconds)}s, pid ${pidAlive ? 'alive' : 'gone'}, no restart rule matches` });
+        actions.push({ instanceId: hb.instanceId, pid: hb.pid, heartbeat: heartbeatOf(hb), action: 'flag', reason: `stale ${Math.round(ageSeconds)}s, pid ${pidAlive ? 'alive' : 'gone'}, no restart rule matches` });
         continue;
       }
 
@@ -367,6 +373,7 @@ async function deadProcessCheck({ instancesDir, cooldownPath, now = Date.now(), 
       actions.push({
         instanceId: hb.instanceId,
         pid: hb.pid,
+        heartbeat: heartbeatOf(hb),
         action: isZombie ? 'restart-after-kill' : 'restart',
         reason: (hb.instanceId === 'ollama-proxy' ? 'ollama-proxy down: ' : '') + (isZombie ? `zombie: pid lingered but heartbeat stale ${Math.round(ageSeconds)}s` : `process confirmed gone, heartbeat stale ${Math.round(ageSeconds)}s`),
         script: target.script,
