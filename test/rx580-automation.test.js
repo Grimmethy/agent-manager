@@ -154,6 +154,14 @@ describe('rx580 automation', () => {
     assert.equal(laneOn(sb), false);
   }));
 
+  it('a gateway state folder that does not exist is not a limit: the lane stays off and nothing is written', () => withSandbox((sb) => {
+    setDisabled(LANE_ID, true, sb.env);
+    const env = { ...sb.env, RX580_GATEWAY_STATE_DIR: path.join(sb.root, 'no-such-gateway-folder') };
+    assert.equal(check(env, NOW).action, 'none');
+    assert.equal(isSwitchedOff(LANE_ID, env, NOW), true, 'lane stays off');
+    assert.equal(fs.existsSync(path.join(env.RX580_GATEWAY_STATE_DIR, 'rx580-on-limit.json')), false, 'no state file written');
+  }));
+
   it('the systemd units watch gw1 to gw14 and retry the check on failure', () => {
     const dir = path.join(__dirname, '..', 'scripts', 'systemd');
     const pathUnit = fs.readFileSync(path.join(dir, 'rx580-on-limit.path'), 'utf8');
