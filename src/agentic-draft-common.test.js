@@ -15,7 +15,7 @@ const { execFileSync } = require('child_process');
 
 const {
   parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, priorRejectionBlock, groundedOnlyBlock,
-  RESOLUTION_RE, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
+  RESOLUTION_RE, readResolution, resolveAgenticDraft, prepareAdhocWorktree, agenticWorktreePaths,
   runAgenticDraftInWorktree, SELF_DECLARED_PARTIAL_SCOPE_RE,
 } = require('./agentic-draft-common.js');
 
@@ -188,6 +188,49 @@ test('RESOLUTION_RE recognises all four verbs, case-insensitively', () => {
     assert.equal(('RESOLUTION: ' + v).match(RESOLUTION_RE)[1].toLowerCase(), v);
   }
   assert.equal('RESOLUTION: something-else'.match(RESOLUTION_RE), null);
+});
+
+test('readResolution: a mid-sentence quote does not beat a final anchored verdict', () => {
+  const r = readResolution('I will avoid writing If RESOLUTION: decompose here.\nRESOLUTION: implemented');
+  assert.equal(r.verdict, 'implemented');
+  assert.equal(r.index, 1);
+});
+
+test('readResolution: anchored decompose keeps the JSON array in tail', () => {
+  const r = readResolution('RESOLUTION: decompose\n[{"title":"p1","rawText":"a"}]\nsplit');
+  assert.equal(r.verdict, 'decompose');
+  assert.equal(r.tail, '[{"title":"p1","rawText":"a"}]\nsplit');
+});
+
+test('readResolution: a markdown-bolded verdict line is anchored', () => {
+  assert.equal(readResolution('done\n**RESOLUTION: implemented**').verdict, 'implemented');
+});
+
+test('readResolution: an unanchored mid-sentence verdict falls back to RESOLUTION_RE', () => {
+  const answer = 'all done, RESOLUTION: no-changes-needed inline';
+  const r = readResolution(answer);
+  assert.equal(r.verdict, answer.match(RESOLUTION_RE)[1].toLowerCase());
+  assert.equal(r.verdictLines, 0);
+  assert.equal(r.index, 0);
+});
+
+test('readResolution: two different verdict lines make the last one win and set note', () => {
+  const r = readResolution('RESOLUTION: decompose\nchanged my mind\nRESOLUTION: implemented');
+  assert.equal(r.verdict, 'implemented');
+  assert.equal(r.verdictLines, 2);
+  assert.equal(r.index, 2);
+  assert.equal(r.note, 'RESOLUTION: decompose');
+});
+
+test('readResolution: an unknown verb on an anchored line falls back', () => {
+  const r = readResolution('RESOLUTION: bogus-verb\nI think RESOLUTION: implemented');
+  assert.equal(r.verdict, 'implemented');
+  assert.equal(r.verdictLines, 0);
+  assert.equal(r.index, 1);
+});
+
+test('readResolution: no verdict returns null', () => {
+  assert.equal(readResolution('no verdict in this text'), null);
 });
 
 // --- resolveAgenticDraft against a real worktree -----------------------------------

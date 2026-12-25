@@ -109,6 +109,46 @@ function groundedOnlyBlock(paths) {
 // `needs-human-decision` routes straight to queue/needs-clarification/.
 const RESOLUTION_RE = /RESOLUTION:\s*(implemented|no-changes-needed|decompose|needs-human-decision)\b/i;
 
+// A verdict line: RESOLUTION: <verb> at the start of a line, after optional blanks and
+// markdown marks (** _ ` >). A verdict quoted mid-sentence never matches this.
+const ANCHORED_RESOLUTION_RE = /^[\s>*_`]*RESOLUTION:\s*(implemented|no-changes-needed|decompose|needs-human-decision)\b/i;
+
+// Reads the verdict from a finished pass's closing text. The last anchored verdict line
+// wins. With none, falls back to RESOLUTION_RE over the whole answer. Returns null when no
+// verdict is found, else { verdict, index, verdictLines, note, tail }: index is the chosen
+// line, verdictLines counts anchored verdict lines, note is the earlier distinct verdict
+// line when two differ, and tail is the text after the chosen line.
+function readResolution(answer) {
+  if (typeof answer !== 'string' || !answer) return null;
+  const lines = answer.split('\n');
+  const hits = [];
+  lines.forEach((line, i) => {
+    const m = ANCHORED_RESOLUTION_RE.exec(line);
+    if (m) hits.push({ i, verdict: m[1].toLowerCase(), line });
+  });
+  if (hits.length) {
+    const last = hits[hits.length - 1];
+    const distinct = hits.find((h) => h.verdict !== last.verdict);
+    return {
+      verdict: last.verdict,
+      index: last.i,
+      verdictLines: hits.length,
+      note: distinct ? distinct.line.trim() : null,
+      tail: lines.slice(last.i + 1).join('\n'),
+    };
+  }
+  const m = RESOLUTION_RE.exec(answer);
+  if (!m) return null;
+  const index = answer.slice(0, m.index).split('\n').length - 1;
+  return {
+    verdict: m[1].toLowerCase(),
+    index,
+    verdictLines: 0,
+    note: null,
+    tail: lines.slice(index + 1).join('\n'),
+  };
+}
+
 // Self-declared-partial-scope gate (2026-09-09) -- root-caused live: adhoc-brain-dump-
 // bd-1788769575997-orphaned-claim-recovery-cost-... closed RESOLUTION: implemented (and
 // its originating brain-dump entry got marked fully resolved) while its own plan text
@@ -1375,10 +1415,13 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
     return resolveDegenerate(ctx);
   }
 
-  const resolutionMatch = summary.match(RESOLUTION_RE);
-  let resolution = resolutionMatch ? resolutionMatch[1].toLowerCase() : null;
+  const resolutionRead = readResolution(summary);
+  let resolution = resolutionRead ? resolutionRead.verdict : null;
   if (modelLabel) task.draftModel = modelLabel;
   meta.resolution = resolution || undefined;
+  if (resolutionRead && resolutionRead.note) {
+    appendHistoryEvent(task, 'advisory', `closing text quotes another RESOLUTION verdict before its own; read as the last one. Earlier line: ${resolutionRead.note}`.slice(0, 600));
+  }
 
   if (!resolution) {
     // Fix (2026-08-31, bra-1788142124203): the run hit its turn cap and even
@@ -1394,7 +1437,7 @@ function resolveAgenticDraftInner(task, { result, worktreeDir, modelLabel, retri
   }
 
   if (resolution === 'decompose') {
-    const afterResolution = summary.slice(resolutionMatch.index + resolutionMatch[0].length);
+    const afterResolution = resolutionRead.tail;
     const subTasks = parseSubTaskProposals(afterResolution);
     const n = subTasks ? subTasks.length : 0;
     // Three sub-branches, extracted verbatim into their own per-case helpers
@@ -1622,7 +1665,7 @@ function summariseInvestigation(responseText, toolCallLog) {
 
 module.exports = {
   GIT_ENV, GIT_TIMEOUT_MS, runGit, priorRejectionBlock, groundedOnlyBlock,
-  RESOLUTION_RE, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
+  RESOLUTION_RE, readResolution, parseSubTaskProposals, formatSubTaskProposalsForReview, parseClarificationOptions, extractFirstJsonArray,
   agenticWorktreePaths, prepareAdhocWorktree, cleanupAdhocWorktree, applyPartialDiff,
   runAgenticDraftInWorktree, resolveAgenticDraft,
   summariseInvestigation,
