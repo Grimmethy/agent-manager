@@ -78,6 +78,22 @@ class TestAggregateHubVerdict(unittest.TestCase):
         """Pending beats fail when both are present."""
         self.assertEqual(hpb.aggregate_hub_verdict([None, "needs-work"]), "pending")
 
+    def test_aggregate_hub_verdict_fail_then_missing_is_pending(self):
+        """A failing piece ahead of a missing piece -> pending (pending overrides fail)."""
+        self.assertEqual(hpb.aggregate_hub_verdict(["fail", None]), "pending")
+
+    def test_aggregate_hub_verdict_missing_then_fail_is_pending(self):
+        """A missing piece ahead of a failing piece -> pending."""
+        self.assertEqual(hpb.aggregate_hub_verdict([None, "fail"]), "pending")
+
+    def test_aggregate_hub_verdict_all_missing_is_pending(self):
+        """Every piece missing a verdict -> pending."""
+        self.assertEqual(hpb.aggregate_hub_verdict([None, None]), "pending")
+
+    def test_aggregate_hub_verdict_all_fail(self):
+        """Every piece failing (no missing verdicts) -> fail."""
+        self.assertEqual(hpb.aggregate_hub_verdict(["fail", "fail"]), "fail")
+
     def test_aggregate_hub_verdict_empty_list(self):
         """Empty list (no pieces) -> pass."""
         self.assertEqual(hpb.aggregate_hub_verdict([]), "pass")
