@@ -79,7 +79,7 @@ def _apply_amendment(record, raw_text, files, reason, from_state=None):
     record.pop("priorRejectionFeedback", None)
     record["localRejectCount"] = 0
     history = record.setdefault("history", [])
-    event = {"stage": "amended", "reason": reason, "files": files or None}
+    event = {"stage": "amended", "at": datetime.now(timezone.utc).isoformat(), "reason": reason, "files": files or None}
     if from_state:
         event["from"] = from_state
     history.append(event)
