@@ -272,6 +272,42 @@ function putChecklist(featuresDir, slug, text) {
   fs.writeFileSync(path.join(featuresDir, slug, 'checklist.md'), text);
 }
 
+test('listed chain: a stalled task that a listed task waits on through an intermediate dependsOn opens one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'L1', title: 'Listed', dependsOn: ['M1'] });
+  putTask(dir, 'pending', { id: 'M1', title: 'Middle', dependsOn: ['TB2'] });
+  putTask(dir, 'blocked', { id: 'TB2', title: 'Deep dependency', blockedReason: 'x' });
+  putCritical(stateDir, ['L1']);
+  stall(dir, 'TB2', 'blocked', 'x');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Stalled critical task: Deep dependency');
+}));
+
+test('listed chain: a stalled task that no listed dependsOn chain reaches opens no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'L2', title: 'Listed', dependsOn: ['OTHER1'] });
+  putTask(dir, 'blocked', { id: 'NC6', title: 'Unrelated', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['L2']);
+  stall(dir, 'NC6', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+  assert.equal(casesOf(dir).length, 1);
+}));
+
+test('listed chain: a listed task whose dependsOn chain ends with no match opens no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'pending', { id: 'L3', title: 'Listed', dependsOn: ['M3'] });
+  putTask(dir, 'pending', { id: 'M3', title: 'Middle', dependsOn: ['END3'] });
+  putTask(dir, 'pending', { id: 'END3', title: 'End', dependsOn: [] });
+  putTask(dir, 'blocked', { id: 'NC7', title: 'Unrelated', developer: 'dev-x', blockedReason: 'stuck' });
+  putCritical(stateDir, ['L3']);
+  stall(dir, 'NC7', 'blocked', 'stuck');
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
 test('1: a listed critical task that is blocked opens exactly one question for dev-manager', () => sandbox((dir, stateDir) => {
   putTask(dir, 'blocked', { id: 'T1', title: 'Ship the thing', status: 'blocked', blockedReason: 'waiting on the key', history: [{ at: '2026-12-22T10:00:00.000Z', stage: 'blocked', detail: 'worker stuck' }] });
   putTask(dir, 'pending', { id: 'C1', title: 'After', dependsOn: ['T1'] });

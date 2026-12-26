@@ -63,3 +63,28 @@ test('a missing link target falls back to the original item id', () => {
   assert.equal(cs.criticalRank({ id: 'orig-task' }, list, ctx), 0);
   assert.equal(cs.criticalRank({ id: 'ghost-task' }, list, ctx), Infinity);
 });
+
+// The open replacement takes the original's list index, not 0: a mutant that always returns 0 fails here.
+test('an open replacement of the item at list index 1 ranks at 1', () => {
+  const pipelineDir = makePipeline({ 'orig-task': replacedBy('repl-task'), 'repl-task': null, 'other-task': null });
+  const list = [{ type: 'task', id: 'other-task' }, { type: 'task', id: 'orig-task' }];
+  const ctx = { pipelineDir };
+  assert.equal(cs.criticalRank({ id: 'repl-task' }, list, ctx), 1);
+  assert.equal(cs.criticalRank({ id: 'other-task' }, list, ctx), 0);
+});
+
+// Two hops: the walk must follow orig -> mid -> end, not stop after one hop.
+test('a two-hop replaced-by chain ranks the open end at the original place', () => {
+  const pipelineDir = makePipeline({ 'orig-task': replacedBy('mid-task'), 'mid-task': replacedBy('end-task'), 'end-task': null });
+  const list = [{ type: 'task', id: 'orig-task' }];
+  const ctx = { pipelineDir };
+  assert.equal(cs.criticalRank({ id: 'end-task' }, list, ctx), 0);
+  assert.equal(cs.criticalRank({ id: 'orig-task' }, list, ctx), Infinity);
+});
+
+// Comparison signs: a lower rank sorts first, and equal ranks compare 0.
+test('compareCriticalRank orders ranks in both directions and returns 0 for equal ranks', () => {
+  assert.equal(cs.compareCriticalRank(Infinity, 0), 1);
+  assert.equal(cs.compareCriticalRank(0, 0), 0);
+  assert.equal(cs.compareCriticalRank(0, Infinity), -1);
+});
