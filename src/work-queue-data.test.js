@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { workQueuePage, cli } = require('./work-queue-data.js');
+const workQueuePins = require('./work-queue-pins.js');
 
 function write(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -34,6 +35,18 @@ function world(t, orderRows) {
 }
 
 const row = (id, kind, number, extra) => Object.assign({ id, kind, parent: null, number, severity: 'none', reason: `why ${id}` }, extra);
+
+test('removing a pin leaves an unpin record in the pins file: the id, its old number and the order file mtime', (t) => {
+  const { dir, env } = world(t, [row('a', 'task', 1)]);
+  env.AGENT_MANAGER_WORK_QUEUE_PINS = path.join(dir, 'pins.json');
+  workQueuePins.setPin(env, { id: 'a', number: 3 });
+  workQueuePins.removePin(env, { id: 'a' });
+  const entries = JSON.parse(fs.readFileSync(env.AGENT_MANAGER_WORK_QUEUE_PINS, 'utf8'));
+  const record = entries.find((e) => e.id === 'a');
+  assert.deepStrictEqual(record, { id: 'a', unpinned: true, wasNumber: 3, orderMtimeAtUnpin: fs.statSync(env.AGENT_MANAGER_ORDER_FILE).mtimeMs });
+  assert.deepStrictEqual(workQueuePins.readPins(env), []);
+  assert.deepStrictEqual(Object.keys(workQueuePins.readUnpinRecords(env)), ['a']);
+});
 
 function manyRows(n) {
   return Array.from({ length: n }, (_, i) => row(`t${i + 1}`, 'task', i + 1));
