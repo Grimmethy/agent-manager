@@ -31,9 +31,44 @@ test('without nc-reasons.js: loads without throwing, logs an error naming nc-rea
   assert.match(errors[0], /nc-reasons\.js/);
 });
 
+test('without nc-reasons.js: the error names the missing global and the fallback is a real array', () => {
+  const { ctx, errors } = load(false);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /DESIGN_DECISION_REASONS is not defined/);
+  assert.ok(Array.isArray(ctx.NC_DESIGN_DECISION_REASONS));
+  assert.equal(ctx.NC_DESIGN_DECISION_REASONS.length, 0);
+});
+
 test('with nc-reasons.js loaded first: the alias is the same array and nothing is logged', () => {
   const { ctx, errors } = load(true);
   assert.equal(ctx.NC_DESIGN_DECISION_REASONS, ctx.DESIGN_DECISION_REASONS);
   assert.ok(ctx.NC_DESIGN_DECISION_REASONS.includes('design-decision'));
   assert.deepEqual(errors, []);
+});
+
+test('without nc-reasons.js: the logged error names the missing global and the file that must load first', () => {
+  const { errors } = load(false);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /DESIGN_DECISION_REASONS is not defined/);
+  assert.match(errors[0], /nc-reasons\.js must load before task-detail-modal\.js/);
+});
+
+test('without nc-reasons.js: the fallback is a real array, not undefined or a non-array', () => {
+  const { ctx } = load(false);
+  assert.equal(Array.isArray(ctx.NC_DESIGN_DECISION_REASONS), true);
+  assert.equal(ctx.NC_DESIGN_DECISION_REASONS.length, 0);
+});
+
+test('with nc-reasons.js loaded first: the alias keeps the shared list intact (same length and members, not reassigned to a copy)', () => {
+  const { ctx } = load(true);
+  const shared = ctx.DESIGN_DECISION_REASONS;
+  assert.equal(ctx.NC_DESIGN_DECISION_REASONS, shared);
+  assert.equal(shared.length, 4);
+  assert.deepEqual([...shared], ['design-decision', 'review-exhausted', 'decompose-plan-rejected', 'apply-failed']);
+});
+
+test('with nc-reasons.js loaded first: the alias is strictly identical (===), not a copy', () => {
+  const { ctx } = load(true);
+  assert.strictEqual(ctx.NC_DESIGN_DECISION_REASONS, ctx.DESIGN_DECISION_REASONS);
+  assert.ok(ctx.NC_DESIGN_DECISION_REASONS.length > 0);
 });
