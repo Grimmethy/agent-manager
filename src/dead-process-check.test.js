@@ -531,6 +531,22 @@ test('returns an empty list (never throws) when instancesDir itself is unreadabl
   assert.doesNotThrow(() => findOrphanedModelCallProcesses({ listProcesses, instancesDir: '/no/such/dir' }));
 });
 
+test('returns an empty list when instancesDir is unreadable, even with a local-draft.js process present (liveness unknown, so flag nothing)', () => {
+  const listProcesses = () => [
+    { pid: 100, ppid: 555, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-3090/some-task.json' },
+  ];
+  assert.deepEqual(findOrphanedModelCallProcesses({ listProcesses, instancesDir: '/no/such/dir' }), []);
+});
+
+test('returns an empty list when a heartbeat file is unparsable (its pid is unknown, so a live worker child must not be flagged)', () => {
+  const dir = tempInstancesDir();
+  fs.writeFileSync(path.join(dir, 'worker-3090.json'), '{not json');
+  const listProcesses = () => [
+    { pid: 100, ppid: 555, cmd: 'node /repo/src/local-draft.js /repo/queue/drafting/worker-3090/some-task.json' },
+  ];
+  assert.deepEqual(findOrphanedModelCallProcesses({ listProcesses, instancesDir: dir }), []);
+});
+
 test('flags multiple real orphans in one pass, leaving the one real live worker child alone', () => {
   const dir = tempInstancesDir();
   writeHeartbeat(dir, 'worker-3090', { pid: 555 });
