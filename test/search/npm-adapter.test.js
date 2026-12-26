@@ -126,6 +126,16 @@ test('odd values (string weekly, invalid date) give null; ssh repo normalizes', 
   assert.equal(row.repository, 'https://github.com/owner/repo', 'ssh repo should normalize to https');
 });
 
+test('http:// repository (not https) gives null', () => {
+  const rows = parseNpmSearchOutput({ objects: [{ package: { name: 'http-pkg', links: { repository: 'http://example.com/x' } } }] });
+  assert.equal(rows[0].repository, null);
+});
+
+test('git+ssh:// form is normalized to https', () => {
+  const rows = parseNpmSearchOutput({ objects: [{ package: { name: 'gitssh-pkg', links: { repository: 'git+ssh://git@github.com/owner/repo.git' } } }] });
+  assert.equal(rows[0].repository, 'https://github.com/owner/repo');
+});
+
 test('ssh://git@ form is normalized to https', async () => {
   const data = {
     objects: [
