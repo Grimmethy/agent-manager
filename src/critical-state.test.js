@@ -258,6 +258,18 @@ test('criticalTaskIsWorkable: a task in no queue folder is not workable', () => 
   assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'not-workable' });
 });
 
+// isHeld reads only leasedTo and an active hold of this task. leasedBy, leaseUntil and held are not fields any writer sets, so they never hold a task.
+for (const extra of [{ leasedBy: 'node-2' }, { leaseUntil: '2099-01-01T00:00:00Z' }, { held: true }]) {
+  test(`criticalTaskIsWorkable: a critical task with only ${Object.keys(extra)[0]} set is workable`, () => {
+    const pipe = taskFixture([['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', ...extra }]]);
+    assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
+  });
+}
+test('criticalTaskIsWorkable: an active hold on a different task does not hold this one', () => {
+  const pipe = taskFixture([['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', hold: { active: true, id: 'adhoc-other-1' } }]]);
+  assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
+});
+
 test('compareCritical: critical first, no difference otherwise', () => {
   assert.deepEqual([cs.compareCritical(true, false), cs.compareCritical(false, true), cs.compareCritical(true, true), cs.compareCritical(false, false)], [-1, 1, 0, 0]);
 });
