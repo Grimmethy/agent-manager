@@ -414,6 +414,44 @@ function parseCapabilitiesFlag(value) {
   return out;
 }
 
+const DEFAULT_PROBE_PORT = 7450;
+const PROBE_TIMEOUT_MS = 5000;
+
+// Checks that a node answers on its health route: GET http://<address>:<port>/health. Port: spec.probePort, then AGENT_MANAGER_NODE_PROBE_PORT, then 7450 (the node cloud gateway's documented health port). Returns {ok, reason}; never throws.
+async function probeNode(address, port, { fetch: doFetch = globalThis.fetch } = {}) {
+  if (typeof address !== 'string' || !address.trim()) return { ok: false, reason: 'no address to probe' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const res = await doFetch(`http://${address.trim()}:${port}/health`, { signal: controller.signal });
+    return res && res.ok ? { ok: true, reason: 'ok' } : { ok: false, reason: `HTTP ${res && res.status}` };
+  } catch (e) {
+    return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || 'unreachable') };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Registers a node only after probeNode succeeds. A failed probe throws before anything is written: no nodes.json and no token.
+async function registerNodeProbed(spec = {}, env = process.env, { rotate = false, fetch: doFetch } = {}) {
+  const port = spec.probePort || env.AGENT_MANAGER_NODE_PROBE_PORT || DEFAULT_PROBE_PORT;
+  const probe = await probeNode(spec.address, port, { fetch: doFetch });
+  if (!probe.ok) throw new Error(`probe of node ${JSON.stringify(spec.id)} at ${spec.address || '(no address)'}:${port}/health failed (${probe.reason}); nothing was registered`);
+  return registerNode(spec, env, { rotate });
+}
+
+// CLI entry: 'register' goes through the probe; every other command is main() unchanged.
+async function mainAsync(argv, env = process.env, log = (s) => console.log(s), { fetch: doFetch } = {}) {
+  const [cmd, id, ...rest] = argv;
+  if (cmd !== 'register') return main(argv, env, log);
+  const f = flags(rest);
+  const providers = typeof f.providers === 'string' ? f.providers.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  const capabilities = parseCapabilitiesFlag(f.capabilities);
+  const { record, token } = await registerNodeProbed({ id, address: f.address, cores: f.cores, ramGb: f['ram-gb'], gpu: f.gpu, allowedProviders: providers, concurrencyCap: f.cap, capabilities, probePort: f['probe-port'] }, env, { rotate: f.rotate === true, fetch: doFetch });
+  log(JSON.stringify({ record, token }));
+  return 0;
+}
+
 function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n`)) {
   const [cmd, id, ...rest] = argv;
   if (cmd === 'list') { log(JSON.stringify(listNodes(env))); return 0; }
@@ -437,11 +475,11 @@ function main(argv, env = process.env, log = (s) => process.stdout.write(`${s}\n
 
 if (require.main === module) {
   try {
-    process.exitCode = main(process.argv.slice(2));
+    mainAsync(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 1; });
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
     process.exitCode = 1;
   }
 }
 
-module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, reviewCapableMode, parseCapabilitiesFlag, main };
+module.exports = { publishedSha, behindTooLong, markBehindNotified, recordSkillsSha, readSkillsSha, nodesDir, staleMinutes, isValidNodeId, loadNodes, loadTokens, readNodeRecord, registerNode, verifyToken, recordHeartbeat, statusOf, pauseHoldsNodeWork, listNodes, sweepStale, normalizeCapabilities, reviewCapableMode, parseCapabilitiesFlag, main, mainAsync, probeNode, registerNodeProbed };

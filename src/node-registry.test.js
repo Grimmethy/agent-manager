@@ -16,6 +16,31 @@ function setup(extra = {}) {
 }
 const spec = (over = {}) => ({ id: 'grimm', address: '192.168.40.83', cores: 4, ramGb: 15, gpu: 'RX 580', allowedProviders: ['claude-haiku'], concurrencyCap: 3, ...over });
 
+const { registerNodeProbed } = require('./node-registry.js');
+
+test('registration probes the node first: an unreachable node persists nothing', async () => {
+  const { env, dir } = setup();
+  const probeDown = async () => { throw new Error('connect ECONNREFUSED'); };
+  await assert.rejects(registerNodeProbed(spec(), env, { fetch: probeDown }), /nothing was registered/);
+  assert.equal(fs.existsSync(path.join(dir, 'nodes.json')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'nodes-tokens.json')), false);
+});
+
+test('a node whose health route answers an HTTP error persists nothing', async () => {
+  const { env, dir } = setup();
+  await assert.rejects(registerNodeProbed(spec(), env, { fetch: async () => ({ ok: false, status: 503 }) }), /HTTP 503/);
+  assert.equal(fs.existsSync(path.join(dir, 'nodes.json')), false);
+});
+
+test('a successful probe of the health route registers the node and returns its token', async () => {
+  const { env } = setup();
+  const probed = [];
+  const out = await registerNodeProbed(spec(), env, { fetch: async (url) => { probed.push(url); return { ok: true, status: 200 }; } });
+  assert.deepEqual(probed, ['http://192.168.40.83:7450/health']);
+  assert.match(out.token, /^[0-9a-f]{48}$/);
+  assert.equal(loadNodes(env).grimm.address, '192.168.40.83');
+});
+
 test('the directory defaults to the global state under HOME and the override wins; the stale limit defaults to 5 minutes', () => {
   assert.equal(nodesDir({ HOME: '/home/x' }), '/home/x/.local/state/agent-manager/nodes');
   assert.equal(nodesDir({ HOME: '/home/x', AGENT_MANAGER_NODES_DIR: '/tmp/n' }), '/tmp/n');
