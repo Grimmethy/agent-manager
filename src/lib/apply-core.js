@@ -9,6 +9,36 @@ const { applyGroupB, batchContainsDeleteMode } = require('../apply-group-b.js');
 // Loads the task sources module for its load-time registerTaskSource() calls (the package's built-in sources); usesGroupB reads that registry, so removing this require changes which apply path a task takes.
 require('../task-sources.js');
 
+// Hook registry (step 1 of 4): named seams with today's behaviour as defaults.
+function defaultHooks() {
+  return {
+    storeAdapter: { closeEntry: closeBrainDumpEntryResolved },
+    taskResolved: ({ task, brainDumpPath, note }) => closeOriginatingBrainDumpEntry(task, brainDumpPath, note),
+  };
+}
+const hooks = defaultHooks();
+
+function setHook(name, impl) {
+  if (!Object.prototype.hasOwnProperty.call(hooks, name)) throw new Error(`unknown hook "${name}"`);
+  hooks[name] = impl;
+}
+
+function getHook(name) {
+  return hooks[name];
+}
+
+function resetHooks() {
+  Object.assign(hooks, defaultHooks());
+}
+
+function runTaskResolvedHook({ task, brainDumpPath, note }) {
+  try {
+    hooks.taskResolved({ task, brainDumpPath, note });
+  } catch (e) {
+    console.error(`[taskResolved hook] task ${task && task.id}: ${e && e.message ? e.message : e}`);
+  }
+}
+
 function coAuthorTrailer(task) {
   const draftModel = task.draftModel || '';
   if (draftModel.startsWith('claude:')) {
@@ -164,7 +194,7 @@ function closeOriginatingBrainDumpEntry(task, brainDumpPath, note) {
   const brainDumpEntryId = task.promptContext && task.promptContext.brainDumpEntryId;
   if (!brainDumpEntryId) return;
   try {
-    closeBrainDumpEntryResolved({ brainDumpPath, brainDumpEntryId, note });
+    getHook('storeAdapter').closeEntry({ brainDumpPath, brainDumpEntryId, note });
   } catch (e) {
     // Never let bookkeeping failure turn a real, already-applied fix into a reported
     // apply failure -- same "recording shouldn't break the real feature" contract
@@ -198,4 +228,4 @@ function emptyDigestSkip(task, artifact) {
   return { skipped: true, reason: `nothing to apply: the ${m ? m[1] : 'digest'} for ${repo} produced no files to stage (${id})` };
 }
 
-module.exports = { emptyDigestSkip, coAuthorTrailer, usesGroupB, applyCandidateSplit, applyEntryName, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles };
+module.exports = { setHook, getHook, resetHooks, runTaskResolvedHook, emptyDigestSkip, coAuthorTrailer, usesGroupB, applyCandidateSplit, applyEntryName, writeArtifact, closeOriginatingBrainDumpEntry, assertStageableFiles };
