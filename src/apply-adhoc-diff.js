@@ -673,7 +673,7 @@ function cutRequestIntoChain(task, subTasks, pipelineDir) {
   if (!last) return { skipped: true, reason: 'no proposed step is code work -- nothing left for this task to do' };
   const piece = JSON.parse(fs.readFileSync(fileOf(last.id), 'utf8'));
   fs.rmSync(fileOf(last.id));
-  becomeLastStep(task, piece);
+  becomeLastStep(task, piece, queued.map((t) => t.id).filter((id) => id !== last.id));
   // Steps that wait on the owner are listed on this record, where a hub would have listed them; its own is under its own id.
   const ownerGates = (queued.ownerGates || []).map((g) => (g.id === last.id ? { ...g, id: task.id } : g));
   if (ownerGates.length) task.ownerGates = ownerGates;

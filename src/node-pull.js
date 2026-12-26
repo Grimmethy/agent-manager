@@ -204,6 +204,7 @@ function failure(d, state, error) {
   if (state.consecutiveFailures >= bound) {
     state.gaveUp = true;
     state.gaveUpSince = new Date(d.now()).toISOString();
+    writePullState(d.stateFile, { state: 'gave-up', since: state.gaveUpSince, lastFailureReason: state.lastFailureReason, failures: state.consecutiveFailures });
     d.log(`node-pull: ${reason}; giving up after ${state.consecutiveFailures} consecutive failures (restart or a manual trigger resumes)`);
     return { error: reason, nextAllowedAt: state.nextAllowedAt, gaveUp: true };
   }
@@ -324,6 +325,7 @@ function startArrival(d, state, { body, id, pipelineDir, remoteUrl }) {
 async function pullOnce({ env = process.env, deps = {}, state = makeState(), resume = false, background = false } = {}) {
   const d = resolveDeps(deps);
   d.giveUpAfter = giveUpAfterFailuresFrom(env);
+  d.stateFile = stateFileFrom(env);
   if (state.gaveUp && !resume) return { error: 'gave up after consecutive failures', gaveUp: true };
   try {
     const claimUrl = String(env.AGENT_MANAGER_CLAIM_URL || '').trim();
@@ -453,7 +455,13 @@ async function pullTaskOnce({ taskId, env = process.env, deps = {} } = {}) {
     if (!res || !res.ok) return refused(`claim request failed with HTTP ${res ? res.status : 'no response'}`);
     const body = await res.json();
     if (!body || body.ok !== true) return refused((body && body.reason) || 'claim response was not ok');
-    if (!body.task || body.task.id !== taskId) return refused(body.reason || `wok did not hand out task ${taskId}`);
+    if (!body.task) return refused(body.reason || `wok did not hand out task ${taskId}`);
+    if (body.task.id !== taskId) {
+      // wok lent a different task for a claim naming taskId: release only the task that came, then log and refuse.
+      await releaseLease(d, claimUrl, token, nodeId, body.task.id);
+      d.log(`wok lent ${body.task.id} for a claim naming ${taskId}; leaving it to lease expiry`);
+      return refused(body.reason || `wok did not hand out task ${taskId}`);
+    }
     claimed = true;
     const remoteUrl = String((body.repo && body.repo.remoteUrl) || '').trim();
     if (!remoteUrl) {
@@ -572,6 +580,7 @@ function startDaemon({ env = process.env, deps = {} } = {}) {
         state.gaveUpSince = null;
         state.consecutiveFailures = 0;
         state.backoffMs = 0;
+        writePullState(stateFileFrom(env), { state: 'ok', since, lastFailureReason: null, failures: 0 });
         d.log(`node-pull: resumed from gave-up on ${source || 'marker event'}`);
         // Re-enter the normal path: the same follow-up the trigger() handler does after a pull.
         if (state.nextAllowedAt > d.now()) armRetry();

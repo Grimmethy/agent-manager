@@ -723,6 +723,53 @@ test('an unstamped claim archives old copies just like a stamped one', async (t)
   assert.equal(written.leasedTo, NODE_ID);
 });
 
+test('pullTaskOnce mismatch: releases only the task that came, logs it, and refuses', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const posts = [];
+  const logs = [];
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0003', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async (url, init) => {
+      posts.push({ url, body: JSON.parse(init.body) });
+      if (url === 'stub://claim') return { ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0009', title: 'other' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: (line) => logs.push(line),
+  } });
+  assert.equal(out.result, 'refused');
+  const releases = posts.filter((p) => p.url === 'stub://release');
+  assert.equal(releases.length, 1);
+  assert.deepEqual(releases[0].body, { id: 'node-a', taskId: 'HUB0009' });
+  assert.equal(posts.filter((p) => p.url === 'stub://claim').length, 1);
+  assert.ok(logs.includes('wok lent HUB0009 for a claim naming HUB0003; leaving it to lease expiry'), JSON.stringify(logs));
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce null task: sends no release and writes no mismatch log', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const posts = [];
+  const logs = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0004', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async (url, init) => {
+      posts.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200, json: async () => ({ ok: true, task: null }) };
+    },
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: () => true,
+    log: (line) => logs.push(line),
+  } });
+  assert.equal(out.result, 'refused');
+  assert.equal(posts.length, 1);
+  assert.equal(posts.filter((p) => p.url === 'stub://release').length, 0);
+  assert.equal(logs.filter((l) => l.includes('wok lent')).length, 0);
+});
+
 // FF-10 targeted pull: fetch and the other side effects are injected, so no test reaches a live claim URL.
 function taskEnv(t, dir) {
   const tokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
@@ -737,17 +784,19 @@ test('pullTaskOnce found: claims the named task and writes it to adhoc stamped l
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const calls = [];
   const written = [];
+  const ensured = [];
   const out = await pullTaskOnce({ taskId: 'HUB0001', env: taskEnv(t, dir), deps: {
     heldIds: () => [],
     fetch: async (url, init) => {
       calls.push({ url, body: JSON.parse(init.body) });
       return { ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0001', title: 'x' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) };
     },
-    ensureRepo: async () => ({ ok: true }),
+    ensureRepo: async (info) => { ensured.push(info); return { ok: true }; },
     writeAdhoc: (p, record) => { written.push(record); return true; },
     log: () => {},
   } });
   assert.deepEqual(out, { taskId: 'HUB0001', result: 'found', reason: null });
+  assert.deepEqual(ensured, [{ remoteUrl: 'https://example.invalid/r.git' }]);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].body, { id: 'node-a', task: 'HUB0001' });
   assert.equal(written.length, 1);
@@ -780,6 +829,53 @@ test('pullTaskOnce held: a task this node already holds is not claimed again', a
   } });
   assert.deepEqual(out, { taskId: 'HUB0003', result: 'held', reason: 'already held by this node' });
   assert.equal(fetched, 0);
+});
+
+test('pullTaskOnce refuses a claim answer whose ok is not true, even when it names the task', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0004', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: false, task: { id: 'HUB0004' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) }),
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0004', result: 'refused', reason: 'claim response was not ok' });
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce refuses a claim that hands out a different task than the one asked for', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0005', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0006' }, repo: { remoteUrl: 'https://example.invalid/r.git' } }) }),
+    ensureRepo: async () => ({ ok: true }),
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0005', result: 'refused', reason: 'wok did not hand out task HUB0005' });
+  assert.equal(written.length, 0);
+});
+
+test('pullTaskOnce refuses a claim with no repo.remoteUrl and writes nothing', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-task-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const written = [];
+  const ensured = [];
+  const out = await pullTaskOnce({ taskId: 'HUB0007', env: taskEnv(t, dir), deps: {
+    heldIds: () => [],
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: { id: 'HUB0007' }, repo: {} }) }),
+    ensureRepo: async (info) => { ensured.push(info); return { ok: true }; },
+    writeAdhoc: (p, record) => { written.push(record); return true; },
+    log: () => {},
+  } });
+  assert.deepEqual(out, { taskId: 'HUB0007', result: 'refused', reason: 'claim response has no repo.remoteUrl (task HUB0007)' });
+  assert.equal(ensured.length, 0);
+  assert.equal(written.length, 0);
 });
 
 // --- resume from a gave-up state on a heartbeat.okMarker event (no timers) ---
@@ -921,4 +1017,67 @@ test('when the first clone fails, the next task of the same repo is still writte
   h.clones[1].resolve({});
   await settle();
   assert.deepEqual([h.written('t-a'), h.written('t-c')], [false, true]);
+});
+
+// --- pull state file (pull.stateFile in the nodes config) ---
+
+test('give-up writes the gave-up record with four fields to pull.stateFile', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-state-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'pull-state.json');
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 2, stateFile } });
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg });
+  const state = makeState();
+  const deps = { now: clock().now, log: noLog, fetch: async () => ({ ok: false, status: 503 }) };
+  await pullOnce({ env, deps, state });
+  await pullOnce({ env, deps, state });
+  const record = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.deepEqual(Object.keys(record).sort(), ['failures', 'lastFailureReason', 'since', 'state']);
+  assert.equal(record.state, 'gave-up');
+  assert.equal(record.since, state.gaveUpSince);
+  assert.equal(record.failures, 2);
+  assert.match(record.lastFailureReason, /HTTP 503/);
+});
+
+test('a successful resume rewrites the state file as ok and keeps the since of the give-up', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-pull-state-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'pull-state.json');
+  const markerFile = path.join(dir, 'ok.marker');
+  fs.writeFileSync(markerFile, 'ok\n');
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 1, stateFile }, heartbeat: { okMarker: markerFile } });
+  const { env } = setup(t);
+  const server = await claimServer(t, [{ status: 503, body: { ok: false } }, { body: { ok: true, task: null, retryAfterSec: 0 } }]);
+  const c = clock();
+  const timers = fakeTimers();
+  const watched = [];
+  const daemon = startDaemon({
+    env: { ...env, AGENT_MANAGER_CLAIM_URL: server.url, AGENT_MANAGER_NODES_CONFIG: cfg },
+    deps: {
+      now: c.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, log: noLog,
+      watch: (dir2, cb) => { watched.push(cb); return { close() {}, on() {} }; },
+    },
+  });
+  t.after(() => daemon.stop());
+  const readState = () => (fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null);
+  let given = null;
+  for (let i = 0; i < 100 && !(given && given.state === 'gave-up'); i += 1) { await pause(20); given = readState(); }
+  assert.equal(given.state, 'gave-up');
+  assert.ok(watched.length >= 1, 'the marker watcher is armed once the daemon has given up');
+  for (const cb of watched) cb();
+  let ok = null;
+  for (let i = 0; i < 100 && !(ok && ok.state === 'ok'); i += 1) { await pause(20); ok = readState(); }
+  assert.deepEqual(ok, { state: 'ok', since: given.since, lastFailureReason: null, failures: 0 });
+});
+
+test('with pull.stateFile unset, give-up and resume write no state file', async (t) => {
+  const cfg = nodesConfigWith(t, { nodes: {}, pull: { giveUpAfterFailures: 1 } });
+  const { env } = setup(t, { AGENT_MANAGER_CLAIM_URL: 'http://127.0.0.1:1/claim', AGENT_MANAGER_NODES_CONFIG: cfg });
+  const state = makeState();
+  const failing = { now: clock().now, log: noLog, fetch: async () => ({ ok: false, status: 503 }) };
+  await pullOnce({ env, deps: failing, state });
+  assert.equal(state.gaveUp, true);
+  const healthy = { now: clock().now, log: noLog, ensureRepo: async () => {}, fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, task: null, retryAfterSec: 0 }) }) };
+  await pullOnce({ env, deps: healthy, state, resume: true });
+  assert.deepEqual(fs.readdirSync(path.dirname(cfg)), ['nodes.json']);
 });

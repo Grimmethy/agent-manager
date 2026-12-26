@@ -196,7 +196,7 @@ for (const folder of ['pending', 'adhoc', 'review']) {
     assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
   });
 }
-for (const [label, extra] of [['claimed', { claimedBy: 'lane-1' }], ['leased', { leasedBy: 'lane-1' }], ['held', { held: true }]]) {
+for (const [label, extra] of [['leased', { leasedTo: 'node-2' }], ['held', { hold: { active: true, id: 'adhoc-crit-1' } }]]) {
   test(`criticalTaskIsWorkable: a ${label} critical task in queue/pending is not workable`, () => {
     const pipe = taskFixture([['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', ...extra }]]);
     assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'not-workable' });
@@ -209,6 +209,21 @@ test('criticalTaskIsWorkable: a blocked critical task whose dependsOn task is in
   ]);
   assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: true, reason: 'workable' });
 });
+for (const [name, files, reason] of [
+  ['a hold that is over does not count', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', hold: { active: false, id: 'adhoc-crit-1' } }]], 'workable'],
+  ['its dependency is merged', [['adhoc', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['done', 'd1', { id: 'd1', mergedAt: '2026-01-01T00:00:00Z', terminalDisposition: 'merged' }]], 'workable'],
+  ['its dependency is done but not merged', [['adhoc', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['done', 'd1', { id: 'd1', history: [{ stage: 'pending-merge' }] }]], 'not-workable'],
+  ['its dependency is free in adhoc', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['adhoc', 'd1', { id: 'd1' }]], 'workable'],
+  ['the free task is two steps down', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['adhoc', 'd1', { id: 'd1', dependsOn: ['d2'] }], ['pending', 'd2', { id: 'd2' }]], 'workable'],
+  ['its dependency is being drafted', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['drafting', 'd1', { id: 'd1' }]], 'not-workable'],
+  ['its dependency is lent to another node', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['pending', 'd1', { id: 'd1', leasedTo: 'node-2' }]], 'not-workable'],
+  ['a circle ends', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['pending', 'd1', { id: 'd1', dependsOn: ['adhoc-crit-1'] }]], 'not-workable'],
+  ['its dependency cannot be read', [['pending', 'adhoc-crit-1', { id: 'adhoc-crit-1', dependsOn: ['d1'] }], ['pending', 'd1', '{broken']], 'unreadable'],
+]) {
+  test(`criticalTaskIsWorkable: ${name} -> ${reason}`, () => {
+    assert.deepEqual(cs.criticalTaskIsWorkable(taskFixture(files), CRIT), { workable: reason === 'workable', reason });
+  });
+}
 test('criticalTaskIsWorkable: an unreadable critical record gives reason unreadable', () => {
   const pipe = taskFixture([['pending', 'adhoc-crit-1', '{broken']]);
   assert.deepEqual(cs.criticalTaskIsWorkable(pipe, CRIT), { workable: false, reason: 'unreadable' });

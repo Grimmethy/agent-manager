@@ -468,7 +468,7 @@ function restall(questionId, { stage, reason } = {}, bodyText, opts = {}) {
   }
 }
 
-module.exports = { SOURCE, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor, restall };
+module.exports = { SOURCE, defaultPipelineDir, fileQuestion, listOpen, listCases, answerQuestion, passUp, closeQuestion, decide, place, settle, release, deliverPending, isQuestion, dirFor, restall };
 
 if (require.main === module) {
   const [command, argument] = process.argv.slice(2);

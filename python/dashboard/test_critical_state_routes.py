@@ -52,12 +52,12 @@ class PureTest(unittest.TestCase):
         self.assertEqual(route.set_critical({"type": "task", "id": "t1"}, run=missing)[1], 500)
 
     def test_status_and_clear_pass_the_answer_through_and_a_broken_command_is_a_500(self):
-        self.assertEqual(route.status(run=fake_run('{"ok": true, "critical": null}')), ({"ok": True, "critical": None}, 200))
+        self.assertEqual(route.status(run=fake_run('{"ok": true, "critical": null}')), ({"ok": True, "critical": None, "items": [], "suggestions": []}, 200))
         full = {"ok": True, "critical": {"type": "task", "id": "t1"}, "items": [{"type": "task", "id": "t1"}], "suggestions": [{"type": "feature", "id": "f"}]}
         self.assertEqual(route.status(run=fake_run(json.dumps(full))), (full, 200))
         self.assertEqual(route.status(run=fake_run("", 1, "boom"))[1], 500)
-        self.assertEqual(route.clear(run=fake_run('{"ok": true, "cleared": null}')), ({"ok": True, "cleared": None}, 200))
-        self.assertEqual(route.clear(run=fake_run("not json"))[1], 500)
+        self.assertEqual(route.clear(None, run=fake_run('{"ok": true, "cleared": null}')), ({"ok": True, "cleared": None}, 200))
+        self.assertEqual(route.clear(None, run=fake_run("not json"))[1], 500)
 
 
 class EndToEndTest(unittest.TestCase):
@@ -67,7 +67,7 @@ class EndToEndTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name) / "instances"          # does not exist yet: the first set must create it
-        patcher = mock.patch.dict(os.environ, {"AGENT_MANAGER_INSTANCES_DIR": str(self.dir)})
+        patcher = mock.patch.dict(os.environ, {"AGENT_MANAGER_INSTANCES_DIR": str(self.dir), "AGENT_MANAGER_PIPELINE_DIR": tmp.name})
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("AGENT_MANAGER_CRITICAL_STATE_DIR", None)  # never the real machine-wide slot (restored by patcher.stop)

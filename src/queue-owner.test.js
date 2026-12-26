@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { move, update, fingerprint } = require('./queue-owner');
+const { move, update, fingerprint, find } = require('./queue-owner');
 
 const roots = [];
 after(() => {
@@ -315,4 +315,63 @@ test('update does not report success when the record vanishes before the write',
   assert.equal(r.updated, false);
   assert.equal(fs.existsSync(target), false);
   assert.equal(countCopies(p, 'T30'), 0);
+});
+
+test('fingerprint ignores each volatile field but still reacts to content fields', () => {
+  const base = { taskId: 'F1', title: 'a', status: 'x' };
+  const fp = fingerprint(base);
+  for (const key of ['history', 'updatedAt', 'heartbeat', 'pinnedWorker', 'lastOutcome']) {
+    assert.equal(fingerprint({ ...base, [key]: 'changed' }), fp, `volatile key ${key} must be ignored`);
+  }
+  assert.notEqual(fingerprint({ ...base, title: 'b' }), fp);
+});
+
+test('fingerprint ignores claim and lease timestamps but keeps claim owner fields', () => {
+  const base = { taskId: 'F2', title: 'a' };
+  const fp = fingerprint(base);
+  for (const key of ['claimedAt', 'leaseExpiresAt', 'claimUntil', 'lastClaimTime', 'leaseTimestamp']) {
+    assert.equal(fingerprint({ ...base, [key]: 'c9' }), fp, `timestamp key ${key} must be ignored`);
+  }
+  for (const key of ['claimedBy', 'leaseholder']) {
+    assert.notEqual(fingerprint({ ...base, [key]: 'w9' }), fp, `owner key ${key} must count`);
+  }
+});
+
+test('fingerprint is independent of key order, nested or not, but depends on array order', () => {
+  const a = { taskId: 'F3', meta: { x: 1, y: 2 }, list: [1, 2] };
+  const b = { list: [1, 2], meta: { y: 2, x: 1 }, taskId: 'F3' };
+  assert.equal(fingerprint(a), fingerprint(b));
+  assert.notEqual(fingerprint({ ...a, list: [2, 1] }), fingerprint(a));
+});
+
+test('move and update reject an invalid taskId before touching the queue', () => {
+  const p = mkPipeline();
+  for (const bad of ['', '.', '..', 'a/b', 42, null]) {
+    assert.throws(() => move(bad, 'approved', { pipelineDir: p }), /invalid taskId/);
+    assert.throws(() => update(bad, { title: 'b' }, { pipelineDir: p }), /invalid taskId/);
+  }
+});
+
+test('move and update require opts.pipelineDir', () => {
+  assert.throws(() => move('T40', 'approved', {}), /pipelineDir is required/);
+  assert.throws(() => update('T40', { title: 'b' }, undefined), /pipelineDir is required/);
+});
+
+test('find scans drafting lanes and derived, and prefers the newest archive month', () => {
+  const p = mkPipeline();
+  const lane = path.join(p, 'queue', 'drafting', 'worker-1');
+  fs.mkdirSync(lane, { recursive: true });
+  fs.writeFileSync(path.join(lane, 'F5.json'), JSON.stringify({ taskId: 'F5', src: 'lane' }));
+  put(p, 'derived', 'F6', { taskId: 'F6', src: 'derived' });
+  for (const m of ['2026-01', '2026-03']) {
+    const dir = path.join(p, 'queue', 'done', '_archived', m);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'F7.json'), JSON.stringify({ taskId: 'F7', src: m }));
+  }
+  assert.equal(find('F5', { pipelineDir: p }).state, 'drafting');
+  assert.equal(find('F6', { pipelineDir: p }).state, 'derived');
+  const f7 = find('F7', { pipelineDir: p });
+  assert.equal(f7.state, 'archived');
+  assert.equal(f7.data.src, '2026-03');
+  assert.equal(find('F6', { pipelineDir: p, from: 'pending' }), null);
 });

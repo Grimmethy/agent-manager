@@ -304,6 +304,9 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
   const heldSet = new Set(Array.isArray(held) ? held : []);
   // Ids judged this call (unusable, or passed over after a failed claim): never judged twice, and never offered to dispatchClaimNext again.
   const judged = new Set();
+  // Why each judged id was passed over (the reason given to giveBack). Only the three skip kinds the claim pass reports are mapped below.
+  const judgedReasons = new Map();
+  const SKIP_REASON_KIND = new Map([['pinned-to-another-worker', 'pinned'], ['leased-to-another-node', 'leased'], ['node-holds-it', 'held']]);
   const isNodeEntry = (e) => Array.isArray(e.laneTypes) && (e.laneTypes.includes('node') || e.laneTypes.includes('all'));
   let failedClaims = 0;
   // One read of the queue, walked in order. A candidate is judged from its record; an unusable one is recorded in skipped and passed over (no write).
@@ -313,6 +316,7 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     const giveBack = (reason) => {
       skipped.push({ taskId: entry.taskId, reason });
       judged.add(entry.taskId);
+      judgedReasons.set(entry.taskId, reason);
     };
     const found = recordLookup(entry.taskId, { project: entry.project, pipelineDirs });
     if (!found) { giveBack('record-missing'); continue; }
@@ -335,7 +339,14 @@ function claimFromDispatchQueue({ claimant, pipelineDirs, classes, now, readRemo
     // A claim that lands on another entry (a stale-claimed one the walk skipped) is given back and judged, and the claim is tried again for this same walked entry,
     // still counting against MAX_DISPATCH_TRIES. When the tries run out, the entry claimed last has been given back and null is returned.
     for (;;) {
-      const claimed = dispatchClaimNext(claimant, 'node', { now, env, instancesDir: laneDir, skipTaskIds: [...heldSet, ...judged, ...claimedIds()] });
+      // skipTaskIds is unchanged; skipTaskReasons gives the kind ('pinned' | 'leased' | 'held') of each id in it where one is known.
+      const claimedNow = claimedIds();
+      const skipIds = [...heldSet, ...judged, ...claimedNow];
+      const skipTaskReasons = new Map();
+      for (const id of claimedNow) skipTaskReasons.set(id, 'leased');
+      for (const [id, why] of judgedReasons) if (SKIP_REASON_KIND.has(why)) skipTaskReasons.set(id, SKIP_REASON_KIND.get(why));
+      for (const id of heldSet) skipTaskReasons.set(id, 'held');
+      const claimed = dispatchClaimNext(claimant, 'node', { now, env, instancesDir: laneDir, skipTaskIds: skipIds, skipTaskReasons });
       if (!claimed) return null;
       if (claimed.taskId === entry.taskId) break;
       dispatchRelease(claimed.taskId, claimant, { now, env });

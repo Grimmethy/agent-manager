@@ -349,7 +349,7 @@ function buildInfraErrorDetail({ toolCallLog, finalText, lane, sandbox }) {
   };
 }
 
-const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite)\b/i;
+const BLOCKER_TYPE_RE = /BLOCKER-TYPE:\s*(design-question|budget-exhausted|infra-error|missing-prerequisite|worker-infra-fault)\b/i;
 
 // 2026-11 (misdirected-task fix): when an implement pass tags BLOCKER-TYPE: infra-error,
 // the agent's own report may in fact show the failure is NOT a tool/environment fault
@@ -574,7 +574,10 @@ function configuredAdhocAnchorPaths() {
 // resolveDraftBase(mainBranch, repoRoot): returns the ref to use as the draft base. Prefers the synced local `master` (moved by the heartbeat code sync) so the
 // worktree starts from the same base the primary merges into; falls back to `origin/master` when the sync state is missing or the synced sha is not an ancestor of local master.
 // The fallback keeps the old behavior for nodes that have not yet run a sync or whose sync recorded a bad ref.
+// Only for a draft whose base IS master. A repair or a stacked child passes its own branch: local master is "ahead" of every branch cut before the last merge, so
+// comparing the two started those drafts on master, without the branch's work (2026-12-24 to 12-26: repairs answered 'the checkout is not at the branch tip').
 function resolveDraftBase(mainBranch, repoRoot) {
+  if (mainBranch !== 'master') return `origin/${mainBranch}`;
   let localMaster;
   try {
     localMaster = runGit(['rev-parse', 'master'], repoRoot).trim();

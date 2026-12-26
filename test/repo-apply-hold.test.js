@@ -152,3 +152,58 @@ test('setRepoApplyHold without hold writes the other fields and hold: null', () 
   const stored = JSON.parse(require('fs').readFileSync(require('path').join(repo, '.git', 'agent-manager-repo-apply-hold.json'), 'utf8'));
   assert.deepEqual(Object.keys(stored).sort(), ['at', 'files', 'hold', 'lastWriter', 'reason']);
 });
+
+test('setRepoApplyHold on a repo with an existing hold returns the original and does not rewrite it', () => {
+  const { setRepoApplyHold, getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  const first = setRepoApplyHold(repo, { reason: 'first-reason', files: ['a.md'], at: '2026-01-01T00:00:00.000Z' });
+  const second = setRepoApplyHold(repo, { reason: 'second-reason', files: ['b.md'], at: '2026-02-02T00:00:00.000Z' });
+  assert.deepEqual(second, first, 'second call returns the original record');
+  assert.equal(second.reason, 'first-reason');
+  assert.equal(getRepoApplyHold(repo).reason, 'first-reason', 'stored reason unchanged');
+  assert.deepEqual(getRepoApplyHold(repo).files, ['a.md']);
+});
+
+test('setRepoApplyHold defaults: at is an ISO timestamp, lastWriter and hold are null, supplied values stored', () => {
+  const { setRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  const record = setRepoApplyHold(repo, { reason: 'unattributable-dirt', files: ['a.md'] });
+  assert.ok(/^\d{4}-\d{2}-\d{2}T/.test(record.at), `at looks ISO: ${record.at}`);
+  assert.equal(record.lastWriter, null);
+  assert.equal(record.hold, null);
+  const other = tmpRepo();
+  const withExtras = setRepoApplyHold(other, { reason: 'r', files: [], lastWriter: 'session-42', hold: 'Hold: verbatim text' });
+  assert.equal(withExtras.lastWriter, 'session-42');
+  assert.equal(withExtras.hold, 'Hold: verbatim text');
+  assert.equal(withExtras.at.length > 0, true);
+});
+
+test('getRepoApplyHold throws on a non-missing-file read error (hold path is a directory)', () => {
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const fs = require('fs');
+  const path = require('path');
+  const repo = tmpRepo();
+  fs.mkdirSync(path.join(repo, '.git', 'agent-manager-repo-apply-hold.json'));
+  assert.throws(() => getRepoApplyHold(repo), (err) => err.code === 'EISDIR');
+});
+
+test('getRepoApplyHold throws on a corrupt record instead of returning null', () => {
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const fs = require('fs');
+  const path = require('path');
+  const repo = tmpRepo();
+  fs.writeFileSync(path.join(repo, '.git', 'agent-manager-repo-apply-hold.json'), '{not json');
+  assert.throws(() => getRepoApplyHold(repo), SyntaxError);
+});
+
+test('getRepoApplyHold returns null when no record exists', () => {
+  const { getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  assert.equal(getRepoApplyHold(tmpRepo()), null);
+});
+
+test('clearRepoApplyHold on a repo with no hold does not throw', () => {
+  const { clearRepoApplyHold, getRepoApplyHold } = require('../src/lib/repo-apply-hold.js');
+  const repo = tmpRepo();
+  assert.doesNotThrow(() => clearRepoApplyHold(repo));
+  assert.equal(getRepoApplyHold(repo), null);
+});
