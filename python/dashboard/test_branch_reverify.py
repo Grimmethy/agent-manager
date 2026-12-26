@@ -208,6 +208,46 @@ class Demotion(unittest.TestCase):
         self.assertEqual(b["verdict"], "merge")
         self.assertEqual(b["reverify"]["reasons"][0].split(", ")[-1], "900 commits behind master")
 
+    def test_the_demotion_stores_no_count_that_changes_on_every_merge(self):
+        import re
+        bv.record_verdict(self.queue, "agent/conf", self.SHA, "merge", ["ok"], "chat")
+        self.enrich(behind=300)
+        stored = self.store()["agent/conf"][self.SHA]["reasons"]
+        self.assertEqual(stored[0], "conflicts with master on: src/a.js, src/b.js")
+        for r in stored:
+            self.assertIsNone(re.search(r"\d+ commits? behind", r), r)
+            self.assertIsNone(re.search(r"verified \S+( h| days)? ago", r), r)
+        self.assertEqual(stored, bv.normalize_reasons(stored))
+
+
+class NeedsReverifyBucket(unittest.TestCase):
+    """The fresh-check marker (a string on the row, set by enrich_branches_with_verdicts for a clean branch past the behind limit) routes to Needs re-verify."""
+
+    MARK = bv.REVERIFY_BEHIND_TEXT
+
+    def test_a_marked_row_with_no_verdict_gets_exactly_the_marker_text(self):
+        self.assertEqual(br.Reasons.of(B(verdict=None, reverify=self.MARK), NOW, {}), [self.MARK])
+        self.assertEqual(br.Reasons.of(B(verdict=None, stale=True, reverify=self.MARK), NOW, {}), [self.MARK])
+
+    def test_a_dict_from_an_earlier_scan_or_another_string_is_not_the_marker(self):
+        self.assertEqual(br.Reasons.of(B(verdict=None, reverify={"reasons": [self.MARK], "verdictAgeHours": 3}), NOW, {}), [])
+        self.assertEqual(br.Reasons.of(B(verdict=None, reverify="some other text"), NOW, {}), [])
+        self.assertIsNone(br.Reasons.marker(B(reverify=None)))
+
+    def test_a_merge_verdict_with_the_marker_lists_it_once_and_first(self):
+        r = br.Reasons.of(B(reverify=self.MARK, willConflict=True), NOW, {})
+        self.assertEqual(r, [self.MARK, "conflicts with master now"])
+        self.assertEqual(br.Reasons.of(B(reverify=self.MARK), NOW, {}).count(self.MARK), 1)
+
+    def test_annotate_puts_a_marked_clean_row_in_the_bucket_and_does_not_demote_it(self):
+        b = B(verdict=None, source=None, verifiedAt=None, behind=60, reverify=self.MARK)
+        br.annotate_reverify([b], NOW, {})
+        self.assertEqual(b["reverify"]["reasons"], [self.MARK])
+        self.assertIsNone(b["verdict"])
+        again = dict(b)  # the next build sees the dict, not the marker: it is cleared unless the marker is set again
+        br.annotate_reverify([again], NOW, {})
+        self.assertNotIn("reverify", again)
+
 
 if __name__ == "__main__":
     unittest.main()
