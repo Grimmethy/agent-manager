@@ -309,6 +309,77 @@ function blockedTaskIds(pipelineDir, limit = MAX_BLOCKED_IDS) {
   return rows.slice(0, limit).map((r) => r.id);
 }
 
+// The record of one queue/blocked entry, or null when it is missing, not valid JSON or not an object. Never throws.
+function readBlockedRecord(pipelineDir, id) {
+  try {
+    const file = path.join(String(pipelineDir || ''), 'queue', 'blocked', `${id}.json`);
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return record && typeof record === 'object' ? record : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// The detail the registry reads for one blocked id (src/node-registry-server.js heartbeat reads blockedReason): the record's blockedReason when it has one, plus the continuation and partial-diff fields, each only when present.
+const DETAIL_OPTIONAL_FIELDS = ['priorPartialDiff', 'agenticContinuationNote', 'agenticContinuationCount', 'isAgenticContinuation'];
+function detailFromRecord(id, record) {
+  const detail = { id };
+  if (typeof record.blockedReason === 'string' && record.blockedReason.length > 0) detail.blockedReason = record.blockedReason;
+  for (const key of DETAIL_OPTIONAL_FIELDS) if (record[key] !== undefined) detail[key] = record[key];
+  return detail;
+}
+
+// The details for the blocked ids (queue/blocked/<id>.json), one per id in order: an unreadable record gives { id }. Never throws.
+function blockedTaskDetails(pipelineDir, ids) {
+  if (!Array.isArray(ids)) return [];
+  return ids.map((id) => {
+    const record = readBlockedRecord(pipelineDir, id);
+    return record ? detailFromRecord(id, record) : { id };
+  });
+}
+
+// Plans the blockedDetails sent within maxBytes (JSON size). An id whose record mtime equals ackedMtimes[id] is skipped. A detail that fits is sent whole; a priorPartialDiff is never cut. A detail too large to fit the budget even alone is sent with its blockedReason only and diffOmitted: true. What does not fit goes to deferred and is planned again next call. A record that cannot be stat-ed gives { id } with no mtime, so it is sent again until it is readable. Returns { details, mtimes, deferred }; mtimes holds the mtime of each id sent.
+function planBlockedDetails(pipelineDir, ids, ackedMtimes, maxBytes) {
+  const out = { details: [], mtimes: {}, deferred: [] };
+  if (!Array.isArray(ids)) return out;
+  const acked = ackedMtimes && typeof ackedMtimes === 'object' ? ackedMtimes : {};
+  const budget = Number.isFinite(maxBytes) ? maxBytes : 0;
+  const sizeOf = (detail) => Buffer.byteLength(JSON.stringify(detail));
+  let used = 0;
+  for (const id of ids) {
+    let mtime;
+    try {
+      mtime = fs.statSync(path.join(String(pipelineDir || ''), 'queue', 'blocked', `${id}.json`)).mtimeMs;
+    } catch (e) {
+      out.details.push({ id });
+      continue;
+    }
+    if (acked[id] === mtime) continue;
+    const record = readBlockedRecord(pipelineDir, id);
+    const detail = record ? detailFromRecord(id, record) : { id };
+    const size = sizeOf(detail);
+    if (used + size <= budget) {
+      used += size;
+      out.details.push(detail);
+      out.mtimes[id] = mtime;
+      continue;
+    }
+    if (size > budget) {
+      const reduced = { id, ...(detail.blockedReason !== undefined ? { blockedReason: detail.blockedReason } : {}), diffOmitted: true };
+      const reducedSize = sizeOf(reduced);
+      // A reduced detail larger than the whole budget can never fit, so it is sent anyway rather than deferred forever.
+      if (reducedSize > budget || used + reducedSize <= budget) {
+        used += reducedSize;
+        out.details.push(reduced);
+        out.mtimes[id] = mtime;
+        continue;
+      }
+    }
+    out.deferred.push(id);
+  }
+  return out;
+}
+
 function buildDaemonDeps(env = process.env, overrides = {}) {
   const ensure = overrides.ensure || runEnsureRepoChild;
   const countBehind = overrides.countBehind || ((codeSha, masterSha) => {
@@ -347,4 +418,4 @@ function buildDaemonDeps(env = process.env, overrides = {}) {
   };
 }
 
-module.exports = { heldTaskIds, MAX_HELD_IDS, REGISTRY_MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };
+module.exports = { heldTaskIds, MAX_HELD_IDS, REGISTRY_MAX_HELD_IDS, inFlightTaskIds, MAX_INFLIGHT_IDS, blockedTaskIds, MAX_BLOCKED_IDS, blockedTaskDetails, planBlockedDetails, buildDaemonDeps, repoNameFromUrl, parseClasses, PAUSE_MARKER, maxTasks, countHeldTasks, isDeadDuplicate };

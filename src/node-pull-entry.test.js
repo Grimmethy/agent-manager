@@ -67,6 +67,70 @@ test('heldIds(log, limit) keeps the newest ids, logs the cut line once, and an u
   assert.equal(deps.heldIds(() => {}).length, 4, 'undefined limit is the default, so 4 ids are not cut');
 });
 
+const { blockedTaskDetails, planBlockedDetails } = require('./node-pull-entry.js');
+
+test('blockedTaskDetails and planBlockedDetails are exported functions', () => {
+  assert.equal(typeof blockedTaskDetails, 'function');
+  assert.equal(typeof planBlockedDetails, 'function');
+});
+
+test('blockedTaskDetails reads blockedReason and the optional fields of a queue/blocked record; invalid JSON and a missing record give { id }', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'b1', { blockedReason: 'needs a human', priorPartialDiff: 'diff --git a/x b/x', agenticContinuationCount: 2, isAgenticContinuation: false });
+  fs.writeFileSync(path.join(pipelineDir, 'queue', 'blocked', 'bad.json'), '{ not json');
+  assert.deepEqual(blockedTaskDetails(pipelineDir, ['b1', 'bad', 'missing']), [
+    { id: 'b1', blockedReason: 'needs a human', priorPartialDiff: 'diff --git a/x b/x', agenticContinuationCount: 2, isAgenticContinuation: false },
+    { id: 'bad' },
+    { id: 'missing' },
+  ]);
+  assert.deepEqual(blockedTaskDetails(pipelineDir, 'nope'), []);
+});
+
+test('planBlockedDetails skips an id whose mtime equals the acked mtime and sends a changed one', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'same', { blockedReason: 'r1' });
+  put(pipelineDir, 'blocked', 'moved', { blockedReason: 'r2' });
+  const dir = path.join(pipelineDir, 'queue', 'blocked');
+  fs.utimesSync(path.join(dir, 'same.json'), 1000, 1000);
+  fs.utimesSync(path.join(dir, 'moved.json'), 2000, 2000);
+  const plan = planBlockedDetails(pipelineDir, ['same', 'moved'], { same: 1000000, moved: 1500000 }, 100000);
+  assert.deepEqual(plan.details, [{ id: 'moved', blockedReason: 'r2' }]);
+  assert.deepEqual(plan.mtimes, { moved: 2000000 });
+  assert.deepEqual(plan.deferred, []);
+});
+
+test('planBlockedDetails sends an oversize detail with blockedReason and diffOmitted and no priorPartialDiff', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'huge', { blockedReason: 'too big to send whole', priorPartialDiff: 'x'.repeat(5000) });
+  const plan = planBlockedDetails(pipelineDir, ['huge'], {}, 300);
+  assert.deepEqual(plan.details, [{ id: 'huge', blockedReason: 'too big to send whole', diffOmitted: true }]);
+  assert.equal(Object.prototype.hasOwnProperty.call(plan.details[0], 'priorPartialDiff'), false);
+  assert.deepEqual(plan.deferred, []);
+});
+
+test('planBlockedDetails defers a detail that does not fit the remaining budget, and never cuts its priorPartialDiff', (t) => {
+  const { pipelineDir } = setup(t);
+  const diff = 'y'.repeat(150);
+  put(pipelineDir, 'blocked', 'a', { blockedReason: 'first', priorPartialDiff: diff });
+  put(pipelineDir, 'blocked', 'b', { blockedReason: 'second', priorPartialDiff: diff });
+  const plan = planBlockedDetails(pipelineDir, ['a', 'b'], {}, 300);
+  assert.equal(plan.details.length, 1);
+  assert.equal(plan.details[0].id, 'a');
+  assert.equal(plan.details[0].priorPartialDiff, diff);
+  assert.deepEqual(plan.deferred, ['b']);
+  assert.equal(plan.mtimes.b, undefined);
+});
+
+test('a detail from blockedTaskDetails carries the field the registry heartbeat reads (blockedReason)', (t) => {
+  const { pipelineDir } = setup(t);
+  put(pipelineDir, 'blocked', 'reg1', { blockedReason: 'the node analysis' });
+  const payload = { blockedDetails: blockedTaskDetails(pipelineDir, ['reg1']) };
+  // Mirrors src/node-registry-server.js handleHeartbeat: find the entry by id, then read detailEntry.blockedReason.
+  const detailEntry = payload.blockedDetails.find((d) => d && d.id === 'reg1');
+  const reason = (detailEntry && detailEntry.blockedReason) ? detailEntry.blockedReason : 'blocked on the node';
+  assert.equal(reason, 'the node analysis');
+});
+
 test('REGISTRY_MAX_HELD_IDS is exported and equals 5000', () => {
   assert.equal(REGISTRY_MAX_HELD_IDS, 5000);
 });
