@@ -477,11 +477,26 @@ function withApplyLock(fn, lockPath = applyLockPath()) {
   }
 }
 
+// The projects registry file: AGENT_MANAGER_PROJECTS_REGISTRY_PATH, else projects.json at the package root. Read and named in the log line.
+function projectsRegistryPath() {
+  return process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
+}
+
+// Set once the first time the registry is unreadable, so a process logs that once, not per command.
+let registryWarned = false;
+function noteRegistryUnreadable(err) {
+  if (registryWarned) return;
+  registryWarned = true;
+  console.error(`[agent-manager] projects registry unreadable at ${projectsRegistryPath()}: ${err && err.message}. Shell commands will wait for each other on the machine-wide apply lock until it is fixed.`);
+}
+function resetForTests() {
+  registryWarned = false;
+}
+
 // Every live checkout the pipeline knows: projects.json repoRoots, enabled plugin repos, and the package's own checkout. THROWS when the
 // registry cannot be read or is not a list -- the caller then cannot tell a lane worktree from a live checkout and takes the lock.
 function readRegisteredRoots() {
-  const registry = process.env.AGENT_MANAGER_PROJECTS_REGISTRY_PATH || path.join(__dirname, '..', 'projects.json');
-  const parsed = JSON.parse(fs.readFileSync(registry, 'utf8'));
+  const parsed = JSON.parse(fs.readFileSync(projectsRegistryPath(), 'utf8'));
   if (!Array.isArray(parsed)) throw new Error('projects registry is not a list');
   const roots = parsed.filter((e) => e && typeof e.repoRoot === 'string' && e.repoRoot).map((e) => e.repoRoot);
   for (const rp of enabledRegisterPaths(readPluginsManifest())) roots.push(path.dirname(rp));
@@ -495,23 +510,32 @@ function realOrResolved(p) {
 
 // True ONLY when `root` is positively a linked git worktree (its `.git` is a file pointing into <repo>/.git/worktrees/<name>) AND is not a
 // registered live checkout. A sandboxed draft can write only to its own worktree, so such a command needs no machine-wide apply lock.
-// Every other case -- a main checkout, no `.git`, an unreadable `.git`, a registered root (even a linked worktree), an unreadable or
-// malformed registry -- returns false, i.e. take the lock. `registeredRoots` is a list or a function returning one (may throw).
+// Returns false for: a main checkout, no `.git`, a registered root (even a linked worktree), a root that does not exist, and an unreadable or
+// malformed registry (which also logs once via noteRegistryUnreadable) -- i.e. take the lock. I/O errors reading the root or its `.git` THROW
+// to the caller. `registeredRoots` is a list or a function returning one (may throw).
 function writeRootIsWorktree(root, registeredRoots = readRegisteredRoots) {
+  // Only the registry read is guarded: an unreadable or non-list registry takes the lock (false) and is logged once.
+  let list;
   try {
-    const list = typeof registeredRoots === 'function' ? registeredRoots() : registeredRoots;
-    if (!Array.isArray(list)) return false;
-    const real = fs.realpathSync(root);
-    if (list.some((r) => typeof r === 'string' && realOrResolved(r) === real)) return false;
-    const dotGit = path.join(real, '.git');
-    if (!fs.lstatSync(dotGit).isFile()) return false;
-    const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
-    if (!m) return false;
-    const gitdir = path.resolve(real, m[1].trim());
-    return path.basename(path.dirname(gitdir)) === 'worktrees';
-  } catch {
+    list = typeof registeredRoots === 'function' ? registeredRoots() : registeredRoots;
+  } catch (e) {
+    noteRegistryUnreadable(e);
     return false;
   }
+  if (!Array.isArray(list)) {
+    noteRegistryUnreadable(new Error('projects registry is not a list'));
+    return false;
+  }
+  if (!fs.existsSync(root)) return false;
+  const real = fs.realpathSync(root);
+  if (list.some((r) => typeof r === 'string' && realOrResolved(r) === real)) return false;
+  const dotGit = path.join(real, '.git');
+  if (!fs.existsSync(dotGit)) return false;
+  if (!fs.lstatSync(dotGit).isFile()) return false;
+  const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+  if (!m) return false;
+  const gitdir = path.resolve(real, m[1].trim());
+  return path.basename(path.dirname(gitdir)) === 'worktrees';
 }
 
 function runWithWriteLock(root, fn, opts = {}) {
@@ -629,4 +653,4 @@ function runBashTool(a, b) {
   }
 }
 
-module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
+module.exports = { resolveInsideRepo, resolveInsideRoots, rootsAndArgs, boundWindow, readFileTool, listDirectoryTool, listRootsTool, capBashOutput, writeFileTool, editFileTool, editTiersEnabled, closestMatchHint, tryFallbackTiers, unescapeJsonText, withApplyLock, applyLockPath, writeRootIsWorktree, resetForTests, runWithWriteLock, readRegisteredRoots, runBashTool, rustToolchainBin, sandboxShellEnv, LIST_DIR_MAX_ENTRIES, MAX_READ_FILE_CHARS, READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINES, APPLY_LOCK_PATH, APPLY_LOCK_CHILD_FD, RISKY_GIT_COMMAND_RE, CHAT_BASH_TIMEOUT_MS, MAX_BASH_OUTPUT_CHARS, draftCommandStallMs };
