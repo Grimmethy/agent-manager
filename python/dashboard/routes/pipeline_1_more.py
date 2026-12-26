@@ -1089,6 +1089,36 @@ def _git_error_response(exc):
     return jsonify({"succeeded": False, "reason": str(exc)}), 500
 
 
+def _plugins_behind_after_merge(logger):
+    """Which plugins the merge left behind (if the merged repo is a plugin's repo).
+
+    Mirrors the pattern in routes/plugins.py: iterate manifest, call behind_checkout,
+    set restartNeeded field on each plugin entry. Returns (restart_needed, pluginsBehindS,
+    pluginsChecked). A failure is logged and never raised, so the merge response is unaffected.
+    The UI offers the same Restart button for every name in restart_needed.
+    """
+    restart_needed = []
+    pluginsBehindS = 0.0
+    pluginsChecked = 0
+    try:
+        _t_plugins = time.monotonic()
+        from app import _read_plugins_manifest
+        import plugin_process_manager
+        manifest = _read_plugins_manifest()
+        pm = plugin_process_manager.PluginProcessManager()
+        for p in manifest:
+            if p.get("slot") or p.get("processName"):
+                pluginsChecked += 1
+                behind_info = pm.behind_checkout(p)
+                p["restartNeeded"] = bool(behind_info.get("behind"))
+                if behind_info.get("behind"):
+                    restart_needed.append(p.get("name") or p.get("slot") or str(p))
+        pluginsBehindS = round(time.monotonic() - _t_plugins, 1)
+    except Exception:
+        logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
+    return restart_needed, pluginsBehindS, pluginsChecked
+
+
 @pipeline_1_more_bp.route("/api/git/branches/<path:branch>/merge", methods=["POST"])
 @reload_hold.held_until_sent
 def api_git_merge_branch(branch):
@@ -1158,31 +1188,7 @@ def api_git_merge_branch(branch):
     except Exception:
         taskLogS = 0.0
 
-    # Check which plugins are behind after merge (if the merged repo is a plugin's repo).
-    # Mirrors the pattern in routes/plugins.py: iterate manifest, call behind_checkout,
-    # set restartNeeded field on each plugin entry.
-    restart_needed = []
-    pluginsBehindS = 0.0
-    pluginsChecked = 0
-    try:
-        _t_plugins = time.monotonic()
-        from app import _read_plugins_manifest
-        import plugin_process_manager
-        manifest = _read_plugins_manifest()
-        pm = plugin_process_manager.PluginProcessManager()
-        for p in manifest:
-            if p.get("slot") or p.get("processName"):
-                pluginsChecked += 1
-                behind_info = pm.behind_checkout(p)
-                p["restartNeeded"] = bool(behind_info.get("behind"))
-                if behind_info.get("behind"):
-                    restart_needed.append(p.get("name") or p.get("slot") or str(p))
-        pluginsBehindS = round(time.monotonic() - _t_plugins, 1)
-    except Exception:
-        logger.warning("Non-fatal: could not check plugin behind-status after merge", exc_info=True)
-
-    # Plugins the merge left behind; the UI offers the same Restart button for these.
-    restart_available = list(restart_needed)
+    restart_needed, pluginsBehindS, pluginsChecked = _plugins_behind_after_merge(logger)
 
     totalS = round(time.monotonic() - _t_start, 1)
 
@@ -1203,7 +1209,7 @@ def api_git_merge_branch(branch):
         "liveSync": live_sync,
         "warnings": warnings,
         "restartNeeded": restart_needed,
-        "restartAvailable": restart_available,
+        "restartAvailable": list(restart_needed),
         "timings": {
             "validateS": validateS,
             "mergeS": mergeS,
