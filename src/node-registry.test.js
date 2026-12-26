@@ -41,6 +41,26 @@ test('a successful probe of the health route registers the node and returns its 
   assert.equal(loadNodes(env).grimm.address, '192.168.40.83');
 });
 
+// Kills a mutant that ignores AGENT_MANAGER_NODE_PROBE_PORT (probe would always use 7450).
+test('the probe uses AGENT_MANAGER_NODE_PROBE_PORT when set, and 7450 when it is not', async () => {
+  const probedSet = [];
+  const { env: envSet } = setup({ AGENT_MANAGER_NODE_PROBE_PORT: '7777' });
+  await registerNodeProbed(spec(), envSet, { fetch: async (url) => { probedSet.push(url); return { ok: true, status: 200 }; } });
+  assert.deepEqual(probedSet, ['http://192.168.40.83:7777/health']);
+  const probedUnset = [];
+  const { env: envUnset } = setup();
+  await registerNodeProbed(spec(), envUnset, { fetch: async (url) => { probedUnset.push(url); return { ok: true, status: 200 }; } });
+  assert.deepEqual(probedUnset, ['http://192.168.40.83:7450/health']);
+});
+
+// Kills a mutant that lets the environment override the spec's own probePort (precedence swapped).
+test('a probePort in the spec wins over AGENT_MANAGER_NODE_PROBE_PORT', async () => {
+  const { env } = setup({ AGENT_MANAGER_NODE_PROBE_PORT: '7777' });
+  const probed = [];
+  await registerNodeProbed(spec({ probePort: 9000 }), env, { fetch: async (url) => { probed.push(url); return { ok: true, status: 200 }; } });
+  assert.deepEqual(probed, ['http://192.168.40.83:9000/health']);
+});
+
 test('the directory defaults to the global state under HOME and the override wins; the stale limit defaults to 5 minutes', () => {
   assert.equal(nodesDir({ HOME: '/home/x' }), '/home/x/.local/state/agent-manager/nodes');
   assert.equal(nodesDir({ HOME: '/home/x', AGENT_MANAGER_NODES_DIR: '/tmp/n' }), '/tmp/n');
@@ -252,6 +272,13 @@ test('recordHeartbeat defaults state to up, makes junk numbers null, and rejects
   assert.throws(() => recordHeartbeat({ id: 'ghost' }, env, T0), /unknown node/);
   assert.throws(() => recordHeartbeat({ id: 'grimm', state: 'sleeping' }, env, T0), /state must be one of up, off/);
   assert.throws(() => recordHeartbeat({ id: 'grimm', paused: 'yes' }, env, T0), /paused must be true or false/);
+});
+
+// Kills a mutant that checks paused before off, which would report a paused off node as paused.
+test('an off node is reported off even while its pause is active', () => {
+  const { env } = setup();
+  const rec = { lastSeen: new Date(T0).toISOString(), state: 'off', paused: true };
+  assert.equal(statusOf(rec, env, T0 + 1000), 'off');
 });
 
 test('status is up, paused, off or stale, with the stale boundary exactly at the limit', () => {
