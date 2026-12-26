@@ -120,6 +120,25 @@ test('plan path: (h) the only full path stands in a "do not edit" line, no file 
 });
 const { isValidDuplicateMatch } = require('./apply-group-a-brain-dump.js');
 
+// applyPlanAcceptanceCriteria stores task.afterMergeChecks only when the plan has AFTER MERGE lines.
+test('applyPlanAcceptanceCriteria: plan without AFTER MERGE lines leaves no afterMergeChecks field', () => {
+  withFixtureRepo((draftTask, dir) => {
+    const { applyPlanAcceptanceCriteria } = require('./local-draft.js');
+    const task = { id: 'no-after-merge', planResponse: '1. Read the file and change the function.\n2. Run the test.\n' };
+    applyPlanAcceptanceCriteria(task);
+    assert.equal(Object.prototype.hasOwnProperty.call(task, 'afterMergeChecks'), false);
+  });
+});
+
+test('applyPlanAcceptanceCriteria: AFTER MERGE lines are stored on the task as afterMergeChecks', () => {
+  withFixtureRepo((draftTask, dir) => {
+    const { applyPlanAcceptanceCriteria } = require('./local-draft.js');
+    const task = { id: 'with-after-merge', planResponse: '1. Change the function.\nAFTER MERGE: open the page in a browser\n' };
+    applyPlanAcceptanceCriteria(task);
+    assert.deepEqual(task.afterMergeChecks, ['open the page in a browser']);
+  });
+});
+
 // The real decompose-pass primitive (prompt building + parsing) moved to the
 // agent-manager-hub-tasks plugin (S4b of the hub-tasks extraction, 2026-09-25); core now
 // calls it through decompose-pass-route.js's swap point. Many tests below exercise the

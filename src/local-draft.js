@@ -1066,6 +1066,8 @@ function applyPlanAcceptanceCriteria(task) {
   }
   task.acceptanceCriteria = ac.criteria;
   task.acceptanceCriteriaSource = ac.source;
+  // AFTER MERGE checks are stored only when the plan has some, so a plan without them leaves the record unchanged.
+  if (Array.isArray(ac.afterMergeChecks) && ac.afterMergeChecks.length > 0) task.afterMergeChecks = ac.afterMergeChecks;
 }
 
 // The P- answers a person wrote in the task text: a line that starts with P-n:, outside a code block, with a real answer (not a placeholder or 'n/a').
