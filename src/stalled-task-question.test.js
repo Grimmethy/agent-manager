@@ -191,6 +191,63 @@ test('case E: a critical task opens a question and no failure case', () => sandb
   assert.equal(openQuestions(dir).length, 1);
   assert.equal(casesOf(dir).length, 0);
 }));
+// A verdict_recorded line as python/dashboard/branch_verdicts.py writes it, with the reason the consumer reads when present.
+function verdict(dir, { taskId, verdict: v, source = 'deterministic', reason, sha = 'abc123' }) {
+  fs.mkdirSync(path.join(dir, 'queue-events'), { recursive: true });
+  const line = { at: new Date().toISOString(), type: 'verdict_recorded', branch: `agent/${taskId}`, taskId, sha, verdict: v, source, project: dir, reason };
+  fs.appendFileSync(path.join(dir, 'queue-events', 'journal.jsonl'), `${JSON.stringify(line)}\n`);
+}
+
+test('needs-work verdict on a critical task files exactly one question naming the task and the reason', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  const open = openQuestions(dir);
+  assert.equal(open.length, 1);
+  assert.equal(open[0].title, 'Verdict on critical task: Verdict task');
+  assert.ok(open[0].body.includes('Task: V1'));
+  assert.ok(open[0].body.includes('Reason: tests fail'));
+}));
+
+test('the same needs-work verdict event delivered twice files one question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  verdict(dir, { taskId: 'V1', verdict: 'needs-work', reason: 'tests fail' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 1);
+}));
+
+test('a merge verdict on a critical task files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'merge', source: 'chat' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a needs-work verdict on a task that is not critical files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V2', title: 'Ordinary', });
+  putCritical(stateDir, ['T9']);
+  verdict(dir, { taskId: 'V2', verdict: 'needs-work', reason: 'x' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
+test('a person hold on a critical task files no question', () => sandbox((dir, stateDir) => {
+  putTask(dir, 'done', { id: 'V1', title: 'Verdict task' });
+  putCritical(stateDir, ['V1']);
+  verdict(dir, { taskId: 'V1', verdict: 'hold', source: 'manual', reason: 'wait for sibling' });
+  const { handle } = startConsumer(dir);
+  handle.stop();
+  assert.equal(openQuestions(dir).length, 0);
+}));
+
 const positionFile = (dir) => path.join(dir, 'queue-events', 'positions', 'stalled-task-question.json');
 
 // Critical items: tasks as { type: 'task', id }, features as { type: 'feature', id }.
