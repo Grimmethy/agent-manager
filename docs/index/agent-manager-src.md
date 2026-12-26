@@ -1472,8 +1472,8 @@ Back to the [[doc/index/agent-manager|repo map]].
 - `src/question-handler.js`
 - `src/question-handler.small-steps.test.js`
 - `src/question-handler.test.js`
-- `src/question-notify.js` -- Node.js module that delivers a recorded answer to a chat via a POST to the chat plugin's answer endpoint, finding the plugin's URL from an environment variable or a plugins.json file.
-- `src/question-notify.test.js` -- The file has tests checking answers are marked pending, sent once, retried after failure, and skipped for closed chats.
+- `src/question-notify.js`
+- `src/question-notify.test.js`
 - `src/question-trust.js` -- A Node.js module that tracks per-kind trust counts for question checks, stored in a JSON file, where a kind becomes trusted after a threshold of consecutive clean checks and any correction resets only that kind's count.
 - `src/question-trust.test.js` -- Node.js test file that uses the built-in test runner to check the isTrusted and recordCheck functions, which track clean checks per kind against a configurable threshold, with each test using a temporary trust file.
 - `src/question-usage.test.js`
